@@ -1,7 +1,8 @@
 import { ConfigError, loadConfigFile, parseRepository } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
+import { ControlError } from "../control/protocol.js";
 import { runDaemon } from "./daemon/run.js";
-import type { RepositoryCliApi } from "./repository-api.js";
+import type { RepositoryCliApi, RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
 
 export interface CliIo {
@@ -10,7 +11,7 @@ export interface CliIo {
 }
 
 export interface CliDependencies {
-  readonly repositories?: RepositoryCliApi;
+  readonly repositories?: RepositoryCliApi | RepositoryHostBindingCliApi;
   readonly loadConfig?: (path: string) => Promise<{ readonly repositories: readonly RepositoryConfig[] }>;
   readonly startDaemon?: (configPath: string) => Promise<void>;
   readonly startReviewWorker?: (configPath: string) => Promise<void>;
@@ -61,7 +62,7 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
     }
     const api = dependencies.repositories;
     if (noun === "review") {
-      if (!api) return fail(io, "UNAVAILABLE", "Repository API is not configured", 1);
+      if (!api || !("status" in api)) return fail(io, "UNAVAILABLE", "Repository API is not configured", 1);
       if (command === undefined) throw new CliUsageError("review requires exactly one pull request URL");
       if (command === "status") {
         if (rest.length > 1) return fail(io, "USAGE", "review status accepts zero or one repository id");
@@ -85,9 +86,40 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
       return fail(
         io,
         "USAGE",
-        "Expected daemon, review-worker, config validate <path>, review <PR URL>|status|cancel, or repo <add|remove|list|status>",
+        "Expected daemon, review-worker, config validate <path>, review <PR URL>|status|cancel, or repo <add|bind-host|recovery-list|attest-publication|remove|list|status>",
       );
     if (!api) return fail(io, "UNAVAILABLE", "Repository API is not configured", 1);
+    if (command === "bind-host") return await bindRepositoryHost(rest, api, io);
+    if (command === "recovery-list") {
+      const values = parseFlags(rest);
+      for (const key of Object.keys(values)) if (key !== "cursor") throw new CliUsageError(`Unknown option --${key}`);
+      let afterActionId: string | undefined;
+      if (values.cursor !== undefined) {
+        const cursor = values.cursor;
+        if (cursor.length > 4096 || !/^v1\.[A-Za-z0-9_-]+$/.test(cursor))
+          throw new CliUsageError("--cursor must be a valid recovery-list cursor");
+        const encoded = cursor.slice(3);
+        const bytes = Buffer.from(encoded, "base64url");
+        afterActionId = bytes.toString("utf8");
+        if (
+          bytes.toString("base64url") !== encoded ||
+          Buffer.from(afterActionId, "utf8").compare(bytes) !== 0 ||
+          afterActionId.length === 0 ||
+          /[\u0000-\u001f\u007f]/.test(afterActionId)
+        )
+          throw new CliUsageError("--cursor must be a valid recovery-list cursor");
+      }
+      if (!api.listLegacyPublicationPublisherAttestationCandidatesV2)
+        return fail(io, "UNAVAILABLE", "Legacy publisher inspection is not configured", 1);
+      const rows = await api.listLegacyPublicationPublisherAttestationCandidatesV2(101, afterActionId);
+      const candidates = rows.slice(0, 100);
+      const nextCursor =
+        rows.length > 100 ? `v1.${Buffer.from(candidates[99]!.actionId, "utf8").toString("base64url")}` : null;
+      io.writeStdout(json({ candidates, nextCursor }));
+      return 0;
+    }
+    if (command === "attest-publication") return await attestPublication(rest, api, io);
+    if (!("add" in api)) return fail(io, "UNAVAILABLE", "Repository API is not configured", 1);
     if (command === "add") return await addRepository(rest, api, io);
     if (command === "remove") {
       const id = oneArgument(rest, "repo remove requires exactly one repository id");
@@ -110,8 +142,125 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
   } catch (error) {
     if (error instanceof CliUsageError) return fail(io, "USAGE", error.message);
     if (error instanceof ConfigError) return fail(io, "CONFIG_INVALID", error.message);
+    if (error instanceof ControlError) return fail(io, error.code, error.message, 1);
     return fail(io, "FAILED", error instanceof Error ? error.message : String(error), 1);
   }
+}
+
+async function attestPublication(
+  arguments_: readonly string[],
+  api: RepositoryHostBindingCliApi,
+  io: CliIo,
+): Promise<number> {
+  const values = parseFlags(arguments_);
+  const allowed = [
+    "intent-id",
+    "action-id",
+    "identity-digest",
+    "action-key",
+    "body-digest",
+    "target",
+    "protocol",
+    "marker",
+    "post-fenced-at",
+    "publisher-user-id",
+    "publisher-login",
+    "publisher-host",
+    "operator",
+    "reason",
+    "evidence-reference",
+    "receipt-id",
+  ];
+  const optional = ["legacy-receipt-id", "pre-post-receipt-id"];
+  for (const key of Object.keys(values))
+    if (!allowed.includes(key) && !optional.includes(key)) throw new CliUsageError(`Unknown option --${key}`);
+  for (const key of [...allowed, ...optional]) {
+    const value = optional.includes(key) ? values[key] : required(values, key);
+    if (value === undefined) continue;
+    const limit = key === "reason" || key === "evidence-reference" ? 2_000 : key === "publisher-host" ? 255 : 256;
+    if (
+      value.length === 0 ||
+      value.trim() !== value ||
+      value.startsWith("--") ||
+      /[\u0000-\u001f\u007f]/.test(value) ||
+      Buffer.byteLength(value) > limit
+    )
+      throw new CliUsageError(
+        `--${key} must be a non-empty, bounded value without surrounding whitespace or control characters`,
+      );
+  }
+  for (const key of ["identity-digest", "body-digest"])
+    if (!/^[0-9a-f]{64}$/.test(values[key]!)) throw new CliUsageError(`--${key} must be a lowercase SHA-256 digest`);
+  if (values.target !== "formal_review" && values.target !== "pr_comment")
+    throw new CliUsageError("--target must be formal_review or pr_comment");
+  if (values.protocol !== "github_review_v1") throw new CliUsageError("--protocol must be github_review_v1");
+  if (!/^[1-9][0-9]*$/.test(values["publisher-user-id"]!))
+    throw new CliUsageError("--publisher-user-id must be a canonical positive decimal account ID");
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/.test(values["publisher-login"]!))
+    throw new CliUsageError("--publisher-login must be a valid GitHub login");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(values["receipt-id"]!))
+    throw new CliUsageError("--receipt-id must be an audit receipt identifier");
+  if (!api.attestLegacyPublicationPublisherV2)
+    return fail(io, "UNAVAILABLE", "Legacy publisher attestation is not configured", 1);
+  const attestation = await api.attestLegacyPublicationPublisherV2({
+    intentId: values["intent-id"]!,
+    actionId: values["action-id"]!,
+    identityDigest: values["identity-digest"]!,
+    actionKey: values["action-key"]!,
+    bodyDigest: values["body-digest"]!,
+    publicationTarget: values.target,
+    publicationProtocol: values.protocol,
+    marker: values.marker!,
+    postFencedAt: values["post-fenced-at"]!,
+    publisherUserId: values["publisher-user-id"]!,
+    ...(values["legacy-receipt-id"] === undefined ? {} : { legacyReceiptId: values["legacy-receipt-id"] }),
+    ...(values["pre-post-receipt-id"] === undefined ? {} : { prePostReceiptId: values["pre-post-receipt-id"] }),
+    publisherLogin: values["publisher-login"]!,
+    publisherHost: values["publisher-host"]!,
+    operator: values.operator!,
+    reason: values.reason!,
+    evidenceReference: values["evidence-reference"]!,
+    requestReceiptId: values["receipt-id"]!,
+  });
+  io.writeStdout(json({ attestation }));
+  return 0;
+}
+
+async function bindRepositoryHost(
+  arguments_: readonly string[],
+  api: RepositoryHostBindingCliApi,
+  io: CliIo,
+): Promise<number> {
+  const values = parseFlags(arguments_);
+  const allowed = ["id", "provider", "external-id", "host", "operator", "reason", "receipt-id"];
+  for (const key of Object.keys(values)) if (!allowed.includes(key)) throw new CliUsageError(`Unknown option --${key}`);
+  for (const key of allowed) {
+    const value = required(values, key);
+    if (
+      value.trim() !== value ||
+      value.startsWith("--") ||
+      /[\u0000-\u001f\u007f]/.test(value) ||
+      Buffer.byteLength(value) > (key === "reason" ? 2_000 : key === "host" ? 255 : 256)
+    )
+      throw new CliUsageError(
+        `--${key} must be a non-empty, bounded value without surrounding whitespace or control characters`,
+      );
+  }
+  if (values.provider !== "github") throw new CliUsageError("--provider must be github");
+  if (!api.bindLegacyRepositoryHostV1) return fail(io, "UNAVAILABLE", "Legacy host binding is not configured", 1);
+  // Host attestation also unlocks legacy recovery inspection; it does not settle
+  // a publication fence or attest the publisher of an unresolved POST.
+  const binding = await api.bindLegacyRepositoryHostV1({
+    repositoryId: values.id!,
+    expectedIdentity: { id: values.id!, provider: "github", externalId: values["external-id"]! },
+    fromHost: null,
+    toHost: values.host!,
+    operator: values.operator!,
+    reason: values.reason!,
+    requestReceiptId: values["receipt-id"]!,
+  });
+  io.writeStdout(json({ binding }));
+  return 0;
 }
 
 async function addRepository(arguments_: readonly string[], api: RepositoryCliApi, io: CliIo): Promise<number> {
@@ -160,8 +309,14 @@ async function addRepository(arguments_: readonly string[], api: RepositoryCliAp
       values["comment-on-self-review"] !== "false"
     )
       throw new CliUsageError("--comment-on-self-review must be true or false");
-    await api.add(repository);
-    io.writeStdout(json({ added: repository }));
+    const added = await api.add(repository, {
+      ...(values["use-webhook"] === undefined ? {} : { useWebhook: repository.useWebhook }),
+      ...(values["ci-source"] === undefined ? {} : { ciSource: repository.ciSource }),
+      ...(values["comment-on-self-review"] === undefined
+        ? {}
+        : { commentOnSelfReview: repository.commentOnSelfReview }),
+    });
+    io.writeStdout(json({ added: added ?? repository }));
     return 0;
   } catch (error) {
     if (error instanceof ConfigError) throw new CliUsageError(error.message);

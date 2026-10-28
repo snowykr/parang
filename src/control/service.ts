@@ -1,0 +1,345 @@
+import type { RepositoryCliApi } from "../cli/repository-api.js";
+import type { RepositoryConfig } from "../config/types.js";
+import type { DashboardControl, DashboardStatus } from "../http/dashboard.js";
+import { parseGitHubPullRequestUrl } from "../ingress/github.js";
+import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
+import type { JobState } from "../storage/repository-types.js";
+import {
+  ControlError,
+  type ControlOperation,
+  type ControlReviewFilter,
+  type ControlReviewReader,
+  type ControlService,
+  type RepositoryPolicyPatch,
+} from "./protocol.js";
+
+const reviewJobStates = [
+  "QUEUED",
+  "RUNNING",
+  "COMPLETED",
+  "FAILED",
+  "CANCELLED",
+] as const satisfies readonly JobState[];
+type ReviewJobState = (typeof reviewJobStates)[number];
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function exactKeys(
+  value: Readonly<Record<string, unknown>>,
+  allowed: readonly string[],
+  required: readonly string[] = allowed,
+): boolean {
+  const ownKeys = Reflect.ownKeys(value);
+  return (
+    ownKeys.every((key) => typeof key === "string" && allowed.includes(key)) &&
+    required.every((key) => Object.hasOwn(value, key))
+  );
+}
+
+function usage(message: string): never {
+  throw new ControlError("USAGE", message);
+}
+
+function notFound(message: string): never {
+  throw new ControlError("NOT_FOUND", message);
+}
+
+function unavailable(message: string): never {
+  throw new ControlError("UNAVAILABLE", message);
+}
+
+function validText(value: unknown, maximum: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= maximum && value.trim() === value;
+}
+
+function validRepositoryId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value;
+}
+
+function isReviewJobState(value: unknown): value is ReviewJobState {
+  return typeof value === "string" && reviewJobStates.some((state) => state === value);
+}
+
+function isPolicyPatch(value: unknown): value is RepositoryPolicyPatch {
+  if (!isRecord(value)) return false;
+  const allowed = [
+    "enabled",
+    "useWebhook",
+    "requirePassedCi",
+    "requiredCiChecks",
+    "commentOnSelfReview",
+    "ciSource",
+  ] as const;
+  if (!exactKeys(value, allowed, []) || Object.keys(value).length === 0) return false;
+  for (const key of ["enabled", "useWebhook", "requirePassedCi", "commentOnSelfReview"] as const) {
+    if (Object.hasOwn(value, key) && typeof value[key] !== "boolean") return false;
+  }
+  if (Object.hasOwn(value, "requiredCiChecks")) {
+    const checks = value.requiredCiChecks;
+    if (
+      !Array.isArray(checks) ||
+      !checks.every((check) => validText(check, 256)) ||
+      new Set(checks).size !== checks.length
+    )
+      return false;
+  }
+  if (
+    Object.hasOwn(value, "ciSource") &&
+    value.ciSource !== "rest_check_runs" &&
+    value.ciSource !== "graphql_status_check_rollup"
+  )
+    return false;
+  return true;
+}
+
+async function repositories(lifecycle: RepositoryCliApi): Promise<readonly RepositoryConfig[]> {
+  return await lifecycle.list();
+}
+
+function safeControlStatus(status: DashboardStatus): DashboardStatus {
+  return {
+    ...status,
+    cards: status.cards.map((card) => {
+      if (card.kind === "QUEUED") {
+        const { error: _error, ...safeCard } = card;
+        return safeCard;
+      }
+      if (card.kind === "INACTIVE") {
+        const { error: _error, ...safeCard } = card;
+        return { ...safeCard, reason: card.tag };
+      }
+      return card;
+    }),
+    jobs: status.jobs.map((job) => {
+      const { error: _error, completionCode, ...safeJob } = job;
+      return {
+        ...safeJob,
+        ...(completionCode === undefined || !isSafeControlCompletionCode(completionCode) ? {} : { completionCode }),
+      };
+    }),
+  };
+}
+
+function inputRecord(input: unknown): Readonly<Record<string, unknown>> {
+  if (!isRecord(input)) usage("Input must be an object");
+  return input;
+}
+
+async function executeOperation(
+  controls: DashboardControl,
+  lifecycle: RepositoryCliApi,
+  reviews: ControlReviewReader,
+  operation: ControlOperation,
+  rawInput: Readonly<Record<string, unknown>>,
+): Promise<unknown> {
+  const input = inputRecord(rawInput);
+  switch (operation) {
+    case "status": {
+      if (!exactKeys(input, [])) usage("status does not accept arguments");
+      return safeControlStatus(controls.status());
+    }
+    case "review.request": {
+      if (!exactKeys(input, ["url"]) || !validText(input.url, 2_048)) usage("url must be a pull request URL");
+      let target: ReturnType<typeof parseGitHubPullRequestUrl>;
+      try {
+        target = parseGitHubPullRequestUrl(input.url);
+      } catch {
+        usage("url must be an HTTPS GitHub pull request URL");
+      }
+      if (controls.submitReview === undefined) unavailable("Review submission is unavailable");
+      let result: Awaited<ReturnType<NonNullable<DashboardControl["submitReview"]>>>;
+      try {
+        result = await controls.submitReview(input.url);
+      } catch (error) {
+        if (error instanceof TypeError) usage("url must identify a pull request in an enabled repository");
+        throw error;
+      }
+      if (result.pullRequestNumber !== target.pullRequestNumber)
+        unavailable("Review admission returned a mismatched pull-request identity");
+      if (result.repositoryHost !== target.host)
+        unavailable("Review admission returned a mismatched GitHub host identity");
+      const outcome = result.status;
+      const repository = (await repositories(lifecycle)).find((candidate) => candidate.id === result.repositoryId);
+      if (
+        repository !== undefined &&
+        (repository.provider !== "github" ||
+          repository.enabled === false ||
+          repository.owner.toLowerCase() !== target.owner.toLowerCase() ||
+          repository.name.toLowerCase() !== target.name.toLowerCase())
+      )
+        unavailable("Review admission repository is no longer enabled for the requested GitHub host");
+      const jobs =
+        repository === undefined
+          ? []
+          : reviews.list({ repositoryId: repository.id, pullRequestNumber: target.pullRequestNumber }).filter((job) => {
+              try {
+                const returnedTarget = parseGitHubPullRequestUrl(job.pullRequestUrl);
+                return (
+                  returnedTarget.host.toLowerCase() === target.host.toLowerCase() &&
+                  returnedTarget.owner.toLowerCase() === target.owner.toLowerCase() &&
+                  returnedTarget.name.toLowerCase() === target.name.toLowerCase() &&
+                  returnedTarget.pullRequestNumber === target.pullRequestNumber
+                );
+              } catch {
+                return false;
+              }
+            });
+      return { outcome, jobs };
+    }
+    case "review.list": {
+      const allowed = ["repositoryId", "state", "limit", "offset"] as const;
+      if (!exactKeys(input, allowed, [])) usage("review.list accepts only supported filters");
+      const repositoryId = input.repositoryId;
+      const state = input.state;
+      const limit = input.limit;
+      const offset = input.offset;
+      if (Object.hasOwn(input, "repositoryId") && !validRepositoryId(repositoryId)) usage("repositoryId is invalid");
+      if (Object.hasOwn(input, "state") && !isReviewJobState(state)) usage("state is invalid");
+      if (
+        Object.hasOwn(input, "limit") &&
+        (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 500)
+      )
+        usage("limit must be an integer between 1 and 500");
+      if (Object.hasOwn(input, "offset") && (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0))
+        usage("offset must be a nonnegative safe integer");
+      const filter: ControlReviewFilter = {
+        ...(Object.hasOwn(input, "repositoryId") ? { repositoryId: repositoryId as string } : {}),
+        ...(Object.hasOwn(input, "state") ? { state: state as JobState } : {}),
+        ...(Object.hasOwn(input, "limit") ? { limit: limit as number } : {}),
+        ...(Object.hasOwn(input, "offset") ? { offset: offset as number } : {}),
+      };
+      return reviews.list(filter);
+    }
+    case "review.show": {
+      if (!exactKeys(input, ["jobId"]) || !validText(input.jobId, 256)) usage("jobId is required");
+      const job = reviews.get(input.jobId);
+      if (job === undefined) notFound(`Review job ${input.jobId} was not found`);
+      return job;
+    }
+    case "review.cancel": {
+      const jobId = input.jobId;
+      if (!validText(jobId, 256)) usage("jobId is required");
+      if (Object.hasOwn(input, "attempt")) {
+        if (
+          !exactKeys(input, ["jobId", "attempt"]) ||
+          typeof input.attempt !== "number" ||
+          !Number.isSafeInteger(input.attempt) ||
+          input.attempt < 1
+        )
+          usage("jobId and a positive integer attempt are required");
+        const outcome = await controls.cancel(jobId, input.attempt);
+        if (outcome === "not_found") notFound(`Review job ${jobId} was not found`);
+        if (outcome === "terminal")
+          throw new ControlError(
+            "CONFLICT",
+            "Cancellation identity is stale or the job is terminal; refresh review show",
+          );
+        return { status: outcome, jobId };
+      }
+      if (
+        !exactKeys(input, ["jobId", "queuedAt", "afterAttempt"]) ||
+        !validText(input.queuedAt, 64) ||
+        typeof input.afterAttempt !== "number" ||
+        !Number.isSafeInteger(input.afterAttempt) ||
+        input.afterAttempt < 0
+      )
+        usage("jobId, queuedAt and a nonnegative integer afterAttempt are required");
+      if (controls.cancelQueued === undefined) unavailable("Queued review cancellation is unavailable");
+      const outcome = await controls.cancelQueued(jobId, input.queuedAt, input.afterAttempt);
+      if (outcome === "not_found") notFound(`Review job ${jobId} was not found`);
+      if (outcome === "terminal")
+        throw new ControlError(
+          "CONFLICT",
+          "Cancellation identity is stale or the job is terminal; refresh review show",
+        );
+      return { status: outcome, jobId };
+    }
+    case "review.retry": {
+      if (!exactKeys(input, ["jobId"]) || !validText(input.jobId, 256)) usage("jobId is required");
+      if (reviews.get(input.jobId) === undefined) notFound(`Review job ${input.jobId} was not found`);
+      if (controls.retry === undefined) unavailable("Review retry is unavailable");
+      const outcome = await controls.retry(input.jobId);
+      if (outcome === "not_found") notFound(`Review job ${input.jobId} was not found`);
+      return { outcome };
+    }
+    case "repo.list": {
+      if (!exactKeys(input, [])) usage("repo.list does not accept arguments");
+      return repositories(lifecycle);
+    }
+    case "repo.show": {
+      if (!exactKeys(input, ["id"]) || !validRepositoryId(input.id)) usage("id is invalid");
+      const repository = (await repositories(lifecycle)).find((candidate) => candidate.id === input.id);
+      if (repository === undefined) notFound(`Repository ${input.id} was not found`);
+      return {
+        ...repository,
+        ...(controls.repositories === undefined ? {} : { runtime: await controls.repositories.status(input.id) }),
+      };
+    }
+    case "repo.add": {
+      if (
+        !exactKeys(input, ["slug", "id", "defaultBranch"], ["slug"]) ||
+        !validText(input.slug, 142) ||
+        !/^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/.test(input.slug)
+      )
+        usage("slug must be an owner/repository pair");
+      const id: unknown = Object.hasOwn(input, "id") ? input.id : undefined;
+      const defaultBranch: unknown = Object.hasOwn(input, "defaultBranch") ? input.defaultBranch : undefined;
+      if (Object.hasOwn(input, "id") && !validRepositoryId(id)) usage("id is invalid");
+      if (
+        Object.hasOwn(input, "defaultBranch") &&
+        (!validText(defaultBranch, 256) || /[\u0000-\u001f\u007f]/.test(defaultBranch))
+      )
+        usage("defaultBranch is invalid");
+      if (lifecycle.addFromSlug === undefined) unavailable("Repository onboarding is unavailable");
+      return await lifecycle.addFromSlug(
+        input.slug,
+        typeof id === "string" ? id : undefined,
+        typeof defaultBranch === "string" ? defaultBranch : undefined,
+      );
+    }
+    case "repo.update": {
+      if (!exactKeys(input, ["id", "patch"]) || !validRepositoryId(input.id) || !isPolicyPatch(input.patch))
+        usage("id and a valid repository policy patch are required");
+      if (!(await repositories(lifecycle)).some((repository) => repository.id === input.id))
+        notFound(`Repository ${input.id} was not found`);
+      if (lifecycle.update === undefined) unavailable("Repository policy updates are unavailable");
+      return await lifecycle.update(input.id, input.patch);
+    }
+    case "repo.remove": {
+      if (!exactKeys(input, ["id"]) || !validRepositoryId(input.id)) usage("id is invalid");
+      if (!(await lifecycle.remove(input.id))) notFound(`Repository ${input.id} was not found`);
+      return { status: "disabled", id: input.id };
+    }
+    case "runtime.concurrency.get": {
+      if (!exactKeys(input, [])) usage("runtime.concurrency.get does not accept arguments");
+      return controls.concurrency();
+    }
+    case "runtime.concurrency.set": {
+      if (
+        !exactKeys(input, ["value"]) ||
+        typeof input.value !== "number" ||
+        !Number.isSafeInteger(input.value) ||
+        input.value < 0 ||
+        input.value > 32
+      )
+        usage("value must be an integer between 0 and 32");
+      return controls.setConcurrency(input.value);
+    }
+    default:
+      usage("Unknown control operation");
+  }
+}
+
+export function createControlService(
+  controls: DashboardControl,
+  lifecycle: RepositoryCliApi,
+  reviews: ControlReviewReader,
+): ControlService {
+  return {
+    async execute(operation, input) {
+      return await executeOperation(controls, lifecycle, reviews, operation, input);
+    },
+  };
+}

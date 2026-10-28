@@ -90,11 +90,12 @@ export function manualGitHubReviewIntent(
   const validActor = nonEmpty(actor);
   if (!validActor) throw new TypeError("Manual review actor is required");
   const repositories = resolveGitHubRepositoryTargets(targets);
+  const externalId = `${parsed.owner}/${parsed.name}`.toLowerCase();
   const target = repositories.find(
     (candidate) =>
       candidate.enabled !== false &&
-      candidate.externalId === `${parsed.owner}/${parsed.name}` &&
-      (candidate.githubHost === undefined || candidate.githubHost === parsed.host),
+      candidate.externalId.toLowerCase() === externalId &&
+      candidate.githubHost === parsed.host,
   );
   if (!target) throw new TypeError("Pull request URL does not identify an enabled configured repository");
   const effectivePreset = presetId ?? target.reviewConfigId;
@@ -163,8 +164,7 @@ export function githubWebhookReviewIntent(
   );
   if (!target) return undefined;
   const parsed = parseGitHubPullRequestUrl(url);
-  if (parsed.pullRequestNumber !== number || (target.githubHost !== undefined && parsed.host !== target.githubHost))
-    return undefined;
+  if (parsed.pullRequestNumber !== number || parsed.host !== target.githubHost) return undefined;
   return {
     source: "github_webhook",
     dedupeKey: webhook.deliveryId,

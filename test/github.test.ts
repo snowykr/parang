@@ -1,12 +1,72 @@
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
+import { parseGitHubUserJson } from "../src/github-user/gh-gateway-json.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRequest } from "../src/github-user/types.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
 import { resolveReviewRequestAuthority } from "../src/runtime/production.js";
 
 const HEAD_SHA = "a".repeat(40);
+
+test("GitHub account IDs retain adjacent unsafe integers without changing review IDs", async () => {
+  expect(
+    parseGitHubUserJson(
+      '[[{"id":555,"user":{"id":9007199254740992,"login":"owner"}},{"id":556,"user":{"login":"owner","id":9007199254740993}}]]',
+    ),
+  ).toEqual([
+    [
+      { id: 555, user: { id: "9007199254740992", login: "owner" } },
+      { id: 556, user: { login: "owner", id: "9007199254740993" } },
+    ],
+  ]);
+  for (const id of ["9007199254740992", "9007199254740993"]) {
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout: `{"id":${id},"login":"Owner"}`,
+      stderr: "",
+    }));
+    await expect(gateway.verifyUser("owner")).resolves.toEqual({ id, login: "Owner" });
+    await expect(gateway.verifyUser("different-user")).rejects.toThrow("different login");
+  }
+});
+
+test("GitHub account IDs require canonical positive decimal numeric source tokens", async () => {
+  for (const token of [
+    '"123"',
+    '"9007199254740993"',
+    "null",
+    "true",
+    "{}",
+    "[]",
+    "0",
+    "-0",
+    "-1",
+    "1.5",
+    "1.0",
+    "1e3",
+    "1e309",
+    "01",
+  ]) {
+    const stdout = `{"login":"owner","id":${token}}`;
+    expect(() => parseGitHubUserJson(stdout)).toThrow();
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout,
+      stderr: "",
+    }));
+    await expect(gateway.verifyUser()).rejects.toThrow();
+  }
+  for (const stdout of ['{"login":"owner"}', '{"id":123}', '{"id":123,"login":""}']) {
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout,
+      stderr: "",
+    }));
+    await expect(gateway.verifyUser()).rejects.toThrow();
+  }
+  expect(parseGitHubUserJson('{"id":555,"node_id":"unrelated"}')).toEqual({ id: 555, node_id: "unrelated" });
+});
 
 function rollupResponse(
   contexts: readonly Record<string, unknown>[] | null,
@@ -56,6 +116,19 @@ function pullRequestResponse(overrides: Readonly<Record<string, unknown>> = {}):
     ...overrides,
   });
 }
+
+test("GitHub gateway forwards request bodies through stdin without placing them in argv", async () => {
+  let request: CommandRequest | undefined;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    request = input;
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+  const body = JSON.stringify({ body: "cross-review canary", event: "APPROVE" });
+  await gateway.run(["api", "repos/acme/widget/pulls/7/reviews", "--method", "POST", "--input", "-"], body);
+  expect(request?.args).toEqual(["api", "repos/acme/widget/pulls/7/reviews", "--method", "POST", "--input", "-"]);
+  expect(request?.args.join(" ")).not.toContain("cross-review canary");
+  expect(request?.stdin).toBe(body);
+});
 
 test("routine pull request checks use bounded REST check-runs pagination", async () => {
   const calls: string[][] = [];
@@ -880,10 +953,14 @@ test("exact-head authority accepts a direct assignment when GitHub omits its tim
       ...base,
       reviews: [{ id: 10, state: "APPROVED", commitId: head, login: "snowykr", submittedAt: "2026-08-24T22:00:00Z" }],
     }),
-  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "1970-01-01T00:00:00.05354606779474172477Z",
+    reason: "current_head_review_unmatched",
+  });
 });
 
-test("exact-head authority suppresses an effective review, reopens after a newer request, and honors latest dismissal", () => {
+test("exact-head authority preserves request epochs across later reviews and honors latest dismissal", () => {
   const head = "b".repeat(40);
   const base = {
     repositoryIdentity: "acme/widget",
@@ -899,14 +976,22 @@ test("exact-head authority suppresses an effective review, reopens after a newer
       requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
       reviews: [review],
     }),
-  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "2026-08-24T21:00:00Z",
+    reason: "current_head_review_unmatched",
+  });
   expect(
     resolveReviewRequestAuthority({
       ...base,
       requests: [{ login: "snowykr", requestedAt: "2026-08-24T23:00:00Z" }],
       reviews: [review],
     }),
-  ).toEqual({ kind: "requested", requestEpoch: "2026-08-24T23:00:00Z", reason: "requested_after_current_head_review" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "2026-08-24T23:00:00Z",
+    reason: "current_head_review_unmatched",
+  });
   expect(
     resolveReviewRequestAuthority({
       ...base,
@@ -920,7 +1005,11 @@ test("exact-head authority suppresses an effective review, reopens after a newer
       requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
       reviews: [review, { ...review, id: 11, state: "DISMISSED", submittedAt: "invalid" }],
     }),
-  ).toEqual({ kind: "not_requested", reason: "invalid_timestamp" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "2026-08-24T21:00:00Z",
+    reason: "current_head_review_dismissed",
+  });
 });
 
 test("exact-head authority requires direct viewer assignment", () => {
@@ -1037,7 +1126,7 @@ test("review request history limit counts authority events rather than unrelated
 test("preflight accepts ruleset-only required checks when classic protection is absent", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
     const endpoint = request.args[1];
-    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "owner" }), stderr: "" };
     if (endpoint === "repos/acme/widget")
       return {
         exitCode: 0,
@@ -1071,7 +1160,7 @@ test("preflight accepts ruleset-only required checks when classic protection is 
 test("preflight permits no merge method only for review-only repositories", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
     const endpoint = request.args[1];
-    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "owner" }), stderr: "" };
     if (endpoint === "repos/acme/widget")
       return {
         exitCode: 0,

@@ -80,7 +80,7 @@ test("an incomplete v2 identity fails closed before GitHub mutation", async () =
     appendAudit: () => repositoryCalls.push("audit"),
   } as unknown as Repositories;
   const gateway: GhGateway = {
-    verifyUser: async () => ({ login: "owner" }),
+    verifyUser: async () => ({ id: "123", login: "owner" }),
     getPullRequest: async () => {
       throw new Error("must not read PR");
     },
@@ -118,7 +118,7 @@ test("publication rejects a missing v2 target verifier before any currentness re
     markActionAmbiguous: () => calls.push("ambiguous"),
   } as unknown as Repositories;
   const gateway: GhGateway = {
-    verifyUser: async () => ({ login: "owner" }),
+    verifyUser: async () => ({ id: "123", login: "owner" }),
     getPullRequest: async () => {
       throw new Error("must not read PR");
     },

@@ -164,7 +164,7 @@ export type ReviewRequestAuthorityDecision =
         | "no_current_head_review"
         | "assigned_without_request_event"
         | "current_head_review_dismissed"
-        | "requested_after_current_head_review";
+        | "current_head_review_unmatched";
     }>
   | Readonly<{
       kind: "not_requested";
@@ -195,41 +195,33 @@ export function resolveReviewRequestAuthority(
   );
   if (assigned === undefined) return { kind: "not_requested", reason: "viewer_not_assigned" };
   const viewerRequests = input.requests.filter((request) => request.login.toLowerCase() === viewer);
-  if (viewerRequests.length === 0) {
-    const currentHeadReviewExists = effectiveReviews.some(
-      (review) =>
-        review.login.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
-    );
-    return currentHeadReviewExists
-      ? { kind: "not_requested", reason: "current_head_review_effective" }
-      : {
-          kind: "requested",
-          requestEpoch: `1970-01-01T00:00:00.${BigInt(
-            `0x${sha256Hex(canonicalizeJson({ schemaVersion: 1, repositoryIdentity: input.repositoryIdentity.toLowerCase(), pullRequestNumber: input.pullRequestNumber, headSha: input.headSha.toLowerCase(), reviewerLogin: viewer })).slice(0, 16)}`,
-          )
-            .toString()
-            .padStart(20, "0")}Z`,
-          reason: "assigned_without_request_event",
-        };
-  }
   if (viewerRequests.some((request) => !Number.isFinite(Date.parse(request.requestedAt))))
     return { kind: "not_requested", reason: "invalid_timestamp" };
-  const latestRequest = viewerRequests.reduce((latest, request) =>
-    Date.parse(request.requestedAt) > Date.parse(latest.requestedAt) ? request : latest,
-  );
+  const requestEpoch =
+    viewerRequests.length === 0
+      ? `1970-01-01T00:00:00.${BigInt(
+          `0x${sha256Hex(canonicalizeJson({ schemaVersion: 1, repositoryIdentity: input.repositoryIdentity.toLowerCase(), pullRequestNumber: input.pullRequestNumber, headSha: input.headSha.toLowerCase(), reviewerLogin: viewer })).slice(0, 16)}`,
+        )
+          .toString()
+          .padStart(20, "0")}Z`
+      : viewerRequests.reduce((latest, request) =>
+          Date.parse(request.requestedAt) > Date.parse(latest.requestedAt) ? request : latest,
+        ).requestedAt;
   const currentHeadReviews = effectiveReviews.filter(
     (review) => review.login.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
   );
   if (currentHeadReviews.length === 0)
-    return { kind: "requested", requestEpoch: latestRequest.requestedAt, reason: "no_current_head_review" };
+    return {
+      kind: "requested",
+      requestEpoch,
+      reason: viewerRequests.length === 0 ? "assigned_without_request_event" : "no_current_head_review",
+    };
   const latestReview = currentHeadReviews.reduce((latest, review) => (review.id > latest.id ? review : latest));
-  const reviewTime = Date.parse(latestReview.submittedAt);
-  if (!Number.isFinite(reviewTime)) return { kind: "not_requested", reason: "invalid_timestamp" };
   if (latestReview.state.toUpperCase() === "DISMISSED")
-    return { kind: "requested", requestEpoch: latestRequest.requestedAt, reason: "current_head_review_dismissed" };
-  return Date.parse(latestRequest.requestedAt) > reviewTime
-    ? { kind: "requested", requestEpoch: latestRequest.requestedAt, reason: "requested_after_current_head_review" }
-    : { kind: "not_requested", reason: "current_head_review_effective" };
+    return { kind: "requested", requestEpoch, reason: "current_head_review_dismissed" };
+  // Remote submission time cannot prove which sealed request epoch a review
+  // answered. Exact local publication evidence is checked by the worker gate.
+  return { kind: "requested", requestEpoch, reason: "current_head_review_unmatched" };
 }
 
 export function reviewRequestEpochsConverge(
@@ -337,7 +329,7 @@ async function createProductionRoleRuntime(
   };
   const startupGate = gateway.rateLimitGate ?? new RateLimitGate();
   const identityHost = host ?? "github.com";
-  let viewer: { readonly login: string };
+  let viewer: { readonly id?: string; readonly login: string };
   try {
     viewer = await gateway.verifyUser(credential.login);
     options.repositories.recordGitHubIdentity(identityHost, viewer.login);
@@ -368,6 +360,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     requestedList: readonly OpenPullRequest[],
     headSha?: string,
+    authenticatedLogin = viewer.login,
   ): Promise<ReviewRequestAuthorityDecision> => {
     if (!gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests)
       throw new Error("Authenticated GitHub review-request evidence is unavailable");
@@ -384,7 +377,7 @@ async function createProductionRoleRuntime(
     ]);
     const decision = resolveReviewRequestAuthority({
       repositoryIdentity: `${repository.owner}/${repository.name}`,
-      viewerLogin: viewer.login,
+      viewerLogin: authenticatedLogin,
       pullRequestNumber,
       headSha: headSha ?? requested.headSha,
       requestedPullRequests: requestedList,
@@ -415,6 +408,7 @@ async function createProductionRoleRuntime(
     repository: Pick<RepositoryConfig, "owner" | "name">,
     pullRequestNumber: number,
     headSha?: string,
+    authenticatedLogin = viewer.login,
   ): Promise<ReviewRequestAuthorityDecision> => {
     if (!gateway.listReviewRequestedPullRequests)
       throw new Error("Authenticated GitHub review-request discovery is unavailable");
@@ -422,7 +416,7 @@ async function createProductionRoleRuntime(
       owner: repository.owner,
       repo: repository.name,
     });
-    return reviewRequestDecision(repository, pullRequestNumber, requestedList, headSha);
+    return reviewRequestDecision(repository, pullRequestNumber, requestedList, headSha, authenticatedLogin);
   };
   const durableRequestEpoch = (
     repositoryId: string,
@@ -443,8 +437,9 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     expectedRequestEpoch?: string,
+    authenticatedLogin = viewer.login,
   ): Promise<boolean> => {
-    const live = await freshReviewRequestAuthority(repository, pullRequestNumber, headSha);
+    const live = await freshReviewRequestAuthority(repository, pullRequestNumber, headSha, authenticatedLogin);
     if (live.kind !== "requested") {
       options.repositories.appendAudit(
         repository.id,
@@ -474,8 +469,22 @@ async function createProductionRoleRuntime(
           expectedRequestEpoch: expectedRequestEpoch ?? null,
         },
       );
+      return false;
     }
-    return current;
+    const completedRequestEpoch = expectedRequestEpoch ?? live.requestEpoch;
+    if (
+      options.repositories.hasEffectiveFormalReview(repository.id, pullRequestNumber, headSha, completedRequestEpoch)
+    ) {
+      options.metrics?.reviewRequestAuthority("current_head_review_effective");
+      options.repositories.appendAudit(
+        repository.id,
+        "review.request.live_rejected",
+        `${pullRequestNumber}:${headSha}`,
+        { reason: "current_head_review_effective", requestEpoch: completedRequestEpoch },
+      );
+      return false;
+    }
+    return true;
   };
   const discoverCompletedReviews = async (
     repository: RepositoryConfig,
@@ -904,6 +913,14 @@ async function createProductionRoleRuntime(
       };
       if (!repository || repository.reviewConfigId !== job.reviewConfigId)
         return detailFailure("review_config_changed", "Review configuration is no longer current.", "stale_policy");
+      const executionHost = githubHost(executionConfig.providers.github?.apiUrl) ?? "github.com";
+      const gatewayHost = host ?? "github.com";
+      if (repository.githubHost !== executionHost || repository.githubHost !== gatewayHost)
+        return detailFailure(
+          "review_config_changed",
+          "Durable repository host does not match the configured GitHub host.",
+          "stale_policy",
+        );
       if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
         return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
       const pr = await gateway.getPullRequest({
@@ -1287,6 +1304,9 @@ async function createProductionRoleRuntime(
               if (jobSignal?.aborted) throw jobSignal.reason;
               if (first.kind === "closed")
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+              const afterTimeout = await gateway.getPullRequest(reviewRef).catch(() => undefined);
+              if (afterTimeout !== undefined && afterTimeout.state !== "OPEN")
+                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
               const detail = {
                 phase: "controller",
                 code: "review_session_stale",
@@ -1392,21 +1412,18 @@ async function createProductionRoleRuntime(
             const authenticated = await gateway.verifyUser(credential.login);
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
-            const configured = liveConfig.repositories.find(
-              (candidate) => candidate.id === repository.id && candidate.enabled,
-            );
             const liveRepository = options.repositories.getEnabledRepository(repository.id);
+            const liveHost = githubHost(liveConfig.providers.github?.apiUrl) ?? "github.com";
             const reject = (code: NonNullable<typeof disposition>): false => {
               disposition = code;
               return false;
             };
-            if (authenticated.login.toLowerCase() !== viewer.login.toLowerCase()) return reject("request_not_active");
+            if (viewer.id === undefined || authenticated.id !== viewer.id) return reject("request_not_active");
             if (
-              !configured ||
               !liveRepository ||
+              liveHost !== identityHost ||
+              liveRepository.githubHost !== liveHost ||
               liveRepository.reviewConfigId !== job.reviewConfigId ||
-              policyReviewConfigId(configured, liveConfig.providers) !==
-                policyReviewConfigId(repository, options.config.providers) ||
               policyReviewConfigId(liveRepository, liveConfig.providers) !==
                 policyReviewConfigId(repository, options.config.providers)
             )
@@ -1455,11 +1472,7 @@ async function createProductionRoleRuntime(
                   )
                 ? undefined
                 : "not_requested";
-            if (
-              currentSelf &&
-              (liveRepository.commentOnSelfReview === false || configured.commentOnSelfReview === false)
-            )
-              return reject("self_review_unpublishable");
+            if (currentSelf && liveRepository.commentOnSelfReview === false) return reject("self_review_unpublishable");
             if (
               currentReason !== commentReason ||
               latest.pullRequest.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase()
@@ -1472,6 +1485,7 @@ async function createProductionRoleRuntime(
                 job.pullRequestNumber,
                 job.headSha,
                 job.requestEpoch,
+                authenticated.login,
               ))
             )
               return reject("request_not_active");
@@ -1491,16 +1505,10 @@ async function createProductionRoleRuntime(
               return reject("ci_not_authorized");
             const finalConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
-            const finalConfigured = finalConfig.repositories.find(
-              (candidate) => candidate.id === repository.id && candidate.enabled,
-            );
             const finalRepository = options.repositories.getEnabledRepository(repository.id);
             if (
-              !finalConfigured ||
               !finalRepository ||
               finalRepository.reviewConfigId !== job.reviewConfigId ||
-              policyReviewConfigId(finalConfigured, finalConfig.providers) !==
-                policyReviewConfigId(repository, options.config.providers) ||
               policyReviewConfigId(finalRepository, finalConfig.providers) !==
                 policyReviewConfigId(repository, options.config.providers)
             )
@@ -1516,6 +1524,10 @@ async function createProductionRoleRuntime(
           const outcome = await publishReview(verdict, {
             repositories: options.repositories,
             gateway: publicationGateway,
+            ...(viewer.id === undefined ? {} : { publisherUserId: viewer.id }),
+            publisherLogin: viewer.login,
+            ...(credential.login === undefined ? {} : { publisherLoginPin: credential.login }),
+            publisherHost: host ?? "github.com",
             pr: { ...reviewRef, headSha: job.headSha },
             body,
             ...identity,
@@ -1739,6 +1751,38 @@ async function createProductionRoleRuntime(
         const reviewAborter = new AbortController();
         activeJobAborters.set(job.id, reviewAborter);
         try {
+          if (viewer.id === undefined) {
+            const detail = {
+              phase: "controller",
+              code: "github_identity_unavailable",
+              reason: "A fresh authenticated GitHub account ID is required after rate-limited startup.",
+            } as const;
+            const deferred = () => {
+              const retryAt = startupGate.blockedUntil() ?? Date.now() + 60_000;
+              return {
+                detail,
+                completion: executionCompletion(
+                  job,
+                  "runtime_failure",
+                  detail.code,
+                  detail,
+                  "defer",
+                  "controller",
+                  new Date(retryAt).toISOString(),
+                ),
+              };
+            };
+            if (startupGate.isBlocked()) return deferred();
+            try {
+              viewer = await gateway.verifyUser(credential.login);
+              options.repositories.recordGitHubIdentity(identityHost, viewer.login);
+            } catch (error) {
+              const classified = classifyGhError(error);
+              if (!classified) throw error;
+              if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, classified.retryAtMs);
+              return deferred();
+            }
+          }
           return await executeGjcReview(job);
         } finally {
           activeJobAborters.delete(job.id);
@@ -1756,22 +1800,31 @@ async function createProductionRoleRuntime(
       if (startupGate.isBlocked()) return;
       let failure: unknown;
       for (const work of options.repositories.claimPublicationReconciliationWork(20)) {
+        const expectedHost = host ?? "github.com";
+        const repository = options.repositories.getEnabledRepository(work.repositoryId);
+        if (repository === undefined) {
+          options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
+          continue;
+        }
+        if (
+          work.publisherUserId === undefined ||
+          work.publisherHost === undefined ||
+          work.publisherHost !== expectedHost ||
+          repository.githubHost !== expectedHost
+        ) {
+          options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
+          failure ??= new Error(
+            "Publication recovery publisher host or identity does not match its durable provenance",
+          );
+          continue;
+        }
         if (work.publicationProtocol !== "github_review_v1") {
           options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
           failure ??= new Error("Retained publication endpoint protocol cannot be proven; operator recovery required");
           continue;
         }
-        const repository = options.repositories.getEnabledRepository(work.repositoryId);
-        const configured = options.config.repositories.find((candidate) => candidate.id === work.repositoryId);
         // Disabled or removed authority cannot authorize even a recovery read.
-        if (
-          startupGate.isBlocked() ||
-          !repository ||
-          !configured?.enabled ||
-          repository.provider !== "github" ||
-          configured.owner !== repository.owner ||
-          configured.name !== repository.name
-        ) {
+        if (startupGate.isBlocked() || repository.provider !== "github") {
           options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
           continue;
         }
@@ -1781,6 +1834,7 @@ async function createProductionRoleRuntime(
           work.verdict,
           { owner: repository.owner, repo: repository.name, number: work.pullRequestNumber, headSha: work.headSha },
           work.body,
+          work.publisherUserId,
         );
         options.repositories.applyPublicationReconciliationObservation({
           ...work,
@@ -1803,6 +1857,11 @@ async function createProductionRoleRuntime(
     async resolvePullRequest(repository, pullRequestNumber) {
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
+      const durableRepository = options.repositories
+        .listRepositories()
+        .find((candidate) => candidate.id === repository.id);
+      if (durableRepository?.githubHost !== (host ?? "github.com"))
+        throw new Error(`Repository ${repository.id} has no matching durable GitHub host identity`);
       const initial = await gateway.getPullRequest({
         owner: repository.owner,
         repo: repository.name,

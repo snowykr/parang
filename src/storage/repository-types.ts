@@ -1,6 +1,26 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 
 export type Provider = "github";
+export interface LegacyRepositoryHostBindingRequestV1 {
+  readonly repositoryId: string;
+  readonly expectedIdentity: {
+    readonly id: string;
+    readonly provider: Provider;
+    readonly externalId: string;
+  };
+  readonly fromHost: null;
+  readonly toHost: string;
+  /** Operator identity attesting that the legacy repository belongs to this host. */
+  readonly operator: string;
+  readonly reason: string;
+  readonly requestReceiptId: string;
+}
+
+export interface LegacyRepositoryHostBindingV1 extends LegacyRepositoryHostBindingRequestV1 {
+  readonly schemaVersion: 1;
+  readonly createdAt: string;
+}
+
 export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
 export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
@@ -206,6 +226,9 @@ export interface PublicationStoreV2 {
   materializePublicationIntentV2(
     input: PublicationIntentV2Identity & {
       readonly body: string;
+      readonly publisherLogin?: string;
+      readonly publisherHost: string;
+      readonly publisherUserId: string;
       readonly sourceTreeId?: string;
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
@@ -233,6 +256,8 @@ export interface PublicationStoreV2 {
     readonly bodyDigest: string;
     readonly claimToken: string;
     readonly target: PublicationTarget;
+    readonly publisherUserId: string;
+    readonly publisherHost: string;
   }): boolean;
   deferPublicationReservationV2(
     intentId: string,
@@ -326,6 +351,70 @@ export function assertPublicationPayloadV2(
     throw new TypeError("publication v2 body must contain exactly its marker");
 }
 
+/** Redacted local inspection only; this is not a claim or permission to publish. */
+export interface LegacyPublicationPublisherAttestationCandidateV1 {
+  readonly intentId: string;
+  readonly actionId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly verdict: "APPROVED" | "CHANGES_REQUESTED";
+  readonly identityDigest: string;
+  readonly actionKey: string;
+  readonly bodyDigest: string;
+  readonly publicationTarget: PublicationTarget;
+  readonly publicationProtocol: "github_review_v1";
+  readonly repositoryHost: string;
+  readonly publisherLogin: string | null;
+  readonly publisherHost: string | null;
+  readonly actionState: "POST_FENCED" | "AMBIGUOUS" | "RECONCILING";
+  readonly publisherAttestationReceiptId: string | null;
+}
+
+export interface LegacyPublicationPublisherAttestationRequestV1 {
+  readonly intentId: string;
+  readonly actionId: string;
+  readonly identityDigest: string;
+  readonly actionKey: string;
+  readonly bodyDigest: string;
+  readonly publicationTarget: PublicationTarget;
+  readonly publicationProtocol: "github_review_v1";
+  readonly publisherLogin: string;
+  readonly publisherHost: string;
+  readonly operator: string;
+  readonly reason: string;
+  readonly evidenceReference: string;
+  readonly requestReceiptId: string;
+}
+
+export interface LegacyPublicationPublisherAttestationV1 extends LegacyPublicationPublisherAttestationRequestV1 {
+  readonly repositoryId: string;
+  readonly marker: string;
+  readonly createdAt: string;
+}
+
+export interface LegacyPublicationPublisherAttestationCandidateV2
+  extends Omit<LegacyPublicationPublisherAttestationCandidateV1, "publisherAttestationReceiptId"> {
+  readonly marker: string;
+  readonly postFencedAt: string;
+  readonly legacyReceiptId: string | null;
+  readonly prePostReceiptId: string | null;
+  readonly publisherAttestationReceiptId: string | null;
+}
+
+export interface LegacyPublicationPublisherAttestationRequestV2 extends LegacyPublicationPublisherAttestationRequestV1 {
+  readonly publisherUserId: string;
+  readonly marker: string;
+  readonly postFencedAt: string;
+  readonly legacyReceiptId?: string | null;
+  readonly prePostReceiptId?: string | null;
+}
+
+export interface LegacyPublicationPublisherAttestationV2 extends LegacyPublicationPublisherAttestationRequestV2 {
+  readonly repositoryId: string;
+  readonly createdAt: string;
+}
+
 export interface PublicationReconciliationWorkItem {
   readonly reconciliationToken: string;
   readonly actionId: string;
@@ -352,6 +441,10 @@ export interface PublicationReconciliationWorkItem {
   readonly descriptionSnapshotKey: string;
   readonly observedDescriptionDigest: string;
   readonly projectionDigest: string;
+  readonly publisherLogin?: string;
+  readonly publisherHost?: string;
+  readonly publisherUserId?: string;
+  readonly publisherAttestationReceiptId?: string;
   readonly ownerJobId?: string;
   readonly ownerJobEpoch?: string;
   readonly sourceTreeId?: string;
@@ -845,6 +938,8 @@ export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  /** Exact sealed request epoch answered by this publication, when proven. */
+  readonly requestEpoch?: string;
   /** The exact review request answered when publication was bound to a newer current head. */
   readonly answeredHeadSha?: string;
   /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */
@@ -859,6 +954,8 @@ export interface CompletedReviewObservation {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  /** Exact sealed request epoch answered by this publication, when proven. */
+  readonly requestEpoch?: string;
   /** The exact review request answered when publication was bound to a newer current head. */
   readonly answeredHeadSha?: string;
   /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */

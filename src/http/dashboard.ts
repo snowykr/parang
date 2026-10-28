@@ -1,5 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
+import type { RepositoryPolicyPatch } from "../control/protocol.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { StructuredLogger } from "../observability/logger.js";
 import {
@@ -75,11 +77,12 @@ export interface DashboardStatus {
   readonly concurrency: DashboardConcurrency;
 }
 
-export type DashboardReviewResult =
-  | "accepted"
-  | "duplicate"
-  | "stale"
-  | { readonly status: "accepted" | "duplicate" | "stale"; readonly [key: string]: unknown };
+export type DashboardReviewResult = {
+  readonly status: "accepted" | "duplicate" | "stale";
+  readonly repositoryId: string;
+  readonly repositoryHost: string;
+  readonly pullRequestNumber: number;
+};
 
 export interface DashboardRepositoryStatus {
   readonly id: string;
@@ -93,7 +96,11 @@ export interface DashboardRepositoryStatus {
 export interface DashboardRepositories {
   readonly list: () => Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   readonly status: (id?: string) => Promise<unknown> | unknown;
-  readonly add: (repository: RepositoryConfig) => Promise<void> | void;
+  readonly add: (repository: RepositoryConfig) => Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
+  readonly update?: (
+    id: string,
+    patch: RepositoryPolicyPatch,
+  ) => Promise<{ readonly repository: RepositoryConfig; readonly outcome: "updated" | "pending" }>;
   readonly remove: (id: string) => Promise<boolean> | boolean;
   readonly setRequirePassedCi?: (
     repositoryId: string,
@@ -150,6 +157,7 @@ export interface DashboardAuth {
 
 export interface DashboardHandlerOptions {
   readonly controls: DashboardControl;
+  readonly repositoryHost?: string;
   /** Credentials may be supplied as a pair for direct embedding or grouped for daemon wiring. Omit only behind a trusted network boundary. */
   readonly auth?: DashboardAuth;
   readonly username?: string;
@@ -337,7 +345,7 @@ function validJobId(value: unknown): value is string {
 }
 
 function validId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(value);
+  return isValidRepositoryId(value);
 }
 
 function validText(value: unknown, maximum = 256): value is string {
@@ -347,7 +355,10 @@ function validText(value: unknown, maximum = 256): value is string {
 const githubOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const githubRepository = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 
-function repositoryFromUrl(value: Record<string, unknown>): RepositoryConfig | undefined {
+function repositoryFromUrl(
+  value: Record<string, unknown>,
+  repositoryHost: string,
+): Omit<RepositoryConfig, "id"> | undefined {
   if (
     !exactKeys(value, ["repositoryUrl", "defaultBranch", "enabled", "requirePassedCi", "commentOnSelfReview"]) ||
     !validText(value.repositoryUrl, 2_048) ||
@@ -368,7 +379,7 @@ function repositoryFromUrl(value: Record<string, unknown>): RepositoryConfig | u
   const name = parts[2];
   if (
     url.protocol !== "https:" ||
-    url.host !== "github.com" ||
+    url.host !== repositoryHost ||
     url.username ||
     url.password ||
     parts.length !== 3 ||
@@ -376,12 +387,11 @@ function repositoryFromUrl(value: Record<string, unknown>): RepositoryConfig | u
     name === undefined ||
     !githubOwner.test(owner) ||
     !githubRepository.test(name) ||
-    value.repositoryUrl !== `https://github.com/${owner}/${name}`
+    value.repositoryUrl !== `https://${repositoryHost}/${owner}/${name}`
   )
     return undefined;
   const externalId = `${owner}/${name}`;
   return {
-    id: `github-${createHash("sha256").update(externalId).digest("hex")}`,
     provider: "github",
     externalId,
     owner,
@@ -398,8 +408,14 @@ function repositoryFromUrl(value: Record<string, unknown>): RepositoryConfig | u
 
 function routeId(path: string, prefix: string): string | undefined {
   if (path.indexOf(prefix) !== 0) return undefined;
-  const value = path.slice(prefix.length);
-  return value.length === 0 || value.includes("/") ? undefined : value;
+  const encoded = path.slice(prefix.length);
+  if (encoded.length === 0 || encoded.includes("/")) return undefined;
+  try {
+    const value = decodeURIComponent(encoded);
+    return isValidRepositoryId(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Explicit allowlist: storage execution authority and raw agent output never leave this boundary. */
@@ -1013,19 +1029,34 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         return json({ error: "pullRequestUrl is required" }, 400);
       try {
         const result = await options.controls.submitReview(body.pullRequestUrl);
-        const status = typeof result === "string" ? result : result.status;
-        return json(typeof result === "string" ? { status } : result, status === "accepted" ? 202 : 200);
+        return json(result, result.status === "accepted" ? 202 : 200);
       } catch (error) {
         return reviewSubmissionFailure(error);
       }
     }
     if (path === "/dashboard/api/repositories") {
-      const repository = repositoryFromUrl(body);
+      const repository = repositoryFromUrl(body, options.repositoryHost ?? "github.com");
       if (repository === undefined) return json({ error: "invalid_repository" }, 400);
       if (options.controls.repositories === undefined) return json({ error: "repository_adapter_unavailable" }, 503);
       try {
-        await options.controls.repositories.add(repository);
-        return json({ status: "added", id: repository.id }, 201);
+        const existing = (await options.controls.repositories.list()).find(
+          (candidate) =>
+            candidate.provider === repository.provider &&
+            candidate.externalId.toLowerCase() === repository.externalId.toLowerCase(),
+        );
+        const id = existing?.id ?? githubRepositoryId(repository.externalId);
+        if (!validId(id)) return json({ error: "invalid_repository" }, 400);
+        if (existing?.enabled || (existing !== undefined && !repository.enabled))
+          return json({ error: "repository_already_configured", id }, 409);
+        // Re-adding only restores availability; the creation form does not carry the full policy.
+        if (existing !== undefined) {
+          if (options.controls.repositories.update === undefined)
+            return json({ error: "repository_policy_adapter_unavailable" }, 503);
+          await options.controls.repositories.update(existing.id, { enabled: true });
+        } else {
+          await options.controls.repositories.add({ ...repository, id });
+        }
+        return json({ status: "added", id }, 201);
       } catch (error) {
         return json({ error: error instanceof Error ? error.message : String(error) }, 422);
       }

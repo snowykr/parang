@@ -5,9 +5,11 @@ import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
@@ -22,7 +24,7 @@ import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
-import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
+import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 
@@ -67,20 +69,23 @@ const pullRequest = {
   mergeable: "MERGEABLE" as const,
 };
 
-function reviewJob(description: ReturnType<typeof createDescriptionObservationV1>): ReviewJob {
+function reviewJob(
+  description: ReturnType<typeof createDescriptionObservationV1>,
+  configured: RepositoryInput = repository,
+): ReviewJob {
   return {
     id: "job-1",
     repositoryId: repository.id,
     pullRequestNumber: 7,
     headSha,
     baseSha,
-    reviewConfigId,
+    reviewConfigId: configured.reviewConfigId ?? reviewConfigId,
     state: "RUNNING",
     priority: 0,
     requestedAt: "2026-09-03T00:00:00.000Z",
     evidenceEpoch: "e".repeat(64),
     requestEpoch: "2026-09-03T00:00:00.000Z",
-    policyDigest: gjcReviewPolicyDigest(),
+    policyDigest: configured.policyDigest ?? gjcReviewPolicyDigest(),
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
     requestAuthority: "manual",
@@ -111,16 +116,27 @@ function nativeGateway(gateway: GhGateway): GhGateway {
     (async () => ({ exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" }));
   return {
     ...gateway,
-    run: async (args) => {
-      const response = await run(args);
+    verifyUser: async (expectedLogin) => {
+      const identity = await gateway.verifyUser(expectedLogin);
+      if (expectedLogin !== undefined && identity.login.toLowerCase() !== expectedLogin.toLowerCase())
+        throw new Error("Authenticated GitHub login does not match configured login");
+      return { ...identity, id: identity.id ?? "101" };
+    },
+    run: async (args, stdin) => {
+      const response = await run(args, stdin);
       if (!args.includes("POST")) return response;
-      const event = args.find((arg) => arg.startsWith("event="))?.slice(6);
+      const payload = JSON.parse(String(stdin));
       return {
         ...response,
         stdout: JSON.stringify({
           id: 123,
-          commit_id: args.find((arg) => arg.startsWith("commit_id="))?.slice(10),
-          state: event === "COMMENT" ? "COMMENTED" : event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : "APPROVED",
+          commit_id: payload.commit_id,
+          state:
+            payload.event === "COMMENT"
+              ? "COMMENTED"
+              : payload.event === "REQUEST_CHANGES"
+                ? "CHANGES_REQUESTED"
+                : "APPROVED",
           ...JSON.parse(response.stdout),
         }),
       };
@@ -130,12 +146,12 @@ function nativeGateway(gateway: GhGateway): GhGateway {
 
 function admitNativeJob(
   repositories: Repositories,
-  configured = repository,
+  configured: RepositoryInput = repository,
   requestEpoch = new Date().toISOString(),
   claim = true,
   description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
 ): ReviewJob {
-  repositories.upsertRepository(configured);
+  repositories.upsertRepository({ ...configured, githubHost: configured.githubHost ?? "github.com" });
   repositories.insertOrGetReviewDescriptionSnapshot({
     repositoryId: configured.id,
     pullRequestNumber: 7,
@@ -150,7 +166,7 @@ function admitNativeJob(
     configured.id,
     7,
     headSha,
-    { ...reviewJob(description), requestEpoch },
+    { ...reviewJob(description, configured), requestEpoch },
     undefined,
     true,
     0,
@@ -350,6 +366,367 @@ test("a delayed POST response preserves a newer same-head request for discovery 
   }
 });
 
+test.each([
+  null,
+  "2026-09-03T00:00:00.000Z",
+])("reviewed-by-me discovery settles a queued manual review with job epoch %s and no review epoch", async (requestEpoch) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const submittedAt = "2026-09-03T00:01:00.000Z";
+    const job = admitNativeJob(repositories, repository, requestedAt, false);
+    // Production manual admission uses an ISO epoch even without a GitHub
+    // assignment; legacy manual jobs may have no epoch at all.
+    database.sqlite
+      .query("UPDATE review_jobs SET request_epoch = ?, requested_at = ? WHERE id = ?")
+      .run(requestEpoch, requestedAt, job.id);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt,
+    });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => ({ ...pullRequest, requestedReviewers: [] }),
+      listReviewRequestedPullRequests: async () => [],
+      listReviewedByMePullRequests: async () => [{ number: 7, headSha, baseSha }],
+      getPullRequestReviewRequests: async () => [],
+      getPullRequestCommitShas: async () => [headSha],
+      getPullRequestReviews: async () => [
+        { id: 456, login: "reviewer", commitId: headSha, state: "APPROVED", submittedAt },
+      ],
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    const observations = await control.discoverCompletedReviews!(repository);
+    expect(observations).toMatchObject([{ status: "RESOLVED", reviewState: "APPROVED", submittedAt }]);
+    expect(observations[0]?.requestEpoch).toBeUndefined();
+    repositories.recordCompletedReviewSnapshot(observations[0]!);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "remote_review_verified",
+    });
+    // Missing request identity must not consume even the older GitHub request.
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: requestedAt }]);
+    expect(
+      await runOneReview(repositories, async () => {
+        throw new Error("independently completed manual review must not execute");
+      }),
+    ).toBeFalse();
+    // A delayed writer can restore QUEUED after settlement. Claim independently
+    // applies the same correlation before acquiring any execution authority.
+    database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ?").get(job.id)).toEqual({
+      count: 0,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+for (const scenario of [
+  "later_manual",
+  "legacy_later_manual",
+  "invalid_manual",
+  "later_github",
+  "later_cleared_github",
+  "assignment",
+] as const) {
+  test(`an older no-epoch completion preserves ${scenario} review authority`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const earlier = "2026-09-03T00:00:00.000Z";
+      const submittedAt = "2026-09-03T00:01:00.000Z";
+      const later = "2026-09-03T00:02:00.000Z";
+      const job = admitNativeJob(repositories, repository, earlier, false);
+      database.sqlite
+        .query("UPDATE review_jobs SET request_epoch = ?, requested_at = ?, request_authority = ? WHERE id = ?")
+        .run(
+          scenario === "legacy_later_manual"
+            ? null
+            : scenario === "later_manual"
+              ? later
+              : scenario === "invalid_manual"
+                ? "invalid-timestamp"
+                : earlier,
+          scenario === "legacy_later_manual" ? later : earlier,
+          scenario === "assignment" ? "assignment" : "manual",
+          job.id,
+        );
+      if (scenario === "later_github" || scenario === "later_cleared_github") {
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestedAt: later,
+        });
+        if (scenario === "later_cleared_github") repositories.clearReviewRequest(repository.id, 7, "removed");
+      }
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt,
+      });
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "QUEUED",
+      });
+      if (scenario === "later_github") {
+        expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: later }]);
+      }
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const cleared of [false, true]) {
+  test(`a timestamp-less rediscovered request${cleared ? " subsequently cleared" : ""} excludes an older no-epoch completion`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const clock = Date.now();
+      const requestedAt = new Date(clock - 120_000).toISOString();
+      const submittedAt = new Date(clock - 60_000).toISOString();
+      const job = admitNativeJob(repositories, repository, requestedAt, false);
+      database.sqlite
+        .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ? WHERE id = ?")
+        .run(requestedAt, job.id);
+      const request = { repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll" as const };
+      repositories.upsertReviewRequest({ ...request, requestedAt });
+      repositories.clearReviewRequest(repository.id, 7, "removed");
+      repositories.upsertReviewRequest(request);
+      if (cleared) repositories.clearReviewRequest(repository.id, 7, "removed_again");
+      const readRequest = () =>
+        database.sqlite
+          .query<
+            {
+              requested_at: string;
+              request_epoch: string;
+              observed_at: string;
+              cleared_at: string | null;
+              cleared_reason: string | null;
+            },
+            [string]
+          >(
+            "SELECT requested_at, request_epoch, observed_at, cleared_at, cleared_reason FROM review_requests WHERE repository_id = ? AND pull_request_number = 7",
+          )
+          .get(repository.id)!;
+      const before = readRequest();
+      expect(before.requested_at).toBe(requestedAt);
+      expect(before.request_epoch).toBe(before.observed_at);
+      expect(Date.parse(before.request_epoch)).toBeGreaterThan(Date.parse(submittedAt));
+      expect(before.cleared_reason).toBe(cleared ? "removed_again" : null);
+      expect(before.cleared_at === null).toBe(!cleared);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt,
+      });
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "QUEUED",
+      });
+      expect(readRequest()).toEqual(before);
+      // A delayed state writer must not let claim-time attribution use the
+      // retained original requested_at in place of the rediscovered epoch.
+      database.sqlite.query("UPDATE review_jobs SET state = 'FAILED' WHERE id = ?").run(job.id);
+      database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+      expect(readRequest()).toEqual(before);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const invalid of [null, "invalid-timestamp"]) {
+  for (const fallback of ["requested_at", "observed_at"] as const) {
+    test(`no-epoch completion uses ${fallback} when newer request timestamps are ${invalid}`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const requestedAt = "2026-09-03T00:00:00.000Z";
+        const submittedAt = "2026-09-03T00:01:00.000Z";
+        const later = "2026-09-03T00:02:00.000Z";
+        const job = admitNativeJob(repositories, repository, requestedAt, false);
+        database.sqlite
+          .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ? WHERE id = ?")
+          .run(requestedAt, job.id);
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+        });
+        database.sqlite
+          .query(
+            "UPDATE review_requests SET request_epoch = ?, requested_at = ?, observed_at = ? WHERE repository_id = ?",
+          )
+          .run(invalid, fallback === "requested_at" ? later : invalid, later, repository.id);
+        repositories.recordCompletedReviewSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "RESOLVED",
+          reviewState: "APPROVED",
+          submittedAt,
+        });
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+          state: "QUEUED",
+        });
+        expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
+for (const state of ["QUEUED", "FAILED", "CANCELLED", "RUNNING"] as const) {
+  test(`no-epoch verified completion respects ${state} manual job ownership`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const requestedAt = "2026-09-03T00:00:00.000Z";
+      const job = admitNativeJob(repositories, repository, requestedAt, state === "RUNNING");
+      database.sqlite
+        .query("UPDATE review_jobs SET requested_at = ?, state = ? WHERE id = ?")
+        .run(requestedAt, state, job.id);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "COMMENTED",
+        verifiedCommentReview: true,
+        submittedAt: requestedAt,
+      });
+      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: state === "RUNNING" ? "RUNNING" : "COMPLETED",
+        claim_token: job.claimToken ?? null,
+      });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const completionEpoch of ["matching", "different", "missing"] as const) {
+  test(`external completion retains exact epoch matching when its epoch is ${completionEpoch}`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const requestedAt = "2026-09-03T00:00:00.000Z";
+      const job = admitNativeJob(repositories, repository, requestedAt, false);
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt,
+      });
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "CHANGES_REQUESTED",
+        submittedAt: "2026-09-03T00:01:00.000Z",
+        ...(completionEpoch === "missing"
+          ? {}
+          : {
+              requestEpoch: completionEpoch === "matching" ? requestedAt : "2026-09-02T00:00:00.000Z",
+            }),
+      });
+      const matching = completionEpoch === "matching";
+      const settled = matching || completionEpoch === "missing";
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: settled ? "COMPLETED" : "QUEUED",
+      });
+      expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(matching ? 0 : 1);
+      if (settled) database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+      const claimed = repositories.claimNextReviewJob();
+      if (settled) expect(claimed).toBeNull();
+      else expect(claimed).toMatchObject({ id: job.id, state: "RUNNING", requestEpoch: requestedAt });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("rate-limited startup refreshes stable publisher identity before publishing queued work", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.recordGitHubIdentity("github.com", "reviewer");
+    admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    const gate = new RateLimitGate();
+    let verifyCalls = 0;
+    let posts = 0;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "secret",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        gateway: nativeGateway({
+          rateLimitGate: gate,
+          verifyUser: async () => {
+            verifyCalls += 1;
+            if (verifyCalls === 1) throw new GhRateLimitedError("rest_primary", Date.now() + 60_000);
+            return { id: "101", login: "reviewer" };
+          },
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          }),
+          run: async (args: readonly string[]) => {
+            if (args.includes("POST")) posts += 1;
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ submitted_at: new Date().toISOString() }),
+              stderr: "",
+            };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    expect(gate.isBlocked()).toBeTrue();
+    gate.recordSuccess();
+    expect(await runOneReview(repositories, (job) => runtime.executeReview(job))).toBeTrue();
+    expect(verifyCalls).toBeGreaterThanOrEqual(4);
+    expect(posts).toBe(1);
+    expect(database.sqlite.query("SELECT state FROM review_jobs").get()).toEqual({ state: "COMPLETED" });
+    expect(repositories.getGitHubIdentity("github.com")).toBe("reviewer");
+  } finally {
+    database.close();
+  }
+});
+
 test("scheduler retries a safe-mode deferral with the original sealed native payload despite needs-human context drift", async () => {
   const database = new ParangDatabase(":memory:");
   let custodyStatus: ReturnType<typeof spyOn> | undefined;
@@ -364,10 +741,9 @@ test("scheduler retries a safe-mode deferral with the original sealed native pay
     const claims: string[] = [];
     const epochs: (string | undefined)[] = [];
     const initialCustody = repositories.nativeTreeCustodyStatusV2();
-    custodyStatus = spyOn(repositories, "nativeTreeCustodyStatusV2").mockImplementation(() => ({
-      ...initialCustody,
-      stranded: blocked ? 1 : 0,
-    }));
+    custodyStatus = spyOn(repositories, "nativeTreeCustodyStatusV2").mockImplementation(() => {
+      return { ...initialCustody, stranded: blocked ? 1 : 0 };
+    });
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
@@ -387,10 +763,10 @@ test("scheduler retries a safe-mode deferral with the original sealed native pay
               : [],
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
-          run: async (args: readonly string[]) => {
-            const body = args.find((arg) => arg.startsWith("body="));
-            if (!body) throw new Error("expected review POST body");
-            postedBodies.push(body.slice(5));
+          run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
+            const body = JSON.parse(String(stdin)).body;
+            if (typeof body !== "string") throw new Error("expected review POST body on stdin");
+            postedBodies.push(body);
             return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
           },
         } as unknown as GhGateway),
@@ -487,7 +863,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
       seams: {
         gateway: nativeGateway({
           verifyUser: async () => {
-            if (blocked && launches > 0 && ++publicationObservations > 1)
+            if (blocked && launches > 0 && ++publicationObservations > 2)
               throw new Error("temporary reviewer observation failure");
             return { login: "reviewer" };
           },
@@ -497,10 +873,10 @@ test("scheduler retires superseded prefence native work without bypassing custod
             checks: [],
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
-          run: async (args: readonly string[]) => {
-            const body = args.find((arg) => arg.startsWith("body="));
-            if (!body) throw new Error("expected review POST body");
-            bodies.push(body.slice(5));
+          run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
+            const body = JSON.parse(String(stdin)).body;
+            if (typeof body !== "string") throw new Error("expected review POST body on stdin");
+            bodies.push(body);
             return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
           },
         } as unknown as GhGateway),
@@ -648,7 +1024,11 @@ for (const scenario of [
   "mode_drift",
   "author_drift",
   "identity_drift",
+  "identity_renamed",
+  "configured_login_renamed",
   "policy_drift",
+  "registered_only",
+  "durable_policy_update",
   "uncertain",
 ] as const) {
   test(`native structured publication: ${scenario}`, async () => {
@@ -656,19 +1036,72 @@ for (const scenario of [
     try {
       const repositories = new Repositories(database);
       const configured = { ...repository, commentOnSelfReview: scenario !== "disabled" };
-      const job = admitNativeJob(repositories, configured);
+      let durableRepository: RepositoryInput = configured;
+      if (scenario === "registered_only") {
+        const onboarding = createProductionRepositoryCliApi({
+          config: { providers: { github: {} }, repositories: [] },
+          repositories,
+          gateway: {
+            run: async () => ({
+              exitCode: 0,
+              stdout: JSON.stringify({ full_name: "Acme/Widget", default_branch: "main" }),
+              stderr: "",
+            }),
+            preflightRepository: async () => ({ login: "reviewer", defaultBranch: "main", requiredChecks: [] }),
+          } as unknown as GhGateway,
+          webhookUrl: "https://parang.example/webhook",
+          webhookSecret: "webhook-secret",
+        });
+        await onboarding.addFromSlug!("acme/widget", configured.id);
+        durableRepository = repositories.getEnabledRepository(configured.id)!;
+        expect(durableRepository.policyDigest).toBe(gjcReviewPolicyDigest());
+      }
+      if (scenario === "durable_policy_update") {
+        repositories.upsertRepository({ ...configured, githubHost: "github.com" });
+        const administration = createProductionRepositoryCliApi({
+          config: { providers: { github: {} }, repositories: [configured] },
+          repositories,
+          gateway: {} as GhGateway,
+          webhookUrl: "",
+          webhookSecret: "",
+        });
+        await administration.update!(configured.id, { requiredCiChecks: ["Current durable check"] });
+        durableRepository = repositories.getEnabledRepository(configured.id)!;
+        expect(durableRepository.requiredCiChecks).toEqual(["Current durable check"]);
+      }
+      const job = admitNativeJob(repositories, durableRepository);
+      const materialize = spyOn(repositories, "materializePublicationIntentV2");
+      const originalFence = repositories.fencePublicationV2.bind(repositories);
+      const fence = spyOn(repositories, "fencePublicationV2").mockImplementation((input) => {
+        expect(input.publisherUserId).toBe("101");
+        expect(
+          database.sqlite
+            .query("SELECT publisher_user_id FROM review_publication_intents WHERE id = ?")
+            .get(input.intentId),
+        ).toMatchObject({ publisher_user_id: "101" });
+        return originalFence(input);
+      });
       let analyzed = false;
       let posts = 0;
       let identities = 0;
       let cleaned = false;
       let postedArgs: readonly string[] = [];
+      let postedPayload: Record<string, unknown> | undefined;
       const initial = {
         ...pullRequest,
         authorLogin: scenario === "self" || scenario === "disabled" ? "reviewer" : "contributor",
-        requestedReviewers: scenario === "not_requested" ? [] : ["reviewer"],
+        requestedReviewers:
+          scenario === "not_requested"
+            ? []
+            : analyzed && (scenario === "identity_renamed" || scenario === "configured_login_renamed")
+              ? ["renamed-reviewer"]
+              : ["reviewer"],
       };
       const current = () => ({
         ...initial,
+        ...(analyzed && (scenario === "identity_renamed" || scenario === "configured_login_renamed")
+          ? { requestedReviewers: ["renamed-reviewer"] }
+          : {}),
         ...(analyzed && scenario === "head_drift" ? { headRefOid: "d".repeat(40) } : {}),
         ...(analyzed && scenario === "base_drift" ? { baseRefOid: "d".repeat(40) } : {}),
         ...(analyzed && scenario === "description_drift" ? { body: "Changed description" } : {}),
@@ -678,7 +1111,13 @@ for (const scenario of [
       const gateway = nativeGateway({
         verifyUser: async () => {
           identities += 1;
-          return { login: analyzed && scenario === "identity_drift" ? "other" : "reviewer" };
+          return {
+            id: analyzed && scenario === "identity_drift" ? "102" : "101",
+            login:
+              analyzed && (scenario === "identity_renamed" || scenario === "configured_login_renamed")
+                ? "renamed-reviewer"
+                : "reviewer",
+          };
         },
         getPullRequest: async () => current(),
         getCoherentPullRequestObservation: async () => {
@@ -692,18 +1131,31 @@ for (const scenario of [
         getPullRequestReviews: async () => {
           throw new Error("Remote reviews are not native session success authority");
         },
-        run: async (args: readonly string[]) => {
+        run: async (args: readonly string[], stdin?: string | Uint8Array) => {
           posts += 1;
+          expect(database.sqlite.query("SELECT publisher_user_id FROM review_publication_intents").get()).toMatchObject(
+            {
+              publisher_user_id: "101",
+            },
+          );
+          expect(database.sqlite.query("SELECT state FROM action_reservations").get()).toMatchObject({
+            state: "POST_FENCED",
+          });
           postedArgs = args;
+          postedPayload = JSON.parse(String(stdin));
           if (scenario === "uncertain") throw new Error("connection lost after POST");
           return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
         },
       } as unknown as GhGateway);
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [configured] },
+        config: {
+          providers: { github: {} },
+          repositories: scenario === "registered_only" ? [] : [configured],
+        },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "secret",
+          ...(scenario === "configured_login_renamed" ? { PARANG_GITHUB_USER_LOGIN: "reviewer" } : {}),
           GH_TOKEN: "secret",
           PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
           PARANG_GJC_AGENT_DIR: "/agent",
@@ -763,6 +1215,7 @@ for (const scenario of [
           "mode_drift",
           "author_drift",
           "identity_drift",
+          "configured_login_renamed",
           "policy_drift",
         ].includes(scenario);
         expect(posts).toBe(rejected ? 0 : 1);
@@ -775,9 +1228,15 @@ for (const scenario of [
             mode_drift: "request_not_active",
             author_drift: "request_not_active",
             identity_drift: "request_not_active",
+            configured_login_renamed: "publication_prepost_transient",
             policy_drift: "controller_policy_changed",
           };
-          expect(execution.completion).toMatchObject({ code: codes[scenario], retry: "none" });
+          expect(execution.completion).toMatchObject({
+            code: codes[scenario],
+            retry: scenario === "configured_login_renamed" ? "defer" : "none",
+          });
+          expect(materialize).not.toHaveBeenCalled();
+          expect(fence).not.toHaveBeenCalled();
         } else if (scenario === "uncertain")
           expect(execution.completion).toMatchObject({
             kind: "publication_reconciliation",
@@ -792,13 +1251,25 @@ for (const scenario of [
             detail: { admittedHeadSha: headSha, reviewHeadSha: headSha },
           });
           expect(execution.detail).not.toHaveProperty("reviewId");
-          expect(postedArgs).toContain(`commit_id=${headSha}`);
-          expect(postedArgs).toContain(
-            scenario === "self" || scenario === "not_requested" ? "event=COMMENT" : "event=APPROVE",
+          expect(postedPayload).toMatchObject({ commit_id: headSha });
+          expect(postedPayload?.event).toBe(
+            scenario === "self" || scenario === "not_requested" ? "COMMENT" : "APPROVE",
           );
-          expect(postedArgs[1]).toBe("repos/acme/widget/pulls/7/reviews");
-          expect(postedArgs.find((arg) => arg.startsWith("body="))).toContain("<!-- parang:pub.v2:");
+          expect(postedArgs[1]).toBe(
+            scenario === "registered_only" ? "repos/Acme/Widget/pulls/7/reviews" : "repos/acme/widget/pulls/7/reviews",
+          );
+          expect(postedPayload?.body).toContain("<!-- parang:pub.v2:");
           expect(identities).toBeGreaterThan(1);
+        }
+        if (posts > 0) {
+          expect(materialize).toHaveBeenCalledWith(
+            expect.objectContaining({
+              publisherUserId: "101",
+              publisherLogin: scenario === "identity_renamed" ? "renamed-reviewer" : "reviewer",
+              publisherHost: "github.com",
+            }),
+          );
+          expect(fence).toHaveBeenCalledWith(expect.objectContaining({ publisherUserId: "101" }));
         }
       }
       expect(cleaned).toBe(scenario !== "disabled");
@@ -814,7 +1285,12 @@ for (const scenario of [
   "inconclusive",
   "rate_limited",
   "disabled",
+  "registered_only",
   "historical_protocol",
+  "publisher_changed",
+  "publisher_renamed",
+  "publisher_missing",
+  "host_changed",
 ] as const) {
   test(`control plane reconciles ambiguous native publication without POST replay: ${scenario}`, async () => {
     const database = new ParangDatabase(":memory:");
@@ -826,7 +1302,10 @@ for (const scenario of [
       let body = "";
       let recovering = false;
       const gateway = nativeGateway({
-        verifyUser: async () => ({ login: "reviewer" }),
+        verifyUser: async () => ({
+          id: recovering && scenario === "publisher_changed" ? "102" : "101",
+          login: recovering && scenario === "publisher_renamed" ? "renamed-reviewer" : "reviewer",
+        }),
         getPullRequest: async () => {
           if (recovering) throw new Error("reconciliation must not re-derive the sealed head or target");
           return pullRequest;
@@ -839,11 +1318,11 @@ for (const scenario of [
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           };
         },
-        run: async (args: readonly string[]) => {
+        run: async (args: readonly string[], stdin?: string | Uint8Array) => {
           expect(args[1]).toBe("repos/acme/widget/pulls/7/reviews");
           if (args.includes("POST")) {
             posts += 1;
-            body = args.find((arg) => arg.startsWith("body="))!.slice(5);
+            body = JSON.parse(String(stdin)).body;
             throw new Error("connection lost after POST");
           }
           reads += 1;
@@ -868,7 +1347,10 @@ for (const scenario of [
                           {
                             id: 456,
                             body,
-                            user: { login: "reviewer" },
+                            user: {
+                              id: 101,
+                              login: scenario === "publisher_renamed" ? "renamed-reviewer" : "reviewer",
+                            },
                             state: "APPROVED",
                             commit_id: headSha,
                             submitted_at: "2026-09-05T09:00:00.000Z",
@@ -880,7 +1362,10 @@ for (const scenario of [
         },
       } as unknown as GhGateway);
       const options = {
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: {
+          providers: { github: {} },
+          repositories: scenario === "registered_only" ? [] : [repository],
+        },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
@@ -903,22 +1388,43 @@ for (const scenario of [
         execution.detail,
         execution.completion!,
       );
+      const cachedControl =
+        scenario === "publisher_changed" ? await createProductionControlRuntime(options) : undefined;
       recovering = true;
-      const control = await createProductionControlRuntime(options);
+      const recoveryOptions =
+        scenario === "host_changed"
+          ? {
+              ...options,
+              config: {
+                ...options.config,
+                providers: { github: { apiUrl: "https://ghe.example" } },
+              },
+            }
+          : options;
+      const control = cachedControl ?? (await createProductionControlRuntime(recoveryOptions));
       if (scenario === "disabled") repositories.upsertRepository({ ...repository, enabled: false });
-      if (scenario === "historical_protocol") {
+      if (scenario === "historical_protocol" || scenario === "publisher_missing") {
         const claim = repositories.claimPublicationReconciliationWork.bind(repositories);
         repositories.claimPublicationReconciliationWork = (limit) =>
           claim(limit).map((work) => {
             const historical = { ...work };
-            delete historical.publicationProtocol;
+            if (scenario === "historical_protocol") delete historical.publicationProtocol;
+            else delete historical.publisherUserId;
             return historical;
           });
       }
-      if (scenario === "inconclusive" || scenario === "rate_limited" || scenario === "historical_protocol")
+      if (
+        scenario === "inconclusive" ||
+        scenario === "rate_limited" ||
+        scenario === "historical_protocol" ||
+        scenario === "publisher_changed" ||
+        scenario === "publisher_missing" ||
+        scenario === "host_changed"
+      )
         await expect(control.reconcilePublications!()).rejects.toThrow();
       else await control.reconcilePublications!();
-      if (scenario === "match")
+      const reconciled = scenario === "match" || scenario === "registered_only" || scenario === "publisher_renamed";
+      if (reconciled)
         expect(repositories.dashboardReviewExecutions()).toMatchObject([
           {
             jobId: job.id,
@@ -930,20 +1436,22 @@ for (const scenario of [
             },
           },
         ]);
+      if (scenario === "publisher_changed" || scenario === "publisher_missing" || scenario === "host_changed")
+        expect(reads).toBe(0);
       const action = () =>
         database.sqlite
           .query("SELECT state, owner_job_id, owner_job_epoch, owner_claim_token FROM action_reservations")
           .get();
       expect(action()).toMatchObject({
-        state: scenario === "match" ? "CONFIRMED" : "AMBIGUOUS",
+        state: reconciled ? "CONFIRMED" : "AMBIGUOUS",
         owner_job_id: job.id,
         owner_job_epoch: job.evidenceEpoch,
         owner_claim_token: job.claimToken,
       });
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toMatchObject({
-        state: scenario === "match" ? "COMPLETED" : "CANCELLED",
+        state: reconciled ? "COMPLETED" : "CANCELLED",
       });
-      if (scenario === "match")
+      if (reconciled)
         expect(
           database.sqlite
             .query("SELECT state, outcome_code FROM review_runs WHERE id = ? AND job_id = ? AND evidence_epoch = ?")
@@ -971,7 +1479,15 @@ for (const scenario of [
         expect(reads).toBe(1);
       }
       expect(reads).toBe(
-        scenario === "disabled" || scenario === "historical_protocol" ? 0 : scenario === "absent" ? 2 : 1,
+        scenario === "disabled" ||
+          scenario === "historical_protocol" ||
+          scenario === "publisher_changed" ||
+          scenario === "publisher_missing" ||
+          scenario === "host_changed"
+          ? 0
+          : scenario === "absent"
+            ? 2
+            : 1,
       );
       expect(posts).toBe(1);
     } finally {
@@ -1073,7 +1589,7 @@ test.each([
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
@@ -1119,7 +1635,7 @@ test.each([
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
@@ -1155,7 +1671,7 @@ async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" |
   const release = await acquireNativeFileLock(databasePath, 0);
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const source = join(root, "source");
     const remote = join(root, "remote.git");
     const workspaceRoot = join(root, "workspaces");
@@ -1401,7 +1917,7 @@ test.each([
   const executable = process.execPath;
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const source = join(root, "source");
     const remote = join(root, "remote.git");
     const workspaceRoot = join(root, "workspaces");
@@ -1572,7 +2088,7 @@ test("worker protects preparation and pending cleanup from the workspace janitor
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     const job = admitNativeJob(repositories);
     const name = `acme-widget-pr7-a${job.claimToken}`;
@@ -1646,7 +2162,7 @@ test.each([
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     const job = reviewJob(description);
     const name = `acme-widget-pr7-a${job.claimToken}`;
@@ -1701,7 +2217,7 @@ test("each native review receives a fresh 60-minute deadline and drains after ex
   let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let launched!: () => void;
     let observedAbort!: () => void;
@@ -1790,12 +2306,14 @@ test.each([
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let launched = false;
     let aborted = false;
     let cleaned = false;
     let remoteReads = 0;
+    let reviewSignal: AbortSignal | undefined;
+    let timeoutRecheckRead = false;
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
@@ -1811,10 +2329,17 @@ test.each([
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => {
             if (launched) remoteReads += 1;
+            if (scenario === "MERGED" && reviewSignal?.aborted) timeoutRecheckRead = true;
             return {
               ...pullRequest,
               state:
-                launched && remoteReads > 1 && (scenario === "MERGED" || scenario === "CLOSED") ? scenario : "OPEN",
+                scenario === "MERGED"
+                  ? reviewSignal?.aborted
+                    ? "MERGED"
+                    : "OPEN"
+                  : launched && remoteReads > 1 && scenario === "CLOSED"
+                    ? "CLOSED"
+                    : "OPEN",
             };
           },
           getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
@@ -1832,6 +2357,7 @@ test.each([
         }),
         runReviewSession: async ({ signal }) => {
           launched = true;
+          reviewSignal = signal;
           await new Promise<void>((_resolve, reject) =>
             signal!.addEventListener(
               "abort",
@@ -1861,6 +2387,7 @@ test.each([
       });
       expect(result.completion!.retryNotBefore).toBeUndefined();
       expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+      if (scenario === "MERGED") expect(timeoutRecheckRead).toBeTrue();
     }
   } finally {
     database.close();
@@ -1916,7 +2443,7 @@ test("production reloads the execution preset for each review", async () => {
   try {
     await writeFile(configPath, executionConfigText("review-luna"));
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let reviews: PullRequestReview[] = [];
 
@@ -1979,7 +2506,7 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
   try {
     await writeFile(configPath, executionConfigText("review-luna"));
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let reviews: PullRequestReview[] = [];
     let resolveSession!: () => void;
@@ -2051,7 +2578,7 @@ test("production rejects malformed or unreadable execution config without stale 
   try {
     await writeFile(configPath, executionConfigText("review-luna"));
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let pullRequestReads = 0;
     let worktreeCreates = 0;
@@ -2107,7 +2634,7 @@ test("production keeps queued admission identity stable across a preset-only edi
   try {
     await writeFile(configPath, executionConfigText("review-luna"));
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const requestedAt = "2026-09-05T08:00:00.000Z";
     repositories.upsertReviewRequest({
       repositoryId: repository.id,
@@ -2179,7 +2706,7 @@ test("production rejects exact-head drift after long-running analysis", async ()
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let pullRequestReads = 0;
     let reviewReads = 0;
@@ -2535,11 +3062,129 @@ for (const scenario of ["verified", "bom", "missing_bytes", "quote_mismatch", "r
   });
 }
 
+test("review worker rejects durable host drift before reading pull requests or creating source work", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, { ...repository, githubHost: "ghe.example" });
+    let pullRequestReads = 0;
+    let coherentReads = 0;
+    let worktrees = 0;
+    let launches = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => {
+        pullRequestReads += 1;
+        return pullRequest;
+      },
+      getCoherentPullRequestObservation: async () => {
+        coherentReads += 1;
+        return {
+          pullRequest,
+          checks: [],
+          description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+        };
+      },
+    } as unknown as GhGateway);
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => {
+          worktrees += 1;
+          return { path: "/reviews/pr7", cleanup: async () => {} };
+        },
+        runReviewSession: async () => {
+          launches += 1;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ kind: "stale_policy", code: "review_config_changed" });
+    expect(pullRequestReads).toBe(0);
+    expect(coherentReads).toBe(0);
+    expect(worktrees).toBe(0);
+    expect(launches).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("review worker rejects a reloaded provider-host change before GitHub reads", async () => {
+  const database = new ParangDatabase(":memory:");
+  const configPath = join(fixtureWorkspaceRoot, "host-drift.json");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, { ...repository, githubHost: "github.com" });
+    const { reviewConfigId: _reviewConfigId, policyDigest: _policyDigest, ...savedRepository } = repository;
+    const configText = (apiUrl?: string) =>
+      JSON.stringify({
+        providers: { github: apiUrl === undefined ? {} : { apiUrl } },
+        repositories: [savedRepository],
+        gjc: { preset: "review-luna" },
+      });
+    await writeFile(configPath, configText());
+    let pullRequestReads = 0;
+    let coherentReads = 0;
+    let worktrees = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => {
+        pullRequestReads += 1;
+        return pullRequest;
+      },
+      getCoherentPullRequestObservation: async () => {
+        coherentReads += 1;
+        return {
+          pullRequest,
+          checks: [],
+          description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+        };
+      },
+    } as unknown as GhGateway);
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      configPath,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => {
+          worktrees += 1;
+          return { path: "/reviews/pr7", cleanup: async () => {} };
+        },
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+
+    await writeFile(configPath, configText("https://ghe.example"));
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ kind: "stale_policy", code: "review_config_changed" });
+    expect(pullRequestReads).toBe(0);
+    expect(coherentReads).toBe(0);
+    expect(worktrees).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
 test("production isolates a drifting PR from the remaining CI refresh batch", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
@@ -2577,7 +3222,7 @@ for (const running of [false, true]) {
       try {
         const repositories = new Repositories(database);
         const configured = { ...repository, requirePassedCi: true };
-        repositories.upsertRepository(configured);
+        repositories.upsertRepository({ ...configured, githubHost: "github.com" });
         const requestedAt = new Date().toISOString();
         if (scenario !== "manual") {
           repositories.upsertReviewRequest({
@@ -2693,7 +3338,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
-      repositories.upsertRepository(repository);
+      repositories.upsertRepository({ ...repository, githubHost: "github.com" });
       const preset = "prxy-cdx-eco";
       const requestedAt = new Date().toISOString();
       repositories.upsertReviewRequest({

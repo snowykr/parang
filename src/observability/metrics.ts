@@ -197,7 +197,7 @@ export class ControlPlaneMetrics {
       | "no_current_head_review"
       | "assigned_without_request_event"
       | "current_head_review_dismissed"
-      | "requested_after_current_head_review"
+      | "current_head_review_unmatched"
       | "viewer_not_assigned"
       | "current_head_review_effective"
       | "invalid_timestamp"

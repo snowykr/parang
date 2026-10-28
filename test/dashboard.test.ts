@@ -1,4 +1,10 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import type { RepositoryConfig } from "../src/config/types.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -21,7 +27,7 @@ const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({
   reviewConfigId,
   ...reviewDescriptionIdentity,
 });
-function handler(overrides: Partial<DashboardControl> = {}) {
+function handler(overrides: Partial<DashboardControl> = {}, repositoryHost = "github.com") {
   const controls: DashboardControl = {
     status: () => ({
       cards: [
@@ -61,7 +67,11 @@ function handler(overrides: Partial<DashboardControl> = {}) {
     setConcurrency: (value) => ({ target: value, active: 0 }),
     ...overrides,
   };
-  return createDashboardHandler({ auth: { username: "operator", password: "secret" }, controls });
+  return createDashboardHandler({
+    auth: { username: "operator", password: "secret" },
+    repositoryHost,
+    controls,
+  });
 }
 
 test("dashboard requires Basic authentication for HTML and API", async () => {
@@ -1471,6 +1481,7 @@ test("completed-card dismissal is local and a later review request supersedes it
       headSha,
       status: "RESOLVED",
       reviewState: "APPROVED",
+      requestEpoch: "2026-08-20T00:00:00.000Z",
       submittedAt: "2026-08-21T00:00:00.000Z",
     });
     const consumedRequest = database.sqlite
@@ -1901,6 +1912,7 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
       enabled: true,
       reviewConfigId: "c".repeat(64),
       policyDigest: "f".repeat(64),
+      githubHost: "github.com",
     };
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
@@ -1955,7 +1967,13 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
       descriptionSnapshotKey,
     };
     const body = `review\n${publicationMarkerV2(identity)}`;
-    const publication = repositories.materializePublicationIntentV2({ ...identity, body });
+    const publication = repositories.materializePublicationIntentV2({
+      ...identity,
+      body,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
+    });
     const reservation = repositories.reservePublicationIntentV2(publication.intentId, publication.actionId, {
       jobId: committed.id,
       jobEpoch: committed.evidenceEpoch!,
@@ -1967,6 +1985,8 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
         ...publication,
         actionKey: publicationActionKeyV2(identity),
         bodyDigest: publicationBodyDigestV2(body),
+        publisherUserId: "12345",
+        publisherHost: "github.com",
         claimToken: reservation.claimToken,
         target: "formal_review",
       }),
@@ -2167,7 +2187,12 @@ test("dashboard exposes strict administration controls and renders the PR card U
       queueDepth: 0,
       concurrency: { target: 3, active: 0 },
     }),
-    submitReview: async (): Promise<"accepted"> => "accepted",
+    submitReview: async () => ({
+      status: "accepted",
+      repositoryId: "repo",
+      repositoryHost: "github.com",
+      pullRequestNumber: 7,
+    }),
     repositories: {
       list: () => [
         {
@@ -2178,12 +2203,14 @@ test("dashboard exposes strict administration controls and renders the PR card U
           name: "widget",
           defaultBranch: "main",
           enabled: true,
+          githubHost: "github.com",
         },
       ],
       status: () => [{ id: "repo", queuedReviews: 0, pendingCi: 0 }],
       add: (repository) => {
         added.push(repository);
         calls.push(`add:${repository.id}`);
+        return undefined;
       },
       remove: (id) => {
         calls.push(`remove:${id}`);
@@ -2306,7 +2333,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   ).toBe(201);
   expect(added).toEqual([
     {
-      id: "github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809",
+      id: "github-184bbd3e504c0bd3ff440c28913b7eb018f1371e9abce1f906a97438f5bb1ba1",
       provider: "github",
       externalId: "Yeachan-Heo/gajae-code",
       owner: "Yeachan-Heo",
@@ -2368,10 +2395,229 @@ test("dashboard exposes strict administration controls and renders the PR card U
     expect((await dashboard(request("/dashboard/api/repositories", "POST", body))).status).toBe(400);
   }
   expect(added).toHaveLength(1);
-  expect((await dashboard(request("/dashboard/api/repositories/repo", "DELETE"))).status).toBe(200);
+  expect((await dashboard(request("/dashboard/api/repositories/custom%2Fid", "DELETE"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/sessions", "GET"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "bad" }))).status).toBe(400);
-  expect(calls).toEqual(["add:github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809", "remove:repo"]);
+  expect(calls).toEqual([
+    "add:github-184bbd3e504c0bd3ff440c28913b7eb018f1371e9abce1f906a97438f5bb1ba1",
+    "remove:custom/id",
+  ]);
+});
+
+test("dashboard repository admission is bound to the configured provider host", async () => {
+  const added: string[] = [];
+  const dashboard = handler(
+    {
+      repositories: {
+        list: () => [],
+        status: () => [],
+        add: (repository) => {
+          added.push(repository.externalId);
+          return undefined;
+        },
+        remove: () => true,
+      },
+    },
+    "ghe.example",
+  );
+  const post = (repositoryUrl: string) =>
+    new Request("http://localhost/dashboard/api/repositories", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        repositoryUrl,
+        defaultBranch: "main",
+        enabled: true,
+        requirePassedCi: true,
+        commentOnSelfReview: true,
+      }),
+    });
+  expect((await dashboard(post("https://github.com/acme/widget"))).status).toBe(400);
+  expect((await dashboard(post("https://ghe.example/acme/widget"))).status).toBe(201);
+  expect(added).toEqual(["acme/widget"]);
+});
+
+test("dashboard enabled duplicate preserves production CI and webhook policy without mutation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository: RepositoryConfig = {
+      id: "custom/repository-id",
+      provider: "github",
+      externalId: "Acme/Widget",
+      owner: "Acme",
+      name: "Widget",
+      defaultBranch: "main",
+      enabled: true,
+      requirePassedCi: true,
+      requiredCiChecks: ["security"],
+      ciSource: "graphql_status_check_rollup",
+      commentOnSelfReview: true,
+      useWebhook: true,
+    };
+    repositories.seedRepository({
+      ...repository,
+      reviewConfigId: policyReviewConfigId(repository),
+      githubHost: "github.com",
+    });
+    const gateway = {
+      getPullRequest: async () => ({
+        number: 7,
+        headRefOid: "a".repeat(40),
+        baseRefOid: "b".repeat(40),
+        baseRefName: "main",
+        title: "Unrelated passing CI",
+        body: "The required security check is absent.",
+        state: "OPEN",
+        isDraft: false,
+      }),
+      getPullRequestGraphQlChecks: async () => [{ name: "unrelated", state: "SUCCESS", bucket: "pass" }],
+    } as unknown as GhGateway;
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {}, repositories: [] },
+      repositories,
+      gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const dashboard = handler({ repositories: api });
+    const before = database.sqlite.query("SELECT * FROM repositories").all();
+    for (const externalId of ["acme/widget", "Acme/Widget"]) {
+      const duplicate = await dashboard(
+        new Request("http://localhost/dashboard/api/repositories", {
+          method: "POST",
+          headers: { authorization: auth, "content-type": "application/json" },
+          body: JSON.stringify({
+            repositoryUrl: `https://github.com/${externalId}`,
+            defaultBranch: "develop",
+            enabled: true,
+            requirePassedCi: false,
+            commentOnSelfReview: false,
+          }),
+        }),
+      );
+      expect(duplicate.status).toBe(409);
+      expect(await duplicate.json()).toEqual({ error: "repository_already_configured", id: repository.id });
+      expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+    }
+    await expect(api.add({ ...repository, requiredCiChecks: [], useWebhook: false })).rejects.toThrow(
+      "already configured",
+    );
+    expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+    expect(await api.requestReview!("https://github.com/Acme/Widget/pull/7")).not.toMatchObject({ review: "accepted" });
+    expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard readding disabled repositories uses daemon policy wiring without resurrecting stale work", async () => {
+  const externalId = "Yeachan-Heo/Gajae-Code";
+  const defaultId = `github-${createHash("sha256").update(externalId.toLowerCase()).digest("hex")}`;
+  const legacyId = `github-${createHash("sha256").update(externalId).digest("hex")}`;
+  for (const id of [defaultId, legacyId, "custom/repository-id"]) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const repository: RepositoryConfig = {
+        id,
+        provider: "github",
+        externalId,
+        owner: "Yeachan-Heo",
+        name: "Gajae-Code",
+        defaultBranch: "main",
+        enabled: true,
+        requirePassedCi: true,
+        requiredCiChecks: ["security"],
+        ciSource: "graphql_status_check_rollup",
+        commentOnSelfReview: true,
+      };
+      const reviewConfigId = policyReviewConfigId(repository);
+      repositories.seedRepository({ ...repository, reviewConfigId, githubHost: "github.com" });
+      const stale = repositories.recordCiAndEnqueue(
+        id,
+        7,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        reviewJobIdentity("b".repeat(40), reviewConfigId),
+      );
+      if (!stale) throw new Error("expected queued work before disabling repository");
+      const api = createProductionRepositoryCliApi({
+        config: { providers: {}, repositories: [] },
+        repositories,
+        gateway: {} as GhGateway,
+        webhookUrl: "",
+        webhookSecret: "",
+      });
+      const runtime = { refreshCi: async () => undefined };
+      const dashboard = handler(
+        createDashboardControls(repositories, runtime, 3, api, createReviewIngress(repositories, runtime)),
+      );
+      const removed = await dashboard(
+        new Request(`http://localhost/dashboard/api/repositories/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: { authorization: auth },
+        }),
+      );
+      expect(removed.status).toBe(200);
+      expect(repositories.listRepositories()).toMatchObject([{ id, enabled: false }]);
+
+      const request = (urlExternalId: string) =>
+        new Request("http://localhost/dashboard/api/repositories", {
+          method: "POST",
+          headers: { authorization: auth, "content-type": "application/json" },
+          body: JSON.stringify({
+            repositoryUrl: `https://github.com/${urlExternalId}`,
+            defaultBranch: "develop",
+            enabled: true,
+            requirePassedCi: false,
+            commentOnSelfReview: false,
+          }),
+        });
+      const withoutUpdateApi = { ...api };
+      delete withoutUpdateApi.update;
+      const withoutUpdate = handler(
+        createDashboardControls(repositories, runtime, 3, withoutUpdateApi, createReviewIngress(repositories, runtime)),
+      );
+      const before = database.sqlite.query("SELECT * FROM repositories").all();
+      const unavailable = await withoutUpdate(request(externalId));
+      expect(unavailable.status).toBe(503);
+      expect(await unavailable.json()).toEqual({ error: "repository_policy_adapter_unavailable" });
+      expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+      for (const urlExternalId of [externalId.toLowerCase(), externalId]) {
+        const disabled = repositories.listRepositories()[0]!;
+        expect(disabled.reviewConfigId).not.toBe(reviewConfigId);
+        const added = await dashboard(request(urlExternalId));
+        expect(added.status).toBe(201);
+        expect(await added.json()).toEqual({ status: "added", id });
+        expect(repositories.listRepositories()).toHaveLength(1);
+        expect(repositories.listRepositories()).toMatchObject([
+          {
+            id,
+            externalId,
+            owner: "Yeachan-Heo",
+            name: "Gajae-Code",
+            defaultBranch: "main",
+            enabled: true,
+            requirePassedCi: true,
+            requiredCiChecks: ["security"],
+            ciSource: "graphql_status_check_rollup",
+            useWebhook: disabled.useWebhook,
+            commentOnSelfReview: true,
+            reviewConfigId,
+          },
+        ]);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(stale.id)).toEqual({
+          state: "CANCELLED",
+        });
+        await api.remove(id);
+      }
+    } finally {
+      database.close();
+    }
+  }
 });
 
 test("dashboard repository creation never reports a derived ID for a conflicting persisted identity", async () => {
@@ -2391,7 +2637,10 @@ test("dashboard repository creation never reports a derived ID for a conflicting
       repositories: {
         list: () => [],
         status: () => [],
-        add: (repository) => repositories.upsertRepository(repository),
+        add: (repository) => {
+          repositories.upsertRepository(repository);
+          return undefined;
+        },
         remove: (id) => repositories.removeRepository(id),
       },
     });
@@ -2436,6 +2685,7 @@ test("dashboard repository creation enforces canonical GitHub URLs before adapte
       status: () => [],
       add: (repository) => {
         added.push(repository);
+        return undefined;
       },
       remove: () => false,
     },
@@ -2579,7 +2829,7 @@ test("dashboard require-passed-ci route validates and persists repository policy
     repositories: {
       list: () => [],
       status: () => [],
-      add: () => {},
+      add: () => undefined,
       remove: () => false,
       setRequirePassedCi: (repositoryId, requirePassedCi) => {
         calls.push({ repositoryId, requirePassedCi });
@@ -2606,7 +2856,7 @@ test("dashboard webhook toggle is strict, same-origin, and reports convergence",
     repositories: {
       list: () => [],
       status: () => [],
-      add: () => {},
+      add: () => undefined,
       remove: () => false,
       setUseWebhook: (repositoryId, useWebhook) => {
         calls.push({ repositoryId, useWebhook });
@@ -3213,7 +3463,7 @@ test("dashboard classifies stored ingress payload conflicts locally without leak
       submitReview: () => {
         // Exercise the real storage exception rather than a message heuristic.
         repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload");
-        return "accepted";
+        return { status: "accepted", repositoryId: "repo", repositoryHost: "github.com", pullRequestNumber: 7 };
       },
     });
     expect(() => repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload")).toThrow(

@@ -1,3 +1,4 @@
+import { controlPath } from "../control/protocol.js";
 import type { PrometheusMetrics } from "../observability/metrics.js";
 import { dashboardSecurityHeaders } from "./dashboard.js";
 import { createWebhookHandler, defaultMaxBodyBytes, type WebhookHandlerOptions } from "./handler.js";
@@ -14,6 +15,8 @@ export interface WebhookServerOptions extends Omit<WebhookHandlerOptions, "secre
   readonly metrics?: PrometheusMetrics;
   /** Optional browser-authenticated review dashboard mounted on this listener. */
   readonly dashboard?: (request: Request) => Promise<Response>;
+  /** Optional authenticated machine control API mounted at /control/v1. */
+  readonly control?: (request: Request) => Promise<Response>;
 }
 
 /** Starts the minimal HTTP ingress; all application behavior remains dependency-injected. */
@@ -38,6 +41,10 @@ export function startWebhookServer(options: WebhookServerOptions) {
             });
     } else if (options.dashboard !== undefined && (path === "/dashboard" || path.startsWith("/dashboard/"))) {
       response = await options.dashboard(request);
+    } else if (options.control !== undefined && path === controlPath) {
+      response = await options.control(request);
+    } else if (path.startsWith("/control/")) {
+      response = new Response("Not found", { status: 404 });
     } else {
       const adapter = options.adapters?.[path];
       response =

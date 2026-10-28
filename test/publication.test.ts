@@ -20,6 +20,7 @@ const repository = {
   owner: "acme",
   name: "widget",
   defaultBranch: "main",
+  githubHost: "github.com",
   enabled: true,
   requirePassedCi: true,
   reviewConfigId,
@@ -96,7 +97,7 @@ function v2Body(job: ReturnType<typeof setupPublicationAuthority>, verdict: "APP
 
 function gateway(run: GhGateway["run"]): GhGateway {
   return {
-    verifyUser: async () => ({ login: "owner" }),
+    verifyUser: async () => ({ id: "123", login: "owner" }),
     getPullRequest: async () => ({
       number: pr.number,
       authorLogin: "another-user",
@@ -123,6 +124,8 @@ function dependencies(
     repositories,
     repositoryId: repository.id,
     gateway: gatewayInstance,
+    publisherUserId: "123",
+    publisherHost: "github.com",
     isCurrent: async () => true,
     pr,
     baseSha,
@@ -149,20 +152,11 @@ test("both publisher targets synchronously fence immediately before exactly one 
   ] as const) {
     const events: string[] = [];
     const body = `body\n<!-- parang:publisher-fence:${target} -->`;
-    const api = gateway(async (args) => {
+    const api = gateway(async (args, stdin) => {
       events.push(args.includes("POST") ? "post" : "read");
-      expect(args).toEqual([
-        "api",
-        "repos/acme/widget/pulls/7/reviews",
-        "--method",
-        "POST",
-        "--raw-field",
-        `event=${event}`,
-        "--raw-field",
-        `body=${body}`,
-        "--raw-field",
-        `commit_id=${headSha}`,
-      ]);
+      expect(args).toEqual(["api", "repos/acme/widget/pulls/7/reviews", "--method", "POST", "--input", "-"]);
+      expect(args.some((argument) => argument.includes(body))).toBeFalse();
+      expect(JSON.parse(String(stdin))).toEqual({ event, body, commit_id: headSha });
       return {
         exitCode: 0,
         stdout: JSON.stringify({
@@ -268,7 +262,7 @@ test("both sealed targets reconcile paginated native reviews without posting", a
             {
               id: 555,
               body,
-              user: { login: "OWNER" },
+              user: { id: 123, login: "renamed-review-owner" },
               state,
               commit_id: headSha.toUpperCase(),
               submitted_at: requestEpoch,
@@ -278,7 +272,11 @@ test("both sealed targets reconcile paginated native reviews without posting", a
         stderr: "",
       };
     });
-    await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body)).resolves.toEqual({
+    api.verifyUser = async (expectedLogin) => {
+      expect(expectedLogin).toBeUndefined();
+      return { id: "123", login: "renamed-authenticated-owner" };
+    };
+    await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body, "123")).resolves.toEqual({
       kind: "MATCH",
       publication: {
         verdict: "APPROVED",
@@ -294,12 +292,100 @@ test("both sealed targets reconcile paginated native reviews without posting", a
   }
 });
 
+test("reconciliation refuses a different authenticated publisher before reading reviews", async () => {
+  let reads = 0;
+  const api = gateway(async () => {
+    reads += 1;
+    return { exitCode: 0, stdout: "[[]]", stderr: "" };
+  });
+  api.verifyUser = async (expectedLogin) => {
+    expect(expectedLogin).toBeUndefined();
+    return { id: "124", login: "owner" };
+  };
+  await expect(
+    reconcilePublishedVerdict(api, "formal_review", "APPROVED", pr, "body\n<!-- parang:publisher -->", "123"),
+  ).resolves.toMatchObject({ kind: "INCONCLUSIVE" });
+  expect(reads).toBe(0);
+});
+
+test("reconciliation refuses missing or malformed authenticated IDs before reading reviews", async () => {
+  for (const id of [undefined, null, "", "0", "-1", "01", "1.5", 123]) {
+    let reads = 0;
+    const api = gateway(async () => {
+      reads += 1;
+      return { exitCode: 0, stdout: "[[]]", stderr: "" };
+    });
+    api.verifyUser = async () => ({ id, login: "owner" }) as never;
+    await expect(
+      reconcilePublishedVerdict(api, "formal_review", "APPROVED", pr, "body\n<!-- parang:missing-publisher -->", "123"),
+    ).resolves.toMatchObject({ kind: "INCONCLUSIVE" });
+    expect(reads).toBe(0);
+  }
+});
+
+test("adjacent large publisher IDs cannot impersonate each other on either target", async () => {
+  for (const [target, state] of [
+    ["formal_review", "APPROVED"],
+    ["pr_comment", "COMMENTED"],
+  ] as const) {
+    const body = "body\n<!-- parang:large-publisher -->";
+    const review = { id: 555, body, state, commit_id: headSha, submitted_at: requestEpoch };
+    for (const actorId of ["9007199254740992", "9007199254740993"]) {
+      const api = gateway(async () => ({
+        exitCode: 0,
+        stdout: `[[${JSON.stringify(review).slice(0, -1)},"user":{"id":${actorId},"login":"owner"}}]]`,
+        stderr: "",
+      }));
+      api.verifyUser = async () => ({ id: "9007199254740993", login: "owner" });
+      await expect(
+        reconcilePublishedVerdict(api, target, "APPROVED", pr, body, "9007199254740993"),
+      ).resolves.toMatchObject({ kind: actorId === "9007199254740993" ? "MATCH" : "NOT_OBSERVED" });
+    }
+  }
+});
+
+test("native review result IDs remain positive safe numbers", async () => {
+  const body = "body\n<!-- parang:safe-review-id -->";
+  for (const id of [555, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1, "555", 0, -1, 1.5]) {
+    const review = {
+      id,
+      body,
+      user: { id: 123, login: "owner" },
+      state: "APPROVED",
+      commit_id: headSha,
+      submitted_at: requestEpoch,
+    };
+    const api = gateway(async (args) => ({
+      exitCode: 0,
+      stdout: JSON.stringify(args.includes("POST") ? review : [[review]]),
+      stderr: "",
+    }));
+    const result = publishVerdict(
+      api,
+      "APPROVED",
+      pr,
+      body,
+      false,
+      async () => "formal_review",
+      () => {},
+    );
+    const observation = reconcilePublishedVerdict(api, "formal_review", "APPROVED", pr, body, "123");
+    if (typeof id === "number" && Number.isSafeInteger(id) && id > 0) {
+      await expect(result).resolves.toMatchObject({ reviewId: id });
+      await expect(observation).resolves.toMatchObject({ kind: "MATCH", publication: { reviewId: id } });
+    } else {
+      await expect(result).rejects.toMatchObject({ phase: "post" });
+      await expect(observation).resolves.toMatchObject({ kind: "INCONCLUSIVE" });
+    }
+  }
+});
+
 test("comment reconciliation requires the exact body, marker, user, head, and COMMENTED state", async () => {
   const body = "Changes requested\n<!-- parang:comment-review -->";
   const review = {
     id: 555,
     body,
-    user: { login: "owner" },
+    user: { id: 123, login: "owner" },
     state: "COMMENTED",
     commit_id: headSha,
     submitted_at: requestEpoch,
@@ -307,7 +393,7 @@ test("comment reconciliation requires the exact body, marker, user, head, and CO
   for (const mismatch of [
     { body: `${body}\nedited` },
     { body: `${body}\n<!-- parang:second-marker -->` },
-    { user: { login: "another-user" } },
+    { user: { id: 124, login: "owner" } },
     { commit_id: baseSha },
     { state: "APPROVED" },
     { state: "CHANGES_REQUESTED" },
@@ -319,12 +405,12 @@ test("comment reconciliation requires the exact body, marker, user, head, and CO
       stdout: JSON.stringify([[{ ...review, ...mismatch }]]),
       stderr: "",
     }));
-    await expect(reconcilePublishedVerdict(api, "pr_comment", "CHANGES_REQUESTED", pr, body)).resolves.toEqual({
+    await expect(reconcilePublishedVerdict(api, "pr_comment", "CHANGES_REQUESTED", pr, body, "123")).resolves.toEqual({
       kind: "NOT_OBSERVED",
     });
   }
   const api = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([[review]]), stderr: "" }));
-  await expect(reconcilePublishedVerdict(api, "pr_comment", "CHANGES_REQUESTED", pr, body)).resolves.toEqual({
+  await expect(reconcilePublishedVerdict(api, "pr_comment", "CHANGES_REQUESTED", pr, body, "123")).resolves.toEqual({
     kind: "MATCH",
     publication: {
       verdict: "CHANGES_REQUESTED",
@@ -342,24 +428,53 @@ test("formal review reconciliation retains verdict and dismissal semantics", asy
   const body = "body\n<!-- parang:formal-review -->";
   for (const verdict of ["APPROVED", "CHANGES_REQUESTED"] as const) {
     for (const state of ["APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED"]) {
-      const review = { id: 555, body, user: { login: "owner" }, state, commit_id: headSha, submitted_at: requestEpoch };
+      const review = {
+        id: 555,
+        body,
+        user: { id: 123, login: "owner" },
+        state,
+        commit_id: headSha,
+        submitted_at: requestEpoch,
+      };
       const api = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([[review]]), stderr: "" }));
-      await expect(reconcilePublishedVerdict(api, "formal_review", verdict, pr, body)).resolves.toMatchObject({
+      await expect(reconcilePublishedVerdict(api, "formal_review", verdict, pr, body, "123")).resolves.toMatchObject({
         kind: state === verdict || state === "DISMISSED" ? "MATCH" : "NOT_OBSERVED",
       });
     }
   }
 });
 
-test("anonymous and pending reviews are nonmatches without poisoning exact published matches", async () => {
+test("unknown actors block absence but never mask exact published matches", async () => {
   const body = "body\n<!-- parang:nullable-review -->";
   for (const [target, state] of [
     ["formal_review", "APPROVED"],
     ["pr_comment", "COMMENTED"],
   ] as const) {
-    const review = { id: 555, body, user: { login: "owner" }, state, commit_id: headSha, submitted_at: requestEpoch };
+    const review = {
+      id: 555,
+      body,
+      user: { id: 123, login: "owner" },
+      state,
+      commit_id: headSha,
+      submitted_at: requestEpoch,
+    };
     for (const nonmatch of [
       { ...review, user: null },
+      ...[
+        undefined,
+        false,
+        "owner",
+        [],
+        {},
+        { login: null },
+        { login: 1 },
+        { login: "" },
+        { login: "owner" },
+        ...[null, false, "123", 0, -1, 1.5, {}, []].map((id) => ({ id, login: "owner" })),
+      ].map((user) => ({
+        ...review,
+        user,
+      })),
       { ...review, state: "PENDING", submitted_at: null },
       { ...review, state: "PENDING", submitted_at: undefined },
       { ...review, state: "PENDING", user: null, commit_id: null, submitted_at: undefined },
@@ -372,7 +487,7 @@ test("anonymous and pending reviews are nonmatches without poisoning exact publi
         [[review], [nonmatch]],
       ]) {
         const api = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify(pages), stderr: "" }));
-        await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body)).resolves.toEqual(
+        await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body, "123")).resolves.toMatchObject(
           pages.some((page) => page.some((record) => record === review))
             ? {
                 kind: "MATCH",
@@ -386,25 +501,28 @@ test("anonymous and pending reviews are nonmatches without poisoning exact publi
                   reviewState: state,
                 },
               }
-            : { kind: "NOT_OBSERVED" },
+            : { kind: nonmatch.state === "PENDING" && nonmatch.user === review.user ? "NOT_OBSERVED" : "INCONCLUSIVE" },
         );
       }
     }
   }
 });
 
-test("malformed users and timestamps fail closed even alongside an exact published match", async () => {
+test("malformed timestamps fail closed even alongside an exact published match", async () => {
   const body = "body\n<!-- parang:malformed-published-review -->";
   for (const [target, state] of [
     ["formal_review", "APPROVED"],
     ["pr_comment", "COMMENTED"],
   ] as const) {
-    const review = { body, user: { login: "owner" }, state, commit_id: headSha, submitted_at: requestEpoch };
+    const review = {
+      id: 555,
+      body,
+      user: { id: 123, login: "owner" },
+      state,
+      commit_id: headSha,
+      submitted_at: requestEpoch,
+    };
     for (const malformed of [
-      ...[undefined, false, "owner", [], {}, { login: null }, { login: 1 }, { login: "" }].map((user) => ({
-        ...review,
-        user,
-      })),
       ...[undefined, null, false, 1, {}, [], "invalid"].map((submitted_at) => ({ ...review, submitted_at })),
       ...[false, 1, {}, [], "invalid"].map((submitted_at) => ({ ...review, state: "PENDING", submitted_at })),
       { ...review, user: null, submitted_at: "invalid" },
@@ -416,7 +534,7 @@ test("malformed users and timestamps fail closed even alongside an exact publish
         [[review], [malformed]],
       ]) {
         const api = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify(pages), stderr: "" }));
-        await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body)).resolves.toMatchObject({
+        await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body, "123")).resolves.toMatchObject({
           kind: "INCONCLUSIVE",
           error: { phase: "preflight" },
         });
@@ -427,7 +545,13 @@ test("malformed users and timestamps fail closed even alongside an exact publish
 
 test("unreadable native review pages or records never establish absence", async () => {
   const body = "body\n<!-- parang:malformed-review -->";
-  const review = { body, user: { login: "owner" }, state: "COMMENTED", commit_id: headSha, submitted_at: requestEpoch };
+  const review = {
+    body,
+    user: { id: 123, login: "owner" },
+    state: "COMMENTED",
+    commit_id: headSha,
+    submitted_at: requestEpoch,
+  };
   for (const target of ["formal_review", "pr_comment"] as const) {
     for (const payload of [
       "not json",
@@ -452,13 +576,13 @@ test("unreadable native review pages or records never establish absence", async 
       ].map((record) => JSON.stringify([[], [record]])),
     ]) {
       const api = gateway(async () => ({ exitCode: 0, stdout: payload, stderr: "" }));
-      await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body)).resolves.toMatchObject({
+      await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body, "123")).resolves.toMatchObject({
         kind: "INCONCLUSIVE",
         error: { phase: "preflight" },
       });
     }
     const empty = gateway(async () => ({ exitCode: 0, stdout: "[[]]", stderr: "" }));
-    await expect(reconcilePublishedVerdict(empty, target, "APPROVED", pr, body)).resolves.toEqual({
+    await expect(reconcilePublishedVerdict(empty, target, "APPROVED", pr, body, "123")).resolves.toEqual({
       kind: "NOT_OBSERVED",
     });
   }
@@ -528,7 +652,7 @@ test("incomplete sealed-target reads remain inconclusive", async () => {
     throw new Error("visibility lag");
   });
   await expect(
-    reconcilePublishedVerdict(api, "pr_comment", "APPROVED", pr, "body\n<!-- parang:lag -->"),
+    reconcilePublishedVerdict(api, "pr_comment", "APPROVED", pr, "body\n<!-- parang:lag -->", "123"),
   ).resolves.toMatchObject({ kind: "INCONCLUSIVE" });
 });
 
@@ -539,7 +663,7 @@ test("invalid sealed reconciliation targets fail closed before GitHub reads", as
     return { exitCode: 0, stdout: "[]", stderr: "" };
   });
   await expect(
-    reconcilePublishedVerdict(api, "invalid" as never, "APPROVED", pr, "body\n<!-- parang:invalid-target -->"),
+    reconcilePublishedVerdict(api, "invalid" as never, "APPROVED", pr, "body\n<!-- parang:invalid-target -->", "123"),
   ).resolves.toMatchObject({ kind: "INCONCLUSIVE", error: { phase: "preflight" } });
   expect(reads).toBe(0);
 });
@@ -657,6 +781,74 @@ test("post-fence AbortError cannot POST again or rematerialize when only request
     ).toEqual({
       count: 1,
     });
+  } finally {
+    database.close();
+  }
+});
+
+test("case-insensitive authenticated publisher resumes an exact unfenced intent with the same stable ID", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const job = setupPublicationAuthority(repositories);
+    const body = v2Body(job, "APPROVED");
+    const description = descriptionIdentity();
+    const identity = {
+      channel: "ci_failure" as const,
+      repositoryId: repository.id,
+      pullRequestNumber: pr.number,
+      headSha,
+      baseSha,
+      verdict: "APPROVED" as const,
+      evidenceEpoch: job.evidenceEpoch!,
+      requestEpoch: job.requestEpoch!,
+      ciFingerprint: job.ciFingerprint!,
+      reviewConfigId,
+      policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projectionDigest,
+      descriptionSnapshotKey: description.snapshotKey,
+    };
+    const legacy = repositories.materializePublicationIntentV2({
+      ...identity,
+      body,
+      publisherUserId: "123",
+      publisherLogin: "yeachan-heo",
+      publisherHost: "github.com",
+    });
+    let posts = 0;
+    const api = gateway(async (args) => {
+      if (args.includes("POST")) posts += 1;
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ id: 909, commit_id: headSha, state: "APPROVED", submitted_at: requestEpoch }),
+        stderr: "",
+      };
+    });
+    api.verifyUser = async () => ({ id: "123", login: "Yeachan-Heo" });
+
+    await expect(
+      publishReview("APPROVED", {
+        ...dependencies(repositories, job, body, api),
+        publisherHost: "github.com",
+      }),
+    ).resolves.toMatchObject({ kind: "published", code: "publication_confirmed" });
+
+    expect(posts).toBe(1);
+    expect(legacy).toMatchObject({ intentId: expect.any(String), actionId: expect.any(String) });
+    expect(
+      database.sqlite
+        .query("SELECT publisher_user_id, publisher_login, publisher_host FROM review_publication_intents")
+        .get(),
+    ).toEqual({
+      publisher_user_id: "123",
+      publisher_login: "yeachan-heo",
+      publisher_host: "github.com",
+    });
+    expect(
+      database.sqlite.query("SELECT publisher_login, publisher_host FROM publication_pre_post_publishers_v1").all(),
+    ).toEqual([]);
   } finally {
     database.close();
   }

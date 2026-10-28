@@ -16,6 +16,7 @@ import {
   startDaemonLifecycle as startControlPlaneLifecycle,
 } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
 import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
@@ -71,6 +72,7 @@ const repository = {
   name: "widget",
   defaultBranch: "main",
   enabled: true,
+  githubHost: "github.com",
   reviewConfigId: "c".repeat(64),
 };
 const headSha = "a".repeat(40);
@@ -275,6 +277,81 @@ test("daemon policy identity binds the controller execution contract", () => {
   }
 });
 
+test("daemon rejects unbound legacy repositories before seeding or reconciling on every configured host", () => {
+  for (const [providers, host, configuredLegacy] of [
+    [{}, "github.com", true],
+    [{}, "github.com", false],
+    [{ github: { apiUrl: "https://git.example.com" } }, "git.example.com", true],
+    [{ github: { apiUrl: "https://git.example.com" } }, "git.example.com", false],
+  ] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const existing = { ...repository, id: "existing", githubHost: host, reviewConfigId: "0".repeat(64) };
+      const { githubHost: _githubHost, ...legacyPolicy } = repository;
+      const legacy = {
+        ...legacyPolicy,
+        id: "legacy",
+        externalId: "legacy",
+        enabled: configuredLegacy,
+      };
+      const added = { ...repository, id: "new", externalId: "new" };
+      repositories.upsertRepository(existing);
+      repositories.upsertRepository(legacy);
+      const config: ParangConfig = {
+        providers,
+        repositories: configuredLegacy ? [existing, added, legacy] : [existing, added],
+      };
+      const before = database.sqlite.query("SELECT * FROM repositories ORDER BY id").all();
+      const seed = spyOn(repositories, "seedRepository");
+      const reconcile = spyOn(repositories, "reconcileRepositoryPolicy");
+
+      expect(() => seedRepositoryPolicies(config, repositories)).toThrow(
+        "Repository legacy has no durable GitHub host identity",
+      );
+      expect(seed).not.toHaveBeenCalled();
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(database.sqlite.query("SELECT * FROM repositories ORDER BY id").all()).toEqual(before);
+
+      const binding = createRepositoryHostBindingCliApi(config, repositories);
+      binding.bindLegacyRepositoryHostV1!({
+        repositoryId: legacy.id,
+        expectedIdentity: { id: legacy.id, provider: "github", externalId: legacy.externalId },
+        fromHost: null,
+        toHost: host,
+        operator: "operator",
+        reason: "Confirmed repository host",
+        requestReceiptId: "legacy-host-receipt",
+      });
+      seedRepositoryPolicies(config, repositories);
+      expect(repositories.listRepositories().find(({ id }) => id === legacy.id)).toMatchObject({
+        enabled: configuredLegacy,
+        githubHost: host,
+      });
+      expect(repositories.listRepositories().find(({ id }) => id === added.id)).toMatchObject({ githubHost: host });
+      expect(repositories.listRepositories().find(({ id }) => id === existing.id)).toMatchObject({ githubHost: host });
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("daemon rejects a known mismatched host before creating configured repositories", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "git.example.com" });
+    const before = database.sqlite.query("SELECT * FROM repositories").all();
+    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, id: "new" }] };
+    expect(() => seedRepositoryPolicies(config, repositories)).toThrow(
+      "durably bound to GitHub host git.example.com; configured host is github.com",
+    );
+    expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
 test("daemon startup reconciles a stale repository policy identity without changing lifecycle state", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -295,6 +372,7 @@ test("daemon startup reconciles a stale repository policy identity without chang
     };
     repositories.upsertRepository({
       ...configured,
+      githubHost: "github.com",
       reviewConfigId: "0".repeat(64),
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
@@ -371,7 +449,11 @@ test("normal policy seed projects current CI and repairs missing digest without 
       useWebhook: true,
       policyDigest: digest,
     });
-    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(jobBefore);
+    expect(jobBefore).toMatchObject({ state: "QUEUED" });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toMatchObject({
+      state: "CANCELLED",
+      completion_code: "review_config_changed",
+    });
     expect(
       database.sqlite
         .query<{ policy_digest: string }, [string]>("SELECT policy_digest FROM ci_snapshots WHERE id = ?")
@@ -528,10 +610,10 @@ test("empty policy seed applies DB-only review identity transitions with normal 
       requiredCiChecks: ["Build"],
     };
     const previousProviders: ParangConfig["providers"] = {
-      github: { apiUrl: "https://previous.example" },
+      github: { apiUrl: "https://api.github.com" },
     };
     const config: ParangConfig = {
-      providers: { github: { apiUrl: "https://current.example" } },
+      providers: { github: { apiUrl: "https://github.com" } },
       repositories: [],
     };
     const previousReviewConfigId = policyReviewConfigId(settings, previousProviders);
@@ -732,7 +814,7 @@ test("daemon ingress target provider follows repository add, remove, and disable
       payload: {
         action: "opened",
         number: 7,
-        repository: { full_name: targetRepository.externalId },
+        repository: { full_name: targetRepository.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, html_url: pullRequestUrl, head: { sha: headSha }, base: { sha: baseSha } },
         sender: { login: "owner" },
       },
@@ -966,7 +1048,7 @@ test.each([
       ingress,
     );
     const url = "https://github.com/acme/widget/pull/7";
-    expect(await controls.submitReview!(url)).toBe("accepted");
+    expect((await controls.submitReview!(url)).status).toBe("accepted");
     const receipt = () =>
       database.sqlite
         .query<{ id: string; payload_hash: string }, []>("SELECT id, payload_hash FROM review_ingress")
@@ -996,10 +1078,8 @@ test.each([
       if (payload === "changed")
         description = createDescriptionObservationV1({ title: `Retry ${cycle}`, body: `Updated body ${cycle}` });
       const retryUrl = payload === "changed" && cycle % 2 === 0 ? `${url}/` : url;
-      expect(await Promise.all([controls.submitReview!(retryUrl), controls.submitReview!(retryUrl)])).toEqual([
-        "accepted",
-        "duplicate",
-      ]);
+      const submissions = await Promise.all([controls.submitReview!(retryUrl), controls.submitReview!(retryUrl)]);
+      expect(submissions.map(({ status }) => status)).toEqual(["accepted", "duplicate"]);
       const receipts = receipt();
       expect(receipts).toHaveLength(1);
       expect(receipts[0]?.id).toBe(originalReceipt.id);
@@ -1301,7 +1381,13 @@ test.each(
       }),
     };
     const body = `original owner publication\n${publicationMarkerV2(publication)}`;
-    const action = owner.materializePublicationIntentV2({ ...publication, body });
+    const action = owner.materializePublicationIntentV2({
+      ...publication,
+      body,
+      publisherUserId: "12345",
+      publisherLogin: "reviewer",
+      publisherHost: repository.githubHost,
+    });
     const reservation = owner.reservePublicationIntentV2(action.intentId, action.actionId, {
       jobId: old.id,
       jobEpoch: old.evidenceEpoch,
@@ -1312,6 +1398,8 @@ test.each(
       ...action,
       actionKey: publicationActionKeyV2(publication),
       bodyDigest: publicationBodyDigestV2(body),
+      publisherUserId: "12345",
+      publisherHost: repository.githubHost,
       claimToken: reservation.claimToken,
       target: "formal_review" as const,
     };
@@ -1588,7 +1676,7 @@ test("composed dashboard execution list uses actual runs and stops through job c
         sessionAborts.push(sessionId);
       },
     };
-    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
+    const repositoryLifecycle = { list: () => [], status: () => [], add: () => undefined, remove: () => true };
     const ingress = {
       targets: durableGitHubTargets(repositories),
       reviews: new ReviewIngressDispatcher({
@@ -1766,7 +1854,7 @@ test("dashboard retry without an operator retry adapter leaves failures terminal
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
-    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
+    const repositoryLifecycle = { list: () => [], status: () => [], add: () => undefined, remove: () => true };
     const ingress = {
       targets: durableGitHubTargets(repositories),
       reviews: new ReviewIngressDispatcher({
@@ -2343,7 +2431,7 @@ test("PR webhook CI policy rotation at the storage boundary does not abort a fre
       payload: {
         action: "synchronize",
         number: 7,
-        repository: { full_name: captured.externalId },
+        repository: { full_name: captured.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
       },
     };
@@ -2548,7 +2636,7 @@ test("edited webhook with an obsolete same-config digest records evidence withou
       payload: {
         action: "edited",
         number: 7,
-        repository: { full_name: captured.externalId },
+        repository: { full_name: captured.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" },
         sender: { login: "owner" },
       },
@@ -2682,7 +2770,7 @@ test("edited webhook preserves missing source policy fields and cannot cancel cu
       payload: {
         action: "edited",
         number: 7,
-        repository: { full_name: captured.externalId },
+        repository: { full_name: captured.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" },
         sender: { login: "owner" },
       },
@@ -2769,7 +2857,7 @@ test("webhook events are ignored for the default polling-only repository", async
         deliveryId: "polling-only",
         event: "pull_request",
         payload: {
-          repository: { full_name: repository.externalId },
+          repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
           pull_request: { number: 7, head: { sha: headSha } },
         },
       },
@@ -2807,7 +2895,11 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
       deliveryId: "delivery-1",
       event: "pull_request",
       payload: {
-        repository: { id: repository.externalId, full_name: repository.externalId },
+        repository: {
+          id: repository.externalId,
+          full_name: repository.externalId,
+          html_url: "https://github.com/acme/widget",
+        },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     };
@@ -2945,7 +3037,7 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
       payload: {
         action: "edited",
         number: 7,
-        repository: { full_name: configured.externalId },
+        repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" },
         sender: { login: "owner" },
       },
@@ -3054,7 +3146,7 @@ test("edited lifecycle rejects assignment removal observed after the initial che
       payload: {
         action: "edited",
         number: 7,
-        repository: { full_name: configured.externalId },
+        repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" },
         sender: { login: "owner" },
       },
@@ -3111,7 +3203,7 @@ test("edited lifecycle does not queue an automatic draft when the authoritative 
       payload: {
         action: "edited",
         number: 7,
-        repository: { full_name: configured.externalId },
+        repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha } },
         sender: { login: "owner" },
       },
@@ -3148,7 +3240,7 @@ test("edited lifecycle remains ignored and idempotent when assignment is absent"
       payload: {
         action: "edited",
         number: 7,
-        repository: { full_name: configured.externalId },
+        repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha } },
         sender: { login: "owner" },
       },
@@ -3202,7 +3294,7 @@ test("review-requested webhook persists a fallback card before CI evidence exist
         event: "pull_request",
         payload: {
           action: "review_requested",
-          repository: { full_name: repository.externalId },
+          repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
           requested_reviewer: { login: "reviewer" },
           review_request: { created_at: "2026-08-21T00:00:00.000Z" },
           pull_request: { number: 7, head: { sha: headSha } },
@@ -3252,7 +3344,7 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
         event: "pull_request",
         payload: {
           action: "review_requested",
-          repository: { full_name: repository.externalId },
+          repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
           requested_reviewer: { login: "reviewer" },
           review_request: { created_at: "2026-08-21T00:00:00.000Z" },
           pull_request: { number: 7, head: { sha: headSha } },
@@ -3583,7 +3675,11 @@ test("stale pull request webhooks preserve the current head's pending CI observa
       deliveryId: "stale-delivery",
       event: "pull_request",
       payload: {
-        repository: { id: repository.externalId, full_name: repository.externalId },
+        repository: {
+          id: repository.externalId,
+          full_name: repository.externalId,
+          html_url: "https://github.com/acme/widget",
+        },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     };
@@ -3620,7 +3716,7 @@ test("pull-request webhook identifies an opted-in repository by GitHub full_name
       deliveryId: "delivery-full-name",
       event: "pull_request",
       payload: {
-        repository: { id: 987, full_name: "acme/widget" },
+        repository: { id: 987, full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     }),
@@ -3650,7 +3746,11 @@ test("webhook dispatch honors production repository add and removal lifecycle", 
       deliveryId,
       event: "pull_request",
       payload: {
-        repository: { id: repository.externalId, full_name: repository.externalId },
+        repository: {
+          id: repository.externalId,
+          full_name: repository.externalId,
+          html_url: "https://github.com/acme/widget",
+        },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     });
@@ -3690,7 +3790,11 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
       deliveryId: "delivery-retry",
       event: "pull_request",
       payload: {
-        repository: { id: repository.externalId, full_name: repository.externalId },
+        repository: {
+          id: repository.externalId,
+          full_name: repository.externalId,
+          html_url: "https://github.com/acme/widget",
+        },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     };
@@ -3735,7 +3839,11 @@ test("PENDING webhook observation schedules no review until a PASSED observation
       deliveryId,
       event: "pull_request",
       payload: {
-        repository: { id: repository.externalId, full_name: repository.externalId },
+        repository: {
+          id: repository.externalId,
+          full_name: repository.externalId,
+          html_url: "https://github.com/acme/widget",
+        },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     });
@@ -4413,7 +4521,7 @@ test("production refresh persists a closed exact head without querying checks", 
         PARANG_GJC_AGENT_DIR: "/tmp/parang-gjc-agent",
       },
       runner: async ({ args }: { readonly args: readonly string[] }) => {
-        if (args[1] === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+        if (args[1] === "user") return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "owner" }), stderr: "" };
         if (args[1] === "checks") {
           checkQueries += 1;
           throw new Error("closed pull request must not query checks");
@@ -4471,7 +4579,11 @@ test("a fresh daemon instance does not resurrect a repository removed from SQLit
         deliveryId: "stale-toml",
         event: "pull_request",
         payload: {
-          repository: { id: repository.externalId, full_name: repository.externalId },
+          repository: {
+            id: repository.externalId,
+            full_name: repository.externalId,
+            html_url: "https://github.com/acme/widget",
+          },
           pull_request: { number: 7, head: { sha: headSha } },
         },
       },
@@ -4748,7 +4860,7 @@ test("lifecycle does not bypass normalized ingress for pull-request review reque
       event: "pull_request_review",
       payload: {
         action,
-        repository: { full_name: repository.externalId },
+        repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha } },
         review: { state, commit_id: commit },
       },
@@ -4802,7 +4914,7 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
       deliveryId: "heartbeated",
       event: "pull_request",
       payload: {
-        repository: { full_name: repository.externalId },
+        repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     };

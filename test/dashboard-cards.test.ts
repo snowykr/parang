@@ -25,6 +25,7 @@ const repository = {
   owner: "acme",
   name: "cards",
   defaultBranch: "main",
+  githubHost: "github.com",
   requirePassedCi: true,
   reviewConfigId,
 };
@@ -384,7 +385,16 @@ function publicationIdentity(
 }
 function materialize(repositories: Repositories, publicationIdentity: PublicationIntentV2Identity, label: string) {
   const body = `${label}\n${publicationMarkerV2(publicationIdentity)}`;
-  return { body, action: repositories.materializePublicationIntentV2({ ...publicationIdentity, body }) };
+  return {
+    body,
+    action: repositories.materializePublicationIntentV2({
+      ...publicationIdentity,
+      body,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
+    }),
+  };
 }
 function setPublicationState(
   database: ParangDatabase,

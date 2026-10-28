@@ -3,7 +3,12 @@
 import { ConfigError, loadConfigFile } from "../config/load.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
-import { createProductionRepositoryCliApiFromEnvironment, runCli, seedRepositoryPolicies } from "./main.js";
+import {
+  createProductionRepositoryCliApiFromEnvironment,
+  createRepositoryHostBindingCliApi,
+  runCli,
+  seedRepositoryPolicies,
+} from "./main.js";
 
 const argv = Bun.argv.slice(2);
 try {
@@ -14,10 +19,21 @@ try {
     const database = new ParangDatabase(databasePath);
     try {
       const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
-      seedRepositoryPolicies(config, new Repositories(database));
-      process.exitCode = await runCli(argv, {
-        repositories: createProductionRepositoryCliApiFromEnvironment(config, new Repositories(database)),
-      });
+      const repositories = new Repositories(database);
+      // Exact-fence operator commands use local storage only, before policy seeding or token admission.
+      if (
+        argv[0] === "repo" &&
+        (argv[1] === "bind-host" || argv[1] === "recovery-list" || argv[1] === "attest-publication")
+      ) {
+        process.exitCode = await runCli(argv, {
+          repositories: createRepositoryHostBindingCliApi(config, repositories),
+        });
+      } else {
+        seedRepositoryPolicies(config, repositories);
+        process.exitCode = await runCli(argv, {
+          repositories: createProductionRepositoryCliApiFromEnvironment(config, repositories),
+        });
+      }
     } finally {
       database.close();
     }

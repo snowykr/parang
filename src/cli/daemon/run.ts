@@ -1,6 +1,8 @@
 import { loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
+import { createControlService } from "../../control/service.js";
 import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
+import { createControlHandler, validateControlToken } from "../../http/control.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { startWebhookServer } from "../../http/server.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
@@ -29,6 +31,7 @@ import {
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
 import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../../runtime/production.js";
+import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
@@ -47,6 +50,8 @@ import {
   requiredEnvironment,
 } from "./process.js";
 export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntime): Promise<void> {
+  const controlToken = process.env.PARANG_CONTROL_TOKEN;
+  if (controlToken !== undefined) validateControlToken(controlToken);
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
   const webhookSecret = process.env.PARANG_GITHUB_WEBHOOK_SECRET;
@@ -105,6 +110,21 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     const dashboardUser = process.env.PARANG_DASHBOARD_USER;
     const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
     const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
+    const controls = createDashboardControls(
+      repositories,
+      daemonRuntime,
+      initialConcurrency,
+      repositoryLifecycle,
+      ingress,
+    );
+    const control =
+      controlToken === undefined
+        ? undefined
+        : createControlHandler({
+            token: controlToken,
+            service: createControlService(controls, repositoryLifecycle, createControlReviewReader(database)),
+            diagnose: (component, error) => daemonRuntime.diagnose?.({ component, error }),
+          });
     const dashboard =
       trustedTailnetDashboard ||
       (dashboardUser !== undefined &&
@@ -113,13 +133,8 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         dashboardPassword.length > 0)
         ? createDashboardHandler({
             ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
-            controls: createDashboardControls(
-              repositories,
-              daemonRuntime,
-              initialConcurrency,
-              repositoryLifecycle,
-              ingress,
-            ),
+            repositoryHost: configuredGitHubHost(config) ?? "github.com",
+            controls,
           })
         : undefined;
     let server: ReturnType<typeof startWebhookServer> | undefined;
@@ -138,6 +153,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
             }),
         ...(Object.keys(adapters).length === 0 ? {} : { adapters }),
         ...(dashboard === undefined ? {} : { dashboard }),
+        ...(control === undefined ? {} : { control }),
         metrics: prometheus,
       });
       await shutdown.wait;
@@ -294,7 +310,17 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     },
     submitReview: async (pullRequestUrl: string) => {
       const intent = manualGitHubReviewIntent(pullRequestUrl, "dashboard", ingress.targets);
-      return ingress.reviews.dispatch(intent);
+      const selected = repositories.getEnabledRepository(intent.repositoryId);
+      const requestedHost = new URL(pullRequestUrl).host;
+      if (selected?.githubHost === undefined || selected.githubHost !== requestedHost)
+        throw new TypeError("Review request does not identify an enabled host-bound repository");
+      const status = await ingress.reviews.dispatch(intent);
+      return {
+        status,
+        repositoryId: intent.repositoryId,
+        repositoryHost: selected.githubHost,
+        pullRequestNumber: intent.pullRequestNumber,
+      };
     },
     repositories: {
       list: () => repositoryLifecycle.list(),
@@ -302,9 +328,19 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
       add: async (input: RepositoryConfig) => {
         const parsed = parseRepository(input);
         await repositoryLifecycle.add(parsed);
+        return undefined;
       },
+      ...(repositoryLifecycle.update === undefined
+        ? {}
+        : { update: repositoryLifecycle.update.bind(repositoryLifecycle) }),
       remove: (id: string) => repositoryLifecycle.remove(id),
-      setRequirePassedCi: (repositoryId: string, requirePassedCi: boolean) => {
+      setRequirePassedCi: async (repositoryId: string, requirePassedCi: boolean) => {
+        if (repositoryLifecycle.update !== undefined) {
+          if (!(await repositoryLifecycle.list()).some((repository) => repository.id === repositoryId))
+            return "not_found";
+          await repositoryLifecycle.update(repositoryId, { requirePassedCi });
+          return "updated";
+        }
         const result = store.setRequirePassedCi?.(repositoryId, requirePassedCi);
         return result ?? "not_found";
       },
@@ -633,27 +669,34 @@ function jsonInteractionType(body: string): number | undefined {
 }
 
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
-  const githubHost = configuredGitHubHost(config);
+  const githubHost = configuredGitHubHost(config) ?? "github.com";
   const policyDigest = gjcReviewPolicyDigest();
-  const configuredRepositoryIds = new Set(config.repositories.map((repository) => repository.id));
+  for (const repository of repositories.listRepositories()) {
+    if (repository.githubHost !== undefined && repository.githubHost !== githubHost)
+      throw new Error(
+        `Repository ${repository.id} is durably bound to GitHub host ${repository.githubHost}; configured host is ${githubHost}`,
+      );
+    if (repository.githubHost === undefined)
+      throw new Error(
+        `Repository ${repository.id} has no durable GitHub host identity; use repo bind-host to explicitly bind it to ${githubHost}`,
+      );
+  }
   for (const repository of config.repositories) {
     const reviewConfigId = policyReviewConfigId(repository, config.providers);
     repositories.seedRepository({
       ...repository,
       reviewConfigId,
       policyDigest,
-      ...(githubHost === undefined ? {} : { githubHost }),
+      githubHost,
     });
-    repositories.setCiSource(repository.id, repository.ciSource ?? "rest_check_runs");
-    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview, policyDigest);
   }
   for (const repository of repositories.listRepositories()) {
-    if (configuredRepositoryIds.has(repository.id)) continue;
     repositories.reconcileRepositoryPolicy(
       repository.id,
       policyReviewConfigId(repository, config.providers),
       repository.commentOnSelfReview,
       policyDigest,
+      githubHost,
     );
   }
 }
@@ -667,20 +710,18 @@ export async function provisionSeededRepositories(
   if (rateLimitGate?.isBlocked()) return;
   for (const repository of repositories.listRepositories()) {
     try {
-      if (repository.useWebhook === true && repository.enabled) {
-        if (repository.webhookState === "enabled" && lifecycle.ensureWebhookEvents)
-          await lifecycle.ensureWebhookEvents(policyRepository(repository));
-        else if (lifecycle.setUseWebhook) await lifecycle.setUseWebhook(repository.id, true);
-      } else if (repository.webhookId !== undefined && lifecycle.setUseWebhook) {
-        // Legacy records are deliberately OFF after migration. Cleanup is
-        // best-effort and never blocks polling/startup.
-        await lifecycle.setUseWebhook(repository.id, false);
-      }
+      const current = repositories.listRepositories().find((candidate) => candidate.id === repository.id);
+      if (current === undefined || lifecycle.ensureWebhookEvents === undefined) continue;
+      if (
+        (current.enabled && current.useWebhook === true) ||
+        current.webhookId !== undefined ||
+        (current.webhookState !== "disabled" && current.webhookState !== "enabled")
+      )
+        await lifecycle.ensureWebhookEvents(policyRepository(current));
     } catch (error) {
       const classified = classifyGhError(error);
       if (classified) {
         rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs);
-        repositories.failWebhookLifecycle(repository.id, classified.message, repository.useWebhook === true);
         repositories.appendAudit(
           repository.id,
           repository.useWebhook === true ? "webhook.provision_rate_limited" : "webhook.migration_rate_limited",
@@ -689,11 +730,6 @@ export async function provisionSeededRepositories(
         );
         break;
       }
-      repositories.failWebhookLifecycle(
-        repository.id,
-        error instanceof Error ? error.message : String(error),
-        repository.useWebhook === true,
-      );
       repositories.appendAudit(
         repository.id,
         repository.useWebhook === true ? "webhook.provision_failed" : "webhook.migration_failed",

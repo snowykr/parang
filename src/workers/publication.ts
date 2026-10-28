@@ -69,6 +69,12 @@ interface PublicationDependenciesBase {
   readonly repositories: PublicationStoreV2;
   readonly repositoryId: string;
   readonly gateway: GhGateway;
+  readonly publisherUserId?: string;
+  /** Historical display identity, never ownership authority. */
+  readonly publisherLogin?: string;
+  /** Explicit configured login pin, not the historical display login. */
+  readonly publisherLoginPin?: string;
+  readonly publisherHost?: string;
   /** Final authority re-read before materialization. */
   readonly isCurrent: () => Promise<boolean>;
   readonly currentDisposition?: () => Promise<
@@ -289,11 +295,27 @@ export async function publishReview(
       },
     };
   }
+  let publisherLogin: string;
+  let publisherUserId: string;
+  let publisherHost: string;
   try {
     if (!(await dependencies.isCurrent())) {
       const code = await staleCode(dependencies, "request_not_active");
       return { kind: "stale", code, detail: { phase: "publication", code } };
     }
+    const authenticated = await dependencies.gateway.verifyUser(dependencies.publisherLoginPin);
+    if (
+      dependencies.publisherUserId === undefined ||
+      !/^[1-9][0-9]*$/.test(authenticated.id) ||
+      authenticated.id !== dependencies.publisherUserId
+    )
+      throw new Error("GitHub USER account ID does not match runtime publisher identity");
+    publisherUserId = authenticated.id;
+    publisherLogin = authenticated.login;
+    if (dependencies.publisherHost === undefined) throw new Error("GitHub publisher host is required");
+    publisherHost = dependencies.publisherHost;
+    if (publisherLogin.length === 0 || publisherLogin.trim() !== publisherLogin)
+      throw new Error("GitHub USER identity is incomplete");
   } catch (error) {
     return transientFailure(error)
       ? transientOutcome(error)
@@ -331,6 +353,9 @@ export async function publishReview(
     action = store.materializePublicationIntentV2({
       ...identity,
       body: dependencies.body,
+      publisherUserId,
+      publisherLogin,
+      publisherHost,
       ...(dependencies.channel === "review"
         ? {
             ...(dependencies.sourceTreeId === undefined ? {} : { sourceTreeId: dependencies.sourceTreeId }),
@@ -395,6 +420,8 @@ export async function publishReview(
         actionKey,
         bodyDigest,
         claimToken: reservation.claimToken,
+        publisherUserId,
+        publisherHost,
         target,
       })
     )
@@ -408,7 +435,12 @@ export async function publishReview(
       dependencies.pr,
       effectiveBody,
       dependencies.allowCommentTarget ?? false,
-      verifyMutationTarget,
+      async () => {
+        const authenticated = await dependencies.gateway.verifyUser(dependencies.publisherLoginPin);
+        if (authenticated.id !== publisherUserId)
+          throw new Error("GitHub USER account ID does not match runtime publisher identity");
+        return verifyMutationTarget();
+      },
       beforePost,
     );
     if (
@@ -434,8 +466,17 @@ export async function publishReview(
       store.markPublicationPostAmbiguousV2(action.intentId, action.actionId, fencedTarget, detail);
       return { kind: "ambiguous", error, code: "publication_ambiguous", detail };
     }
-    if (error instanceof PublicationMutationDisabledError) {
-      store.releasePublicationReservationV2(action.intentId, action.actionId, reservation.claimToken);
+    if (
+      error instanceof PublicationMutationDisabledError ||
+      (error instanceof PublicationFailure && error.cause instanceof PublicationMutationDisabledError)
+    ) {
+      store.deferPublicationReservationV2(
+        action.intentId,
+        action.actionId,
+        reservation.claimToken,
+        new Date().toISOString(),
+        boundedError(error),
+      );
       return {
         kind: "deferred",
         error,
