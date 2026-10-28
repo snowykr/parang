@@ -257,7 +257,7 @@ Concurrency is a durable simultaneous-PR limit (0..32); zero pauses starts and a
 
 If the latest request and CI observations share a timestamp but disagree on the head, `review status` reports `ambiguous_head` with null `observedHead.sha` and `currentJob` rather than guessing their order. Historic jobs without a bound GitHub host have a null `pullRequestUrl` until the host is explicitly bound.
 
-CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
+CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. `stale`은 리뷰가 접수되지 않았다는 뜻이며, 기존 접수 기록이 달라 안전하게 다시 열 수 없는 경우도 포함합니다. 요청자나 URL만 달라도 기존 기록과 일치하는지 증명하지 못할 수 있습니다. base나 설명이 바뀌어도 자동으로 다시 대기열에 넣지 않습니다. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
 
 취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry`는 운영자가 중단한 작업의 재시도이며 임의의 종료 실패를 재실행하지 않습니다. `repo remove`는 저장소 비활성화와 알려진 webhook 정리를 요청하며 이력을 삭제하지 않습니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
 

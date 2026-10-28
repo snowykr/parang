@@ -2,8 +2,14 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
 import { ControlError, type ControlOperation } from "../src/control/protocol.js";
+import { createControlService } from "../src/control/service.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createControlHandler } from "../src/http/control.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
 import { testCertificatePath, testTls } from "./fixtures/tls.js";
 
 const bin = new URL("../src/cli/bin.ts", import.meta.url).pathname;
@@ -136,5 +142,90 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
   } finally {
     server.stop(true);
     rmSync(directory, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("real CLI reports stale for changed manual evidence without admitting another review", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const repository = {
+    id: "cli-ingress",
+    provider: "github" as const,
+    externalId: "acme/widget",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+    enabled: true,
+    githubHost: "github.com",
+    reviewConfigId: "c".repeat(64),
+  };
+  repositories.upsertRepository(repository);
+  let baseSha = "b".repeat(40);
+  let description = createDescriptionObservationV1({ title: "Initial", body: "Initial body" });
+  const observation = () => ({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha: "a".repeat(40),
+    baseSha,
+    reviewConfigId: repository.reviewConfigId,
+    status: "PASSED" as const,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    intentProjection: description.projection,
+  });
+  const runtime = { resolvePullRequest: async () => observation(), refreshCi: async () => observation() };
+  const lifecycle = { list: () => [repository], add: () => undefined, remove: () => false, status: () => ({}) };
+  const controls = createDashboardControls(
+    repositories,
+    runtime,
+    3,
+    lifecycle,
+    createReviewIngress(repositories, runtime),
+  );
+  const handler = createControlHandler({
+    token: controlToken,
+    service: createControlService(controls, lifecycle, createControlReviewReader(database)),
+  });
+  const server = Bun.serve({ tls: testTls, port: 0, hostname: "127.0.0.1", fetch: handler });
+  const url = "https://github.com/acme/widget/pull/7";
+  const request = async (target: string) => {
+    const child = Bun.spawn([process.execPath, bin, "review", "request", target, "--json"], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        PARANG_CONTROL_URL: server.url.origin,
+        PARANG_CONTROL_TOKEN: controlToken,
+        PARANG_CONTROL_CA_FILE: testCertificatePath,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(code).toBe(0);
+    expect(stderr).toBe("");
+    return JSON.parse(stdout).data.outcome;
+  };
+  try {
+    expect(await request(url)).toBe("accepted");
+    expect(await request(url)).toBe("duplicate");
+    const snapshot = () => ({
+      receipts: database.sqlite.query("SELECT * FROM review_ingress").all(),
+      jobs: database.sqlite.query("SELECT * FROM review_jobs").all(),
+      actions: database.sqlite.query("SELECT * FROM action_reservations").all(),
+    });
+    const before = snapshot();
+    expect(await request(`${url}/`)).toBe("stale");
+    baseSha = "e".repeat(40);
+    expect(await request(url)).toBe("stale");
+    baseSha = "b".repeat(40);
+    description = createDescriptionObservationV1({ title: "Changed", body: "Changed body" });
+    expect(await request(url)).toBe("stale");
+    expect(snapshot()).toEqual(before);
+  } finally {
+    server.stop(true);
+    database.close();
   }
 }, 30_000);

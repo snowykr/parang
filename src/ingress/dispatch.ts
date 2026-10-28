@@ -1,7 +1,7 @@
 import { canonicalJsonSha256 } from "../contracts/canonical.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 import type { Repositories } from "../storage/repositories.js";
-import { descriptionIdentityIsCurrent } from "../storage/repository-types.js";
+import { descriptionIdentityIsCurrent, ReviewIngressPayloadConflictError } from "../storage/repository-types.js";
 import { type GitHubRepositoryTarget, type GitHubRepositoryTargets, manualGitHubReviewIntent } from "./github.js";
 import type { ReviewIntentQueue, ReviewIntentResolver, ReviewRequestIntent, VerifiedChatEvent } from "./types.js";
 
@@ -87,7 +87,11 @@ export class ReviewIngressDispatcher {
           : undefined,
       );
     } catch (error) {
-      if (error instanceof ReviewIngressQueueRefused) return this.measured("stale");
+      if (
+        error instanceof ReviewIngressQueueRefused ||
+        (intent.source === "manual" && error instanceof ReviewIngressPayloadConflictError)
+      )
+        return this.measured("stale");
       throw error;
     }
     if (admitted === undefined) return this.measured("duplicate");

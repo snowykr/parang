@@ -1545,14 +1545,20 @@ export class Repositories extends RepositoryWork {
       // A manual key identifies a target/head, not an immutable delivery. Its
       // authenticated payload can change between explicit requests. Decide
       // retry eligibility before applying delivery-style payload validation;
-      // active/ineligible requests remain duplicates without rewriting history.
+      // Ineligible requests are duplicates only when the payload matches.
       const manualReceipt =
         source === "manual" &&
         this.database.sqlite
-          .query<{ id: string }, [string, string]>("SELECT id FROM review_ingress WHERE source = ? AND dedupe_key = ?")
+          .query<{ payload_hash: string }, [string, string]>(
+            "SELECT payload_hash FROM review_ingress WHERE source = ? AND dedupe_key = ?",
+          )
           .get(source, dedupeKey);
       if (manualReceipt) {
-        if (reopenTerminalDuplicate?.() !== true) return undefined;
+        if (reopenTerminalDuplicate?.() !== true) {
+          if (manualReceipt.payload_hash !== payloadHash)
+            throw new ReviewIngressPayloadConflictError(source, dedupeKey);
+          return undefined;
+        }
         this.database.sqlite
           .query(
             "UPDATE review_ingress SET payload_hash = ?, session_id = NULL, received_at = ? WHERE source = ? AND dedupe_key = ?",

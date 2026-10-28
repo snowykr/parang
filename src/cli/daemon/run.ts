@@ -575,7 +575,23 @@ export function createReviewIngress(
           0,
           request.requestAuthority ?? "assignment",
         );
-        if (job?.state !== "QUEUED" && job?.state !== "RUNNING") throw new ReviewIngressQueueRefused();
+        if (
+          !job ||
+          (job.state !== "QUEUED" && job.state !== "RUNNING") ||
+          job.repositoryId !== request.repositoryId ||
+          job.pullRequestNumber !== request.pullRequestNumber ||
+          typeof job.headSha !== "string" ||
+          job.headSha.toLowerCase() !== request.headSha.toLowerCase() ||
+          typeof job.baseSha !== "string" ||
+          job.baseSha.toLowerCase() !== request.baseSha.toLowerCase() ||
+          job.reviewConfigId !== request.presetId ||
+          (request.requestAuthority === "manual" &&
+            (job.requestAuthority !== "manual" || job.requestEpoch !== request.requestEpoch)) ||
+          job.observedDescriptionDigest !== request.observedDescriptionDigest ||
+          job.projectionDigest !== request.projectionDigest ||
+          (policyDigest !== undefined && job.policyDigest !== policyDigest)
+        )
+          throw new ReviewIngressQueueRefused();
       },
       ...(runtime.metrics === undefined ? {} : { metrics: runtime.metrics }),
     }),

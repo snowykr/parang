@@ -210,6 +210,7 @@ const controlCommands: readonly OperationalCommand[] = [
     details: [
       "Example: parang review request https://github.com/owner/repo/pull/123",
       "Returns {outcome, jobs}; outcome is accepted, duplicate, or stale. accepted means admitted, not completed.",
+      "stale means no review was admitted, including when an earlier receipt cannot safely be matched or reopened.",
       "Inspect returned jobs with review show. Deferred webhook outcomes may remain queued; mutations are not retried automatically.",
     ],
     operation: "review.request",

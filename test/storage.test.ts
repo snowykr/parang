@@ -159,8 +159,11 @@ test("manual receipt replacement requires eligibility and rolls back when readmi
     expect(repositories.admitReviewIngress("manual", "target-head", "payload-1", () => ++admissions)).toBe(1);
     const receipt = database.sqlite.query<{ id: string }, []>("SELECT * FROM review_ingress").get();
     for (const eligible of [undefined, () => false]) {
-      expect(
+      expect(() =>
         repositories.admitReviewIngress("manual", "target-head", "payload-2", () => ++admissions, eligible),
+      ).toThrow(ReviewIngressPayloadConflictError);
+      expect(
+        repositories.admitReviewIngress("manual", "target-head", "payload-1", () => ++admissions, eligible),
       ).toBeUndefined();
       expect(admissions).toBe(1);
       expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receipt]);
@@ -240,6 +243,7 @@ test("manual replacement holds the writer lock and rechecks competing eligibilit
           "-e",
           `import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
          import { Repositories } from ${JSON.stringify(new URL("../src/storage/repositories.ts", import.meta.url).href)};
+         import { ReviewIngressPayloadConflictError } from ${JSON.stringify(new URL("../src/storage/repository-types.ts", import.meta.url).href)};
          const database = new ParangDatabase(process.env.PARANG_TEST_DATABASE_PATH);
          database.sqlite.exec("PRAGMA busy_timeout = 0");
          const repositories = new Repositories(database);
@@ -256,8 +260,9 @@ test("manual replacement holds the writer lock and rechecks competing eligibilit
            });
            outcome = result === undefined ? "duplicate" : "accepted";
          } catch (error) {
-           if (!/^SQLITE_(BUSY|LOCKED)/.test(error.code ?? "") && !/database is (locked|busy)/i.test(error.message)) throw error;
-           outcome = "busy";
+           if (error instanceof ReviewIngressPayloadConflictError) outcome = "conflict";
+           else if (/^SQLITE_(BUSY|LOCKED)/.test(error.code ?? "") || /database is (locked|busy)/i.test(error.message)) outcome = "busy";
+           else throw error;
          }
          console.log(JSON.stringify({ receipt, preflight, checks, admissions, outcome }));
          database.close();`,
@@ -290,7 +295,7 @@ test("manual replacement holds the writer lock and rechecks competing eligibilit
     expect(retried).toMatchObject({ id: old.id, state: "QUEUED" });
     const receipts = database.sqlite.query("SELECT * FROM review_ingress").all();
     const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
-    expect(compete()).toEqual({ receipt: "winner", preflight: false, checks: 1, admissions: 0, outcome: "duplicate" });
+    expect(compete()).toEqual({ receipt: "winner", preflight: false, checks: 1, admissions: 0, outcome: "conflict" });
     expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual(receipts);
     expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
     const next = repositories.claimNextReviewJob();
