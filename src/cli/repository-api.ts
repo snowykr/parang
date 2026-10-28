@@ -13,7 +13,7 @@ import { object, parseJson, string } from "../github-user/gh-gateway-json.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
-import { manualGitHubReviewIntent } from "../ingress/github.js";
+import { manualGitHubReviewIntent, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../runtime/production.js";
 import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
@@ -126,7 +126,6 @@ export function createRepositoryHostBindingCliApi(
   };
 }
 
-const repositorySlugPattern = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/;
 const policyPatchKeys = [
   "enabled",
   "useWebhook",
@@ -418,10 +417,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     ensureWebhookEvents,
     setUseWebhook,
     async addFromSlug(slug, requestedId, requestedBranch) {
-      const match = repositorySlugPattern.exec(slug);
+      const match = parseGitHubRepositorySlug(slug);
       if (!match) throw new ControlError("USAGE", "slug must be an owner/repository pair");
-      const requestedOwner = match[1]!;
-      const requestedName = match[2]!;
+      const requestedOwner = match.owner;
+      const requestedName = match.name;
       if (requestedId !== undefined && !isValidRepositoryId(requestedId))
         throw new ControlError("USAGE", "id is invalid");
       if (
@@ -433,11 +432,11 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         parseJson((await options.gateway.run(["api", `repos/${slug}`, "--method", "GET"])).stdout),
       );
       const fullName = string(metadata.full_name, "full_name");
-      const canonical = repositorySlugPattern.exec(fullName);
+      const canonical = parseGitHubRepositorySlug(fullName);
       if (
         !canonical ||
-        canonical[1]!.toLowerCase() !== requestedOwner.toLowerCase() ||
-        canonical[2]!.toLowerCase() !== requestedName.toLowerCase()
+        canonical.owner.toLowerCase() !== requestedOwner.toLowerCase() ||
+        canonical.name.toLowerCase() !== requestedName.toLowerCase()
       )
         throw new ControlError("FAILED", "GitHub repository metadata does not match the requested slug");
       const id = requestedId ?? githubRepositoryId(fullName);
@@ -466,8 +465,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           id,
           provider: "github",
           externalId: fullName,
-          owner: canonical[1],
-          name: canonical[2],
+          owner: canonical.owner,
+          name: canonical.name,
           defaultBranch: requestedBranch ?? remoteDefaultBranch,
           enabled: true,
         });

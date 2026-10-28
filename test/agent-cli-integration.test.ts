@@ -112,6 +112,10 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
     const added = await execute(["repo", "add", "acme/widget", "--id", "-h", "--json"]);
     expect(added.code).toBe(0);
     expect(JSON.parse(added.stdout).data.received).toEqual({ slug: "acme/widget", id: "-h" });
+    const managed = await execute(["repo", "add", "mona-cat_octo/widget", "--json"]);
+    expect(managed.code).toBe(0);
+    expect(managed.stderr).toBe("");
+    expect(JSON.parse(managed.stdout).data.received).toEqual({ slug: "mona-cat_octo/widget" });
     const placements = [
       ["--endpoint", server.url.origin, "--json", "repo", "show", "help"],
       ["repo", "--endpoint", server.url.origin, "--json", "show", "help"],
@@ -132,6 +136,7 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
       { operation: "review.show", input: { jobId: "missing" } },
       { operation: "repo.show", input: { id: "--endpoint" } },
       { operation: "repo.add", input: { slug: "acme/widget", id: "-h" } },
+      { operation: "repo.add", input: { slug: "mona-cat_octo/widget" } },
       { operation: "repo.show", input: { id: "help" } },
       { operation: "repo.show", input: { id: "help" } },
       { operation: "repo.show", input: { id: "help" } },
@@ -151,8 +156,8 @@ test("real CLI reports stale for changed manual evidence without admitting anoth
   const repository = {
     id: "cli-ingress",
     provider: "github" as const,
-    externalId: "acme/widget",
-    owner: "acme",
+    externalId: "octo_admin/widget",
+    owner: "octo_admin",
     name: "widget",
     defaultBranch: "main",
     enabled: true,
@@ -187,7 +192,7 @@ test("real CLI reports stale for changed manual evidence without admitting anoth
     service: createControlService(controls, lifecycle, createControlReviewReader(database)),
   });
   const server = Bun.serve({ tls: testTls, port: 0, hostname: "127.0.0.1", fetch: handler });
-  const url = "https://github.com/acme/widget/pull/7";
+  const url = "https://github.com/octo_admin/widget/pull/7";
   const request = async (target: string) => {
     const child = Bun.spawn([process.execPath, bin, "review", "request", target, "--json"], {
       env: {

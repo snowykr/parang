@@ -5,9 +5,79 @@ import { parseGitHubUserJson } from "../src/github-user/gh-gateway-json.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRequest } from "../src/github-user/types.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
+import {
+  githubWebhookReviewIntent,
+  manualGitHubReviewIntent,
+  parseGitHubPullRequestUrl,
+} from "../src/ingress/github.js";
 import { resolveReviewRequestAuthority } from "../src/runtime/production.js";
 
 const HEAD_SHA = "a".repeat(40);
+
+test("managed GitHub owners route manual and verified webhook review intents", () => {
+  for (const owner of ["mona-cat_octo", "octo_admin", `${"a".repeat(37)}_b`]) {
+    const url = `https://github.com/${owner}/widget/pull/7`;
+    const targets = [
+      {
+        id: "repo",
+        externalId: `${owner}/widget`,
+        reviewConfigId: "preset",
+        githubHost: "github.com",
+        useWebhook: true,
+      },
+    ];
+    expect(parseGitHubPullRequestUrl(url)).toEqual({ host: "github.com", owner, name: "widget", pullRequestNumber: 7 });
+    expect(manualGitHubReviewIntent(url, "reviewer", targets)).toMatchObject({
+      source: "manual",
+      repositoryId: "repo",
+      pullRequestNumber: 7,
+      pullRequestUrl: url,
+    });
+    const body = new TextEncoder().encode(
+      JSON.stringify({
+        action: "opened",
+        number: 7,
+        repository: { full_name: `${owner}/widget` },
+        sender: { login: "reviewer" },
+        pull_request: { html_url: url, head: { sha: HEAD_SHA }, base: { sha: "b".repeat(40) } },
+      }),
+    );
+    const webhook = verifyGitHubWebhook(
+      body,
+      {
+        "x-github-event": "pull_request",
+        "x-github-delivery": "delivery-1",
+        "x-hub-signature-256": `sha256=${createHmac("sha256", "test-secret").update(body).digest("hex")}`,
+      },
+      "test-secret",
+    );
+    expect(githubWebhookReviewIntent(webhook, targets)).toMatchObject({
+      source: "github_webhook",
+      repositoryId: "repo",
+      pullRequestNumber: 7,
+      pullRequestUrl: url,
+    });
+    expect(githubWebhookReviewIntent(webhook, [{ ...targets[0]!, githubHost: "other.example" }])).toBeUndefined();
+  }
+});
+
+test("manual GitHub review targets reject malformed and untrusted managed-owner URLs", () => {
+  const targets = [{ id: "repo", externalId: "octo_admin/widget", reviewConfigId: "preset", githubHost: "github.com" }];
+  expect(() =>
+    manualGitHubReviewIntent("https://other.example/octo_admin/widget/pull/7", "reviewer", targets),
+  ).toThrow();
+  for (const url of [
+    "https://github.com/octo_admin%2Fother/widget/pull/7",
+    "https://github.com/octo_admin/widget%2Fother/pull/7",
+    "https://github.com/octo_admin/widget/pull/7/extra",
+    "https://github.com/octo_admin/../widget/pull/7",
+    "https://github.com/octo.admin/widget/pull/7",
+    `https://github.com/${"a".repeat(38)}_b/widget/pull/7`,
+  ]) {
+    expect(() => parseGitHubPullRequestUrl(url)).toThrow();
+    expect(() => manualGitHubReviewIntent(url, "reviewer", targets)).toThrow();
+  }
+});
 
 test("GitHub account IDs retain adjacent unsafe integers without changing review IDs", async () => {
   expect(

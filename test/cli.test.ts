@@ -1578,6 +1578,56 @@ test("repo add help and onboarding agree on the generated canonical slug id", as
   }
 });
 
+test("repo add accepts canonical managed owners and rejects traversal before contacting GitHub", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const calls: string[][] = [];
+    const gateway = {
+      run: async (args: string[]) => {
+        calls.push(args);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ full_name: "Mona-Cat_Octo/Widget", default_branch: "main" }),
+          stderr: "",
+        };
+      },
+    } as unknown as GhGateway;
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {}, repositories: [] },
+      repositories,
+      gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const control = createControlService({} as DashboardControl, api, {} as ControlReviewReader);
+    const output = fakeIo();
+    expect(await runCli(["repo", "add", "mona-cat_octo/widget", "--json"], { control, io: output.io })).toBe(0);
+    expect(JSON.parse(output.stdout[0]!).data.repository).toMatchObject({
+      owner: "Mona-Cat_Octo",
+      name: "Widget",
+      externalId: "Mona-Cat_Octo/Widget",
+    });
+    for (const slug of [
+      "mona-cat_octo/../widget",
+      "mona-cat_octo%2Fwidget",
+      "mona-cat_octo/..",
+      `${"a".repeat(40)}/widget`,
+    ]) {
+      expect(await runCli(["repo", "add", slug, "--json"], { control, io: output.io })).not.toBe(0);
+    }
+    expect(calls).toHaveLength(1);
+    expect(
+      await runCli(["review", "request", "https://github.com/mona-cat_octo/../widget/pull/1", "--json"], {
+        control,
+        io: output.io,
+      }),
+    ).not.toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
 test("remote lifecycle preserves durable policy across CLI instances and rejects conflicting re-adds", async () => {
   const database = new ParangDatabase(":memory:");
   try {

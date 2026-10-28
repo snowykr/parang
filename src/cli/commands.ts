@@ -6,7 +6,7 @@ import {
   type ControlOperation,
   type ControlService,
 } from "../control/protocol.js";
-import { parseGitHubPullRequestUrl } from "../ingress/github.js";
+import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { runDaemon } from "./daemon/run.js";
 import type { RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
@@ -98,11 +98,7 @@ function urlValue(raw: string, label: string): string {
   return raw;
 }
 function slugValue(raw: string, label: string): string {
-  if (
-    raw.length > 142 ||
-    !/^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/.test(raw)
-  )
-    throw new CliUsageError(`${label} must be a valid GitHub owner/repository pair`);
+  if (!parseGitHubRepositorySlug(raw)) throw new CliUsageError(`${label} must be a valid GitHub owner/repository pair`);
   return raw;
 }
 const pathValue: ValueParser = (raw, label) => {

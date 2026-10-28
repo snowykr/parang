@@ -1,7 +1,7 @@
 import type { RepositoryCliApi } from "../cli/repository-api.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { DashboardControl, DashboardStatus } from "../http/dashboard.js";
-import { parseGitHubPullRequestUrl } from "../ingress/github.js";
+import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
 import type { JobState } from "../storage/repository-types.js";
 import {
@@ -356,7 +356,7 @@ async function executeOperation(
       if (
         !exactKeys(input, ["slug", "id", "defaultBranch"], ["slug"]) ||
         !validText(input.slug, 142) ||
-        !/^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/.test(input.slug)
+        !parseGitHubRepositorySlug(input.slug)
       )
         usage("slug must be an owner/repository pair");
       const id: unknown = Object.hasOwn(input, "id") ? input.id : undefined;

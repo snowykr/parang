@@ -5875,6 +5875,20 @@ export class RepositoryWork extends RepositoryLifecycle {
               (descriptionIdentity.observedDescriptionDigest ?? undefined) &&
             (existing.projection_digest?.toLowerCase() ?? undefined) ===
               (descriptionIdentity.projectionDigest ?? undefined);
+      if (effectiveAuthority === "manual") {
+        const unsafePublication = this.database.sqlite
+          .query<{ id: string }, [string, number, string | null]>(`SELECT actions.id FROM action_reservations actions
+            LEFT JOIN review_jobs owner ON owner.id = actions.owner_job_id
+            WHERE actions.repository_id = ? AND actions.pull_request_number = ? AND (
+              actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+              OR (actions.state IN ('CONFIRMED','ABSENT') AND (
+                (owner.id = ? AND owner.state NOT IN ('QUEUED','RUNNING'))
+                OR owner.state IN ('QUEUED','RUNNING')
+              ))
+            ) LIMIT 1`)
+          .get(repositoryId, pullRequestNumber, existing?.id ?? null);
+        if (unsafePublication != null) return null;
+      }
       if (
         existing !== null &&
         existing.state === "RUNNING" &&

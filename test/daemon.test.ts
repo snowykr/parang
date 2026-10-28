@@ -1490,18 +1490,33 @@ test.each(
   }
 });
 
-test.each([
-  "assignment",
-  "slack",
-] as const)("manual admission rejects a fenced %s job from another request", async (source) => {
+test.each(
+  (["assignment", "slack"] as const).flatMap((source) =>
+    (
+      [
+        "running",
+        "base-existing",
+        "base-absent",
+        "terminal",
+        "ambiguous",
+        "reconciling",
+        "confirmed",
+        "absent",
+        "unfenced",
+      ] as const
+    ).map((boundary) => [source, boundary] as const),
+  ),
+)("manual admission preserves a %s owner at %s", async (source, boundary) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, externalId: "acme/widget", requirePassedCi: false });
     let description = reviewDescription;
+    const otherBase = "e".repeat(40);
+    let resolvedBase = baseSha;
     const identity = () => ({
       headSha,
-      baseSha,
+      baseSha: resolvedBase,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
       intentProjection: description.projection,
@@ -1533,16 +1548,26 @@ test.each([
       source === "assignment"
         ? { ...intent, source: "github_poll" as const, dedupeKey: "assignment-delivery", headSha, baseSha }
         : { ...intent, source: "slack" as const, dedupeKey: "slack-delivery" };
+    if (boundary === "base-existing") {
+      resolvedBase = otherBase;
+      expect(
+        await ingress.reviews.dispatch({ ...assignment, dedupeKey: "historical-delivery", baseSha: otherBase }),
+      ).toBe("accepted");
+      const historical = repositories.claimNextReviewJob();
+      if (!historical?.claimToken) throw new Error("expected historical base claim");
+      repositories.failReviewJob(historical.id, historical.claimToken, "historical failure");
+      resolvedBase = baseSha;
+    }
     expect(await ingress.reviews.dispatch(assignment)).toBe("accepted");
     expect(await ingress.reviews.dispatch(assignment)).toBe("duplicate");
     await expect(ingress.reviews.dispatch({ ...assignment, actor: "different" })).rejects.toThrow(
       ReviewIngressPayloadConflictError,
     );
     const job = repositories.claimNextReviewJob();
-    if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.policyDigest)
+    if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint || !job.policyDigest)
       throw new Error("expected assignment claim");
     const publication: PublicationIntentV2Identity = {
-      channel: "ci_failure",
+      channel: "review",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1550,6 +1575,7 @@ test.each([
       verdict: "APPROVED",
       evidenceEpoch: job.evidenceEpoch,
       requestEpoch: job.requestEpoch,
+      ciFingerprint: job.ciFingerprint,
       reviewConfigId: repository.reviewConfigId,
       policyDigest: job.policyDigest,
       ...reviewDescriptionIdentity,
@@ -1563,6 +1589,13 @@ test.each([
     const action = repositories.materializePublicationIntentV2({
       ...publication,
       body,
+      nativeAuthority: {
+        jobId: job.id,
+        jobClaimToken: job.claimToken,
+        sourceSnapshotDigest: "1".repeat(64),
+        acceptedSynthesisDigest: "2".repeat(64),
+        bodyDigest: publicationBodyDigestV2(body),
+      },
       publisherUserId: "12345",
       publisherLogin: "reviewer",
       publisherHost: repository.githubHost,
@@ -1573,20 +1606,92 @@ test.each([
       jobClaimToken: job.claimToken,
     });
     if (!reservation) throw new Error("expected publication reservation");
+    if (boundary !== "unfenced")
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(publication),
+          bodyDigest: publicationBodyDigestV2(body),
+          publisherUserId: "12345",
+          publisherHost: repository.githubHost,
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+    if (boundary === "confirmed")
+      expect(
+        repositories.confirmPublicationPostV2({
+          ...action,
+          publicationTarget: "formal_review",
+          review: { reviewId: 555, reviewHeadSha: headSha, reviewState: "APPROVED", submittedAt: requestEpoch },
+        }),
+      ).toBeTrue();
+    if (boundary === "ambiguous" || boundary === "reconciling" || boundary === "absent")
+      expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review")).toBeTrue();
+    if (boundary !== "running" && boundary !== "base-existing" && boundary !== "base-absent")
+      repositories.reconcileStartup();
+    if (boundary === "reconciling" || boundary === "absent") {
+      let work = repositories.claimPublicationReconciliationWork(1)[0];
+      if (!work) throw new Error("expected reconciliation work");
+      if (boundary === "absent") {
+        expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
+          "inconclusive",
+        );
+        const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 901_000);
+        try {
+          work = repositories.claimPublicationReconciliationWork(1)[0];
+        } finally {
+          clock.mockRestore();
+        }
+        if (!work) throw new Error("expected repeated absence observation");
+        expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
+          "absent",
+        );
+      }
+    }
+    if (boundary === "unfenced") {
+      expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
+      expect(await ingress.reviews.dispatch(intent)).toBe("duplicate");
+      expect(
+        database.sqlite.query("SELECT state, request_authority FROM review_jobs WHERE id = ?").get(job.id),
+      ).toEqual({
+        state: "QUEUED",
+        request_authority: "manual",
+      });
+      return;
+    }
+    if (boundary === "base-existing" || boundary === "base-absent") resolvedBase = otherBase;
+    const expectedActionState =
+      boundary === "confirmed"
+        ? "CONFIRMED"
+        : boundary === "absent"
+          ? "ABSENT"
+          : boundary === "reconciling"
+            ? "RECONCILING"
+            : boundary === "ambiguous"
+              ? "AMBIGUOUS"
+              : "POST_FENCED";
     expect(
-      repositories.fencePublicationV2({
-        ...action,
-        actionKey: publicationActionKeyV2(publication),
-        bodyDigest: publicationBodyDigestV2(body),
-        publisherUserId: "12345",
-        publisherHost: repository.githubHost,
-        claimToken: reservation.claimToken,
-        target: "formal_review",
-      }),
-    ).toBeTrue();
+      database.sqlite
+        .query("SELECT state, owner_job_id, owner_job_epoch FROM action_reservations WHERE id = ?")
+        .get(action.actionId),
+    ).toEqual({
+      state: expectedActionState,
+      owner_job_id: job.id,
+      owner_job_epoch: job.evidenceEpoch,
+    });
+    if (boundary === "terminal" || boundary === "ambiguous" || boundary === "reconciling")
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "FAILED",
+      });
+    if (boundary === "base-existing" || boundary === "base-absent")
+      expect(database.sqlite.query("SELECT id FROM review_jobs WHERE base_sha = ?").all(otherBase)).toHaveLength(
+        boundary === "base-existing" ? 1 : 0,
+      );
     const snapshot = () => ({
       receipts: database.sqlite.query("SELECT * FROM review_ingress").all(),
       jobs: database.sqlite.query("SELECT * FROM review_jobs").all(),
+      runs: database.sqlite.query("SELECT * FROM review_runs").all(),
       actions: database.sqlite.query("SELECT * FROM action_reservations").all(),
       publications: database.sqlite.query("SELECT * FROM review_publication_intents").all(),
     });
@@ -1599,11 +1704,11 @@ test.each([
     });
     try {
       expect(await ingress.reviews.dispatch(intent)).toBe("stale");
-      expect(returnedJob).toMatchObject({ id: job.id, state: "RUNNING", ...reviewDescriptionIdentity });
+      expect(returnedJob).toBeNull();
       expect(snapshot()).toEqual(before);
       description = createDescriptionObservationV1({ title: "Changed", body: "Changed body" });
       expect(await ingress.reviews.dispatch(intent)).toBe("stale");
-      expect(returnedJob).toMatchObject({ id: job.id, state: "RUNNING", ...reviewDescriptionIdentity });
+      expect(returnedJob).toBeNull();
     } finally {
       spy.mockRestore();
     }
