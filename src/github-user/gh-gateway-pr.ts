@@ -16,6 +16,7 @@ import {
   assertHeadSha,
   assertPullRequestRef,
   type CommandResult,
+  isGitHubUserLogin,
   type PullRequestRef,
   type RepositoryRef,
   repositorySlug,
@@ -511,7 +512,7 @@ export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<Pull
     const typeName = string(reviewer.__typename, "reviewRequests.__typename");
     if (typeName === "User") {
       const login = string(reviewer.login, "reviewRequests.login");
-      if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login)) throw new Error("Invalid gh PR reviewRequests.login");
+      if (!isGitHubUserLogin(login)) throw new Error("Invalid gh PR reviewRequests.login");
       requestedReviewers.push(login);
     } else if (typeName === "Team") {
       const slug = string(reviewer.slug, "reviewRequests.slug");

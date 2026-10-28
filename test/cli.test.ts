@@ -1039,13 +1039,16 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
   expect(await runCli(attestPublicationArguments(), { repositories: api, io: output.io })).toBe(0);
   const mixedCase = { ...publisherAttestation, publisherLogin: "LegacyOwner" };
   expect(await runCli(attestPublicationArguments(mixedCase), { repositories: api, io: output.io })).toBe(0);
+  const managed = { ...publisherAttestation, publisherLogin: "Managed_User[bot]" };
+  expect(await runCli(attestPublicationArguments(managed), { repositories: api, io: output.io })).toBe(0);
   expect(output.stdout.map((line) => JSON.parse(line))).toEqual([
     { candidates: [], nextCursor: null },
     { attestation: receipt },
     { attestation: receipt },
+    { attestation: receipt },
   ]);
   expect(output.stderr).toEqual([]);
-  expect(requests).toEqual([publisherAttestation, mixedCase]);
+  expect(requests).toEqual([publisherAttestation, mixedCase, managed]);
   const valid = attestPublicationArguments();
   const malformed = [
     [...valid, "--unknown", "value"],
@@ -1066,6 +1069,9 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
     { identityDigest: "a".repeat(63) },
     { bodyDigest: "z".repeat(64) },
     { publisherLogin: "-invalid" },
+    ...["owner/name", "owner/../name", "Managed_User[bot", "Managed_User[bot]extra", "Managed_User[Bot]"].map(
+      (publisherLogin) => ({ publisherLogin }),
+    ),
     ...["0", "00", "01", "-1", "+1", "1.0", "1e3", "１２", "NaN"].map((publisherUserId) => ({ publisherUserId })),
     { requestReceiptId: "unsafe receipt" },
   ])
@@ -1085,7 +1091,7 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
     expect(JSON.parse(rejected.stderr[0]!).error.code).toBe("USAGE");
   }
   expect(inspections).toBe(1);
-  expect(requests).toEqual([publisherAttestation, mixedCase]);
+  expect(requests).toEqual([publisherAttestation, mixedCase, managed]);
 });
 
 test("CLI recovery listing forwards stable cursors and rejects malformed cursors", async () => {

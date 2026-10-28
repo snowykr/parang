@@ -1,3 +1,4 @@
+import { isGitHubRepositoryName, isGitHubRepositoryOwner } from "../github-user/types.js";
 import type { VerifiedGitHubWebhook } from "../github-user/webhooks.js";
 import type { Repositories } from "../storage/repositories.js";
 import type { ReviewIngressDispatcher } from "./dispatch.js";
@@ -5,14 +6,20 @@ import type { ReviewRequestIntent, ReviewRequestSource } from "./types.js";
 
 type ObjectValue = Readonly<Record<string, unknown>>;
 const sha = /^[a-f0-9]{40}$/i;
-const repositorySlugPattern =
-  /^([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:_[A-Za-z0-9]+)?)\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/;
-
 export function parseGitHubRepositorySlug(slug: string): { readonly owner: string; readonly name: string } | undefined {
   if (slug.length > 140) return undefined;
-  const match = repositorySlugPattern.exec(slug);
-  if (!match || match[0] !== slug || match[1]!.length > 39) return undefined;
-  return { owner: match[1]!, name: match[2]! };
+  const parts = slug.split("/");
+  const owner = parts[0];
+  const name = parts[1];
+  if (
+    parts.length !== 2 ||
+    owner === undefined ||
+    name === undefined ||
+    !isGitHubRepositoryOwner(owner) ||
+    !isGitHubRepositoryName(name)
+  )
+    return undefined;
+  return { owner, name };
 }
 
 function object(value: unknown): ObjectValue | undefined {

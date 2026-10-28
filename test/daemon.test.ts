@@ -1696,6 +1696,22 @@ test.each(
       publications: database.sqlite.query("SELECT * FROM review_publication_intents").all(),
     });
     const before = snapshot();
+    if (boundary === "confirmed" || boundary === "absent") {
+      expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
+      const after = snapshot();
+      expect(after.actions).toEqual(before.actions);
+      expect(after.publications).toEqual(before.publications);
+      expect(after.runs).toEqual(before.runs);
+      const successor = database.sqlite
+        .query<{ state: string; request_authority: string; evidence_epoch: string }, [string]>(
+          "SELECT state, request_authority, evidence_epoch FROM review_jobs WHERE id = ?",
+        )
+        .get(job.id);
+      expect(successor).toMatchObject({ state: "QUEUED", request_authority: "manual" });
+      expect(successor?.evidence_epoch).not.toBe(job.evidenceEpoch);
+      expect(await ingress.reviews.dispatch(intent)).toBe("duplicate");
+      return;
+    }
     const enqueue = repositories.enqueueReviewForPassedHead.bind(repositories);
     let returnedJob: ReturnType<typeof enqueue> = null;
     const spy = spyOn(repositories, "enqueueReviewForPassedHead").mockImplementation((...args) => {

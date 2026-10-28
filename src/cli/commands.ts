@@ -6,6 +6,7 @@ import {
   type ControlOperation,
   type ControlService,
 } from "../control/protocol.js";
+import { isGitHubPublicationLogin } from "../github-user/types.js";
 import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { runDaemon } from "./daemon/run.js";
 import type { RepositoryHostBindingCliApi } from "./repository-api.js";
@@ -174,6 +175,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "Equal-time conflicting request and CI observations have an ambiguous head and no current job; remote head is not inferred.",
       "Current job is the newest request for the observed head, independent of history pagination; completed does not guarantee publication.",
       "History defaults to 20 jobs (1..500), newest requests first; offset defaults to 0. Old-head jobs remain evidence, not current status.",
+      "Publication fields describe the job's current evidence epoch; older retained publication records are not projected.",
     ],
     operation: "review.status",
     positionals: [positional("url", "HTTPS GitHub pull-request URL", urlValue)],
@@ -956,7 +958,7 @@ async function runStorageCommand(
   if (values.protocol !== "github_review_v1") throw new CliUsageError("--protocol must be github_review_v1");
   if (!/^[1-9][0-9]*$/.test(values["publisher-user-id"]!))
     throw new CliUsageError("--publisher-user-id must be a canonical positive decimal account ID");
-  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/.test(values["publisher-login"]!))
+  if (!isGitHubPublicationLogin(values["publisher-login"]!))
     throw new CliUsageError("--publisher-login must be a valid GitHub login");
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(values["receipt-id"]!))
     throw new CliUsageError("--receipt-id must be an audit receipt identifier");

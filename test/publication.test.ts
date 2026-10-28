@@ -786,6 +786,56 @@ test("post-fence AbortError cannot POST again or rematerialize when only request
   }
 });
 
+test("managed publisher reuse requires a valid login and the same stable identity and host", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const job = setupPublicationAuthority(repositories);
+    const description = descriptionIdentity();
+    const input = {
+      channel: "ci_failure" as const,
+      repositoryId: repository.id,
+      pullRequestNumber: pr.number,
+      headSha,
+      baseSha,
+      verdict: "APPROVED" as const,
+      evidenceEpoch: job.evidenceEpoch!,
+      requestEpoch: job.requestEpoch!,
+      ciFingerprint: job.ciFingerprint!,
+      reviewConfigId,
+      policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projectionDigest,
+      descriptionSnapshotKey: description.snapshotKey,
+      body: v2Body(job, "APPROVED"),
+      publisherUserId: "123",
+      publisherLogin: "managed_user[bot]",
+      publisherHost: "github.com",
+    };
+    const original = repositories.materializePublicationIntentV2(input);
+    for (const publisherLogin of ["managed_user/path", "managed_user[bot]extra", "managed_user[bot"]) {
+      expect(() => repositories.materializePublicationIntentV2({ ...input, publisherLogin })).toThrow();
+    }
+    expect(() => repositories.materializePublicationIntentV2({ ...input, publisherUserId: "124" })).toThrow();
+    expect(() => repositories.materializePublicationIntentV2({ ...input, publisherHost: "ghe.example" })).toThrow();
+    const reused = repositories.materializePublicationIntentV2({ ...input, publisherLogin: "Managed_User[bot]" });
+    expect(reused).toMatchObject({ intentId: original.intentId, actionId: original.actionId });
+    expect(
+      database.sqlite
+        .query("SELECT publisher_user_id, publisher_login, publisher_host FROM review_publication_intents")
+        .get(),
+    ).toEqual({
+      publisher_user_id: "123",
+      publisher_login: "managed_user[bot]",
+      publisher_host: "github.com",
+    });
+    expect(database.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 test("case-insensitive authenticated publisher resumes an exact unfenced intent with the same stable ID", async () => {
   const database = new ParangDatabase(":memory:");
   try {

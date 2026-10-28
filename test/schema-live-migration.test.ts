@@ -117,7 +117,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
             marker,
             body,
             bodyDigest,
-            shape === "login" || shape === "released-ci" ? "LegacyOwner" : null,
+            shape === "login" ? "Legacy_Owner[bot]" : shape === "released-ci" ? "LegacyOwner" : null,
             shape === "login" || shape === "released-ci" ? "github.com" : null,
             timestamp,
             timestamp,
@@ -644,9 +644,9 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
       const legacyLogin = candidates.find((candidate) => candidate.intentId === "login");
       if (!legacyLogin || !legacyLogin.publisherLogin || !legacyLogin.postFencedAt)
         throw new Error("expected mixed-case legacy publisher candidate");
-      expect(legacyLogin.publisherLogin).toBe("LegacyOwner");
+      expect(legacyLogin.publisherLogin).toBe("Legacy_Owner[bot]");
       const publisherUserId = "900719925474099312345";
-      const attestation = repositories.attestLegacyPublicationPublisherV2({
+      const attestationRequest = {
         intentId: legacyLogin.intentId,
         actionId: legacyLogin.actionId,
         identityDigest: legacyLogin.identityDigest,
@@ -663,8 +663,29 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         reason: "Verified historical account identity",
         evidenceReference: "audit://v92/mixed-case-publisher",
         requestReceiptId: "v2-mixed-case-publisher",
-      });
-      expect(attestation.publisherLogin).toBe("LegacyOwner");
+      };
+      for (const publisherLogin of [
+        "Legacy_Owner[Bot]",
+        "Legacy_Owner[bot]/path",
+        "Legacy_Owner",
+        "legacy_owner[bot]",
+      ]) {
+        expect(() =>
+          repositories.attestLegacyPublicationPublisherV2({ ...attestationRequest, publisherLogin }),
+        ).toThrow();
+      }
+      expect(() =>
+        repositories.attestLegacyPublicationPublisherV2({ ...attestationRequest, publisherHost: "ghe.example" }),
+      ).toThrow();
+      expect(() =>
+        repositories.attestLegacyPublicationPublisherV2({
+          ...attestationRequest,
+          postFencedAt: "2000-01-01T00:00:00.000Z",
+        }),
+      ).toThrow();
+      expect(migrated.sqlite.query("SELECT * FROM legacy_publication_publishers_v2").all()).toEqual([]);
+      const attestation = repositories.attestLegacyPublicationPublisherV2(attestationRequest);
+      expect(attestation.publisherLogin).toBe("Legacy_Owner[bot]");
       expect(
         migrated.sqlite.query("SELECT publisher_user_id FROM review_publication_intents WHERE id = 'login'").get(),
       ).toEqual({ publisher_user_id: null });
@@ -678,7 +699,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         repositories.claimPublicationReconciliationWork(20).find((work) => work.intentId === "login"),
       ).toMatchObject({
         publisherUserId,
-        publisherLogin: "LegacyOwner",
+        publisherLogin: "Legacy_Owner[bot]",
         publisherHost: "github.com",
         publisherAttestationReceiptId: "v2-mixed-case-publisher",
       });
@@ -702,7 +723,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         ...reusableIdentity,
         body: `new attempt body\n${reusableMarker}`,
         publisherUserId: "12345",
-        publisherLogin: "FreshOwner",
+        publisherLogin: "Fresh_Owner[bot]",
         publisherHost: "github.com",
         sourceTreeId: "v92-independent-tree",
         sourceSnapshotDigest: "2".repeat(64),
@@ -742,7 +763,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
           )
           .get(),
       ).toEqual({
-        publisher_login: "freshowner",
+        publisher_login: "fresh_owner[bot]",
         publisher_host: "github.com",
         reason: "runtime_pre_post_binding",
         evidence: "authenticated_publisher_exact_unfenced_intent",
