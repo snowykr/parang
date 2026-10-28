@@ -24,6 +24,7 @@ interface ControlReviewRow {
   readonly max_attempt: number;
   readonly has_running_run: number;
   readonly publication_fenced: number;
+  readonly attempt_number: number | null;
   readonly attempt_state: string | null;
   readonly attempt_verdict: string | null;
   readonly publication_id: string | null;
@@ -32,6 +33,7 @@ interface ControlReviewRow {
   readonly publication_verdict: string | null;
 }
 
+// NULL is not evidence of a shared legacy epoch; do not project those runs as current.
 const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number,
   repositories.owner, repositories.name, repositories.github_host,
   jobs.head_sha, jobs.base_sha, jobs.state, jobs.priority, jobs.requested_at,
@@ -68,12 +70,15 @@ const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_
       AND actions.owner_job_epoch IS jobs.evidence_epoch
       AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))
     AS publication_fenced,
-  (SELECT state FROM review_runs WHERE job_id = jobs.id ORDER BY attempt DESC LIMIT 1) AS attempt_state,
-  (SELECT verdict FROM review_runs WHERE job_id = jobs.id ORDER BY attempt DESC LIMIT 1) AS attempt_verdict,
+  latest_run.attempt AS attempt_number, latest_run.state AS attempt_state, latest_run.verdict AS attempt_verdict,
   publication.id AS publication_id, publication.state AS publication_native_state,
   publication.publication_target, intent.verdict AS publication_verdict
   FROM review_jobs AS jobs
   JOIN repositories ON repositories.id = jobs.repository_id
+  LEFT JOIN review_runs AS latest_run ON latest_run.id = (
+    SELECT runs.id FROM review_runs AS runs
+    WHERE runs.job_id = jobs.id AND runs.evidence_epoch = jobs.evidence_epoch
+    ORDER BY runs.attempt DESC, runs.id DESC LIMIT 1)
   LEFT JOIN action_reservations AS publication ON publication.id = (
     SELECT id FROM action_reservations WHERE owner_job_id = jobs.id
       AND owner_job_epoch IS jobs.evidence_epoch ORDER BY updated_at DESC, id DESC LIMIT 1)
@@ -165,11 +170,11 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
     ...(row.publication_state === null ? {} : { publicationState: row.publication_state }),
     cancellable: cancellation !== null,
     cancellation,
-    ...(row.attempt_state === null
+    ...(row.attempt_number === null || row.attempt_state === null
       ? {}
       : {
           latestAttempt: {
-            number: row.max_attempt,
+            number: row.attempt_number,
             state: row.attempt_state,
             verdict: row.attempt_verdict,
           },

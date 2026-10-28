@@ -211,6 +211,7 @@ test("control review reads expose completed jobs independently of dashboard feed
       completionCode: "completed_publication",
       startedAt: expect.any(String),
       finishedAt: expect.any(String),
+      latestAttempt: { number: 1, state: "COMPLETED", verdict: "APPROVED" },
       cancellable: false,
       cancellation: null,
     });
@@ -299,6 +300,104 @@ test("publication projections report release and omit observed absence without l
     if (!listedAbsent) throw new Error("Expected absent publication in review list");
     expect(listedAbsent).not.toHaveProperty("publicationState");
     expect(listedAbsent).toMatchObject({ cancellation: null, cancellable: false });
+  } finally {
+    database.close();
+  }
+});
+
+test("manual readmission projects only the current evidence epoch without changing settled history", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const old = requestPublication(repositories, database, 102, false);
+    expect(
+      repositories.releasePublicationReservationV2(old.intentId, old.actionId, old.reservationClaimToken),
+    ).toBeTrue();
+    repositories.failReviewJob(old.id, old.claimToken, "settled attempt failed");
+    const run = database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(old.claimToken);
+    const oldEpoch = database.sqlite
+      .query<{ evidence_epoch: string }, [string]>("SELECT evidence_epoch FROM review_runs WHERE id = ?")
+      .get(old.claimToken)?.evidence_epoch;
+    if (!oldEpoch) throw new Error("Expected old evidence epoch");
+    const action = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(old.actionId);
+    const reader = createControlReviewReader(database);
+    expect(reader.get(old.id)?.latestAttempt).toEqual({ number: 1, state: "FAILED", verdict: null });
+    const description = createDescriptionObservationV1({ title: "Publication", body: "Review publication fence" });
+    const fingerprint = sha256Hex(canonicalizeJson({ headSha, status: "PASSED", running: false }));
+    const admitted = repositories.admitReviewIngress(
+      "manual",
+      "fresh-projection",
+      "fresh-projection-payload",
+      () =>
+        repositories.enqueueReviewForPassedHead(
+          "fenced-102",
+          102,
+          headSha,
+          {
+            baseSha,
+            reviewConfigId,
+            policyDigest,
+            requestEpoch: "2026-10-14T00:00:00.000Z",
+            ciFingerprint: fingerprint,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+          },
+          undefined,
+          true,
+          0,
+          "manual",
+        ),
+      () => repositories.manualReviewCanRetry("fenced-102", 102, headSha),
+    );
+    expect(admitted).toMatchObject({ id: old.id, state: "QUEUED", requestAuthority: "manual" });
+    expect(admitted?.evidenceEpoch).not.toBe(oldEpoch);
+    const queued = reader.get(old.id);
+    if (!queued) throw new Error("Expected readmitted review");
+    expect(queued).not.toHaveProperty("latestAttempt");
+    expect(queued).not.toHaveProperty("publication");
+    expect(queued).not.toHaveProperty("publicationState");
+    expect(queued.cancellation).toEqual({ kind: "queued", queuedAt: queued.requestedAt, afterAttempt: 1 });
+    expect(reader.list({ repositoryId: "fenced-102" })).toEqual([queued]);
+    const forbidden = () => {
+      throw new Error("Read only");
+    };
+    const configured = repository("fenced-102", "acme", "fenced-102");
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+    );
+    expect(await service.execute("review.show", { jobId: old.id })).toEqual(queued);
+    const status = await service.execute("review.status", { url: "https://github.com/acme/fenced-102/pull/102" });
+    expect(status).toMatchObject({ currentJob: queued });
+    expect((status as { currentJob: object }).currentJob).not.toHaveProperty("latestAttempt");
+    const current = repositories.claimNextReviewJob();
+    expect(current).toMatchObject({ id: old.id, state: "RUNNING" });
+    expect(reader.get(old.id)?.latestAttempt).toEqual({ number: 2, state: "RUNNING", verdict: null });
+    expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(old.claimToken)).toEqual(run);
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(old.actionId)).toEqual(action);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy null epochs fail closed rather than identifying a current attempt", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository("legacy-epoch", "acme", "legacy-epoch"));
+    const job = enqueue(repositories, "legacy-epoch", 7);
+    database.sqlite.query("UPDATE review_jobs SET evidence_epoch = NULL WHERE id = ?").run(job.id);
+    database.sqlite
+      .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at, verdict, evidence_epoch)
+      VALUES ('legacy-run', ?, 1, 'COMPLETED', '2026-10-01T00:00:00.000Z', 'APPROVED', NULL)`)
+      .run(job.id);
+    const reader = createControlReviewReader(database);
+    const legacy = reader.get(job.id);
+    expect(legacy).not.toHaveProperty("latestAttempt");
+    expect(legacy?.cancellation).toMatchObject({ kind: "queued", afterAttempt: 1 });
+    database.sqlite.query("UPDATE review_jobs SET evidence_epoch = ? WHERE id = ?").run("new-epoch", job.id);
+    expect(reader.get(job.id)).not.toHaveProperty("latestAttempt");
   } finally {
     database.close();
   }
