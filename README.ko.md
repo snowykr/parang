@@ -52,8 +52,8 @@ flowchart LR
 
 | 프로세스 | 책임 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Control plane** | PR/CI/게시 관찰, 접수, dashboard, ingress, 알림 | `bun run cli -- daemon` |
-| **Review worker** | durable claim, GJC 실행, heartbeat, workspace 정리 | `bun run cli -- review-worker` |
+| **Control plane** | PR/CI/게시 관찰, 접수, dashboard, ingress, 알림 | `parang daemon` |
+| **Review worker** | durable claim, GJC 실행, heartbeat, workspace 정리 | `parang review-worker` |
 
 두 프로세스는 같은 DB와 설정을 사용합니다. DB 하나당 control plane 하나와 worker 하나를 운영하며, 중복 worker는 파일 잠금으로 차단합니다.
 
@@ -103,6 +103,7 @@ SDK 코디네이터에는 읽기·검색, 허용된 Git 조회와 critic 위임�
 - **Linux x86-64 또는 ARM64 / glibc** — native process 구현은 시스템 동적 로더를 통해 `libc.so.6`을 로드합니다. CI는 Ubuntu 24.04에서 실행됩니다.
 - **Bun 1.4.0 이상** — 고정된 GJC SDK의 요구 버전이며 CI는 Bun 1.4.2를 사용합니다.
 - **Git + GitHub CLI (`gh`)**
+- native 자식 프로세스 관리를 위한 PATH상의 **Linux `setsid` (util-linux)** — 개발용 TLS 테스트에는 OpenSSL도 필요합니다.
 - **Bubblewrap (`bwrap`)** 및 비특권 user/mount namespace 생성 권한 — Ubuntu에서는 `bubblewrap`을 설치합니다. worker 서비스의 `NoNewPrivileges` 환경에서도 격리가 없거나 동작하지 않으면 실행을 거부합니다.
 - 대상 저장소에 접근하고 리뷰를 게시할 수 있는 **GitHub 사용자 토큰**
 - 사용할 모델의 인증 정보와 프리셋이 설정된 **전용 GJC 상태 디렉터리**
@@ -115,7 +116,12 @@ GJC 실행 파일은 프로젝트 의존성에 포함됩니다. 모델 인증과
 git clone https://github.com/snowykr/parang.git
 cd parang
 bun install --frozen-lockfile --ignore-scripts
+bun run install:local --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+parang --help
 ```
+
+The user-prefix installer copies runtime sources/assets and production dependencies to `<prefix>/lib/parang`, exposing the executable `<prefix>/bin/parang`. Keep Bun 1.4.0 or newer on PATH, matching the bundled GJC engine minimum; Node alone is insufficient. No administrator access or package publication is needed. Installation is independent of the source checkout and refuses existing paths; use a fresh prefix for upgrades. Remove only the owned executable and `lib/parang` directory to uninstall. Developer-only launch: `bun run cli -- <command>`. See the [English CLI contract](README.md#5-add-a-repository-and-manage-reviews-in-the-browser) and `parang help review status` for observation freshness and history semantics.
 
 ### 2. 서비스 기본 설정
 
@@ -131,7 +137,7 @@ repositories = []
 apiUrl = "https://api.github.com"
 TOML
 
-bun run cli -- config validate "$HOME/.config/parang/config.toml"
+parang config validate "$HOME/.config/parang/config.toml"
 ```
 
 이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다. 고급 설정과 파일 기반 저장소 초기 등록은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가합니다.
@@ -181,7 +187,7 @@ Control plane을 먼저 시작해 DB와 웹 화면을 준비합니다.
 
 ```bash
 # 터미널 A — 관찰과 웹 UI
-bun run cli -- daemon
+parang daemon
 ```
 
 **<http://127.0.0.1:8787/dashboard>**에 접속해 사용자명 `operator`와 앞에서 설정한 대시보드 비밀번호로 로그인하세요. 새 인스턴스에서는 보드와 저장소 목록이 비어 있습니다. 대시보드를 활성화하려면 사용자명과 비밀번호가 모두 비어 있지 않아야 합니다.
@@ -190,7 +196,7 @@ bun run cli -- daemon
 
 ```bash
 # 터미널 B — 모델 실행
-bun run cli -- review-worker
+parang review-worker
 ```
 
 위 주소는 Parang이 실행되는 호스트의 로컬 주소입니다. 다른 기기에서 접속하려면 인증된 HTTPS reverse proxy나 접근이 제한된 사설 네트워크 구성을 사용하세요. 관리 화면을 보호 없이 공개하지 마세요. 자세한 내용은 [운영](#운영)을 참고하세요.
@@ -221,15 +227,49 @@ bun run cli -- review-worker
 <details>
 <summary><strong>선택 사항: 스크립트·터미널용 CLI</strong></summary>
 
-일상적인 운영에는 대시보드를 권장합니다. 스크립트나 터미널 접근이 필요한 경우 CLI를 사용할 수 있습니다. 아래 명령에는 동일한 실행 환경을 적용하세요.
+CLI는 외부 에이전트가 사용할 수 있는 데몬 클라이언트입니다. help는 데몬·설정·DB·자격증명 없이 동작합니다. 데몬 환경에 별도의 긴 무작위 `PARANG_CONTROL_TOKEN`을 설정해 machine API를 활성화한 뒤, CLI에는 해당 토큰과 데몬 URL만 전달하세요.
 
 ```bash
-bun run cli -- repo list
-bun run cli -- review status
-bun run cli -- review https://github.com/YOUR_ORG/YOUR_REPO/pull/123
+parang --help
+parang repo update --help
+export PARANG_CONTROL_URL=https://localhost:8787
+export PARANG_CONTROL_TOKEN='<데몬과 동일한 전용 토큰>'
+parang repo add YOUR_ORG/YOUR_REPO --id YOUR_ORG/YOUR_REPO --json
+parang repo show YOUR_ORG/YOUR_REPO --json
+parang repo list --json
+parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci true --json
+parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci false --json
+parang repo update YOUR_ORG/YOUR_REPO --use-webhook true --json
+parang repo update YOUR_ORG/YOUR_REPO --use-webhook false --json
+parang repo update YOUR_ORG/YOUR_REPO --enabled false --json
+parang repo update YOUR_ORG/YOUR_REPO --enabled true --json
+parang review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
+parang review status https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --limit 20 --offset 0 --json
+parang review list --repo YOUR_ORG/YOUR_REPO --state RUNNING --limit 20 --offset 0 --json
+parang review list --repo YOUR_ORG/YOUR_REPO --state QUEUED --limit 20 --offset 0 --json
+parang review show '<job-id>' --json
+parang runtime concurrency get --json
+parang runtime concurrency set 3 --json
+parang runtime concurrency set 0 --json
 ```
 
-CLI 수동 접수는 `requirePassedCi`를 확인하므로 대시보드의 수동 접수 경로와 완전히 같지는 않습니다. 별도 큐가 아니라 동일한 DB 상태를 사용합니다.
+Concurrency is a durable simultaneous-PR limit (0..32); zero pauses starts and active reviews drain. `review status` is a read-only local observation, not a live GitHub access/head check. It never registers or requests a review. History is paginated independently of the current-head job; completed jobs do not prove publication. See `parang review status --help` for dispositions and limitations.
+
+If the latest request and CI observations share a timestamp but disagree on the head, `review status` reports `ambiguous_head` with null `observedHead.sha` and `currentJob` rather than guessing their order. Historic jobs without a bound GitHub host have a null `pullRequestUrl` until the host is explicitly bound.
+
+게시 필드는 작업의 현재 evidence epoch만 나타냅니다. 작업을 더 새로운 요청에 재사용하면 이전 게시 기록은 보존되지만 CLI 리뷰 조회에는 표시되지 않습니다.
+
+CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. `stale`은 리뷰가 접수되지 않았다는 뜻이며, 기존 접수 기록이 달라 안전하게 다시 열 수 없는 경우도 포함합니다. 요청자나 URL만 달라도 기존 기록과 일치하는지 증명하지 못할 수 있습니다. base나 설명이 바뀌어도 자동으로 다시 대기열에 넣지 않습니다. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
+
+취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry`는 운영자가 중단한 작업의 재시도이며 임의의 종료 실패를 재실행하지 않습니다. `repo remove`는 저장소 비활성화와 알려진 webhook 정리를 요청하며 이력을 삭제하지 않습니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
+
+리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
+
+Repository policy edits survive restart; TOML seeds only missing records. Ordinary remote control commands do not open or seed SQLite. The explicit offline recovery commands `repo bind-host`, `repo recovery-list`, and `repo attest-publication` open the configured local database without seeding repository policy; follow the operator recovery procedure before using them. Every remote CLI connection requires authenticated HTTPS, including loopback, because a different local UID can occupy an HTTP port and capture the bearer while the daemon is stopped. Certificate chain/hostname verification is mandatory; inherited proxies are ignored and HTTP is rejected before sending credentials. Use an existing trusted HTTPS proxy, or configure both `PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE` before starting the single daemon to enable TLS on its existing listener. For a private CA, provide its public PEM via `PARANG_CONTROL_CA_FILE`; protect the server key and never distribute it. SSH tunnels retain verified TLS. See the [English TLS setup](README.md#5-add-a-repository-and-manage-reviews-in-the-browser) for an unprivileged local certificate example. This deliberately tightens the original loopback HTTP exception; dashboard Basic/trusted-tailnet authentication still does not authorize the machine API. Native process startup also requires Linux `setsid` on PATH; development TLS tests require OpenSSL.
+
+Offline recovery requires `PARANG_DATABASE_PATH`; `PARANG_CONFIG_PATH` selects the configuration file and defaults to `/etc/parang/config.toml`. Opening the database can create or migrate its schema. Host binding and publisher attestation write audited durable evidence; use them only under the documented operator procedure.
+
+`--json`은 stdout에 `{ok:true,data}`, 오류 시 stderr에 `{ok:false,error:{code,message}}`를 반환합니다. 종료 코드는 성공 `0`, 사용법 `2`, 미발견 `3`, 충돌 `4`, 연결·인증 불가 `5`, 예상 밖 오류 `1`입니다. RPC가 성공해도 `data`의 도메인 결과가 blocked/stale/pending일 수 있으므로 확인하세요. 자격증명은 명령 인자가 아닌 환경변수로 전달합니다. MCP, wait/watch, 통신 요청 중복 제거, Unix socket은 구현 범위에 포함하지 않습니다.
 
 </details>
 
@@ -289,6 +329,7 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 ```bash
 bun run check   # Biome 포맷·import·lint + TypeScript
 bun test        # 전체 테스트
+# Developer-only: validate this checkout rather than an installed snapshot.
 bun run cli -- config validate config/parang.example.toml
 ```
 

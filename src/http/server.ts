@@ -9,6 +9,7 @@ export interface WebhookServerOptions extends Omit<WebhookHandlerOptions, "secre
   readonly dispatch?: WebhookHandlerOptions["dispatch"];
   readonly port: number;
   readonly hostname?: string;
+  readonly tls?: { readonly cert: string; readonly key: string };
   /** Authenticated non-GitHub ingress adapters keyed by their fixed endpoint. */
   readonly adapters?: Readonly<Record<string, (request: Request) => Promise<Response>>>;
   /** Service-owned metrics registry, exposed at the fixed local endpoint. */
@@ -59,6 +60,7 @@ export function startWebhookServer(options: WebhookServerOptions) {
   return Bun.serve({
     port: options.port,
     ...(options.hostname === undefined ? {} : { hostname: options.hostname }),
+    ...(options.tls === undefined ? {} : { tls: options.tls }),
     maxRequestBodySize,
     fetch,
   });

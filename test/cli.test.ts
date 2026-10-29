@@ -1,25 +1,34 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
-import {
-  type CliIo,
-  createProductionRepositoryCliApiFromEnvironment,
-  type RepositoryCliApi,
-  runCli,
-} from "../src/cli/main.js";
+import { portFromEnvironment, requiredEnvironment } from "../src/cli/daemon/process.js";
+import { runDaemon, seedRepositoryPolicies } from "../src/cli/daemon/run.js";
+import { type CliDependencies, type CliIo, runCli } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import {
   createProductionRepositoryCliApi,
+  createProductionRepositoryCliApiFromEnvironment,
   createRepositoryHostBindingCliApi,
+  policyRepository,
+  type RepositoryCliApi,
   type RepositoryHostBindingCliApi,
 } from "../src/cli/repository-api.js";
+import { ConfigError, loadConfigText, parseConfig } from "../src/config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
+import {
+  ControlError,
+  type ControlOperation,
+  type ControlReviewReader,
+  type ControlService,
+} from "../src/control/protocol.js";
+import { createControlService } from "../src/control/service.js";
 import type { GhGateway, PullRequestCheck } from "../src/github-user/gh-gateway.js";
 import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRunner } from "../src/github-user/types.js";
+import type { DashboardControl } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -42,6 +51,401 @@ function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
     stderr,
   };
 }
+
+function fakeControl(
+  result: (operation: ControlOperation, input: Readonly<Record<string, unknown>>) => unknown = () => null,
+) {
+  const calls: { operation: ControlOperation; input: Readonly<Record<string, unknown>> }[] = [];
+  const control: ControlService = {
+    async execute(operation, input) {
+      calls.push({ operation, input });
+      return result(operation, input);
+    },
+  };
+  return { control, calls };
+}
+
+function jsonError(output: ReturnType<typeof fakeIo>, index = 0) {
+  return JSON.parse(output.stderr[index]!) as { ok: false; error: { code: string; message: string } };
+}
+
+test("global parsing preserves option adjacency and formats syntax errors without dependencies", async () => {
+  const endpoint = "http://127.0.0.1:8787";
+  const cases: { argv: string[]; json: boolean }[] = [
+    { argv: ["repo", "update", "widget", "--enabled", "--json", "true"], json: true },
+    { argv: ["repo", "update", "widget", "--enabled", "--endpoint", endpoint, "true"], json: false },
+    { argv: ["repo", "update", "widget", "--enabled", "--endpoint", endpoint, "true", "--json"], json: true },
+    { argv: ["status", "--endpoint"], json: false },
+    { argv: ["--json", "status", "--endpoint"], json: true },
+    { argv: ["status", "--endpoint", "--json"], json: true },
+    { argv: ["status", "--endpoint", endpoint, "--endpoint", endpoint], json: false },
+    { argv: ["status", "--endpoint", endpoint, "--endpoint", endpoint, "--json"], json: true },
+    { argv: ["status", "--endpoint", endpoint, "--endpoint", "--json"], json: true },
+    { argv: ["status", "--endpoint", "--", "--json"], json: false },
+    { argv: ["repo", "update", "widget", "--enabled", "yes", "--json"], json: true },
+    { argv: ["--json", "status", "--json"], json: true },
+    { argv: ["status", "--help", "-h"], json: false },
+  ];
+  for (const item of cases) {
+    const output = fakeIo();
+    let accesses = 0;
+    const dependencies: CliDependencies = {
+      io: output.io,
+      get control(): ControlService {
+        accesses += 1;
+        throw new Error("Invalid syntax must not select a control service");
+      },
+      createControl: () => {
+        accesses += 1;
+        throw new Error("Invalid syntax must not construct a control client");
+      },
+      loadConfig: async () => {
+        accesses += 1;
+        throw new Error("Invalid syntax must not load configuration");
+      },
+    };
+    expect(await runCli(item.argv, dependencies)).toBe(2);
+    expect(accesses).toBe(0);
+    expect(output.stdout).toEqual([]);
+    expect(output.stderr).toHaveLength(1);
+    if (item.json) expect(jsonError(output).error.code).toBe("USAGE");
+    else expect(output.stderr[0]).toStartWith("USAGE: ");
+  }
+});
+
+test("one parser accepts globals around command paths and consumes short help flags as values", async () => {
+  const endpoint = "http://127.0.0.1:8787";
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  const endpoints: (string | undefined)[] = [];
+  const dependencies: CliDependencies = {
+    io: output.io,
+    createControl: (value) => {
+      endpoints.push(value);
+      return control;
+    },
+  };
+  const placements = [
+    ["--endpoint", endpoint, "--json", "repo", "show", "widget"],
+    ["repo", "--json", "--endpoint", endpoint, "show", "widget"],
+    ["repo", "show", "widget", "--endpoint", endpoint, "--json"],
+    ["repo", "show", "--endpoint", endpoint, "--json", "--", "--help"],
+  ];
+  for (const argv of placements) expect(await runCli(argv, dependencies)).toBe(0);
+  expect(endpoints).toEqual(placements.map(() => endpoint));
+  expect(calls.map((call) => call.input)).toEqual([
+    { id: "widget" },
+    { id: "widget" },
+    { id: "widget" },
+    { id: "--help" },
+  ]);
+  expect(await runCli(["repo", "add", "acme/widget", "--id", "-h", "--json"], dependencies)).toBe(0);
+  expect(calls.at(-1)).toEqual({ operation: "repo.add", input: { slug: "acme/widget", id: "-h" } });
+  expect(endpoints.at(-1)).toBeUndefined();
+  expect(output.stderr).toEqual([]);
+  expect(output.stdout.every((line) => JSON.parse(line).ok === true)).toBeTrue();
+
+  const before = endpoints.length;
+  expect(await runCli(["--endpoint", endpoint, "repo", "update", "--help"], dependencies)).toBe(0);
+  expect(await runCli(["repo", "update", "--enabled", "--help"], dependencies)).toBe(0);
+  expect(endpoints).toHaveLength(before);
+  expect(
+    await runCli(["config", "validate", "test.toml"], {
+      ...dependencies,
+      loadConfig: async () => ({ repositories: [] }),
+    }),
+  ).toBe(0);
+  expect(endpoints).toHaveLength(before);
+  expect(await runCli(["status", "--endpoint", endpoint], { ...dependencies, control })).toBe(0);
+  expect(endpoints).toHaveLength(before);
+});
+
+test("literal positional ids are not consumed as global flags and pagination is validated", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  for (const id of ["-widget", "--help", "--json", "--endpoint", "help"]) {
+    expect(await runCli(["--json", "repo", "show", "--", id], { control, io: output.io })).toBe(0);
+    expect(calls.at(-1)).toEqual({ operation: "repo.show", input: { id } });
+  }
+  expect(
+    await runCli(["review", "list", "--state", "COMPLETED", "--limit", "25", "--offset", "200"], {
+      control,
+      io: output.io,
+    }),
+  ).toBe(0);
+  expect(calls.at(-1)).toEqual({ operation: "review.list", input: { state: "COMPLETED", limit: 25, offset: 200 } });
+  const before = calls.length;
+  for (const argv of [
+    ["review", "list", "--limit", "0"],
+    ["review", "list", "--limit", "501"],
+    ["review", "list", "--offset", "-1"],
+    ["repo", "update", "widget", "--required-ci-checks", '["CI","CI"]'],
+    ["repo", "update", "widget", "--required-ci-checks", '[" CI "]'],
+  ]) {
+    expect(await runCli(argv, { control, io: output.io })).toBe(2);
+  }
+  expect(calls.length).toBe(before);
+});
+
+test("top-level and nested help expose the command contract without dependencies", async () => {
+  const output = fakeIo();
+  let accessed = false;
+  const dependencies: CliDependencies = {
+    io: output.io,
+    loadConfig: async () => {
+      accessed = true;
+      return { repositories: [] };
+    },
+    startDaemon: async () => {
+      accessed = true;
+    },
+    control: {
+      async execute() {
+        accessed = true;
+        return null;
+      },
+    },
+  };
+
+  expect(await runCli([], dependencies)).toBe(0);
+  expect(output.stdout[0]).toContain("Usage: parang <command>");
+  expect(output.stdout[0]).toContain("review request <url>");
+  expect(output.stdout[0]).toContain("runtime concurrency set <value>");
+  expect(await runCli(["--help"], { io: output.io })).toBe(0);
+  expect(await runCli(["help", "repo", "update"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("--required-ci-checks <json-array>");
+  expect(output.stdout.at(-1)).toContain("parang repo update acme/widget");
+  expect(output.stdout.at(-1)).toContain("[] to clear required checks");
+  expect(await runCli(["review", "cancel", "--help"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("Copy cancellation identity from review show");
+  expect(await runCli(["help", "review", "request"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("accepted means admitted, not completed");
+  expect(output.stdout[0]).toContain("PARANG_CONTROL_TOKEN");
+  expect(output.stdout[0]).toContain("https://localhost:8787");
+  expect(output.stdout[0]).toContain(
+    "Exit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.",
+  );
+  expect(await runCli(["repo", "remove", "--help"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("soft-disable");
+  expect(accessed).toBeFalse();
+  expect(output.stderr).toEqual([]);
+});
+
+test("every operational command routes exact protocol operation and payload", async () => {
+  const cases: {
+    readonly argv: readonly string[];
+    readonly operation: ControlOperation;
+    readonly input: Readonly<Record<string, unknown>>;
+  }[] = [
+    { argv: ["--json", "status"], operation: "status", input: {} },
+    {
+      argv: ["review", "request", "https://github.com/acme/widget/pull/23", "--json"],
+      operation: "review.request",
+      input: { url: "https://github.com/acme/widget/pull/23" },
+    },
+    {
+      argv: ["review", "list", "--repo", "widget", "--state", "RUNNING", "--json"],
+      operation: "review.list",
+      input: { repositoryId: "widget", state: "RUNNING" },
+    },
+    { argv: ["--json", "review", "show", "job-1"], operation: "review.show", input: { jobId: "job-1" } },
+    {
+      argv: ["review", "cancel", "job-1", "--attempt", "2", "--json"],
+      operation: "review.cancel",
+      input: { jobId: "job-1", attempt: 2 },
+    },
+    {
+      argv: ["review", "cancel", "job-2", "--queued-at", "2026-10-12T14:00:00.000Z", "--after-attempt", "0", "--json"],
+      operation: "review.cancel",
+      input: { jobId: "job-2", queuedAt: "2026-10-12T14:00:00.000Z", afterAttempt: 0 },
+    },
+    { argv: ["review", "retry", "job-3", "--json"], operation: "review.retry", input: { jobId: "job-3" } },
+    { argv: ["repo", "list", "--json"], operation: "repo.list", input: {} },
+    { argv: ["--json", "repo", "show", "widget"], operation: "repo.show", input: { id: "widget" } },
+    { argv: ["repo", "show", "help", "--json"], operation: "repo.show", input: { id: "help" } },
+    {
+      argv: ["repo", "add", "acme/widget", "--id", "widget", "--default-branch", "trunk", "--json"],
+      operation: "repo.add",
+      input: { slug: "acme/widget", id: "widget", defaultBranch: "trunk" },
+    },
+    { argv: ["repo", "add", "acme/help", "--json"], operation: "repo.add", input: { slug: "acme/help" } },
+    {
+      argv: [
+        "repo",
+        "update",
+        "widget",
+        "--enabled",
+        "true",
+        "--require-passed-ci",
+        "false",
+        "--use-webhook",
+        "true",
+        "--comment-on-self-review",
+        "false",
+        "--ci-source",
+        "graphql_status_check_rollup",
+        "--required-ci-checks",
+        '["CI","Lint"]',
+        "--json",
+      ],
+      operation: "repo.update",
+      input: {
+        id: "widget",
+        patch: {
+          enabled: true,
+          requirePassedCi: false,
+          useWebhook: true,
+          commentOnSelfReview: false,
+          ciSource: "graphql_status_check_rollup",
+          requiredCiChecks: ["CI", "Lint"],
+        },
+      },
+    },
+    { argv: ["repo", "remove", "widget", "--json"], operation: "repo.remove", input: { id: "widget" } },
+    { argv: ["runtime", "concurrency", "get", "--json"], operation: "runtime.concurrency.get", input: {} },
+    {
+      argv: ["runtime", "concurrency", "set", "32", "--json"],
+      operation: "runtime.concurrency.set",
+      input: { value: 32 },
+    },
+  ];
+  const output = fakeIo();
+  const { control, calls } = fakeControl((operation, input) => ({ operation, input }));
+
+  for (const item of cases) expect(await runCli(item.argv, { control, io: output.io })).toBe(0);
+
+  expect(calls).toEqual(cases.map(({ operation, input }) => ({ operation, input })));
+  expect(output.stderr).toEqual([]);
+  expect(output.stdout).toHaveLength(cases.length);
+  expect(output.stdout.map((line) => JSON.parse(line))).toEqual(
+    cases.map(({ operation, input }) => ({ ok: true, data: { operation, input } })),
+  );
+  expect(output.stdout.every((line) => line.trim().split("\n").length === 1)).toBeTrue();
+});
+
+test("syntax and value validation finish before control access", async () => {
+  const invalid: readonly (readonly string[])[] = [
+    ["repo", "list", "--unknown", "x"],
+    ["review", "list", "--repo", "widget", "--repo", "other"],
+    ["review", "cancel", "job", "--attempt", "0"],
+    ["review", "cancel", "job", "--queued-at", "not-a-time", "--after-attempt", "0"],
+    ["review", "cancel", "job", "--queued-at", "2026-10-12T14:00:00Z"],
+    ["review", "request", "not-a-url"],
+    ["repo", "add", "owner-only"],
+    ["repo", "update", "widget"],
+    ["repo", "update", "widget", "--enabled", "yes"],
+    ["repo", "update", "widget", "--required-ci-checks", "[1]"],
+    ["repo", "update", "widget", "--required-ci-checks", "not-json"],
+    ["runtime", "concurrency", "set", "33"],
+    ["runtime", "concurrency", "set", "1.5"],
+    ["status", "unexpected"],
+    ["status", "--json", "--json"],
+  ];
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+
+  for (const argv of invalid) {
+    expect(await runCli([...argv, "--json"], { control, io: output.io })).toBe(2);
+  }
+
+  expect(calls).toEqual([]);
+  expect(output.stdout).toEqual([]);
+  expect(output.stderr).toHaveLength(invalid.length);
+  for (const line of output.stderr) expect(JSON.parse(line).error.code).toBe("USAGE");
+});
+
+test("JSON and human output modes and protocol error exit codes are stable", async () => {
+  const human = fakeIo();
+  const { control } = fakeControl(() => ({ state: "ready" }));
+  expect(await runCli(["status"], { control, io: human.io })).toBe(0);
+  expect(human.stdout[0]).toBe('{\n  "state": "ready"\n}\n');
+
+  const jsonOutput = fakeIo();
+  expect(await runCli(["status", "--json"], { control, io: jsonOutput.io })).toBe(0);
+  expect(jsonOutput.stdout).toEqual(['{"ok":true,"data":{"state":"ready"}}\n']);
+
+  const errors: readonly ["USAGE" | "NOT_FOUND" | "CONFLICT" | "UNAUTHORIZED" | "UNAVAILABLE" | "FAILED", number][] = [
+    ["USAGE", 2],
+    ["NOT_FOUND", 3],
+    ["CONFLICT", 4],
+    ["UNAUTHORIZED", 5],
+    ["UNAVAILABLE", 5],
+    ["FAILED", 1],
+  ];
+  for (const [code, exitCode] of errors) {
+    const output = fakeIo();
+    const failingControl: ControlService = {
+      async execute() {
+        throw new ControlError(code, `failure ${code}`);
+      },
+    };
+    expect(await runCli(["status", "--json"], { control: failingControl, io: output.io })).toBe(exitCode);
+    expect(jsonError(output)).toEqual({ ok: false, error: { code, message: `failure ${code}` } });
+    expect(output.stdout).toEqual([]);
+  }
+
+  const unavailable = fakeIo();
+  expect(await runCli(["status", "--json"], { io: unavailable.io })).toBe(5);
+  expect(jsonError(unavailable).error.code).toBe("UNAVAILABLE");
+});
+
+test("local daemon, worker, and config validation remain independent from control", async () => {
+  const output = fakeIo();
+  const started: string[] = [];
+  let loadedPath: string | undefined;
+  const configuredRepository: RepositoryConfig = {
+    id: "widget",
+    provider: "github",
+    externalId: "acme/widget",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+    enabled: true,
+    useWebhook: false,
+    ciSource: "rest_check_runs",
+    requirePassedCi: true,
+    requiredCiChecks: [],
+    commentOnSelfReview: true,
+  };
+  const dependencies: CliDependencies = {
+    io: output.io,
+    startDaemon: async (path) => {
+      started.push(`daemon:${path}`);
+    },
+    startReviewWorker: async (path) => {
+      started.push(`worker:${path}`);
+    },
+    loadConfig: async (path) => {
+      loadedPath = path;
+      return { repositories: [configuredRepository, { ...configuredRepository, id: "other" }] };
+    },
+  };
+  expect(await runCli(["daemon"], dependencies)).toBe(0);
+  expect(await runCli(["review-worker"], dependencies)).toBe(0);
+  expect(started).toEqual([
+    `daemon:${process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"}`,
+    `worker:${process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"}`,
+  ]);
+  expect(await runCli(["config", "validate", "custom.toml"], dependencies)).toBe(0);
+  expect(loadedPath).toBe("custom.toml");
+  expect(JSON.parse(output.stdout[0]!)).toEqual({ valid: true, repositories: 2 });
+  expect(await runCli(["review-worker", "extra"], dependencies)).toBe(2);
+  expect(started).toHaveLength(2);
+
+  const invalidConfig = fakeIo();
+  expect(
+    await runCli(["config", "validate", "bad.toml", "--json"], {
+      io: invalidConfig.io,
+      loadConfig: async () => {
+        throw new ConfigError("invalid config");
+      },
+    }),
+  ).toBe(2);
+  expect(jsonError(invalidConfig)).toEqual({
+    ok: false,
+    error: { code: "USAGE", message: "Local configuration is invalid; check the configuration file and settings" },
+  });
+});
 
 const repository: RepositoryConfig = {
   id: "widget",
@@ -115,6 +519,17 @@ test("CLI bind-host passes the exact durable identity and operator attestation",
   expect(calls).toEqual([hostBinding]);
   expect(output.stdout.map((line) => JSON.parse(line))).toEqual([{ binding: receipt }]);
   expect(output.stderr).toEqual([]);
+  const jsonOutput = fakeIo();
+  expect(
+    await runCli([...bindHostArguments(), "--json"], {
+      repositories: api,
+      io: jsonOutput.io,
+      createControl: () => {
+        throw new Error("Offline binding must not access control");
+      },
+    }),
+  ).toBe(0);
+  expect(JSON.parse(jsonOutput.stdout[0]!)).toEqual({ ok: true, data: { binding: receipt } });
 
   const valid = bindHostArguments();
   const malformed: string[][] = [
@@ -135,11 +550,11 @@ test("CLI bind-host passes the exact durable identity and operator attestation",
   }
   for (const args of malformed) {
     const rejected = fakeIo();
-    expect(await runCli(args, { repositories: api, io: rejected.io })).toBe(2);
+    expect(await runCli([...args, "--json"], { repositories: api, io: rejected.io })).toBe(2);
     expect(rejected.stdout).toEqual([]);
     expect(JSON.parse(rejected.stderr[0]!).error.code).toBe("USAGE");
   }
-  expect(calls).toEqual([hostBinding]);
+  expect(calls).toEqual([hostBinding, hostBinding]);
 });
 
 test("production CLI binds only the exact configured canonical host without GitHub or webhook calls", async () => {
@@ -166,16 +581,18 @@ test("production CLI binds only the exact configured canonical host without GitH
       const host = apiUrl?.includes("enterprise") ? "github.enterprise.example:8443" : "github.com";
       for (const mismatch of ["other.example", host.toUpperCase(), `https://${host}`, `${host}/`, "api.github.com"]) {
         const output = fakeIo();
-        expect(await runCli(bindHostArguments(mismatch), { repositories: api, io: output.io })).toBe(2);
-        expect(JSON.parse(output.stderr[0]!).error.code).toBe("CONFIG_INVALID");
+        expect(await runCli([...bindHostArguments(mismatch), "--json"], { repositories: api, io: output.io })).toBe(2);
+        expect(jsonError(output).error.code).toBe("USAGE");
         expect(database.sqlite.query("SELECT github_host FROM repositories").get()).toEqual({ github_host: null });
         expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([]);
       }
       const staleIdentity = bindHostArguments(host);
       staleIdentity[7] = "another/repository";
       const rejected = fakeIo();
-      expect(await runCli(staleIdentity, { repositories: api, io: rejected.io })).toBe(1);
-      expect(JSON.parse(rejected.stderr[0]!).error.message).toContain("identity mismatch");
+      expect(await runCli([...staleIdentity, "--json"], { repositories: api, io: rejected.io })).toBe(1);
+      expect(jsonError(rejected).error.code).toBe("FAILED");
+      expect(jsonError(rejected).error.message).toBe("Legacy host binding repository identity mismatch");
+      expect(database.sqlite.query("SELECT github_host FROM repositories").get()).toEqual({ github_host: null });
       const output = fakeIo();
       expect(await runCli(bindHostArguments(host), { repositories: api, io: output.io })).toBe(0);
       expect(JSON.parse(output.stdout[0]!).binding).toEqual({
@@ -196,7 +613,7 @@ test("production CLI binds only the exact configured canonical host without GitH
   }
 });
 
-test("bin bind-host bypasses policy seeding while ordinary repo and review commands still seed", async () => {
+test("bin offline binding and remote lifecycle commands never seed local policy", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-cli-bind-host-"));
   const databasePath = join(root, "state.sqlite");
   const configPath = join(root, "config.json");
@@ -220,8 +637,9 @@ test("bin bind-host bypasses policy seeding while ordinary repo and review comma
         PARANG_DATABASE_PATH: databasePath,
         PARANG_CONFIG_PATH: configPath,
       };
-      if (args[0] === "repo" && args[1] === "bind-host") delete environment.PARANG_GITHUB_USER_TOKEN;
-      else environment.PARANG_GITHUB_USER_TOKEN = "unused-host-binding-token";
+      delete environment.PARANG_GITHUB_USER_TOKEN;
+      delete environment.PARANG_CONTROL_TOKEN;
+      delete environment.PARANG_CONTROL_URL;
       const child = Bun.spawn([process.execPath, new URL("../src/cli/bin.ts", import.meta.url).pathname, ...args], {
         env: environment,
         stdout: "pipe",
@@ -236,16 +654,18 @@ test("bin bind-host bypasses policy seeding while ordinary repo and review comma
     };
     for (const args of [
       ["repo", "list"],
-      ["review", "status"],
-      ["repo", "bind-host-extra"],
-      ["repo", "recovery-list-extra"],
-      ["repo", "attest-publication-extra"],
+      ["review", "status", "https://github.com/acme/widget/pull/1"],
     ]) {
-      const result = await invoke(args);
-      expect(result.exitCode).toBe(1);
-      expect(JSON.parse(result.stderr).error.message).toContain("use repo bind-host");
+      const result = await invoke([...args, "--json"]);
+      expect(result.exitCode).toBe(5);
+      expect(JSON.parse(result.stderr).error.code).toBe("UNAUTHORIZED");
     }
-    const malformed = await invoke(bindHostArguments().slice(0, -2));
+    for (const command of ["bind-host-extra", "recovery-list-extra", "attest-publication-extra"]) {
+      const result = await invoke(["repo", command, "--json"]);
+      expect(result.exitCode).toBe(2);
+      expect(JSON.parse(result.stderr).error.code).toBe("USAGE");
+    }
+    const malformed = await invoke([...bindHostArguments().slice(0, -2), "--json"]);
     expect(malformed.exitCode).toBe(2);
     expect(JSON.parse(malformed.stderr).error.code).toBe("USAGE");
     const bound = await invoke(bindHostArguments());
@@ -260,24 +680,6 @@ test("bin bind-host bypasses policy seeding while ordinary repo and review comma
     } finally {
       unseeded.close();
     }
-    const listed = await invoke(["repo", "list"]);
-    expect(listed.exitCode).toBe(0);
-    expect(listed.stderr).toBe("");
-    expect(JSON.parse(listed.stdout).repositories.map((item: RepositoryConfig) => item.id)).toEqual([
-      "configured-only",
-      "widget",
-    ]);
-    const seeded = new ParangDatabase(databasePath);
-    try {
-      expect(
-        seeded.sqlite.query("SELECT review_config_id, policy_digest FROM repositories WHERE id = 'widget'").get(),
-      ).toEqual({ review_config_id: expect.any(String), policy_digest: expect.any(String) });
-    } finally {
-      seeded.close();
-    }
-    const status = await invoke(["review", "status"]);
-    expect(status.exitCode).toBe(0);
-    expect(status.stderr).toBe("");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -343,6 +745,276 @@ function attestPublicationArguments(input = publisherAttestation): string[] {
   ];
 }
 
+test("local failures use fixed diagnostics without exposing arbitrary details", async () => {
+  const secret = "https://hooks.slack.com/services/T000/B000/opaqueValue unlabelledOpaqueCredential";
+  for (const json of [false, true]) {
+    for (const [thrown, expected, exitCode] of [
+      [
+        Object.assign(new Error(secret, { cause: new Error("hidden cause") }), { code: "EADDRINUSE" }),
+        "Listener address is already in use",
+        1,
+      ],
+      [new Error(secret, { cause: new Error("hidden cause") }), "Local operation failed", 1],
+      [new ConfigError(secret), "Local configuration is invalid", 2],
+      [secret, "Local operation failed", 1],
+      [{ message: secret }, "Local operation failed", 1],
+    ] as const) {
+      const output = fakeIo();
+      expect(
+        await runCli(["daemon", ...(json ? ["--json"] : [])], {
+          io: output.io,
+          startDaemon: async () => {
+            throw thrown;
+          },
+        }),
+      ).toBe(exitCode);
+      expect(output.stderr[0]).toContain(expected);
+      expect(output.stderr[0]).not.toContain("hooks.slack.com");
+      expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
+      expect(output.stderr[0]).not.toContain("hidden cause");
+      expect(output.stderr[0]).not.toContain(" at ");
+      expect(output.stdout).toEqual([]);
+    }
+    const worker = fakeIo();
+    expect(
+      await runCli(["review-worker", ...(json ? ["--json"] : [])], {
+        io: worker.io,
+        startReviewWorker: async () => {
+          throw new Error(secret);
+        },
+      }),
+    ).toBe(1);
+    expect(worker.stderr[0]).toContain("Local operation failed");
+    expect(worker.stderr[0]).not.toContain("opaqueValue");
+  }
+});
+
+test("local daemon reports an actual occupied listener without exposing error details", async () => {
+  const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  try {
+    const output = fakeIo();
+    const exitCode = await runCli(["daemon", "--json"], {
+      io: output.io,
+      startDaemon: async () => {
+        const unexpected = Bun.serve({ hostname: "127.0.0.1", port: occupied.port!, fetch: () => new Response() });
+        unexpected.stop(true);
+      },
+    });
+    expect(exitCode).toBe(1);
+    expect(jsonError(output)).toEqual({
+      ok: false,
+      error: {
+        code: "FAILED",
+        message: "Listener address is already in use; check for another process using the configured address",
+      },
+    });
+  } finally {
+    occupied.stop(true);
+  }
+});
+
+test("offline recovery surfaces real storage refusals", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const api = createRepositoryHostBindingCliApi({ providers: {}, repositories: [] }, repositories);
+    for (const [args, expected] of [
+      [bindHostArguments("github.com"), "Legacy host binding repository does not exist"],
+      [attestPublicationArguments(), "Publisher ID attestation requires an exact unresolved fenced publication"],
+    ] as const) {
+      for (const json of [false, true]) {
+        const output = fakeIo();
+        expect(await runCli([...args, ...(json ? ["--json"] : [])], { repositories: api, io: output.io })).toBe(1);
+        expect(json ? jsonError(output).error.message : output.stderr[0]).toContain(expected);
+      }
+    }
+    for (const [args, expected] of [
+      [bindHostArguments("ghe.example"), "Target host does not match the configured GitHub host"],
+      [
+        attestPublicationArguments({ ...publisherAttestation, publisherHost: "ghe.example" }),
+        "Publisher host does not match the configured GitHub host",
+      ],
+    ] as const) {
+      const output = fakeIo();
+      expect(await runCli([...args, "--json"], { repositories: api, io: output.io })).toBe(2);
+      expect(jsonError(output).error.message).toBe(expected);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("local configuration diagnostics expose only known fields and fixed reasons", async () => {
+  for (const json of [false, true]) {
+    for (const [load, expected] of [
+      [
+        () => parseConfig({ providers: {}, repositories: [{ provider: "github", enabled: "bad" }] }),
+        "repositories[0].enabled: must be a boolean; defaults are not applied",
+      ],
+      [
+        () =>
+          loadConfigText(
+            '{"providers":{"github":{"apiUrl":"https://hooks.slack.com/services/T000/B000/opaqueValue"}},"repositories":[]}',
+          ),
+        "github.apiUrl: must be an HTTPS origin",
+      ],
+      [
+        () => parseConfig({ providers: {}, repositories: [], unlabelledOpaqueCredential: true }),
+        "Local configuration is invalid",
+      ],
+      [() => loadConfigText("repositories = bad"), "line 1: must be a quoted string, boolean, or string array"],
+      [() => loadConfigText("not a valid assignment"), "line 1: must be a table or scalar assignment"],
+      [() => loadConfigText("opaqueValue = 1\nopaqueValue = 2"), "line 2: duplicate configuration key"],
+      [
+        () => {
+          throw new ConfigError("PARANG_UNKNOWN_SECRET must be set");
+        },
+        "Local configuration is invalid",
+      ],
+    ] as const) {
+      const output = fakeIo();
+      expect(
+        await runCli(["config", "validate", "ignored", ...(json ? ["--json"] : [])], {
+          io: output.io,
+          loadConfig: async () => load(),
+        }),
+      ).toBe(2);
+      expect(output.stderr[0]).toContain(expected);
+      expect(output.stderr[0]).not.toContain("opaqueValue");
+      expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
+      expect(output.stderr[0]).not.toContain("PARANG_UNKNOWN_SECRET");
+    }
+  }
+});
+
+test("local config file read failure reports a safe category without disclosing the path", async () => {
+  for (const json of [false, true]) {
+    const output = fakeIo();
+    const missing = join(tmpdir(), "unlabelledOpaqueCredential", "missing.toml");
+    expect(await runCli(["config", "validate", missing, ...(json ? ["--json"] : [])], { io: output.io })).toBe(2);
+    expect(output.stderr[0]).toContain("Cannot read the configuration file; check its path and permissions");
+    expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
+    expect(output.stderr[0]).not.toContain(missing);
+  }
+});
+
+test("local environment and legacy host errors retain safe operator guidance", async () => {
+  const oldPort = process.env.PARANG_HTTP_PORT;
+  const oldDatabase = process.env.PARANG_DATABASE_PATH;
+  const oldCert = process.env.PARANG_TLS_CERT_FILE;
+  const oldKey = process.env.PARANG_TLS_KEY_FILE;
+  const oldToken = process.env.PARANG_CONTROL_TOKEN;
+  const database = new ParangDatabase(":memory:");
+  try {
+    process.env.PARANG_HTTP_PORT = "invalid";
+    process.env.PARANG_TLS_CERT_FILE = "unused";
+    delete process.env.PARANG_TLS_KEY_FILE;
+    delete process.env.PARANG_CONTROL_TOKEN;
+    delete process.env.PARANG_DATABASE_PATH;
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const config: ParangConfig = { providers: {}, repositories: [] };
+    for (const json of [false, true]) {
+      for (const [start, expected, exit] of [
+        [() => requiredEnvironment("PARANG_DATABASE_PATH"), "PARANG_DATABASE_PATH must be set", 2],
+        [
+          () => portFromEnvironment("PARANG_HTTP_PORT", 8787),
+          "PARANG_HTTP_PORT must be an integer between 1 and 65535",
+          2,
+        ],
+        [() => runDaemon("unused"), "PARANG_TLS_CERT_FILE and PARANG_TLS_KEY_FILE must be configured together", 2],
+        [() => seedRepositoryPolicies(config, repositories), "use repo bind-host", 1],
+      ] as const) {
+        const output = fakeIo();
+        expect(
+          await runCli(["daemon", ...(json ? ["--json"] : [])], {
+            io: output.io,
+            startDaemon: async () => {
+              await start();
+            },
+          }),
+        ).toBe(exit);
+        expect(output.stderr[0]).toContain(expected);
+      }
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          new URL("../src/cli/bin.ts", import.meta.url).pathname,
+          "repo",
+          "recovery-list",
+          ...(json ? ["--json"] : []),
+        ],
+        {
+          env: process.env,
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      expect(exit).toBe(2);
+      expect(stderr).toContain("PARANG_DATABASE_PATH must be set");
+    }
+    database.sqlite
+      .query("UPDATE repositories SET github_host = ? WHERE id = ?")
+      .run("private-host.example", repository.id);
+    for (const json of [false, true]) {
+      const output = fakeIo();
+      expect(
+        await runCli(["daemon", ...(json ? ["--json"] : [])], {
+          io: output.io,
+          startDaemon: async () => {
+            seedRepositoryPolicies(config, repositories);
+          },
+        }),
+      ).toBe(1);
+      expect(output.stderr[0]).toContain("different GitHub host");
+      expect(output.stderr[0]).toContain("configure the matching host");
+      expect(output.stderr[0]).not.toContain("private-host.example");
+      expect(output.stderr[0]).not.toContain(repository.id);
+    }
+  } finally {
+    database.close();
+    if (oldPort === undefined) delete process.env.PARANG_HTTP_PORT;
+    else process.env.PARANG_HTTP_PORT = oldPort;
+    if (oldDatabase === undefined) delete process.env.PARANG_DATABASE_PATH;
+    else process.env.PARANG_DATABASE_PATH = oldDatabase;
+    if (oldCert === undefined) delete process.env.PARANG_TLS_CERT_FILE;
+    else process.env.PARANG_TLS_CERT_FILE = oldCert;
+    if (oldKey === undefined) delete process.env.PARANG_TLS_KEY_FILE;
+    else process.env.PARANG_TLS_KEY_FILE = oldKey;
+    if (oldToken === undefined) delete process.env.PARANG_CONTROL_TOKEN;
+    else process.env.PARANG_CONTROL_TOKEN = oldToken;
+  }
+});
+
+test("offline refusal allowlist requires an exact message and preserves error codes", async () => {
+  for (const json of [false, true]) {
+    for (const [thrown, code, exit] of [
+      [new Error("Legacy host binding repository identity mismatch"), "FAILED", 1],
+      [new Error("Legacy host binding repository identity mismatch unlabelledOpaqueCredential"), "FAILED", 1],
+      [new ControlError("CONFLICT", "https://hooks.slack.com/services/T000/B000/opaqueValue"), "CONFLICT", 4],
+    ] as const) {
+      const output = fakeIo();
+      const api = {
+        bindLegacyRepositoryHostV1: () => {
+          throw thrown;
+        },
+      } as unknown as RepositoryHostBindingCliApi;
+      expect(
+        await runCli([...bindHostArguments(), ...(json ? ["--json"] : [])], { repositories: api, io: output.io }),
+      ).toBe(exit);
+      expect(output.stderr[0]).toContain(code);
+      expect(output.stderr[0]).toContain(
+        thrown.message === "Legacy host binding repository identity mismatch"
+          ? thrown.message
+          : "Local operation failed",
+      );
+      expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
+      expect(output.stderr[0]).not.toContain("hooks.slack.com");
+    }
+  }
+});
+
 test("CLI recovery inspection and attestation validate exact arguments and emit storage receipts", async () => {
   const requests: LegacyPublicationPublisherAttestationRequestV2[] = [];
   let inspections = 0;
@@ -361,19 +1033,22 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
       requests.push(input);
       return receipt;
     },
-  };
+  } as unknown as RepositoryHostBindingCliApi;
   const output = fakeIo();
   expect(await runCli(["repo", "recovery-list"], { repositories: api, io: output.io })).toBe(0);
   expect(await runCli(attestPublicationArguments(), { repositories: api, io: output.io })).toBe(0);
   const mixedCase = { ...publisherAttestation, publisherLogin: "LegacyOwner" };
   expect(await runCli(attestPublicationArguments(mixedCase), { repositories: api, io: output.io })).toBe(0);
+  const managed = { ...publisherAttestation, publisherLogin: "Managed_User[bot]" };
+  expect(await runCli(attestPublicationArguments(managed), { repositories: api, io: output.io })).toBe(0);
   expect(output.stdout.map((line) => JSON.parse(line))).toEqual([
     { candidates: [], nextCursor: null },
     { attestation: receipt },
     { attestation: receipt },
+    { attestation: receipt },
   ]);
   expect(output.stderr).toEqual([]);
-  expect(requests).toEqual([publisherAttestation, mixedCase]);
+  expect(requests).toEqual([publisherAttestation, mixedCase, managed]);
   const valid = attestPublicationArguments();
   const malformed = [
     [...valid, "--unknown", "value"],
@@ -394,6 +1069,9 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
     { identityDigest: "a".repeat(63) },
     { bodyDigest: "z".repeat(64) },
     { publisherLogin: "-invalid" },
+    ...["owner/name", "owner/../name", "Managed_User[bot", "Managed_User[bot]extra", "Managed_User[Bot]"].map(
+      (publisherLogin) => ({ publisherLogin }),
+    ),
     ...["0", "00", "01", "-1", "+1", "1.0", "1e3", "１２", "NaN"].map((publisherUserId) => ({ publisherUserId })),
     { requestReceiptId: "unsafe receipt" },
   ])
@@ -408,12 +1086,12 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
   }
   for (const args of [...malformed, ["repo", "recovery-list", "extra"], ["repo", "recovery-list", "--limit", "1"]]) {
     const rejected = fakeIo();
-    expect(await runCli(args, { repositories: api, io: rejected.io })).toBe(2);
+    expect(await runCli([...args, "--json"], { repositories: api, io: rejected.io })).toBe(2);
     expect(rejected.stdout).toEqual([]);
     expect(JSON.parse(rejected.stderr[0]!).error.code).toBe("USAGE");
   }
   expect(inspections).toBe(1);
-  expect(requests).toEqual([publisherAttestation, mixedCase]);
+  expect(requests).toEqual([publisherAttestation, mixedCase, managed]);
 });
 
 test("CLI recovery listing forwards stable cursors and rejects malformed cursors", async () => {
@@ -441,7 +1119,9 @@ test("CLI recovery listing forwards stable cursors and rejects malformed cursors
   ]);
   for (const cursor of ["=", "v1.A", `v1.${Buffer.from("bad\nvalue").toString("base64url")}`]) {
     const rejected = fakeIo();
-    expect(await runCli(["repo", "recovery-list", "--cursor", cursor], { repositories: api, io: rejected.io })).toBe(2);
+    expect(
+      await runCli(["repo", "recovery-list", "--cursor", cursor, "--json"], { repositories: api, io: rejected.io }),
+    ).toBe(2);
     expect(JSON.parse(rejected.stderr[0]!).error.code).toBe("USAGE");
   }
   expect(calls).toHaveLength(2);
@@ -472,12 +1152,12 @@ test("storage-only publisher adapter requires the exact configured canonical hos
     ]) {
       const output = fakeIo();
       expect(
-        await runCli(attestPublicationArguments({ ...publisherAttestation, publisherHost }), {
+        await runCli([...attestPublicationArguments({ ...publisherAttestation, publisherHost }), "--json"], {
           repositories: api,
           io: output.io,
         }),
       ).toBe(2);
-      expect(JSON.parse(output.stderr[0]!).error.code).toBe("CONFIG_INVALID");
+      expect(jsonError(output).error.code).toBe("USAGE");
     }
     expect(requests).toEqual([]);
     const output = fakeIo();
@@ -867,6 +1547,174 @@ test("legacy add rejects a concurrently created repository while preserving disa
   }
 });
 
+test("repo add help and onboarding agree on the generated canonical slug id", async () => {
+  const help = fakeIo();
+  expect(await runCli(["repo", "add", "--help"], { io: help.io })).toBe(0);
+  expect(help.stdout[0]).toContain(
+    "github- followed by the SHA-256 hex digest of the canonical GitHub owner/name in lowercase",
+  );
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const gateway = {
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ full_name: "Acme/Widget", default_branch: "main" }),
+        stderr: "",
+      }),
+    } as unknown as GhGateway;
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {}, repositories: [] },
+      repositories,
+      gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const control = createControlService({} as DashboardControl, api, {} as ControlReviewReader);
+    const output = fakeIo();
+    const id = `github-${createHash("sha256").update("acme/widget").digest("hex")}`;
+    expect(await runCli(["repo", "add", "acme/widget", "--json"], { control, io: output.io })).toBe(0);
+    expect(JSON.parse(output.stdout[0]!).data).toMatchObject({
+      outcome: "added",
+      repository: { id, externalId: "Acme/Widget" },
+    });
+    expect(repositories.getEnabledRepository(id)).toMatchObject({ id, externalId: "Acme/Widget" });
+  } finally {
+    database.close();
+  }
+});
+
+test("repo add accepts canonical managed owners and rejects traversal before contacting GitHub", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const calls: string[][] = [];
+    const gateway = {
+      run: async (args: string[]) => {
+        calls.push(args);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ full_name: "Mona-Cat_Octo/Widget", default_branch: "main" }),
+          stderr: "",
+        };
+      },
+    } as unknown as GhGateway;
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {}, repositories: [] },
+      repositories,
+      gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const control = createControlService({} as DashboardControl, api, {} as ControlReviewReader);
+    const output = fakeIo();
+    expect(await runCli(["repo", "add", "mona-cat_octo/widget", "--json"], { control, io: output.io })).toBe(0);
+    expect(JSON.parse(output.stdout[0]!).data.repository).toMatchObject({
+      owner: "Mona-Cat_Octo",
+      name: "Widget",
+      externalId: "Mona-Cat_Octo/Widget",
+    });
+    for (const slug of [
+      "mona-cat_octo/../widget",
+      "mona-cat_octo%2Fwidget",
+      "mona-cat_octo/..",
+      `${"a".repeat(40)}/widget`,
+    ]) {
+      expect(await runCli(["repo", "add", slug, "--json"], { control, io: output.io })).not.toBe(0);
+    }
+    expect(calls).toHaveLength(1);
+    expect(
+      await runCli(["review", "request", "https://github.com/mona-cat_octo/../widget/pull/1", "--json"], {
+        control,
+        io: output.io,
+      }),
+    ).not.toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("remote lifecycle preserves durable policy across CLI instances and rejects conflicting re-adds", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const gatewayCalls: string[][] = [];
+    const gateway = {
+      run: async (args: string[]) => {
+        gatewayCalls.push(args);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ full_name: "acme/widget", default_branch: "main" }),
+          stderr: "",
+        };
+      },
+    } as unknown as GhGateway;
+    const config: ParangConfig = { providers: {}, repositories: [] };
+    const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
+    const control = createControlService({} as DashboardControl, api, {} as ControlReviewReader);
+    const output = fakeIo();
+    const run = (args: string[]) => runCli([...args, "--json"], { control, io: output.io });
+
+    expect(await run(["repo", "add", "acme/widget", "--id", "widget"])).toBe(0);
+    expect(JSON.parse(output.stdout.at(-1)!).data).toMatchObject({ outcome: "added", repository: { id: "widget" } });
+    const added = repositories.getEnabledRepository("widget")!;
+    expect(added.policyDigest).toBe(gjcReviewPolicyDigest());
+    expect(added.reviewConfigId).toBe(policyReviewConfigId(added, config.providers));
+    expect(
+      await run([
+        "repo",
+        "update",
+        "widget",
+        "--require-passed-ci",
+        "false",
+        "--comment-on-self-review",
+        "false",
+        "--required-ci-checks",
+        '["Build","Lint"]',
+      ]),
+    ).toBe(0);
+    expect(await run(["repo", "remove", "widget"])).toBe(0);
+    const disabled = repositories.listRepositories()[0]!;
+    expect(disabled).toMatchObject({
+      enabled: false,
+      requirePassedCi: false,
+      commentOnSelfReview: false,
+      requiredCiChecks: ["Build", "Lint"],
+    });
+
+    const before = database.sqlite.query("SELECT * FROM repositories").all();
+    expect(await run(["repo", "add", "acme/widget", "--id", "widget"])).toBe(4);
+    expect(jsonError(output).error.code).toBe("CONFLICT");
+    expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+    await expect(
+      api.add({ ...policyRepository(disabled), enabled: true, requirePassedCi: true }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+
+    const second = createControlService({} as DashboardControl, api, {} as ControlReviewReader);
+    const secondOutput = fakeIo();
+    expect(
+      await runCli(["repo", "update", "widget", "--enabled", "true", "--json"], {
+        control: second,
+        io: secondOutput.io,
+      }),
+    ).toBe(0);
+    expect(await runCli(["repo", "list", "--json"], { control: second, io: secondOutput.io })).toBe(0);
+    expect(JSON.parse(secondOutput.stdout[1]!).data).toMatchObject([
+      {
+        id: "widget",
+        enabled: true,
+        requirePassedCi: false,
+        commentOnSelfReview: false,
+        requiredCiChecks: ["Build", "Lint"],
+      },
+    ]);
+    expect(gatewayCalls).toHaveLength(2);
+  } finally {
+    database.close();
+  }
+});
+
 test("concurrent onboarding rejects a stale same-id and same-slug request", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-onboarding-race-"));
   const database = new ParangDatabase(join(root, "state.sqlite"));
@@ -998,404 +1846,6 @@ test("repository policy patches merge with the authoritative row after interleav
     otherDatabase.close();
     database.close();
     await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("internal review-worker CLI routes without repository API and rejects arguments", async () => {
-  const output = fakeIo();
-  const paths: string[] = [];
-  const dependencies = {
-    io: output.io,
-    startReviewWorker: async (path: string) => {
-      paths.push(path);
-    },
-  };
-  expect(await runCli(["review-worker"], dependencies)).toBe(0);
-  expect(paths).toEqual([process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"]);
-  expect(await runCli(["review-worker", "start"], dependencies)).toBe(2);
-  expect(await runCli(["review-worker", "--config", "other.toml"], dependencies)).toBe(2);
-  expect(paths).toHaveLength(1);
-  expect(output.stdout).toEqual([]);
-  expect(output.stderr.map((line) => JSON.parse(line).error.code)).toEqual(["USAGE", "USAGE"]);
-});
-
-test("CLI drives repository lifecycle with JSON output through an injected API", async () => {
-  const state = new Map<string, RepositoryConfig>();
-  const calls: string[] = [];
-  const api: RepositoryCliApi = {
-    add: (item) => {
-      calls.push(`add:${item.id}`);
-      state.set(item.id, item);
-      return undefined;
-    },
-    remove: (id) => {
-      calls.push(`remove:${id}`);
-      return state.delete(id);
-    },
-    list: () => {
-      calls.push("list");
-      return [...state.values()];
-    },
-    status: (id) => {
-      calls.push(`status:${id ?? "all"}`);
-      return { id, count: state.size };
-    },
-  };
-  const output = fakeIo();
-  const dependencies = { repositories: api, io: output.io };
-
-  expect(
-    await runCli(
-      [
-        "repo",
-        "add",
-        "--id",
-        "widget",
-        "--provider",
-        "github",
-        "--external-id",
-        "acme/widget",
-        "--owner",
-        "acme",
-        "--name",
-        "widget",
-        "--default-branch",
-        "main",
-        "--enabled",
-        "true",
-      ],
-      dependencies,
-    ),
-  ).toBe(0);
-  expect(await runCli(["repo", "list"], dependencies)).toBe(0);
-  expect(await runCli(["repo", "status", "widget"], dependencies)).toBe(0);
-  expect(await runCli(["repo", "remove", "widget"], dependencies)).toBe(0);
-
-  expect(calls).toEqual(["add:widget", "list", "status:widget", "remove:widget"]);
-  expect(output.stderr).toEqual([]);
-  expect(output.stdout.map((line) => JSON.parse(line))).toEqual([
-    { added: repository },
-    { repositories: [repository] },
-    { status: { id: "widget", count: 1 } },
-    { removed: "widget" },
-  ]);
-});
-
-test("CLI refuses malformed lifecycle input without calling the repository API", async () => {
-  const output = fakeIo();
-  let called = false;
-  const api: RepositoryCliApi = {
-    add: () => {
-      called = true;
-      return undefined;
-    },
-    remove: () => {
-      called = true;
-      return true;
-    },
-    list: () => {
-      called = true;
-      return [];
-    },
-    status: () => {
-      called = true;
-      return {};
-    },
-  };
-
-  expect(await runCli(["repo", "add", "--id", "widget"], { repositories: api, io: output.io })).toBe(2);
-  expect(called).toBeFalse();
-  expect(output.stdout).toEqual([]);
-  expect(output.stderr.map((line) => JSON.parse(line))).toEqual([
-    { error: { code: "USAGE", message: "--provider is required" } },
-  ]);
-});
-test("CLI persists formal-review repository lifecycle configuration", async () => {
-  let added: RepositoryConfig | undefined;
-  const output = fakeIo();
-  const api: RepositoryCliApi = {
-    add: (item) => {
-      added = item;
-      return undefined;
-    },
-    remove: () => false,
-    list: () => [],
-    status: () => ({}),
-  };
-  expect(
-    await runCli(
-      [
-        "repo",
-        "add",
-        "--id",
-        "widget-review",
-        "--provider",
-        "github",
-        "--external-id",
-        "acme/widget",
-        "--owner",
-        "acme",
-        "--name",
-        "widget",
-        "--default-branch",
-        "main",
-        "--enabled",
-        "true",
-        "--comment-on-self-review",
-        "false",
-      ],
-      { repositories: api, io: output.io },
-    ),
-  ).toBe(0);
-  expect(added).toMatchObject({ id: "widget-review", commentOnSelfReview: false });
-  expect(output.stderr).toEqual([]);
-});
-test("CLI production repository lifecycle uses an injected GitHub USER runner and durable state", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const calls: string[][] = [];
-    const runner: CommandRunner = async ({ args }) => {
-      calls.push([...args]);
-      const endpoint = args[1];
-      if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
-      if (endpoint === "repos/acme/widget")
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            default_branch: "main",
-            allow_squash_merge: true,
-            allow_merge_commit: false,
-            allow_rebase_merge: false,
-          }),
-          stderr: "",
-        };
-      if (endpoint?.includes("/permission"))
-        return { exitCode: 0, stdout: JSON.stringify({ permission: "admin" }), stderr: "" };
-      if (endpoint?.endsWith("/protection"))
-        return { exitCode: 0, stdout: JSON.stringify({ required_status_checks: { contexts: ["CI"] } }), stderr: "" };
-      if (endpoint?.includes("/rules/branches/")) return { exitCode: 0, stdout: "[[]]", stderr: "" };
-      if (endpoint?.includes("/hooks?") && args.includes("GET"))
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([
-            [{ id: 7, config: { url: "https://parang.example/webhook" }, events: ["pull_request"] }],
-          ]),
-          stderr: "",
-        };
-      if (endpoint?.endsWith("/hooks/7") && args.includes("PATCH"))
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            id: 7,
-            active: true,
-            config: { url: "https://parang.example/webhook" },
-            events: ["pull_request"],
-          }),
-          stderr: "",
-        };
-      return { exitCode: 0, stdout: "", stderr: "" };
-    };
-    const config: ParangConfig = { providers: {}, repositories: [] };
-    const repositories = new Repositories(database);
-    const api = createProductionRepositoryCliApiFromEnvironment(
-      config,
-      repositories,
-      {
-        PARANG_GITHUB_USER_TOKEN: "token",
-        PARANG_GITHUB_USER_LOGIN: "owner",
-        PARANG_GITHUB_WEBHOOK_URL: "https://parang.example/webhook",
-        PARANG_GITHUB_WEBHOOK_SECRET: "secret",
-      },
-      runner,
-    );
-    const output = fakeIo();
-    const dependencies = { repositories: api, io: output.io };
-    expect(
-      await runCli(
-        [
-          "repo",
-          "add",
-          "--id",
-          "widget",
-          "--provider",
-          "github",
-          "--external-id",
-          "acme/widget",
-          "--owner",
-          "acme",
-          "--name",
-          "widget",
-          "--default-branch",
-          "main",
-          "--enabled",
-          "true",
-          "--use-webhook",
-          "true",
-        ],
-        dependencies,
-      ),
-    ).toBe(0);
-    const added = repositories.getEnabledRepository("widget")!;
-    if (added.reviewConfigId === undefined) throw new Error("repository add did not populate review policy identity");
-    const digest = gjcReviewPolicyDigest();
-    expect(added).toMatchObject({ policyDigest: digest });
-    const listed = await api.list();
-    expect(listed).toMatchObject([{ policyDigest: digest }]);
-    expect(JSON.parse(output.stdout[0]!)).toEqual({ added: listed[0] });
-    await api.ensureWebhookEvents!(listed[0]!);
-    expect(repositories.getEnabledRepository("widget")).toMatchObject({ policyDigest: digest });
-    expect(await runCli(["repo", "status", "widget"], dependencies)).toBe(0);
-    expect(await runCli(["repo", "remove", "widget"], dependencies)).toBe(0);
-    expect(calls.some((args) => args.includes("--input"))).toBeTrue();
-    expect(calls.some((args) => args.includes("PATCH"))).toBeTrue();
-    expect(calls.some((args) => args.includes("DELETE"))).toBeTrue();
-    expect(output.stderr).toEqual([]);
-  } finally {
-    database.close();
-  }
-});
-test("CLI re-add rejects policy conflicts and reports preserved durable policy when re-enabling", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository({
-      ...repository,
-      enabled: false,
-      useWebhook: false,
-      requirePassedCi: false,
-      requiredCiChecks: ["Build", "Lint"],
-      ciSource: "graphql_status_check_rollup",
-      commentOnSelfReview: false,
-    });
-    const calls: unknown[] = [];
-    const api = createProductionRepositoryCliApiFromEnvironment(
-      { providers: {}, repositories: [] },
-      repositories,
-      { PARANG_GITHUB_USER_TOKEN: "unused-token" },
-      async (request) => {
-        calls.push(request);
-        throw new Error("Re-enabling must not call GitHub");
-      },
-    );
-    const args = [
-      "repo",
-      "add",
-      "--id",
-      "widget",
-      "--provider",
-      "github",
-      "--external-id",
-      "acme/widget",
-      "--owner",
-      "acme",
-      "--name",
-      "widget",
-      "--default-branch",
-      "main",
-      "--enabled",
-      "true",
-    ];
-    const before = database.sqlite.query("SELECT * FROM repositories").all();
-    for (const flags of [
-      ["--use-webhook", "true"],
-      ["--ci-source", "rest_check_runs"],
-      ["--comment-on-self-review", "true"],
-    ]) {
-      const output = fakeIo();
-      expect(await runCli([...args, ...flags], { repositories: api, io: output.io })).toBe(1);
-      expect(output.stdout).toEqual([]);
-      expect(JSON.parse(output.stderr[0]!).error).toEqual({
-        code: "CONFLICT",
-        message: expect.stringContaining("repo update"),
-      });
-      expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
-      expect(calls).toEqual([]);
-    }
-    const stored = (await api.list())[0]!;
-    for (const patch of [{ requiredCiChecks: [] }, { requirePassedCi: true }]) {
-      await expect(api.add({ ...stored, ...patch, enabled: true })).rejects.toMatchObject({ code: "CONFLICT" });
-      expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
-      expect(calls).toEqual([]);
-    }
-    const output = fakeIo();
-    expect(await runCli([...args, "--use-webhook", "false"], { repositories: api, io: output.io })).toBe(0);
-    expect(output.stderr).toEqual([]);
-    const durable = (await api.list())[0]!;
-    expect(JSON.parse(output.stdout[0]!)).toEqual({ added: durable });
-    expect(durable).toMatchObject({
-      enabled: true,
-      useWebhook: false,
-      requirePassedCi: false,
-      requiredCiChecks: ["Build", "Lint"],
-      ciSource: "graphql_status_check_rollup",
-      commentOnSelfReview: false,
-    });
-    expect(calls).toEqual([]);
-    const enabled = database.sqlite.query("SELECT * FROM repositories").all();
-    const duplicate = fakeIo();
-    expect(await runCli(args, { repositories: api, io: duplicate.io })).toBe(1);
-    expect(JSON.parse(duplicate.stderr[0]!).error.code).toBe("CONFLICT");
-    expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(enabled);
-    expect(calls).toEqual([]);
-  } finally {
-    database.close();
-  }
-});
-
-test("new CLI instances retain SQLite lifecycle changes rather than TOML repository defaults", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const first = new Repositories(database);
-    const firstApi: RepositoryCliApi = {
-      add: (item) => {
-        first.upsertRepository(item);
-        return undefined;
-      },
-      remove: (id) => first.removeRepository(id),
-      list: () => first.listRepositories().map(() => repository),
-      status: (id) => first.repositoryStatus(id),
-    };
-    expect(
-      await runCli(
-        [
-          "repo",
-          "add",
-          "--id",
-          "widget",
-          "--provider",
-          "github",
-          "--external-id",
-          "acme/widget",
-          "--owner",
-          "acme",
-          "--name",
-          "widget",
-          "--default-branch",
-          "main",
-          "--enabled",
-          "true",
-        ],
-        { repositories: firstApi, io: fakeIo().io },
-      ),
-    ).toBe(0);
-
-    const second = new Repositories(database);
-    const secondApi: RepositoryCliApi = {
-      add: (item) => {
-        second.upsertRepository(item);
-        return undefined;
-      },
-      remove: (id) => second.removeRepository(id),
-      list: () => second.listRepositories().map(() => repository),
-      status: (id) => second.repositoryStatus(id),
-    };
-    const output = fakeIo();
-    expect(await runCli(["repo", "list"], { repositories: secondApi, io: output.io })).toBe(0);
-    expect(JSON.parse(output.stdout[0]!)).toEqual({ repositories: [repository] });
-    expect(await runCli(["repo", "remove", "widget"], { repositories: secondApi, io: output.io })).toBe(0);
-    expect(second.listEnabledRepositories()).toEqual([]);
-  } finally {
-    database.close();
   }
 });
 
@@ -1652,5 +2102,83 @@ test("REST needs-human annotation cannot exempt a failed GitHub Actions check fr
     expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
   } finally {
     fixture.database.close();
+  }
+});
+
+test("production lifecycle adapter uses GitHub USER runner and durable webhook state", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const calls: string[][] = [];
+    const runner: CommandRunner = async ({ args }) => {
+      calls.push([...args]);
+      const endpoint = args[1];
+      if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+      if (endpoint === "repos/acme/widget")
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            default_branch: "main",
+            allow_squash_merge: true,
+            allow_merge_commit: false,
+            allow_rebase_merge: false,
+          }),
+          stderr: "",
+        };
+      if (endpoint?.includes("/permission"))
+        return { exitCode: 0, stdout: JSON.stringify({ permission: "admin" }), stderr: "" };
+      if (endpoint?.endsWith("/protection"))
+        return { exitCode: 0, stdout: JSON.stringify({ required_status_checks: { contexts: ["CI"] } }), stderr: "" };
+      if (endpoint?.includes("/rules/branches/")) return { exitCode: 0, stdout: "[[]]", stderr: "" };
+      if (endpoint?.includes("/hooks?") && args.includes("GET"))
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            [{ id: 7, config: { url: "https://parang.example/webhook" }, events: ["pull_request"] }],
+          ]),
+          stderr: "",
+        };
+      if (endpoint?.endsWith("/hooks/7") && args.includes("PATCH"))
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: 7,
+            active: true,
+            config: { url: "https://parang.example/webhook" },
+            events: ["pull_request"],
+          }),
+          stderr: "",
+        };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const config: ParangConfig = { providers: {}, repositories: [] };
+    const repositories = new Repositories(database);
+    const api = createProductionRepositoryCliApiFromEnvironment(
+      config,
+      repositories,
+      {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_GITHUB_USER_LOGIN: "owner",
+        PARANG_GITHUB_WEBHOOK_URL: "https://parang.example/webhook",
+        PARANG_GITHUB_WEBHOOK_SECRET: "secret",
+      },
+      runner,
+    );
+    const result = await api.add({ ...repository, useWebhook: true });
+    const added = repositories.getEnabledRepository("widget")!;
+    if (added.reviewConfigId === undefined) throw new Error("repository add did not populate review policy identity");
+    const digest = gjcReviewPolicyDigest();
+    expect(added).toMatchObject({ policyDigest: digest });
+    const listed = await api.list();
+    expect(listed).toMatchObject([{ policyDigest: digest }]);
+    expect(result).toEqual(listed[0]);
+    await api.ensureWebhookEvents!(listed[0]!);
+    expect(repositories.getEnabledRepository("widget")).toMatchObject({ policyDigest: digest });
+    expect(await api.status("widget")).toBeDefined();
+    expect(await api.remove("widget")).toBeTrue();
+    expect(calls.some((args) => args.includes("--input"))).toBeTrue();
+    expect(calls.some((args) => args.includes("PATCH"))).toBeTrue();
+    expect(calls.some((args) => args.includes("DELETE"))).toBeTrue();
+  } finally {
+    database.close();
   }
 });

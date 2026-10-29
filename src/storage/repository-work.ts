@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { requiresPassedCi } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
+import { isGitHubRepositoryName, isGitHubRepositoryOwner, isGitHubUserLogin } from "../github-user/types.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
 import type {
@@ -474,9 +475,6 @@ export interface CiObservationAdmissionOutcome {
   readonly cancelledClaims: readonly CiCancelledReviewClaim[];
 }
 
-function validGitHubLogin(login: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login);
-}
 function terminalError(error: string): string {
   const sanitized = error
     .replace(/[\u0000-\u001F\u007F]/g, " ")
@@ -2367,7 +2365,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   recordPullRequestAuthor(repositoryId: string, pullRequestNumber: number, authorLogin: string): void {
-    if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1 || !validGitHubLogin(authorLogin))
+    if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1 || !isGitHubUserLogin(authorLogin))
       throw new TypeError("pull request author metadata requires a valid PR number and GitHub login");
     this.database.sqlite
       .query(`INSERT INTO pull_request_metadata (repository_id, pull_request_number, author_login, observed_at) VALUES (?, ?, ?, ?)
@@ -2492,7 +2490,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   /** Stores only the non-secret authenticated GitHub login. Tokens never enter SQLite. */
   recordGitHubIdentity(host: string, login: string): void {
-    if (host.length === 0 || !validGitHubLogin(login))
+    if (host.length === 0 || !isGitHubUserLogin(login))
       throw new TypeError("GitHub identity cache requires a valid host and login");
     this.database.sqlite
       .query(`INSERT INTO github_identity_cache (host, login, verified_at) VALUES (?, ?, ?)
@@ -3978,8 +3976,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         const repository = repositoryById.get(card.repositoryId);
         const repositoryLabel =
           repository !== undefined &&
-          /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(repository.owner) &&
-          /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/.test(repository.name)
+          isGitHubRepositoryOwner(repository.owner) &&
+          isGitHubRepositoryName(repository.name)
             ? `${repository.owner}/${repository.name}`
             : undefined;
         return {
@@ -5875,6 +5873,18 @@ export class RepositoryWork extends RepositoryLifecycle {
               (descriptionIdentity.observedDescriptionDigest ?? undefined) &&
             (existing.projection_digest?.toLowerCase() ?? undefined) ===
               (descriptionIdentity.projectionDigest ?? undefined);
+      if (effectiveAuthority === "manual") {
+        const unsafePublication = this.database.sqlite
+          .query<{ id: string }, [string, number]>(`SELECT actions.id FROM action_reservations actions
+            LEFT JOIN review_jobs owner ON owner.id = actions.owner_job_id
+            WHERE actions.repository_id = ? AND actions.pull_request_number = ? AND (
+              actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+              OR (actions.state IN ('CONFIRMED','ABSENT') AND actions.owner_job_epoch IS owner.evidence_epoch
+                AND owner.state IN ('QUEUED','RUNNING'))
+            ) LIMIT 1`)
+          .get(repositoryId, pullRequestNumber);
+        if (unsafePublication != null) return null;
+      }
       if (
         existing !== null &&
         existing.state === "RUNNING" &&

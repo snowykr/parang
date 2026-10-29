@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
+import { isGitHubPublicationLogin } from "../github-user/types.js";
 import { ControllerWorktreeCustody } from "./controller-worktree-custody.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import {
@@ -1545,14 +1546,20 @@ export class Repositories extends RepositoryWork {
       // A manual key identifies a target/head, not an immutable delivery. Its
       // authenticated payload can change between explicit requests. Decide
       // retry eligibility before applying delivery-style payload validation;
-      // active/ineligible requests remain duplicates without rewriting history.
+      // Ineligible requests are duplicates only when the payload matches.
       const manualReceipt =
         source === "manual" &&
         this.database.sqlite
-          .query<{ id: string }, [string, string]>("SELECT id FROM review_ingress WHERE source = ? AND dedupe_key = ?")
+          .query<{ payload_hash: string }, [string, string]>(
+            "SELECT payload_hash FROM review_ingress WHERE source = ? AND dedupe_key = ?",
+          )
           .get(source, dedupeKey);
       if (manualReceipt) {
-        if (reopenTerminalDuplicate?.() !== true) return undefined;
+        if (reopenTerminalDuplicate?.() !== true) {
+          if (manualReceipt.payload_hash !== payloadHash)
+            throw new ReviewIngressPayloadConflictError(source, dedupeKey);
+          return undefined;
+        }
         this.database.sqlite
           .query(
             "UPDATE review_ingress SET payload_hash = ?, session_id = NULL, received_at = ? WHERE source = ? AND dedupe_key = ?",
@@ -2382,7 +2389,7 @@ export class Repositories extends RepositoryWork {
           reusable.pre_post_host === null;
         if (reusable.publisher_user_id === null && missingHistoricalPublisher) {
           const canonicalLogin = input.publisherLogin?.toLowerCase();
-          if (!canonicalLogin || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(canonicalLogin))
+          if (!canonicalLogin || !isGitHubPublicationLogin(canonicalLogin))
             throw new PublicationIdentityConflictError();
           this.database.sqlite
             .query(`INSERT INTO publication_pre_post_publishers_v1
@@ -2562,8 +2569,7 @@ export class Repositories extends RepositoryWork {
           !row ||
           !publisherIdentityMatches ||
           (!stablePublisherId && existing.publisher_host === null && !canonicalPublisherLogin) ||
-          (canonicalPublisherLogin !== undefined &&
-            !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(canonicalPublisherLogin)) ||
+          (canonicalPublisherLogin !== undefined && !isGitHubPublicationLogin(canonicalPublisherLogin)) ||
           !canonicalHost ||
           row.provider !== "github" ||
           row.github_host !== input.publisherHost ||
@@ -3481,7 +3487,8 @@ export class Repositories extends RepositoryWork {
       !boundedText(input.reason, 2_000) ||
       !boundedText(input.evidenceReference, 2_000) ||
       !boundedText(input.publisherLogin, 256) ||
-      !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(input.publisherLogin) ||
+      input.publisherLogin !== input.publisherLogin.toLowerCase() ||
+      !isGitHubPublicationLogin(input.publisherLogin) ||
       input.publicationProtocol !== "github_review_v1" ||
       (input.publicationTarget !== "formal_review" && input.publicationTarget !== "pr_comment")
     )
@@ -3698,7 +3705,7 @@ export class Repositories extends RepositoryWork {
       !bounded(input.requestReceiptId, 256) ||
       !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(input.requestReceiptId) ||
       !bounded(input.publisherLogin, 256) ||
-      !/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/.test(input.publisherLogin) ||
+      !isGitHubPublicationLogin(input.publisherLogin) ||
       !bounded(input.operator, 256) ||
       !bounded(input.reason, 2_000) ||
       !bounded(input.evidenceReference, 2_000) ||

@@ -1,7 +1,7 @@
 import type { RepositoryCliApi } from "../cli/repository-api.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { DashboardControl, DashboardStatus } from "../http/dashboard.js";
-import { parseGitHubPullRequestUrl } from "../ingress/github.js";
+import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
 import type { JobState } from "../storage/repository-types.js";
 import {
@@ -140,6 +140,80 @@ async function executeOperation(
       if (!exactKeys(input, [])) usage("status does not accept arguments");
       return safeControlStatus(controls.status());
     }
+    case "review.status": {
+      if (!exactKeys(input, ["url", "limit", "offset"], ["url"]) || !validText(input.url, 2_048))
+        usage("url and optional history limit/offset are required");
+      const limit = input.limit ?? 20;
+      const offset = input.offset ?? 0;
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 500)
+        usage("limit must be an integer between 1 and 500");
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+        usage("offset must be a nonnegative safe integer");
+      let target: ReturnType<typeof parseGitHubPullRequestUrl>;
+      try {
+        target = parseGitHubPullRequestUrl(input.url);
+      } catch {
+        usage("url must be an HTTPS GitHub pull request URL");
+      }
+      const repository = reviews.repository(target.host, target.owner, target.name);
+      if (target.host !== "github.com" && repository === null) usage("url host is not registered for this repository");
+      const canonical = {
+        repositoryId: repository?.id ?? null,
+        repository: `${repository?.owner ?? target.owner}/${repository?.name ?? target.name}`,
+        pullRequestNumber: target.pullRequestNumber,
+        pullRequestUrl: `https://${target.host}/${repository?.owner ?? target.owner}/${repository?.name ?? target.name}/pull/${target.pullRequestNumber}`,
+        registration: repository === null ? "not_registered" : "registered",
+        freshness: "local_observation_not_live",
+        remoteAccess: "not_checked",
+      };
+      if (repository === null)
+        return {
+          ...canonical,
+          disposition: "never_seen",
+          observedHead: null,
+          currentJob: null,
+          latestJob: null,
+          history: { limit, offset, jobs: [], hasMore: false },
+        };
+      const filter = { repositoryId: repository.id, pullRequestNumber: target.pullRequestNumber };
+      const observedHead = reviews.observedHead(repository.id, target.pullRequestNumber);
+      const latestJob = reviews.list({ ...filter, limit: 1 })[0] ?? null;
+      const currentJob =
+        observedHead?.sha == null
+          ? null
+          : (reviews.list({ ...filter, headSha: observedHead.sha, limit: 1 })[0] ?? null);
+      const jobs = reviews.list({ ...filter, limit, offset });
+      const hasMore =
+        offset <= Number.MAX_SAFE_INTEGER - jobs.length &&
+        jobs.length === limit &&
+        reviews.list({ ...filter, limit: 1, offset: offset + jobs.length }).length > 0;
+      const disposition =
+        observedHead?.source === "ambiguous"
+          ? "ambiguous_head"
+          : currentJob === null
+            ? latestJob === null
+              ? observedHead === null
+                ? "never_seen"
+                : "registered_no_review"
+              : "stale_head"
+            : (
+                {
+                  RUNNING: "active",
+                  QUEUED: "queued",
+                  COMPLETED: "completed",
+                  FAILED: "failed",
+                  CANCELLED: "stopped",
+                } as const
+              )[currentJob.state];
+      return {
+        ...canonical,
+        disposition,
+        observedHead,
+        currentJob,
+        latestJob,
+        history: { limit, offset, jobs, hasMore },
+      };
+    }
     case "review.request": {
       if (!exactKeys(input, ["url"]) || !validText(input.url, 2_048)) usage("url must be a pull request URL");
       let target: ReturnType<typeof parseGitHubPullRequestUrl>;
@@ -174,6 +248,7 @@ async function executeOperation(
         repository === undefined
           ? []
           : reviews.list({ repositoryId: repository.id, pullRequestNumber: target.pullRequestNumber }).filter((job) => {
+              if (job.pullRequestUrl === null) return false;
               try {
                 const returnedTarget = parseGitHubPullRequestUrl(job.pullRequestUrl);
                 return (
@@ -281,7 +356,7 @@ async function executeOperation(
       if (
         !exactKeys(input, ["slug", "id", "defaultBranch"], ["slug"]) ||
         !validText(input.slug, 142) ||
-        !/^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/.test(input.slug)
+        !parseGitHubRepositorySlug(input.slug)
       )
         usage("slug must be an owner/repository pair");
       const id: unknown = Object.hasOwn(input, "id") ? input.id : undefined;

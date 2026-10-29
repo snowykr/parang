@@ -3,6 +3,7 @@ import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { RepositoryPolicyPatch } from "../control/protocol.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
+import { isGitHubRepositoryOwner } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
 import {
   type DashboardCard,
@@ -352,7 +353,6 @@ function validText(value: unknown, maximum = 256): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= maximum && value.trim() === value;
 }
 
-const githubOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const githubRepository = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 
 function repositoryFromUrl(
@@ -385,7 +385,7 @@ function repositoryFromUrl(
     parts.length !== 3 ||
     owner === undefined ||
     name === undefined ||
-    !githubOwner.test(owner) ||
+    !isGitHubRepositoryOwner(owner) ||
     !githubRepository.test(name) ||
     value.repositoryUrl !== `https://${repositoryHost}/${owner}/${name}`
   )

@@ -24,8 +24,16 @@ interface ControlReviewRow {
   readonly max_attempt: number;
   readonly has_running_run: number;
   readonly publication_fenced: number;
+  readonly attempt_number: number | null;
+  readonly attempt_state: string | null;
+  readonly attempt_verdict: string | null;
+  readonly publication_id: string | null;
+  readonly publication_native_state: string | null;
+  readonly publication_target: string | null;
+  readonly publication_verdict: string | null;
 }
 
+// NULL is not evidence of a shared legacy epoch; do not project those runs as current.
 const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number,
   repositories.owner, repositories.name, repositories.github_host,
   jobs.head_sha, jobs.base_sha, jobs.state, jobs.priority, jobs.requested_at,
@@ -61,9 +69,21 @@ const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_
     WHERE actions.owner_job_id = jobs.id
       AND actions.owner_job_epoch IS jobs.evidence_epoch
       AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))
-    AS publication_fenced
+    AS publication_fenced,
+  latest_run.attempt AS attempt_number, latest_run.state AS attempt_state, latest_run.verdict AS attempt_verdict,
+  publication.id AS publication_id, publication.state AS publication_native_state,
+  publication.publication_target, intent.verdict AS publication_verdict
   FROM review_jobs AS jobs
-  JOIN repositories ON repositories.id = jobs.repository_id`;
+  JOIN repositories ON repositories.id = jobs.repository_id
+  LEFT JOIN review_runs AS latest_run ON latest_run.id = (
+    SELECT runs.id FROM review_runs AS runs
+    WHERE runs.job_id = jobs.id AND runs.evidence_epoch = jobs.evidence_epoch
+    ORDER BY runs.attempt DESC, runs.id DESC LIMIT 1)
+  LEFT JOIN action_reservations AS publication ON publication.id = (
+    SELECT id FROM action_reservations WHERE owner_job_id = jobs.id
+      AND owner_job_epoch IS jobs.evidence_epoch ORDER BY updated_at DESC, id DESC LIMIT 1)
+  LEFT JOIN review_publication_intents AS intent ON intent.id = publication.publication_intent_id
+    AND intent.identity_digest = publication.identity_digest`;
 
 const safeCompletionCodes = new Set([
   "base_changed",
@@ -132,7 +152,10 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
     id: row.id,
     repositoryId: row.repository_id,
     pullRequestNumber: row.pull_request_number,
-    pullRequestUrl: `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
+    pullRequestUrl:
+      row.github_host === null
+        ? null
+        : `https://${row.github_host}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
     headSha: row.head_sha,
     baseSha: row.base_sha,
     state: row.state,
@@ -147,6 +170,25 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
     ...(row.publication_state === null ? {} : { publicationState: row.publication_state }),
     cancellable: cancellation !== null,
     cancellation,
+    ...(row.attempt_number === null || row.attempt_state === null
+      ? {}
+      : {
+          latestAttempt: {
+            number: row.attempt_number,
+            state: row.attempt_state,
+            verdict: row.attempt_verdict,
+          },
+        }),
+    ...(row.publication_id === null || row.publication_native_state === null || row.publication_verdict === null
+      ? {}
+      : {
+          publication: {
+            id: row.publication_id,
+            state: row.publication_native_state,
+            target: row.publication_target,
+            verdict: row.publication_verdict,
+          },
+        }),
   };
 }
 
@@ -156,6 +198,44 @@ function queryTime(): string {
 
 export function createControlReviewReader(database: ParangDatabase): ControlReviewReader {
   return {
+    repository(host, owner, name) {
+      return database.sqlite
+        .query<{ id: string; owner: string; name: string }, [string, string, string]>(`
+        SELECT id, owner, name FROM repositories
+        WHERE github_host = ?
+          AND owner = ? COLLATE NOCASE AND name = ? COLLATE NOCASE
+        ORDER BY id LIMIT 1
+      `)
+        .get(host, owner, name);
+    },
+    observedHead(repositoryId, pullRequestNumber) {
+      const observations = database.sqlite
+        .query<
+          { sha: string; observedAt: string; source: "request_observation" | "ci_observation" | "accepted_job" },
+          [string, number, string, number, string, number]
+        >(`
+        WITH request AS (
+          SELECT head_sha AS sha, observed_at AS observedAt, 'request_observation' AS source FROM review_requests
+          WHERE repository_id = ? AND pull_request_number = ? ORDER BY observed_at DESC, rowid DESC LIMIT 1
+        ), ci AS (
+          SELECT head_sha AS sha, observed_at AS observedAt, 'ci_observation' AS source FROM ci_snapshots
+          WHERE repository_id = ? AND pull_request_number = ? ORDER BY observed_at DESC, rowid DESC LIMIT 1
+        ), accepted AS (
+          SELECT head_sha AS sha, requested_at AS observedAt, 'accepted_job' AS source FROM review_jobs
+          WHERE repository_id = ? AND pull_request_number = ? ORDER BY requested_at DESC, rowid DESC LIMIT 1
+        )
+        SELECT * FROM request UNION ALL SELECT * FROM ci UNION ALL
+        SELECT * FROM accepted WHERE NOT EXISTS (SELECT 1 FROM request) AND NOT EXISTS (SELECT 1 FROM ci)
+      `)
+        .all(repositoryId, pullRequestNumber, repositoryId, pullRequestNumber, repositoryId, pullRequestNumber);
+      const first = observations[0];
+      const second = observations[1];
+      if (first === undefined) return null;
+      if (second === undefined || first.observedAt > second.observedAt) return first;
+      if (second.observedAt > first.observedAt) return second;
+      if (first.sha.toLowerCase() === second.sha.toLowerCase()) return first;
+      return { sha: null, observedAt: first.observedAt, source: "ambiguous" };
+    },
     list(filter) {
       const limit = filter.limit ?? 200;
       const offset = filter.offset ?? 0;
@@ -177,6 +257,10 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
       if (filter.pullRequestNumber !== undefined) {
         predicates.push("jobs.pull_request_number = ?");
         parameters.push(filter.pullRequestNumber);
+      }
+      if (filter.headSha !== undefined) {
+        predicates.push("jobs.head_sha = ? COLLATE NOCASE");
+        parameters.push(filter.headSha);
       }
       parameters.push(Math.min(limit, 500), offset);
 

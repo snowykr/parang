@@ -1,3 +1,4 @@
+import { isGitHubRepositoryName, isGitHubRepositoryOwner } from "../github-user/types.js";
 import type { VerifiedGitHubWebhook } from "../github-user/webhooks.js";
 import type { Repositories } from "../storage/repositories.js";
 import type { ReviewIngressDispatcher } from "./dispatch.js";
@@ -5,6 +6,21 @@ import type { ReviewRequestIntent, ReviewRequestSource } from "./types.js";
 
 type ObjectValue = Readonly<Record<string, unknown>>;
 const sha = /^[a-f0-9]{40}$/i;
+export function parseGitHubRepositorySlug(slug: string): { readonly owner: string; readonly name: string } | undefined {
+  if (slug.length > 140) return undefined;
+  const parts = slug.split("/");
+  const owner = parts[0];
+  const name = parts[1];
+  if (
+    parts.length !== 2 ||
+    owner === undefined ||
+    name === undefined ||
+    !isGitHubRepositoryOwner(owner) ||
+    !isGitHubRepositoryName(name)
+  )
+    return undefined;
+  return { owner, name };
+}
 
 function object(value: unknown): ObjectValue | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as ObjectValue) : undefined;
@@ -64,14 +80,25 @@ export function parseGitHubPullRequestUrl(url: string): {
   } catch {
     throw new TypeError("Pull request URL must be an absolute GitHub pull request URL");
   }
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash)
-    throw new TypeError("Pull request URL must not contain credentials, query, or fragment");
-  const parts = parsed.pathname.split("/").filter(Boolean);
+  const rawPath = /^https:\/\/[^/?#]*([^?#]*)/i.exec(url)?.[1];
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    url.includes("?") ||
+    url.includes("#") ||
+    rawPath !== parsed.pathname
+  )
+    throw new TypeError("Pull request URL must not contain credentials, query, fragment, or a normalized path");
+  const parts = parsed.pathname.replace(/\/$/, "").slice(1).split("/");
+  const slug = parseGitHubRepositorySlug(`${parts[0] ?? ""}/${parts[1] ?? ""}`);
   const number = parts[3] === undefined ? undefined : Number(parts[3]);
   if (
     parts.length !== 4 ||
     parts[2] !== "pull" ||
     !number ||
+    number < 1 ||
+    !slug ||
     !Number.isSafeInteger(number) ||
     String(number) !== parts[3]
   )
@@ -163,7 +190,12 @@ export function githubWebhookReviewIntent(
     (candidate) => candidate.enabled !== false && candidate.useWebhook === true && candidate.externalId === externalId,
   );
   if (!target) return undefined;
-  const parsed = parseGitHubPullRequestUrl(url);
+  let parsed: ReturnType<typeof parseGitHubPullRequestUrl>;
+  try {
+    parsed = parseGitHubPullRequestUrl(url);
+  } catch {
+    return undefined;
+  }
   if (parsed.pullRequestNumber !== number || parsed.host !== target.githubHost) return undefined;
   return {
     source: "github_webhook",

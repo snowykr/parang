@@ -108,8 +108,8 @@ test("chat review targets follow durable repository add, removal, and disabled s
     const target = {
       id: "chat-repo",
       provider: "github" as const,
-      externalId: "acme/widget",
-      owner: "acme",
+      externalId: "octo_admin/widget",
+      owner: "octo_admin",
       name: "widget",
       defaultBranch: "main",
       enabled: true,
@@ -145,7 +145,7 @@ test("chat review targets follow durable repository add, removal, and disabled s
       channelId: "C1",
       workspaceId: "T1",
       replyTarget: { provider: "slack" as const, channelId: "C1" },
-      command: { kind: "review" as const, pullRequestUrl: "https://github.com/acme/widget/pull/7" },
+      command: { kind: "review" as const, pullRequestUrl: "https://github.com/octo_admin/widget/pull/7" },
     });
     const commands = { status: async () => "", cancel: async () => "not_found" as const };
     const options = { reviews, repositories: durableGitHubTargets(repositories), commands };

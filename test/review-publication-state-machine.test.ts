@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -417,6 +417,98 @@ for (const reconcile of [false, true]) {
       const successor = repositories.claimNextReviewJob();
       expect(successor?.requestEpoch).toBe(newerRequest);
     } finally {
+      database.close();
+    }
+  });
+}
+
+for (const settledState of ["CONFIRMED", "ABSENT"] as const) {
+  test(`settled ${settledState} from an older native epoch does not block a fresh manual retry`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)!;
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(input),
+          bodyDigest: input.nativeAuthority.bodyDigest,
+          publisherUserId: input.publisherUserId,
+          publisherHost: input.publisherHost,
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      if (settledState === "CONFIRMED") {
+        expect(
+          repositories.confirmPublicationPostV2({
+            ...action,
+            publicationTarget: "formal_review",
+            review: publicationReview(),
+          }),
+        ).toBeTrue();
+      } else {
+        const clock = Date.now();
+        setSystemTime(clock);
+        expect(
+          repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review"),
+        ).toBeTrue();
+        const first = repositories.claimPublicationReconciliationWork(1)[0];
+        if (!first) throw new Error("expected first reconciliation claim");
+        expect(repositories.applyPublicationReconciliationObservation({ ...first, observation: "NOT_OBSERVED" })).toBe(
+          "inconclusive",
+        );
+        setSystemTime(clock + 901_000);
+        const second = repositories.claimPublicationReconciliationWork(1)[0];
+        if (!second) throw new Error("expected second reconciliation claim");
+        expect(repositories.applyPublicationReconciliationObservation({ ...second, observation: "NOT_OBSERVED" })).toBe(
+          "absent",
+        );
+      }
+      const settled = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId);
+      expect(settled).toMatchObject({
+        state: settledState,
+        owner_job_id: owner.jobId,
+        owner_job_epoch: owner.jobEpoch,
+      });
+      const successor = advanceNativeEpoch(repositories);
+      expect(successor.jobId).toBe(owner.jobId);
+      expect(successor.jobEpoch).not.toBe(owner.jobEpoch);
+      repositories.failReviewJob(successor.jobId, successor.jobClaimToken, "successor failed before publication");
+      expect(repositories.manualReviewCanRetry(repository.id, 7, headSha)).toBeTrue();
+      const admitted = repositories.admitReviewIngress(
+        "manual",
+        "fresh-manual-retry",
+        "fresh-payload",
+        () =>
+          repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            headSha,
+            {
+              baseSha,
+              reviewConfigId,
+              policyDigest,
+              requestEpoch: "2026-08-31T00:00:00.000Z",
+              ciFingerprint,
+              observedDescriptionDigest: description.observedDescriptionDigest,
+              projectionDigest: description.projection.projectionDigest,
+            },
+            undefined,
+            true,
+            0,
+            "manual",
+          ),
+        () => repositories.manualReviewCanRetry(repository.id, 7, headSha),
+      );
+      expect(admitted).toMatchObject({ id: owner.jobId, state: "QUEUED", requestAuthority: "manual" });
+      expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+        settled,
+      );
+    } finally {
+      setSystemTime();
       database.close();
     }
   });

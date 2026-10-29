@@ -3,11 +3,146 @@ import { createHmac } from "node:crypto";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import { parseGitHubUserJson } from "../src/github-user/gh-gateway-json.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import type { CommandRequest } from "../src/github-user/types.js";
+import {
+  type CommandRequest,
+  isGitHubPublicationLogin,
+  isGitHubRepositoryName,
+  isGitHubRepositoryOwner,
+  isGitHubUserLogin,
+  repositorySlug,
+} from "../src/github-user/types.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
+import {
+  githubWebhookReviewIntent,
+  manualGitHubReviewIntent,
+  parseGitHubPullRequestUrl,
+} from "../src/ingress/github.js";
 import { resolveReviewRequestAuthority } from "../src/runtime/production.js";
 
 const HEAD_SHA = "a".repeat(40);
+
+test("shared GitHub identity and repository grammars preserve safe names", () => {
+  for (const login of ["reviewer", "Another-Reviewer", "mona_cat", `a${"_".repeat(38)}`])
+    expect(isGitHubUserLogin(login)).toBe(true);
+  for (const login of ["", "_user", "user/name", "user\\name", "user\n", "a".repeat(40)])
+    expect(isGitHubUserLogin(login)).toBe(false);
+  for (const login of ["reviewer", "mona_cat", "dependabot[bot]", "mona_cat[bot]"])
+    expect(isGitHubPublicationLogin(login)).toBe(true);
+  for (const login of ["", "-user", "user-", "user_", "user/name", "user[bot]\n", "user[Bot]"])
+    expect(isGitHubPublicationLogin(login)).toBe(false);
+  for (const owner of ["mona-cat_octo", "octo", `${"a".repeat(37)}_b`])
+    expect(isGitHubRepositoryOwner(owner)).toBe(true);
+  for (const owner of ["octo--cat", "octo_cat_other", "octo_", "octo/cat", "octo\n", `${"a".repeat(38)}_b`])
+    expect(isGitHubRepositoryOwner(owner)).toBe(false);
+  for (const name of ["widget_name", ".hidden", "name.", "a".repeat(100)])
+    expect(isGitHubRepositoryName(name)).toBe(true);
+  for (const name of ["", ".", "..", "a/b", "a\\b", "a\n", "a".repeat(101)])
+    expect(isGitHubRepositoryName(name)).toBe(false);
+});
+
+test("managed repository references and reviewers reach review authority through the gateway", async () => {
+  const calls: string[][] = [];
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async ({ args }) => {
+    calls.push([...args]);
+    return {
+      exitCode: 0,
+      stdout: pullRequestResponse({ reviewRequests: [{ __typename: "User", login: "reviewer_managed" }] }),
+      stderr: "",
+    };
+  });
+  const ref = { owner: "mona-cat_octo", repo: "widget_name", number: 42 };
+  const pull = await gateway.getPullRequest(ref);
+  expect(repositorySlug(ref)).toBe("mona-cat_octo/widget_name");
+  expect(calls[0]).toContain("mona-cat_octo/widget_name");
+  expect(pull.requestedReviewers).toEqual(["reviewer_managed"]);
+  expect(
+    resolveReviewRequestAuthority({
+      repositoryIdentity: repositorySlug(ref),
+      viewerLogin: "reviewer_managed",
+      pullRequestNumber: ref.number,
+      headSha: HEAD_SHA,
+      requestedPullRequests: [
+        { number: ref.number, headSha: HEAD_SHA, baseSha: "b".repeat(40), requestedReviewers: pull.requestedReviewers },
+      ],
+      requests: [],
+      reviews: [],
+    }),
+  ).toMatchObject({ kind: "requested", reason: "assigned_without_request_event" });
+  for (const invalid of [
+    { ...ref, owner: "mona/cat" },
+    { ...ref, owner: "mona_cat\n" },
+    { ...ref, repo: "widget/name" },
+    { ...ref, repo: ".." },
+  ]) {
+    await expect(gateway.getPullRequest(invalid)).rejects.toThrow();
+  }
+  expect(calls).toHaveLength(1);
+});
+
+test("managed GitHub owners route manual and verified webhook review intents", () => {
+  for (const owner of ["mona-cat_octo", "octo_admin", `${"a".repeat(37)}_b`]) {
+    const url = `https://github.com/${owner}/widget/pull/7`;
+    const targets = [
+      {
+        id: "repo",
+        externalId: `${owner}/widget`,
+        reviewConfigId: "preset",
+        githubHost: "github.com",
+        useWebhook: true,
+      },
+    ];
+    expect(parseGitHubPullRequestUrl(url)).toEqual({ host: "github.com", owner, name: "widget", pullRequestNumber: 7 });
+    expect(manualGitHubReviewIntent(url, "reviewer", targets)).toMatchObject({
+      source: "manual",
+      repositoryId: "repo",
+      pullRequestNumber: 7,
+      pullRequestUrl: url,
+    });
+    const body = new TextEncoder().encode(
+      JSON.stringify({
+        action: "opened",
+        number: 7,
+        repository: { full_name: `${owner}/widget` },
+        sender: { login: "reviewer" },
+        pull_request: { html_url: url, head: { sha: HEAD_SHA }, base: { sha: "b".repeat(40) } },
+      }),
+    );
+    const webhook = verifyGitHubWebhook(
+      body,
+      {
+        "x-github-event": "pull_request",
+        "x-github-delivery": "delivery-1",
+        "x-hub-signature-256": `sha256=${createHmac("sha256", "test-secret").update(body).digest("hex")}`,
+      },
+      "test-secret",
+    );
+    expect(githubWebhookReviewIntent(webhook, targets)).toMatchObject({
+      source: "github_webhook",
+      repositoryId: "repo",
+      pullRequestNumber: 7,
+      pullRequestUrl: url,
+    });
+    expect(githubWebhookReviewIntent(webhook, [{ ...targets[0]!, githubHost: "other.example" }])).toBeUndefined();
+  }
+});
+
+test("manual GitHub review targets reject malformed and untrusted managed-owner URLs", () => {
+  const targets = [{ id: "repo", externalId: "octo_admin/widget", reviewConfigId: "preset", githubHost: "github.com" }];
+  expect(() =>
+    manualGitHubReviewIntent("https://other.example/octo_admin/widget/pull/7", "reviewer", targets),
+  ).toThrow();
+  for (const url of [
+    "https://github.com/octo_admin%2Fother/widget/pull/7",
+    "https://github.com/octo_admin/widget%2Fother/pull/7",
+    "https://github.com/octo_admin/widget/pull/7/extra",
+    "https://github.com/octo_admin/../widget/pull/7",
+    "https://github.com/octo.admin/widget/pull/7",
+    `https://github.com/${"a".repeat(38)}_b/widget/pull/7`,
+  ]) {
+    expect(() => parseGitHubPullRequestUrl(url)).toThrow();
+    expect(() => manualGitHubReviewIntent(url, "reviewer", targets)).toThrow();
+  }
+});
 
 test("GitHub account IDs retain adjacent unsafe integers without changing review IDs", async () => {
   expect(
@@ -442,6 +577,8 @@ test("pull request metadata rejects malformed or unrecognized review request ent
     { __typename: "User", login: "reviewer " },
     { __typename: "User", login: "two users" },
     { __typename: "User", login: "@reviewer" },
+    { __typename: "User", login: "reviewer/other" },
+    { __typename: "User", login: "reviewer\n" },
     { __typename: "User", login: "a".repeat(40) },
     { __typename: "Team" },
     { __typename: "Team", slug: null },

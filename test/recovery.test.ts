@@ -493,8 +493,15 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_DASHBOARD_PASSWORD",
     "PARANG_DASHBOARD_TRUST_TAILNET",
     "PARANG_CONTROL_TOKEN",
+    "PARANG_CONTROL_URL",
+    "PARANG_TLS_CERT_FILE",
+    "PARANG_TLS_KEY_FILE",
+    "PARANG_CONTROL_CA_FILE",
   ]);
-  expect(environment).not.toContain("PARANG_CONTROL_URL");
+  expect(environment).toContain("PARANG_CONTROL_URL=https://localhost:8787");
+  expect(environment).toContain("CLI transport requires authenticated HTTPS, including loopback");
+  expect(environment).toContain("Certificate chain and hostname verification are mandatory");
+  expect(environment).toContain("Dashboard credentials and trusted-tailnet mode never authorize this API");
 });
 
 test("systemd separates control from review-worker startup", async () => {

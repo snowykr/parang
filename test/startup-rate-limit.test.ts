@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { startDaemonLifecycle } from "../src/cli/main.js";
-import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { createGhGateway, type GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandResult } from "../src/github-user/types.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
@@ -99,6 +99,119 @@ test("successful startup persists the non-secret GitHub login for a future rate-
     expect("abortReviewJob" in runtime).toBeFalse();
     expect("isWorktreeReclaimable" in runtime).toBeFalse();
     expect(repositories.getGitHubIdentity("github.com")).toBe("reviewer");
+  } finally {
+    database.close();
+  }
+});
+
+test("managed identity startup feeds exact assignment discovery and dashboard author metadata", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const managedRepository = {
+      ...repository,
+      externalId: "octo_admin/widget_core",
+      owner: "octo_admin",
+      name: "widget_core",
+      githubHost: "github.com",
+    };
+    repositories.upsertRepository(managedRepository);
+    const sha = "a".repeat(40);
+    const base = "b".repeat(40);
+    const requestedAt = "2026-10-01T12:00:00Z";
+    let assigned = true;
+    let requestTime = requestedAt;
+    let listedHead = sha;
+    const calls: string[][] = [];
+    const actualGateway = createGhGateway(
+      { kind: "github_user", token: "token" },
+      async ({ command, args }) => {
+        expect(command).toBe("gh");
+        calls.push([...args]);
+        if (args.join(" ") === "api user --method GET")
+          return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "mona-cat_octo" }), stderr: "" };
+        expect(args).toEqual([
+          "pr",
+          "view",
+          "7",
+          "--repo",
+          "octo_admin/widget_core",
+          "--json",
+          "number,author,reviewRequests,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable",
+        ]);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: 7,
+            author: { login: "octo_admin" },
+            reviewRequests: [{ __typename: "User", login: "mona-cat_octo" }],
+            headRefOid: sha,
+            baseRefOid: base,
+            baseRefName: "main",
+            title: "Managed PR",
+            body: "body",
+            state: "OPEN",
+            isDraft: false,
+            mergeable: "MERGEABLE",
+          }),
+          stderr: "",
+        };
+      },
+      {},
+    );
+    const gateway: GhGateway = {
+      ...actualGateway,
+      listReviewRequestedPullRequests: async (ref) => {
+        expect(ref).toEqual({ owner: "octo_admin", repo: "widget_core" });
+        return [
+          { number: 7, headSha: listedHead, baseSha: base, requestedReviewers: assigned ? ["MONA-CAT_OCTO"] : [] },
+        ];
+      },
+      getPullRequestReviewRequests: async () => [{ login: "mona-cat_octo", requestedAt: requestTime }],
+      getPullRequestReviews: async () => [],
+    };
+    const runtime = await createProductionControlRuntime({
+      ...runtimeOptions(repositories, gateway),
+      config: { ...config, repositories: [managedRepository] },
+    });
+    expect(runtime.githubLogin).toBe("mona-cat_octo");
+    expect(repositories.getGitHubIdentity("github.com")).toBe("mona-cat_octo");
+    const observations = await runtime.discoverOpenPullRequests!(managedRepository);
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({
+      pullRequestNumber: 7,
+      headSha: sha,
+      baseSha: base,
+      reviewRequestAt: requestedAt,
+    });
+    repositories.upsertReviewRequest({
+      repositoryId: managedRepository.id,
+      pullRequestNumber: 7,
+      headSha: sha,
+      source: "poll",
+    });
+    expect(repositories.dashboardStatus().cards).toContainEqual(
+      expect.objectContaining({
+        repositoryLabel: "octo_admin/widget_core",
+        pullRequestUrl: "https://github.com/octo_admin/widget_core/pull/7",
+        authorLogin: "octo_admin",
+      }),
+    );
+    assigned = false;
+    expect(await runtime.discoverOpenPullRequests!(managedRepository)).toEqual([]);
+    assigned = true;
+    requestTime = "invalid-timestamp";
+    expect(await runtime.discoverOpenPullRequests!(managedRepository)).toEqual([]);
+    requestTime = requestedAt;
+    listedHead = "c".repeat(40);
+    expect(await runtime.discoverOpenPullRequests!(managedRepository)).toEqual([]);
+    expect(calls.filter((args) => args[0] === "pr")).toHaveLength(4);
+    const restarted = await createProductionControlRuntime({
+      ...runtimeOptions(repositories, gatewayThatRateLimits(new RateLimitGate())),
+      config: { ...config, repositories: [managedRepository] },
+    });
+    expect(restarted.githubLogin).toBe("mona-cat_octo");
+    expect(restarted.rateLimitGate?.isBlocked()).toBeTrue();
   } finally {
     database.close();
   }

@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { DashboardControl } from "../src/http/dashboard.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -37,17 +39,17 @@ function repository(id: string, owner: string, name: string) {
   };
 }
 
-function enqueue(repositories: Repositories, repositoryId: string, pullRequestNumber: number) {
+function enqueue(repositories: Repositories, repositoryId: string, pullRequestNumber: number, head = headSha) {
   repositories.insertOrGetReviewDescriptionSnapshot({
     repositoryId,
     pullRequestNumber,
-    headSha,
+    headSha: head,
     baseSha,
     observedDescriptionDigest: basicDescription.observedDescriptionDigest,
     projectionDigest: basicDescription.projection.projectionDigest,
     projection: basicDescription.projection,
   });
-  const created = repositories.recordCiAndEnqueue(repositoryId, pullRequestNumber, headSha, "PASSED", undefined, {
+  const created = repositories.recordCiAndEnqueue(repositoryId, pullRequestNumber, head, "PASSED", undefined, {
     baseSha,
     reviewConfigId,
     policyDigest,
@@ -209,6 +211,7 @@ test("control review reads expose completed jobs independently of dashboard feed
       completionCode: "completed_publication",
       startedAt: expect.any(String),
       finishedAt: expect.any(String),
+      latestAttempt: { number: 1, state: "COMPLETED", verdict: "APPROVED" },
       cancellable: false,
       cancellation: null,
     });
@@ -297,6 +300,104 @@ test("publication projections report release and omit observed absence without l
     if (!listedAbsent) throw new Error("Expected absent publication in review list");
     expect(listedAbsent).not.toHaveProperty("publicationState");
     expect(listedAbsent).toMatchObject({ cancellation: null, cancellable: false });
+  } finally {
+    database.close();
+  }
+});
+
+test("manual readmission projects only the current evidence epoch without changing settled history", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const old = requestPublication(repositories, database, 102, false);
+    expect(
+      repositories.releasePublicationReservationV2(old.intentId, old.actionId, old.reservationClaimToken),
+    ).toBeTrue();
+    repositories.failReviewJob(old.id, old.claimToken, "settled attempt failed");
+    const run = database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(old.claimToken);
+    const oldEpoch = database.sqlite
+      .query<{ evidence_epoch: string }, [string]>("SELECT evidence_epoch FROM review_runs WHERE id = ?")
+      .get(old.claimToken)?.evidence_epoch;
+    if (!oldEpoch) throw new Error("Expected old evidence epoch");
+    const action = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(old.actionId);
+    const reader = createControlReviewReader(database);
+    expect(reader.get(old.id)?.latestAttempt).toEqual({ number: 1, state: "FAILED", verdict: null });
+    const description = createDescriptionObservationV1({ title: "Publication", body: "Review publication fence" });
+    const fingerprint = sha256Hex(canonicalizeJson({ headSha, status: "PASSED", running: false }));
+    const admitted = repositories.admitReviewIngress(
+      "manual",
+      "fresh-projection",
+      "fresh-projection-payload",
+      () =>
+        repositories.enqueueReviewForPassedHead(
+          "fenced-102",
+          102,
+          headSha,
+          {
+            baseSha,
+            reviewConfigId,
+            policyDigest,
+            requestEpoch: "2026-10-14T00:00:00.000Z",
+            ciFingerprint: fingerprint,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+          },
+          undefined,
+          true,
+          0,
+          "manual",
+        ),
+      () => repositories.manualReviewCanRetry("fenced-102", 102, headSha),
+    );
+    expect(admitted).toMatchObject({ id: old.id, state: "QUEUED", requestAuthority: "manual" });
+    expect(admitted?.evidenceEpoch).not.toBe(oldEpoch);
+    const queued = reader.get(old.id);
+    if (!queued) throw new Error("Expected readmitted review");
+    expect(queued).not.toHaveProperty("latestAttempt");
+    expect(queued).not.toHaveProperty("publication");
+    expect(queued).not.toHaveProperty("publicationState");
+    expect(queued.cancellation).toEqual({ kind: "queued", queuedAt: queued.requestedAt, afterAttempt: 1 });
+    expect(reader.list({ repositoryId: "fenced-102" })).toEqual([queued]);
+    const forbidden = () => {
+      throw new Error("Read only");
+    };
+    const configured = repository("fenced-102", "acme", "fenced-102");
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+    );
+    expect(await service.execute("review.show", { jobId: old.id })).toEqual(queued);
+    const status = await service.execute("review.status", { url: "https://github.com/acme/fenced-102/pull/102" });
+    expect(status).toMatchObject({ currentJob: queued });
+    expect((status as { currentJob: object }).currentJob).not.toHaveProperty("latestAttempt");
+    const current = repositories.claimNextReviewJob();
+    expect(current).toMatchObject({ id: old.id, state: "RUNNING" });
+    expect(reader.get(old.id)?.latestAttempt).toEqual({ number: 2, state: "RUNNING", verdict: null });
+    expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(old.claimToken)).toEqual(run);
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(old.actionId)).toEqual(action);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy null epochs fail closed rather than identifying a current attempt", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository("legacy-epoch", "acme", "legacy-epoch"));
+    const job = enqueue(repositories, "legacy-epoch", 7);
+    database.sqlite.query("UPDATE review_jobs SET evidence_epoch = NULL WHERE id = ?").run(job.id);
+    database.sqlite
+      .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at, verdict, evidence_epoch)
+      VALUES ('legacy-run', ?, 1, 'COMPLETED', '2026-10-01T00:00:00.000Z', 'APPROVED', NULL)`)
+      .run(job.id);
+    const reader = createControlReviewReader(database);
+    const legacy = reader.get(job.id);
+    expect(legacy).not.toHaveProperty("latestAttempt");
+    expect(legacy?.cancellation).toMatchObject({ kind: "queued", afterAttempt: 1 });
+    database.sqlite.query("UPDATE review_jobs SET evidence_epoch = ? WHERE id = ?").run("new-epoch", job.id);
+    expect(reader.get(job.id)).not.toHaveProperty("latestAttempt");
   } finally {
     database.close();
   }
@@ -409,6 +510,348 @@ test("cancellation identities require live exact claims or pristine queues and s
     expect(encoded).not.toContain(staleClaim.claimToken);
     expect(encoded).not.toContain(fenced.claimToken);
     expect(encoded).not.toContain("claim_token");
+  } finally {
+    database.close();
+  }
+});
+
+test("same-millisecond CI heads follow durable append order rather than lexical SHA", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("same-ms", "Acme", "Widget");
+    repositories.upsertRepository(configured);
+    const older = enqueue(repositories, configured.id, 7, "a".repeat(40));
+    database.sqlite.query("UPDATE review_jobs SET state = 'COMPLETED' WHERE id = ?").run(older.id);
+    const current = enqueue(repositories, configured.id, 7, "f".repeat(40));
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = '2026-10-24T00:00:00.000Z' WHERE repository_id = ?")
+      .run(configured.id);
+    const reader = createControlReviewReader(database);
+    expect(reader.observedHead(configured.id, 7)).toMatchObject({ sha: current.headSha, source: "ci_observation" });
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+    );
+    expect(
+      await service.execute("review.status", { url: "https://github.com/acme/widget/pull/7", limit: 1, offset: 1 }),
+    ).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: current.headSha },
+      currentJob: { id: current.id },
+      history: { jobs: [{ id: older.id }] },
+    });
+    const claim = repositories.claimNextReviewJob();
+    expect(claim?.id).toBe(current.id);
+    expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/7" })).toMatchObject({
+      disposition: "active",
+      currentJob: { id: current.id },
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("cross-source same-millisecond heads are ambiguous regardless of insertion order", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("ambiguous", "Acme", "Widget");
+    repositories.upsertRepository(configured);
+    const timestamp = "2026-10-24T00:00:00.000Z";
+    const requestHead = "a".repeat(40);
+    const ciHead = "f".repeat(40);
+    const reader = createControlReviewReader(database);
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+    );
+    const insertRequest = (number: number, head: string) =>
+      database.sqlite
+        .query(
+          "INSERT INTO review_requests (repository_id, pull_request_number, head_sha, source, observed_at) VALUES (?, ?, ?, 'poll', ?)",
+        )
+        .run(configured.id, number, head, timestamp);
+    const insertCi = (number: number, head: string) =>
+      database.sqlite
+        .query(
+          "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at) VALUES (?, ?, ?, ?, 'PASSED', ?)",
+        )
+        .run(`${number}-${head}`, configured.id, number, head, timestamp);
+    for (const number of [7, 8]) {
+      const job = enqueue(repositories, configured.id, number, ciHead);
+      database.sqlite.query("UPDATE review_jobs SET ci_snapshot_id = NULL WHERE id = ?").run(job.id);
+      database.sqlite
+        .query("DELETE FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ?")
+        .run(configured.id, number);
+      database.sqlite
+        .query("UPDATE review_jobs SET requested_at = '2099-01-01T00:00:00.000Z' WHERE id = ?")
+        .run(job.id);
+      if (number === 7) {
+        insertRequest(number, requestHead);
+        insertCi(number, ciHead);
+      } else {
+        insertCi(number, ciHead);
+        insertRequest(number, requestHead);
+      }
+      const before = database.sqlite.query("SELECT total_changes() AS count").get();
+      expect(reader.observedHead(configured.id, number)).toEqual({
+        sha: null,
+        observedAt: timestamp,
+        source: "ambiguous",
+      });
+      expect(
+        await service.execute("review.status", { url: `https://github.com/acme/widget/pull/${number}`, limit: 1 }),
+      ).toMatchObject({
+        disposition: "ambiguous_head",
+        observedHead: { sha: null, observedAt: timestamp, source: "ambiguous" },
+        currentJob: null,
+        latestJob: { id: job.id },
+        history: { jobs: [{ id: job.id }], hasMore: false },
+      });
+      expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
+    }
+
+    const equalJob = enqueue(repositories, configured.id, 9, ciHead);
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = 9")
+      .run(timestamp, configured.id);
+    insertRequest(9, ciHead.toUpperCase());
+    expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/9" })).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: ciHead.toUpperCase(), source: "request_observation" },
+      currentJob: { id: equalJob.id },
+    });
+
+    insertRequest(11, requestHead);
+    insertCi(11, ciHead);
+    insertCi(11, requestHead);
+    expect(reader.observedHead(configured.id, 11)).toEqual({
+      sha: requestHead,
+      observedAt: timestamp,
+      source: "request_observation",
+    });
+    expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/11" })).toMatchObject({
+      disposition: "registered_no_review",
+      currentJob: null,
+    });
+
+    const previous = enqueue(repositories, configured.id, 10, requestHead);
+    database.sqlite.query("UPDATE review_jobs SET state = 'COMPLETED' WHERE id = ?").run(previous.id);
+    const fallback = enqueue(repositories, configured.id, 10, ciHead);
+    database.sqlite
+      .query("UPDATE review_jobs SET requested_at = ? WHERE repository_id = ? AND pull_request_number = 10")
+      .run(timestamp, configured.id);
+    database.sqlite
+      .query("UPDATE review_jobs SET ci_snapshot_id = NULL WHERE repository_id = ? AND pull_request_number = 10")
+      .run(configured.id);
+    database.sqlite
+      .query("DELETE FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = 10")
+      .run(configured.id);
+    expect(reader.observedHead(configured.id, 10)).toMatchObject({ sha: ciHead, source: "accepted_job" });
+    expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/10" })).toMatchObject({
+      disposition: "queued",
+      currentJob: { id: fallback.id },
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("control review history preserves unknown hosts without matching them to public or Enterprise URLs", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const legacy = repository("legacy", "Acme", "Legacy");
+    const publicRepo = repository("public", "Acme", "Public");
+    const enterprise = { ...repository("enterprise-port", "Acme", "Enterprise"), githubHost: "ghe.example:8443" };
+    for (const configured of [legacy, publicRepo, enterprise]) repositories.upsertRepository(configured);
+    const legacyJob = enqueue(repositories, legacy.id, 7);
+    const publicJob = enqueue(repositories, publicRepo.id, 7);
+    const enterpriseJob = enqueue(repositories, enterprise.id, 7);
+    database.sqlite.query("UPDATE repositories SET github_host = NULL WHERE id = ?").run(legacy.id);
+
+    const reader = createControlReviewReader(database);
+    expect(reader.repository("github.com", "acme", "legacy")).toBeNull();
+    expect(reader.repository("ghe.example:8443", "acme", "legacy")).toBeNull();
+    expect(reader.repository("github.com", "acme", "public")).toMatchObject({ id: publicRepo.id });
+    expect(reader.repository("ghe.example:8443", "acme", "enterprise")).toMatchObject({ id: enterprise.id });
+    expect(reader.repository("ghe.example:8444", "acme", "enterprise")).toBeNull();
+    expect(reader.repository("GHE.EXAMPLE:8443", "acme", "enterprise")).toBeNull();
+    expect(reader.get(legacyJob.id)).toMatchObject({ id: legacyJob.id, pullRequestUrl: null });
+    expect(reader.get(publicJob.id)).toMatchObject({ pullRequestUrl: "https://github.com/Acme/Public/pull/7" });
+    expect(reader.get(enterpriseJob.id)).toMatchObject({
+      pullRequestUrl: "https://ghe.example:8443/Acme/Enterprise/pull/7",
+    });
+    expect(reader.list({}).map((job) => job.id)).toEqual(
+      expect.arrayContaining([legacyJob.id, publicJob.id, enterpriseJob.id]),
+    );
+
+    const controls = {
+      submitReview: () => ({
+        status: "accepted" as const,
+        repositoryId: legacy.id,
+        repositoryHost: "github.com",
+        pullRequestNumber: 7,
+      }),
+    } as unknown as DashboardControl;
+    const service = createControlService(
+      controls,
+      { list: () => [legacy, publicRepo, enterprise], add: () => undefined, remove: () => false, status: () => ({}) },
+      reader,
+    );
+    expect(await service.execute("review.show", { jobId: legacyJob.id })).toMatchObject({ pullRequestUrl: null });
+    expect(await service.execute("review.list", { repositoryId: legacy.id })).toMatchObject([
+      { id: legacyJob.id, pullRequestUrl: null },
+    ]);
+    expect(await service.execute("review.status", { url: "https://github.com/acme/legacy/pull/7" })).toMatchObject({
+      registration: "not_registered",
+      currentJob: null,
+      history: { jobs: [] },
+    });
+    expect(await service.execute("review.status", { url: "https://github.com/acme/public/pull/7" })).toMatchObject({
+      registration: "registered",
+      currentJob: { id: publicJob.id },
+    });
+    expect(
+      await service.execute("review.status", { url: "https://ghe.example:8443/acme/enterprise/pull/7" }),
+    ).toMatchObject({
+      registration: "registered",
+      currentJob: { id: enterpriseJob.id },
+    });
+    await expect(
+      service.execute("review.status", { url: "https://ghe.example:8444/acme/enterprise/pull/7" }),
+    ).rejects.toMatchObject({ code: "USAGE" });
+    expect(await service.execute("review.request", { url: "https://github.com/acme/legacy/pull/7" })).toMatchObject({
+      outcome: "accepted",
+      jobs: [],
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("PR status selects observed head independently of bounded historic pages without mutations", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("status", "Acme", "Widget");
+    repositories.upsertRepository(configured);
+    const reader = createControlReviewReader(database);
+    const forbidden = () => {
+      throw new Error("Status must not invoke controls or mutations");
+    };
+    const controls = new Proxy({} as DashboardControl, { get: forbidden });
+    const service = createControlService(
+      controls,
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+    );
+    const status = (limit = 1, offset = 0) =>
+      service.execute("review.status", { url: "https://github.com/acme/widget/pull/7/", limit, offset }) as Promise<{
+        disposition: string;
+        observedHead: { sha: string; source: string } | null;
+        currentJob: { id: string; state: string } | null;
+        latestJob: { id: string } | null;
+        history: { jobs: { id: string }[]; hasMore: boolean };
+        repository: string;
+      }>;
+    expect((await status()).disposition).toBe("never_seen");
+    const enterprise = { ...repository("enterprise", "Acme", "Enterprise"), githubHost: "github.example.com" };
+    repositories.upsertRepository(enterprise);
+    enqueue(repositories, enterprise.id, 7);
+    database.sqlite.query("UPDATE review_jobs SET state = 'COMPLETED' WHERE repository_id = ?").run(enterprise.id);
+    expect(await service.execute("review.status", { url: "https://github.com/acme/enterprise/pull/7" })).toMatchObject({
+      registration: "not_registered",
+      disposition: "never_seen",
+      currentJob: null,
+    });
+    expect(
+      await service.execute("review.status", { url: "https://github.example.com/acme/enterprise/pull/7" }),
+    ).toMatchObject({ registration: "registered", disposition: "completed", repositoryId: enterprise.id });
+    const heads = ["a".repeat(40), "c".repeat(40), "d".repeat(40)];
+    const ids: string[] = [];
+    for (const [index, head] of heads.entries()) {
+      const created = enqueue(repositories, configured.id, 7, head);
+      ids.push(created.id);
+      database.sqlite
+        .query("UPDATE review_jobs SET state = 'COMPLETED', requested_at = ? WHERE id = ?")
+        .run(`2026-10-13T00:00:0${index}.000Z`, created.id);
+      database.sqlite
+        .query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND head_sha = ?")
+        .run(`2026-10-13T00:00:0${index}.000Z`, configured.id, head);
+    }
+    // A later retry/queue timestamp is not an observation of a historic head.
+    database.sqlite.query("UPDATE review_jobs SET requested_at = '2099-01-01T00:00:00Z' WHERE id = ?").run(ids[0]!);
+    expect(await status()).toMatchObject({
+      repository: "Acme/Widget",
+      disposition: "completed",
+      observedHead: { sha: heads[2], source: "ci_observation" },
+      currentJob: { id: ids[2] },
+      latestJob: { id: ids[0] },
+      history: { jobs: [{ id: ids[0] }], hasMore: true },
+    });
+    expect(await status(1, 2)).toMatchObject({
+      currentJob: { id: ids[2] },
+      history: { jobs: [{ id: ids[1] }], hasMore: false },
+    });
+    expect(await status(1, 500)).toMatchObject({ currentJob: { id: ids[2] }, history: { jobs: [], hasMore: false } });
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha: "f".repeat(40),
+      source: "poll",
+      requestedAt: "2026-10-14T00:00:00Z",
+    });
+    database.sqlite.query("UPDATE review_requests SET observed_at = '2026-10-14T00:00:00Z'").run();
+    expect(await status()).toMatchObject({
+      disposition: "stale_head",
+      currentJob: null,
+      observedHead: { sha: "f".repeat(40) },
+    });
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 9,
+      headSha: heads[2]!,
+      source: "poll",
+    });
+    expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/9" })).toMatchObject({
+      registration: "registered",
+      disposition: "registered_no_review",
+      currentJob: null,
+    });
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = '2099-01-02T00:00:00Z' WHERE repository_id = ? AND head_sha = ?")
+      .run(configured.id, heads[2]!);
+    for (const [state, disposition] of [
+      ["RUNNING", "active"],
+      ["QUEUED", "queued"],
+      ["FAILED", "failed"],
+      ["CANCELLED", "stopped"],
+      ["COMPLETED", "completed"],
+    ] as const) {
+      database.sqlite.query("UPDATE review_jobs SET state = ? WHERE id = ?").run(state, ids[2]!);
+      expect((await status()).disposition).toBe(disposition);
+    }
+    const before = database.sqlite.query("SELECT total_changes() AS count").get();
+    await status();
+    expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
+    for (const input of [
+      { url: "https://github.com/acme/widget/pull/7", limit: 0 },
+      { url: "https://github.com/acme/widget/pull/7", offset: -1 },
+      { url: "https://evil.test/acme/widget/pull/7" },
+      { url: "https://github.com/acme/widget/pull/-7" },
+    ]) {
+      await expect(service.execute("review.status", input)).rejects.toMatchObject({ code: "USAGE" });
+    }
   } finally {
     database.close();
   }

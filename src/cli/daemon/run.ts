@@ -1,4 +1,4 @@
-import { loadConfigFile, parseRepository } from "../../config/load.js";
+import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { createControlService } from "../../control/service.js";
 import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
@@ -52,6 +52,18 @@ import {
 export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntime): Promise<void> {
   const controlToken = process.env.PARANG_CONTROL_TOKEN;
   if (controlToken !== undefined) validateControlToken(controlToken);
+  const certPath = process.env.PARANG_TLS_CERT_FILE;
+  const keyPath = process.env.PARANG_TLS_KEY_FILE;
+  if ((certPath !== undefined || keyPath !== undefined) && (!certPath || !keyPath))
+    throw new ConfigError("PARANG_TLS_CERT_FILE and PARANG_TLS_KEY_FILE must be configured together");
+  let tls: { cert: string; key: string } | undefined;
+  if (certPath !== undefined && keyPath !== undefined) {
+    try {
+      tls = { cert: await Bun.file(certPath).text(), key: await Bun.file(keyPath).text() };
+    } catch {
+      throw new ConfigError("Unable to read daemon TLS certificate/key files");
+    }
+  }
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
   const webhookSecret = process.env.PARANG_GITHUB_WEBHOOK_SECRET;
@@ -141,6 +153,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     try {
       server = startWebhookServer({
         port,
+        ...(tls === undefined ? {} : { tls }),
         ...(process.env.PARANG_HTTP_HOST === undefined ? {} : { hostname: process.env.PARANG_HTTP_HOST }),
         ...(webhookSecret === undefined || webhookSecret.length === 0
           ? {}
@@ -562,7 +575,23 @@ export function createReviewIngress(
           0,
           request.requestAuthority ?? "assignment",
         );
-        if (job?.state !== "QUEUED" && job?.state !== "RUNNING") throw new ReviewIngressQueueRefused();
+        if (
+          !job ||
+          (job.state !== "QUEUED" && job.state !== "RUNNING") ||
+          job.repositoryId !== request.repositoryId ||
+          job.pullRequestNumber !== request.pullRequestNumber ||
+          typeof job.headSha !== "string" ||
+          job.headSha.toLowerCase() !== request.headSha.toLowerCase() ||
+          typeof job.baseSha !== "string" ||
+          job.baseSha.toLowerCase() !== request.baseSha.toLowerCase() ||
+          job.reviewConfigId !== request.presetId ||
+          (request.requestAuthority === "manual" &&
+            (job.requestAuthority !== "manual" || job.requestEpoch !== request.requestEpoch)) ||
+          job.observedDescriptionDigest !== request.observedDescriptionDigest ||
+          job.projectionDigest !== request.projectionDigest ||
+          (policyDigest !== undefined && job.policyDigest !== policyDigest)
+        )
+          throw new ReviewIngressQueueRefused();
       },
       ...(runtime.metrics === undefined ? {} : { metrics: runtime.metrics }),
     }),

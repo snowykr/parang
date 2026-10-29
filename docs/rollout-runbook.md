@@ -375,13 +375,13 @@ TLS.
 ## Ingress
 
 Use the configured public HTTPS address for GitHub:
-`parang repo add` requires an explicit repository ID via `--id`; the CLI does
-not generate a default ID. IDs containing `/` are percent-encoded in dashboard
-API paths.
+`parang repo add` accepts an optional `--id`. Without it, the daemon derives a
+deterministic `github-` ID from the lowercased canonical repository slug. IDs
+containing `/` are percent-encoded in dashboard API paths.
 
-`parang repo add` 명령은 `--id`로 저장소 ID를 명시해야 하며, CLI는 기본 ID를
-자동으로 생성하지 않습니다. `/`가 포함된 ID는 대시보드 API 경로에서
-퍼센트 인코딩됩니다.
+`parang repo add`의 `--id`는 선택 사항입니다. 지정하지 않으면 데몬이 소문자로
+정규화한 저장소 slug에서 결정적인 `github-` ID를 생성합니다. `/`가 포함된 ID는
+대시보드 API 경로에서 퍼센트 인코딩됩니다.
 
 For upgrades with durable repositories that have no GitHub host binding, use
 the explicit pre-seed command before ordinary repository administration:
@@ -465,9 +465,10 @@ v1 증거를 참조하며 과거 행을 변경하거나 ID를 역으로 채우�
 핀은 계속 admission guard이므로 계정 이름 변경 후에는 ID가 같아도 핀을 갱신합니다.
 
 ```sh
-parang repo add --id example-owner-example-repository --provider github \
-  --external-id example-owner/example-repository --owner example-owner \
-  --name example-repository --default-branch main --enabled true
+export PARANG_CONTROL_URL=https://localhost:8787
+# Set PARANG_CONTROL_TOKEN to the daemon's dedicated random control token.
+parang repo add example-owner/example-repository --id example-owner/example-repository --json
+parang repo update example-owner/example-repository --use-webhook true --json
 ```
 
 GitHub delivers to `/webhook`; Discord and Slack use `/ingress/discord` and
@@ -498,7 +499,60 @@ the old target, including a retry that returns the same job to the queue. Refres
 and confirm the current card after a conflict; neither endpoint accepts an
 unfenced job-only cancellation. Both require the existing authentication and
 same-origin checks. The legacy session-cancel HTTP route is removed; intentional
-CLI/chat/lifecycle job cancellation remains internal and unchanged.
+chat/lifecycle cancellation remains internal. CLI cancellation now uses the same
+attempt/queue-fenced daemon controls through authenticated `POST /control/v1`.
+
+The machine endpoint is enabled only when `PARANG_CONTROL_TOKEN` is set; an
+explicit empty token is invalid. Use a separate long random token and restrict
+`/control/*` at the proxy/firewall. Browser Origin requests are rejected. There
+is no dashboard-auth or trusted-tailnet bypass. Every CLI connection requires
+authenticated HTTPS, including loopback; an untrusted local UID can capture a bearer
+by occupying a stopped daemon's HTTP port. HTTP is rejected before any token is sent.
+Use a trusted HTTPS reverse proxy or configure both `PARANG_TLS_CERT_FILE` and
+`PARANG_TLS_KEY_FILE` on the existing daemon listener before startup. Private CAs
+use `PARANG_CONTROL_CA_FILE` on clients; certificate and hostname checks cannot be
+disabled. Protect the server key, and retain verified TLS inside SSH tunnels.
+Ordinary remote CLI clients need no SQLite or GitHub credentials and never seed
+repository state. The explicit offline `repo bind-host`, `repo recovery-list`, and
+`repo attest-publication` recovery commands open the configured local SQLite database
+without seeding repository policy. They require `PARANG_DATABASE_PATH` and load
+`PARANG_CONFIG_PATH` (default `/etc/parang/config.toml`); opening the database may
+create or migrate its schema, while binding and attestation write audited evidence.
+Direct TLS transport ignores inherited proxy variables. `parang --help` and nested
+help work without production environment variables. Use `--json` for agents and
+read domain outcomes as well as exit codes. There are no automatic mutation
+retries, transport request-id deduplication, or wait/watch commands.
+
+If the latest request and CI observations share a timestamp but disagree on
+the head, `review status` reports `ambiguous_head` with null `observedHead.sha`
+and `currentJob` rather than guessing their order. Historic jobs without a bound
+GitHub host have a null `pullRequestUrl` until the host is explicitly bound.
+
+For a user-local executable, run `bun run install:local --prefix "$HOME/.local"`
+from a dependency-installed checkout, then put `$HOME/.local/bin` and Bun on PATH.
+This copies runtime sources/assets and production dependencies; it does not deploy,
+restart services, publish a package or require privileged installation. Existing
+paths are refused; upgrades use a fresh prefix. Bun 1.4.0 or newer is required by
+the bundled GJC review engine; CI pins 1.4.2.
+Use `parang config validate <path>`, `parang daemon`, and `parang review-worker`
+outside the checkout; these remain local entrypoints. Operational commands use
+the existing authenticated daemon only. See the README for installed examples.
+
+`parang review list --state RUNNING` and `--state QUEUED` filter durable jobs before
+`--limit`/`--offset` pagination. `parang review status <PR URL>` is read-only local
+evidence: no GitHub access check, registration, request or remote-head refresh.
+Its observation timestamp/source and `local_observation_not_live` freshness must
+not be interpreted as a live remote head guarantee. History paging never changes
+the selected current-head job. A completed job is not proof of publication; inspect
+native attempt/publication evidence. Missing private and nonexistent PRs cannot be
+distinguished without a remote access check, which this operation never performs.
+`parang runtime concurrency get` / `set <0..32>` controls simultaneous PRs durably;
+zero pauses starts, and lowering the limit drains existing reviews without aborts.
+
+TOML seeds missing repositories; durable policy edits survive restart. Provider
+and bundled review-policy identity are still reconciled against durable policies
+to revoke stale queued work. `repo remove` disables rather than deletes history;
+webhook intent can remain pending until the normal reconciliation loop succeeds.
 
 Overview's **Updated** row has a right-aligned **Newest first / Oldest first**
 toggle. Each status column is sorted independently by the card's recorded

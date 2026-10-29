@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { RepositoryCliApi } from "../src/cli/repository-api.js";
+import { createProductionRepositoryCliApi, type RepositoryCliApi } from "../src/cli/repository-api.js";
 import type { RepositoryConfig } from "../src/config/types.js";
 import type {
   ControlError,
@@ -9,7 +9,10 @@ import type {
   ControlReviewReader,
 } from "../src/control/protocol.js";
 import { createControlService } from "../src/control/service.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import type { DashboardControl, DashboardJob, DashboardStatus } from "../src/http/dashboard.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
 import type { DashboardCard } from "../src/storage/repository-types.js";
 
 const pullRequestUrl = "https://github.com/acme/widget/pull/7";
@@ -109,6 +112,8 @@ function fixture(
   };
   const dashboard = options.status ?? status();
   const reviews: ControlReviewReader = options.reviews ?? {
+    repository: () => null,
+    observedHead: () => null,
     list: (filter: ControlReviewFilter) =>
       dashboard.jobs
         .map((value) => reviewJobView(value, dashboard.cards))
@@ -254,6 +259,8 @@ test("manual review response excludes durable jobs whose output host differs fro
   const wrongHost = reviewJobView(job({ pullRequestUrl: "https://github.com.enterprise/acme/widget/pull/7" }), []);
   const { service } = fixture({
     reviews: {
+      repository: () => null,
+      observedHead: () => null,
       list: (filter) => {
         expect(filter).toEqual({ repositoryId: repository.id, pullRequestNumber: 7 });
         return [wrongHost];
@@ -283,6 +290,8 @@ test("review list forwards only public repository, state, and pagination filters
   const filters: ControlReviewFilter[] = [];
   const rows = [reviewJobView(job({ state: "COMPLETED" }), [])];
   const reviews: ControlReviewReader = {
+    repository: () => null,
+    observedHead: () => null,
     list: (filter) => {
       filters.push(filter);
       return rows;
@@ -452,6 +461,57 @@ test("repository operations validate before delegation and report removal as dis
     `remove:${repository.id}`,
     "remove:absent",
   ]);
+});
+
+test("control onboarding persists managed-owner repositories using canonical gateway metadata", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const calls: string[][] = [];
+    const gateway = {
+      run: async (args: string[]) => {
+        calls.push(args);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ full_name: args[1]!.slice("repos/".length), default_branch: "main" }),
+          stderr: "",
+        };
+      },
+    } as unknown as GhGateway;
+    const lifecycle = createProductionRepositoryCliApi({
+      config: { providers: { github: { apiUrl: "https://api.github.com" } }, repositories: [] },
+      repositories,
+      gateway,
+      webhookUrl: "https://parang.example/webhook",
+      webhookSecret: "secret",
+    });
+    const base = fixture();
+    const service = createControlService(base.controls, lifecycle, base.reviews);
+    for (const owner of ["mona-cat_octo", "octo_admin", `${"a".repeat(37)}_b`]) {
+      const slug = `${owner}/widget`;
+      expect(await service.execute("repo.add", { slug })).toMatchObject({
+        outcome: "added",
+        repository: { externalId: slug, owner, name: "widget" },
+      });
+      expect(repositories.listRepositories()).toContainEqual(expect.objectContaining({ externalId: slug, owner }));
+    }
+    expect(calls.map((args) => args[1])).toEqual([
+      "repos/mona-cat_octo/widget",
+      "repos/octo_admin/widget",
+      `repos/${"a".repeat(37)}_b/widget`,
+    ]);
+    for (const slug of [
+      "octo.admin/widget",
+      "octo_admin%2Fother/widget",
+      "octo_admin/../widget",
+      `${"a".repeat(38)}_b/widget`,
+    ]) {
+      await expectControlError("repo.add", { slug }, "USAGE", service);
+    }
+    expect(calls).toHaveLength(3);
+  } finally {
+    database.close();
+  }
 });
 
 test("optional repository onboarding and policy capabilities fail as unavailable", async () => {
