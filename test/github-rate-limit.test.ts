@@ -25,6 +25,32 @@ test("rate-limit gate fails fast and resets after a successful probe", () => {
   expect(() => gate.assertOpen()).not.toThrow();
 });
 
+test("overlapping gateway responses preserve the effective rate limit deadline", async () => {
+  const pending = new Map<string, (result: { exitCode: number; stdout: string; stderr: string }) => void>();
+  const gateway = createGhGateway(
+    { kind: "github_user", token: "fixture" },
+    ({ args }) => new Promise((resolve) => pending.set(args[0]!, resolve)),
+  );
+  const success = gateway.run(["success"]);
+  const longer = gateway.run(["longer"]).catch((error: unknown) => error);
+  const shorter = gateway.run(["shorter"]).catch((error: unknown) => error);
+  pending.get("longer")!({ exitCode: 1, stdout: "", stderr: "secondary rate limit; Retry-After: 600" });
+  const longError = await longer;
+  expect(longError).toBeInstanceOf(GhRateLimitedError);
+  const deadline = (longError as GhRateLimitedError).retryAtMs;
+  expect(deadline).toBeDefined();
+  pending.get("success")!({ exitCode: 0, stdout: "ok", stderr: "" });
+  await success;
+  expect(gateway.rateLimitGate?.blockedUntil()).toBe(deadline);
+  pending.get("shorter")!({ exitCode: 1, stdout: "", stderr: "API rate limit exceeded; Retry-After: 30" });
+  const shortError = await shorter;
+  expect(shortError).toBeInstanceOf(GhRateLimitedError);
+  expect((shortError as GhRateLimitedError).kind).toBe("rest_primary");
+  expect((shortError as GhRateLimitedError).retryAtMs).toBe(deadline);
+  await expect(gateway.run(["blocked"])).rejects.toThrow(GhRateLimitedError);
+  expect(pending.has("blocked")).toBe(false);
+});
+
 test("a failure arriving after an overlapping success still blocks the gateway", async () => {
   const pending = new Map<string, (result: { exitCode: number; stdout: string; stderr: string }) => void>();
   const gateway = createGhGateway(
@@ -38,6 +64,28 @@ test("a failure arriving after an overlapping success still blocks the gateway",
   pending.get("failure")!({ exitCode: 1, stdout: "", stderr: "secondary rate limit; Retry-After: 30" });
   expect(await failure).toBeInstanceOf(GhRateLimitedError);
   await expect(gateway.run(["blocked"])).rejects.toThrow(GhRateLimitedError);
+});
+
+test("wrapped gateway failures retain the controlling rate limit kind and deadline", async () => {
+  const pending = new Map<string, (result: { exitCode: number; stdout: string; stderr: string }) => void>();
+  const gateway = createGhGateway(
+    { kind: "github_user", token: "fixture" },
+    ({ args }) => new Promise((resolve) => pending.set(args[0]!, resolve)),
+  );
+  const longer = gateway.run(["longer"]).catch((error: unknown) => error);
+  const shorter = gateway
+    .getPullRequestChecks({ owner: "example", repo: "fixture", number: 1 })
+    .catch((error: unknown) => error);
+  pending.get("longer")!({ exitCode: 1, stdout: "", stderr: "secondary rate limit; Retry-After: 600" });
+  const longError = (await longer) as GhRateLimitedError;
+  pending.get("pr")!({ exitCode: 1, stdout: "", stderr: "API rate limit exceeded; Retry-After: 30" });
+  const shortError = await shorter;
+  expect(shortError).toBeInstanceOf(GhRateLimitedError);
+  expect(shortError).toMatchObject({ kind: "rest_primary", retryAtMs: longError.retryAtMs });
+  await expect(gateway.run(["blocked"])).rejects.toMatchObject({
+    kind: "secondary",
+    retryAtMs: longError.retryAtMs,
+  });
 });
 
 test("GraphQL payload rate errors still trip the gateway", async () => {
@@ -57,4 +105,23 @@ test("GraphQL payload rate errors still trip the gateway", async () => {
     retryAtMs: resetSeconds * 1_000,
   });
   await expect(gateway.run(["blocked"])).rejects.toThrow(GhRateLimitedError);
+});
+
+test("concurrent rate limits cannot shorten an existing block", () => {
+  const gate = new RateLimitGate();
+  const now = 1_000;
+  expect(gate.recordBlocked("secondary", now + 300_000, now)).toBe(now + 300_000);
+  expect(gate.recordBlocked("rest_primary", now + 30_000, now)).toBe(now + 300_000);
+  expect(gate.recordBlocked("rest_primary", now - 1, now)).toBe(now + 300_000);
+  expect(gate.blockedUntil()).toBe(now + 300_000);
+  try {
+    gate.assertOpen(now + 30_000);
+    throw new Error("expected gate to stay blocked");
+  } catch (error) {
+    expect(error).toBeInstanceOf(GhRateLimitedError);
+    expect(error).toMatchObject({ kind: "secondary", retryAtMs: now + 300_000 });
+  }
+  expect(gate.recordBlocked("graphql_primary", now + 600_000, now)).toBe(now + 600_000);
+  expect(() => gate.assertOpen(now + 300_000)).toThrow(GhRateLimitedError);
+  expect(() => gate.assertOpen(now + 600_000)).not.toThrow();
 });
