@@ -82,13 +82,13 @@ export function isTransientGhError(error: unknown): boolean {
 
 export class RateLimitGate {
   private blockedUntilValue: number | undefined;
-  private blockedKind: GhRateLimitedError["kind"] = "rest_primary";
+  private blockedKindValue: GhRateLimitedError["kind"] = "rest_primary";
   private consecutiveFailures = 0;
   private blockGeneration = 0;
 
   assertOpen(nowMs = Date.now()): void {
     if (this.blockedUntilValue !== undefined && nowMs < this.blockedUntilValue) {
-      throw new GhRateLimitedError(this.blockedKind, this.blockedUntilValue, "GitHub rate-limit gate is open");
+      throw new GhRateLimitedError(this.blockedKindValue, this.blockedUntilValue, "GitHub rate-limit gate is open");
     }
     if (this.blockedUntilValue !== undefined && nowMs >= this.blockedUntilValue) this.blockedUntilValue = undefined;
   }
@@ -112,13 +112,16 @@ export class RateLimitGate {
     const requestedUntil = retryAtMs !== undefined && retryAtMs > nowMs ? retryAtMs : fallback;
     if (this.blockedUntilValue === undefined || requestedUntil >= this.blockedUntilValue) {
       this.blockedUntilValue = requestedUntil;
-      this.blockedKind = kind;
+      this.blockedKindValue = kind;
     }
     return this.blockedUntilValue;
   }
 
   blockedUntil(): number | undefined {
     return this.blockedUntilValue;
+  }
+  blockedKind(): GhRateLimitedError["kind"] {
+    return this.blockedKindValue;
   }
   isBlocked(nowMs = Date.now()): boolean {
     return this.blockedUntilValue !== undefined && nowMs < this.blockedUntilValue;

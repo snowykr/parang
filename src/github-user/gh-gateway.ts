@@ -192,7 +192,7 @@ export function createGhGateway(
     if (!classified) return undefined;
     const retryAt = classified.retryAtMs ?? (await readResetEpoch(classified.kind));
     const effectiveRetryAt = gate.recordBlocked(classified.kind, retryAt);
-    return new GhRateLimitedError(classified.kind, effectiveRetryAt, classified.message);
+    return new GhRateLimitedError(gate.blockedKind(), effectiveRetryAt, classified.message);
   };
   const run = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
     gate.assertOpen();

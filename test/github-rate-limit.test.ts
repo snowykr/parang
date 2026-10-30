@@ -42,9 +42,10 @@ test("overlapping gateway responses preserve the effective rate limit deadline",
   pending.get("success")!({ exitCode: 0, stdout: "ok", stderr: "" });
   await success;
   expect(gateway.rateLimitGate?.blockedUntil()).toBe(deadline);
-  pending.get("shorter")!({ exitCode: 1, stdout: "", stderr: "secondary rate limit; Retry-After: 30" });
+  pending.get("shorter")!({ exitCode: 1, stdout: "", stderr: "API rate limit exceeded; Retry-After: 30" });
   const shortError = await shorter;
   expect(shortError).toBeInstanceOf(GhRateLimitedError);
+  expect((shortError as GhRateLimitedError).kind).toBe("secondary");
   expect((shortError as GhRateLimitedError).retryAtMs).toBe(deadline);
   await expect(gateway.run(["blocked"])).rejects.toThrow(GhRateLimitedError);
   expect(pending.has("blocked")).toBe(false);
@@ -63,6 +64,28 @@ test("a failure arriving after an overlapping success still blocks the gateway",
   pending.get("failure")!({ exitCode: 1, stdout: "", stderr: "secondary rate limit; Retry-After: 30" });
   expect(await failure).toBeInstanceOf(GhRateLimitedError);
   await expect(gateway.run(["blocked"])).rejects.toThrow(GhRateLimitedError);
+});
+
+test("wrapped gateway failures retain the controlling rate limit kind and deadline", async () => {
+  const pending = new Map<string, (result: { exitCode: number; stdout: string; stderr: string }) => void>();
+  const gateway = createGhGateway(
+    { kind: "github_user", token: "fixture" },
+    ({ args }) => new Promise((resolve) => pending.set(args[0]!, resolve)),
+  );
+  const longer = gateway.run(["longer"]).catch((error: unknown) => error);
+  const shorter = gateway
+    .getPullRequestChecks({ owner: "example", repo: "fixture", number: 1 })
+    .catch((error: unknown) => error);
+  pending.get("longer")!({ exitCode: 1, stdout: "", stderr: "secondary rate limit; Retry-After: 600" });
+  const longError = (await longer) as GhRateLimitedError;
+  pending.get("pr")!({ exitCode: 1, stdout: "", stderr: "API rate limit exceeded; Retry-After: 30" });
+  const shortError = await shorter;
+  expect(shortError).toBeInstanceOf(GhRateLimitedError);
+  expect(shortError).toMatchObject({ kind: "secondary", retryAtMs: longError.retryAtMs });
+  await expect(gateway.run(["blocked"])).rejects.toMatchObject({
+    kind: "secondary",
+    retryAtMs: longError.retryAtMs,
+  });
 });
 
 test("concurrent rate limits cannot shorten an existing block", () => {
