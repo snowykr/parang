@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { classifyGhError, GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 
@@ -22,4 +23,23 @@ test("rate-limit gate fails fast and resets after a successful probe", () => {
   gate.recordSuccess();
   expect(gate.blockedUntil()).toBeUndefined();
   expect(() => gate.assertOpen()).not.toThrow();
+});
+
+test("GraphQL payload rate errors still trip the gateway", async () => {
+  const resetSeconds = Math.floor(Date.now() / 1_000) + 600;
+  const gateway = createGhGateway({ kind: "github_user", token: "fixture" }, async ({ args }) => ({
+    exitCode: 0,
+    stdout:
+      args[1] === "rate_limit"
+        ? JSON.stringify({ resources: { graphql: { reset: resetSeconds } } })
+        : JSON.stringify({ errors: [{ type: "RATE_LIMITED", message: "rate limit exceeded" }] }),
+    stderr: "",
+  }));
+  await expect(
+    gateway.getPullRequestGraphQlChecks!({ owner: "example", repo: "fixture", number: 1 }),
+  ).rejects.toMatchObject({
+    kind: "graphql_primary",
+    retryAtMs: resetSeconds * 1_000,
+  });
+  await expect(gateway.run(["blocked"])).rejects.toThrow(GhRateLimitedError);
 });
