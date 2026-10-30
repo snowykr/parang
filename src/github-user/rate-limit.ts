@@ -102,8 +102,11 @@ export class RateLimitGate {
     const exponential = Math.min(30_000 * 2 ** Math.max(0, this.consecutiveFailures - 1), 15 * 60_000);
     const jitter = Math.min(15 * 60_000, exponential * (0.9 + Math.random() * 0.2));
     const fallback = nowMs + Math.ceil(jitter);
-    this.blockedUntilValue = retryAtMs !== undefined && retryAtMs > nowMs ? retryAtMs : fallback;
-    this.blockedKind = kind;
+    const requestedUntil = retryAtMs !== undefined && retryAtMs > nowMs ? retryAtMs : fallback;
+    if (this.blockedUntilValue === undefined || requestedUntil >= this.blockedUntilValue) {
+      this.blockedUntilValue = requestedUntil;
+      this.blockedKind = kind;
+    }
     return this.blockedUntilValue;
   }
 
