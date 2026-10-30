@@ -45,7 +45,7 @@ test("overlapping gateway responses preserve the effective rate limit deadline",
   pending.get("shorter")!({ exitCode: 1, stdout: "", stderr: "API rate limit exceeded; Retry-After: 30" });
   const shortError = await shorter;
   expect(shortError).toBeInstanceOf(GhRateLimitedError);
-  expect((shortError as GhRateLimitedError).kind).toBe("secondary");
+  expect((shortError as GhRateLimitedError).kind).toBe("rest_primary");
   expect((shortError as GhRateLimitedError).retryAtMs).toBe(deadline);
   await expect(gateway.run(["blocked"])).rejects.toThrow(GhRateLimitedError);
   expect(pending.has("blocked")).toBe(false);
@@ -81,11 +81,30 @@ test("wrapped gateway failures retain the controlling rate limit kind and deadli
   pending.get("pr")!({ exitCode: 1, stdout: "", stderr: "API rate limit exceeded; Retry-After: 30" });
   const shortError = await shorter;
   expect(shortError).toBeInstanceOf(GhRateLimitedError);
-  expect(shortError).toMatchObject({ kind: "secondary", retryAtMs: longError.retryAtMs });
+  expect(shortError).toMatchObject({ kind: "rest_primary", retryAtMs: longError.retryAtMs });
   await expect(gateway.run(["blocked"])).rejects.toMatchObject({
     kind: "secondary",
     retryAtMs: longError.retryAtMs,
   });
+});
+
+test("GraphQL payload rate errors still trip the gateway", async () => {
+  const resetSeconds = Math.floor(Date.now() / 1_000) + 600;
+  const gateway = createGhGateway({ kind: "github_user", token: "fixture" }, async ({ args }) => ({
+    exitCode: 0,
+    stdout:
+      args[1] === "rate_limit"
+        ? JSON.stringify({ resources: { graphql: { reset: resetSeconds } } })
+        : JSON.stringify({ errors: [{ type: "RATE_LIMITED", message: "rate limit exceeded" }] }),
+    stderr: "",
+  }));
+  await expect(
+    gateway.getPullRequestGraphQlChecks!({ owner: "example", repo: "fixture", number: 1 }),
+  ).rejects.toMatchObject({
+    kind: "graphql_primary",
+    retryAtMs: resetSeconds * 1_000,
+  });
+  await expect(gateway.run(["blocked"])).rejects.toThrow(GhRateLimitedError);
 });
 
 test("concurrent rate limits cannot shorten an existing block", () => {

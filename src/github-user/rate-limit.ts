@@ -120,9 +120,7 @@ export class RateLimitGate {
   blockedUntil(): number | undefined {
     return this.blockedUntilValue;
   }
-  blockedKind(): GhRateLimitedError["kind"] {
-    return this.blockedKindValue;
-  }
+
   isBlocked(nowMs = Date.now()): boolean {
     return this.blockedUntilValue !== undefined && nowMs < this.blockedUntilValue;
   }
