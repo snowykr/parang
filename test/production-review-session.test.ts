@@ -716,7 +716,7 @@ test("rate-limited startup refreshes stable publisher identity before publishing
       },
     });
     expect(gate.isBlocked()).toBeTrue();
-    gate.recordSuccess();
+    gate.recordSuccess(gate.generation());
     expect(await runOneReview(repositories, (job) => runtime.executeReview(job))).toBeTrue();
     expect(verifyCalls).toBeGreaterThanOrEqual(4);
     expect(posts).toBe(1);

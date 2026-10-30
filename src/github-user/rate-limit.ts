@@ -84,6 +84,7 @@ export class RateLimitGate {
   private blockedUntilValue: number | undefined;
   private blockedKind: GhRateLimitedError["kind"] = "rest_primary";
   private consecutiveFailures = 0;
+  private blockGeneration = 0;
 
   assertOpen(nowMs = Date.now()): void {
     if (this.blockedUntilValue !== undefined && nowMs < this.blockedUntilValue) {
@@ -92,12 +93,18 @@ export class RateLimitGate {
     if (this.blockedUntilValue !== undefined && nowMs >= this.blockedUntilValue) this.blockedUntilValue = undefined;
   }
 
-  recordSuccess(): void {
+  generation(): number {
+    return this.blockGeneration;
+  }
+
+  recordSuccess(admissionGeneration: number): void {
+    if (admissionGeneration !== this.blockGeneration) return;
     this.consecutiveFailures = 0;
     this.blockedUntilValue = undefined;
   }
 
   recordBlocked(kind: GhRateLimitedError["kind"], retryAtMs?: number, nowMs = Date.now()): number {
+    this.blockGeneration += 1;
     this.consecutiveFailures += 1;
     const exponential = Math.min(30_000 * 2 ** Math.max(0, this.consecutiveFailures - 1), 15 * 60_000);
     const jitter = Math.min(15 * 60_000, exponential * (0.9 + Math.random() * 0.2));

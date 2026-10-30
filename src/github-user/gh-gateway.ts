@@ -205,9 +205,10 @@ export function createGhGateway(
       if (error instanceof GhRateLimitedError) recordedRateErrors.add(error);
       throw error;
     }
+    const admissionGeneration = gate.generation();
     try {
       const result = await runRaw(args, stdin);
-      gate.recordSuccess();
+      gate.recordSuccess(admissionGeneration);
       return result;
     } catch (error) {
       const blocked = await tripGate(error);

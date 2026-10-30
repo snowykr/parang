@@ -20,9 +20,24 @@ test("rate-limit gate fails fast and resets after a successful probe", () => {
   const blockedUntil = gate.recordBlocked(failure.kind, Date.now() + 60_000);
   expect(blockedUntil).toBeGreaterThan(Date.now());
   expect(() => gate.assertOpen()).toThrow(GhRateLimitedError);
-  gate.recordSuccess();
+  gate.recordSuccess(gate.generation());
   expect(gate.blockedUntil()).toBeUndefined();
   expect(() => gate.assertOpen()).not.toThrow();
+});
+
+test("a failure arriving after an overlapping success still blocks the gateway", async () => {
+  const pending = new Map<string, (result: { exitCode: number; stdout: string; stderr: string }) => void>();
+  const gateway = createGhGateway(
+    { kind: "github_user", token: "fixture" },
+    ({ args }) => new Promise((resolve) => pending.set(args[0]!, resolve)),
+  );
+  const success = gateway.run(["success"]);
+  const failure = gateway.run(["failure"]).catch((error: unknown) => error);
+  pending.get("success")!({ exitCode: 0, stdout: "ok", stderr: "" });
+  await success;
+  pending.get("failure")!({ exitCode: 1, stdout: "", stderr: "secondary rate limit; Retry-After: 30" });
+  expect(await failure).toBeInstanceOf(GhRateLimitedError);
+  await expect(gateway.run(["blocked"])).rejects.toThrow(GhRateLimitedError);
 });
 
 test("GraphQL payload rate errors still trip the gateway", async () => {
