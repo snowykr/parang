@@ -3216,7 +3216,7 @@ test("production isolates a drifting PR from the remaining CI refresh batch", as
 });
 
 for (const running of [false, true]) {
-  for (const scenario of ["needs-human", "marked", "ordinary", "removed_request", "manual"] as const) {
+  for (const scenario of ["needs-human", "marked", "ordinary", "removed_request", "manual", "manual-marked"] as const) {
     test(`production CI admission and execution agree for ${scenario} ${running ? "running" : "failed"} checks`, async () => {
       const database = new ParangDatabase(":memory:");
       try {
@@ -3224,7 +3224,7 @@ for (const running of [false, true]) {
         const configured = { ...repository, requirePassedCi: true };
         repositories.upsertRepository({ ...configured, githubHost: "github.com" });
         const requestedAt = new Date().toISOString();
-        if (scenario !== "manual") {
+        if (scenario !== "manual" && scenario !== "manual-marked") {
           repositories.upsertReviewRequest({
             repositoryId: repository.id,
             pullRequestNumber: 7,
@@ -3235,19 +3235,24 @@ for (const running of [false, true]) {
         }
         const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
         const passed = { name: "CI", state: "success", bucket: "pass", link: null, running: false };
-        const ignored = scenario === "needs-human" || scenario === "marked" || scenario === "removed_request";
+        const ignored =
+          scenario === "needs-human" ||
+          scenario === "marked" ||
+          scenario === "removed_request" ||
+          scenario === "manual-marked";
         const adverse = {
           name: scenario === "needs-human" || scenario === "removed_request" ? "needs-human" : "contract",
           state: running ? "in_progress" : "failure",
           bucket: running ? "pending" : "fail",
           link: null,
           running,
-          ...(scenario === "marked" ? { needsHuman: true } : {}),
+          ...(scenario === "marked" || scenario === "manual-marked" ? { needsHuman: true } : {}),
         };
         let checks = scenario === "ordinary" ? [passed] : [passed, adverse];
-        let assigned = scenario !== "manual";
+        let assigned = scenario !== "manual" && scenario !== "manual-marked";
         let worktrees = 0;
         let launches = 0;
+        const postedBodies: string[] = [];
         const gateway = nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
@@ -3256,6 +3261,10 @@ for (const running of [false, true]) {
             assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
           getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
           getPullRequestReviews: async () => [],
+          run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+            if (args.includes("POST")) postedBodies.push(JSON.parse(String(stdin)).body);
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
         } as unknown as GhGateway);
         const runtime = await createProductionReviewWorkerRuntime({
           config: { providers: { github: {} }, repositories: [configured] },
@@ -3273,6 +3282,8 @@ for (const running of [false, true]) {
             },
             runReviewSession: async () => {
               launches += 1;
+              if (running && (scenario === "marked" || scenario === "manual-marked"))
+                checks = [passed, { ...adverse, state: "failure", bucket: "fail", running: false }];
               return { stdout: analysisOutput(), stderr: "" };
             },
           },
@@ -3283,7 +3294,7 @@ for (const running of [false, true]) {
           environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
           seams: { gateway },
         });
-        if (scenario !== "manual") {
+        if (scenario !== "manual" && scenario !== "manual-marked") {
           const admission = await control.refreshCi(configured, 7, headSha);
           expect(admission).toMatchObject({ status: "PASSED", running: false });
           expect(processCiObservation(repositories, admission!).job).toMatchObject({
@@ -3304,7 +3315,7 @@ for (const running of [false, true]) {
         if (scenario === "removed_request") assigned = false;
 
         let execution: Awaited<ReturnType<typeof runtime.executeReview>> | undefined;
-        if (scenario === "manual") {
+        if (scenario === "manual" || scenario === "manual-marked") {
           execution = await runtime.executeReview(admitNativeJob(repositories, configured));
         } else {
           expect(
@@ -3317,6 +3328,19 @@ for (const running of [false, true]) {
         const shouldLaunch = scenario !== "ordinary" && scenario !== "removed_request";
         expect(worktrees).toBe(shouldLaunch ? 1 : 0);
         expect(launches).toBe(shouldLaunch ? 1 : 0);
+        if (scenario === "marked" || scenario === "manual-marked") {
+          expect(postedBodies).toHaveLength(1);
+          expect(postedBodies[0]).toContain(
+            "CI summary at review start (excluding needs-human checks): 1 passing, 0 failing, 0 pending/cancelled/skipped.",
+          );
+          expect(postedBodies[0]).toContain(
+            running
+              ? "Needs-human checks at review start: 0 passing, 0 failing, 1 pending/cancelled/skipped."
+              : "Needs-human checks at review start: 0 passing, 1 failing, 0 pending/cancelled/skipped.",
+          );
+          if (!running) expect(postedBodies[0]).toContain("Failing needs-human checks at review start: `contract`.");
+          else expect(postedBodies[0]).not.toContain("Failing needs-human checks at review start:");
+        }
         expect(execution).toMatchObject({
           completion: shouldLaunch
             ? { kind: "completed_publication", code: "publication_confirmed", retry: "none" }

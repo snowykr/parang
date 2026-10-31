@@ -40,7 +40,9 @@ export interface FormalReviewRenderInput {
     readonly state: string;
     readonly bucket: string;
     readonly link?: string | null;
+    readonly needsHuman?: boolean;
   }[];
+  readonly ciSnapshotAtReviewStart?: boolean;
   /** Host-normalized limitations are informational and never verdict input. */
   readonly limitations: readonly Pick<TypedLimitationV1, "limitationId" | "fact">[];
   readonly axisCoverage: Readonly<Record<"A1" | "A2" | "A3" | "A4" | "A5", string>>;
@@ -117,7 +119,7 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
       `_${orderedFindings.length - findings.length} additional lower-priority findings were omitted from this publication body because it reached its byte budget._`,
     );
   const verification = input.verification.slice(0, 25).map((item) => `- ${clean(item, 512)}`);
-  const checks = renderCiSummary(input.ciChecks ?? [], clean);
+  const checks = renderCiSummary(input.ciChecks ?? [], clean, input.ciSnapshotAtReviewStart === true);
   const limitationFacts = new Map<string, string>();
   for (const limitation of input.limitations) limitationFacts.set(limitation.limitationId, clean(limitation.fact, 512));
   const limitations = [...limitationFacts.values()]
@@ -165,10 +167,12 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
 function renderCiSummary(
   checks: FormalReviewRenderInput["ciChecks"] extends readonly (infer T)[] | undefined ? readonly T[] : never,
   clean: (value: string, limit?: number) => string,
+  atReviewStart: boolean,
 ): string[] {
   if (checks.length === 0) return [];
-  const needsHuman = checks.filter((check) =>
-    `${check.name} ${check.state} ${check.bucket}`.toLowerCase().includes("needs-human"),
+  const needsHuman = checks.filter(
+    (check) =>
+      check.needsHuman === true || `${check.name} ${check.state} ${check.bucket}`.toLowerCase().includes("needs-human"),
   );
   const considered = checks.filter((check) => !needsHuman.includes(check));
   const passing = considered.filter((check) => check.bucket.toLowerCase() === "pass");
@@ -180,13 +184,23 @@ function renderCiSummary(
       .map((check) => `\`${clean(check.name, 120)}\``)
       .join(", ");
   const lines = [
-    `- CI summary: ${passing.length} passing, ${failing.length} failing, ${unavailable.length} pending/cancelled/skipped.`,
+    `- CI summary${atReviewStart ? " at review start" : ""}${needsHuman.length ? " (excluding needs-human checks)" : ""}: ${passing.length} passing, ${failing.length} failing, ${unavailable.length} pending/cancelled/skipped.`,
   ];
   if (failing.length) lines.push(`- Failing checks: ${names(failing)}.`);
-  if (needsHuman.length)
+  if (needsHuman.length) {
+    const humanPassing = needsHuman.filter((check) => check.bucket.toLowerCase() === "pass");
+    const humanFailing = needsHuman.filter((check) => check.bucket.toLowerCase() === "fail");
+    const humanUnavailable = needsHuman.length - humanPassing.length - humanFailing.length;
     lines.push(
-      `- ${needsHuman.length} needs-human check${needsHuman.length === 1 ? " is" : "s are"} non-gating and excluded from the verdict.`,
+      `- Needs-human checks${atReviewStart ? " at review start" : ""}: ${humanPassing.length} passing, ${humanFailing.length} failing, ${humanUnavailable} pending/cancelled/skipped.`,
     );
+    if (humanFailing.length) {
+      const omitted = humanFailing.length > 3 ? ` (and ${humanFailing.length - 3} more)` : "";
+      lines.push(
+        `- Failing needs-human checks${atReviewStart ? " at review start" : ""}: ${names(humanFailing)}${omitted}.`,
+      );
+    }
+  }
   return lines;
 }
 

@@ -1361,7 +1361,8 @@ test("formal rendering follows the reference section order and preserves only va
   expect(rendered).toContain("**[P1] Missing validation.**  \n   **Reference:** `src/api.ts:42-44`  ");
   expect(rendered).toContain("**[P3] Legacy finding without a source &lt;tag&gt;.**");
   expect(rendered).toContain("| A2. Architecture / Correctness / Failure | CHANGES_REQUESTED | Reviewed failures. |");
-  expect(rendered).toContain("1 needs-human check is non-gating and excluded from the verdict");
+  expect(rendered).toContain("Needs-human checks: 0 passing, 1 failing, 0 pending/cancelled/skipped.");
+  expect(rendered).toContain("Failing needs-human checks: `needs-human approval`.");
   expect(rendered.match(/CMD_API_KEY was unavailable to A1/g)).toHaveLength(1);
 });
 

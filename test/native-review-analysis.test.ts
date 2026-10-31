@@ -274,6 +274,39 @@ test("uses one deterministic renderer and neutralizes model-owned markers in eit
   );
 });
 
+test("native rendering separates structured and textual needs-human checks from ordinary checks", () => {
+  const checks = [
+    { name: "approval", state: "FAILURE", bucket: "fail", needsHuman: true },
+    { name: "NEEDS-HUMAN gate", state: "PENDING", bucket: "pending" },
+    { name: "unit", state: "FAILURE", bucket: "fail", needsHuman: false },
+    { name: "lint", state: "SUCCESS", bucket: "pass" },
+  ];
+  const body = renderNativeReview(parse(fixture()), sha256Hex("sealed evidence"), marker, checks);
+  expect(body).toContain(
+    "CI summary (excluding needs-human checks): 1 passing, 1 failing, 0 pending/cancelled/skipped.",
+  );
+  expect(body).toContain("Failing checks: `unit`.");
+  expect(body).toContain("Needs-human checks: 0 passing, 1 failing, 1 pending/cancelled/skipped.");
+  expect(body).toContain("Failing needs-human checks: `approval`.");
+});
+
+test("native rendering labels omitted needs-human failures and counts other buckets", () => {
+  const checks = [
+    ...["one", "two", "three", "four", "five"].map((name) => ({
+      name,
+      state: "FAILURE",
+      bucket: "fail",
+      needsHuman: true,
+    })),
+    { name: "passed", state: "SUCCESS", bucket: "pass", needsHuman: true },
+    { name: "skipped", state: "SKIPPED", bucket: "skipping", needsHuman: true },
+  ];
+  const body = renderNativeReview(parse(fixture()), sha256Hex("sealed evidence"), marker, checks);
+  expect(body).toContain("Needs-human checks: 1 passing, 5 failing, 1 pending/cancelled/skipped.");
+  expect(body).toContain("Failing needs-human checks: `one`, `two`, `three` (and 2 more).");
+  expect(body).not.toContain("`four`");
+});
+
 test("rejects oversized output rather than accepting a truncated JSON suffix", () => {
   expect(() => parseNativeReviewAnalysis(`${" ".repeat(65_537)}${JSON.stringify(fixture())}`, head, base)).toThrow(
     "byte budget",

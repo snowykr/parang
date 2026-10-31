@@ -205,6 +205,7 @@ export function renderNativeReview(
   evidenceDigest: string,
   marker: string,
   ciChecks: FormalReviewRenderInput["ciChecks"],
+  ciSnapshotAtReviewStart = false,
 ): string {
   return renderFormalReview({
     verdict: analysis.verdict,
@@ -220,6 +221,7 @@ export function renderNativeReview(
     })),
     verification: analysis.verification,
     ...(ciChecks === undefined ? {} : { ciChecks }),
+    ciSnapshotAtReviewStart,
     limitations: analysis.limitations.map((fact) => ({ limitationId: sha256Hex(fact), fact })),
     axisCoverage: Object.fromEntries(REVIEW_AXES.map((axis) => [axis, analysis.axes[axis].coverage])) as Record<
       ReviewAxis,

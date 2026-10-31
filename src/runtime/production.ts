@@ -1389,7 +1389,14 @@ async function createProductionRoleRuntime(
               analysis,
               sourceSnapshotDigest,
               publicationMarker,
-              coherent.checks.map(({ name, state, bucket, link }) => ({ name, state, bucket, link })),
+              coherent.checks.map(({ name, state, bucket, link, needsHuman }) => ({
+                name,
+                state,
+                bucket,
+                link,
+                ...(needsHuman === undefined ? {} : { needsHuman }),
+              })),
+              true,
             );
             return {
               kind: "payload" as const,
