@@ -1,4 +1,8 @@
 import { expect, test } from "bun:test";
+import { appendFileSync, cpSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { seedRepositoryPolicies } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import type { ParangConfig } from "../src/config/types.js";
@@ -44,6 +48,33 @@ test("policy identity binds analysis protocol, renderer source and enforced tool
     } as unknown as JsonValue),
   );
   expect(policyReviewConfigId(repository)).toBe(expected);
+});
+
+test("policy digest rotates when critic evidence validation source changes", () => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const copy = mkdtempSync(join(tmpdir(), "parang-policy-identity-"));
+  try {
+    cpSync(join(root, "src"), join(copy, "src"), { recursive: true });
+    symlinkSync(join(root, "node_modules"), join(copy, "node_modules"), "dir");
+    const digest = () => {
+      const result = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          'import { gjcReviewPolicyDigest } from "./src/runtime/gjc-review-session.ts"; console.log(gjcReviewPolicyDigest())',
+        ],
+        { cwd: copy },
+      );
+      expect(result.exitCode).toBe(0);
+      return result.stdout.toString().trim();
+    };
+    const original = digest();
+    expect(original).toBe(gjcReviewPolicyDigest());
+    appendFileSync(join(copy, "src/runtime/gjc-review-evidence.ts"), "\n// changed validation source\n");
+    expect(digest()).not.toBe(original);
+  } finally {
+    rmSync(copy, { recursive: true, force: true });
+  }
 });
 
 test("repository seeding keeps review identity stable across model preset changes", () => {
