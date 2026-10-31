@@ -12,7 +12,11 @@ import {
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { makeDescriptionSnapshotKey, publicationMarkerV2, type ReviewJob } from "../src/storage/repository-types.js";
-import { cleanupLiveControllerWorktrees, cleanupStaleArtifacts } from "../src/workers/cleanup.js";
+import {
+  cleanupLiveControllerWorktrees,
+  cleanupStaleArtifacts,
+  cleanupStaleWorkspaces,
+} from "../src/workers/cleanup.js";
 
 const repository = {
   id: "cleanup-repository",
@@ -864,6 +868,54 @@ test("periodic cleanup removes only evidence-reclaimable controller worktrees", 
     expect(result.workspacesRemoved).toBe(1);
     expect(await lstat(active)).toBeDefined();
     await expect(lstat(stale)).rejects.toThrow();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("workspace-only scan continues after a candidate fails and retries without bypassing refusal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-cleanup-independent-"));
+  try {
+    const failed = "acme-widget-pr1-g1";
+    const eligible = "acme-widget-pr2-g1";
+    const active = "acme-widget-pr3-g1";
+    const failedAgain = "acme-widget-pr4-g1";
+    for (const name of [failed, eligible, active, failedAgain]) {
+      await mkdir(join(root, name));
+      await mark(root, name);
+    }
+    let blocked = true;
+    const seen: string[] = [];
+    const options = {
+      workspaceRoot: root,
+      maxAgeMs: 0,
+      now: () => new Date("2100-01-01T00:00:00.000Z"),
+      reclaim: async (name: string): Promise<"removed" | "refused"> => {
+        seen.push(name);
+        if ((name === failed || name === failedAgain) && blocked) throw new Error(`reclaim unavailable: ${name}`);
+        if (name === active) return "refused";
+        await rm(join(root, name), { recursive: true });
+        return "removed";
+      },
+    };
+    const failures: { name: string; message: string; reclaimAttempted: boolean }[] = [];
+    const report = (name: string, error: unknown, reclaimAttempted: boolean) =>
+      failures.push({ name, message: String(error), reclaimAttempted });
+    await expect(cleanupStaleWorkspaces(options, report)).rejects.toThrow("stale workspace cleanup failed");
+    expect(seen.sort()).toEqual([failed, eligible, active, failedAgain].sort());
+    expect(failures).toEqual(
+      expect.arrayContaining([
+        { name: failed, message: `Error: reclaim unavailable: ${failed}`, reclaimAttempted: true },
+        { name: failedAgain, message: `Error: reclaim unavailable: ${failedAgain}`, reclaimAttempted: true },
+      ]),
+    );
+    await expect(lstat(join(root, eligible))).rejects.toThrow();
+    expect(await lstat(join(root, failed))).toBeDefined();
+    expect(await lstat(join(root, active))).toBeDefined();
+    blocked = false;
+    expect(await cleanupStaleWorkspaces(options, report)).toEqual({ workspacesRemoved: 2 });
+    await expect(lstat(join(root, failed))).rejects.toThrow();
+    expect(await lstat(join(root, active))).toBeDefined();
   } finally {
     await rm(root, { recursive: true, force: true });
   }

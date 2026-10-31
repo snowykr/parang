@@ -19,6 +19,7 @@ import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
+import { createReviewDiagnosticStore, REVIEW_DIAGNOSTIC_MAX_AGE_MS } from "../src/runtime/review-diagnostic-store.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import { type ReviewExecution, runOneReview } from "../src/workers/scheduler.js";
@@ -935,8 +936,9 @@ test.skipIf(process.getuid?.() === 0)(
     try {
       const workspaceRoot = join(f.directory, "github_pat_SyntheticCleanupSecret123456", "workspaces");
       mkdirSync(workspaceRoot, { recursive: true });
+      chmodSync(workspaceRoot, 0o700);
       const identities: { jobId: string; checkoutName: string; markerPath: string }[] = [];
-      for (const number of [7, 8]) {
+      for (const number of [7, 8, 9, 10, ...Array.from({ length: 49 }, (_, index) => 100 + index)]) {
         const job = enqueue(f.control, number);
         const claimed = f.control.claimNextReviewJob();
         if (!claimed?.claimToken || claimed.id !== job.id) throw new Error("expected running job custody owner");
@@ -966,16 +968,21 @@ test.skipIf(process.getuid?.() === 0)(
         const markerPath = join(checkoutPath, controllerWorktreeMarkerName);
         await writeFile(markerPath, marker.text);
         expect(f.control.controllerWorktrees.markMaterialized(custody)).toBeTrue();
-        // Keep the generic max-age scan out of the live-custody fixture; live cleanup is age independent.
-        const future = new Date(Date.now() + 60_000);
-        utimesSync(checkoutPath, future, future);
+        // The initial successful scan must finish before the test makes any
+        // checkout stale or prepares the failure.
+        const timestamp = new Date(Date.now() + 24 * 60 * 60_000);
+        utimesSync(checkoutPath, timestamp, timestamp);
         identities.push({ jobId: claimed.id, checkoutName, markerPath });
       }
       const failed = identities[0]!;
       const eligible = identities[1]!;
+      const failedAgain = identities[2]!;
+      const active = identities[3]!;
       const configPath = join(f.directory, "config.toml");
       const readyPath = join(f.directory, "ready");
       const drainedPath = join(f.directory, "drained");
+      const secondScanPath = join(f.directory, "second-scan");
+      const allowTicksPath = join(f.directory, "allow-ticks");
       await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
       const fixturePath = join(f.directory, "live-cleanup-diagnostic-worker.ts");
       const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
@@ -985,19 +992,30 @@ test.skipIf(process.getuid?.() === 0)(
 import { existsSync, writeFileSync } from "node:fs";
 import { runReviewWorker } from ${JSON.stringify(workerEntry)};
 const interval = globalThis.setInterval;
-// Accelerate only the existing 30-second worker cadence in this subprocess.
-globalThis.setInterval = ((callback, milliseconds, ...args) => interval(callback, milliseconds === 30_000 ? 25 : milliseconds, ...args));
+// Permit one cleanup timer tick after preparation, then hold later ticks so the
+// first live page cannot reclaim the independent candidate on a subsequent pass.
+let ranCleanupTick = false;
+globalThis.setInterval = ((callback, milliseconds, ...args) => milliseconds !== 30_000
+  ? interval(callback, milliseconds, ...args)
+  : interval(() => {
+      if (!existsSync(process.env.DRAINED) || (ranCleanupTick && !existsSync(process.env.ALLOW_TICKS))) return;
+      ranCleanupTick = true;
+      callback(...args);
+    }, 25));
+const now = Date.now;
+// Make the next hourly stale scan due only after the persistent live failure is prepared.
+Date.now = () => now() + (existsSync(process.env.SECOND_SCAN) ? 4 : existsSync(process.env.DRAINED) ? 2 : 0) * 60 * 60_000;
 const running = runReviewWorker(process.env.CONFIG, {
   maxConcurrentReviews: 0,
+  leaseReconciliationIntervalMs: 60_000,
   executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
-  isWorktreeReclaimable: () => existsSync(process.env.DRAINED),
+  isWorktreeReclaimable: (name) => existsSync(process.env.DRAINED) && ["acme-widget-pr7-g1", "acme-widget-pr8-g1", "acme-widget-pr9-g1", "acme-widget-pr10-g1"].includes(name),
   diagnose: () => { throw new Error("runtime cleanup diagnostic sink failed"); },
 });
 for (let attempt = 0; attempt < 200; attempt += 1) {
   try {
-    if ((await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics")).ok) {
-      // Let startup reconciliation finish while both materialized jobs are still RUNNING.
-      await Bun.sleep(100);
+    const response = await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics");
+    if (response.ok && (await response.text()).includes('parang_cleanup_total{outcome="success"} 1')) {
       writeFileSync(process.env.READY, "ready");
       break;
     }
@@ -1016,6 +1034,8 @@ await running;
           CONFIG: configPath,
           READY: readyPath,
           DRAINED: drainedPath,
+          SECOND_SCAN: secondScanPath,
+          ALLOW_TICKS: allowTicksPath,
           PARANG_DATABASE_PATH: f.path,
           PARANG_WORKSPACE_ROOT: workspaceRoot,
           PARANG_WORKER_METRICS_PORT: String(port),
@@ -1040,11 +1060,41 @@ await running;
       };
       const stdoutDone = collect(child.stdout, (text) => (stdout += text));
       const stderrDone = collect(child.stderr, (text) => (stderr += text));
+      const waitForCleanup = async (check: () => boolean): Promise<void> => {
+        for (let attempt = 0; attempt < 1000; attempt += 1) {
+          if (check()) return;
+          await Bun.sleep(5);
+        }
+        throw new Error(`cleanup condition timed out: ${stderr.slice(-4000)}`);
+      };
       await until(() => existsSync(readyPath));
 
+      const pending = createReviewDiagnosticStore({
+        workspaceRoot,
+        checkoutName: "acme-widget-pr99-claim",
+        jobId: "pending-job",
+        attemptId: "pending-attempt",
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+        environment: {},
+      });
+      const old = new Date(Date.now() - REVIEW_DIAGNOSTIC_MAX_AGE_MS - 60_000);
+      utimesSync(pending.executionPath, old, old);
+      const stale = new Date(Date.now() - 60_000);
+      utimesSync(join(workspaceRoot, eligible.checkoutName), stale, stale);
+      utimesSync(join(workspaceRoot, active.checkoutName), stale, stale);
       chmodSync(failed.markerPath, 0);
+      chmodSync(failedAgain.markerPath, 0);
       expect(f.control.cancelReviewJobById(failed.jobId, "live_eacces_fixture")).toBe("cancelled");
       expect(f.control.cancelReviewJobById(eligible.jobId, "live_eacces_fixture")).toBe("cancelled");
+      expect(f.control.cancelReviewJobById(failedAgain.jobId, "live_eacces_fixture")).toBe("cancelled");
+      for (const filler of identities.slice(4))
+        expect(f.control.cancelReviewJobById(filler.jobId, "live_eacces_fixture")).toBe("cancelled");
+      const firstPage = f.control.controllerWorktrees.listLiveCleanup(workspaceRoot, "", 50);
+      expect(firstPage).toHaveLength(50);
+      expect(firstPage.map((candidate) => candidate.checkoutName)).toContain(failed.checkoutName);
+      expect(firstPage.map((candidate) => candidate.checkoutName)).not.toContain(eligible.checkoutName);
+      mkdirSync(join(workspaceRoot, "unknown-stale-scan-probe"));
       // Keep both candidates terminal until the parent has prepared the failing marker.
       await writeFile(drainedPath, "reclaimable");
 
@@ -1062,8 +1112,14 @@ await running;
             const fields = entry.fields as Record<string, unknown> | undefined;
             return entry.message === "controller worktree cleanup deferred" && fields?.name === "LiveCleanupError";
           });
-      await until(() => readLiveDiagnostics().length > 0);
-      await until(() => {
+      await waitForCleanup(() => readLiveDiagnostics().length > 0);
+      await waitForCleanup(() => stderr.includes("skipping unknown workspace child"));
+      expect(existsSync(pending.executionPath)).toBeTrue();
+      expect(JSON.parse(readFileSync(pending.path, "utf8")).outcome).toBe("running");
+      await waitForCleanup(() => stderr.includes("live controller worktree cleanup failed"));
+      const failedMetrics = await (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+      expect(failedMetrics).toMatch(/parang_cleanup_total\{outcome="failure"\} [1-9]/);
+      await waitForCleanup(() => {
         const state = (checkoutName: string): string | undefined =>
           f.controlDb.sqlite
             .query<{ state: string }, [string, string]>(
@@ -1077,6 +1133,50 @@ await running;
           !existsSync(join(workspaceRoot, eligible.checkoutName))
         );
       });
+      // No second live timer pass has been allowed: only the workspace fallback
+      // can have reclaimed the candidate beyond the first live page.
+      expect(existsSync(allowTicksPath)).toBeFalse();
+      expect(existsSync(join(workspaceRoot, active.checkoutName))).toBeTrue();
+      expect(
+        f.controlDb.sqlite
+          .query<{ state: string }, [string, string]>(
+            "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+          )
+          .get(workspaceRoot, active.checkoutName),
+      ).toEqual({ state: "MATERIALIZED" });
+      await writeFile(allowTicksPath, "allow");
+      // The same unreadable marker can also fail the workspace scan; it must
+      // be reported separately without pruning the unrelated pending producer.
+      const oldCheckout = new Date(Date.now() - 60_000);
+      utimesSync(join(workspaceRoot, failed.checkoutName), oldCheckout, oldCheckout);
+      await writeFile(secondScanPath, "due");
+      await waitForCleanup(() => stderr.includes("stale workspace cleanup failed"));
+      const staleReport = stderr
+        .split("\n")
+        .flatMap((line) => {
+          try {
+            return [JSON.parse(line) as Record<string, unknown>];
+          } catch {
+            return [];
+          }
+        })
+        .find((entry) => (entry.fields as Record<string, unknown> | undefined)?.name === "StaleWorkspaceCleanupError");
+      expect(staleReport).toMatchObject({
+        fields: {
+          checkoutName: failed.checkoutName,
+          phase: "discovery",
+          cause: { name: "Error", code: "EACCES", syscall: "open" },
+        },
+      });
+      expect(JSON.stringify(staleReport)).not.toContain("github_pat_SyntheticCleanupSecret123456");
+      expect(existsSync(pending.executionPath)).toBeTrue();
+      expect(JSON.parse(readFileSync(pending.path, "utf8")).outcome).toBe("running");
+      // Once the real EACCES is resolved, the independently due full pass must
+      // still run even though the workspace-only pass already succeeded.
+      chmodSync(failed.markerPath, 0o644);
+      chmodSync(failedAgain.markerPath, 0o644);
+      await waitForCleanup(() => !existsSync(pending.executionPath));
+      expect(JSON.parse(readFileSync(pending.path, "utf8")).outcome).toBe("expired");
       child.kill("SIGTERM");
       expect(await barrier(child.exited, 10_000)).toBe(0);
       await Promise.all([stdoutDone, stderrDone]);
@@ -1089,10 +1189,10 @@ await running;
           component: "cleanup",
           name: "LiveCleanupError",
           message: "controller worktree live cleanup deferred",
-          checkoutName: failed.checkoutName,
           trigger: "terminal",
           cause: { name: "Error", code: "EACCES", syscall: "open" },
         });
+        expect([failed.checkoutName, failedAgain.checkoutName]).toContain(String(fields.checkoutName));
         const cause = fields.cause as { name: string; message: string; code: string; syscall: string };
         expect(cause.message.startsWith("EACCES: permission denied, open '")).toBeTrue();
         expect(cause.message).toContain("EACCES");
@@ -1109,7 +1209,7 @@ await running;
             "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
           )
           .get(workspaceRoot, failed.checkoutName),
-      ).toEqual({ state: "REAPING" });
+      ).toEqual({ state: "RECLAIMED" });
       expect(
         f.controlDb.sqlite
           .query<{ state: string }, [string, string]>(
@@ -1125,7 +1225,7 @@ await running;
       rmSync(f.directory, { recursive: true, force: true });
     }
   },
-  15_000,
+  30_000,
 );
 
 test.each(["empty", "deferred"] as const)("seven-slot %s worker pump performs only one claim lookup", async (state) => {
