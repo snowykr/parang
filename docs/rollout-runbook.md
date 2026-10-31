@@ -707,8 +707,16 @@ not disable requests for other authors.
 
 ## Exact-head review-request authority rollout
 
-Use this sequence when changing how persistent GitHub reviewer assignments are
-bound to PR heads and durable request epochs.
+**Historical example only; do not execute this sequence.** It is not qualified
+for the current split-process runtime or for a deployment using native TLS.
+Its fixed plaintext-loopback dashboard probe does not authenticate the listener
+and cannot connect to the native TLS listener. The timed wait and dashboard
+capture alone do not establish successful reconciliation or a safe rollout.
+Use a separately authorized and qualified procedure; this example does not
+authorize deployment, schema migration, or rollback.
+
+The example was written for a change to how persistent GitHub reviewer
+assignments are bound to PR heads and durable request epochs.
 
 ### Phase 0: stopped-service preflight
 
@@ -716,7 +724,7 @@ Stop the daemon before inspecting or replacing the deployed runtime. Record the
 current GitHub head and direct requested reviewers, then compare them with the
 durable request row without changing either system:
 
-```sh
+```text
 sudo systemctl stop parang.service
 gh pr view 4922 --repo Yeachan-Heo/gajae-code --json headRefOid,state,isDraft,reviewRequests
 gh pr view 4784 --repo Yeachan-Heo/gajae-code --json headRefOid,state,isDraft,reviewRequests
@@ -733,7 +741,7 @@ interval. Publication may occur if every normal exact-head gate is already
 satisfied; there is no mixed mode that admits work while globally withholding
 publication.
 
-```sh
+```text
 set -euo pipefail
 cleanup_exact_head_smoke() {
   sudo systemctl stop parang.service
@@ -772,7 +780,7 @@ publication.
 
 With the daemon stopped after that single poll, inspect the exact durable rows:
 
-```sh
+```text
 sudo -u parang /usr/bin/bun -e 'import { Database } from "bun:sqlite"; const db = new Database("/var/lib/parang/parang.sqlite", { readonly: true }); const repository = "yeachan-heo-gajae-code"; for (const sql of ["SELECT pull_request_number,head_sha,request_epoch,cleared_at FROM review_requests WHERE repository_id = $repository AND pull_request_number IN (4922,4784) ORDER BY pull_request_number", "SELECT id,pull_request_number,head_sha,request_epoch,state FROM review_jobs WHERE repository_id = $repository AND pull_request_number IN (4922,4784) ORDER BY pull_request_number,requested_at,id", "SELECT pull_request_number,head_sha,request_epoch,COUNT(*) AS duplicates FROM review_jobs WHERE repository_id = $repository AND pull_request_number IN (4922,4784) GROUP BY pull_request_number,head_sha,request_epoch HAVING COUNT(*) > 1", "SELECT id,pull_request_number,head_sha,request_epoch,evidence_epoch,state,action_key FROM review_publication_intents WHERE repository_id = $repository AND pull_request_number IN (4922,4784) ORDER BY pull_request_number,created_at,id"]) console.log(sql, db.query(sql).all({ $repository: repository })); db.close();'
 CAPTURE_PATH=${CAPTURE_PATH:-/tmp/parang-exact-head-dashboard.json}
 /usr/bin/bun -e 'const path = Bun.argv.at(-1); const status = await Bun.file(path).json(); console.log(status.cards.filter((card) => card.pullRequestNumber === 4922 || card.pullRequestNumber === 4784));' "$CAPTURE_PATH"
@@ -801,7 +809,7 @@ Continue only when both smoke targets converge and the service remains healthy.
 After a clean comparison, confirm the smoke override is absent, start normal
 polling, and verify the deployed service:
 
-```sh
+```text
 test ! -e /run/systemd/system/parang.service.d/exact-head-smoke.conf
 test ! -e /run/parang-exact-head-smoke.env
 sudo systemctl daemon-reload
@@ -828,9 +836,12 @@ downgrade; never delete migration rows or execution receipts to force acceptance
 
 Issue #47's unified native publication implementation advances the database to
 schema **86** with exact-claim native provenance guards. A schema-85 runtime cannot
-open that retained database. The schema-85 fallback qualification below applies
-only before this upgrade; after upgrading, retain the database and use a verified
-schema-86-compatible correction rather than selecting that older baseline.
+open that retained database. This version of Parang migrates the database to schema
+**92** on open; a schema-86 runtime cannot open a retained schema-92 database.
+The schema-85 fallback qualification below applies only to a retained schema-85
+database. Retain newer databases and qualify a correction compatible with the actual
+retained schema rather than selecting that older baseline. This does not authorize
+a migration or rollback.
 
 For a retained **schema 85** database, the tested schema-85 source baseline is
 `5dbf954c5e4839c0761cc170bab87dcc26da1434` (`SCHEMA_VERSION = 85`, including the
