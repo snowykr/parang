@@ -1,16 +1,19 @@
 import { expect, test } from "bun:test";
 import { createProductionRepositoryCliApi, type RepositoryCliApi } from "../src/cli/repository-api.js";
 import type { RepositoryConfig } from "../src/config/types.js";
-import type {
+import {
   ControlError,
-  ControlOperation,
-  ControlReviewFilter,
-  ControlReviewJob,
-  ControlReviewReader,
+  type ControlOperation,
+  type ControlReviewFilter,
+  type ControlReviewJob,
+  type ControlReviewReader,
 } from "../src/control/protocol.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { createControlHandler } from "../src/http/control.js";
 import type { DashboardControl, DashboardJob, DashboardStatus } from "../src/http/dashboard.js";
+import { GitHubReviewTargetError, manualGitHubReviewIntent } from "../src/ingress/github.js";
+import { StructuredLogger } from "../src/observability/logger.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { DashboardCard } from "../src/storage/repository-types.js";
@@ -208,6 +211,100 @@ test("status and manual review request return dashboard projections without clai
     service,
   );
   await expectControlError("status", { unexpected: true }, "USAGE", service);
+});
+
+test("review request reports downstream TypeError as a sanitized server failure", async () => {
+  const privateText = "private pull request text and unrecognized sensitive value";
+  const failure = new TypeError(privateText);
+  let calls = 0;
+  const { service } = fixture({
+    controls: {
+      submitReview: async () => {
+        calls += 1;
+        throw failure;
+      },
+    },
+  });
+  const token = "0123456789abcdef0123456789abcdef";
+  const logs: string[] = [];
+  const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
+  const handler = createControlHandler({
+    token,
+    service,
+    diagnose: (component, error) => logger.error("control failure", { component, error }),
+  });
+  const response = await handler(
+    new Request("http://localhost/control/v1", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ operation: "review.request", input: { url: pullRequestUrl } }),
+    }),
+  );
+  expect(calls).toBe(1);
+  expect(response.status).toBe(500);
+  expect(await response.json()).toEqual({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
+  expect(logs).toHaveLength(1);
+  expect(logs.join("\n")).not.toContain(privateText);
+});
+
+test("review request distinguishes invalid targets from downstream and configuration failures", async () => {
+  let calls = 0;
+  const failure = new TypeError("downstream failure");
+  const service = fixture({
+    controls: {
+      submitReview: async () => {
+        calls += 1;
+        throw failure;
+      },
+    },
+  }).service;
+  for (const url of ["not a URL", "http://github.com/acme/widget/pull/7", `${pullRequestUrl}?secret=value`]) {
+    await expectControlError("review.request", { url }, "USAGE", service);
+  }
+  expect(calls).toBe(0);
+  await expect(service.execute("review.request", { url: pullRequestUrl })).rejects.toThrow("Review submission failed");
+  expect(calls).toBe(1);
+
+  const unconfigured = fixture({
+    controls: {
+      submitReview: async () => {
+        manualGitHubReviewIntent(pullRequestUrl, "dashboard", []);
+        throw new Error("unexpected admission");
+      },
+    },
+  }).service;
+  await expectControlError("review.request", { url: pullRequestUrl }, "USAGE", unconfigured);
+  const unbound = fixture({
+    controls: {
+      submitReview: async () => {
+        throw new GitHubReviewTargetError("repository host no longer matches");
+      },
+    },
+  }).service;
+  await expectControlError("review.request", { url: pullRequestUrl }, "USAGE", unbound);
+
+  const invalidConfig = fixture({
+    controls: {
+      submitReview: async () => {
+        manualGitHubReviewIntent(pullRequestUrl, "dashboard", [
+          { id: repository.id, externalId: repository.externalId, githubHost: "github.com", reviewConfigId: "" },
+        ]);
+        throw new Error("unexpected admission");
+      },
+    },
+  }).service;
+  await expect(invalidConfig.execute("review.request", { url: pullRequestUrl })).rejects.toThrow(
+    "Review submission failed",
+  );
+  const unavailable = new ControlError("UNAVAILABLE", "temporarily unavailable");
+  const transient = fixture({
+    controls: {
+      submitReview: async () => {
+        throw unavailable;
+      },
+    },
+  }).service;
+  await expect(transient.execute("review.request", { url: pullRequestUrl })).rejects.toBe(unavailable);
 });
 
 test("status omits raw worker diagnostics while retaining safe completion codes", async () => {

@@ -64,6 +64,8 @@ export function durableGitHubTargets(repositories: Repositories): GitHubReposito
 
 type GitHubRepositoryTargetInput = GitHubRepositoryTargets | readonly GitHubRepositoryTarget[];
 
+export class GitHubReviewTargetError extends TypeError {}
+
 function resolveGitHubRepositoryTargets(input: GitHubRepositoryTargetInput): readonly GitHubRepositoryTarget[] {
   return typeof input === "function" ? input() : input;
 }
@@ -124,7 +126,7 @@ export function manualGitHubReviewIntent(
       candidate.externalId.toLowerCase() === externalId &&
       candidate.githubHost === parsed.host,
   );
-  if (!target) throw new TypeError("Pull request URL does not identify an enabled configured repository");
+  if (!target) throw new GitHubReviewTargetError("Pull request URL does not identify an enabled configured repository");
   const effectivePreset = presetId ?? target.reviewConfigId;
   if (!nonEmpty(effectivePreset)) throw new TypeError("Review preset is required");
   return {

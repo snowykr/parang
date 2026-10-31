@@ -6,6 +6,7 @@ import { configuredGitHubHost } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createControlHandler } from "../src/http/control.js";
+import { createDashboardHandler } from "../src/http/dashboard.js";
 import { startWebhookServer } from "../src/http/server.js";
 import { githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
@@ -87,6 +88,48 @@ test("manual request URL spelling resolves a durable job that stays queryable af
     expect(shown).toMatchObject({ ok: true, data: { id: jobId, state: "COMPLETED", cancellation: null } });
     const listed = await (await call("review.list", { state: "COMPLETED", limit: 1, offset: 0 })).json();
     expect(listed.data.map((job: { id: string }) => job.id)).toEqual([jobId]);
+  } finally {
+    database.close();
+  }
+});
+
+test("manual submission rejects a target removed before durable host revalidation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    let resolutions = 0;
+    const runtime = {
+      refreshCi: async () => undefined,
+      resolvePullRequest: async () => {
+        resolutions += 1;
+        return undefined;
+      },
+    };
+    const lifecycle = { add: () => undefined, remove: () => false, list: () => [], status: () => ({}) };
+    const ingress = {
+      ...createReviewIngress(repositories, runtime),
+      targets: () => [
+        { id: "acme/widget", externalId: "acme/widget", githubHost: "github.com", reviewConfigId: "c".repeat(64) },
+      ],
+    };
+    const controls = createDashboardControls(repositories, runtime, 3, lifecycle, ingress);
+    const url = "https://github.com/acme/widget/pull/8";
+    const service = createControlService(controls, lifecycle, createControlReviewReader(database));
+    await expect(service.execute("review.request", { url })).rejects.toMatchObject({ code: "USAGE" });
+
+    const dashboard = createDashboardHandler({ auth: { username: "operator", password: "secret" }, controls });
+    const response = await dashboard(
+      new Request("http://localhost/dashboard/api/reviews", {
+        method: "POST",
+        headers: {
+          authorization: `Basic ${Buffer.from("operator:secret").toString("base64")}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ pullRequestUrl: url }),
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(resolutions).toBe(0);
   } finally {
     database.close();
   }

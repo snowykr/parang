@@ -15,6 +15,7 @@ import {
   dispatchGitHubWebhookReview,
   durableGitHubTargets,
   type GitHubRepositoryTargets,
+  GitHubReviewTargetError,
   manualGitHubReviewIntent,
 } from "../../ingress/github.js";
 import { verifySlackEvent, verifySlackUrlChallenge } from "../../ingress/slack.js";
@@ -326,7 +327,7 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
       const selected = repositories.getEnabledRepository(intent.repositoryId);
       const requestedHost = new URL(pullRequestUrl).host;
       if (selected?.githubHost === undefined || selected.githubHost !== requestedHost)
-        throw new TypeError("Review request does not identify an enabled host-bound repository");
+        throw new GitHubReviewTargetError("Review request does not identify an enabled host-bound repository");
       const status = await ingress.reviews.dispatch(intent);
       return {
         status,
