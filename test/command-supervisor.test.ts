@@ -588,15 +588,16 @@ test("supervisor startup failure closes each parent-owned descriptor only once",
     originalClose(fd);
   });
   try {
-    expect(() =>
-      spawnSupervisedCommand({
-        argv: ["/bin/true"],
-        env: null as unknown as Record<string, string>,
-        lockFd: release.fd,
-      }),
-    ).toThrow("supervisor command env is invalid");
+    const child = spawnSupervisedCommand({
+      argv: ["/bin/true"],
+      env: null as unknown as Record<string, string>,
+      lockFd: release.fd,
+    });
+    await expect(child.exited).rejects.toThrow("supervisor command env is invalid");
     expect(closed.length).toBeGreaterThan(0);
     expect(new Set(closed).size).toBe(closed.length);
+    await child.stdout.cancel();
+    await child.stderr.cancel();
   } finally {
     close.mockRestore();
     release();
@@ -604,6 +605,171 @@ test("supervisor startup failure closes each parent-owned descriptor only once",
     await rm(f.root, { recursive: true, force: true });
   }
 });
+
+test("supervisor startup status waits asynchronously and accepts fragmented lines", async () => {
+  const f = await fixture();
+  const release = await acquireNativeFileLock(f.databasePath, 0);
+  const originalRead = fs.readSync;
+  let blocked = true;
+  let blockedReads = 0;
+  const read = spyOn(fs, "readSync").mockImplementation(((
+    fd: number,
+    buffer: NodeJS.ArrayBufferView,
+    offset: number,
+    length: number,
+    position: fs.ReadPosition | null,
+  ) => {
+    if (blocked) {
+      blockedReads++;
+      throw Object.assign(new Error("fixture status unavailable"), { code: "EAGAIN" });
+    }
+    return originalRead(fd, buffer, offset, Math.min(length, 1), position);
+  }) as typeof fs.readSync);
+  try {
+    const child = spawnSupervisedCommand({ argv: ["/bin/true"], env: process.env, lockFd: release.fd });
+    expect(blockedReads).toBeGreaterThan(0);
+    await Bun.sleep(30);
+    blocked = false;
+    expect(await child.exited).toBe(0);
+    expect(child.pid).toBeGreaterThan(0);
+    await child.stdout.cancel();
+    await child.stderr.cancel();
+  } finally {
+    read.mockRestore();
+    release();
+    f.database.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("cancelled output polling never reads a reused descriptor", async () => {
+  const f = await fixture();
+  const release = await acquireNativeFileLock(f.databasePath, 0);
+  const marker = join(f.root, "reused-descriptor");
+  await writeFile(marker, "unrelated data");
+  const originalRead = fs.readSync;
+  const outputFds = new Set<number>();
+  const read = spyOn(fs, "readSync").mockImplementation(((
+    fd: number,
+    buffer: NodeJS.ArrayBufferView,
+    offset: number,
+    length: number,
+    position: fs.ReadPosition | null,
+  ) => {
+    if (length === 64 * 1024) outputFds.add(fd);
+    return originalRead(fd, buffer, offset, length, position);
+  }) as typeof fs.readSync);
+  const replacementFds: number[] = [];
+  const child = spawnSupervisedCommand({ argv: ["/bin/sleep", "30"], env: process.env, lockFd: release.fd });
+  try {
+    await until(() => outputFds.size === 2);
+    await child.stdout.cancel();
+    await child.stderr.cancel();
+    while (!Array.from(outputFds).every((fd) => replacementFds.includes(fd)) && replacementFds.length < 32)
+      replacementFds.push(fs.openSync(marker, "r"));
+    expect(Array.from(outputFds).every((fd) => replacementFds.includes(fd))).toBe(true);
+    await Bun.sleep(80);
+    for (const fd of outputFds) {
+      const buffer = Buffer.alloc(14);
+      expect(originalRead(fd, buffer, 0, buffer.length, null)).toBe(buffer.length);
+      expect(buffer.toString()).toBe("unrelated data");
+    }
+  } finally {
+    read.mockRestore();
+    for (const fd of replacementFds) fs.closeSync(fd);
+    child.kill();
+    await child.exited.catch(() => undefined);
+    release();
+    f.database.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "deadline",
+  "abort",
+  "read-error",
+] as const)("stalled startup handles %s but retains custody until drain", async (mode) => {
+  const f = await fixture();
+  const release = await acquireNativeFileLock(f.databasePath, 0);
+  const helperPidFile = join(f.root, "stopped-helper.pid");
+  const wrapper = join(f.root, "stopped-helper.sh");
+  const sideEffect = join(f.root, "command-ran");
+  const bun = process.execPath;
+  await writeFile(
+    wrapper,
+    `#!/bin/sh\nprintf '%s' "$$" > ${JSON.stringify(helperPidFile)}\nkill -STOP "$$"\nexec ${JSON.stringify(bun)} "$@"\n`,
+    { mode: 0o700 },
+  );
+  const controller = new AbortController();
+  const originalRead = fs.readSync;
+  let injected = false;
+  const read =
+    mode === "read-error"
+      ? spyOn(fs, "readSync").mockImplementation(((
+          fd: number,
+          buffer: NodeJS.ArrayBufferView,
+          offset: number,
+          length: number,
+          position: fs.ReadPosition | null,
+        ) => {
+          if (!injected && length === 64 * 1024) {
+            injected = true;
+            throw Object.assign(new Error("fixture output read error"), { code: "EIO" });
+          }
+          return originalRead(fd, buffer, offset, length, position);
+        }) as typeof fs.readSync)
+      : undefined;
+  let helperPid: number | undefined;
+  let result: Promise<unknown> | undefined;
+  try {
+    process.execPath = wrapper;
+    try {
+      result = createSupervisedCommandRunner(release.fd)({
+        command: "/bin/sh",
+        args: ["-c", 'printf ran > "$1"; sleep 30', "fixture-command", sideEffect],
+        env: process.env,
+        ...(mode === "deadline" ? { deadlineMs: Date.now() + 150 } : { signal: controller.signal }),
+        executionCustody: { databasePath: f.databasePath, executionId: f.executionId },
+      });
+    } finally {
+      process.execPath = bun;
+    }
+    let settled = false;
+    void result.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await until(() => existsSync(helperPidFile));
+    helperPid = Number(readFileSync(helperPidFile, "utf8"));
+    await until(() => readFileSync(`/proc/${helperPid}/stat`, "utf8").split(") ")[1]?.startsWith("T") === true);
+    if (mode === "abort") controller.abort(new Error("fixture aborted"));
+    await Bun.sleep(300);
+    if (mode === "read-error") expect(injected).toBe(true);
+    expect(settled).toBe(false);
+    expect(f.custody.hasExecutionDrainProof(f.identity.workspaceRoot, f.identity.checkoutName)).toBe(false);
+    release();
+    await expect(acquireNativeFileLock(f.databasePath, 0)).rejects.toThrow("native file lock is unavailable");
+    process.kill(helperPid, "SIGCONT");
+    await expect(result).rejects.toThrow(
+      mode === "deadline" ? "Command timed out" : mode === "abort" ? "fixture aborted" : "fixture output read error",
+    );
+    expect(existsSync(sideEffect)).toBe(false);
+    expect(f.custody.hasExecutionDrainProof(f.identity.workspaceRoot, f.identity.checkoutName)).toBe(true);
+  } finally {
+    process.execPath = bun;
+    if (helperPid !== undefined && running(helperPid)) process.kill(helperPid, "SIGCONT");
+    if (result !== undefined) await result.catch(() => undefined);
+    read?.mockRestore();
+    release();
+    f.database.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+}, 15_000);
 
 test("stdin acquisition failure releases pipes allocated before openSync", async () => {
   const f = await fixture();

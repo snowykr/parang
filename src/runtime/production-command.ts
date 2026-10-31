@@ -195,6 +195,14 @@ async function runCommand(
       stdoutBytes,
       stderr: new TextDecoder().decode(stderrBytes),
     };
+  } catch (error) {
+    if (certifyPreSpawnFailure) {
+      cancelStreams();
+      signal("SIGTERM");
+      // A failed output reader is not proof that the supervisor or its children drained.
+      await exited;
+    }
+    throw error;
   } finally {
     request.signal?.removeEventListener("abort", abort);
     if (timer !== undefined) clearTimeout(timer);
