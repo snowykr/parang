@@ -103,6 +103,7 @@ function nonblockingStream(fd: number): ReadableStream<Uint8Array> {
     async pull(controller) {
       const buffer = Buffer.allocUnsafe(64 * 1024);
       for (;;) {
+        if (closed) return;
         try {
           const bytesRead = readSync(fd, buffer, 0, buffer.byteLength, null);
           if (bytesRead === 0) {
@@ -423,10 +424,11 @@ function duplicateForSpawn(fd: number): number {
   return duplicate;
 }
 
-function readSupervisorStatus(fd: number, initial: string): Promise<number> {
+function readSupervisorStatus(fd: number, onStarted: (pid: number) => void): Promise<number> {
   return (async () => {
-    let text = initial;
+    let text = "";
     let exit: number | undefined;
+    let reportedStartup = false;
     const buffer = Buffer.allocUnsafe(256);
     for (;;) {
       for (;;) {
@@ -434,6 +436,19 @@ function readSupervisorStatus(fd: number, initial: string): Promise<number> {
         if (newline < 0) break;
         const line = text.slice(0, newline);
         text = text.slice(newline + 1);
+        if (!reportedStartup) {
+          const started = /^started:(\d+)$/.exec(line);
+          const launchFailure = /^launch-failed:(126|127)$/.exec(line);
+          if (started !== null) onStarted(Number(started[1]));
+          else if (launchFailure === null && line !== "cancelled-before-start") {
+            const startupError = /^(?:undrained|launch-error):(.*)$/.exec(line);
+            throw new UndrainedCommandError(
+              startupError?.[1] || "Supervisor failed before reporting its command process",
+            );
+          }
+          reportedStartup = true;
+          continue;
+        }
         const exitMatch = /^exit:(-?\d+)$/.exec(line);
         if (exitMatch !== null) {
           exit = Number(exitMatch[1]);
@@ -605,15 +620,6 @@ function spawnSupervisedCommandInternal(
     closeOwned(statusPipe[1]!);
     closeOwned(stdinFd);
     closeOwned(configFd);
-    const initialBuffer = Buffer.allocUnsafe(256);
-    const initialBytes = readSync(statusPipe[0]!, initialBuffer, 0, initialBuffer.byteLength, null);
-    const initialStatus = initialBuffer.toString("utf8", 0, initialBytes);
-    const started = /^started:(\d+)\n/.exec(initialStatus);
-    const launchFailure = /^launch-failed:(126|127)\n/.exec(initialStatus);
-    const startupError = /^(?:undrained|launch-error):(.*)\n/.exec(initialStatus);
-    if (started === null && launchFailure === null) {
-      throw new UndrainedCommandError(startupError?.[1] || "Supervisor failed before reporting its command process");
-    }
     if (libc.fcntl(statusPipe[0]!, F_SETFL, O_NONBLOCK) !== 0) {
       throw new UndrainedCommandError("Supervisor status pipe could not be monitored");
     }
@@ -629,7 +635,13 @@ function spawnSupervisedCommandInternal(
     owned.delete(statusPipe[0]!);
     const stdout = nonblockingStream(stdoutPipe[0]!);
     const stderr = nonblockingStream(stderrPipe[0]!);
-    const exited = Promise.all([readSupervisorStatus(statusPipe[0]!, initialStatus), helperExited])
+    let commandPid = 0;
+    const exited = Promise.all([
+      readSupervisorStatus(statusPipe[0]!, (pid) => {
+        commandPid = pid;
+      }),
+      helperExited,
+    ])
       .then(([exitCode, helperStatus]) => {
         if (helperStatus !== 0) throw new UndrainedCommandError();
         return exitCode;
@@ -640,7 +652,9 @@ function spawnSupervisedCommandInternal(
       })
       .finally(closeControl);
     return {
-      pid: started === null ? 0 : Number(started[1]),
+      get pid() {
+        return commandPid;
+      },
       stdout,
       stderr,
       exited,

@@ -447,6 +447,19 @@ async function runSupervisor(): Promise<void> {
     if (libc.fcntl(LOCK_FD, 2, 1) !== 0) throw new Error("supervisor could not seal the lock descriptor");
     setNonblocking(CONTROL_FD);
     const config = readConfig();
+    // Cancellation can still race with spawn after this check; drain remains mandatory.
+    if (controlClosed()) {
+      if (!confirmNoChildren()) throw new Error("supervisor could not confirm cancellation before launch");
+      writeStatus("cancelled-before-start");
+      writeStatus("exit:-1");
+      if (config.executionCustody !== undefined) persistDrained(config.executionCustody);
+      writeStatus("drained");
+      closeSync(CONTROL_FD);
+      closeSync(CONFIG_FD);
+      closeSync(STDIN_FD);
+      closeSync(STATUS_FD);
+      process.exit(0);
+    }
     let command: ReturnType<typeof spawnCommand>;
     try {
       command = spawnCommand(config);
