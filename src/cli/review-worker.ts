@@ -10,7 +10,7 @@ import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
 import { createSupervisedCommandRunner } from "../runtime/production-command.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
-import { cleanupLiveControllerWorktrees, cleanupStaleArtifacts } from "../workers/cleanup.js";
+import { cleanupLiveControllerWorktrees, cleanupStaleArtifacts, cleanupStaleWorkspaces } from "../workers/cleanup.js";
 import {
   nonNegativeIntegerFromEnvironment,
   portFromEnvironment,
@@ -335,16 +335,41 @@ function startCleanupWorker(
   let stopped = false;
   let inFlight: Promise<void> | undefined;
   let lastStaleScanAt = Number.NEGATIVE_INFINITY;
+  let lastWorkspaceScanAt = Number.NEGATIVE_INFINITY;
   const schedule = (): void => {
     if (stopped || inFlight !== undefined) return;
     inFlight = (async () => {
       try {
         await ready;
         if (!stopped) {
-          await cleanupLive();
+          try {
+            await cleanupLive();
+          } catch (error) {
+            // Do not widen the existing age-only diagnostic retention authority.
+            if (Date.now() - lastWorkspaceScanAt >= 60 * 60 * 1_000) {
+              try {
+                await cleanupStaleWorkspaces(options, (name, cause, reclaimAttempted) => {
+                  // The reclaim callback already counts its own failures.
+                  if (!reclaimAttempted) metrics.worktreeReclaim("failed");
+                  diagnose("cleanup", {
+                    name: "StaleWorkspaceCleanupError",
+                    message: "controller worktree stale cleanup deferred",
+                    checkoutName: name.slice(0, 200),
+                    phase: reclaimAttempted ? "reclaim" : "discovery",
+                    cause: cleanupErrorDetails(cause),
+                  });
+                });
+                lastWorkspaceScanAt = Date.now();
+              } catch (scanError) {
+                diagnose("cleanup", scanError);
+              }
+            }
+            throw error;
+          }
           if (Date.now() - lastStaleScanAt >= 60 * 60 * 1_000) {
             await cleanupStaleArtifacts(options);
             lastStaleScanAt = Date.now();
+            lastWorkspaceScanAt = lastStaleScanAt;
           }
           metrics.cleanup("success");
         }

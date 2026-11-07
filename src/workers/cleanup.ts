@@ -46,6 +46,7 @@ async function removeStaleChildren(
   root: string,
   cutoff: number,
   options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose">,
+  onFailure?: (name: string, error: unknown, reclaimAttempted: boolean) => void,
 ): Promise<number> {
   const rootMetadata = await lstat(root).catch((error: unknown) => {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
@@ -62,51 +63,86 @@ async function removeStaleChildren(
     throw error;
   }
   let removed = 0;
+  const failures: unknown[] = [];
+  const state = { reclaimAttempted: false };
   for (const entry of entries) {
-    const isControllerName = parseControllerWorktreeName(entry.name) !== undefined;
-    const isQuarantineName = isControllerWorktreeQuarantineName(entry.name);
-    const isNativeFactsName = /^\.review-tree-facts-review-tree-[0-9a-f]{64}$/.test(entry.name);
-    // Native facts are reconciled with their durable tree by the custody worker.
-    // Generic age-based cleanup has no tree authority and must leave them alone.
-    if (isNativeFactsName) continue;
-    if (!isControllerName && !isQuarantineName) {
-      options.diagnose?.("skipping unknown workspace child");
-      continue;
+    state.reclaimAttempted = false;
+    try {
+      removed += await removeStaleChild(root, entry, cutoff, options, state);
+    } catch (error) {
+      if (!onFailure) throw error;
+      onFailure(entry.name, error, state.reclaimAttempted);
+      failures.push(error);
     }
-    const candidate = resolve(root, entry.name);
-    if (!candidate.startsWith(`${root}${sep}`)) throw new Error("Cleanup path escapes its configured root");
-    const metadata = await lstat(candidate).catch((error: unknown) => {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-      throw error;
-    });
-    if (metadata === undefined) continue;
-    if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
-      options.diagnose?.("preserving non-directory workspace child");
-      continue;
-    }
-    if (metadata.mtimeMs > cutoff) continue;
-    if (!isQuarantineName && !(await hasControllerWorktreeMarker(root, entry.name))) {
-      options.diagnose?.("preserving unmarked workspace child");
-      continue;
-    }
-    const outcome = await options.reclaim(entry.name);
-    if (outcome === "refused") {
-      options.diagnose?.("preserving active or unresolved workspace child");
-      continue;
-    }
-    if (outcome === "gone") continue;
-    removed += 1;
   }
+  if (failures.length > 0) throw new AggregateError(failures, "stale workspace cleanup failed");
   return removed;
 }
 
-/** Removes stale immediate workspace children while refusing any root-relative escape. */
-export async function cleanupStaleArtifacts(options: StaleArtifactCleanupOptions): Promise<StaleArtifactCleanupResult> {
+async function removeStaleChild(
+  root: string,
+  entry: Dirent,
+  cutoff: number,
+  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose">,
+  state: { reclaimAttempted: boolean },
+): Promise<number> {
+  const isControllerName = parseControllerWorktreeName(entry.name) !== undefined;
+  const isQuarantineName = isControllerWorktreeQuarantineName(entry.name);
+  const isNativeFactsName = /^\.review-tree-facts-review-tree-[0-9a-f]{64}$/.test(entry.name);
+  // Native facts are reconciled with their durable tree by the custody worker.
+  // Generic age-based cleanup has no tree authority and must leave them alone.
+  if (isNativeFactsName) return 0;
+  if (!isControllerName && !isQuarantineName) {
+    options.diagnose?.("skipping unknown workspace child");
+    return 0;
+  }
+  const candidate = resolve(root, entry.name);
+  if (!candidate.startsWith(`${root}${sep}`)) throw new Error("Cleanup path escapes its configured root");
+  const metadata = await lstat(candidate).catch((error: unknown) => {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (metadata === undefined) return 0;
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+    options.diagnose?.("preserving non-directory workspace child");
+    return 0;
+  }
+  if (metadata.mtimeMs > cutoff) return 0;
+  if (!isQuarantineName && !(await hasControllerWorktreeMarker(root, entry.name))) {
+    options.diagnose?.("preserving unmarked workspace child");
+    return 0;
+  }
+  state.reclaimAttempted = true;
+  const outcome = await options.reclaim(entry.name);
+  if (outcome === "refused") {
+    options.diagnose?.("preserving active or unresolved workspace child");
+    return 0;
+  }
+  if (outcome === "gone") return 0;
+  return 1;
+}
+
+function validateStaleCleanup(options: StaleArtifactCleanupOptions): { workspaceRoot: string; cutoff: number } {
   if (!Number.isFinite(options.maxAgeMs) || options.maxAgeMs < 0)
     throw new TypeError("maxAgeMs must be a finite non-negative number");
   const workspaceRoot = rootedDirectory(options.workspaceRoot, "workspaceRoot");
   const cutoff = (options.now ?? (() => new Date()))().getTime() - options.maxAgeMs;
   if (typeof options.reclaim !== "function") throw new TypeError("reclaim is required");
+  return { workspaceRoot, cutoff };
+}
+
+/** Scans workspaces using the custody-authorized reaper without global diagnostic pruning. */
+export async function cleanupStaleWorkspaces(
+  options: StaleArtifactCleanupOptions,
+  onFailure: (name: string, error: unknown, reclaimAttempted: boolean) => void,
+): Promise<StaleArtifactCleanupResult> {
+  const { workspaceRoot, cutoff } = validateStaleCleanup(options);
+  return { workspacesRemoved: await removeStaleChildren(workspaceRoot, cutoff, options, onFailure) };
+}
+
+/** Removes stale immediate workspace children while refusing any root-relative escape. */
+export async function cleanupStaleArtifacts(options: StaleArtifactCleanupOptions): Promise<StaleArtifactCleanupResult> {
+  const { workspaceRoot, cutoff } = validateStaleCleanup(options);
   pruneReviewDiagnostics(workspaceRoot, (options.now ?? (() => new Date()))().getTime());
   return { workspacesRemoved: await removeStaleChildren(workspaceRoot, cutoff, options) };
 }
