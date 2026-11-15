@@ -66,7 +66,15 @@ type GitHubRepositoryTargetInput = GitHubRepositoryTargets | readonly GitHubRepo
 
 /** Signals a review target that the caller supplied but that is malformed, unconfigured, disabled, or host-mismatched.
  * Callers classify it as a request error; every other submission failure is a server failure. */
-export class GitHubReviewTargetError extends TypeError {}
+export class GitHubReviewTargetError extends TypeError {
+  constructor(message: string) {
+    super(message);
+    this.name = "GitHubReviewTargetError";
+    // Diagnostics log this error's first stack frame as its throw site, so drop the
+    // constructor frame instead of reporting a fixed line inside this file.
+    if (typeof Error.captureStackTrace === "function") Error.captureStackTrace(this, GitHubReviewTargetError);
+  }
+}
 
 function resolveGitHubRepositoryTargets(input: GitHubRepositoryTargetInput): readonly GitHubRepositoryTarget[] {
   return typeof input === "function" ? input() : input;

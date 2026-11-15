@@ -13,10 +13,12 @@ import {
 } from "../src/github-user/types.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
 import {
+  GitHubReviewTargetError,
   githubWebhookReviewIntent,
   manualGitHubReviewIntent,
   parseGitHubPullRequestUrl,
 } from "../src/ingress/github.js";
+import { errorLocation } from "../src/observability/logger.js";
 import { resolveReviewRequestAuthority } from "../src/runtime/production.js";
 
 const HEAD_SHA = "a".repeat(40);
@@ -142,6 +144,23 @@ test("manual GitHub review targets reject malformed and untrusted managed-owner 
     expect(() => parseGitHubPullRequestUrl(url)).toThrow();
     expect(() => manualGitHubReviewIntent(url, "reviewer", targets)).toThrow();
   }
+});
+
+test("GitHubReviewTargetError keeps its typed identity and reports the caller frame", () => {
+  let error: unknown;
+  try {
+    parseGitHubPullRequestUrl("https://github.com/acme/widget/pull/7?token=secret");
+  } catch (thrown) {
+    error = thrown;
+  }
+  expect(error).toBeInstanceOf(GitHubReviewTargetError);
+  expect(error).toBeInstanceOf(TypeError);
+  expect((error as Error).name).toBe("GitHubReviewTargetError");
+  const location = errorLocation(error);
+  // The synthesized constructor frame is dropped, so the diagnostic names the rejecting caller.
+  expect(location).not.toContain("new GitHubReviewTargetError");
+  expect(location).toMatch(/src\/ingress\/github\.ts:\d+:\d+\)$/);
+  expect(location).not.toContain("secret");
 });
 
 test("GitHub account IDs retain adjacent unsafe integers without changing review IDs", async () => {

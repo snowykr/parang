@@ -54,10 +54,18 @@ export class StructuredLogger {
   }
 }
 
-/** Returns the throw site of an error without exposing its message, which may carry credentials or payload text. */
+/** Returns the throw site of an error without exposing its message, which may carry credentials or payload text.
+ * The message is embedded verbatim in the stack header, so the header is stripped before any frame is read;
+ * a message containing newlines and frame-like text can never be mistaken for the throw site. */
 export function errorLocation(error: unknown): string | undefined {
   if (!(error instanceof Error) || typeof error.stack !== "string") return undefined;
-  const frame = error.stack.split("\n").find((line) => /^\s+at\s/.test(line));
+  const message = typeof error.message === "string" ? error.message : "";
+  const header = message.length === 0 ? error.name : `${error.name}: ${message}`;
+  if (!error.stack.startsWith(header)) return undefined;
+  const frame = error.stack
+    .slice(header.length)
+    .split("\n")
+    .find((line) => /^\s+at\s+\S.*:\d+:\d+\)?$/.test(line));
   return frame?.trim().replace(/^at\s+/, "");
 }
 

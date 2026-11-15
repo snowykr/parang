@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   ControlError,
   type ControlErrorCode,
@@ -132,17 +132,25 @@ function failureDiagnostic(
   options: ControlHandlerOptions,
   operation: string,
   error: unknown,
-): { readonly message: string; readonly diagnosticId: string } {
+): { readonly message: string; readonly diagnosticId: string; readonly errorName: string | undefined } {
   const message =
     error instanceof Error ? error.message : typeof error === "string" ? error : "Unexpected control failure";
   const redacted = redactControlText(`${operation} failed: ${message}${causeIdentity(error)}`, options.token);
-  const diagnosticId = createHash("sha256").update(redacted).digest("hex");
-  return { message: `${redacted} [diagnostic ${diagnosticId}]`, diagnosticId };
+  // A hash of the redacted message would confirm message content and repeat per
+  // failure class, so a random per-request id is the only useful correlation key.
+  const diagnosticId = randomUUID();
+  return {
+    message: `${redacted} [diagnostic ${diagnosticId}]`,
+    diagnosticId,
+    errorName: error instanceof Error ? redactControlText(error.name, options.token) : undefined,
+  };
 }
 
-function diagnose(options: ControlHandlerOptions, message: string): void {
+function diagnose(options: ControlHandlerOptions, message: string, name: string | undefined): void {
   try {
-    options.diagnose?.("control-service", new Error(message));
+    const error = new Error(message);
+    if (name !== undefined) error.name = name;
+    options.diagnose?.("control-service", error);
   } catch {
     // Diagnostics must not alter the control response.
   }
@@ -238,7 +246,7 @@ export function createControlHandler(options: ControlHandlerOptions): (request: 
         }
       }
       const diagnostic = failureDiagnostic(options, operation, error);
-      diagnose(options, diagnostic.message);
+      diagnose(options, diagnostic.message, diagnostic.errorName);
       return errorResponse(500, "FAILED", "Control operation failed", diagnostic.diagnosticId);
     }
   };

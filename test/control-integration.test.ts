@@ -136,7 +136,7 @@ test("manual submission rejects a target removed before durable host revalidatio
   }
 });
 
-test("control and dashboard classify the same downstream submission failure consistently", async () => {
+test("control and dashboard both treat an opaque downstream submission failure as a server failure", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -179,10 +179,12 @@ test("control and dashboard classify the same downstream submission failure cons
         body: JSON.stringify({ operation: "review.request", input: { url } }),
       }),
     );
+    // The control API has exactly one server-failure status: 500 FAILED. It is not a
+    // request error, so it cannot be confused with the 400 USAGE mapping.
     expect(controlResponse.status).toBe(500);
     const controlBody = (await controlResponse.json()) as { error: { diagnosticId?: string } };
     const controlDiagnosticId = controlBody.error.diagnosticId ?? "";
-    expect(controlDiagnosticId).toMatch(/^[0-9a-f]{64}$/);
+    expect(controlDiagnosticId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(logs).toHaveLength(1);
     const logged = logs.join("\n");
     expect(logged).toContain(controlDiagnosticId);
@@ -200,9 +202,14 @@ test("control and dashboard classify the same downstream submission failure cons
         body: JSON.stringify({ pullRequestUrl }),
       });
     const downstream = await dashboard(submit(url));
+    // The dashboard reports the same server-class failure as 502 Bad Gateway because the
+    // failure comes from upstream validation; the shared taxonomy is "not the caller's fault",
+    // not an identical status code.
     expect(downstream.status).toBe(502);
     const downstreamBody = (await downstream.json()) as { error: string; diagnosticId?: string };
-    expect(downstreamBody.diagnosticId).toMatch(/^[0-9a-f]{64}$/);
+    expect(downstreamBody.diagnosticId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
     expect(JSON.stringify(downstreamBody)).not.toContain(privateText);
 
     const malformed = await dashboard(submit("not a pull request url"));

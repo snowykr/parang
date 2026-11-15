@@ -94,7 +94,11 @@ export function createControlClient(options: ControlClientOptions = {}): Control
         }
 
         if (!statusesByErrorCode[envelope.error.code].includes(response.status)) throw inconsistentResponse();
-        throw new ControlError(envelope.error.code, redactToken(envelope.error.message, token));
+        throw new ControlError(
+          envelope.error.code,
+          redactToken(envelope.error.message, token),
+          envelope.error.diagnosticId,
+        );
       } finally {
         await client?.destroy();
       }
@@ -213,8 +217,12 @@ function parseEnvelope(value: string): ControlResponse {
   }
 
   if (!hasExactlyKeys(parsed, ["ok", "error"]) || !isRecord(parsed.error)) throw invalidEnvelope();
-  if (!hasExactlyKeys(parsed.error, ["code", "message"])) throw invalidEnvelope();
-  if (!isControlErrorCode(parsed.error.code) || typeof parsed.error.message !== "string") throw invalidEnvelope();
+  const { code, message, diagnosticId } = parsed.error;
+  // diagnosticId is optional and additive: the daemon adds it to failures it can correlate with a log line.
+  const errorKeys = diagnosticId === undefined ? ["code", "message"] : ["code", "message", "diagnosticId"];
+  if (!hasExactlyKeys(parsed.error, errorKeys)) throw invalidEnvelope();
+  if (!isControlErrorCode(code) || typeof message !== "string") throw invalidEnvelope();
+  if (diagnosticId !== undefined && typeof diagnosticId !== "string") throw invalidEnvelope();
   return parsed as ControlResponse;
 }
 

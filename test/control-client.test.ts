@@ -126,6 +126,38 @@ test("control client rejects malformed envelopes, unknown error codes, and HTTP 
     const client = createControlClient({ endpoint, token, fetch: async () => response });
     expect(await rejectedError(client.execute("status", {}))).toMatchObject({ code: "FAILED" });
   }
+  for (const error of [
+    { code: "FAILED", message: "bad", diagnosticId: 7 },
+    { code: "FAILED", message: "bad", diagnosticId: "x", extra: true },
+    { code: "FAILED", message: "bad", diagnostic: "x" },
+  ]) {
+    const client = createControlClient({
+      endpoint,
+      token,
+      fetch: async () => new Response(JSON.stringify({ ok: false, error }), { status: 500 }),
+    });
+    const rejected = await rejectedError(client.execute("status", {}));
+    expect(rejected.code).toBe("FAILED");
+    expect(rejected.message).toContain("invalid response");
+  }
+});
+
+test("control client preserves the daemon diagnostic id on a server failure", async () => {
+  const diagnosticId = "3f9a2c1e-0d4b-4a6f-9a1e-2b3c4d5e6f70";
+  const client = createControlClient({
+    endpoint,
+    token,
+    fetch: async () =>
+      new Response(JSON.stringify({ ok: false, error: { code: "FAILED", message: `failed ${token}`, diagnosticId } }), {
+        status: 500,
+      }),
+  });
+
+  const error = await rejectedError(client.execute("review.request", { url: "https://github.com/acme/widget/pull/4" }));
+  expect(error.code).toBe("FAILED");
+  expect(error.diagnosticId).toBe(diagnosticId);
+  expect(error.message).not.toContain(token);
+  expect(error.message).toContain("[REDACTED]");
 });
 
 test("control client accepts the service's extended error statuses and redacts token values", async () => {

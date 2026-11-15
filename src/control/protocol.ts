@@ -23,12 +23,16 @@ export type ControlOperation = (typeof controlOperations)[number];
 
 export type ControlErrorCode = "USAGE" | "NOT_FOUND" | "CONFLICT" | "UNAUTHORIZED" | "UNAVAILABLE" | "FAILED";
 export class ControlError extends Error {
+  /** Preserves the daemon's per-request diagnostic id so callers can correlate a failure with its log line. */
+  readonly diagnosticId?: string;
   constructor(
     readonly code: ControlErrorCode,
     message: string,
+    diagnosticId?: string,
   ) {
     super(message);
     this.name = "ControlError";
+    if (diagnosticId !== undefined) this.diagnosticId = diagnosticId;
   }
 }
 export type ControlResponse =

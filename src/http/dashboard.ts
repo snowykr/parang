@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { RepositoryPolicyPatch } from "../control/protocol.js";
@@ -193,7 +193,9 @@ function reviewSubmissionFailure(error: unknown): Response {
         : invalidTarget
           ? "invalid_review_request"
           : "github_unavailable";
-  const diagnosticId = createHash("sha256").update(`${code}\n${message}`).digest("hex");
+  // Per-request correlation id: a hash of the withheld message would confirm message content
+  // and repeat per failure class, so it could never locate one request in the log.
+  const diagnosticId = randomUUID();
   const location = errorLocation(error);
   // The logger redacts known token formats, not arbitrary upstream payloads.
   // Record only classified metadata, an exception fingerprint, and the throw site,
@@ -483,7 +485,7 @@ const message=$('message');
 const priorityLabels=new Map([['100','P0'],['50','P1'],['0','P2'],['-50','P3']]);
 function relabelPriorityOptions(root){root.querySelectorAll('select.select option').forEach(option=>{const label=priorityLabels.get(option.value);if(label&&option.textContent!==label)option.textContent=label})}
 function say(node,text,error=false){node.textContent=text;node.classList.toggle('error',error)}
-async function call(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options});let body=null;try{body=await response.json()}catch{}if(!response.ok)throw new Error(body&&body.error||'Request failed ('+response.status+')');return body}
+async function call(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options});let body=null;try{body=await response.json()}catch{}if(!response.ok){const message=body&&typeof body.error==='string'?body.error:'Request failed ('+response.status+')';throw new Error(body&&typeof body.diagnosticId==='string'?message+' [diagnostic '+body.diagnosticId+']':message)}return body}
 function jsonOptions(body){return {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}}
 function busyElement(target){return target&&target.matches('input,select,textarea,[contenteditable=true]')}
 function enterBusy(event){if(busyElement(event.target))state.busy++}

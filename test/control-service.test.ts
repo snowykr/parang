@@ -19,6 +19,15 @@ import { Repositories } from "../src/storage/repositories.js";
 import type { DashboardCard } from "../src/storage/repository-types.js";
 
 const pullRequestUrl = "https://github.com/acme/widget/pull/7";
+const diagnosticIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** Reads the correlation id the handler appends to its diagnostic line. */
+function diagnosticIdFrom(log: string): string {
+  const match = /\[diagnostic ([0-9a-f-]{36})\]/.exec(log);
+  if (match?.[1] === undefined) throw new Error("diagnostic log carries no id");
+  expect(match[1]).toMatch(diagnosticIdPattern);
+  return match[1];
+}
 const repository: RepositoryConfig = {
   id: "acme/widget",
   provider: "github",
@@ -246,12 +255,12 @@ test("review request reports downstream TypeError as a sanitized server failure"
     ok: false;
     error: { code: string; message: string; diagnosticId?: string };
   };
-  expect(body).toMatchObject({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
-  const diagnosticId = body.error.diagnosticId ?? "";
-  expect(diagnosticId).toMatch(/^[0-9a-f]{64}$/);
   expect(logs).toHaveLength(1);
   const logged = logs.join("\n");
   expect(logged).not.toContain(privateText);
+  const diagnosticId = diagnosticIdFrom(logged);
+  // Exact shape pin: only the generic failure and its correlation id reach the caller.
+  expect(body).toEqual({ ok: false, error: { code: "FAILED", message: "Control operation failed", diagnosticId } });
   // The client-facing id must appear on the server log line together with the cause identity.
   expect(logged).toContain(diagnosticId);
   expect(logged).toContain("caused by TypeError at ");

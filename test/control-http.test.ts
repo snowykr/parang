@@ -3,10 +3,19 @@ import { ControlError, type ControlOperation, type ControlService, controlPath }
 import { createControlService } from "../src/control/service.js";
 import { createControlHandler } from "../src/http/control.js";
 import { startWebhookServer } from "../src/http/server.js";
-import { StructuredLogger } from "../src/observability/logger.js";
+import { errorLocation, StructuredLogger } from "../src/observability/logger.js";
 
 const token = "0123456789abcdef0123456789abcdef";
 const endpoint = `http://localhost${controlPath}`;
+const diagnosticIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** Reads the correlation id from the diagnostic line handed to the diagnose sink. */
+function diagnosticIdOf(error: unknown): string {
+  const match = /\[diagnostic ([0-9a-f-]{36})\]$/.exec((error as Error).message);
+  if (match?.[1] === undefined) throw new Error("diagnostic message carries no id");
+  expect(match[1]).toMatch(diagnosticIdPattern);
+  return match[1];
+}
 
 function service(
   execute: ControlService["execute"] = async (operation, input) => ({ operation, input }),
@@ -156,14 +165,13 @@ test("control API maps service errors and hides unexpected failures", async () =
   });
   const response = await unexpected(request(envelope()));
   expect(response.status).toBe(500);
-  const body = (await response.json()) as {
-    ok: false;
-    error: { code: string; message: string; diagnosticId?: string };
-  };
-  expect(body).toMatchObject({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
-  expect(body.error.diagnosticId).toMatch(/^[0-9a-f]{64}$/);
   expect(diagnostic).toHaveLength(1);
   expect(diagnostic[0]).toBeInstanceOf(Error);
+  // Exact shape pin: no raw message, cause, or extra field may reach the caller.
+  expect(await response.json()).toEqual({
+    ok: false,
+    error: { code: "FAILED", message: "Control operation failed", diagnosticId: diagnosticIdOf(diagnostic[0]) },
+  });
 });
 
 test("control service failures are diagnosed once without exposing details or misclassifying domain errors", async () => {
@@ -202,19 +210,22 @@ test("control service failures are diagnosed once without exposing details or mi
   expect(response.status).toBe(500);
   const body = await response.text();
   expect(body).not.toContain("internal-secret-detail");
-  const parsed = JSON.parse(body) as { ok: false; error: { code: string; message: string; diagnosticId?: string } };
-  expect(parsed).toMatchObject({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
-  expect(parsed.error.diagnosticId).toMatch(/^[0-9a-f]{64}$/);
   expect(diagnostic).toHaveLength(1);
   expect(diagnostic[0]?.component).toBe("control-service");
   expect(diagnostic[0]?.error).toBeInstanceOf(Error);
+  const diagnosticId = diagnosticIdOf(diagnostic[0]?.error);
+  // Exact shape pin: the caller sees only the generic failure plus its correlation id.
+  expect(JSON.parse(body)).toEqual({
+    ok: false,
+    error: { code: "FAILED", message: "Control operation failed", diagnosticId },
+  });
   expect((diagnostic[0]?.error as Error).message).toBe(
-    `status failed: internal-secret-detail [redacted] [diagnostic ${parsed.error.diagnosticId}]`,
+    `status failed: internal-secret-detail [redacted] [diagnostic ${diagnosticId}]`,
   );
   expect(logs).toHaveLength(1);
   expect(logs[0]).not.toContain(token);
   expect(logs[0]).toContain("internal-secret-detail [redacted]");
-  expect(logs[0]).toContain(parsed.error.diagnosticId);
+  expect(logs[0]).toContain(diagnosticId);
 
   const invalid = await handler(request(envelope("status", { unexpected: true })));
   expect(invalid.status).toBe(400);
@@ -253,7 +264,8 @@ test("control diagnostics preserve redacted string failures", async () => {
   expect(diagnosticMessage).toBe(
     'status failed: database read-only [redacted]; Authorization: Basic [redacted]; token=[redacted]; Bearer [redacted]; access_token=[redacted]; "client_secret":[redacted]; password=[redacted]',
   );
-  expect(diagnosticSuffix).toMatch(/^[0-9a-f]{64}\]$/);
+  expect(diagnosticSuffix).toMatch(/^[0-9a-f-]{36}\]$/);
+  expect(diagnosticSuffix?.replace(/\]$/, "")).toMatch(diagnosticIdPattern);
   expect(logs).toHaveLength(1);
   expect(logs[0]).not.toContain(token);
   expect(logs[0]).not.toContain("c2VjcmV0");
@@ -262,6 +274,53 @@ test("control diagnostics preserve redacted string failures", async () => {
   expect(logs[0]).not.toContain("provider-private-123");
   expect(logs[0]).not.toContain("provider private 456");
   expect(logs[0]).not.toContain("horse battery");
+});
+
+test("control diagnostics preserve the redacted exception name", async () => {
+  const diagnostic: unknown[] = [];
+  const handler = createControlHandler({
+    token,
+    service: service(async () => {
+      const error = new Error(`sink failure ${token}`);
+      error.name = `Provider_Error_${token}`;
+      throw error;
+    }),
+    diagnose: (_component, error) => diagnostic.push(error),
+  });
+
+  expect((await handler(request(envelope()))).status).toBe(500);
+  expect(diagnostic).toHaveLength(1);
+  const error = diagnostic[0] as Error;
+  expect(error).toBeInstanceOf(Error);
+  expect(error.name).toBe("Provider_Error_[redacted]");
+  expect(error.message).not.toContain(token);
+});
+
+test("control diagnostics never read a throw site from message text", async () => {
+  const injected = "boom\n    at fakeFrame (file.ts:1:1) private PR text AKIAIOSFODNN7EXAMPLE";
+  const cause = new TypeError(injected);
+  const location = errorLocation(cause);
+  expect(location).toMatch(/:\d+:\d+\)?$/);
+  expect(location).not.toContain("fakeFrame");
+  expect(location).not.toContain("private PR text");
+  expect(location).not.toContain("AKIAIOSFODNN7EXAMPLE");
+
+  const logs: string[] = [];
+  const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
+  const handler = createControlHandler({
+    token,
+    service: service(async () => {
+      throw new Error("Review submission failed", { cause });
+    }),
+    diagnose: (component, error) => logger.error("control failure", { component, error }),
+  });
+
+  expect((await handler(request(envelope()))).status).toBe(500);
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).toContain("caused by TypeError at ");
+  expect(logs[0]).not.toContain("fakeFrame");
+  expect(logs[0]).not.toContain("private PR text");
+  expect(logs[0]).not.toContain("AKIAIOSFODNN7EXAMPLE");
 });
 
 test.each([
