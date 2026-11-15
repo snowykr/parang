@@ -286,7 +286,7 @@ export PARANG_CONTROL_CA_FILE="$PARANG_TLS_CERT_FILE"
 
 The TLS files are optional for a polling/dashboard-only HTTP daemon or when a trusted HTTPS proxy terminates TLS; the CLI itself never permits HTTP. An SSH tunnel must retain verified TLS inside the tunnel. This deliberately tightens #34's original trusted-loopback HTTP exception after the native review identified cross-UID port takeover.
 
-`--json` returns `{ok:true,data}` on stdout or `{ok:false,error:{code,message}}` on stderr. Exit codes: `0` success, `2` usage, `3` not found, `4` conflict, `5` connection/authentication unavailable, `1` unexpected failure. A successful RPC may still report a blocked/stale/pending domain outcome; inspect `data`. Credentials must stay in the environment, not command arguments. MCP, wait/watch, transport request deduplication, and Unix sockets are not implemented.
+`--json` returns `{ok:true,data}` on stdout or `{ok:false,error:{code,message,diagnosticId?}}` on stderr. When the daemon can log a failure it adds a random per-request `diagnosticId` that matches `[diagnostic …]` on the daemon's diagnostic log line; text mode appends the same suffix and requests without a logged failure omit the field. Exit codes: `0` success, `2` usage, `3` not found, `4` conflict, `5` connection/authentication unavailable, `1` unexpected failure. A successful RPC may still report a blocked/stale/pending domain outcome; inspect `data`. Credentials must stay in the environment, not command arguments. MCP, wait/watch, transport request deduplication, and Unix sockets are not implemented.
 
 </details>
 

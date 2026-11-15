@@ -1,7 +1,7 @@
 import type { RepositoryCliApi } from "../cli/repository-api.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { DashboardControl, DashboardStatus } from "../http/dashboard.js";
-import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
+import { GitHubReviewTargetError, parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
 import type { JobState } from "../storage/repository-types.js";
 import {
@@ -227,7 +227,11 @@ async function executeOperation(
       try {
         result = await controls.submitReview(input.url);
       } catch (error) {
-        if (error instanceof TypeError) usage("url must identify a pull request in an enabled repository");
+        if (error instanceof GitHubReviewTargetError)
+          usage("url must identify a pull request in an enabled repository");
+        // Submission errors can contain private upstream content that generic diagnostics cannot safely redact,
+        // so keep the original error as the cause and let the HTTP layer log only its identity and location.
+        if (error instanceof TypeError) throw new Error("Review submission failed", { cause: error });
         throw error;
       }
       if (result.pullRequestNumber !== target.pullRequestNumber)

@@ -566,7 +566,7 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
         if (error instanceof CliUsageError) throw error;
         const message = localErrorMessage(error, command.path);
         if (error instanceof ControlError)
-          return writeFailure(io, error.code, message, exitCodes[error.code], jsonOutput);
+          return writeFailure(io, error.code, message, exitCodes[error.code], jsonOutput, error.diagnosticId);
         if (error instanceof ConfigError) return writeFailure(io, "USAGE", message, 2, jsonOutput);
         return writeFailure(io, "FAILED", message, 1, jsonOutput);
       }
@@ -582,7 +582,7 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
   } catch (error) {
     if (error instanceof CliUsageError) return writeFailure(io, "USAGE", error.message, 2, jsonOutput);
     if (error instanceof ControlError)
-      return writeFailure(io, error.code, error.message, exitCodes[error.code], jsonOutput);
+      return writeFailure(io, error.code, error.message, exitCodes[error.code], jsonOutput, error.diagnosticId);
     if (error instanceof ConfigError) return writeFailure(io, "USAGE", error.message, 2, jsonOutput);
     return writeFailure(io, "FAILED", "Command failed", 1, jsonOutput);
   }
@@ -882,9 +882,13 @@ function writeFailure(
   message: string,
   exitCode: number,
   jsonOutput: boolean,
+  diagnosticId?: string,
 ): number {
-  if (jsonOutput) io.writeStderr(`${JSON.stringify({ ok: false, error: { code, message } })}\n`);
-  else io.writeStderr(`${code}: ${message}\n`);
+  if (jsonOutput)
+    io.writeStderr(
+      `${JSON.stringify({ ok: false, error: { code, message, ...(diagnosticId === undefined ? {} : { diagnosticId }) } })}\n`,
+    );
+  else io.writeStderr(`${code}: ${message}${diagnosticId === undefined ? "" : ` [diagnostic ${diagnosticId}]`}\n`);
   return exitCode;
 }
 async function runStorageCommand(

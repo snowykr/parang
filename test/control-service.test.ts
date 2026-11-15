@@ -1,21 +1,33 @@
 import { expect, test } from "bun:test";
 import { createProductionRepositoryCliApi, type RepositoryCliApi } from "../src/cli/repository-api.js";
 import type { RepositoryConfig } from "../src/config/types.js";
-import type {
+import {
   ControlError,
-  ControlOperation,
-  ControlReviewFilter,
-  ControlReviewJob,
-  ControlReviewReader,
+  type ControlOperation,
+  type ControlReviewFilter,
+  type ControlReviewJob,
+  type ControlReviewReader,
 } from "../src/control/protocol.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { createControlHandler } from "../src/http/control.js";
 import type { DashboardControl, DashboardJob, DashboardStatus } from "../src/http/dashboard.js";
+import { GitHubReviewTargetError, manualGitHubReviewIntent } from "../src/ingress/github.js";
+import { StructuredLogger } from "../src/observability/logger.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { DashboardCard } from "../src/storage/repository-types.js";
 
 const pullRequestUrl = "https://github.com/acme/widget/pull/7";
+const diagnosticIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** Reads the correlation id the handler appends to its diagnostic line. */
+function diagnosticIdFrom(log: string): string {
+  const match = /\[diagnostic ([0-9a-f-]{36})\]/.exec(log);
+  if (match?.[1] === undefined) throw new Error("diagnostic log carries no id");
+  expect(match[1]).toMatch(diagnosticIdPattern);
+  return match[1];
+}
 const repository: RepositoryConfig = {
   id: "acme/widget",
   provider: "github",
@@ -208,6 +220,114 @@ test("status and manual review request return dashboard projections without clai
     service,
   );
   await expectControlError("status", { unexpected: true }, "USAGE", service);
+});
+
+test("review request reports downstream TypeError as a sanitized server failure", async () => {
+  const privateText = "private pull request text and unrecognized sensitive value";
+  const failure = new TypeError(privateText);
+  let calls = 0;
+  const { service } = fixture({
+    controls: {
+      submitReview: async () => {
+        calls += 1;
+        throw failure;
+      },
+    },
+  });
+  const token = "0123456789abcdef0123456789abcdef";
+  const logs: string[] = [];
+  const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
+  const handler = createControlHandler({
+    token,
+    service,
+    diagnose: (component, error) => logger.error("control failure", { component, error }),
+  });
+  const response = await handler(
+    new Request("http://localhost/control/v1", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ operation: "review.request", input: { url: pullRequestUrl } }),
+    }),
+  );
+  expect(calls).toBe(1);
+  expect(response.status).toBe(500);
+  const body = (await response.json()) as {
+    ok: false;
+    error: { code: string; message: string; diagnosticId?: string };
+  };
+  expect(logs).toHaveLength(1);
+  const logged = logs.join("\n");
+  expect(logged).not.toContain(privateText);
+  const diagnosticId = diagnosticIdFrom(logged);
+  // Exact shape pin: only the generic failure and its correlation id reach the caller.
+  expect(body).toEqual({ ok: false, error: { code: "FAILED", message: "Control operation failed", diagnosticId } });
+  // The client-facing id must appear on the server log line together with the cause identity.
+  expect(logged).toContain(diagnosticId);
+  expect(logged).toContain("caused by TypeError at ");
+  const preserved = await service.execute("review.request", { url: pullRequestUrl }).catch((error: unknown) => error);
+  expect(preserved).toBeInstanceOf(Error);
+  expect((preserved as Error).cause).toBe(failure);
+  expect(calls).toBe(2);
+});
+
+test("review request distinguishes invalid targets from downstream and configuration failures", async () => {
+  let calls = 0;
+  const failure = new TypeError("downstream failure");
+  const service = fixture({
+    controls: {
+      submitReview: async () => {
+        calls += 1;
+        throw failure;
+      },
+    },
+  }).service;
+  for (const url of ["not a URL", "http://github.com/acme/widget/pull/7", `${pullRequestUrl}?secret=value`]) {
+    await expectControlError("review.request", { url }, "USAGE", service);
+  }
+  expect(calls).toBe(0);
+  await expect(service.execute("review.request", { url: pullRequestUrl })).rejects.toThrow("Review submission failed");
+  expect(calls).toBe(1);
+
+  const unconfigured = fixture({
+    controls: {
+      submitReview: async () => {
+        manualGitHubReviewIntent(pullRequestUrl, "dashboard", []);
+        throw new Error("unexpected admission");
+      },
+    },
+  }).service;
+  await expectControlError("review.request", { url: pullRequestUrl }, "USAGE", unconfigured);
+  const unbound = fixture({
+    controls: {
+      submitReview: async () => {
+        throw new GitHubReviewTargetError("repository host no longer matches");
+      },
+    },
+  }).service;
+  await expectControlError("review.request", { url: pullRequestUrl }, "USAGE", unbound);
+
+  const invalidConfig = fixture({
+    controls: {
+      submitReview: async () => {
+        manualGitHubReviewIntent(pullRequestUrl, "dashboard", [
+          { id: repository.id, externalId: repository.externalId, githubHost: "github.com", reviewConfigId: "" },
+        ]);
+        throw new Error("unexpected admission");
+      },
+    },
+  }).service;
+  await expect(invalidConfig.execute("review.request", { url: pullRequestUrl })).rejects.toThrow(
+    "Review submission failed",
+  );
+  const unavailable = new ControlError("UNAVAILABLE", "temporarily unavailable");
+  const transient = fixture({
+    controls: {
+      submitReview: async () => {
+        throw unavailable;
+      },
+    },
+  }).service;
+  await expect(transient.execute("review.request", { url: pullRequestUrl })).rejects.toBe(unavailable);
 });
 
 test("status omits raw worker diagnostics while retaining safe completion codes", async () => {

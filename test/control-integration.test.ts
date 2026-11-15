@@ -6,8 +6,10 @@ import { configuredGitHubHost } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createControlHandler } from "../src/http/control.js";
+import { createDashboardHandler } from "../src/http/dashboard.js";
 import { startWebhookServer } from "../src/http/server.js";
 import { githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
+import { StructuredLogger } from "../src/observability/logger.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -87,6 +89,134 @@ test("manual request URL spelling resolves a durable job that stays queryable af
     expect(shown).toMatchObject({ ok: true, data: { id: jobId, state: "COMPLETED", cancellation: null } });
     const listed = await (await call("review.list", { state: "COMPLETED", limit: 1, offset: 0 })).json();
     expect(listed.data.map((job: { id: string }) => job.id)).toEqual([jobId]);
+  } finally {
+    database.close();
+  }
+});
+
+test("manual submission rejects a target removed before durable host revalidation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    let resolutions = 0;
+    const runtime = {
+      refreshCi: async () => undefined,
+      resolvePullRequest: async () => {
+        resolutions += 1;
+        return undefined;
+      },
+    };
+    const lifecycle = { add: () => undefined, remove: () => false, list: () => [], status: () => ({}) };
+    const ingress = {
+      ...createReviewIngress(repositories, runtime),
+      targets: () => [
+        { id: "acme/widget", externalId: "acme/widget", githubHost: "github.com", reviewConfigId: "c".repeat(64) },
+      ],
+    };
+    const controls = createDashboardControls(repositories, runtime, 3, lifecycle, ingress);
+    const url = "https://github.com/acme/widget/pull/8";
+    const service = createControlService(controls, lifecycle, createControlReviewReader(database));
+    await expect(service.execute("review.request", { url })).rejects.toMatchObject({ code: "USAGE" });
+
+    const dashboard = createDashboardHandler({ auth: { username: "operator", password: "secret" }, controls });
+    const response = await dashboard(
+      new Request("http://localhost/dashboard/api/reviews", {
+        method: "POST",
+        headers: {
+          authorization: `Basic ${Buffer.from("operator:secret").toString("base64")}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ pullRequestUrl: url }),
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(resolutions).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("control and dashboard both treat an opaque downstream submission failure as a server failure", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = {
+      id: "acme/widget",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "github.com",
+      reviewConfigId: "c".repeat(64),
+    };
+    repositories.upsertRepository(repository);
+    const privateText = "private pull request text from the upstream payload";
+    const runtime = {
+      refreshCi: async () => undefined,
+      resolvePullRequest: async () => {
+        throw new TypeError(privateText);
+      },
+    };
+    const lifecycle = { add: () => undefined, remove: () => false, list: () => [repository], status: () => ({}) };
+    const ingress = createReviewIngress(repositories, runtime);
+    const controls = createDashboardControls(repositories, runtime, 3, lifecycle, ingress);
+    const url = "https://github.com/acme/widget/pull/8";
+    const service = createControlService(controls, lifecycle, createControlReviewReader(database));
+    const token = "integration-token-0123456789abcdef";
+    const logs: string[] = [];
+    const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
+    const control = createControlHandler({
+      token,
+      service,
+      diagnose: (component, error) => logger.error("control failure", { component, error }),
+    });
+    const controlResponse = await control(
+      new Request("http://localhost/control/v1", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ operation: "review.request", input: { url } }),
+      }),
+    );
+    // The control API has exactly one server-failure status: 500 FAILED. It is not a
+    // request error, so it cannot be confused with the 400 USAGE mapping.
+    expect(controlResponse.status).toBe(500);
+    const controlBody = (await controlResponse.json()) as { error: { diagnosticId?: string } };
+    const controlDiagnosticId = controlBody.error.diagnosticId ?? "";
+    expect(controlDiagnosticId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(logs).toHaveLength(1);
+    const logged = logs.join("\n");
+    expect(logged).toContain(controlDiagnosticId);
+    expect(logged).toContain("caused by TypeError at ");
+    expect(logged).not.toContain(privateText);
+
+    const dashboard = createDashboardHandler({ auth: { username: "operator", password: "secret" }, controls });
+    const submit = (pullRequestUrl: string) =>
+      new Request("http://localhost/dashboard/api/reviews", {
+        method: "POST",
+        headers: {
+          authorization: `Basic ${Buffer.from("operator:secret").toString("base64")}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ pullRequestUrl }),
+      });
+    const downstream = await dashboard(submit(url));
+    // The dashboard reports the same server-class failure as 502 Bad Gateway because the
+    // failure comes from upstream validation; the shared taxonomy is "not the caller's fault",
+    // not an identical status code.
+    expect(downstream.status).toBe(502);
+    const downstreamBody = (await downstream.json()) as { error: string; diagnosticId?: string };
+    expect(downstreamBody.diagnosticId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(JSON.stringify(downstreamBody)).not.toContain(privateText);
+
+    const malformed = await dashboard(submit("not a pull request url"));
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({
+      error: "Invalid review request. Use a pull request URL for an enabled repository.",
+    });
   } finally {
     database.close();
   }

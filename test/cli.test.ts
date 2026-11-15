@@ -66,7 +66,10 @@ function fakeControl(
 }
 
 function jsonError(output: ReturnType<typeof fakeIo>, index = 0) {
-  return JSON.parse(output.stderr[index]!) as { ok: false; error: { code: string; message: string } };
+  return JSON.parse(output.stderr[index]!) as {
+    ok: false;
+    error: { code: string; message: string; diagnosticId?: string };
+  };
 }
 
 test("global parsing preserves option adjacency and formats syntax errors without dependencies", async () => {
@@ -387,6 +390,28 @@ test("JSON and human output modes and protocol error exit codes are stable", asy
   const unavailable = fakeIo();
   expect(await runCli(["status", "--json"], { io: unavailable.io })).toBe(5);
   expect(jsonError(unavailable).error.code).toBe("UNAVAILABLE");
+
+  // A daemon diagnostic id is preserved for operators instead of being dropped.
+  const diagnosticId = "3f9a2c1e-0d4b-4a6f-9a1e-2b3c4d5e6f70";
+  for (const jsonOutput of [true, false]) {
+    const output = fakeIo();
+    const failingControl: ControlService = {
+      async execute() {
+        throw new ControlError("FAILED", "Control operation failed", diagnosticId);
+      },
+    };
+    expect(
+      await runCli(["status", ...(jsonOutput ? ["--json"] : [])], { control: failingControl, io: output.io }),
+    ).toBe(1);
+    if (jsonOutput) {
+      expect(jsonError(output)).toEqual({
+        ok: false,
+        error: { code: "FAILED", message: "Control operation failed", diagnosticId },
+      });
+    } else {
+      expect(output.stderr).toEqual([`FAILED: Control operation failed [diagnostic ${diagnosticId}]\n`]);
+    }
+  }
 });
 
 test("local daemon, worker, and config validation remain independent from control", async () => {
