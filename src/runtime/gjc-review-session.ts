@@ -71,6 +71,7 @@ const hostSourceDigest = sha256Hex(
         "./gjc-review-sandbox.ts",
         "./gjc-controller-worktree.ts",
         "./gjc-review-process.ts",
+        "./gjc-review-evidence.ts",
         "./gjc-review-diagnostics.ts",
         "./review-diagnostic-store.ts",
         "./review-terminal-handoff.ts",
