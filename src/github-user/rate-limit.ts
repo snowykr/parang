@@ -80,12 +80,25 @@ export function isTransientGhError(error: unknown): boolean {
   return /(?:timeout|timed out|network|ECONN|EAI_|ENET|socket|temporar|503|502|504|service unavailable)/i.test(message);
 }
 
-/** GitHub documents a one-hour primary rate-limit window, so a Retry-After or
- * reset epoch further out than this is treated as a reporting error instead of
- * pinning the host-scoped gate for days. The cap keeps the gate fail-closed:
- * once it expires the next request probes GitHub again and a still-limited host
- * records a fresh block. */
+/** Safety bound for a deadline the gateway inferred locally: a mis-parsed reset
+ * epoch or a locally invented fallback must not pin the host-scoped gate for
+ * days. The cap keeps the gate fail-closed: once it expires the next request
+ * probes GitHub again and a still-limited host records a fresh block. An
+ * explicit Retry-After is GitHub's own deadline and is never capped. */
 export const MAX_RATE_LIMIT_BLOCK_MS = 60 * 60_000;
+
+/** Provenance of a rate-limit deadline. `retry_after` is a deadline GitHub
+ * stated itself and is recorded verbatim. `inferred` covers a reset epoch read
+ * from `gh api rate_limit` and the locally invented fallback, and stays inside
+ * MAX_RATE_LIMIT_BLOCK_MS. `inferred` is the default because it is the bounded
+ * case. */
+export type RateLimitDeadlineSource = "retry_after" | "inferred";
+
+/** A classified failure's `retryAtMs` is populated only from an explicit,
+ * parseable Retry-After, so its presence is the provenance signal. */
+export function rateLimitDeadlineSource(failure: GhRateLimitedError): RateLimitDeadlineSource {
+  return failure.retryAtMs === undefined ? "inferred" : "retry_after";
+}
 
 export class RateLimitGate {
   private blockedUntilValue: number | undefined;
@@ -110,18 +123,25 @@ export class RateLimitGate {
     this.blockedUntilValue = undefined;
   }
 
-  recordBlocked(kind: GhRateLimitedError["kind"], retryAtMs?: number, nowMs = Date.now()): number {
+  /** `deadlineSource` describes `retryAtMs` and sits next to it; `nowMs` is last
+   * so callers can omit the clock. Only an explicit Retry-After is trusted
+   * verbatim, and this is the one place that decides that. */
+  recordBlocked(
+    kind: GhRateLimitedError["kind"],
+    retryAtMs?: number,
+    deadlineSource: RateLimitDeadlineSource = "inferred",
+    nowMs = Date.now(),
+  ): number {
     this.blockGeneration += 1;
     this.consecutiveFailures += 1;
     const exponential = Math.min(30_000 * 2 ** Math.max(0, this.consecutiveFailures - 1), 15 * 60_000);
     const jitter = Math.min(15 * 60_000, exponential * (0.9 + Math.random() * 0.2));
     const fallback = nowMs + Math.ceil(jitter);
-    const requestedUntil = Math.min(
-      retryAtMs !== undefined && retryAtMs > nowMs ? retryAtMs : fallback,
-      nowMs + MAX_RATE_LIMIT_BLOCK_MS,
-    );
-    if (this.blockedUntilValue === undefined || requestedUntil >= this.blockedUntilValue) {
-      this.blockedUntilValue = requestedUntil;
+    const requestedUntil = retryAtMs !== undefined && retryAtMs > nowMs ? retryAtMs : fallback;
+    const boundedUntil =
+      deadlineSource === "retry_after" ? requestedUntil : Math.min(requestedUntil, nowMs + MAX_RATE_LIMIT_BLOCK_MS);
+    if (this.blockedUntilValue === undefined || boundedUntil >= this.blockedUntilValue) {
+      this.blockedUntilValue = boundedUntil;
       this.blockedKind = kind;
     }
     return this.blockedUntilValue;

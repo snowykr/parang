@@ -1,7 +1,7 @@
 import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { createControlService } from "../../control/service.js";
-import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
+import { classifyGhError, type RateLimitGate, rateLimitDeadlineSource } from "../../github-user/rate-limit.js";
 import { createControlHandler, validateControlToken } from "../../http/control.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { startWebhookServer } from "../../http/server.js";
@@ -750,7 +750,7 @@ export async function provisionSeededRepositories(
     } catch (error) {
       const classified = classifyGhError(error);
       if (classified) {
-        rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs);
+        rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs, rateLimitDeadlineSource(classified));
         repositories.appendAudit(
           repository.id,
           repository.useWebhook === true ? "webhook.provision_rate_limited" : "webhook.migration_rate_limited",
