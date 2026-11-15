@@ -80,6 +80,13 @@ export function isTransientGhError(error: unknown): boolean {
   return /(?:timeout|timed out|network|ECONN|EAI_|ENET|socket|temporar|503|502|504|service unavailable)/i.test(message);
 }
 
+/** GitHub documents a one-hour primary rate-limit window, so a Retry-After or
+ * reset epoch further out than this is treated as a reporting error instead of
+ * pinning the host-scoped gate for days. The cap keeps the gate fail-closed:
+ * once it expires the next request probes GitHub again and a still-limited host
+ * records a fresh block. */
+export const MAX_RATE_LIMIT_BLOCK_MS = 60 * 60_000;
+
 export class RateLimitGate {
   private blockedUntilValue: number | undefined;
   private blockedKind: GhRateLimitedError["kind"] = "rest_primary";
@@ -109,7 +116,10 @@ export class RateLimitGate {
     const exponential = Math.min(30_000 * 2 ** Math.max(0, this.consecutiveFailures - 1), 15 * 60_000);
     const jitter = Math.min(15 * 60_000, exponential * (0.9 + Math.random() * 0.2));
     const fallback = nowMs + Math.ceil(jitter);
-    const requestedUntil = retryAtMs !== undefined && retryAtMs > nowMs ? retryAtMs : fallback;
+    const requestedUntil = Math.min(
+      retryAtMs !== undefined && retryAtMs > nowMs ? retryAtMs : fallback,
+      nowMs + MAX_RATE_LIMIT_BLOCK_MS,
+    );
     if (this.blockedUntilValue === undefined || requestedUntil >= this.blockedUntilValue) {
       this.blockedUntilValue = requestedUntil;
       this.blockedKind = kind;

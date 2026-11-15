@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
-import { classifyGhError, GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
+import {
+  classifyGhError,
+  GhRateLimitedError,
+  MAX_RATE_LIMIT_BLOCK_MS,
+  RateLimitGate,
+} from "../src/github-user/rate-limit.js";
 
 test("classifies GraphQL and REST rate-limit responses", () => {
   expect(classifyGhError({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] })).toMatchObject({
@@ -124,4 +129,15 @@ test("concurrent rate limits cannot shorten an existing block", () => {
   expect(gate.recordBlocked("graphql_primary", now + 600_000, now)).toBe(now + 600_000);
   expect(() => gate.assertOpen(now + 300_000)).toThrow(GhRateLimitedError);
   expect(() => gate.assertOpen(now + 600_000)).not.toThrow();
+});
+
+test("a far-future quota deadline cannot pin the gate beyond one hour", () => {
+  const gate = new RateLimitGate();
+  const now = 1_000;
+  const day = 24 * 60 * 60_000;
+  expect(gate.recordBlocked("rest_primary", now + day, now)).toBe(now + MAX_RATE_LIMIT_BLOCK_MS);
+  expect(gate.blockedUntil()).toBe(now + MAX_RATE_LIMIT_BLOCK_MS);
+  expect(() => gate.assertOpen(now + MAX_RATE_LIMIT_BLOCK_MS - 1)).toThrow(GhRateLimitedError);
+  expect(() => gate.assertOpen(now + MAX_RATE_LIMIT_BLOCK_MS)).not.toThrow();
+  expect(gate.recordBlocked("secondary", now + day, now + 30_000)).toBe(now + 30_000 + MAX_RATE_LIMIT_BLOCK_MS);
 });
