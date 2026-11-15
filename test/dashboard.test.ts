@@ -7,6 +7,7 @@ import type { RepositoryConfig } from "../src/config/types.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
+import { GitHubReviewTargetError } from "../src/ingress/github.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -3408,7 +3409,7 @@ test("dashboard separates invalid review requests from upstream failures", async
     });
   const invalid = handler({
     submitReview: () => {
-      throw new TypeError("Pull request URL is invalid: password=private");
+      throw new GitHubReviewTargetError("Pull request URL is invalid: password=private");
     },
   });
   const invalidResponse = await invalid(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }));
@@ -3416,14 +3417,21 @@ test("dashboard separates invalid review requests from upstream failures", async
   expect(await invalidResponse.json()).toEqual({
     error: "Invalid review request. Use a pull request URL for an enabled repository.",
   });
-  const unavailable = handler({
-    submitReview: () => {
-      throw new Error("token leaked from upstream");
-    },
-  });
-  const response = await unavailable(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }));
-  expect(response.status).toBe(502);
-  expect(await response.json()).toEqual({ error: "Unable to validate the review request with GitHub" });
+  // Opaque failures, including base TypeErrors from downstream calls, are server failures.
+  for (const failure of [new Error("token leaked from upstream"), new TypeError("password=private downstream")]) {
+    const unavailable = handler({
+      submitReview: () => {
+        throw failure;
+      },
+    });
+    const response = await unavailable(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }));
+    expect(response.status).toBe(502);
+    const body = (await response.json()) as { error: string; diagnosticId?: string };
+    expect(body.error).toBe("Unable to validate the review request with GitHub");
+    expect(body.diagnosticId).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(body)).not.toContain("upstream");
+    expect(JSON.stringify(body)).not.toContain("password");
+  }
 });
 
 test("dashboard reports SQLite contention as retryable local storage failure without exposing exceptions", async () => {

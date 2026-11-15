@@ -64,6 +64,8 @@ export function durableGitHubTargets(repositories: Repositories): GitHubReposito
 
 type GitHubRepositoryTargetInput = GitHubRepositoryTargets | readonly GitHubRepositoryTarget[];
 
+/** Signals a review target that the caller supplied but that is malformed, unconfigured, disabled, or host-mismatched.
+ * Callers classify it as a request error; every other submission failure is a server failure. */
 export class GitHubReviewTargetError extends TypeError {}
 
 function resolveGitHubRepositoryTargets(input: GitHubRepositoryTargetInput): readonly GitHubRepositoryTarget[] {
@@ -80,7 +82,7 @@ export function parseGitHubPullRequestUrl(url: string): {
   try {
     parsed = new URL(url);
   } catch {
-    throw new TypeError("Pull request URL must be an absolute GitHub pull request URL");
+    throw new GitHubReviewTargetError("Pull request URL must be an absolute GitHub pull request URL");
   }
   const rawPath = /^https:\/\/[^/?#]*([^?#]*)/i.exec(url)?.[1];
   if (
@@ -91,7 +93,9 @@ export function parseGitHubPullRequestUrl(url: string): {
     url.includes("#") ||
     rawPath !== parsed.pathname
   )
-    throw new TypeError("Pull request URL must not contain credentials, query, fragment, or a normalized path");
+    throw new GitHubReviewTargetError(
+      "Pull request URL must not contain credentials, query, fragment, or a normalized path",
+    );
   const parts = parsed.pathname.replace(/\/$/, "").slice(1).split("/");
   const slug = parseGitHubRepositorySlug(`${parts[0] ?? ""}/${parts[1] ?? ""}`);
   const number = parts[3] === undefined ? undefined : Number(parts[3]);
@@ -104,7 +108,7 @@ export function parseGitHubPullRequestUrl(url: string): {
     !Number.isSafeInteger(number) ||
     String(number) !== parts[3]
   )
-    throw new TypeError("Pull request URL must use /owner/repository/pull/number");
+    throw new GitHubReviewTargetError("Pull request URL must use /owner/repository/pull/number");
   return { host: parsed.host, owner: parts[0]!, name: parts[1]!, pullRequestNumber: number };
 }
 

@@ -54,4 +54,11 @@ export class StructuredLogger {
   }
 }
 
+/** Returns the throw site of an error without exposing its message, which may carry credentials or payload text. */
+export function errorLocation(error: unknown): string | undefined {
+  if (!(error instanceof Error) || typeof error.stack !== "string") return undefined;
+  const frame = error.stack.split("\n").find((line) => /^\s+at\s/.test(line));
+  return frame?.trim().replace(/^at\s+/, "");
+}
+
 export const redactLogFields = (fields: LogFields): LogFields => redact(fields) as LogFields;

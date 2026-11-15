@@ -6,6 +6,7 @@ import {
   controlOperations,
   controlPath,
 } from "../control/protocol.js";
+import { errorLocation } from "../observability/logger.js";
 
 const defaultMaxBodyBytes = 64 * 1024;
 const minimumControlTokenLength = 32;
@@ -21,11 +22,14 @@ export interface ControlHandlerOptions {
 
 type ErrorResponse = {
   readonly ok: false;
-  readonly error: { readonly code: ControlErrorCode; readonly message: string };
+  readonly error: { readonly code: ControlErrorCode; readonly message: string; readonly diagnosticId?: string };
 };
 
-function errorResponse(status: number, code: ControlErrorCode, message: string): Response {
-  const body: ErrorResponse = { ok: false, error: { code, message } };
+function errorResponse(status: number, code: ControlErrorCode, message: string, diagnosticId?: string): Response {
+  const body: ErrorResponse = {
+    ok: false,
+    error: { code, message, ...(diagnosticId === undefined ? {} : { diagnosticId }) },
+  };
   return Response.json(body, { status });
 }
 
@@ -100,22 +104,45 @@ async function readBoundedBody(request: Request, maximum: number): Promise<Uint8
   return body;
 }
 
-function diagnose(options: ControlHandlerOptions, error: unknown): void {
+function redactControlText(value: string, token: string): string {
+  return value
+    .split(token)
+    .join("[redacted]")
+    .replace(/\b(Bearer|Basic)\s+[^\s,;]+/gi, "$1 [redacted]")
+    .replace(
+      /\b([a-z0-9_.-]*(?:token|secret|password|api[_-]?key)[a-z0-9_.-]*)(["']?\s*[:=]\s*)(?:"(?:\\(?:[\s\S]|$)|[^"\\])*(?:"|$)|'(?:\\(?:[\s\S]|$)|[^'\\])*(?:'|$)|[^\s"'&,;}]+)/gi,
+      "$1$2[redacted]",
+    );
+}
+
+/** Upstream failures may embed private payload text, so a cause chain contributes only its identity and throw site. */
+function causeIdentity(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error instanceof Error ? error.cause : undefined;
+  for (let depth = 0; depth < 3 && current instanceof Error; depth += 1) {
+    const location = errorLocation(current);
+    parts.push(location === undefined ? current.name : `${current.name} at ${location}`);
+    current = current.cause;
+  }
+  return parts.length === 0 ? "" : ` caused by ${parts.join(" <- ")}`;
+}
+
+/** Builds the sanitized diagnostic line and the correlation id returned to the caller. */
+function failureDiagnostic(
+  options: ControlHandlerOptions,
+  operation: string,
+  error: unknown,
+): { readonly message: string; readonly diagnosticId: string } {
+  const message =
+    error instanceof Error ? error.message : typeof error === "string" ? error : "Unexpected control failure";
+  const redacted = redactControlText(`${operation} failed: ${message}${causeIdentity(error)}`, options.token);
+  const diagnosticId = createHash("sha256").update(redacted).digest("hex");
+  return { message: `${redacted} [diagnostic ${diagnosticId}]`, diagnosticId };
+}
+
+function diagnose(options: ControlHandlerOptions, message: string): void {
   try {
-    const message =
-      error instanceof Error ? error.message : typeof error === "string" ? error : "Unexpected control failure";
-    const redact = (value: string): string =>
-      value
-        .split(options.token)
-        .join("[redacted]")
-        .replace(/\b(Bearer|Basic)\s+[^\s,;]+/gi, "$1 [redacted]")
-        .replace(
-          /\b([a-z0-9_.-]*(?:token|secret|password|api[_-]?key)[a-z0-9_.-]*)(["']?\s*[:=]\s*)(?:"(?:\\(?:[\s\S]|$)|[^"\\])*(?:"|$)|'(?:\\(?:[\s\S]|$)|[^'\\])*(?:'|$)|[^\s"'&,;}]+)/gi,
-          "$1$2[redacted]",
-        );
-    const safeError = new Error(redact(message));
-    if (error instanceof Error) safeError.name = redact(error.name);
-    options.diagnose?.("control-service", safeError);
+    options.diagnose?.("control-service", new Error(message));
   } catch {
     // Diagnostics must not alter the control response.
   }
@@ -210,8 +237,9 @@ export function createControlHandler(options: ControlHandlerOptions): (request: 
           return errorResponse(status, error.code, message);
         }
       }
-      diagnose(options, error);
-      return errorResponse(500, "FAILED", "Control operation failed");
+      const diagnostic = failureDiagnostic(options, operation, error);
+      diagnose(options, diagnostic.message);
+      return errorResponse(500, "FAILED", "Control operation failed", diagnostic.diagnosticId);
     }
   };
 }

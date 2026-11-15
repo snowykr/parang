@@ -156,10 +156,12 @@ test("control API maps service errors and hides unexpected failures", async () =
   });
   const response = await unexpected(request(envelope()));
   expect(response.status).toBe(500);
-  expect(await response.json()).toEqual({
-    ok: false,
-    error: { code: "FAILED", message: "Control operation failed" },
-  });
+  const body = (await response.json()) as {
+    ok: false;
+    error: { code: string; message: string; diagnosticId?: string };
+  };
+  expect(body).toMatchObject({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
+  expect(body.error.diagnosticId).toMatch(/^[0-9a-f]{64}$/);
   expect(diagnostic).toHaveLength(1);
   expect(diagnostic[0]).toBeInstanceOf(Error);
 });
@@ -200,14 +202,19 @@ test("control service failures are diagnosed once without exposing details or mi
   expect(response.status).toBe(500);
   const body = await response.text();
   expect(body).not.toContain("internal-secret-detail");
-  expect(JSON.parse(body)).toEqual({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
+  const parsed = JSON.parse(body) as { ok: false; error: { code: string; message: string; diagnosticId?: string } };
+  expect(parsed).toMatchObject({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
+  expect(parsed.error.diagnosticId).toMatch(/^[0-9a-f]{64}$/);
   expect(diagnostic).toHaveLength(1);
   expect(diagnostic[0]?.component).toBe("control-service");
   expect(diagnostic[0]?.error).toBeInstanceOf(Error);
-  expect((diagnostic[0]?.error as Error).message).toBe("internal-secret-detail [redacted]");
+  expect((diagnostic[0]?.error as Error).message).toBe(
+    `status failed: internal-secret-detail [redacted] [diagnostic ${parsed.error.diagnosticId}]`,
+  );
   expect(logs).toHaveLength(1);
   expect(logs[0]).not.toContain(token);
   expect(logs[0]).toContain("internal-secret-detail [redacted]");
+  expect(logs[0]).toContain(parsed.error.diagnosticId);
 
   const invalid = await handler(request(envelope("status", { unexpected: true })));
   expect(invalid.status).toBe(400);
@@ -242,9 +249,11 @@ test("control diagnostics preserve redacted string failures", async () => {
   expect(response.status).toBe(500);
   expect(await response.text()).not.toContain(token);
   expect(diagnostic).toHaveLength(1);
-  expect((diagnostic[0] as Error).message).toBe(
-    'database read-only [redacted]; Authorization: Basic [redacted]; token=[redacted]; Bearer [redacted]; access_token=[redacted]; "client_secret":[redacted]; password=[redacted]',
+  const [diagnosticMessage, diagnosticSuffix] = (diagnostic[0] as Error).message.split(" [diagnostic ");
+  expect(diagnosticMessage).toBe(
+    'status failed: database read-only [redacted]; Authorization: Basic [redacted]; token=[redacted]; Bearer [redacted]; access_token=[redacted]; "client_secret":[redacted]; password=[redacted]',
   );
+  expect(diagnosticSuffix).toMatch(/^[0-9a-f]{64}\]$/);
   expect(logs).toHaveLength(1);
   expect(logs[0]).not.toContain(token);
   expect(logs[0]).not.toContain("c2VjcmV0");

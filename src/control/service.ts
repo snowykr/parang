@@ -229,8 +229,9 @@ async function executeOperation(
       } catch (error) {
         if (error instanceof GitHubReviewTargetError)
           usage("url must identify a pull request in an enabled repository");
-        // Submission errors can contain private upstream content that generic diagnostics cannot safely redact.
-        if (error instanceof TypeError) throw new Error("Review submission failed");
+        // Submission errors can contain private upstream content that generic diagnostics cannot safely redact,
+        // so keep the original error as the cause and let the HTTP layer log only its identity and location.
+        if (error instanceof TypeError) throw new Error("Review submission failed", { cause: error });
         throw error;
       }
       if (result.pullRequestNumber !== target.pullRequestNumber)

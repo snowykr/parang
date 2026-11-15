@@ -242,9 +242,23 @@ test("review request reports downstream TypeError as a sanitized server failure"
   );
   expect(calls).toBe(1);
   expect(response.status).toBe(500);
-  expect(await response.json()).toEqual({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
+  const body = (await response.json()) as {
+    ok: false;
+    error: { code: string; message: string; diagnosticId?: string };
+  };
+  expect(body).toMatchObject({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
+  const diagnosticId = body.error.diagnosticId ?? "";
+  expect(diagnosticId).toMatch(/^[0-9a-f]{64}$/);
   expect(logs).toHaveLength(1);
-  expect(logs.join("\n")).not.toContain(privateText);
+  const logged = logs.join("\n");
+  expect(logged).not.toContain(privateText);
+  // The client-facing id must appear on the server log line together with the cause identity.
+  expect(logged).toContain(diagnosticId);
+  expect(logged).toContain("caused by TypeError at ");
+  const preserved = await service.execute("review.request", { url: pullRequestUrl }).catch((error: unknown) => error);
+  expect(preserved).toBeInstanceOf(Error);
+  expect((preserved as Error).cause).toBe(failure);
+  expect(calls).toBe(2);
 });
 
 test("review request distinguishes invalid targets from downstream and configuration failures", async () => {

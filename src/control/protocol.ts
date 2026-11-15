@@ -33,7 +33,15 @@ export class ControlError extends Error {
 }
 export type ControlResponse =
   | { readonly ok: true; readonly data: unknown }
-  | { readonly ok: false; readonly error: { readonly code: ControlErrorCode; readonly message: string } };
+  | {
+      readonly ok: false;
+      readonly error: {
+        readonly code: ControlErrorCode;
+        readonly message: string;
+        /** Correlates this sanitized failure with the daemon's diagnostic log line. */
+        readonly diagnosticId?: string;
+      };
+    };
 
 export interface ControlService {
   execute(operation: ControlOperation, input: Readonly<Record<string, unknown>>): Promise<unknown>;
