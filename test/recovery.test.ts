@@ -474,7 +474,7 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(service).not.toContain("bwrap");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
   for (const name of ["agent-core", "ai", "coding-agent", "utils"])
-    expect(packageManifest.dependencies?.[`@gajae-code/${name}`]).toBe("0.19.0");
+    expect(packageManifest.dependencies?.[`@gajae-code/${name}`]).toBe("0.20.0");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
   expect(documentedNames).toEqual([
     "PARANG_DATABASE_PATH",
