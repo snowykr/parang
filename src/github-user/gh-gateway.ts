@@ -16,7 +16,7 @@ import {
   type ObservePullRequestChecks,
 } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
-import { classifyGhError, GhRateLimitedError, RateLimitGate, rateLimitDeadlineSource } from "./rate-limit.js";
+import { classifyGhError, GhRateLimitedError, RateLimitGate, rateLimitDeadline } from "./rate-limit.js";
 import {
   assertHeadSha,
   assertPullRequestRef,
@@ -192,8 +192,8 @@ export function createGhGateway(
     if (error instanceof GhRateLimitedError && recordedRateErrors.has(error)) return error;
     const classified = classifyGhError(error);
     if (!classified) return undefined;
-    const retryAt = classified.retryAtMs ?? (await readResetEpoch(classified.kind));
-    const effectiveRetryAt = gate.recordBlocked(classified.kind, retryAt, rateLimitDeadlineSource(classified));
+    const resetEpochMs = classified.retryAtMs === undefined ? await readResetEpoch(classified.kind) : undefined;
+    const effectiveRetryAt = gate.recordBlocked(classified.kind, rateLimitDeadline(classified, resetEpochMs));
     const result = new GhRateLimitedError(classified.kind, effectiveRetryAt, classified.message);
     recordedRateErrors.add(result);
     return result;

@@ -4,9 +4,20 @@ import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import {
   classifyGhError,
   GhRateLimitedError,
+  MAX_PROVIDER_TEXT_BLOCK_MS,
   MAX_RATE_LIMIT_BLOCK_MS,
+  type RateLimitDeadline,
   RateLimitGate,
+  rateLimitDeadline,
 } from "../src/github-user/rate-limit.js";
+
+/** The deadline the gate receives for a value matched out of the provider's text. */
+const textDeadline = (untilMs: number): RateLimitDeadline =>
+  rateLimitDeadline(new GhRateLimitedError("secondary", untilMs));
+
+/** The deadline the gate receives for a locally inferred reset epoch, or for none. */
+const inferredDeadline = (untilMs?: number): RateLimitDeadline =>
+  rateLimitDeadline(new GhRateLimitedError("secondary"), untilMs);
 
 test("classifies GraphQL and REST rate-limit responses", () => {
   expect(classifyGhError({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] })).toMatchObject({
@@ -22,7 +33,7 @@ test("classifies GraphQL and REST rate-limit responses", () => {
 test("rate-limit gate fails fast and resets after a successful probe", () => {
   const gate = new RateLimitGate();
   const failure = new GhRateLimitedError("graphql_primary");
-  const blockedUntil = gate.recordBlocked(failure.kind, Date.now() + 60_000);
+  const blockedUntil = gate.recordBlocked(failure.kind, textDeadline(Date.now() + 60_000));
   expect(blockedUntil).toBeGreaterThan(Date.now());
   expect(() => gate.assertOpen()).toThrow(GhRateLimitedError);
   gate.recordSuccess(gate.generation());
@@ -115,9 +126,9 @@ test("GraphQL payload rate errors still trip the gateway", async () => {
 test("concurrent rate limits cannot shorten an existing block", () => {
   const gate = new RateLimitGate();
   const now = 1_000;
-  expect(gate.recordBlocked("secondary", now + 300_000, "retry_after", now)).toBe(now + 300_000);
-  expect(gate.recordBlocked("rest_primary", now + 30_000, "retry_after", now)).toBe(now + 300_000);
-  expect(gate.recordBlocked("rest_primary", now - 1, "retry_after", now)).toBe(now + 300_000);
+  expect(gate.recordBlocked("secondary", textDeadline(now + 300_000), now)).toBe(now + 300_000);
+  expect(gate.recordBlocked("rest_primary", textDeadline(now + 30_000), now)).toBe(now + 300_000);
+  expect(gate.recordBlocked("rest_primary", textDeadline(now - 1), now)).toBe(now + 300_000);
   expect(gate.blockedUntil()).toBe(now + 300_000);
   try {
     gate.assertOpen(now + 30_000);
@@ -126,40 +137,63 @@ test("concurrent rate limits cannot shorten an existing block", () => {
     expect(error).toBeInstanceOf(GhRateLimitedError);
     expect(error).toMatchObject({ kind: "secondary", retryAtMs: now + 300_000 });
   }
-  expect(gate.recordBlocked("graphql_primary", now + 600_000, "retry_after", now)).toBe(now + 600_000);
+  expect(gate.recordBlocked("graphql_primary", textDeadline(now + 600_000), now)).toBe(now + 600_000);
   expect(() => gate.assertOpen(now + 300_000)).toThrow(GhRateLimitedError);
   expect(() => gate.assertOpen(now + 600_000)).not.toThrow();
 });
 
-test("an explicit secondary Retry-After deadline is honored verbatim", () => {
+test("a two-hour provider-text deadline is honored verbatim", () => {
   const gate = new RateLimitGate();
   const now = 1_000;
   const twoHours = 2 * 60 * 60_000;
-  expect(gate.recordBlocked("secondary", now + twoHours, "retry_after", now)).toBe(now + twoHours);
+  expect(gate.recordBlocked("secondary", textDeadline(now + twoHours), now)).toBe(now + twoHours);
   expect(gate.isBlocked(now + twoHours - 1)).toBe(true);
   expect(() => gate.assertOpen(now + twoHours - 1)).toThrow(GhRateLimitedError);
   expect(gate.isBlocked(now + twoHours)).toBe(false);
   expect(() => gate.assertOpen(now + twoHours)).not.toThrow();
 });
 
-test("an explicit primary Retry-After beyond one hour is honored verbatim", () => {
+test("a provider-text deadline past one hour and inside the ceiling is honored verbatim", () => {
   const now = 1_000;
   const twoHours = 2 * 60 * 60_000;
+  expect(MAX_PROVIDER_TEXT_BLOCK_MS).toBeGreaterThan(twoHours);
   for (const kind of ["rest_primary", "graphql_primary"] as const) {
     const gate = new RateLimitGate();
-    expect(gate.recordBlocked(kind, now + twoHours, "retry_after", now)).toBe(now + twoHours);
+    expect(gate.recordBlocked(kind, textDeadline(now + twoHours), now)).toBe(now + twoHours);
     expect(() => gate.assertOpen(now + MAX_RATE_LIMIT_BLOCK_MS)).toThrow(GhRateLimitedError);
     expect(() => gate.assertOpen(now + twoHours)).not.toThrow();
   }
 });
 
-test("a later explicit Retry-After cannot shorten an existing longer block", () => {
+test("a provider-text deadline beyond the documented ceiling is clamped and the gate reopens there", () => {
+  const now = 1_000;
+  const day = 24 * 60 * 60_000;
+  expect(MAX_PROVIDER_TEXT_BLOCK_MS).toBeGreaterThanOrEqual(6 * 60 * 60_000);
+  expect(MAX_PROVIDER_TEXT_BLOCK_MS).toBeLessThanOrEqual(day);
+  const gate = new RateLimitGate();
+  expect(gate.recordBlocked("secondary", textDeadline(now + 365 * day), now)).toBe(now + MAX_PROVIDER_TEXT_BLOCK_MS);
+  expect(gate.blockedUntil()).toBe(now + MAX_PROVIDER_TEXT_BLOCK_MS);
+  expect(() => gate.assertOpen(now + MAX_PROVIDER_TEXT_BLOCK_MS - 1)).toThrow(GhRateLimitedError);
+  expect(() => gate.assertOpen(now + MAX_PROVIDER_TEXT_BLOCK_MS)).not.toThrow();
+  // Repeated absurd values may re-record at most one ceiling each and cannot walk the maximum out further.
+  const repeated = new RateLimitGate();
+  repeated.recordBlocked("secondary", textDeadline(now + 365 * day), now);
+  expect(repeated.recordBlocked("secondary", textDeadline(now + 365 * day), now + 1)).toBe(
+    now + 1 + MAX_PROVIDER_TEXT_BLOCK_MS,
+  );
+  expect(repeated.recordBlocked("rest_primary", textDeadline(now + 999_999_999_000), now + 2)).toBe(
+    now + 2 + MAX_PROVIDER_TEXT_BLOCK_MS,
+  );
+  expect(repeated.blockedUntil()! - (now + 2)).toBe(MAX_PROVIDER_TEXT_BLOCK_MS);
+});
+
+test("a later provider-text deadline cannot shorten an existing longer block", () => {
   const gate = new RateLimitGate();
   const now = 1_000;
   const twoHours = 2 * 60 * 60_000;
-  expect(gate.recordBlocked("secondary", now + twoHours, "retry_after", now)).toBe(now + twoHours);
-  expect(gate.recordBlocked("rest_primary", now + 30 * 60_000, "retry_after", now + 60_000)).toBe(now + twoHours);
-  expect(gate.recordBlocked("graphql_primary", now - 1, "retry_after", now + 60_000)).toBe(now + twoHours);
+  expect(gate.recordBlocked("secondary", textDeadline(now + twoHours), now)).toBe(now + twoHours);
+  expect(gate.recordBlocked("rest_primary", textDeadline(now + 30 * 60_000), now + 60_000)).toBe(now + twoHours);
+  expect(gate.recordBlocked("graphql_primary", textDeadline(now - 1), now + 60_000)).toBe(now + twoHours);
   expect(gate.blockedUntil()).toBe(now + twoHours);
   try {
     gate.assertOpen(now + twoHours - 1);
@@ -174,22 +208,32 @@ test("an inferred quota deadline cannot pin the gate beyond one hour", () => {
   const gate = new RateLimitGate();
   const now = 1_000;
   const day = 24 * 60 * 60_000;
-  expect(gate.recordBlocked("rest_primary", now + day, "inferred", now)).toBe(now + MAX_RATE_LIMIT_BLOCK_MS);
+  expect(gate.recordBlocked("rest_primary", inferredDeadline(now + day), now)).toBe(now + MAX_RATE_LIMIT_BLOCK_MS);
   expect(gate.blockedUntil()).toBe(now + MAX_RATE_LIMIT_BLOCK_MS);
   expect(() => gate.assertOpen(now + MAX_RATE_LIMIT_BLOCK_MS - 1)).toThrow(GhRateLimitedError);
   expect(() => gate.assertOpen(now + MAX_RATE_LIMIT_BLOCK_MS)).not.toThrow();
-  expect(gate.recordBlocked("secondary", now + day, "inferred", now + 30_000)).toBe(
+  expect(gate.recordBlocked("secondary", inferredDeadline(now + day), now + 30_000)).toBe(
     now + 30_000 + MAX_RATE_LIMIT_BLOCK_MS,
   );
-  expect(gate.recordBlocked("graphql_primary", now + day * 2, undefined, now + 90_000)).toBe(
+  expect(gate.recordBlocked("graphql_primary", inferredDeadline(now + day * 2), now + 90_000)).toBe(
     now + 90_000 + MAX_RATE_LIMIT_BLOCK_MS,
   );
-  const absent = new RateLimitGate().recordBlocked("rest_primary", undefined, "inferred", now);
+  const absent = new RateLimitGate().recordBlocked("rest_primary", inferredDeadline(), now);
   expect(absent).toBeGreaterThan(now);
   expect(absent).toBeLessThanOrEqual(now + 15 * 60_000);
 });
 
-test("gateway honors an explicit two-hour secondary Retry-After verbatim", async () => {
+test("a block deadline cannot pair one source with the other source's deadline", () => {
+  const gate = new RateLimitGate();
+  const now = 1_000;
+  // Only rateLimitDeadline() may pair provenance with a deadline; a hand-written pair must not compile.
+  // @ts-expect-error - RateLimitDeadline is branded, so a literal cannot claim the provider source over an epoch.
+  const mixed: RateLimitDeadline = { source: "provider_text", untilMs: now + 3 * 60 * 60_000 };
+  // If the brand regressed, tsc reports the directive as unused and `bun run check` fails.
+  expect(gate.recordBlocked("rest_primary", mixed, now)).toBe(now + 3 * 60 * 60_000);
+});
+
+test("gateway honors a two-hour provider-text secondary deadline verbatim", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "fixture" }, async () => ({
     exitCode: 1,
     stdout: "",
@@ -203,6 +247,22 @@ test("gateway honors an explicit two-hour secondary Retry-After verbatim", async
   expect(deadline - before).toBeGreaterThanOrEqual(2 * 60 * 60_000);
   expect(deadline - before).toBeLessThan(2 * 60 * 60_000 + 5_000);
   expect(gateway.rateLimitGate?.blockedUntil()).toBe(deadline);
+  expect(() => gateway.rateLimitGate!.assertOpen(deadline - 1)).toThrow(GhRateLimitedError);
+  expect(() => gateway.rateLimitGate!.assertOpen(deadline)).not.toThrow();
+});
+
+test("a gateway provider-text deadline beyond the ceiling still reopens at the ceiling", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "fixture" }, async () => ({
+    exitCode: 1,
+    stdout: "",
+    stderr: "secondary rate limit exceeded; Retry-After: 31536000",
+  }));
+  const before = Date.now();
+  const failure = (await gateway.run(["api", "user"]).catch((error: unknown) => error)) as GhRateLimitedError;
+  expect(failure).toMatchObject({ kind: "secondary" });
+  const deadline = failure.retryAtMs!;
+  expect(deadline - before).toBeLessThanOrEqual(MAX_PROVIDER_TEXT_BLOCK_MS + 5_000);
+  expect(deadline - before).toBeGreaterThan(MAX_PROVIDER_TEXT_BLOCK_MS - 5_000);
   expect(() => gateway.rateLimitGate!.assertOpen(deadline - 1)).toThrow(GhRateLimitedError);
   expect(() => gateway.rateLimitGate!.assertOpen(deadline)).not.toThrow();
 });

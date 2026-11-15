@@ -17,6 +17,10 @@ export class GhRateLimitedError extends Error {
   }
 }
 
+/** Matches a `retry after` token in gh CLI stderr or error text. This is text
+ * parsing of what the provider wrote, never a header read: `src/github-user`
+ * runs the `gh` CLI and never speaks HTTP itself, so the value is a bounded hint
+ * rather than an authority. */
 function retryAfterMs(text: string): number | undefined {
   const match = text.match(/retry[- ]after\s*[:=]?\s*(\d+(?:\.\d+)?)/i);
   if (!match) return undefined;
@@ -83,21 +87,45 @@ export function isTransientGhError(error: unknown): boolean {
 /** Safety bound for a deadline the gateway inferred locally: a mis-parsed reset
  * epoch or a locally invented fallback must not pin the host-scoped gate for
  * days. The cap keeps the gate fail-closed: once it expires the next request
- * probes GitHub again and a still-limited host records a fresh block. An
- * explicit Retry-After is GitHub's own deadline and is never capped. */
+ * probes GitHub again and a still-limited host records a fresh block. A
+ * deadline matched from the provider's own text is bounded by
+ * MAX_PROVIDER_TEXT_BLOCK_MS instead. */
 export const MAX_RATE_LIMIT_BLOCK_MS = 60 * 60_000;
 
-/** Provenance of a rate-limit deadline. `retry_after` is a deadline GitHub
- * stated itself and is recorded verbatim. `inferred` covers a reset epoch read
- * from `gh api rate_limit` and the locally invented fallback, and stays inside
- * MAX_RATE_LIMIT_BLOCK_MS. `inferred` is the default because it is the bounded
- * case. */
-export type RateLimitDeadlineSource = "retry_after" | "inferred";
+/** Ceiling for a deadline matched from the provider's message or stderr text:
+ * twelve hours is half a day of bounded fail-closed probing, so an absurd token
+ * costs at most that before the gate reopens itself without a restart, while
+ * still honoring the multi-hour deadlines GitHub really reports. */
+export const MAX_PROVIDER_TEXT_BLOCK_MS = 12 * 60 * 60_000;
 
-/** A classified failure's `retryAtMs` is populated only from an explicit,
- * parseable Retry-After, so its presence is the provenance signal. */
-export function rateLimitDeadlineSource(failure: GhRateLimitedError): RateLimitDeadlineSource {
-  return failure.retryAtMs === undefined ? "inferred" : "retry_after";
+/** Where a rate-limit deadline came from. `provider_text` is a `retry[- ]after`
+ * token matched in the provider's message or in gh CLI stderr text - Parang
+ * issues no HTTP request of its own in `src/github-user`, so no header is ever
+ * read and an error body echoed into stderr qualifies just the same, which is
+ * why this source is only as trustworthy as that text. `inferred` covers a
+ * reset epoch read from `gh api rate_limit` and the locally invented fallback. */
+export type RateLimitDeadlineSource = "provider_text" | "inferred";
+
+/** Runtime marker owned by this module, so a `RateLimitDeadline` cannot be spelled
+ * as an object literal anywhere else. */
+const rateLimitDeadlineProvenance: unique symbol = Symbol("parang.rateLimitDeadlineProvenance");
+
+/** A block deadline and its provenance as one indivisible value. Only
+ * `rateLimitDeadline()` can produce one, so no call site can pair a trusted
+ * source with an inferred epoch and silently lift the one-hour cap. */
+export type RateLimitDeadline = {
+  readonly untilMs: number | undefined;
+  readonly source: RateLimitDeadlineSource;
+  readonly [rateLimitDeadlineProvenance]: true;
+};
+
+/** The one place that derives a deadline and its provenance together: a value
+ * matched from the provider's text wins, otherwise `resetEpochMs` from
+ * `gh api rate_limit` (or nothing) is used and stays inside the inferred cap. */
+export function rateLimitDeadline(failure: GhRateLimitedError, resetEpochMs?: number): RateLimitDeadline {
+  return failure.retryAtMs === undefined
+    ? { source: "inferred", untilMs: resetEpochMs, [rateLimitDeadlineProvenance]: true }
+    : { source: "provider_text", untilMs: failure.retryAtMs, [rateLimitDeadlineProvenance]: true };
 }
 
 export class RateLimitGate {
@@ -123,23 +151,18 @@ export class RateLimitGate {
     this.blockedUntilValue = undefined;
   }
 
-  /** `deadlineSource` describes `retryAtMs` and sits next to it; `nowMs` is last
-   * so callers can omit the clock. Only an explicit Retry-After is trusted
-   * verbatim, and this is the one place that decides that. */
-  recordBlocked(
-    kind: GhRateLimitedError["kind"],
-    retryAtMs?: number,
-    deadlineSource: RateLimitDeadlineSource = "inferred",
-    nowMs = Date.now(),
-  ): number {
+  /** `deadline` carries its own provenance, and `nowMs` is last so callers can
+   * omit the clock. A text-matched deadline is bounded by
+   * MAX_PROVIDER_TEXT_BLOCK_MS and everything else by MAX_RATE_LIMIT_BLOCK_MS. */
+  recordBlocked(kind: GhRateLimitedError["kind"], deadline?: RateLimitDeadline, nowMs = Date.now()): number {
     this.blockGeneration += 1;
     this.consecutiveFailures += 1;
     const exponential = Math.min(30_000 * 2 ** Math.max(0, this.consecutiveFailures - 1), 15 * 60_000);
     const jitter = Math.min(15 * 60_000, exponential * (0.9 + Math.random() * 0.2));
     const fallback = nowMs + Math.ceil(jitter);
-    const requestedUntil = retryAtMs !== undefined && retryAtMs > nowMs ? retryAtMs : fallback;
-    const boundedUntil =
-      deadlineSource === "retry_after" ? requestedUntil : Math.min(requestedUntil, nowMs + MAX_RATE_LIMIT_BLOCK_MS);
+    const requestedUntil = deadline?.untilMs !== undefined && deadline.untilMs > nowMs ? deadline.untilMs : fallback;
+    const ceiling = deadline?.source === "provider_text" ? MAX_PROVIDER_TEXT_BLOCK_MS : MAX_RATE_LIMIT_BLOCK_MS;
+    const boundedUntil = Math.min(requestedUntil, nowMs + ceiling);
     if (this.blockedUntilValue === undefined || boundedUntil >= this.blockedUntilValue) {
       this.blockedUntilValue = boundedUntil;
       this.blockedKind = kind;
