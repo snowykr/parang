@@ -20,7 +20,7 @@ import {
 import type { CoherentPullRequestObservation } from "../github-user/gh-gateway-pr.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { PublicationFailure, reconcilePublishedVerdict } from "../github-user/publisher.js";
-import { classifyGhError, isTransientGhError, RateLimitGate } from "../github-user/rate-limit.js";
+import { classifyGhError, isTransientGhError, RateLimitGate, rateLimitDeadline } from "../github-user/rate-limit.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
@@ -346,7 +346,7 @@ async function createProductionRoleRuntime(
         { cause: error },
       );
     }
-    if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, classified.retryAtMs);
+    if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, rateLimitDeadline(classified));
     const blockedUntil = startupGate.blockedUntil();
     options.repositories.appendAudit(null, "github.identity.cached_startup", identityHost, {
       login: cachedLogin,
@@ -1779,7 +1779,7 @@ async function createProductionRoleRuntime(
             } catch (error) {
               const classified = classifyGhError(error);
               if (!classified) throw error;
-              if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, classified.retryAtMs);
+              if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, rateLimitDeadline(classified));
               return deferred();
             }
           }
@@ -1844,7 +1844,8 @@ async function createProductionRoleRuntime(
         if (observation.kind === "INCONCLUSIVE") {
           failure ??= observation.error;
           const classified = classifyGhError(observation.error);
-          if (classified && !startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, classified.retryAtMs);
+          if (classified && !startupGate.isBlocked())
+            startupGate.recordBlocked(classified.kind, rateLimitDeadline(classified));
         }
       }
       if (failure !== undefined) throw failure;

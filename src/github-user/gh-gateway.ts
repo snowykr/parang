@@ -16,7 +16,7 @@ import {
   type ObservePullRequestChecks,
 } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
-import { classifyGhError, GhRateLimitedError, RateLimitGate } from "./rate-limit.js";
+import { classifyGhError, GhRateLimitedError, RateLimitGate, rateLimitDeadline } from "./rate-limit.js";
 import {
   assertHeadSha,
   assertPullRequestRef,
@@ -166,6 +166,7 @@ export function createGhGateway(
 ): GhGateway {
   const env = githubUserEnvironment(credential, ambient);
   const gate = new RateLimitGate();
+  const recordedRateErrors = new WeakSet<GhRateLimitedError>();
   const runRaw = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
     const result = await runner({ command: "gh", args: [...args], env, ...(stdin === undefined ? {} : { stdin }) });
     if (result.exitCode !== 0) throw new GhApiError(result.exitCode, result.stderr, result.stdout);
@@ -188,17 +189,26 @@ export function createGhGateway(
     }
   };
   const tripGate = async (error: unknown): Promise<GhRateLimitedError | undefined> => {
+    if (error instanceof GhRateLimitedError && recordedRateErrors.has(error)) return error;
     const classified = classifyGhError(error);
     if (!classified) return undefined;
-    const retryAt = classified.retryAtMs ?? (await readResetEpoch(classified.kind));
-    gate.recordBlocked(classified.kind, retryAt);
-    return new GhRateLimitedError(classified.kind, retryAt, classified.message);
+    const resetEpochMs = classified.retryAtMs === undefined ? await readResetEpoch(classified.kind) : undefined;
+    const effectiveRetryAt = gate.recordBlocked(classified.kind, rateLimitDeadline(classified, resetEpochMs));
+    const result = new GhRateLimitedError(classified.kind, effectiveRetryAt, classified.message);
+    recordedRateErrors.add(result);
+    return result;
   };
   const run = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
-    gate.assertOpen();
+    try {
+      gate.assertOpen();
+    } catch (error) {
+      if (error instanceof GhRateLimitedError) recordedRateErrors.add(error);
+      throw error;
+    }
+    const admissionGeneration = gate.generation();
     try {
       const result = await runRaw(args, stdin);
-      gate.recordSuccess();
+      gate.recordSuccess(admissionGeneration);
       return result;
     } catch (error) {
       const blocked = await tripGate(error);
