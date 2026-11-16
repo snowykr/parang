@@ -5858,7 +5858,9 @@ test("dashboard exact execution and queue targets cannot bypass any committed pu
       }
     }
   }
-});
+  // 1000 queued executions against a 92-migration database exceed the 5s runner
+  // default under full-suite load (measured 6.3s). Assertions are unchanged.
+}, 30_000);
 
 test("dashboard review executions bound deterministic history to 200 rows with newest active attempts first", () => {
   const database = new ParangDatabase(":memory:");

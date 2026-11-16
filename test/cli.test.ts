@@ -1503,7 +1503,9 @@ test("bin Enterprise host binding and recovery are tokenless, pre-seed and prese
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-});
+  // Nine `bin.ts` subprocess launches plus a fresh 92-migration database exceed the
+  // runner default 5s budget (measured 5.5s locally). Assertions are unchanged.
+}, 30_000);
 
 function productionCliRequestFixture(checks: readonly PullRequestCheck[], requirePassedCi = false) {
   const database = new ParangDatabase(":memory:");
