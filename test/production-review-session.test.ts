@@ -1580,6 +1580,97 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
   });
 }
 
+// The post-analysis preflight re-reads GitHub after the session race has
+// already settled, so it is the read that used to outlive the review deadline.
+for (const scenario of ["deadline", "shutdown"] as const) {
+  test(`a stalled publication preflight read unwinds on ${scenario} without publishing`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const job = admitNativeJob(repositories);
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      let analyzed = false;
+      let stalled = false;
+      let cleaned = false;
+      let posts = 0;
+      let releaseStall: () => void = () => {};
+      const stalledRead = new Promise<void>((resolveStall) => {
+        releaseStall = resolveStall;
+      });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} }, repositories: [repository] },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
+        },
+        seams: {
+          reviewSessionTimeoutMs: scenario === "deadline" ? 300 : 60_000,
+          remoteObservationIntervalMs: 1,
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => pullRequest,
+            getCoherentPullRequestObservation: async () => {
+              // Only the post-analysis preflight observes coherence after the
+              // session ended; holding this read open simulates a stalled
+              // GitHub read without any network access.
+              if (analyzed) {
+                stalled = true;
+                releaseStall();
+                await new Promise<never>(() => {});
+              }
+              return { pullRequest, checks: [], description };
+            },
+            getPullRequestReviews: async () => [],
+            run: async () => {
+              posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          createWorktree: async () => ({
+            path: "/reviews/pr7",
+            cleanup: async () => {
+              expect(stalled).toBeTrue();
+              cleaned = true;
+            },
+          }),
+          runReviewSession: async () => {
+            analyzed = true;
+            return { stdout: analysisOutput(), stderr: "" };
+          },
+        },
+      });
+      const pending = runtime.executeReview(job);
+      const startedAt = Date.now();
+      if (scenario === "shutdown") {
+        await stalledRead;
+        const stoppedAt = Date.now();
+        await runtime.stopReviewRuntime!();
+        // The review drains on the abort, not on the stalling read.
+        await expect(pending).rejects.toThrow("review worker shutdown");
+        expect(Date.now() - stoppedAt).toBeLessThan(2_000);
+      } else {
+        const execution = await pending;
+        expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+        // The deadline, not the stalled read, ends the review.
+        expect(Date.now() - startedAt).toBeLessThan(5_000);
+      }
+      expect(stalled).toBeTrue();
+      expect(cleaned).toBeTrue();
+      expect(posts).toBe(0);
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+        count: 0,
+      });
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get()).toEqual({
+        count: 0,
+      });
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test.each([
   undefined,
   "../unsafe-claim",
