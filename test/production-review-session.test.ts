@@ -21,7 +21,11 @@ import {
 } from "../src/runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest, runGjcReviewSession } from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
-import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
+import {
+  createProductionControlRuntime,
+  createProductionReviewWorkerRuntime,
+  untilAborted,
+} from "../src/runtime/production.js";
 import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
@@ -1670,6 +1674,246 @@ for (const scenario of ["deadline", "shutdown"] as const) {
     }
   });
 }
+
+test("an already-aborted publication preflight signal starts no read and observes the abort exactly once", async () => {
+  const aborted = new AbortController();
+  const reason = new DOMException("review execution deadline exceeded", "AbortError");
+  aborted.abort(reason);
+  let invocations = 0;
+  const outcomes = await Promise.all(
+    Array.from({ length: 2 }, () =>
+      untilAborted(aborted.signal, async () => {
+        invocations += 1;
+        throw new Error("publication preflight read failed");
+      }).then(
+        () => "resolved",
+        (error: unknown) => error,
+      ),
+    ),
+  );
+  // Nothing is invoked, so the rejected read never exists unobserved.
+  expect(invocations).toBe(0);
+  expect(outcomes).toEqual([reason, reason]);
+
+  const live = new AbortController();
+  let liveInvocations = 0;
+  await expect(
+    untilAborted(live.signal, async () => {
+      liveInvocations += 1;
+      return "read";
+    }),
+  ).resolves.toBe("read");
+  expect(liveInvocations).toBe(1);
+
+  const failing = new AbortController();
+  let failingInvocations = 0;
+  await expect(
+    untilAborted(failing.signal, async () => {
+      failingInvocations += 1;
+      throw new Error("read failed");
+    }),
+  ).rejects.toThrow("read failed");
+  expect(failingInvocations).toBe(1);
+});
+
+// bun 1.4.2 exits 1 on an unhandled rejection, so the already-aborted shape is
+// also asserted in a subprocess that reports the same outcome for both signals.
+test("an already-aborted preflight reads nothing and leaves no unhandled rejection", async () => {
+  const fixturePath = join(fixtureWorkspaceRoot, "abortable-preflight-fixture.ts");
+  await writeFile(
+    fixturePath,
+    `
+import { untilAborted } from ${JSON.stringify(new URL("../src/runtime/production.ts", import.meta.url).href)};
+const aborted = new AbortController();
+aborted.abort(new DOMException("review execution deadline exceeded", "AbortError"));
+let invocations = 0;
+let outcome = "none";
+try {
+  await untilAborted(aborted.signal, async () => {
+    invocations += 1;
+    throw new Error("publication preflight read failed");
+  });
+} catch (error) {
+  outcome = (error as Error).name;
+}
+const live = new AbortController();
+let liveInvocations = 0;
+const value = await untilAborted(live.signal, async () => {
+  liveInvocations += 1;
+  return "read";
+});
+console.log(JSON.stringify({ outcome, invocations, liveInvocations, value }));
+await Bun.sleep(25);
+console.log("drained");
+`,
+  );
+  const child = Bun.spawn([process.execPath, fixturePath], { stdout: "pipe", stderr: "pipe" });
+  expect(await child.exited).toBe(0);
+  expect(await new Response(child.stderr).text()).toBe("");
+  const stdout = (await new Response(child.stdout).text()).trim().split("\n");
+  expect(stdout[stdout.length - 1]).toBe("drained");
+  expect(JSON.parse(stdout[0]!)).toEqual({
+    outcome: "AbortError",
+    invocations: 0,
+    liveInvocations: 1,
+    value: "read",
+  });
+}, 15_000);
+
+// The sealed-target preflight is the second preflight. When the deadline lands
+// after the first one but before the second one starts, the second preflight
+// must not start a read whose rejection nothing observes.
+test("an abort between the two preflights skips the sealed-target reads and still releases the reservation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const deadlineMs = 500;
+    let identityReads = 0;
+    let coherenceReads = 0;
+    let posts = 0;
+    let cleaned = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        reviewSessionTimeoutMs: deadlineMs,
+        remoteObservationIntervalMs: 1,
+        gateway: nativeGateway({
+          verifyUser: async () => {
+            identityReads += 1;
+            // Read 1 is viewer resolution, 2 is the first preflight. Holding the
+            // publication identity read (3) past the deadline aborts the review
+            // before the sealed-target preflight is entered.
+            if (identityReads === 3) await Bun.sleep(deadlineMs + 150);
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => {
+            coherenceReads += 1;
+            return { pullRequest, checks: [], description };
+          },
+          getPullRequestReviews: async () => [],
+          run: async () => {
+            posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    // The sealed-target verifier was reached (4 is its identity read) but its
+    // preflight started no gateway read: only admission and the first preflight
+    // observed the pull request.
+    expect(identityReads).toBe(4);
+    expect(coherenceReads).toBe(2);
+    expect(database.sqlite.query("SELECT state, claim_token FROM action_reservations").all()).toEqual([
+      { state: "RELEASED", claim_token: null },
+    ]);
+    expect(database.sqlite.query("SELECT state FROM review_publication_intents").all()).toEqual([
+      { state: "RELEASED" },
+    ]);
+    expect(posts).toBe(0);
+    expect(cleaned).toBeTrue();
+  } finally {
+    database.close();
+  }
+}, 15_000);
+
+// The pre-reservation stall above cannot prove reservation release: nothing was
+// reserved yet. Stall the sealed-target preflight instead, which only runs after
+// the action is reserved, and cross the deadline there.
+test("a deadline that lands inside the sealed-target preflight releases the reservation and custody", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let coherenceReads = 0;
+    let reservationDuringStall: unknown;
+    let intentDuringStall: unknown;
+    let posts = 0;
+    let cleaned = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        reviewSessionTimeoutMs: 500,
+        remoteObservationIntervalMs: 1,
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => {
+            coherenceReads += 1;
+            if (coherenceReads === 3) {
+              // Observation 1 is admission, 2 is the first preflight. The third
+              // belongs to the sealed-target preflight, which only runs once the
+              // action reservation exists.
+              reservationDuringStall = database.sqlite
+                .query("SELECT state, claim_token IS NOT NULL AS claimed, publication_target FROM action_reservations")
+                .all();
+              intentDuringStall = database.sqlite.query("SELECT state FROM review_publication_intents").all();
+              await new Promise<never>(() => {});
+            }
+            return { pullRequest, checks: [], description };
+          },
+          getPullRequestReviews: async () => [],
+          run: async () => {
+            posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    const startedAt = Date.now();
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    // The deadline, not the stalled read, ends the review.
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    // The reservation and its intent were live when the stall began...
+    expect(reservationDuringStall).toEqual([{ state: "RESERVED", claimed: 1, publication_target: null }]);
+    expect(intentDuringStall).toEqual([{ state: "ACTIVE" }]);
+    // ...and the abort released both without sealing a target or posting.
+    expect(
+      database.sqlite.query("SELECT state, claim_token, publication_target FROM action_reservations").all(),
+    ).toEqual([{ state: "RELEASED", claim_token: null, publication_target: null }]);
+    expect(database.sqlite.query("SELECT state FROM review_publication_intents").all()).toEqual([
+      { state: "RELEASED" },
+    ]);
+    // No third observation followed the abort: the stalled read is the last.
+    expect(coherenceReads).toBe(3);
+    expect(posts).toBe(0);
+    expect(cleaned).toBeTrue();
+  } finally {
+    database.close();
+  }
+}, 15_000);
 
 test.each([
   undefined,

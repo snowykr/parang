@@ -96,16 +96,27 @@ function boundedReviewCheckContext(checks: readonly PullRequestCheck[]) {
 }
 
 /**
- * Settles `work` or rejects with the abort reason the moment `signal` aborts.
+ * Settles `work()` or rejects with the abort reason the moment `signal` aborts.
  * Gateway reads carry no per-call signal, so the publication preflight must
  * bind them to the review signal or they outlive its deadline and shutdown.
+ *
+ * `work` stays lazy and every rejection is observed: an already-aborted signal
+ * must not start a read whose rejection nobody handles.
  */
-function untilAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
-  signal.throwIfAborted();
+export function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise<T>((resolve, reject) => {
     const abort = (): void => reject(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
-    work.then(
+    let pending: Promise<T>;
+    try {
+      pending = work();
+    } catch (error) {
+      signal.removeEventListener("abort", abort);
+      reject(error);
+      return;
+    }
+    pending.then(
       (value) => {
         signal.removeEventListener("abort", abort);
         resolve(value);
@@ -1433,7 +1444,6 @@ async function createProductionRoleRuntime(
           // Reads here are not part of the session race, so they run under the
           // review signal: a stalled gateway read unwinds on deadline/shutdown.
           const readPreflight = async (): Promise<boolean> => {
-            reviewAborter.signal.throwIfAborted();
             const authenticated = await gateway.verifyUser(credential.login);
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
@@ -1543,7 +1553,7 @@ async function createProductionRoleRuntime(
             reviewAborter.signal.throwIfAborted();
             return true;
           };
-          const preflight = (): Promise<boolean> => untilAborted(reviewAborter.signal, readPreflight());
+          const preflight = (): Promise<boolean> => untilAborted(reviewAborter.signal, readPreflight);
           const publicationGateway =
             options.seams?.gateway ??
             createGhGateway(credential, (request) => runner({ ...request, signal: reviewAborter.signal }), environment);
