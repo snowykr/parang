@@ -570,6 +570,58 @@ test("SDK/core handled-error and fatal diagnostics cannot restore or persist cro
   }
 }, 30_000);
 
+test("host /proc and host temporary paths expose no credential channel in the sandbox", async () => {
+  const sentinel = `SYNTHETIC-HOST-PROC-${process.pid}-${Date.now()}`;
+  const key = "PARANG_TEST_HOST_PROC_SENTINEL";
+  const previous = process.env[key];
+  process.env[key] = sentinel;
+  const hostTmp = join(tmpdir(), `parang-host-tmp-${process.pid}-${Date.now()}`);
+  await writeFile(hostTmp, sentinel);
+  const fs = await import("node:fs");
+  const hostFd = fs.openSync(hostTmp, "r");
+  try {
+    const sandbox = await buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker });
+    try {
+      const result = await run(
+        sandbox,
+        `
+        const fs = require('node:fs');
+        const sentinel = ${JSON.stringify(sentinel)};
+        const hostPid = ${process.pid};
+        let readable = false;
+        try { fs.readFileSync('/proc/' + hostPid + '/environ', 'utf8'); readable = true; } catch {}
+        if (readable) throw new Error('host environ readable');
+        readable = false;
+        try { fs.readFileSync('/proc/' + hostPid + '/fd/${hostFd}', 'utf8'); readable = true; } catch {}
+        if (readable) throw new Error('host fd readable');
+        readable = false;
+        try { fs.readFileSync('/proc/' + hostPid + '/mem', 'utf8'); readable = true; } catch {}
+        if (readable) throw new Error('host memory readable');
+        // No host process may expose the sentinel, even when its /proc entry exists.
+        for (const name of fs.readdirSync('/proc')) {
+          if (!/^[0-9]+$/.test(name)) continue;
+          let environ = '';
+          try { environ = fs.readFileSync('/proc/' + name + '/environ', 'utf8'); } catch { continue; }
+          if (environ.includes(sentinel)) throw new Error('host environment leaked through /proc/' + name);
+        }
+        // /tmp is a private tmpfs, not the host temporary directory.
+        if (fs.existsSync(${JSON.stringify(hostTmp)})) throw new Error('host temporary path visible');
+        if (!fs.statSync('/tmp').isDirectory()) throw new Error('sandbox /tmp missing');
+        console.log('channels-closed');
+      `,
+      );
+      expect(result).toMatchObject({ exitCode: 0, stdout: "channels-closed\n", stderr: "" });
+    } finally {
+      await sandbox.provider.cleanup();
+    }
+  } finally {
+    fs.closeSync(hostFd);
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+    await rm(hostTmp, { force: true });
+  }
+}, 30_000);
+
 test("provider content overlays reject symlinked caches and diagnostic files without following or copying them", async () => {
   const target = join(root, "synthetic-provider-link-target");
   await mkdir(target);

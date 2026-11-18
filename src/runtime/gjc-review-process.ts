@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, ftruncateSync, openSync } from "node:fs";
 import { rename, writeFile } from "node:fs/promises";
 import {
   AuthBrokerClient,
@@ -24,10 +24,32 @@ import { sendReviewTerminalAnalysis } from "./review-terminal-handoff.js";
 
 /**
  * The host stdin is a memfd that still contains the credential envelope after
- * Bun has consumed it. Close fd 0 and reopen /dev/null before any model tool
- * can name /proc/self/fd/0 or /dev/stdin.
+ * Bun has consumed it. Every ancestor that inherited the descriptor (the
+ * supervisor, the shell launch wrapper, bwrap) refers to the same inode, so
+ * closing this process's fd 0 alone leaves the envelope readable through their
+ * `/proc/<pid>/fd` entries. Truncate the shared inode first, then close fd 0 and
+ * reopen /dev/null so a model tool cannot name /proc/self/fd/0 or /dev/stdin.
  */
 export function detachReviewStdin(): void {
+  // The memfd is created writable, so fd 0 is normally enough. A read-only
+  // descriptor (a pipe or a read-only reopen) cannot be truncated and reveals
+  // no retained envelope; reopening through /proc covers the writable-inode
+  // case where the file offset access mode differs.
+  try {
+    ftruncateSync(0, 0);
+  } catch {
+    let writable: number | undefined;
+    try {
+      writable = openSync("/proc/self/fd/0", "r+");
+      ftruncateSync(writable, 0);
+    } catch {
+    } finally {
+      if (writable !== undefined)
+        try {
+          closeSync(writable);
+        } catch {}
+    }
+  }
   try {
     closeSync(0);
   } catch {}
