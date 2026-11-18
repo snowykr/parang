@@ -2616,6 +2616,105 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /** True once this execution materialized or reserved a publication action. */
+  hasReviewPublicationAttempt(jobId: string): boolean {
+    const row = this.database.sqlite
+      .query<{ id: string }, [string]>("SELECT id FROM action_reservations WHERE owner_job_id = ? LIMIT 1")
+      .get(jobId);
+    return row !== null && row !== undefined;
+  }
+
+  /**
+   * Adopts a newer authenticated request epoch for one running execution on the
+   * identical head. This never manufactures authority: the open request row
+   * must still bind this exact head to the execution's sealed epoch, the job
+   * must still be the live claimed attempt, and no publication intent or action
+   * reservation may exist. It deliberately does not cancel live jobs.
+   */
+  resealReviewRequestEpoch(input: {
+    readonly repositoryId: string;
+    readonly pullRequestNumber: number;
+    readonly headSha: string;
+    readonly jobId: string;
+    readonly claimToken: string;
+    readonly sealedRequestEpoch: string;
+    readonly requestEpoch: string;
+  }): boolean {
+    if (!Number.isSafeInteger(input.pullRequestNumber) || input.pullRequestNumber < 1)
+      throw new TypeError("review request pull request number must be a positive safe integer");
+    if (!/^[0-9a-f]{40}$/i.test(input.headSha))
+      throw new TypeError("review request head SHA must be a 40-character Git commit ID");
+    if (input.jobId.length === 0 || input.claimToken.length === 0)
+      throw new TypeError("review request reseal requires a live claimed execution");
+    if (!Number.isFinite(Date.parse(input.sealedRequestEpoch)) || !Number.isFinite(Date.parse(input.requestEpoch)))
+      throw new TypeError("review request epochs must be finite timestamps");
+    if (input.requestEpoch === input.sealedRequestEpoch) return false;
+    return this.database.transaction(() => {
+      const request = this.database.sqlite
+        .query<
+          {
+            head_sha: string;
+            request_epoch: string | null;
+            requested_at: string | null;
+            observed_at: string;
+            cleared_at: string | null;
+          },
+          [string, number]
+        >(
+          "SELECT head_sha, request_epoch, requested_at, observed_at, cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(input.repositoryId, input.pullRequestNumber);
+      if (request === null || request === undefined || request.cleared_at !== null) return false;
+      if (request.head_sha.toLowerCase() !== input.headSha.toLowerCase()) return false;
+      const durableEpoch = request.request_epoch ?? request.requested_at ?? request.observed_at;
+      if (durableEpoch !== input.sealedRequestEpoch && durableEpoch !== input.requestEpoch) return false;
+      const job = this.database.sqlite
+        .query<{ request_epoch: string | null }, [string, string, string]>(
+          "SELECT request_epoch FROM review_jobs WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lower(head_sha) = lower(?)",
+        )
+        .get(input.jobId, input.claimToken, input.headSha);
+      if (job === null || job === undefined) return false;
+      if (job.request_epoch !== input.sealedRequestEpoch && job.request_epoch !== input.requestEpoch) return false;
+      const intent = this.database.sqlite
+        .query<{ id: string }, [string, number, string]>(
+          "SELECT id FROM review_publication_intents WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND channel = 'review' LIMIT 1",
+        )
+        .get(input.repositoryId, input.pullRequestNumber, input.headSha);
+      if (intent !== null && intent !== undefined) return false;
+      const reservation = this.database.sqlite
+        .query<{ id: string }, [string]>("SELECT id FROM action_reservations WHERE owner_job_id = ? LIMIT 1")
+        .get(input.jobId);
+      if (reservation !== null && reservation !== undefined) return false;
+      const requestUpdate = this.database.sqlite
+        .query(
+          `UPDATE review_requests SET request_epoch = ?
+           WHERE repository_id = ? AND pull_request_number = ? AND cleared_at IS NULL
+             AND lower(head_sha) = lower(?) AND COALESCE(request_epoch, requested_at, observed_at) IN (?, ?)`,
+        )
+        .run(
+          input.requestEpoch,
+          input.repositoryId,
+          input.pullRequestNumber,
+          input.headSha,
+          input.sealedRequestEpoch,
+          input.requestEpoch,
+        );
+      if (requestUpdate.changes !== 1) throw new Error("review request reseal lost its exact-head authority");
+      const jobUpdate = this.database.sqlite
+        .query(
+          `UPDATE review_jobs SET request_epoch = ?
+           WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND request_epoch IN (?, ?)`,
+        )
+        .run(input.requestEpoch, input.jobId, input.claimToken, input.sealedRequestEpoch, input.requestEpoch);
+      if (jobUpdate.changes !== 1) throw new Error("review request reseal lost its live execution claim");
+      const runUpdate = this.database.sqlite
+        .query("UPDATE review_runs SET request_epoch = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'")
+        .run(input.requestEpoch, input.claimToken, input.jobId);
+      if (runUpdate.changes !== 1) throw new Error("review request reseal has no running attempt");
+      return true;
+    });
+  }
+
   /** Clears visibility only after verified positive removal/closure evidence. */
   clearReviewRequest(repositoryId: string, pullRequestNumber: number, reason: string, headSha?: string): void {
     if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1)

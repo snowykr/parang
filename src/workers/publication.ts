@@ -82,7 +82,7 @@ interface PublicationDependenciesBase {
   >;
   readonly pr: HeadPullRequestRef;
   readonly body: string;
-  readonly allowCommentTarget?: boolean;
+  readonly allowCommentTarget?: boolean | (() => boolean);
   /** Final authenticated target selector, run before the synchronous fence. */
   readonly verifyMutationTarget: MutationTargetVerifier;
   /** Synchronous process gate checked in the same turn as the durable fence. */
@@ -91,6 +91,13 @@ interface PublicationDependenciesBase {
   readonly jobClaimToken?: string;
   readonly evidenceEpoch: string;
   readonly requestEpoch?: string;
+  /**
+   * Final request epoch after the last live authority re-read. The authority
+   * gate may adopt (re-seal) a newer epoch for the same head before any
+   * publication intent exists, so the durable intent must bind that adopted
+   * epoch rather than the admission snapshot.
+   */
+  readonly resolveRequestEpoch?: () => string | undefined;
   readonly ciFingerprint?: string;
   readonly baseSha: string;
   readonly reviewConfigId: string;
@@ -326,6 +333,7 @@ export async function publishReview(
           detail: { phase: "publication", code: "publication_prepost_transient", error: boundedError(error) },
         };
   }
+  const requestEpoch = dependencies.resolveRequestEpoch?.() ?? dependencies.requestEpoch;
   const identity: PublicationIntentV2Identity = {
     channel: dependencies.channel,
     repositoryId: dependencies.repositoryId,
@@ -339,7 +347,7 @@ export async function publishReview(
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projectionDigest,
     descriptionSnapshotKey: description.snapshotKey,
-    ...(dependencies.requestEpoch === undefined ? {} : { requestEpoch: dependencies.requestEpoch }),
+    ...(requestEpoch === undefined ? {} : { requestEpoch }),
     ...(dependencies.ciFingerprint === undefined ? {} : { ciFingerprint: dependencies.ciFingerprint }),
   };
   const store = dependencies.repositories;

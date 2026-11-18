@@ -786,6 +786,48 @@ test("post-fence AbortError cannot POST again or rematerialize when only request
   }
 });
 
+test("an ambiguous abandoned POST keeps one intent and zero further POSTs under epoch and mode drift", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = setupPublicationAuthority(repositories);
+    const body = v2Body(job, "APPROVED");
+    let posts = 0;
+    const failed = gateway(async (args) => {
+      if (args.includes("POST")) {
+        posts += 1;
+        throw new DOMException("cancelled", "AbortError");
+      }
+      return { exitCode: 0, stdout: "[]", stderr: "" };
+    });
+    await expect(publishReview("APPROVED", dependencies(repositories, job, body, failed))).resolves.toMatchObject({
+      kind: "ambiguous",
+    });
+    const retry = gateway(async (args) => {
+      if (args.includes("POST")) posts += 1;
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    });
+    await expect(
+      publishReview("APPROVED", {
+        ...dependencies(repositories, job, body, retry, "pr_comment"),
+        requestEpoch: "2026-08-30T00:00:00.000Z",
+      }),
+    ).resolves.toMatchObject({ kind: "stale", code: "publication_authority_mismatch" });
+    expect(posts).toBe(1);
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_publication_intents").get(),
+    ).toEqual({ count: 1 });
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations").get(),
+    ).toEqual({ count: 1 });
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+      { publication_target: "formal_review" },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
 test("managed publisher reuse requires a valid login and the same stable identity and host", () => {
   const database = new ParangDatabase(":memory:");
   try {

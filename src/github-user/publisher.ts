@@ -226,7 +226,7 @@ export async function publishVerdict(
   verdict: Verdict,
   pr: HeadPullRequestRef,
   body: string,
-  allowCommentTarget: boolean,
+  allowCommentTarget: boolean | (() => boolean),
   verifyMutationTarget: MutationTargetVerifier,
   beforePost: BeforePost,
 ): Promise<PublishedVerdict> {
@@ -244,7 +244,10 @@ export async function publishVerdict(
   if (target !== "formal_review" && target !== "pr_comment") {
     throw new PublicationFailure("preflight", "Mutation target verifier returned an invalid target");
   }
-  if (target === "pr_comment" && !allowCommentTarget)
+  if (
+    target === "pr_comment" &&
+    !(typeof allowCommentTarget === "function" ? allowCommentTarget() : allowCommentTarget)
+  )
     throw new PublicationFailure("preflight", "Pull request comment target is not authorized");
   try {
     beforePost(target);

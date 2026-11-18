@@ -150,6 +150,7 @@ function admitNativeJob(
   requestEpoch = new Date().toISOString(),
   claim = true,
   description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+  requestAuthority: "assignment" | "manual" = "manual",
 ): ReviewJob {
   repositories.upsertRepository({ ...configured, githubHost: configured.githubHost ?? "github.com" });
   repositories.insertOrGetReviewDescriptionSnapshot({
@@ -170,13 +171,112 @@ function admitNativeJob(
     undefined,
     true,
     0,
-    "manual",
+    requestAuthority,
   );
   expect(queued).not.toBeNull();
   if (!claim) return queued!;
   const claimed = repositories.claimNextReviewJob();
   expect(claimed).not.toBeNull();
   return claimed!;
+}
+
+function runIdFor(database: ParangDatabase, jobId: string): string {
+  const run = database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ?").get(jobId);
+  if (!run) throw new Error("missing review run for job");
+  return run.id;
+}
+
+interface AssignmentAuthorityState {
+  currentHeadSha: string;
+  requestedAt: string;
+  /** Live authenticated review-request evidence for this exact head. */
+  requested: boolean;
+  /** Live `requestedReviewers` membership deciding the publication mode. */
+  pendingReviewer: boolean;
+  readonly description: ReturnType<typeof createDescriptionObservationV1>;
+}
+
+function admitAssignedNativeJob(
+  repositories: Repositories,
+  requestedAt: string,
+  description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+): ReviewJob {
+  repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestedAt,
+  });
+  return admitNativeJob(repositories, repository, requestedAt, false, description, "assignment");
+}
+
+/** Assignment-authority worker whose live GitHub request evidence can drift mid-run. */
+async function assignmentReviewRuntime(
+  repositories: Repositories,
+  state: AssignmentAuthorityState,
+  onSession?: () => void,
+): Promise<{
+  readonly runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
+  readonly posts: () => number;
+  readonly postEvents: () => readonly string[];
+  readonly launches: () => number;
+}> {
+  let posts = 0;
+  const postEvents: string[] = [];
+  let launches = 0;
+  const livePullRequest = () => ({
+    ...pullRequest,
+    headRefOid: state.currentHeadSha,
+    requestedReviewers: state.pendingReviewer ? ["reviewer"] : [],
+  });
+  const gateway = nativeGateway({
+    verifyUser: async () => ({ login: "reviewer" }),
+    getPullRequest: async () => livePullRequest(),
+    getPullRequestChecks: async () => [],
+    getCoherentPullRequestObservation: async () => ({
+      pullRequest: livePullRequest(),
+      checks: [],
+      description: state.description,
+    }),
+    listReviewRequestedPullRequests: async () =>
+      state.requested ? [{ number: 7, headSha: state.currentHeadSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
+    getPullRequestReviewRequests: async () =>
+      state.requested ? [{ login: "reviewer", requestedAt: state.requestedAt }] : [],
+    getPullRequestReviews: async () => [],
+    run: async (args: readonly string[], stdin: string | Uint8Array) => {
+      if (args.includes("POST")) {
+        posts += 1;
+        postEvents.push(String(JSON.parse(String(stdin)).event));
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ submitted_at: "2026-09-03T00:30:00.000Z" }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  } as unknown as GhGateway);
+  const runtime = await createProductionReviewWorkerRuntime({
+    config: { providers: { github: {} }, repositories: [repository] },
+    repositories,
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "github-token",
+      PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+      PARANG_GJC_AGENT_DIR: "/gjc-agent",
+    },
+    seams: {
+      gateway,
+      createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+      runReviewSession: async () => {
+        launches += 1;
+        onSession?.();
+        return { stdout: analysisOutput(), stderr: "" };
+      },
+    },
+  });
+  return { runtime, posts: () => posts, postEvents: () => postEvents, launches: () => launches };
 }
 
 for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
@@ -1212,7 +1312,6 @@ for (const scenario of [
           "head_drift",
           "base_drift",
           "description_drift",
-          "mode_drift",
           "author_drift",
           "identity_drift",
           "configured_login_renamed",
@@ -1225,7 +1324,6 @@ for (const scenario of [
             head_drift: "head_changed",
             base_drift: "base_changed",
             description_drift: "description_changed",
-            mode_drift: "request_not_active",
             author_drift: "request_not_active",
             identity_drift: "request_not_active",
             configured_login_renamed: "publication_prepost_transient",
@@ -1253,8 +1351,25 @@ for (const scenario of [
           expect(execution.detail).not.toHaveProperty("reviewId");
           expect(postedPayload).toMatchObject({ commit_id: headSha });
           expect(postedPayload?.event).toBe(
-            scenario === "self" || scenario === "not_requested" ? "COMMENT" : "APPROVE",
+            scenario === "self" || scenario === "not_requested" || scenario === "mode_drift" ? "COMMENT" : "APPROVE",
           );
+          if (scenario === "mode_drift") {
+            expect(execution.completion?.detail).toMatchObject({
+              admissionPublicationMode: "formal_review",
+              publicationMode: "comment_review",
+              modeReselected: true,
+            });
+            expect(
+              database.sqlite
+                .query(
+                  "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.publication.mode_reselected'",
+                )
+                .get(),
+            ).toEqual({ count: 1 });
+            expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+              { publication_target: "pr_comment" },
+            ]);
+          }
           expect(postedArgs[1]).toBe(
             scenario === "registered_only" ? "repos/Acme/Widget/pulls/7/reviews" : "repos/acme/widget/pulls/7/reviews",
           );
@@ -3465,3 +3580,242 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
     }
   });
 }
+
+test("an epoch drift on the identical head before publication re-seals exactly one review", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = "2026-09-03T00:05:00.000Z";
+    const state: AssignmentAuthorityState = {
+      currentHeadSha: headSha,
+      requestedAt: sealedEpoch,
+      requested: true,
+      pendingReviewer: false,
+      description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+    };
+    const job = admitAssignedNativeJob(repositories, sealedEpoch, state.description);
+    const harness = await assignmentReviewRuntime(repositories, state, () => {
+      // The reviewer request appears while the analysis is still running.
+      state.requestedAt = liveEpoch;
+      state.pendingReviewer = true;
+    });
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(harness.launches()).toBe(1);
+    expect(harness.posts()).toBe(1);
+    expect(
+      database.sqlite
+        .query("SELECT request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ request_epoch: liveEpoch });
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: liveEpoch,
+    });
+    expect(database.sqlite.query("SELECT request_epoch, state FROM review_publication_intents").all()).toEqual([
+      { request_epoch: liveEpoch, state: "CONFIRMED" },
+    ]);
+    const resealed = database.sqlite
+      .query<{ subject: string; detail_json: string }, []>(
+        "SELECT subject, detail_json FROM audit_log WHERE event_type = 'review.request.epoch_resealed'",
+      )
+      .all();
+    expect(resealed).toHaveLength(1);
+    expect(resealed[0]!.subject).toBe(`7:${headSha}`);
+    expect(JSON.parse(resealed[0]!.detail_json)).toEqual({
+      sealedRequestEpoch: sealedEpoch,
+      liveRequestEpoch: liveEpoch,
+      durableRequestEpoch: sealedEpoch,
+    });
+    const reselected = database.sqlite
+      .query<{ subject: string; detail_json: string }, []>(
+        "SELECT subject, detail_json FROM audit_log WHERE event_type = 'review.publication.mode_reselected'",
+      )
+      .all();
+    expect(reselected).toHaveLength(1);
+    expect(reselected[0]!.subject).toBe(`7:${headSha}`);
+    expect(JSON.parse(reselected[0]!.detail_json)).toEqual({
+      admittedHeadSha: headSha,
+      submissionHeadSha: headSha,
+      requestedReviewers: ["reviewer"],
+      publisherLogin: "reviewer",
+      admissionMode: "comment_review",
+      publicationMode: "formal_review",
+    });
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+      { publication_target: "formal_review" },
+    ]);
+    expect(
+      database.sqlite
+        .query("SELECT outcome_kind, outcome_code FROM review_runs WHERE id = ?")
+        .get(runIdFor(database, job.id)),
+    ).toEqual({ outcome_kind: "completed_publication", outcome_code: "publication_confirmed" });
+  } finally {
+    database.close();
+  }
+});
+
+test("an epoch drift with a newer head ends stale and admits a fresh attempt", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = "2026-09-03T00:05:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const state: AssignmentAuthorityState = {
+      currentHeadSha: headSha,
+      requestedAt: sealedEpoch,
+      requested: true,
+      pendingReviewer: true,
+      description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+    };
+    const job = admitAssignedNativeJob(repositories, sealedEpoch, state.description);
+    const harness = await assignmentReviewRuntime(repositories, state, () => {
+      state.currentHeadSha = advancedHead;
+      state.requestedAt = liveEpoch;
+    });
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+
+    expect(harness.posts()).toBe(0);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "CANCELLED",
+      completion_code: "head_changed",
+    });
+    expect(
+      database.sqlite
+        .query("SELECT outcome_kind, outcome_code FROM review_runs WHERE id = ?")
+        .get(runIdFor(database, job.id)),
+    ).toEqual({ outcome_kind: "stale_head", outcome_code: "head_changed" });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.request.epoch_resealed'")
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(
+      database.sqlite
+        .query("SELECT request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ request_epoch: sealedEpoch });
+
+    // The control loop admits a fresh attempt for the new exact head.
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: advancedHead,
+      source: "poll",
+      requestedAt: liveEpoch,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, advancedHead, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(repository.id, 7, advancedHead, {
+      baseSha,
+      reviewConfigId,
+      policyDigest: gjcReviewPolicyDigest(),
+      requestEpoch: liveEpoch,
+    });
+    expect(queued).toMatchObject({ state: "QUEUED", headSha: advancedHead, requestEpoch: liveEpoch });
+  } finally {
+    database.close();
+  }
+});
+
+test("a cleared request during publication preflight fails closed without re-sealing", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const state: AssignmentAuthorityState = {
+      currentHeadSha: headSha,
+      requestedAt: sealedEpoch,
+      requested: true,
+      // The pending reviewer is still listed while the request evidence is gone.
+      pendingReviewer: true,
+      description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+    };
+    const job = admitAssignedNativeJob(repositories, sealedEpoch, state.description);
+    const harness = await assignmentReviewRuntime(repositories, state, () => {
+      state.requested = false;
+      state.pendingReviewer = false;
+    });
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+
+    expect(harness.posts()).toBe(0);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "CANCELLED",
+      completion_code: "request_not_active",
+    });
+    expect(
+      database.sqlite
+        .query("SELECT outcome_kind, outcome_code FROM review_runs WHERE id = ?")
+        .get(runIdFor(database, job.id)),
+    ).toEqual({ outcome_kind: "stale_request", outcome_code: "request_not_active" });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.request.epoch_resealed'")
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(
+      database.sqlite
+        .query("SELECT request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ request_epoch: sealedEpoch });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 0,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("a manual job with no live request publishes one comment review", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const state: AssignmentAuthorityState = {
+      currentHeadSha: headSha,
+      requestedAt: "2026-09-03T00:00:00.000Z",
+      requested: false,
+      pendingReviewer: true,
+      description,
+    };
+    const job = admitNativeJob(repositories, repository, state.requestedAt, false, description, "manual");
+    const harness = await assignmentReviewRuntime(repositories, state, () => {
+      state.pendingReviewer = false;
+    });
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+
+    expect(harness.posts()).toBe(1);
+    expect(harness.postEvents()).toEqual(["COMMENT"]);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+      { publication_target: "pr_comment" },
+    ]);
+    const reselected = database.sqlite
+      .query<{ detail_json: string }, []>(
+        "SELECT detail_json FROM audit_log WHERE event_type = 'review.publication.mode_reselected'",
+      )
+      .all();
+    expect(reselected).toHaveLength(1);
+    expect(JSON.parse(reselected[0]!.detail_json)).toEqual({
+      admittedHeadSha: headSha,
+      submissionHeadSha: headSha,
+      requestedReviewers: [],
+      publisherLogin: "reviewer",
+      admissionMode: "formal_review",
+      publicationMode: "comment_review",
+    });
+  } finally {
+    database.close();
+  }
+});

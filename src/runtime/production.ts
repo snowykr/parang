@@ -438,6 +438,18 @@ async function createProductionRoleRuntime(
     headSha: string,
     expectedRequestEpoch?: string,
     authenticatedLogin = viewer.login,
+    resealOptions?: Readonly<{
+      /**
+       * Adopts a newer live epoch for this exact execution. Returns true only
+       * when the durable request, the running job, and its live attempt were
+       * re-sealed together before any publication attempt existed.
+       */
+      readonly reseal: (input: {
+        readonly sealedRequestEpoch: string;
+        readonly liveRequestEpoch: string;
+        readonly durableRequestEpoch: string | undefined;
+      }) => boolean;
+    }>,
   ): Promise<boolean> => {
     const live = await freshReviewRequestAuthority(repository, pullRequestNumber, headSha, authenticatedLogin);
     if (live.kind !== "requested") {
@@ -453,7 +465,35 @@ async function createProductionRoleRuntime(
       return false;
     }
     const durableEpoch = durableRequestEpoch(repository.id, pullRequestNumber, headSha);
-    const current = reviewRequestEpochsConverge(live.requestEpoch, durableEpoch, expectedRequestEpoch);
+    let current = reviewRequestEpochsConverge(live.requestEpoch, durableEpoch, expectedRequestEpoch);
+    let adoptedRequestEpoch = expectedRequestEpoch;
+    // A newer request on the identical head is a re-review ask, not a reason to
+    // discard finished analysis. Adopt it only while the execution has not yet
+    // produced any publication attempt; the durable store refuses otherwise.
+    if (
+      !current &&
+      expectedRequestEpoch !== undefined &&
+      live.requestEpoch !== expectedRequestEpoch &&
+      (durableEpoch === expectedRequestEpoch || durableEpoch === live.requestEpoch) &&
+      resealOptions?.reseal({
+        sealedRequestEpoch: expectedRequestEpoch,
+        liveRequestEpoch: live.requestEpoch,
+        durableRequestEpoch: durableEpoch,
+      }) === true
+    ) {
+      options.repositories.appendAudit(
+        repository.id,
+        "review.request.epoch_resealed",
+        `${pullRequestNumber}:${headSha}`,
+        {
+          sealedRequestEpoch: expectedRequestEpoch,
+          liveRequestEpoch: live.requestEpoch,
+          durableRequestEpoch: durableEpoch ?? null,
+        },
+      );
+      current = true;
+      adoptedRequestEpoch = live.requestEpoch;
+    }
     // Every gate with a sealed epoch checks the same live + durable invariant
     // locally; the final publication verifier is defense in depth, not a substitute.
     if (!current) {
@@ -471,7 +511,7 @@ async function createProductionRoleRuntime(
       );
       return false;
     }
-    const completedRequestEpoch = expectedRequestEpoch ?? live.requestEpoch;
+    const completedRequestEpoch = adoptedRequestEpoch ?? live.requestEpoch;
     if (
       options.repositories.hasEffectiveFormalReview(repository.id, pullRequestNumber, headSha, completedRequestEpoch)
     ) {
@@ -897,12 +937,25 @@ async function createProductionRoleRuntime(
         options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
       const preset = resolveGjcPreset(executionConfig.gjc?.preset);
       const repository = options.repositories.getEnabledRepository(job.repositoryId);
+      // The execution's request epoch may be re-sealed before any publication
+      // attempt exists; completions must report the adopted epoch.
+      const executionJob: {
+        evidenceEpoch?: string;
+        requestEpoch?: string;
+        ciFingerprint?: string;
+        policyDigest?: string;
+      } = {
+        ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+        ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+        ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+        ...(job.policyDigest === undefined ? {} : { policyDigest: job.policyDigest }),
+      };
       const detailFailure = (code: string, reason: string, kind: ReviewCompletion["kind"]) => {
         return {
           verdict: "OWNER_CONFIRMATION_REQUIRED" as const,
           detail: { phase: "controller", code, reason, preset } as const,
           completion: executionCompletion(
-            job,
+            executionJob,
             kind,
             code,
             { phase: "controller", code, reason, preset },
@@ -923,6 +976,34 @@ async function createProductionRoleRuntime(
         );
       if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
         return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
+      const resealRequestEpoch = (input: {
+        readonly sealedRequestEpoch: string;
+        readonly liveRequestEpoch: string;
+        readonly durableRequestEpoch: string | undefined;
+      }): boolean => {
+        if (job.requestAuthority === "manual" || !job.claimToken) return false;
+        const resealed = options.repositories.resealReviewRequestEpoch({
+          repositoryId: repository.id,
+          pullRequestNumber: job.pullRequestNumber,
+          headSha: job.headSha,
+          jobId: job.id,
+          claimToken: job.claimToken,
+          sealedRequestEpoch: input.sealedRequestEpoch,
+          requestEpoch: input.liveRequestEpoch,
+        });
+        if (!resealed) return false;
+        executionJob.requestEpoch = input.liveRequestEpoch;
+        return true;
+      };
+      const recheckReviewRequestAuthority = () =>
+        reviewRequestAuthorityIsCurrent(
+          repository,
+          job.pullRequestNumber,
+          job.headSha,
+          executionJob.requestEpoch,
+          viewer.login,
+          { reseal: resealRequestEpoch },
+        );
       const pr = await gateway.getPullRequest({
         owner: repository.owner,
         repo: repository.name,
@@ -944,10 +1025,7 @@ async function createProductionRoleRuntime(
         (pr.isDraft && job.requestAuthority !== "manual")
       )
         return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
-      if (
-        job.requestAuthority !== "manual" &&
-        !(await reviewRequestAuthorityIsCurrent(repository, job.pullRequestNumber, job.headSha, job.requestEpoch))
-      )
+      if (job.requestAuthority !== "manual" && !(await recheckReviewRequestAuthority()))
         return detailFailure(
           "request_not_active",
           "Review request is no longer active for this exact head.",
@@ -966,6 +1044,14 @@ async function createProductionRoleRuntime(
           : coherent.pullRequest.requestedReviewers.some((login) => login.toLowerCase() === viewer.login.toLowerCase())
             ? undefined
             : "not_requested";
+      // Publication mode is decided at publication time from live authorization.
+      // Both the admission snapshot and the used mode stay observable.
+      const admissionCommentReason = commentReason;
+      let publicationCommentReason = admissionCommentReason;
+      let publicationModeAdopted = false;
+      let publicationModeReselected = false;
+      const publicationMode = (reason: string | undefined): "formal_review" | "comment_review" =>
+        reason === undefined ? "formal_review" : "comment_review";
       if (commentReason === "self_authored" && repository.commentOnSelfReview === false)
         return detailFailure(
           "self_review_unpublishable",
@@ -997,11 +1083,12 @@ async function createProductionRoleRuntime(
         repo: repository.name,
         number: job.pullRequestNumber,
       };
+      const sealedRequestEpoch = executionJob.requestEpoch;
       if (
         !job.claimToken ||
         !job.evidenceEpoch ||
         !job.policyDigest ||
-        !job.requestEpoch ||
+        !sealedRequestEpoch ||
         !job.observedDescriptionDigest ||
         !job.projectionDigest ||
         !job.reviewConfigId
@@ -1029,7 +1116,7 @@ async function createProductionRoleRuntime(
         headSha: job.headSha,
         baseSha: job.baseSha,
         evidenceEpoch: job.evidenceEpoch,
-        requestEpoch: job.requestEpoch,
+        requestEpoch: sealedRequestEpoch,
         ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
         reviewConfigId: job.reviewConfigId,
         policyDigest: job.policyDigest,
@@ -1316,7 +1403,7 @@ async function createProductionRoleRuntime(
               return {
                 detail,
                 completion: executionCompletion(
-                  job,
+                  executionJob,
                   "runtime_failure",
                   detail.code,
                   detail,
@@ -1473,10 +1560,7 @@ async function createProductionRoleRuntime(
                 ? undefined
                 : "not_requested";
             if (currentSelf && liveRepository.commentOnSelfReview === false) return reject("self_review_unpublishable");
-            if (
-              currentReason !== commentReason ||
-              latest.pullRequest.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase()
-            )
+            if (latest.pullRequest.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase())
               return reject("request_not_active");
             if (
               job.requestAuthority !== "manual" &&
@@ -1484,11 +1568,42 @@ async function createProductionRoleRuntime(
                 liveRepository,
                 job.pullRequestNumber,
                 job.headSha,
-                job.requestEpoch,
+                executionJob.requestEpoch,
                 authenticated.login,
+                { reseal: resealRequestEpoch },
               ))
             )
               return reject("request_not_active");
+            // Authorization is settled; select the mode from the same live
+            // observation. The exact head is the content identity, so an
+            // authorization change never discards completed analysis.
+            if (!publicationModeAdopted) {
+              if (
+                options.repositories.hasReviewPublicationAttempt(job.id) &&
+                currentReason !== publicationCommentReason
+              )
+                return reject("request_not_active");
+              publicationCommentReason = currentReason;
+              publicationModeAdopted = true;
+              if (currentReason !== admissionCommentReason) {
+                publicationModeReselected = true;
+                options.repositories.appendAudit(
+                  repository.id,
+                  "review.publication.mode_reselected",
+                  `${job.pullRequestNumber}:${job.headSha}`,
+                  {
+                    admittedHeadSha: job.headSha,
+                    submissionHeadSha: latest.pullRequest.headRefOid,
+                    requestedReviewers: latest.pullRequest.requestedReviewers,
+                    publisherLogin: authenticated.login,
+                    admissionMode: publicationMode(admissionCommentReason),
+                    publicationMode: publicationMode(currentReason),
+                  },
+                );
+              }
+            } else if (currentReason !== publicationCommentReason) {
+              return reject("request_not_active");
+            }
             const currentChecks = latest.checks.filter((check) => !isNeedsHuman(check));
             if (job.requestAuthority !== "manual" && currentChecks.some((check) => check.running === true))
               return reject("ci_running");
@@ -1544,7 +1659,8 @@ async function createProductionRoleRuntime(
             },
             jobId: job.id,
             jobClaimToken: job.claimToken,
-            allowCommentTarget: commentReason !== undefined,
+            resolveRequestEpoch: () => executionJob.requestEpoch,
+            allowCommentTarget: () => publicationCommentReason !== undefined,
             isCurrent: preflight,
             currentDisposition: async () => disposition,
             verifyMutationTarget: async () => {
@@ -1564,7 +1680,7 @@ async function createProductionRoleRuntime(
                 };
                 throw new PublicationFailure("preflight", reasons[disposition ?? "request_not_active"]);
               }
-              return commentReason === undefined ? "formal_review" : "pr_comment";
+              return publicationCommentReason === undefined ? "formal_review" : "pr_comment";
             },
             mutationAllowed: () =>
               !reviewAborter.signal.aborted && options.repositories.nativeTreeCustodyStatusV2().stranded === 0,
@@ -1574,8 +1690,11 @@ async function createProductionRoleRuntime(
             phase: "publication",
             code: outcomeCode,
             preset,
-            publicationMode: commentReason === undefined ? "formal_review" : "comment_review",
-            ...(commentReason === undefined ? {} : { commentReason }),
+            publicationMode: publicationMode(publicationCommentReason),
+            ...(publicationCommentReason === undefined ? {} : { commentReason: publicationCommentReason }),
+            admissionPublicationMode: publicationMode(admissionCommentReason),
+            ...(admissionCommentReason === undefined ? {} : { admissionCommentReason }),
+            modeReselected: publicationModeReselected,
             pullRequestUrl,
             admittedHeadSha: job.headSha,
             reviewHeadSha: job.headSha,
@@ -1590,7 +1709,7 @@ async function createProductionRoleRuntime(
             return {
               detail,
               completion: executionCompletion(
-                job,
+                executionJob,
                 "completed_publication",
                 outcome.code,
                 detail,
@@ -1603,7 +1722,7 @@ async function createProductionRoleRuntime(
             return {
               detail,
               completion: executionCompletion(
-                job,
+                executionJob,
                 outcome.kind === "ambiguous" ? "publication_reconciliation" : "publication_duplicate",
                 outcome.code,
                 detail,
@@ -1616,7 +1735,7 @@ async function createProductionRoleRuntime(
             return {
               detail,
               completion: executionCompletion(
-                job,
+                executionJob,
                 "runtime_failure",
                 "review_session_stale",
                 detail,
@@ -1629,7 +1748,7 @@ async function createProductionRoleRuntime(
             return {
               detail,
               completion: executionCompletion(
-                job,
+                executionJob,
                 "runtime_failure",
                 outcome.code,
                 detail,
@@ -1652,7 +1771,7 @@ async function createProductionRoleRuntime(
           return {
             detail,
             completion: executionCompletion(
-              job,
+              executionJob,
               kind,
               outcomeCode,
               detail,
@@ -1670,7 +1789,7 @@ async function createProductionRoleRuntime(
             return {
               detail,
               completion: executionCompletion(
-                job,
+                executionJob,
                 "runtime_failure",
                 detail.code,
                 detail,
