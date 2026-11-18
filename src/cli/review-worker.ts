@@ -5,6 +5,7 @@ import { startWebhookServer } from "../http/server.js";
 import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
+import { sweepStaleReviewProviderViews } from "../runtime/gjc-review-provider-view.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
 import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
 import { createSupervisedCommandRunner } from "../runtime/production-command.js";
@@ -67,6 +68,14 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     const maxAgeMs = nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000);
     const port = portFromEnvironment("PARANG_WORKER_METRICS_PORT", 8788);
     if (shutdown.signal.aborted) return;
+    // A crashed review can leave its private provider view behind. This worker is
+    // the only owner of those directories, so each start removes abandoned ones.
+    // An unreadable or live view is left alone; the sweep never fails startup.
+    try {
+      await sweepStaleReviewProviderViews(process.env.PARANG_GJC_AGENT_DIR);
+    } catch {
+      // Best-effort host cleanup only.
+    }
     releaseLock = await acquireNativeFileLock(databasePath, 0);
     if (shutdown.signal.aborted) return;
     database = new ParangDatabase(databasePath);

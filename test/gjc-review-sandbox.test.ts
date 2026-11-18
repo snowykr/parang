@@ -13,7 +13,18 @@ let cwd: string;
 let agentDir: string;
 /** Stand-in host authority: sandbox argv tests never dial it. */
 const testBroker = () =>
-  Promise.resolve({ url: "http://127.0.0.1:9", token: "test-broker-token", release: async () => {} });
+  Promise.resolve({
+    url: "http://127.0.0.1:9",
+    token: "test-broker-token",
+    startupAuth: {
+      broker: null,
+      credentialStoreIdentity: "local:unused",
+      credentialRankingMode: "balanced" as const,
+      credentialPins: {},
+      credentialPreferences: {},
+    },
+    release: async () => {},
+  });
 
 beforeEach(async () => {
   root = await realpath(await mkdtemp(join(tmpdir(), "parang-sandbox-test-")));

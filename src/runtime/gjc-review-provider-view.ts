@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
-import { lstatSync } from "node:fs";
+import { type Dirent, lstatSync } from "node:fs";
 import { chmod, lstat, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
+import { redactCredentialMaterial } from "../review/renderer.js";
 
 /**
  * Non-secret provider configuration copied into a review sandbox. Everything
@@ -15,6 +17,13 @@ const PRIVATE_FILE = /^gjc-(?:error|crash)(?:\.log|-events\.jsonl|-index\.json)(
 const MAX_VISIBLE_BYTES = 1_048_576;
 const MAX_CREDENTIAL_BYTES = 393_216;
 const MAX_DEPTH = 32;
+const PROVIDER_VIEW_PREFIX = ".review-provider-";
+/** Only an abandoned view is swept; a live review keeps its mount for its whole run. */
+const STALE_PROVIDER_VIEW_MS = 6 * 60 * 60 * 1_000;
+
+/** Matches one absolute URL token inside a provider configuration string. */
+const URL_TOKEN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
+const URL_USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/i;
 
 /** Whole provider-config maps whose values cannot be classified as non-secret. */
 const HIDDEN_CONFIG_MAPS = new Set(["headers", "header"]);
@@ -65,18 +74,34 @@ export interface ReviewProviderView {
 export interface ReviewBrokerEndpoint {
   readonly url: string;
   readonly token: string;
+  /**
+   * Startup authority the host resolved against the real provider store. It is
+   * reported by the broker process so the worker never imports the SDK module
+   * graph, which installs process-wide signal handlers that would replace the
+   * worker's own graceful shutdown.
+   */
+  readonly startupAuth: StartupAuthConfigSnapshot;
   release(): Promise<void>;
 }
 
-export interface ReviewProviderViewOptions {
-  /**
-   * Host-owned authority for OAuth refresh. When the host has no external
-   * broker and the snapshot carries a refresher-capable credential, the child
-   * proxies refresh to this one host store instead of refreshing a private
-   * copy, so concurrent reviews cannot replay a rotating refresh token.
-   */
-  readonly acquireBroker?: () => Promise<ReviewBrokerEndpoint>;
-}
+export type ReviewProviderViewOptions =
+  | {
+      /**
+       * Host-owned authority for OAuth refresh. Refresh runs against this one
+       * host store instead of a private copy, so concurrent reviews cannot
+       * replay a rotating refresh token.
+       */
+      readonly acquireBroker: () => Promise<ReviewBrokerEndpoint>;
+      readonly startupAuth?: never;
+    }
+  | {
+      readonly acquireBroker?: never;
+      /**
+       * Direct-call authority for hosts that already resolved it. The view
+       * builder never resolves startup auth in-process.
+       */
+      readonly startupAuth: StartupAuthConfigSnapshot;
+    };
 
 /**
  * models.yml credential values may name an environment variable or a literal.
@@ -130,13 +155,29 @@ function isSecretKey(key: string): boolean {
   );
 }
 
+/**
+ * Scrubs one provider configuration string. A URL query or fragment cannot be
+ * classified as non-secret: no generic gateway key is credential-shaped, so a
+ * value carrying one is dropped (fail closed) instead of copied into a view a
+ * model filesystem tool can read. Recognized credential material is redacted
+ * everywhere else in the string.
+ */
+function scrubConfigString(value: string): string | undefined {
+  // Credential redaction also removes zero-width and soft-hyphen code points, so
+  // a query split by them is still recognized as a query.
+  const redacted = redactCredentialMaterial(value);
+  for (const [token] of redacted.matchAll(URL_TOKEN)) {
+    if (token.includes("?") || token.includes("#")) return undefined;
+  }
+  return redacted.replace(URL_TOKEN, (token) => token.replace(URL_USERINFO, "$1[redacted]@"));
+}
+
 /** Removes credential-bearing values while preserving every non-secret setting. */
 export function scrubProviderConfig(value: unknown, depth = 0): unknown {
   if (depth > MAX_DEPTH) return undefined;
   if (Array.isArray(value))
     return value.map((entry) => scrubProviderConfig(entry, depth + 1)).filter((entry) => entry !== undefined);
-  if (typeof value === "string")
-    return value.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/@\s]+(?::[^/@\s]*)?@/gi, "$1[redacted]@");
+  if (typeof value === "string") return scrubConfigString(value);
   if (!isRecord(value)) return value;
   const result: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
@@ -248,18 +289,70 @@ function decodePatch(text: string): ReviewCredentialPatchRow[] {
 }
 
 /**
+ * Creates the private host directory that becomes the review's provider mount.
+ * The provider parent is preferred, but a read-only parent (EACCES/EROFS) falls
+ * back to the private system temporary directory. The fallback reveals no
+ * provider state layout and is still mode 0700 and bind-mounted alone, so it
+ * never exposes a model-readable credential path.
+ */
+async function createProviderViewDirectory(agentDir: string): Promise<string> {
+  try {
+    return await mkdtemp(join(dirname(agentDir), PROVIDER_VIEW_PREFIX));
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    if (code !== "EACCES" && code !== "EROFS" && code !== "EPERM") throw error;
+    return await mkdtemp(join(tmpdir(), PROVIDER_VIEW_PREFIX));
+  }
+}
+
+/**
+ * Removes provider views abandoned by a crashed review. Best effort by design:
+ * an unreadable or live entry is left alone, and startup never fails here.
+ */
+export async function sweepStaleReviewProviderViews(
+  agentDir: string | undefined,
+  now: number = Date.now(),
+): Promise<number> {
+  const roots = new Set<string>([tmpdir()]);
+  if (agentDir !== undefined) roots.add(dirname(agentDir));
+  let removed = 0;
+  for (const root of roots) {
+    let entries: Dirent[];
+    try {
+      entries = await readdir(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.name.startsWith(PROVIDER_VIEW_PREFIX) || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const path = join(root, entry.name);
+      try {
+        const metadata = await lstat(path);
+        if (now - metadata.mtimeMs < STALE_PROVIDER_VIEW_MS) continue;
+        await rm(path, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // A view that cannot be inspected or removed is not worth failing startup.
+      }
+    }
+  }
+  return removed;
+}
+
+/**
  * Builds a throwaway provider view that contains only non-secret configuration.
- * Credential rows and broker configuration travel to the review process over
- * stdin, so no credential-bearing path is reachable by a model filesystem tool.
+ * Broker configuration and the startup snapshot travel to the review process
+ * over stdin, so no credential-bearing path is reachable by a model filesystem
+ * tool and this module never loads the SDK in the worker process.
  */
 export async function buildGjcReviewProviderView(
   agentDir: string,
-  options: ReviewProviderViewOptions = {},
+  options: ReviewProviderViewOptions,
 ): Promise<ReviewProviderView> {
-  // The host path stays out of the sandbox environment: the sandbox binds this
-  // directory at a neutral in-sandbox path, so a model reading its own env
-  // learns nothing about the provider state layout.
-  const directory = await mkdtemp(join(dirname(agentDir), ".review-provider-"));
+  // The view path only names this attempt's private directory; the real provider
+  // path is never bound into the sandbox, so a model reading its own environment
+  // learns the provider layout but reaches none of it.
+  const directory = await createProviderViewDirectory(agentDir);
   let releaseBroker: (() => Promise<void>) | undefined;
   try {
     await chmod(directory, 0o700);
@@ -282,20 +375,25 @@ export async function buildGjcReviewProviderView(
         mode: 0o600,
       });
     }
-    const { resolveStartupAuthConfig } = await import("@gajae-code/coding-agent/session/startup-auth-config");
-    const startupAuth = await resolveStartupAuthConfig(agentDir);
-    let broker = startupAuth.broker;
-    let rows = broker === null ? readCredentialRows(agentDir) : [];
-    // The review sandbox always supplies a host authority. A child then never
+    // A host authority always serves a sandboxed review. The child then never
     // holds a raw credential, never performs a provider rotation, and never
     // writes credential material to a model-readable path. Concurrent reviews
     // also share the store refresh lease, so a rotating token cannot be
-    // replayed. The envelope transport below is only for direct callers.
-    if (broker === null && options.acquireBroker !== undefined) {
+    // replayed. The row-envelope transport below is only for direct callers
+    // that already resolved the startup authority themselves.
+    let startupAuth: StartupAuthConfigSnapshot;
+    let broker: StartupAuthConfigSnapshot["broker"];
+    let rows: readonly ReviewCredentialRow[];
+    if (options.acquireBroker !== undefined) {
       const endpoint = await options.acquireBroker();
       releaseBroker = endpoint.release;
+      startupAuth = endpoint.startupAuth;
       broker = { url: endpoint.url, token: endpoint.token };
       rows = [];
+    } else {
+      startupAuth = options.startupAuth;
+      broker = startupAuth.broker;
+      rows = broker === null ? readCredentialRows(agentDir) : [];
     }
     const credentials = encodeSnapshot({ version: 1, startupAuth, broker, rows });
     return {

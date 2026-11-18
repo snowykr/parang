@@ -1,12 +1,26 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import {
   buildGjcReviewProviderView,
   type ReviewCredentialSnapshot,
   scrubProviderConfig,
+  sweepStaleReviewProviderViews,
 } from "../src/runtime/gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "../src/runtime/gjc-review-sandbox.js";
 
@@ -25,6 +39,25 @@ beforeEach(async () => {
 afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
+
+/**
+ * Direct callers resolve startup auth themselves; the view builder never loads
+ * the SDK module graph to resolve it.
+ */
+function directStartupAuth(overrides: Partial<StartupAuthConfigSnapshot> = {}): StartupAuthConfigSnapshot {
+  return {
+    broker: null,
+    credentialStoreIdentity: `local:${join(agentDir, "agent.db")}`,
+    credentialRankingMode: "balanced",
+    credentialPins: {},
+    credentialPreferences: {},
+    ...overrides,
+  };
+}
+
+function buildDirectView() {
+  return buildGjcReviewProviderView(agentDir, { startupAuth: directStartupAuth() });
+}
 
 function createCredentialDatabase(rows: readonly { id: number; data: string }[]): void {
   const database = new Database(join(agentDir, "agent.db"));
@@ -81,7 +114,7 @@ test("only non-secret provider configuration is written into the view; unknown e
   await writeFile(join(agentDir, "opaque-fixture"), "OPAQUE-CANARY");
   createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "DB-API-KEY-CANARY" }) }]);
 
-  const view = await buildGjcReviewProviderView(agentDir);
+  const view = await buildDirectView();
   try {
     expect((await readdir(view.directory)).sort()).toEqual(["config.yml", "models.yml", "settings.json"]);
     const config = await readFile(join(view.directory, "config.yml"), "utf8");
@@ -129,7 +162,9 @@ test("broker mode keeps the broker token in the host envelope and out of the mou
     ].join("\n"),
   );
   createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "DB-API-KEY-CANARY" }) }]);
-  const view = await buildGjcReviewProviderView(agentDir);
+  const view = await buildGjcReviewProviderView(agentDir, {
+    startupAuth: directStartupAuth({ broker: { url: "https://broker.example.invalid", token: "BROKER-TOKEN-CANARY" } }),
+  });
   try {
     const snapshot = JSON.parse(view.credentials) as ReviewCredentialSnapshot;
     expect(snapshot.broker).toEqual({ url: "https://broker.example.invalid", token: "BROKER-TOKEN-CANARY" });
@@ -150,7 +185,12 @@ test("sandbox argv and environment never carry credentials or the real provider 
     cwd,
     agentDir,
     acquireAuthBroker: () =>
-      Promise.resolve({ url: "http://127.0.0.1:9", token: "test-broker-token", release: async () => {} }),
+      Promise.resolve({
+        url: "http://127.0.0.1:9",
+        token: "test-broker-token",
+        startupAuth: directStartupAuth(),
+        release: async () => {},
+      }),
   });
   try {
     const surface = [...sandbox.args, ...Object.entries(sandbox.environment).flat()].join("\n");
@@ -172,7 +212,7 @@ test("credential patches apply only to rows captured at review start", async () 
     { id: 7, data: JSON.stringify({ key: "ORIGINAL-7" }) },
     { id: 8, data: JSON.stringify({ key: "ORIGINAL-8" }) },
   ]);
-  const view = await buildGjcReviewProviderView(agentDir);
+  const view = await buildDirectView();
   const patch = join(root, "credential.patch.json");
   try {
     await writeFile(
@@ -246,6 +286,126 @@ test("config scrubbing drops every credential-bearing key and preserves ordinary
   });
 });
 
+test("URL query strings and fragments are dropped and credential material is redacted everywhere", () => {
+  // A generic gateway key is not credential-shaped, so a query or fragment can
+  // never be classified as non-secret; the whole value is dropped instead.
+  expect(
+    scrubProviderConfig({
+      providers: {
+        gemini: { baseUrl: "https://gateway.example.invalid/v1?key=AIzaQUERY-CANARY" },
+        openai: { baseUrl: "https://gateway.example.invalid/v1#access_token=FRAGMENT-CANARY" },
+        anthropic: { baseUrl: "https://gateway.example.invalid/v1" },
+      },
+      modelRoles: { default: "openai/gpt-5" },
+      note: "gateway key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWX came from a note",
+      // A query split by zero-width code points is still a query.
+      splitQuery: "https://gateway.example.invalid/v1?api\u200B_key=SPLIT-CANARY",
+    }),
+  ).toEqual({
+    providers: { anthropic: { baseUrl: "https://gateway.example.invalid/v1" } },
+    modelRoles: { default: "openai/gpt-5" },
+    note: "gateway key [redacted provider key] came from a note",
+  });
+});
+
+test("a query-string credential never reaches the mounted view or anything the model reads", async () => {
+  const modelsCanary = "QWERTY-SECRET-CANARY";
+  const geminiCanary = "AIzaQUERY-CANARY";
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "models:",
+      "  local:",
+      "    id: review-model",
+      `    baseUrl: https://gateway.example.invalid/v1?api_key=${modelsCanary}`,
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(agentDir, "config.yml"),
+    ["providers:", "  gemini:", `    baseUrl: https://gateway.example.invalid/v1?key=${geminiCanary}`, ""].join("\n"),
+  );
+  const view = await buildDirectView();
+  try {
+    const sandbox = await buildGjcReviewSandbox({
+      cwd,
+      agentDir,
+      acquireAuthBroker: () =>
+        Promise.resolve({
+          url: "http://127.0.0.1:9",
+          token: "test-broker-token",
+          startupAuth: directStartupAuth(),
+          release: async () => {},
+        }),
+    });
+    const visibleFiles: string[] = [];
+    for (const name of await readdir(sandbox.provider.directory)) {
+      visibleFiles.push(await readFile(join(sandbox.provider.directory, name), "utf8"));
+    }
+    const readable = [
+      await readFile(join(view.directory, "models.yml"), "utf8"),
+      await readFile(join(view.directory, "config.yml"), "utf8"),
+      ...visibleFiles,
+      ...sandbox.args,
+      ...Object.entries(sandbox.environment).flat(),
+    ].join("\n");
+    expect(readable).not.toContain(modelsCanary);
+    expect(readable).not.toContain(geminiCanary);
+    expect(readable).not.toContain("api_key=");
+    expect(readable).toContain("review-model");
+    await sandbox.provider.cleanup();
+  } finally {
+    await view.cleanup();
+  }
+});
+
+test("a read-only provider parent still yields a private view outside the provider tree", async () => {
+  await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
+  // Root ignores the permission bits, so the fallback cannot be exercised there.
+  if (process.getuid?.() === 0) return;
+  const parent = join(root, "read-only-parent");
+  await mkdir(join(parent, "provider"), { recursive: true, mode: 0o700 });
+  await writeFile(join(parent, "provider", "config.yml"), "modelProfile:\n  default: review-low\n");
+  await chmod(parent, 0o500);
+  try {
+    const view = await buildGjcReviewProviderView(join(parent, "provider"), {
+      startupAuth: directStartupAuth(),
+    });
+    try {
+      expect(view.directory.startsWith(parent)).toBeFalse();
+      expect(dirname(view.directory)).toBe(tmpdir());
+      expect(await readFile(join(view.directory, "config.yml"), "utf8")).toContain("review-low");
+      expect((await lstat(view.directory)).mode & 0o777).toBe(0o700);
+    } finally {
+      await view.cleanup();
+    }
+    expect(
+      await readdir(tmpdir()).then((names) => names.filter((name) => name.startsWith(".review-provider-"))),
+    ).toEqual([]);
+  } finally {
+    await chmod(parent, 0o700);
+  }
+});
+
+test("worker startup sweeps only abandoned provider views", async () => {
+  const stale = join(root, ".review-provider-stale");
+  const fresh = join(root, ".review-provider-fresh");
+  const decoy = join(root, ".review-provider-file");
+  for (const directory of [stale, fresh]) {
+    await mkdir(directory, { mode: 0o700 });
+    await writeFile(join(directory, "config.yml"), "modelProfile:\n  default: review-low\n");
+  }
+  await writeFile(decoy, "not a directory");
+  const old = new Date(Date.now() - 24 * 60 * 60 * 1_000);
+  await utimes(stale, old, old);
+  expect(await sweepStaleReviewProviderViews(agentDir)).toBe(1);
+  expect(await readdir(root)).toContain(".review-provider-fresh");
+  expect(await readdir(root)).toContain(".review-provider-file");
+  expect(await readdir(root)).not.toContain(".review-provider-stale");
+  // No explicit provider directory still sweeps the shared fallback root safely.
+  expect(typeof (await sweepStaleReviewProviderViews(undefined))).toBe("number");
+});
+
 test("custom provider header maps are dropped instead of denylisting header names", async () => {
   expect(
     scrubProviderConfig({
@@ -269,7 +429,7 @@ test("custom provider header maps are dropped instead of denylisting header name
       "",
     ].join("\n"),
   );
-  const view = await buildGjcReviewProviderView(agentDir);
+  const view = await buildDirectView();
   try {
     const visible = await readFile(join(view.directory, "models.yml"), "utf8");
     expect(visible).toContain("review-model");
@@ -285,13 +445,13 @@ test("symlinked provider entries are rejected instead of followed", async () => 
   await mkdir(target);
   await writeFile(join(target, "config.yml"), "modelProfile:\n  default: review-low\n");
   await symlink(join(target, "config.yml"), join(agentDir, "config.yml"));
-  await expect(buildGjcReviewProviderView(agentDir)).rejects.toThrow("provider content entry");
+  await expect(buildDirectView()).rejects.toThrow("provider content entry");
   expect(await readFile(join(target, "config.yml"), "utf8")).toContain("review-low");
 });
 
 test("the review process builds credentials in memory and hands refreshed rows back", async () => {
   createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "IN-MEMORY-CANARY" }) }]);
-  const view = await buildGjcReviewProviderView(agentDir);
+  const view = await buildDirectView();
   const patch = join(root, "refresh.patch.json");
   try {
     const { createReviewCredentialState, splitReviewStdin, writeReviewCredentialPatch } = await import(
@@ -323,7 +483,7 @@ test("the review process builds credentials in memory and hands refreshed rows b
 
 test("models.yml !command credential values fail closed instead of resolving literally", async () => {
   createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "!printf LITERAL-CANARY" }) }]);
-  const view = await buildGjcReviewProviderView(agentDir);
+  const view = await buildDirectView();
   try {
     const { createReviewCredentialState } = await import("../src/runtime/gjc-review-process.js");
     const state = await createReviewCredentialState(view.credentials);
@@ -337,7 +497,7 @@ test("models.yml !command credential values fail closed instead of resolving lit
 
 test("credential patch updates wait out a concurrent writer instead of failing as locked", async () => {
   createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "ORIGINAL-7" }) }]);
-  const view = await buildGjcReviewProviderView(agentDir);
+  const view = await buildDirectView();
   const patch = join(root, "credential.patch.json");
   const holder = Bun.spawn(
     [
@@ -535,7 +695,7 @@ test("a sandboxed view never carries credential rows and the envelope transport 
     endpoint.stop();
   }
   // Direct callers that supply no host authority still receive the envelope.
-  const direct = await buildGjcReviewProviderView(agentDir);
+  const direct = await buildDirectView();
   try {
     const snapshot = JSON.parse(direct.credentials) as ReviewCredentialSnapshot;
     expect(snapshot.broker).toBeNull();
@@ -647,3 +807,149 @@ test("a single review still refreshes normally through the host authority", asyn
     endpoint.stop();
   }
 });
+
+test("the real SDK accepts the scrubbed view and never sees credential material", async () => {
+  const canaries = ["QWERTY-SECRET-CANARY", "SETTINGS-API-KEY-CANARY", "BROKER-TOKEN-CANARY"];
+  await writeFile(
+    join(agentDir, "config.yml"),
+    [
+      "auth:",
+      "  broker:",
+      "    url: https://broker.example.invalid",
+      "    token: BROKER-TOKEN-CANARY",
+      "modelProfile:",
+      "  default: review-low",
+      "providers:",
+      "  gemini:",
+      "    baseUrl: https://gateway.example.invalid/v1?key=AIzaQUERY-CANARY",
+      "",
+    ].join("\n"),
+  );
+  // A real provider entry that stays valid once credentials are removed: the
+  // credential source is an environment variable name, never a value.
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "providers:",
+      "  local:",
+      "    api: openai-completions",
+      "    baseUrl: https://gateway.example.invalid/v1",
+      "    apiKeyEnv: REVIEW_PROVIDER_KEY",
+      "    models:",
+      "      - id: review-model",
+      "        baseUrl: https://gateway.example.invalid/v1?api_key=QWERTY-SECRET-CANARY",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(agentDir, "settings.json"),
+    JSON.stringify({
+      modelRoles: { default: "local/review-model" },
+      theme: "dark",
+      providers: { openai: { apiKey: "SETTINGS-API-KEY-CANARY" } },
+    }),
+  );
+  const view = await buildDirectView();
+  // A literal models.yml apiKey cannot survive scrubbing: the SDK then rejects
+  // the provider for having no credential source. Pin that documented limit.
+  const literalProvider = join(root, "literal-provider", "provider");
+  await mkdir(literalProvider, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(literalProvider, "models.yml"),
+    [
+      "providers:",
+      "  literal:",
+      "    baseUrl: https://gateway.example.invalid/v1",
+      "    apiKey: LITERAL-MODELS-KEY-CANARY",
+      "    models:",
+      "      - id: literal-model",
+      "",
+    ].join("\n"),
+  );
+  const literalView = await buildGjcReviewProviderView(literalProvider, {
+    startupAuth: directStartupAuth(),
+  });
+  try {
+    const script = join(root, "sdk-contract.ts");
+    // The real pinned SDK loaders run in their own process: importing them here
+    // would install their signal handlers in the test runner.
+    await writeFile(
+      script,
+      `
+const { ModelsConfigFile } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/config/model-registry"))});
+const { reconcileSettingsSchema } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/config/settings-schema"))});
+const { loadNotificationConfigFile } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk/bus/config"))});
+const { readFile } = await import("node:fs/promises");
+const { join } = await import("node:path");
+const readModels = (dir) => ModelsConfigFile.relocate(join(dir, "models.yml")).tryLoad();
+const dir = process.env.VIEW_DIR;
+const models = readModels(dir);
+const literal = readModels(process.env.LITERAL_VIEW_DIR);
+const settings = reconcileSettingsSchema(JSON.parse(await readFile(join(dir, "settings.json"), "utf8")));
+// The SDK canonical validated config-file boundary for config.yml.
+const config = loadNotificationConfigFile(dir);
+const visible = [
+  ...(await Promise.all(["config.yml", "models.yml", "settings.json"].map((name) => readFile(join(dir, name), "utf8")))),
+  ...(await readFile(join(process.env.LITERAL_VIEW_DIR, "models.yml"), "utf8").then((text) => [text])),
+].join("\\n");
+process.stdout.write(JSON.stringify({
+  modelsStatus: models.status,
+  providers: models.status === "ok" ? Object.keys(models.value.providers ?? {}) : null,
+  modelIds: models.status === "ok" ? (models.value.providers?.local?.models ?? []).map((model) => model.id) : null,
+  providerApiKeyEnv: models.status === "ok" ? (models.value.providers?.local?.apiKeyEnv ?? null) : null,
+  providerApiKey: models.status === "ok" ? (models.value.providers?.local?.apiKey ?? null) : null,
+  providerBaseUrl: models.status === "ok" ? (models.value.providers?.local?.baseUrl ?? null) : null,
+  modelBaseUrl: models.status === "ok" ? (models.value.providers?.local?.models?.[0]?.baseUrl ?? null) : null,
+  settingsValid: settings.report.valid,
+  settingsIssues: settings.report.issues.map((issue) => issue.path),
+  configStatus: config.status,
+  modelsError: models.status === "ok" ? null : String(models.error?.message ?? models.error),
+  configHasToken: JSON.stringify(config.status === "ok" ? config.value : null).includes("BROKER-TOKEN-CANARY"),
+  literalStatus: literal.status,
+  literalError: literal.status === "ok" ? null : String(literal.error?.message ?? literal.error),
+  canaries: ${JSON.stringify(canaries)}.filter((canary) => visible.includes(canary)),
+  queryRemnant: visible.includes("api_key=") || visible.includes("?key="),
+}));
+`,
+    );
+    // A deployment's own broker env must not be mistaken for the view's config.
+    const child = Bun.spawn([process.execPath, script], {
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: process.env.HOME ?? "",
+        VIEW_DIR: view.directory,
+        LITERAL_VIEW_DIR: literalView.directory,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    const contract = JSON.parse(stdout) as Record<string, unknown>;
+    expect(contract).toEqual({
+      modelsStatus: "ok",
+      providers: ["local"],
+      modelIds: ["review-model"],
+      providerApiKeyEnv: "REVIEW_PROVIDER_KEY",
+      providerApiKey: null,
+      providerBaseUrl: "https://gateway.example.invalid/v1",
+      modelBaseUrl: null,
+      settingsValid: true,
+      settingsIssues: [],
+      configStatus: "ok",
+      modelsError: null,
+      configHasToken: false,
+      literalStatus: "error",
+      literalError: expect.stringContaining("custom models need a credential source"),
+      canaries: [],
+      queryRemnant: false,
+    });
+  } finally {
+    await Promise.all([view.cleanup(), literalView.cleanup()]);
+  }
+}, 30_000);
