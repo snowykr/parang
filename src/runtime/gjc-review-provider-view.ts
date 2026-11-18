@@ -16,7 +16,6 @@ const PRIVATE_DIRECTORIES = ["resident-cache", "blobs", "sidecar-cache", "sessio
 const PRIVATE_FILE = /^gjc-(?:error|crash)(?:\.log|-events\.jsonl|-index\.json)(?:[.-].*)?$/;
 const MAX_VISIBLE_BYTES = 1_048_576;
 const MAX_CREDENTIAL_BYTES = 393_216;
-const MAX_DEPTH = 32;
 const PROVIDER_VIEW_PREFIX = ".review-provider-";
 /** Only an abandoned view is swept; a live review keeps its mount for its whole run. */
 const STALE_PROVIDER_VIEW_MS = 6 * 60 * 60 * 1_000;
@@ -24,9 +23,6 @@ const STALE_PROVIDER_VIEW_MS = 6 * 60 * 60 * 1_000;
 /** Matches one absolute URL token inside a provider configuration string. */
 const URL_TOKEN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
 const URL_USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/i;
-
-/** Whole provider-config maps whose values cannot be classified as non-secret. */
-const HIDDEN_CONFIG_MAPS = new Set(["headers", "header"]);
 
 /**
  * Fixed-prefix, code-only notice channel. The host reads only this sentinel so
@@ -120,41 +116,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function normalizedKey(key: string): string {
-  return key.toLowerCase().replace(/[_-]/g, "");
-}
-
-const SECRET_KEYS = new Set([
-  "accesstoken",
-  "apikey",
-  "authorization",
-  "bearer",
-  "clientsecret",
-  "cookie",
-  "creds",
-  "credentials",
-  "idtoken",
-  "password",
-  "passwd",
-  "privatekey",
-  "refreshtoken",
-  "secret",
-  "sessionkey",
-  "token",
-]);
-
-function isSecretKey(key: string): boolean {
-  const normalized = normalizedKey(key);
-  return (
-    SECRET_KEYS.has(normalized) ||
-    normalized.endsWith("token") ||
-    normalized.endsWith("secret") ||
-    normalized.endsWith("password") ||
-    normalized.endsWith("apikey") ||
-    normalized.endsWith("privatekey")
-  );
-}
-
 /**
  * Scrubs one provider configuration string. A URL query or fragment cannot be
  * classified as non-secret: no generic gateway key is credential-shaped, so a
@@ -172,24 +133,285 @@ function scrubConfigString(value: string): string | undefined {
   return redacted.replace(URL_TOKEN, (token) => token.replace(URL_USERINFO, "$1[redacted]@"));
 }
 
-/** Removes credential-bearing values while preserving every non-secret setting. */
-export function scrubProviderConfig(value: unknown, depth = 0): unknown {
-  if (depth > MAX_DEPTH) return undefined;
-  if (Array.isArray(value))
-    return value.map((entry) => scrubProviderConfig(entry, depth + 1)).filter((entry) => entry !== undefined);
-  if (typeof value === "string") return scrubConfigString(value);
-  if (!isRecord(value)) return value;
-  const result: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value)) {
-    // No custom HTTP header value is provably non-secret, and providers use
-    // header names this code cannot classify. Fail closed by dropping the whole
-    // map rather than trying to denylist individual header names.
-    if (HIDDEN_CONFIG_MAPS.has(normalizedKey(key))) continue;
-    if (isSecretKey(key)) continue;
-    const scrubbed = scrubProviderConfig(entry, depth + 1);
-    if (scrubbed !== undefined) result[key] = scrubbed;
+/**
+ * The scrubbed view is an allowlist by construction. A value is copied only
+ * when its key and its type are declared here; the pinned SDK schema is the
+ * source of truth for the key inventory and a new schema key is dropped until
+ * it is deliberately classified as non-secret. Values that are opaque by nature
+ * (headers, request transforms, extra bodies, literal API keys) have no
+ * representation at all rather than a name-based denylist.
+ */
+type ReviewViewField =
+  | { readonly kind: "string" }
+  | { readonly kind: "envName" }
+  | { readonly kind: "url" }
+  | { readonly kind: "boolean" }
+  | { readonly kind: "number" }
+  | { readonly kind: "enum"; readonly values: readonly string[] }
+  | { readonly kind: "literal"; readonly value: string }
+  | { readonly kind: "array"; readonly item: ReviewViewField }
+  | { readonly kind: "stringOrArray" }
+  | { readonly kind: "record"; readonly value: ReviewViewField }
+  | { readonly kind: "object"; readonly fields: Readonly<Record<string, ReviewViewField>> };
+
+const STRING: ReviewViewField = { kind: "string" };
+const ENV_NAME: ReviewViewField = { kind: "envName" };
+const URL_VALUE: ReviewViewField = { kind: "url" };
+const BOOLEAN: ReviewViewField = { kind: "boolean" };
+const NUMBER: ReviewViewField = { kind: "number" };
+const STRING_OR_ARRAY: ReviewViewField = { kind: "stringOrArray" };
+const PI_NATIVE_TRANSPORT: ReviewViewField = { kind: "literal", value: "pi-native" };
+const stringEnum = (...values: string[]): ReviewViewField => ({ kind: "enum", values });
+const arrayOf = (item: ReviewViewField): ReviewViewField => ({ kind: "array", item });
+const recordOf = (value: ReviewViewField): ReviewViewField => ({ kind: "record", value });
+const objectOf = (fields: Record<string, ReviewViewField>): ReviewViewField => ({ kind: "object", fields });
+
+/** Values the pinned SDK accepts for every provider/model `api` field. */
+const PROVIDER_APIS = [
+  "openai-completions",
+  "openai-responses",
+  "openai-codex-responses",
+  "azure-openai-responses",
+  "anthropic-messages",
+  "bedrock-converse-stream",
+  "google-generative-ai",
+  "google-vertex",
+  "google-gemini-cli",
+  "ollama-chat",
+  "cursor-agent",
+  "devin-acp",
+  "kiro-codewhisperer-stream",
+] as const;
+const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const CACHE_RETENTION = stringEnum("none", "short", "long");
+const MODALITIES = stringEnum("text", "image");
+
+const COMPAT_FIELDS = {
+  supportsStore: BOOLEAN,
+  supportsDeveloperRole: BOOLEAN,
+  sendSessionHeaders: BOOLEAN,
+  supportsResponsesSessionAffinity: BOOLEAN,
+  supportsServiceTier: BOOLEAN,
+  supportsUltrafastTier: BOOLEAN,
+  supportsMultipleSystemMessages: BOOLEAN,
+  supportsReasoningEffort: BOOLEAN,
+  reasoningEffortMap: objectOf({
+    minimal: STRING,
+    low: STRING,
+    medium: STRING,
+    high: STRING,
+    xhigh: STRING,
+    max: STRING,
+  }),
+  maxTokensField: stringEnum("max_completion_tokens", "max_tokens"),
+  supportsUsageInStreaming: BOOLEAN,
+  requiresToolResultName: BOOLEAN,
+  requiresMistralToolIds: BOOLEAN,
+  requiresAssistantAfterToolResult: BOOLEAN,
+  requiresThinkingAsText: BOOLEAN,
+  reasoningContentField: stringEnum("reasoning_content", "reasoning", "reasoning_text"),
+  requiresReasoningContentForToolCalls: BOOLEAN,
+  allowsSyntheticReasoningContentForToolCalls: BOOLEAN,
+  requiresAssistantContentForToolCalls: BOOLEAN,
+  supportsToolChoice: BOOLEAN,
+  supportsForcedToolChoice: BOOLEAN,
+  toolChoiceSupport: stringEnum("none", "auto", "required", "named"),
+  disableReasoningOnForcedToolChoice: BOOLEAN,
+  disableReasoningOnToolChoice: BOOLEAN,
+  thinkingFormat: stringEnum("openai", "openrouter", "zai", "qwen", "qwen-chat-template"),
+  openRouterRouting: objectOf({ only: arrayOf(STRING), order: arrayOf(STRING) }),
+  vercelGatewayRouting: objectOf({ only: arrayOf(STRING), order: arrayOf(STRING) }),
+  // compat.extraBody is arbitrary caller data and is intentionally absent.
+  supportsStrictMode: BOOLEAN,
+  toolStrictMode: stringEnum("all_strict", "none"),
+  supportsLongCacheRetention: BOOLEAN,
+  promptCacheMode: stringEnum("none", "explicit", "automatic"),
+  // compat.extraBody is arbitrary caller data and is intentionally absent.
+};
+
+const THINKING_FIELDS = {
+  minLevel: stringEnum(...EFFORTS),
+  maxLevel: stringEnum(...EFFORTS),
+  mode: stringEnum("effort", "budget", "google-level", "anthropic-adaptive", "anthropic-budget-effort"),
+  defaultLevel: stringEnum(...EFFORTS),
+  levels: arrayOf(stringEnum(...EFFORTS)),
+};
+
+const COST_FIELDS = { input: NUMBER, output: NUMBER, cacheRead: NUMBER, cacheWrite: NUMBER };
+
+const MODEL_FIELDS = {
+  id: STRING,
+  name: STRING,
+  api: stringEnum(...PROVIDER_APIS),
+  baseUrl: URL_VALUE,
+  reasoning: BOOLEAN,
+  thinking: objectOf(THINKING_FIELDS),
+  input: arrayOf(MODALITIES),
+  output: arrayOf(MODALITIES),
+  cost: objectOf(COST_FIELDS),
+  premiumMultiplier: NUMBER,
+  contextWindow: NUMBER,
+  maxTokens: NUMBER,
+  // model.headers is credential-capable and intentionally absent.
+  compat: objectOf(COMPAT_FIELDS),
+  contextPromotionTarget: STRING,
+  wireModelId: STRING,
+  // model.requestTransform rewrites requests and is intentionally absent.
+  cacheRetention: CACHE_RETENTION,
+  streamIdleTimeoutMs: NUMBER,
+};
+
+const MODEL_OVERRIDE_FIELDS = {
+  name: STRING,
+  reasoning: BOOLEAN,
+  thinking: objectOf(THINKING_FIELDS),
+  input: arrayOf(MODALITIES),
+  output: arrayOf(MODALITIES),
+  cost: objectOf({ input: NUMBER, output: NUMBER, cacheRead: NUMBER, cacheWrite: NUMBER }),
+  premiumMultiplier: NUMBER,
+  contextWindow: NUMBER,
+  maxTokens: NUMBER,
+  compat: objectOf(COMPAT_FIELDS),
+  contextPromotionTarget: STRING,
+  wireModelId: STRING,
+  cacheRetention: CACHE_RETENTION,
+  streamIdleTimeoutMs: NUMBER,
+};
+
+const PROVIDER_FIELDS = {
+  baseUrl: URL_VALUE,
+  // Only the environment variable *name* is safe; apiKey is intentionally absent.
+  apiKeyEnv: ENV_NAME,
+  api: stringEnum(...PROVIDER_APIS),
+  // provider.headers is credential-capable and intentionally absent.
+  compat: objectOf(COMPAT_FIELDS),
+  webSearch: stringEnum("on", "off", "auto"),
+  authHeader: BOOLEAN,
+  auth: stringEnum("apiKey", "none", "oauth"),
+  discovery: objectOf({
+    type: stringEnum("ollama", "llama.cpp", "lm-studio", "omlx", "vllm", "sglang", "openai-models-list", "models-dev"),
+    apiByModelPrefix: recordOf(stringEnum("openai-completions", "anthropic-messages")),
+    modelsDevProvider: STRING,
+    outputModalities: arrayOf(STRING),
+    inputModalities: arrayOf(STRING),
+  }),
+  // provider.requestTransform is intentionally absent.
+  models: arrayOf(objectOf(MODEL_FIELDS)),
+  modelOverrides: recordOf(objectOf(MODEL_OVERRIDE_FIELDS)),
+  disableStrictTools: BOOLEAN,
+  transport: PI_NATIVE_TRANSPORT,
+  cacheRetention: CACHE_RETENTION,
+  streamIdleTimeoutMs: NUMBER,
+  openaiCompat: objectOf({ baseUrl: URL_VALUE, apiKeyEnv: ENV_NAME }),
+};
+
+const MODEL_ROLE_SELECTORS = recordOf(STRING_OR_ARRAY);
+
+/** Construction-built allowlist for the mounted models.yml. */
+export const REVIEW_MODELS_VIEW_FIELDS: ReviewViewField = objectOf({
+  providers: recordOf(objectOf(PROVIDER_FIELDS)),
+  modelBindings: objectOf({ modelRoles: MODEL_ROLE_SELECTORS, agentModelOverrides: MODEL_ROLE_SELECTORS }),
+  equivalence: objectOf({ overrides: recordOf(STRING), exclude: arrayOf(STRING) }),
+  profiles: recordOf(
+    objectOf({
+      required_providers: arrayOf(STRING),
+      display_name: STRING,
+      model_mapping: MODEL_ROLE_SELECTORS,
+    }),
+  ),
+});
+
+/**
+ * Construction-built allowlist for config.yml and settings.json. Only settings
+ * the review needs are mounted; every other host setting (notification tokens,
+ * broker endpoints, credential pins, opaque extension state) stays host-side.
+ */
+export const REVIEW_SETTINGS_VIEW_FIELDS: ReviewViewField = objectOf({
+  auth: objectOf({ credentialRankingMode: stringEnum("balanced", "earliest-reset") }),
+  modelProfile: objectOf({ default: STRING }),
+  modelRoles: MODEL_ROLE_SELECTORS,
+  theme: STRING,
+});
+
+function applyViewField(field: ReviewViewField, value: unknown): unknown {
+  switch (field.kind) {
+    case "string":
+      return typeof value === "string" ? scrubConfigString(value) : undefined;
+    case "envName":
+      return typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(value) ? value : undefined;
+    case "url": {
+      if (typeof value !== "string") return undefined;
+      const scrubbed = scrubConfigString(value);
+      if (scrubbed === undefined) return undefined;
+      try {
+        const parsed = new URL(scrubbed);
+        return parsed.search === "" && parsed.hash === "" ? scrubbed : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    case "boolean":
+      return typeof value === "boolean" ? value : undefined;
+    case "number":
+      return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+    case "enum":
+      return typeof value === "string" && field.values.includes(value) ? value : undefined;
+    case "literal":
+      return value === field.value ? value : undefined;
+    case "array": {
+      if (!Array.isArray(value)) return undefined;
+      const items: unknown[] = [];
+      for (const entry of value) {
+        const scrubbed = applyViewField(field.item, entry);
+        // A partially scrubbed array would silently change review behaviour.
+        if (scrubbed === undefined) return undefined;
+        items.push(scrubbed);
+      }
+      return items.length === 0 ? undefined : items;
+    }
+    case "stringOrArray": {
+      if (typeof value === "string") return scrubConfigString(value);
+      if (!Array.isArray(value)) return undefined;
+      const items: unknown[] = [];
+      for (const entry of value) {
+        const scrubbed = typeof entry === "string" ? scrubConfigString(entry) : undefined;
+        if (scrubbed === undefined) return undefined;
+        items.push(scrubbed);
+      }
+      return items.length === 0 ? undefined : items;
+    }
+    case "record": {
+      if (!isRecord(value)) return undefined;
+      const result: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value)) {
+        const name = scrubConfigString(key);
+        if (name === undefined || name.length === 0) continue;
+        const scrubbed = applyViewField(field.value, entry);
+        if (scrubbed !== undefined) result[name] = scrubbed;
+      }
+      return Object.keys(result).length === 0 ? undefined : result;
+    }
+    case "object": {
+      if (!isRecord(value)) return undefined;
+      const result: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(field.fields)) {
+        if (!Object.hasOwn(value, key)) continue;
+        const scrubbed = applyViewField(entry, value[key]);
+        if (scrubbed !== undefined) result[key] = scrubbed;
+      }
+      return Object.keys(result).length === 0 ? undefined : result;
+    }
   }
-  return depth > 0 && Object.keys(result).length === 0 ? undefined : result;
+}
+
+/** Copies only allowlisted, non-secret members of models.yml. */
+export function scrubProviderConfig(value: unknown): unknown {
+  return applyViewField(REVIEW_MODELS_VIEW_FIELDS, value);
+}
+
+/** Copies only allowlisted, non-secret settings from config.yml and settings.json. */
+export function scrubProviderSettings(value: unknown): unknown {
+  return applyViewField(REVIEW_SETTINGS_VIEW_FIELDS, value);
 }
 
 async function readVisibleFile(path: string): Promise<unknown | undefined> {
@@ -371,7 +593,8 @@ export async function buildGjcReviewProviderView(
       if (entry.isSymbolicLink() || !entry.isFile()) throw new Error("Unsafe review sandbox provider content entry");
       const parsed = await readVisibleFile(join(agentDir, entry.name));
       if (parsed === undefined) continue;
-      await writeFile(join(directory, entry.name), JSON.stringify(scrubProviderConfig(parsed), null, 2), {
+      const scrubbed = entry.name === "models.yml" ? scrubProviderConfig(parsed) : scrubProviderSettings(parsed);
+      await writeFile(join(directory, entry.name), JSON.stringify(scrubbed ?? {}, null, 2), {
         mode: 0o600,
       });
     }

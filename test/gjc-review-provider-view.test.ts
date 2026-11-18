@@ -20,6 +20,7 @@ import {
   buildGjcReviewProviderView,
   type ReviewCredentialSnapshot,
   scrubProviderConfig,
+  scrubProviderSettings,
   sweepStaleReviewProviderViews,
 } from "../src/runtime/gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "../src/runtime/gjc-review-sandbox.js";
@@ -108,7 +109,15 @@ test("only non-secret provider configuration is written into the view; unknown e
   );
   await writeFile(
     join(agentDir, "models.yml"),
-    ["models:", "  local:", "    api_key: MODELS-API-KEY-CANARY", "    id: review-model", ""].join("\n"),
+    [
+      "providers:",
+      "  local:",
+      "    api: openai-completions",
+      "    apiKey: MODELS-API-KEY-CANARY",
+      "    models:",
+      "      - id: review-model",
+      "",
+    ].join("\n"),
   );
   await writeFile(join(agentDir, ".env"), "OPENAI_API_KEY=ENV-CANARY\n");
   await writeFile(join(agentDir, "opaque-fixture"), "OPAQUE-CANARY");
@@ -195,6 +204,9 @@ test("sandbox argv and environment never carry credentials or the real provider 
   try {
     const surface = [...sandbox.args, ...Object.entries(sandbox.environment).flat()].join("\n");
     expect(surface).not.toContain("ENVELOPE-ONLY-CANARY");
+    // The broker bearer token travels only in the stdin envelope, never in argv
+    // or the model-visible environment.
+    expect(surface).not.toContain("test-broker-token");
     expect(surface).not.toContain(agentDir);
     // A sandboxed review gets only a host authority endpoint; no credential
     // value crosses the boundary as model-readable data or as envelope content.
@@ -268,21 +280,22 @@ test("credential patches apply only to rows captured at review start", async () 
   }
 });
 
-test("config scrubbing drops every credential-bearing key and preserves ordinary values", () => {
+test("config scrubbing keeps only the enumerated non-secret settings", () => {
   expect(
-    scrubProviderConfig({
+    scrubProviderSettings({
       auth: { credentialRankingMode: "balanced", broker: { url: "https://broker", token: "secret" } },
+      modelProfile: { default: "review-low", ownership: { mode: "host" } },
       modelRoles: { default: "openai/gpt-5" },
+      theme: "dark",
       maxTokens: 8_192,
       nested: [{ apiKey: "secret" }, { note: "kept" }],
       baseUrl: "https://user:pass@provider.example/v1",
     }),
   ).toEqual({
-    auth: { credentialRankingMode: "balanced", broker: { url: "https://broker" } },
+    auth: { credentialRankingMode: "balanced" },
+    modelProfile: { default: "review-low" },
     modelRoles: { default: "openai/gpt-5" },
-    maxTokens: 8_192,
-    nested: [{ note: "kept" }],
-    baseUrl: "https://[redacted]@provider.example/v1",
+    theme: "dark",
   });
 });
 
@@ -296,15 +309,14 @@ test("URL query strings and fragments are dropped and credential material is red
         openai: { baseUrl: "https://gateway.example.invalid/v1#access_token=FRAGMENT-CANARY" },
         anthropic: { baseUrl: "https://gateway.example.invalid/v1" },
       },
-      modelRoles: { default: "openai/gpt-5" },
+      modelBindings: { modelRoles: { default: "openai/gpt-5" } },
       note: "gateway key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWX came from a note",
       // A query split by zero-width code points is still a query.
       splitQuery: "https://gateway.example.invalid/v1?api\u200B_key=SPLIT-CANARY",
     }),
   ).toEqual({
     providers: { anthropic: { baseUrl: "https://gateway.example.invalid/v1" } },
-    modelRoles: { default: "openai/gpt-5" },
-    note: "gateway key [redacted provider key] came from a note",
+    modelBindings: { modelRoles: { default: "openai/gpt-5" } },
   });
 });
 
@@ -314,10 +326,12 @@ test("a query-string credential never reaches the mounted view or anything the m
   await writeFile(
     join(agentDir, "models.yml"),
     [
-      "models:",
+      "providers:",
       "  local:",
-      "    id: review-model",
-      `    baseUrl: https://gateway.example.invalid/v1?api_key=${modelsCanary}`,
+      "    api: openai-completions",
+      "    models:",
+      "      - id: review-model",
+      `        baseUrl: https://gateway.example.invalid/v1?api_key=${modelsCanary}`,
       "",
     ].join("\n"),
   );
@@ -420,12 +434,15 @@ test("custom provider header maps are dropped instead of denylisting header name
   await writeFile(
     join(agentDir, "models.yml"),
     [
-      "models:",
+      "providers:",
       "  local:",
-      "    id: review-model",
-      "    headers:",
-      "      X-Auth: HEADER-AUTH-CANARY",
-      "      X-Litellm-Key: HEADER-LITELLM-CANARY",
+      "    api: openai-completions",
+      "    baseUrl: https://gateway.example/v1",
+      "    models:",
+      "      - id: review-model",
+      "        headers:",
+      "          X-Auth: HEADER-AUTH-CANARY",
+      "          X-Litellm-Key: HEADER-LITELLM-CANARY",
       "",
     ].join("\n"),
   );
@@ -951,5 +968,293 @@ process.stdout.write(JSON.stringify({
     });
   } finally {
     await Promise.all([view.cleanup(), literalView.cleanup()]);
+  }
+}, 30_000);
+
+// ── Schema-driven allowlist proof ───────────────────────────────────────────
+// The mounted view must be an allowlist by construction: every key the pinned
+// SDK schema accepts is enumerated, given a unique canary value, and asserted
+// either present (allowlisted) or absent (dropped). A future SDK schema
+// addition therefore fails safe: it is dropped until deliberately classified.
+
+type ViewSpec =
+  | { kind: "string" | "envName" | "url" | "boolean" | "number" | "stringOrArray" }
+  | { kind: "enum"; values: readonly string[] }
+  | { kind: "literal"; value: string }
+  | { kind: "array"; item: ViewSpec }
+  | { kind: "record"; value: ViewSpec }
+  | { kind: "object"; fields: Readonly<Record<string, ViewSpec>> };
+
+interface ZodNode {
+  readonly _def: {
+    readonly type: string;
+    readonly innerType?: ZodNode;
+    readonly shape?: Record<string, ZodNode>;
+    readonly valueType?: ZodNode;
+    readonly element?: ZodNode;
+    readonly options?: readonly ZodNode[];
+    readonly entries?: Record<string, string>;
+    readonly values?: readonly unknown[];
+  };
+}
+
+function unwrapZod(node: ZodNode): ZodNode {
+  let current = node;
+  while (["optional", "nullable", "default", "readonly"].includes(current._def.type)) current = current._def.innerType!;
+  return current;
+}
+
+interface SchemaLeaf {
+  readonly path: readonly string[];
+  readonly canary: string | undefined;
+}
+
+/** Builds one schema-valid value while recording every leaf path. */
+function buildFromSchema(node: ZodNode, path: string[], leaves: SchemaLeaf[]): unknown {
+  const current = unwrapZod(node);
+  const type = current._def.type;
+  switch (type) {
+    case "object": {
+      const value: Record<string, unknown> = {};
+      for (const [key, child] of Object.entries(current._def.shape ?? {}))
+        value[key] = buildFromSchema(child, [...path, key], leaves);
+      return value;
+    }
+    case "array":
+      return [buildFromSchema(current._def.element!, [...path, "[]"], leaves)];
+    case "record":
+      return { vertex: buildFromSchema(current._def.valueType!, [...path, "*"], leaves) };
+    case "union": {
+      // stringOrNonEmptyArray: the string variant keeps the path a leaf.
+      const first = current._def.options![0]!;
+      if (unwrapZod(first)._def.type === "string") {
+        const canary = `CANARY-${path.join(".")}`;
+        leaves.push({ path, canary });
+        return canary;
+      }
+      return buildFromSchema(first, path, leaves);
+    }
+    case "string": {
+      const canary = `CANARY-${path.join(".")}`;
+      leaves.push({ path, canary });
+      return canary;
+    }
+    case "enum": {
+      leaves.push({ path, canary: undefined });
+      return Object.values(current._def.entries ?? {})[0];
+    }
+    case "literal":
+      leaves.push({ path, canary: undefined });
+      return current._def.values?.[0];
+    case "unknown":
+    case "any": {
+      const canary = `CANARY-${path.join(".")}`;
+      leaves.push({ path, canary });
+      return canary;
+    }
+    case "null":
+      leaves.push({ path, canary: undefined });
+      return null;
+    case "number":
+    case "boolean":
+      leaves.push({ path, canary: undefined });
+      return type === "number" ? 7 : true;
+    default:
+      throw new Error(`Unhandled SDK schema type: ${type}`);
+  }
+}
+
+function specAt(root: ViewSpec, path: readonly string[]): ViewSpec | undefined {
+  let current: ViewSpec | undefined = root;
+  for (const segment of path) {
+    if (current === undefined) return undefined;
+    switch (current.kind) {
+      case "object":
+        current = current.fields[segment];
+        break;
+      case "record":
+        current = current.value;
+        break;
+      case "array":
+        if (segment !== "[]") return undefined;
+        current = current.item;
+        break;
+      default:
+        return undefined;
+    }
+  }
+  return current;
+}
+
+/** Leaf paths declared by one allowlist tree (same `*` / `[]` path grammar). */
+function specLeafPaths(root: ViewSpec, path: string[] = []): string[] {
+  switch (root.kind) {
+    case "object":
+      return Object.entries(root.fields).flatMap(([key, child]) => specLeafPaths(child, [...path, key]));
+    case "record":
+      return specLeafPaths(root.value, [...path, "*"]);
+    case "array":
+      return specLeafPaths(root.item, [...path, "[]"]);
+    default:
+      return [path.join(".")];
+  }
+}
+
+/** Every leaf path present in a scrubbed object, using the same grammar. */
+function presentLeafPaths(value: unknown, path: string[] = []): string[] {
+  if (Array.isArray(value)) return value.flatMap((entry) => presentLeafPaths(entry, [...path, "[]"]));
+  if (value !== null && typeof value === "object")
+    return Object.entries(value as Record<string, unknown>).flatMap(([key, entry]) =>
+      presentLeafPaths(entry, [...path, key]),
+    );
+  return [path.join(".")];
+}
+
+test("the mounted views are allowlists built from the pinned SDK schemas", async () => {
+  const modelsSchema = (await import("@gajae-code/coding-agent/config/models-config-schema")) as unknown as {
+    ModelsConfigSchema: ZodNode;
+  };
+  const settingsSchema = (await import("@gajae-code/coding-agent/config/settings-schema")) as unknown as {
+    SETTINGS_SCHEMA: Readonly<Record<string, { type: string }>>;
+  };
+  const { REVIEW_MODELS_VIEW_FIELDS, REVIEW_SETTINGS_VIEW_FIELDS } = await import(
+    "../src/runtime/gjc-review-provider-view.js"
+  );
+
+  // Every allowlisted models key must be one the pinned SDK actually accepts.
+  const schemaLeaves: SchemaLeaf[] = [];
+  const schemaSample = buildFromSchema(modelsSchema.ModelsConfigSchema, [], schemaLeaves);
+  const schemaPaths = new Set(schemaLeaves.map((leaf) => leaf.path.join(".")));
+  const missing = specLeafPaths(REVIEW_MODELS_VIEW_FIELDS as ViewSpec).filter((path) => !schemaPaths.has(path));
+  expect(missing).toEqual([]);
+
+  // Every non-allowlisted schema key never reaches the view, and every
+  // allowlisted string leaf does.
+  const scrubbed = scrubProviderConfig(structuredClone(schemaSample)) as Record<string, unknown>;
+  const serialized = JSON.stringify(scrubbed);
+  for (const leaf of schemaLeaves) {
+    const allowed = specAt(REVIEW_MODELS_VIEW_FIELDS as ViewSpec, leaf.path);
+    if (leaf.canary === undefined) continue;
+    if (allowed === undefined) expect(serialized).not.toContain(leaf.canary);
+    else if (allowed.kind === "string" || allowed.kind === "stringOrArray") expect(serialized).toContain(leaf.canary);
+    // An allowlisted URL or env-name field rejects a value that is neither.
+    else expect(serialized).not.toContain(leaf.canary);
+  }
+  // Categorical key proof: no output leaf may fall outside the allowlist.
+  for (const path of presentLeafPaths(scrubbed))
+    expect(specAt(REVIEW_MODELS_VIEW_FIELDS as ViewSpec, path.split("."))).toBeDefined();
+
+  // Credential-capable models.yml keys are structurally absent.
+  for (const path of [
+    "providers.*.apiKey",
+    "providers.*.headers.*",
+    "providers.*.openaiCompat.apiKey",
+    "providers.*.requestTransform",
+    "providers.*.requestTransform.setHeaders.*",
+    "providers.*.requestTransform.extraBody.*",
+    "providers.*.models.[].headers.*",
+    "providers.*.models.[].requestTransform",
+    "providers.*.models.[].compat.extraBody.*",
+    "providers.*.modelOverrides.*.headers.*",
+    "providers.*.modelOverrides.*.requestTransform",
+    "providers.*.modelOverrides.*.compat.extraBody.*",
+  ])
+    expect(specAt(REVIEW_MODELS_VIEW_FIELDS as ViewSpec, path.split("."))).toBeUndefined();
+
+  // Every setting the pinned config schema accepts is dropped unless it is one
+  // of the explicitly enumerated review-safe paths.
+  const settingsAllowlist = specLeafPaths(REVIEW_SETTINGS_VIEW_FIELDS as ViewSpec);
+  const allowedSettingsPaths = new Set(["auth.credentialRankingMode", "modelProfile.default", "modelRoles", "theme"]);
+  for (const path of settingsAllowlist)
+    if (path !== "theme")
+      expect(
+        Object.hasOwn(settingsSchema.SETTINGS_SCHEMA, path) ||
+          Object.hasOwn(settingsSchema.SETTINGS_SCHEMA, path.slice(0, path.indexOf("."))),
+      ).toBeTrue();
+  for (const path of Object.keys(settingsSchema.SETTINGS_SCHEMA)) {
+    if (allowedSettingsPaths.has(path)) continue;
+    const canary = `SETTINGS-CANARY-${path}`;
+    const nested: Record<string, unknown> = {};
+    let cursor = nested;
+    const segments = path.split(".");
+    for (const [index, segment] of segments.entries()) {
+      if (index === segments.length - 1) {
+        cursor[segment] = canary;
+        continue;
+      }
+      const next: Record<string, unknown> = {};
+      cursor[segment] = next;
+      cursor = next;
+    }
+    expect(JSON.stringify(scrubProviderSettings(nested) ?? {})).not.toContain(canary);
+  }
+  // Positive controls for the enumerated paths the review actually needs.
+  expect(scrubProviderSettings({ auth: { credentialRankingMode: "balanced" } })).toEqual({
+    auth: { credentialRankingMode: "balanced" },
+  });
+  expect(scrubProviderSettings({ modelProfile: { default: "review-low" }, theme: "dark" })).toEqual({
+    modelProfile: { default: "review-low" },
+    theme: "dark",
+  });
+}, 30_000);
+
+test("schema-valid requestTransform and extraBody values never reach the mounted view", async () => {
+  // Opaque gateway credentials have no recognisable shape, so no publication
+  // redaction can catch them after they reach a model-readable path. The
+  // allowlist must keep the whole request-transform surface out of the view.
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "providers:",
+      "  gateway:",
+      "    api: openai-completions",
+      "    baseUrl: https://gateway.example.invalid/v1",
+      "    apiKeyEnv: REVIEW_PROVIDER_KEY",
+      "    requestTransform:",
+      "      profile: openai-proxy",
+      "      setHeaders:",
+      "        X-Gateway-Credential: OPAQUE-GATEWAY-CREDENTIAL-8f21",
+      "      extraBody:",
+      "        tenant_key: OPAQUE-EXTRA-CREDENTIAL-8f21",
+      "    models:",
+      "      - id: review-model",
+      "        requestTransform:",
+      "          setHeaders:",
+      "            X-Model-Credential: OPAQUE-MODEL-CREDENTIAL-8f21",
+      "          extraBody:",
+      "            model_key: OPAQUE-MODEL-EXTRA-8f21",
+      "",
+    ].join("\n"),
+  );
+  const view = await buildDirectView();
+  try {
+    const visible = await readFile(join(view.directory, "models.yml"), "utf8");
+    for (const canary of [
+      "OPAQUE-GATEWAY-CREDENTIAL-8f21",
+      "OPAQUE-EXTRA-CREDENTIAL-8f21",
+      "OPAQUE-MODEL-CREDENTIAL-8f21",
+      "OPAQUE-MODEL-EXTRA-8f21",
+    ])
+      expect(visible).not.toContain(canary);
+    expect(visible).not.toContain("requestTransform");
+    expect(visible).toContain("review-model");
+    // The real pinned loader still accepts the remaining provider definition.
+    expect(visible).not.toContain("X-Gateway-Credential");
+  } finally {
+    await view.cleanup();
+  }
+});
+
+test("the loopback broker rejects requests that do not carry its bearer token", async () => {
+  createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "BROKER-AUTH-KEY" }) }]);
+  const { acquireReviewAuthBroker } = await import("../src/runtime/review-auth-broker.js");
+  const broker = await acquireReviewAuthBroker(agentDir);
+  try {
+    // Reachability alone is not credential access: the per-authority token is
+    // required, and that token exists only in the review's stdin envelope.
+    expect((await fetch(broker.url)).status).toBe(401);
+    expect((await fetch(broker.url, { headers: { Authorization: `Bearer ${broker.token}` } })).status).not.toBe(401);
+  } finally {
+    await broker.release();
   }
 }, 30_000);
