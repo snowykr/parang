@@ -146,12 +146,22 @@ test("sandbox argv and environment never carry credentials or the real provider 
     ["auth:", "  credentialRankingMode: balanced", "modelProfile:", "  default: review-low", ""].join("\n"),
   );
   createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "ENVELOPE-ONLY-CANARY" }) }]);
-  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir });
+  const sandbox = await buildGjcReviewSandbox({
+    cwd,
+    agentDir,
+    acquireAuthBroker: () =>
+      Promise.resolve({ url: "http://127.0.0.1:9", token: "test-broker-token", release: async () => {} }),
+  });
   try {
     const surface = [...sandbox.args, ...Object.entries(sandbox.environment).flat()].join("\n");
     expect(surface).not.toContain("ENVELOPE-ONLY-CANARY");
     expect(surface).not.toContain(agentDir);
-    expect(sandbox.provider.credentials).toContain("ENVELOPE-ONLY-CANARY");
+    // A sandboxed review gets only a host authority endpoint; no credential
+    // value crosses the boundary as model-readable data or as envelope content.
+    expect(sandbox.provider.credentials).not.toContain("ENVELOPE-ONLY-CANARY");
+    const snapshot = JSON.parse(sandbox.provider.credentials) as ReviewCredentialSnapshot;
+    expect(snapshot.broker).toEqual({ url: "http://127.0.0.1:9", token: "test-broker-token" });
+    expect(snapshot.rows).toEqual([]);
   } finally {
     await sandbox.provider.cleanup();
   }
@@ -234,6 +244,40 @@ test("config scrubbing drops every credential-bearing key and preserves ordinary
     nested: [{ note: "kept" }],
     baseUrl: "https://[redacted]@provider.example/v1",
   });
+});
+
+test("custom provider header maps are dropped instead of denylisting header names", async () => {
+  expect(
+    scrubProviderConfig({
+      providers: {
+        openai: {
+          baseUrl: "https://gateway.example/v1",
+          headers: { "X-Auth": "HEADER-AUTH-CANARY", "X-Litellm-Key": "HEADER-LITELLM-CANARY" },
+        },
+      },
+    }),
+  ).toEqual({ providers: { openai: { baseUrl: "https://gateway.example/v1" } } });
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "models:",
+      "  local:",
+      "    id: review-model",
+      "    headers:",
+      "      X-Auth: HEADER-AUTH-CANARY",
+      "      X-Litellm-Key: HEADER-LITELLM-CANARY",
+      "",
+    ].join("\n"),
+  );
+  const view = await buildGjcReviewProviderView(agentDir);
+  try {
+    const visible = await readFile(join(view.directory, "models.yml"), "utf8");
+    expect(visible).toContain("review-model");
+    expect(visible).not.toContain("HEADER-AUTH-CANARY");
+    expect(visible).not.toContain("HEADER-LITELLM-CANARY");
+  } finally {
+    await view.cleanup();
+  }
 });
 
 test("symlinked provider entries are rejected instead of followed", async () => {
@@ -350,3 +394,256 @@ database.close();`,
     await rm(patch, { force: true });
   }
 }, 20_000);
+
+function createOAuthCredentialDatabase(credential: Record<string, unknown>): void {
+  const database = new Database(join(agentDir, "agent.db"));
+  try {
+    database.exec(`
+      CREATE TABLE auth_credentials (
+        id INTEGER PRIMARY KEY,
+        provider TEXT NOT NULL,
+        credential_type TEXT NOT NULL,
+        data TEXT NOT NULL,
+        disabled_cause TEXT DEFAULT NULL,
+        identity_key TEXT,
+        revision INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    database
+      .query(
+        "INSERT INTO auth_credentials (id, provider, credential_type, data, identity_key, revision) VALUES (7, 'openai', 'oauth', ?, 'email:review@example.invalid', 1)",
+      )
+      .run(JSON.stringify(credential));
+  } finally {
+    database.close();
+  }
+}
+
+function storedCredential(): { data: Record<string, unknown>; revision: number } {
+  const database = new Database(join(agentDir, "agent.db"), { readonly: true });
+  try {
+    const row = database
+      .query<{ data: string; revision: number }, []>("SELECT data, revision FROM auth_credentials WHERE id = 7")
+      .get()!;
+    return { data: JSON.parse(row.data) as Record<string, unknown>, revision: row.revision };
+  } finally {
+    database.close();
+  }
+}
+
+function rotationEndpoint(): {
+  origin: string;
+  refreshes: () => number;
+  presented: () => readonly string[];
+  stop(): void;
+} {
+  let refreshes = 0;
+  const presented: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      const form = new URLSearchParams(await request.text());
+      const refresh = form.get("refresh_token") ?? "";
+      refreshes += 1;
+      presented.push(refresh);
+      // A rotating provider rejects any replay of an already consumed token.
+      if (presented.filter((value) => value === refresh).length > 1)
+        return Response.json({ error: "refresh token reuse detected" }, { status: 400 });
+      await Bun.sleep(200);
+      return Response.json({ access_token: `ROTATED-ACCESS-${refreshes}`, refresh_token: "ROTATED-REFRESH" });
+    },
+  });
+  return {
+    origin: `http://127.0.0.1:${server.port}`,
+    refreshes: () => refreshes,
+    presented: () => presented,
+    stop: () => server.stop(true),
+  };
+}
+
+test("a broker-backed review resolves its credential before the first dispatch", async () => {
+  const now = Date.now();
+  const broker = Bun.serve({
+    port: 0,
+    fetch: () =>
+      Response.json({
+        generation: 1,
+        generatedAt: now,
+        serverNowMs: now,
+        refresher: { enabled: false, intervalMs: 60_000, skewMs: 5_000, nextSweepInMs: 60_000 },
+        credentials: [
+          {
+            id: 7,
+            provider: "openai",
+            credential: { type: "api_key", key: "BROKER-SNAPSHOT-KEY" },
+            identityKey: null,
+            revision: 1,
+            rotatesInMs: null,
+          },
+        ],
+      }),
+  });
+  const url = `http://127.0.0.1:${broker.port}`;
+  try {
+    const { createReviewCredentialState } = await import("../src/runtime/gjc-review-process.js");
+    const state = await createReviewCredentialState(
+      JSON.stringify({
+        version: 1,
+        startupAuth: {
+          broker: { url, token: "BROKER-TOKEN" },
+          credentialStoreIdentity: `broker:${url}`,
+          credentialRankingMode: "balanced",
+          credentialPins: {},
+          credentialPreferences: {},
+        },
+        broker: { url, token: "BROKER-TOKEN" },
+        rows: [],
+      }),
+    );
+    try {
+      // The host snapshot is authoritative at construction; a late snapshot
+      // stream must not be required for the first provider dispatch.
+      expect(await state.authStorage.getApiKey("openai")).toBe("BROKER-SNAPSHOT-KEY");
+    } finally {
+      state.close();
+    }
+  } finally {
+    broker.stop(true);
+  }
+});
+
+test("a sandboxed view never carries credential rows and the envelope transport stays a direct-call fallback", async () => {
+  await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
+  createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "LOCAL-API-KEY" }) }]);
+  const endpoint = rotationEndpoint();
+  try {
+    const { acquireReviewAuthBroker } = await import("../src/runtime/review-auth-broker.js");
+    const view = await buildGjcReviewProviderView(agentDir, {
+      acquireBroker: () => acquireReviewAuthBroker(agentDir),
+    });
+    try {
+      const snapshot = JSON.parse(view.credentials) as ReviewCredentialSnapshot;
+      expect(snapshot.broker).not.toBeNull();
+      expect(snapshot.rows).toEqual([]);
+      expect(view.credentials).not.toContain("LOCAL-API-KEY");
+    } finally {
+      await view.cleanup();
+    }
+  } finally {
+    endpoint.stop();
+  }
+  // Direct callers that supply no host authority still receive the envelope.
+  const direct = await buildGjcReviewProviderView(agentDir);
+  try {
+    const snapshot = JSON.parse(direct.credentials) as ReviewCredentialSnapshot;
+    expect(snapshot.broker).toBeNull();
+    expect(snapshot.rows).toHaveLength(1);
+  } finally {
+    await direct.cleanup();
+  }
+  await rm(join(agentDir, "agent.db"));
+
+  const oauthEndpoint = rotationEndpoint();
+  try {
+    createOAuthCredentialDatabase({
+      refresh: "ORIGINAL-REFRESH",
+      access: "STALE-ACCESS",
+      expires: 1,
+      email: "review@example.invalid",
+      mcpBinding: { resourceOrigin: oauthEndpoint.origin, tokenEndpoint: `${oauthEndpoint.origin}/token` },
+    });
+    const { acquireReviewAuthBroker } = await import("../src/runtime/review-auth-broker.js");
+    const view = await buildGjcReviewProviderView(agentDir, {
+      acquireBroker: () => acquireReviewAuthBroker(agentDir),
+    });
+    try {
+      const snapshot = JSON.parse(view.credentials) as ReviewCredentialSnapshot;
+      expect(snapshot.broker).not.toBeNull();
+      expect(snapshot.rows).toEqual([]);
+      expect(view.credentials).not.toContain("ORIGINAL-REFRESH");
+      expect(view.credentials).not.toContain("STALE-ACCESS");
+    } finally {
+      await view.cleanup();
+    }
+  } finally {
+    oauthEndpoint.stop();
+  }
+});
+
+test("concurrent reviews share one host refresh authority and rotate exactly once", async () => {
+  await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
+  const endpoint = rotationEndpoint();
+  try {
+    createOAuthCredentialDatabase({
+      refresh: "ORIGINAL-REFRESH",
+      access: "STALE-ACCESS",
+      expires: 1,
+      email: "review@example.invalid",
+      mcpBinding: { resourceOrigin: endpoint.origin, tokenEndpoint: `${endpoint.origin}/token` },
+    });
+    const { acquireReviewAuthBroker } = await import("../src/runtime/review-auth-broker.js");
+    const { createReviewCredentialState } = await import("../src/runtime/gjc-review-process.js");
+    const options = { acquireBroker: () => acquireReviewAuthBroker(agentDir) };
+    const views = await Promise.all([
+      buildGjcReviewProviderView(agentDir, options),
+      buildGjcReviewProviderView(agentDir, options),
+    ]);
+    const brokers = views.map((view) => (JSON.parse(view.credentials) as ReviewCredentialSnapshot).broker);
+    expect(brokers[0]).not.toBeNull();
+    expect(brokers[0]).toEqual(brokers[1]);
+    const states = await Promise.all(views.map((view) => createReviewCredentialState(view.credentials)));
+    try {
+      const refreshed = await Promise.all(states.map((state) => state.authStorage.refreshCredentialById(7)));
+      expect(
+        refreshed.map((entry) => (entry.credential.type === "oauth" ? entry.credential.access : undefined)),
+      ).toEqual(["ROTATED-ACCESS-1", "ROTATED-ACCESS-1"]);
+      expect(endpoint.refreshes()).toBe(1);
+      expect(endpoint.presented()).toEqual(["ORIGINAL-REFRESH"]);
+      expect(storedCredential()).toEqual({
+        data: expect.objectContaining({ refresh: "ROTATED-REFRESH", access: "ROTATED-ACCESS-1" }),
+        revision: 2,
+      });
+    } finally {
+      for (const state of states) state.close();
+      for (const view of views) await view.cleanup();
+    }
+  } finally {
+    endpoint.stop();
+  }
+});
+
+test("a single review still refreshes normally through the host authority", async () => {
+  await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
+  const endpoint = rotationEndpoint();
+  try {
+    createOAuthCredentialDatabase({
+      refresh: "ORIGINAL-REFRESH",
+      access: "STALE-ACCESS",
+      expires: 1,
+      email: "review@example.invalid",
+      mcpBinding: { resourceOrigin: endpoint.origin, tokenEndpoint: `${endpoint.origin}/token` },
+    });
+    const { acquireReviewAuthBroker } = await import("../src/runtime/review-auth-broker.js");
+    const { createReviewCredentialState } = await import("../src/runtime/gjc-review-process.js");
+    const view = await buildGjcReviewProviderView(agentDir, {
+      acquireBroker: () => acquireReviewAuthBroker(agentDir),
+    });
+    const state = await createReviewCredentialState(view.credentials);
+    try {
+      const refreshed = await state.authStorage.refreshCredentialById(7);
+      expect(refreshed.credential).toMatchObject({ type: "oauth", access: "ROTATED-ACCESS-1" });
+      expect(endpoint.refreshes()).toBe(1);
+      expect(storedCredential()).toEqual({
+        data: expect.objectContaining({ refresh: "ROTATED-REFRESH", access: "ROTATED-ACCESS-1" }),
+        revision: 2,
+      });
+    } finally {
+      state.close();
+      await view.cleanup();
+    }
+  } finally {
+    endpoint.stop();
+  }
+});

@@ -705,7 +705,9 @@ view and current checkpoint/socket surfaces, with private temporary storage. It
 preserves host PID, UID, process-group and `.gjc` custody identities rather than
 creating a PID namespace. Same-user binaries and SDK internals remain trusted; the
 real provider directory, its credential database and its `.env` are not mounted and
-their contents are not reachable by model-invocable filesystem tools. Control and worker must use identical source
+their contents are not reachable by model-invocable filesystem tools. OAuth refresh
+and credential mutation run on the worker's host auth authority, so no credential,
+refreshed or otherwise, is written to any path inside the sandbox. Control and worker must use identical source
 artifacts; their policy identity includes the renderer, validation, execution policy
 and publication implementation. Ordinary
 discussion comments do not complete jobs, and disabling self-review comments does

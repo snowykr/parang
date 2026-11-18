@@ -16,6 +16,16 @@ const MAX_VISIBLE_BYTES = 1_048_576;
 const MAX_CREDENTIAL_BYTES = 393_216;
 const MAX_DEPTH = 32;
 
+/** Whole provider-config maps whose values cannot be classified as non-secret. */
+const HIDDEN_CONFIG_MAPS = new Set(["headers", "header"]);
+
+/**
+ * Fixed-prefix, code-only notice channel. The host reads only this sentinel so
+ * child stderr prose never becomes host-visible evidence.
+ */
+export const REVIEW_PROCESS_NOTICE_PREFIX = "PARANG-REVIEW-NOTICE ";
+export const REVIEW_CREDENTIAL_RETENTION_FAILED = "credential-retention-failed" as const;
+
 export interface ReviewCredentialRow {
   readonly id: number;
   readonly provider: string;
@@ -50,6 +60,33 @@ export interface ReviewProviderView {
   /** Applies credential refreshes performed against the in-memory store; returns rows applied. */
   applyCredentialPatch(path: string): Promise<number>;
   cleanup(): Promise<void>;
+}
+
+export interface ReviewBrokerEndpoint {
+  readonly url: string;
+  readonly token: string;
+  release(): Promise<void>;
+}
+
+export interface ReviewProviderViewOptions {
+  /**
+   * Host-owned authority for OAuth refresh. When the host has no external
+   * broker and the snapshot carries a refresher-capable credential, the child
+   * proxies refresh to this one host store instead of refreshing a private
+   * copy, so concurrent reviews cannot replay a rotating refresh token.
+   */
+  readonly acquireBroker?: () => Promise<ReviewBrokerEndpoint>;
+}
+
+/**
+ * models.yml credential values may name an environment variable or a literal.
+ * Shell-command values must fail closed on both sides of the review boundary:
+ * the pinned SDK default resolver would otherwise hand `!command` to the
+ * provider as a literal API key.
+ */
+export async function reviewConfigValueResolver(config: string): Promise<string | undefined> {
+  if (config.startsWith("!")) throw new Error("Review sessions do not execute !command credential config values");
+  return process.env[config] || config;
 }
 
 export const REVIEW_CREDENTIAL_HEADER = "PARANG-REVIEW-CREDENTIALS 1\n";
@@ -103,6 +140,10 @@ export function scrubProviderConfig(value: unknown, depth = 0): unknown {
   if (!isRecord(value)) return value;
   const result: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
+    // No custom HTTP header value is provably non-secret, and providers use
+    // header names this code cannot classify. Fail closed by dropping the whole
+    // map rather than trying to denylist individual header names.
+    if (HIDDEN_CONFIG_MAPS.has(normalizedKey(key))) continue;
     if (isSecretKey(key)) continue;
     const scrubbed = scrubProviderConfig(entry, depth + 1);
     if (scrubbed !== undefined) result[key] = scrubbed;
@@ -211,8 +252,15 @@ function decodePatch(text: string): ReviewCredentialPatchRow[] {
  * Credential rows and broker configuration travel to the review process over
  * stdin, so no credential-bearing path is reachable by a model filesystem tool.
  */
-export async function buildGjcReviewProviderView(agentDir: string): Promise<ReviewProviderView> {
+export async function buildGjcReviewProviderView(
+  agentDir: string,
+  options: ReviewProviderViewOptions = {},
+): Promise<ReviewProviderView> {
+  // The host path stays out of the sandbox environment: the sandbox binds this
+  // directory at a neutral in-sandbox path, so a model reading its own env
+  // learns nothing about the provider state layout.
   const directory = await mkdtemp(join(dirname(agentDir), ".review-provider-"));
+  let releaseBroker: (() => Promise<void>) | undefined;
   try {
     await chmod(directory, 0o700);
     const entries = await readdir(agentDir, { withFileTypes: true });
@@ -236,8 +284,19 @@ export async function buildGjcReviewProviderView(agentDir: string): Promise<Revi
     }
     const { resolveStartupAuthConfig } = await import("@gajae-code/coding-agent/session/startup-auth-config");
     const startupAuth = await resolveStartupAuthConfig(agentDir);
-    const broker = startupAuth.broker;
-    const rows = broker === null ? readCredentialRows(agentDir) : [];
+    let broker = startupAuth.broker;
+    let rows = broker === null ? readCredentialRows(agentDir) : [];
+    // The review sandbox always supplies a host authority. A child then never
+    // holds a raw credential, never performs a provider rotation, and never
+    // writes credential material to a model-readable path. Concurrent reviews
+    // also share the store refresh lease, so a rotating token cannot be
+    // replayed. The envelope transport below is only for direct callers.
+    if (broker === null && options.acquireBroker !== undefined) {
+      const endpoint = await options.acquireBroker();
+      releaseBroker = endpoint.release;
+      broker = { url: endpoint.url, token: endpoint.token };
+      rows = [];
+    }
     const credentials = encodeSnapshot({ version: 1, startupAuth, broker, rows });
     return {
       directory,
@@ -283,11 +342,20 @@ export async function buildGjcReviewProviderView(agentDir: string): Promise<Revi
         }
       },
       async cleanup(): Promise<void> {
-        await rm(directory, { recursive: true, force: true });
+        try {
+          await rm(directory, { recursive: true, force: true });
+        } finally {
+          const release = releaseBroker;
+          releaseBroker = undefined;
+          await release?.();
+        }
       },
     };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
+    const release = releaseBroker;
+    releaseBroker = undefined;
+    await release?.().catch(() => {});
     throw error;
   }
 }

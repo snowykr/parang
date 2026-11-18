@@ -375,9 +375,23 @@ test.each([
   await withCheckout(async (cwd) => {
     const root = dirname(cwd);
     const agentDir = join(root, "provider-state");
-    const database = new Database(join(agentDir, "agent.db"));
+    // Rotation now runs through the host review authority, so the fixture's
+    // provider token endpoint is local and counts upstream refreshes.
+    let refreshes = 0;
+    const tokenEndpoint = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        refreshes += 1;
+        const form = new URLSearchParams(await request.text());
+        expect(form.get("refresh_token")).toBe("ORIGINAL-REFRESH-TOKEN");
+        return Response.json({ access_token: "ROTATED-ACCESS-TOKEN", refresh_token: refresh, expires_in: 3_600 });
+      },
+    });
+    const origin = `http://127.0.0.1:${tokenEndpoint.port}`;
     try {
-      database.exec(`
+      const database = new Database(join(agentDir, "agent.db"));
+      try {
+        database.exec(`
           CREATE TABLE auth_credentials (
             id INTEGER PRIMARY KEY,
             provider TEXT NOT NULL,
@@ -390,43 +404,54 @@ test.each([
             updated_at INTEGER NOT NULL DEFAULT 0
           )
         `);
-      const expires = Date.now() + 3_600_000;
-      database
-        .query(
-          "INSERT INTO auth_credentials (id, provider, credential_type, data, identity_key, revision, updated_at) VALUES (7, 'openai', 'oauth', ?, 'email:review@example.invalid', 1, 5)",
-        )
-        .run(
-          JSON.stringify({
-            refresh: "ORIGINAL-REFRESH-TOKEN",
-            access: "ORIGINAL-ACCESS-TOKEN",
-            expires,
-            email: "review@example.invalid",
-          }),
-        );
-    } finally {
-      database.close();
-    }
-    await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
-    const preload = join(cwd, "rotation-fixture.ts");
-    await writeFile(
-      preload,
-      `import { mock } from "bun:test";
-import { writeFileSync } from "node:fs";
+        const expires = Date.now() + 3_600_000;
+        database
+          .query(
+            "INSERT INTO auth_credentials (id, provider, credential_type, data, identity_key, revision, updated_at) VALUES (7, 'openai', 'oauth', ?, 'email:review@example.invalid', 1, 5)",
+          )
+          .run(
+            JSON.stringify({
+              refresh: "ORIGINAL-REFRESH-TOKEN",
+              access: "ORIGINAL-ACCESS-TOKEN",
+              expires,
+              email: "review@example.invalid",
+              mcpBinding: { resourceOrigin: origin, tokenEndpoint: `${origin}/token` },
+            }),
+          );
+      } finally {
+        database.close();
+      }
+      await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
+      const preload = join(cwd, "rotation-fixture.ts");
+      await writeFile(
+        preload,
+        `import { mock } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+// Captured before the review process clears the host custody environment.
+const credentialPatchPath = process.env.PARANG_REVIEW_CREDENTIAL_PATCH;
 mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, () => ({
   SessionManager: { inMemory: (cwd) => ({ cwd }) },
 }));
 mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({
   createAgentSession: async (options) => {
     if (${rotated}) {
-      options.authStorage.upsertCredential("openai", {
-        type: "oauth",
-        refresh: ${JSON.stringify(refresh)},
-        access: "ROTATED-ACCESS-TOKEN",
-        expires: Date.now() + 3_600_000,
-        email: "review@example.invalid",
-      });
+      // A real broker-mediated refresh: the host store rotates and persists the
+      // row before this review reaches its abort.
+      await options.authStorage.forceRefreshCredentialById(7);
     }
+    // B1: no credential material may land on a model-readable path. Retention
+    // writes are asynchronous, so observe the path for a bounded window.
+    const deadline = Date.now() + 2_500;
+    while (credentialPatchPath !== undefined && !existsSync(credentialPatchPath) && Date.now() < deadline)
+      await Bun.sleep(10);
+    writeFileSync(join(process.cwd(), "credential-patch-probe.json"), JSON.stringify({
+      declared: typeof credentialPatchPath === "string",
+      exists: credentialPatchPath !== undefined && existsSync(credentialPatchPath),
+      contents: credentialPatchPath !== undefined && existsSync(credentialPatchPath)
+        ? readFileSync(credentialPatchPath, "utf8").slice(0, 512)
+        : null,
+    }));
     const session = {
       state: { messages: [] },
       subscribe: () => () => {},
@@ -444,74 +469,84 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
   },
 }));
 `,
-    );
-    const diagnostic = createReviewDiagnosticStore({
-      workspaceRoot: root,
-      checkoutName: "checkout",
-      jobId: "job-1",
-      attemptId: "attempt-1",
-      headSha: head,
-      baseSha: base,
-      environment: {},
-    });
-    const controller = new AbortController();
-    const execution = runGjcReviewSession({
-      ...sessionInput(cwd, reviewProcessWithPreload(preload)),
-      diagnostics: {
-        executionPath: diagnostic.executionPath,
-        retainTerminalAnalysis: diagnostic.captureResult,
-        rejectTerminalResult: diagnostic.rejectTerminalResult,
-      },
-      signal: controller.signal,
-    });
-    const deadline = Date.now() + 15_000;
-    while (!(await Bun.file(join(cwd, "review-armed")).exists()) && Date.now() < deadline) await Bun.sleep(10);
-    expect(await Bun.file(join(cwd, "review-armed")).exists()).toBeTrue();
-    // Same shutdown shape as the review worker: SIGTERM, then SIGKILL after the grace period.
-    controller.abort();
-    const outcome = await execution.then(
-      () => ({ kind: "resolved" as const }),
-      (error: unknown) => ({
-        kind: "rejected" as const,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
-    expect(outcome).toEqual({ kind: "rejected", error: "The operation was aborted." });
-    const stored = new Database(join(agentDir, "agent.db"), { readonly: true });
-    try {
-      const row = stored
-        .query<{ data: string; revision: number; updated_at: number }, []>(
-          "SELECT data, revision, updated_at FROM auth_credentials WHERE id = 7",
-        )
-        .get()!;
-      expect({ ...row, data: JSON.parse(row.data) }).toEqual(
-        rotated
-          ? {
-              data: {
-                refresh,
-                access: "ROTATED-ACCESS-TOKEN",
-                expires: expect.any(Number),
-                email: "review@example.invalid",
-              },
-              revision: 2,
-              updated_at: expect.any(Number),
-            }
-          : {
-              data: {
-                refresh: "ORIGINAL-REFRESH-TOKEN",
-                access: "ORIGINAL-ACCESS-TOKEN",
-                expires: expect.any(Number),
-                email: "review@example.invalid",
-              },
-              revision: 1,
-              updated_at: 5,
-            },
       );
+      const diagnostic = createReviewDiagnosticStore({
+        workspaceRoot: root,
+        checkoutName: "checkout",
+        jobId: "job-1",
+        attemptId: "attempt-1",
+        headSha: head,
+        baseSha: base,
+        environment: {},
+      });
+      const controller = new AbortController();
+      const execution = runGjcReviewSession({
+        ...sessionInput(cwd, reviewProcessWithPreload(preload)),
+        diagnostics: {
+          executionPath: diagnostic.executionPath,
+          retainTerminalAnalysis: diagnostic.captureResult,
+          rejectTerminalResult: diagnostic.rejectTerminalResult,
+        },
+        signal: controller.signal,
+      });
+      const deadline = Date.now() + 15_000;
+      while (!(await Bun.file(join(cwd, "review-armed")).exists()) && Date.now() < deadline) await Bun.sleep(10);
+      expect(await Bun.file(join(cwd, "review-armed")).exists()).toBeTrue();
+      // Same shutdown shape as the review worker: SIGTERM, then SIGKILL after the grace period.
+      controller.abort();
+      const outcome = await execution.then(
+        () => ({ kind: "resolved" as const }),
+        (error: unknown) => ({
+          kind: "rejected" as const,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      expect(outcome).toEqual({ kind: "rejected", error: "The operation was aborted." });
+      expect(await readFile(join(cwd, "credential-patch-probe.json"), "utf8")).toBe(
+        JSON.stringify({ declared: true, exists: false, contents: null }),
+      );
+      const stored = new Database(join(agentDir, "agent.db"), { readonly: true });
+      try {
+        const row = stored
+          .query<{ data: string; revision: number; updated_at: number }, []>(
+            "SELECT data, revision, updated_at FROM auth_credentials WHERE id = 7",
+          )
+          .get()!;
+        expect({ ...row, data: JSON.parse(row.data) }).toEqual(
+          rotated
+            ? {
+                data: {
+                  refresh,
+                  access: "ROTATED-ACCESS-TOKEN",
+                  expires: expect.any(Number),
+                  email: "review@example.invalid",
+                  mcpBinding: { resourceOrigin: origin, tokenEndpoint: `${origin}/token` },
+                },
+                revision: 2,
+                updated_at: expect.any(Number),
+              }
+            : {
+                data: {
+                  refresh: "ORIGINAL-REFRESH-TOKEN",
+                  access: "ORIGINAL-ACCESS-TOKEN",
+                  expires: expect.any(Number),
+                  email: "review@example.invalid",
+                  mcpBinding: { resourceOrigin: origin, tokenEndpoint: `${origin}/token` },
+                },
+                revision: 1,
+                updated_at: 5,
+              },
+        );
+      } finally {
+        stored.close();
+      }
+      // No review provider view may outlive the sandbox.
+      expect((await readdir(root)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
+      // Exactly one upstream rotation, and none at all without a rotation request.
+      expect(refreshes).toBe(rotated ? 1 : 0);
     } finally {
-      stored.close();
+      tokenEndpoint.stop(true);
     }
-    // No review provider view may outlive the sandbox.
-    expect((await readdir(root)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
   });
 }, 30_000);
 
@@ -1278,5 +1313,131 @@ test.each([
     expect(launched).toBeFalse();
     expect(await readFile(path, "utf8")).toBe("untrusted checkout-owned content");
     expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBeFalse();
+  });
+});
+
+test("a credential-retention failure keeps a completed review and reports the lost refresh", async () => {
+  await withCheckout(async (cwd) => {
+    const agentDir = join(dirname(cwd), "provider-state");
+    const patchPath = join(dirname(cwd), "credential.patch.json");
+    const analysis = '{"schemaVersion":1,"verdict":"analysis"}';
+    const preload = join(cwd, "retention-fixture.ts");
+    await writeFile(
+      preload,
+      `import { mock } from "bun:test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+// A real retention failure: the host patch path cannot be replaced by a file.
+mkdirSync(process.env.PARANG_REVIEW_CREDENTIAL_PATCH);
+mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, () => ({
+  SessionManager: { inMemory: (cwd) => ({ cwd }) },
+}));
+mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({
+  createAgentSession: async (options) => {
+    let listener;
+    const handlers = new Map();
+    let statuses = [];
+    const session = {
+      sessionId: "00000000-0000-4000-8000-000000000000",
+      state: { messages: [] },
+      subscribe: (fn) => { listener = fn; return () => { listener = undefined; }; },
+      getSubagentLifecycleStatuses: () => statuses,
+      activateModelProfileForControl: async (preset) => preset === "review-low",
+      prompt: async () => {
+        // A store mutation of an existing row schedules the host write-back.
+        options.authStorage.disableCredentialById(7, "revoked by provider");
+        const axes = ["A1", "A2", "A3", "A4", "A5"];
+        listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
+          agent: "critic", tasks: axes.map(id => ({ id, description: id, assignment: "Inspect admitted source", inheritContext: "none" })),
+          spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic required", independence: "None", expectedReceiptShape: "Findings", maxInlineTokens: 2000 },
+        } });
+        for (const [index, axis] of axes.entries()) {
+          const id = index + "-" + axis;
+          handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "started", index: 0 });
+          handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [] } }] } } });
+          handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "completed", index: 0 });
+        }
+        statuses = axes.map(() => "completed");
+        const final = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: ${JSON.stringify(analysis)} }] };
+        session.state.messages.push(final);
+        listener({ type: "message_end", message: final });
+      },
+      abort: async () => {},
+      dispose: async () => {},
+    };
+    return { session, eventBus: { on: (channel, fn) => { handlers.set(channel, fn); return () => handlers.delete(channel); } } };
+  },
+}));
+`,
+    );
+    const snapshot = {
+      version: 1,
+      startupAuth: {
+        broker: null,
+        credentialStoreIdentity: `local:${join(agentDir, "agent.db")}`,
+        credentialRankingMode: "balanced",
+        credentialPins: {},
+        credentialPreferences: {},
+      },
+      broker: null,
+      rows: [
+        {
+          id: 7,
+          provider: "openai",
+          credentialType: "api_key",
+          data: JSON.stringify({ key: "LOCAL-KEY" }),
+          disabledCause: null,
+          identityKey: null,
+          revision: 1,
+        },
+      ],
+    };
+    const result = await bunCommandRunner({
+      command: process.execPath,
+      args: [
+        "--preload",
+        preload,
+        fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
+        "review-low",
+      ],
+      cwd,
+      env: { GJC_CODING_AGENT_DIR: agentDir, PARANG_REVIEW_CREDENTIAL_PATCH: patchPath },
+      stdin: `PARANG-REVIEW-CREDENTIALS 1\n${JSON.stringify(snapshot)}\nreview prompt`,
+      timeoutMs: null,
+      truncateOutput: false,
+      maxStdoutBytes: 65_536,
+      maxStderrBytes: 65_536,
+    });
+    // A lost host-owned refresh is reported, but the terminal analysis is not.
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(analysis);
+    expect(result.stderr.split("\n").filter((line) => line.length > 0)).toEqual([
+      'PARANG-REVIEW-NOTICE {"code":"credential-retention-failed"}',
+    ]);
+    expect(result.stderr).not.toContain("credential.patch.json");
+  });
+}, 30_000);
+
+test("the host records a reported retention failure without failing the review", async () => {
+  await withCheckout(async (cwd) => {
+    const reports: string[] = [];
+    const originalError = console.error;
+    console.error = (entry: unknown) => {
+      reports.push(String(entry));
+    };
+    try {
+      const result = await runGjcReviewSession(
+        sessionInput(cwd, async () => ({
+          exitCode: 0,
+          stdout: "retained analysis",
+          stderr: 'child prose\nPARANG-REVIEW-NOTICE {"code":"credential-retention-failed"}\n',
+        })),
+      );
+      expect(result.stdout).toBe("retained analysis");
+    } finally {
+      console.error = originalError;
+    }
+    expect(reports.join("\n")).toContain("review credential refresh was not retained");
+    expect(reports.join("\n")).not.toContain("child prose");
   });
 });

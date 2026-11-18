@@ -13,8 +13,11 @@ import { REVIEW_CRITIC_EVIDENCE_ERROR, ReviewCriticEvidence } from "./gjc-review
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
 import {
   REVIEW_CREDENTIAL_HEADER,
+  REVIEW_CREDENTIAL_RETENTION_FAILED,
+  REVIEW_PROCESS_NOTICE_PREFIX,
   type ReviewCredentialRow,
   type ReviewCredentialSnapshot,
+  reviewConfigValueResolver,
 } from "./gjc-review-provider-view.js";
 import { writeReviewExecutionDiagnostics } from "./review-diagnostic-store.js";
 import { sendReviewTerminalAnalysis } from "./review-terminal-handoff.js";
@@ -58,16 +61,7 @@ interface ReviewCredentialState {
   close(): void;
 }
 
-/**
- * models.yml credential values may name an environment variable or a literal.
- * Shell-command values must fail closed here: the pinned SDK default resolver
- * would otherwise hand `!command` to the provider as a literal API key.
- */
-async function reviewConfigValueResolver(config: string): Promise<string | undefined> {
-  if (config.startsWith("!")) throw new Error("Review sessions do not execute !command credential config values");
-  return process.env[config] || config;
-}
-
+/** Notifies `observe` only for store writes; the store's return value is unchanged. */
 const CREDENTIAL_STORE_MUTATIONS = new Set([
   "updateAuthCredential",
   "deleteAuthCredential",
@@ -118,13 +112,17 @@ export async function createReviewCredentialState(encoded: string): Promise<Revi
     const initial = await client.fetchSnapshot();
     if (initial.status !== 200) throw new Error("Review auth broker returned no initial snapshot");
     const store = new RemoteAuthCredentialStore({ client, initialSnapshot: initial.snapshot });
+    const authStorage = new AuthStorage(store, {
+      configValueResolver: reviewConfigValueResolver,
+      credentialRankingMode: snapshot.startupAuth.credentialRankingMode,
+      credentialPreferences: snapshot.startupAuth.credentialPreferences,
+      sourceLabel: "review broker snapshot",
+    });
+    // The broker snapshot is authoritative only once loaded. Without this the
+    // first provider dispatch resolves no key and the whole review fails.
+    await authStorage.reload();
     return {
-      authStorage: new AuthStorage(store, {
-        configValueResolver: reviewConfigValueResolver,
-        credentialRankingMode: snapshot.startupAuth.credentialRankingMode,
-        credentialPreferences: snapshot.startupAuth.credentialPreferences,
-        sourceLabel: "review broker snapshot",
-      }),
+      authStorage,
       startupAuth: snapshot.startupAuth,
       database: undefined,
       rows: [],
@@ -372,12 +370,22 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       return Promise.reject(error);
     });
     if (credentialState !== undefined) {
-      await credentialState.flush().catch(() => {
-        throw new Error("Review credential refresh could not be retained");
-      });
-      // Broker snapshot streaming keeps the event loop alive; a finished review
-      // child must still exit on its own.
-      credentialState.close();
+      try {
+        await credentialState.flush();
+      } catch {
+        // A host-owned retention write must never discard a completed review.
+        // The acknowledged analysis and stdout result are already durable;
+        // report the lost refresh as code-only telemetry and keep exit 0.
+        try {
+          process.stderr.write(
+            `${REVIEW_PROCESS_NOTICE_PREFIX}${JSON.stringify({ code: REVIEW_CREDENTIAL_RETENTION_FAILED })}\n`,
+          );
+        } catch {}
+      } finally {
+        // Broker snapshot streaming keeps the event loop alive; a finished review
+        // child must still exit on its own.
+        credentialState.close();
+      }
     }
   }
 }

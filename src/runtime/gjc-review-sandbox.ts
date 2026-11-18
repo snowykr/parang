@@ -1,7 +1,11 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildGjcReviewProviderView, type ReviewProviderView } from "./gjc-review-provider-view.js";
+import {
+  buildGjcReviewProviderView,
+  type ReviewBrokerEndpoint,
+  type ReviewProviderView,
+} from "./gjc-review-provider-view.js";
 
 function contains(root: string, path: string): boolean {
   const suffix = relative(root, path);
@@ -18,6 +22,8 @@ export async function buildGjcReviewSandbox(input: {
   readonly agentDir: string;
   readonly executionPath?: string;
   readonly terminalSocket?: string;
+  /** Required: a sandboxed child must never receive raw credentials. */
+  readonly acquireAuthBroker: () => Promise<ReviewBrokerEndpoint>;
 }): Promise<{
   command: string;
   args: string[];
@@ -55,7 +61,7 @@ export async function buildGjcReviewSandbox(input: {
   // Only a synthesized, non-secret provider view is mounted. The real provider
   // directory is read host-side; credential rows travel to the review process
   // over stdin and never appear as a mounted path.
-  const provider = await buildGjcReviewProviderView(agentDir);
+  const provider = await buildGjcReviewProviderView(agentDir, { acquireBroker: input.acquireAuthBroker });
   // Every later rejection (untrusted checkout state, invalid .git metadata,
   // unsafe bindings, external dependency links) must still remove the view.
   try {

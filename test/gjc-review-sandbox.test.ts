@@ -11,6 +11,10 @@ import { createReviewDiagnosticStore } from "../src/runtime/review-diagnostic-st
 let root: string;
 let cwd: string;
 let agentDir: string;
+/** Stand-in host authority: sandbox argv tests never dial it. */
+const testBroker = () =>
+  Promise.resolve({ url: "http://127.0.0.1:9", token: "test-broker-token", release: async () => {} });
+
 beforeEach(async () => {
   root = await realpath(await mkdtemp(join(tmpdir(), "parang-sandbox-test-")));
   cwd = join(root, "checkout");
@@ -66,7 +70,7 @@ test("actual bubblewrap denies sibling, alias, Git and proc-root reads in root a
     { stdout: "pipe", stderr: "pipe" },
   );
   expect(await commit.exited).toBe(0);
-  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir });
+  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker });
   const paths = [
     "../other-review/analysis.json",
     privatePath,
@@ -138,6 +142,7 @@ test("own atomic checkpoint, handoff, provider view, dependency evidence and hos
       agentDir,
       executionPath: store.executionPath,
       terminalSocket: socket,
+      acquireAuthBroker: testBroker,
     });
     expect(sandbox.args).not.toContain("--unshare-pid");
     expect(sandbox.args).not.toContain("--new-session");
@@ -208,13 +213,15 @@ test("own atomic checkpoint, handoff, provider view, dependency evidence and hos
 });
 
 test("unsafe overlap and flat checkpoints are rejected; failed mount startup never runs the payload", async () => {
-  await expect(buildGjcReviewSandbox({ cwd, agentDir: root })).rejects.toThrow("Unsafe review sandbox binding");
+  await expect(buildGjcReviewSandbox({ cwd, agentDir: root, acquireAuthBroker: testBroker })).rejects.toThrow(
+    "Unsafe review sandbox binding",
+  );
   const flat = join(root, "execution.json");
   await writeFile(flat, "");
-  await expect(buildGjcReviewSandbox({ cwd, agentDir, executionPath: flat, terminalSocket: flat })).rejects.toThrow(
-    "checkpoint",
-  );
-  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir });
+  await expect(
+    buildGjcReviewSandbox({ cwd, agentDir, executionPath: flat, terminalSocket: flat, acquireAuthBroker: testBroker }),
+  ).rejects.toThrow("checkpoint");
+  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker });
   await rm(sandbox.provider.directory, { recursive: true });
   const result = await run(sandbox, `console.log('UNCONFINED-FALLBACK')`);
   expect(result.exitCode).not.toBe(0);
@@ -222,7 +229,7 @@ test("unsafe overlap and flat checkpoints are rejected; failed mount startup nev
 });
 
 test("command cancellation drains host-visible sandbox payload and child identities", async () => {
-  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir });
+  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker });
   const ready = join(cwd, "identity.json");
   const controller = new AbortController();
   const reason = new Error("Synthetic sandbox cancellation");
@@ -324,7 +331,7 @@ test("canonical checkout aliases and linked-worktree common Git objects remain u
   const alias = join(root, "checkout-alias");
   await symlink(linked, alias);
   await writeFile(join(cwd, "private-sibling-canary"), "SYNTHETIC-LINKED-PRIVATE");
-  const sandbox = await buildGjcReviewSandbox({ cwd: alias, agentDir });
+  const sandbox = await buildGjcReviewSandbox({ cwd: alias, agentDir, acquireAuthBroker: testBroker });
   const result = await run(
     sandbox,
     `
@@ -346,7 +353,7 @@ test("concurrent reviews isolate actual SDK resident and compacted blobs across 
   await symlink(agentDir, alias);
   const canary = "SYNTHETIC-REVIEW-A-PRIVATE-".repeat(100);
   const ownCanary = "SYNTHETIC-REVIEW-B-PRIVATE-".repeat(100);
-  const sandboxA = await buildGjcReviewSandbox({ cwd, agentDir: alias });
+  const sandboxA = await buildGjcReviewSandbox({ cwd, agentDir: alias, acquireAuthBroker: testBroker });
   const viewA = sandboxA.provider.directory;
   const producer = `
     const fs = require('node:fs');
@@ -403,7 +410,7 @@ test("concurrent reviews isolate actual SDK resident and compacted blobs across 
       reader.releaseLock();
     }
     const produced = JSON.parse(ready) as { residentPath: string; blobPath: string; hash: string };
-    const sandboxB = await buildGjcReviewSandbox({ cwd, agentDir: alias });
+    const sandboxB = await buildGjcReviewSandbox({ cwd, agentDir: alias, acquireAuthBroker: testBroker });
     const viewB = sandboxB.provider.directory;
     expect(viewB).not.toBe(viewA);
     const paths = [produced.residentPath, produced.blobPath, join(viewA, "agent.db"), join(viewA, "opaque-refresh")];
@@ -494,6 +501,7 @@ test("SDK/core handled-error and fatal diagnostics cannot restore or persist cro
         agentDir: alias,
         executionPath: store.executionPath,
         terminalSocket: socket,
+        acquireAuthBroker: testBroker,
       });
       const view = sandbox.provider.directory;
       const result = await run(
@@ -555,11 +563,15 @@ test("provider content overlays reject symlinked caches and diagnostic files wit
   const target = join(root, "synthetic-provider-link-target");
   await mkdir(target);
   await symlink(target, join(agentDir, "resident-cache"));
-  await expect(buildGjcReviewSandbox({ cwd, agentDir })).rejects.toThrow("provider content entry");
+  await expect(buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker })).rejects.toThrow(
+    "provider content entry",
+  );
   await rm(join(agentDir, "resident-cache"));
   await writeFile(join(target, "canary"), "SYNTHETIC-UNTOUCHED");
   await symlink(join(target, "canary"), join(agentDir, "gjc-error.log"));
-  await expect(buildGjcReviewSandbox({ cwd, agentDir })).rejects.toThrow("provider content entry");
+  await expect(buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker })).rejects.toThrow(
+    "provider content entry",
+  );
   expect(await readFile(join(target, "canary"), "utf8")).toBe("SYNTHETIC-UNTOUCHED");
 });
 
@@ -567,6 +579,8 @@ test("a late sandbox rejection removes the throwaway provider view", async () =>
   await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
   await rm(join(cwd, ".git"), { recursive: true, force: true });
   await symlink(join(root, "linked-gitdir"), join(cwd, ".git"));
-  await expect(buildGjcReviewSandbox({ cwd, agentDir })).rejects.toThrow("linked .git entries");
+  await expect(buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker })).rejects.toThrow(
+    "linked .git entries",
+  );
   expect((await readdir(root)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
 });
