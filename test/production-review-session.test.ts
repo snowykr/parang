@@ -1915,6 +1915,159 @@ test("a deadline that lands inside the sealed-target preflight releases the rese
   }
 }, 15_000);
 
+// The unresolved-promise stalls above prove only that the caller's wait
+// settles. This holds the publication preflight's identity read as a real
+// supervised `gh` child and proves the review abort reaches that runner: the
+// child is terminated and drained, the operation settles, and the sequential
+// preflight starts no further read once the review has ended.
+test("a deadline inside the preflight terminates its supervised gh read and starts no follow-on read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-preflight-cancel-"));
+  const release = await acquireNativeFileLock(join(root, "custody.sqlite"), 0);
+  const database = new ParangDatabase(":memory:");
+  const helperRecord = join(root, "held-read.json");
+  const helperScript = join(root, "held-gh-read.ts");
+  let heldChild: { readonly pid: number; readonly parent: number } | undefined;
+  try {
+    // The held read would outlive the review by two seconds if the abort never
+    // reached the supervised runner; its exit also lets the preflight continue.
+    await writeFile(
+      helperScript,
+      `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(helperRecord)}, JSON.stringify({ pid: process.pid, parent: process.ppid }));
+await Bun.sleep(2_000);
+process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
+`,
+    );
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let posts = 0;
+    let cleaned = false;
+    let identityReads = 0;
+    let heldStarts = 0;
+    let heldSettlements = 0;
+    let abortedAt = 0;
+    const invocations: { readonly args: string; readonly at: number }[] = [];
+    const prView = JSON.stringify({
+      number: pullRequest.number,
+      author: { login: pullRequest.authorLogin },
+      reviewRequests: [{ __typename: "User", login: "reviewer" }],
+      headRefOid: pullRequest.headRefOid,
+      baseRefOid: pullRequest.baseRefOid,
+      baseRefName: pullRequest.baseRefName,
+      title: pullRequest.title,
+      body: pullRequest.body,
+      state: pullRequest.state,
+      isDraft: pullRequest.isDraft,
+      mergeable: pullRequest.mergeable,
+    });
+    // Every read except the preflight's identity read is served in-process; the
+    // identity read is the only child, so its lifetime is unambiguous.
+    const canned = (args: readonly string[]): string | undefined => {
+      if (args.includes("POST")) {
+        posts += 1;
+        return JSON.stringify({ id: 123 });
+      }
+      if (args[0] === "api" && args[1] === "user") {
+        identityReads += 1;
+        return identityReads === 1 ? JSON.stringify({ login: "reviewer", id: 101 }) : undefined;
+      }
+      if (args[0] === "pr" && args[1] === "view") return prView;
+      if (args.some((arg) => arg.includes("/check-runs"))) return JSON.stringify({ total_count: 0, check_runs: [] });
+      if (args.some((arg) => arg.includes("/reviews?"))) return "[]";
+      throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+    };
+    const supervised = createSupervisedCommandRunner(release.fd, (request) => ({
+      ...request,
+      command: process.execPath,
+      args: [helperScript],
+    }));
+    const runner: CommandRunner = (request) => {
+      invocations.push({ args: request.args.join(" "), at: Date.now() });
+      const response = canned(request.args);
+      if (response !== undefined) return Promise.resolve({ exitCode: 0, stdout: response, stderr: "" });
+      heldStarts += 1;
+      return supervised(request).finally(() => {
+        heldSettlements += 1;
+      });
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 800,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    const pending = runtime.executeReview(job);
+    const startedAt = Date.now();
+    while (!fs.existsSync(helperRecord) && Date.now() - startedAt < 5_000) await Bun.sleep(5);
+    if (fs.existsSync(helperRecord)) heldChild = JSON.parse(readFileSync(helperRecord, "utf8"));
+    const execution = await pending;
+    abortedAt = Date.now();
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    expect(heldChild).toBeDefined();
+    // The child and its supervisor must be gone well before the stalled read
+    // would have finished on its own.
+    const terminationDeadline = Date.now() + 1_200;
+    let terminated = false;
+    while (Date.now() < terminationDeadline) {
+      if (!fs.existsSync(`/proc/${heldChild!.pid}`) && !fs.existsSync(`/proc/${heldChild!.parent}`)) {
+        terminated = true;
+        break;
+      }
+      await Bun.sleep(10);
+    }
+    // Give the stale operation its full natural lifetime before counting reads,
+    // so a preflight that continues after the abort is observed, not hidden.
+    const settlementDeadline = Date.now() + 4_000;
+    while (heldSettlements < heldStarts && Date.now() < settlementDeadline) await Bun.sleep(10);
+    const followOnReads = invocations.filter((entry) => entry.at >= abortedAt).map((entry) => entry.args);
+    expect({
+      terminated,
+      settled: `${heldSettlements}/${heldStarts}`,
+      followOnReads,
+      posts,
+      cleaned,
+      reservations: database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get(),
+      intents: database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get(),
+    }).toEqual({
+      terminated: true,
+      settled: "1/1",
+      followOnReads: [],
+      posts: 0,
+      cleaned: true,
+      reservations: { count: 0 },
+      intents: { count: 0 },
+    });
+  } finally {
+    if (heldChild !== undefined) {
+      for (const pid of [heldChild.pid, heldChild.parent]) {
+        try {
+          if (fs.existsSync(`/proc/${pid}`)) process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test.each([
   undefined,
   "../unsafe-claim",

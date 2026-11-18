@@ -301,19 +301,23 @@ async function createProductionRoleRuntime(
   };
   const runner = options.runner ?? bunCommandRunner;
   const gateway = options.seams?.gateway ?? createGhGateway(credential, runner, environment);
+  // `readGateway` is required rather than defaulted: a caller that needs the
+  // review signal bound to its reads must pass the gateway built with that
+  // signal, and a later added read cannot fall back to the session gateway.
   const observeChecks = async (
+    readGateway: GhGateway,
     repository: Pick<RepositoryConfig, "owner" | "name" | "ciSource">,
     pr: { readonly owner: string; readonly repo: string; readonly number: number },
     expectedHeadSha?: string,
   ): Promise<readonly PullRequestCheck[]> => {
     const explicitGraphQl = repository.ciSource === "graphql_status_check_rollup";
-    if (explicitGraphQl && gateway.getPullRequestGraphQlChecks === undefined)
+    if (explicitGraphQl && readGateway.getPullRequestGraphQlChecks === undefined)
       throw new Error("Explicit GraphQL CI source is unavailable");
     try {
       const checks = explicitGraphQl
-        ? await gateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha)
-        : await (gateway.getPullRequestRestChecks?.(pr, expectedHeadSha) ??
-            gateway.getPullRequestChecks(pr, expectedHeadSha));
+        ? await readGateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha)
+        : await (readGateway.getPullRequestRestChecks?.(pr, expectedHeadSha) ??
+            readGateway.getPullRequestChecks(pr, expectedHeadSha));
       options.metrics?.api(explicitGraphQl ? "graphql_check_rollup" : "rest_check_runs", "success");
       return checks;
     } catch (error) {
@@ -325,27 +329,28 @@ async function createProductionRoleRuntime(
     }
   };
   const observeCoherentPullRequest = async (
+    readGateway: GhGateway,
     repository: Pick<RepositoryConfig, "owner" | "name" | "ciSource">,
     pullRequestNumber: number,
     expectedHeadSha: string,
   ): Promise<CoherentPullRequestObservation> => {
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
-    if (gateway.getCoherentPullRequestObservation !== undefined) {
-      return gateway.getCoherentPullRequestObservation(pr, expectedHeadSha, async (target, expected) =>
-        observeChecks(repository, target, expected),
+    if (readGateway.getCoherentPullRequestObservation !== undefined) {
+      return readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, async (target, expected) =>
+        observeChecks(readGateway, repository, target, expected),
       );
     }
     // Hermetic gateway seams may not expose the concrete helper. Preserve its
     // authenticated read contract locally rather than falling back to a
     // head/base-only observation.
-    const before = await gateway.getPullRequest(pr);
+    const before = await readGateway.getPullRequest(pr);
     if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
       throw new Error("Pull request head does not match the expected exact SHA");
     if (typeof before.title !== "string" || typeof before.body !== "string")
       throw new Error("Pull request title and body are required for coherent observation");
     const description = createDescriptionObservationV1({ title: before.title, body: before.body });
-    const checks = await observeChecks(repository, pr, expectedHeadSha);
-    const after = await gateway.getPullRequest(pr);
+    const checks = await observeChecks(readGateway, repository, pr, expectedHeadSha);
+    const after = await readGateway.getPullRequest(pr);
     if (
       after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
       after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
@@ -439,14 +444,15 @@ async function createProductionRoleRuntime(
   };
   /** Exact-head admission bypasses discovery's short-lived list cache. */
   const freshReviewRequestAuthority = async (
+    readGateway: GhGateway,
     repository: Pick<RepositoryConfig, "owner" | "name">,
     pullRequestNumber: number,
     headSha?: string,
     authenticatedLogin = viewer.login,
   ): Promise<ReviewRequestAuthorityDecision> => {
-    if (!gateway.listReviewRequestedPullRequests)
+    if (!readGateway.listReviewRequestedPullRequests)
       throw new Error("Authenticated GitHub review-request discovery is unavailable");
-    const requestedList = await gateway.listReviewRequestedPullRequests({
+    const requestedList = await readGateway.listReviewRequestedPullRequests({
       owner: repository.owner,
       repo: repository.name,
     });
@@ -467,13 +473,20 @@ async function createProductionRoleRuntime(
     return request?.requestEpoch ?? request?.requestedAt;
   };
   const reviewRequestAuthorityIsCurrent = async (
+    readGateway: GhGateway,
     repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
     pullRequestNumber: number,
     headSha: string,
     expectedRequestEpoch?: string,
     authenticatedLogin = viewer.login,
   ): Promise<boolean> => {
-    const live = await freshReviewRequestAuthority(repository, pullRequestNumber, headSha, authenticatedLogin);
+    const live = await freshReviewRequestAuthority(
+      readGateway,
+      repository,
+      pullRequestNumber,
+      headSha,
+      authenticatedLogin,
+    );
     if (live.kind !== "requested") {
       options.repositories.appendAudit(
         repository.id,
@@ -763,7 +776,7 @@ async function createProductionRoleRuntime(
         const key = `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`;
         let coherent: CoherentPullRequestObservation;
         try {
-          coherent = await observeCoherentPullRequest(repository, entry.pullRequestNumber, entry.headSha);
+          coherent = await observeCoherentPullRequest(gateway, repository, entry.pullRequestNumber, entry.headSha);
         } catch (error) {
           // A force-push or another concurrent PR mutation invalidates only
           // this exact-head candidate. It must not prevent later candidates
@@ -854,7 +867,7 @@ async function createProductionRoleRuntime(
       if (pr.state === "CLOSED" || pr.state === "MERGED")
         return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
-      const coherent = await observeCoherentPullRequest(repository, pullRequestNumber, headSha);
+      const coherent = await observeCoherentPullRequest(gateway, repository, pullRequestNumber, headSha);
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
@@ -980,14 +993,20 @@ async function createProductionRoleRuntime(
         return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
       if (
         job.requestAuthority !== "manual" &&
-        !(await reviewRequestAuthorityIsCurrent(repository, job.pullRequestNumber, job.headSha, job.requestEpoch))
+        !(await reviewRequestAuthorityIsCurrent(
+          gateway,
+          repository,
+          job.pullRequestNumber,
+          job.headSha,
+          job.requestEpoch,
+        ))
       )
         return detailFailure(
           "request_not_active",
           "Review request is no longer active for this exact head.",
           "review_request_removed",
         );
-      const coherent = await observeCoherentPullRequest(repository, job.pullRequestNumber, job.headSha);
+      const coherent = await observeCoherentPullRequest(gateway, repository, job.pullRequestNumber, job.headSha);
       if (coherent.pullRequest.headRefOid.toLowerCase() !== job.headSha.toLowerCase())
         return detailFailure("head_changed", "Pull request head changed during admission.", "stale_head");
       if (coherent.pullRequest.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
@@ -1441,10 +1460,19 @@ async function createProductionRoleRuntime(
           const identity: PublicationIntentV2Identity = { ...identityBase, verdict };
           const publicationMarker = publicationMarkerV2(identity);
           let disposition: Extract<PublicationOutcome, { kind: "stale" }>["code"] | undefined;
-          // Reads here are not part of the session race, so they run under the
-          // review signal: a stalled gateway read unwinds on deadline/shutdown.
-          const readPreflight = async (): Promise<boolean> => {
-            const authenticated = await gateway.verifyUser(credential.login);
+          // Every read the preflight performs is served by this gateway, whose
+          // runner binds the per-review abort signal into the command request.
+          // A read that is in flight when the deadline/shutdown/closed abort
+          // fires is terminated and drained; one that is attempted afterwards
+          // never spawns a `gh` child. Keep it the only gateway used below.
+          const publicationGateway =
+            options.seams?.gateway ??
+            createGhGateway(credential, (request) => runner({ ...request, signal: reviewAborter.signal }), environment);
+          const readPreflight = async (readGateway: GhGateway): Promise<boolean> => {
+            // Reads here are not part of the session race, so they run under the
+            // review signal: a stalled gateway read unwinds on deadline/shutdown.
+            reviewAborter.signal.throwIfAborted();
+            const authenticated = await readGateway.verifyUser(credential.login);
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
             const liveRepository = options.repositories.getEnabledRepository(repository.id);
@@ -1465,14 +1493,19 @@ async function createProductionRoleRuntime(
               return reject("review_config_changed");
             if (gjcReviewPolicyDigest() !== job.policyDigest || liveRepository.policyDigest !== job.policyDigest)
               return reject("controller_policy_changed");
-            const current = await gateway.getPullRequest(reviewRef);
+            const current = await readGateway.getPullRequest(reviewRef);
             if (current.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
             if (current.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
             if (current.state !== "OPEN" || (current.isDraft && job.requestAuthority !== "manual"))
               return reject("request_not_active");
             let latest: CoherentPullRequestObservation;
             try {
-              latest = await observeCoherentPullRequest(liveRepository, job.pullRequestNumber, job.headSha);
+              latest = await observeCoherentPullRequest(
+                readGateway,
+                liveRepository,
+                job.pullRequestNumber,
+                job.headSha,
+              );
             } catch (error) {
               if (!(error instanceof CoherentPullRequestObservationError)) throw error;
               return reject(
@@ -1516,6 +1549,7 @@ async function createProductionRoleRuntime(
             if (
               job.requestAuthority !== "manual" &&
               !(await reviewRequestAuthorityIsCurrent(
+                readGateway,
                 liveRepository,
                 job.pullRequestNumber,
                 job.headSha,
@@ -1553,10 +1587,8 @@ async function createProductionRoleRuntime(
             reviewAborter.signal.throwIfAborted();
             return true;
           };
-          const preflight = (): Promise<boolean> => untilAborted(reviewAborter.signal, readPreflight);
-          const publicationGateway =
-            options.seams?.gateway ??
-            createGhGateway(credential, (request) => runner({ ...request, signal: reviewAborter.signal }), environment);
+          const preflight = (): Promise<boolean> =>
+            untilAborted(reviewAborter.signal, () => readPreflight(publicationGateway));
           const outcome = await publishReview(verdict, {
             repositories: options.repositories,
             gateway: publicationGateway,
@@ -1905,7 +1937,7 @@ async function createProductionRoleRuntime(
         number: pullRequestNumber,
       });
       if (initial.state !== "OPEN") return undefined;
-      const coherent = await observeCoherentPullRequest(repository, pullRequestNumber, initial.headRefOid);
+      const coherent = await observeCoherentPullRequest(gateway, repository, pullRequestNumber, initial.headRefOid);
       const pullRequest = coherent.pullRequest;
       if (pullRequest.state !== "OPEN") return undefined;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pullRequest.authorLogin);
