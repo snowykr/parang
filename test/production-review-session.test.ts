@@ -2613,6 +2613,158 @@ test("an abort inside the reviewer-authority reads binds every pre-POST read and
   }
 }, 20_000);
 
+test("a shutdown that lands after the rate-limited identity probe cancels the next admission read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-identity-abort-"));
+  const databasePath = join(root, "worker.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  const probe = join(root, "gh-probe.ts");
+  const probeState = join(root, "probe-state");
+  await mkdir(probeState);
+  // The supervised child is a real process: its argv is the `gh` invocation, so
+  // each branch proves which read actually reached the runner.
+  await writeFile(
+    probe,
+    [
+      'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      "const state = process.env.PARANG_PROBE_DIR;",
+      'if (state === undefined) throw new Error("probe directory is missing");',
+      'if (args[0] === "api" && args[1] === "user") {',
+      "  let seen = 0;",
+      '  if (existsSync(state + "/identity-calls")) seen = Number(readFileSync(state + "/identity-calls", "utf8"));',
+      '  writeFileSync(state + "/identity-calls", String(seen + 1));',
+      "  if (seen === 0) {",
+      '    process.stderr.write("gh: API rate limit exceeded (HTTP 403)\\nretry-after: 60\\n");',
+      "    process.exit(1);",
+      "  }",
+      '  writeFileSync(state + "/identity-read-started", "started");',
+      "  const deadline = Date.now() + 10_000;",
+      '  while (!existsSync(state + "/release-identity") && Date.now() < deadline) await Bun.sleep(5);',
+      '  if (!existsSync(state + "/release-identity")) throw new Error("identity release never arrived");',
+      '  process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));',
+      "  process.exit(0);",
+      "}",
+      'writeFileSync(state + "/admission-read-started", args.join(" "));',
+      'process.stdout.write("{}");',
+      "",
+    ].join("\n"),
+  );
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    repositories.recordGitHubIdentity("github.com", "reviewer");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      requestedAt: "2026-10-01T00:00:00.000Z",
+      source: "poll",
+    });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      policyDigest: repository.policyDigest,
+    });
+    if (job === null) throw new Error("expected a queued review job");
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] =>
+      request.command === "gh"
+        ? {
+            ...request,
+            command: process.execPath,
+            args: [probe, ...request.args],
+            env: { ...request.env, PARANG_PROBE_DIR: probeState },
+          }
+        : request;
+    // Real gateway over the real supervised runner: the 403 on the startup
+    // identity probe is the only input that leaves the viewer id unresolved.
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+    });
+    const gate = runtime.rateLimitGate;
+    if (gate === undefined) throw new Error("review worker runtime must expose its rate-limit gate");
+    expect(gate.isBlocked()).toBeTrue();
+    // The pump reopens this gate once the provider deadline passes; take the
+    // gate's own successful-read transition instead of sleeping out the block.
+    gate.recordSuccess(gate.generation());
+    const execution = runOneReview(repositories, runtime.executeReview);
+    const startedDeadline = Date.now() + 5_000;
+    while (!fs.existsSync(join(probeState, "identity-read-started")) && Date.now() < startedDeadline)
+      await Bun.sleep(5);
+    // The shutdown lands while the execution-time identity read is in flight and
+    // before the admission read below it has started.
+    await runtime.stopReviewRuntime!();
+    await writeFile(join(probeState, "release-identity"), "go");
+    const settlement = await execution.then(
+      (value) => ({ kind: "resolved" as const, value }),
+      (error: unknown) => ({
+        kind: "rejected" as const,
+        error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      }),
+    );
+    const identityReadStarted = fs.existsSync(join(probeState, "identity-read-started"));
+    const identityCalls = Number(readFileSync(join(probeState, "identity-calls"), "utf8"));
+    const admissionReadStarted = fs.existsSync(join(probeState, "admission-read-started"));
+    const jobRow = database.sqlite
+      .query<{ state: string; completion_code: string | null; finished_at: string }, [string]>(
+        "SELECT state, completion_code, finished_at FROM review_jobs WHERE id = ?",
+      )
+      .get(job.id)!;
+    const runRow = database.sqlite
+      .query<
+        { state: string; outcome_kind: string | null; outcome_code: string | null; detail_json: string },
+        [string]
+      >(
+        "SELECT state, outcome_kind, outcome_code, detail_json FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
+      )
+      .get(job.id)!;
+    repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+    database.sqlite
+      .query(
+        "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
+      )
+      .run(new Date(Date.parse(jobRow.finished_at) + 1).toISOString(), repository.id);
+    const requeued = repositories.requeueWorkerShutdownReviews();
+    expect({
+      settlement,
+      identityReadStarted,
+      identityCalls,
+      admissionReadStarted,
+      job: { state: jobRow.state, completionCode: jobRow.completion_code },
+      run: { state: runRow.state, outcomeKind: runRow.outcome_kind, outcomeCode: runRow.outcome_code },
+      reason: (JSON.parse(runRow.detail_json) as { reason?: string }).reason,
+      requeued,
+      requeueState: database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?")
+        .get(job.id),
+    }).toEqual({
+      settlement: { kind: "resolved", value: true },
+      identityReadStarted: true,
+      identityCalls: 2,
+      admissionReadStarted: false,
+      job: { state: "CANCELLED", completionCode: "claim_cancelled" },
+      run: { state: "CANCELLED", outcomeKind: "claim_cancelled", outcomeCode: "claim_cancelled" },
+      reason: "review worker shutdown",
+      requeued: 1,
+      requeueState: { state: "QUEUED" },
+    });
+  } finally {
+    database.close();
+    release();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("an aborted review's stalled remote-state read no longer holds the worker singleton lock", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-lock-reacquire-"));
   const lockPath = join(root, "worker.lock");

@@ -1000,9 +1000,26 @@ async function createProductionRoleRuntime(
       // The factory keeps the post-deadline closure probe on its own bounded
       // signal, and shares the session rate-limit gate so a 403 on this review
       // pauses the worker loop instead of only this gateway.
+      // The admission reads below run before the worktree catch that translates
+      // a review abort, so a pre-spawn refusal from the supervisor is unwrapped
+      // here: the scheduler recognises a shutdown cancellation only as the abort
+      // itself, and a CommandNotStartedError would end the job as a runtime
+      // failure instead of a requeueable claim cancellation.
       const boundGateway = (signal: AbortSignal): GhGateway =>
         options.seams?.gateway ??
-        createGhGateway(credential, (request) => runner({ ...request, signal }), environment, startupGate);
+        createGhGateway(
+          credential,
+          async (request) => {
+            try {
+              return await runner({ ...request, signal });
+            } catch (error) {
+              if (error instanceof CommandNotStartedError) throw error.cause;
+              throw error;
+            }
+          },
+          environment,
+          startupGate,
+        );
       const gateway: GhGateway = boundGateway(reviewAborter.signal);
       const pr = await gateway.getPullRequest({
         owner: repository.owner,
