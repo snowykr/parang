@@ -450,4 +450,18 @@ test("published review bodies redact credential-shaped analysis text without man
   expect(harmlessBody).toContain("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
   expect(harmlessBody).toContain("Authorization: Bearer short");
   expect(harmlessBody).not.toContain("redacted");
+
+  // A zero-width or soft-hyphen split must not smuggle a secret past matching,
+  // while the same invisible code points never rewrite ordinary evidence.
+  const splitOpenai = `sk-proj-${"A1b2C3d4E5".repeat(3)}`;
+  const splitGithub = `ghp_${"a1B2c3D4e5".repeat(4)}`;
+  const spliced = fixture();
+  spliced.summary = `Observed ${splitOpenai.slice(0, 10)}\u200B${splitOpenai.slice(10)} and ${splitGithub.slice(0, 8)}\u00AD${splitGithub.slice(8)}.`;
+  const splicedBody = renderNativeReview(parse(spliced), sha256Hex("evidence"), marker, []);
+  expect(splicedBody).not.toContain(splitOpenai);
+  expect(splicedBody).not.toContain(splitOpenai.replace(/\u200B/g, ""));
+  expect(splicedBody).not.toContain(splitGithub);
+  expect(splicedBody).toContain("redacted provider key");
+  expect(splicedBody).toContain("redacted GitHub token");
+  expect(splicedBody).toContain("Observed ");
 });

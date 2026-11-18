@@ -73,10 +73,11 @@ const CREDENTIAL_PATTERNS: readonly (readonly [RegExp, string])[] = [
 /**
  * Defense in depth for the publication boundary: credential-shaped material is
  * replaced before neutral escaping. Patterns are provider-prefixed or framed so
- * ordinary code, hashes and prose are not rewritten.
+ * ordinary code, hashes and prose are not rewritten. Zero-width and soft-hyphen
+ * code points are removed first so a secret split across them is still caught.
  */
 export function redactCredentialMaterial(value: string): string {
-  let result = value;
+  let result = value.replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, "");
   for (const [pattern, replacement] of CREDENTIAL_PATTERNS) result = result.replace(pattern, replacement);
   return result;
 }
