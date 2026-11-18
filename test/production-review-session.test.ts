@@ -2922,7 +2922,7 @@ test("an abort inside the reviewer-authority reads binds every pre-POST read and
   }
 }, 20_000);
 
-test("a shutdown that lands after the rate-limited identity probe cancels the next admission read", async () => {
+test("shutdown drains the stalled identity-recovery read, releases the child and lets the singleton lock be reacquired", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-identity-abort-"));
   const databasePath = join(root, "worker.sqlite");
   const database = new ParangDatabase(databasePath);
@@ -2930,6 +2930,7 @@ test("a shutdown that lands after the rate-limited identity probe cancels the ne
   const probe = join(root, "gh-probe.ts");
   const probeState = join(root, "probe-state");
   await mkdir(probeState);
+  let identityChildPid: number | undefined;
   // The supervised child is a real process: its argv is the `gh` invocation, so
   // each branch proves which read actually reached the runner.
   await writeFile(
@@ -2948,11 +2949,11 @@ test("a shutdown that lands after the rate-limited identity probe cancels the ne
       "    process.exit(1);",
       "  }",
       '  writeFileSync(state + "/identity-read-started", "started");',
-      "  const deadline = Date.now() + 10_000;",
-      '  while (!existsSync(state + "/release-identity") && Date.now() < deadline) await Bun.sleep(5);',
-      '  if (!existsSync(state + "/release-identity")) throw new Error("identity release never arrived");',
-      '  process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));',
-      "  process.exit(0);",
+      '  writeFileSync(state + "/identity-child.pid", String(process.pid));',
+      "  // Stall until the host terminates this supervised child. No external",
+      "  // release exists, so only signal-bound cancellation can end this read.",
+      "  setInterval(() => {}, 1_000);",
+      "  await new Promise(() => {});",
       "}",
       'writeFileSync(state + "/admission-read-started", args.join(" "));',
       'process.stdout.write("{}");',
@@ -3008,22 +3009,57 @@ test("a shutdown that lands after the rate-limited identity probe cancels the ne
     gate.recordSuccess(gate.generation());
     const execution = runOneReview(repositories, runtime.executeReview);
     const startedDeadline = Date.now() + 5_000;
-    while (!fs.existsSync(join(probeState, "identity-read-started")) && Date.now() < startedDeadline)
-      await Bun.sleep(5);
+    while (!fs.existsSync(join(probeState, "identity-child.pid")) && Date.now() < startedDeadline) await Bun.sleep(5);
+    if (!fs.existsSync(join(probeState, "identity-child.pid"))) throw new Error("identity recovery read never started");
+    const identityChild = Number(readFileSync(join(probeState, "identity-child.pid"), "utf8"));
+    identityChildPid = identityChild;
     // The shutdown lands while the execution-time identity read is in flight and
     // before the admission read below it has started.
-    await runtime.stopReviewRuntime!();
-    await writeFile(join(probeState, "release-identity"), "go");
-    const settlement = await execution.then(
-      (value) => ({ kind: "resolved" as const, value }),
-      (error: unknown) => ({
-        kind: "rejected" as const,
-        error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-      }),
-    );
+    runtime.stopReviewRuntime!();
+    // Drop the parent's own lock descriptor: only the live supervised child still
+    // holds the inherited open file description that carries the singleton lock.
+    release();
+    const abortAt = Date.now();
+    let reacquired = false;
+    try {
+      const reused = await acquireNativeFileLock(databasePath, 1_000);
+      reused();
+      reacquired = true;
+    } catch {}
+    const lockWaitMs = Date.now() - abortAt;
+    const settlement = await Promise.race([
+      execution.then(
+        (value) => ({ kind: "resolved" as const, value }),
+        (error: unknown) => ({
+          kind: "rejected" as const,
+          error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        }),
+      ),
+      Bun.sleep(5_000).then(() => ({ kind: "timeout" as const, error: "execution never settled" })),
+    ]);
     const identityReadStarted = fs.existsSync(join(probeState, "identity-read-started"));
     const identityCalls = Number(readFileSync(join(probeState, "identity-calls"), "utf8"));
     const admissionReadStarted = fs.existsSync(join(probeState, "admission-read-started"));
+    let identityChildState: string | undefined;
+    try {
+      const stat = readFileSync(`/proc/${identityChild}/stat`, "utf8");
+      identityChildState = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    }
+    // Bounded-stop facts first: at the reviewed head the recovery read is not
+    // bound to the job signal, so the child keeps the lock and this fails here.
+    expect({
+      settlement,
+      reacquired,
+      lockWithinBudget: lockWaitMs < 1_000,
+      childGone: identityChildState === undefined || identityChildState === "Z",
+    }).toEqual({
+      settlement: { kind: "resolved", value: true },
+      reacquired: true,
+      lockWithinBudget: true,
+      childGone: true,
+    });
     const jobRow = database.sqlite
       .query<{ state: string; completion_code: string | null; finished_at: string }, [string]>(
         "SELECT state, completion_code, finished_at FROM review_jobs WHERE id = ?",
@@ -3045,7 +3081,6 @@ test("a shutdown that lands after the rate-limited identity probe cancels the ne
       .run(new Date(Date.parse(jobRow.finished_at) + 1).toISOString(), repository.id);
     const requeued = repositories.requeueWorkerShutdownReviews();
     expect({
-      settlement,
       identityReadStarted,
       identityCalls,
       admissionReadStarted,
@@ -3057,7 +3092,6 @@ test("a shutdown that lands after the rate-limited identity probe cancels the ne
         .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?")
         .get(job.id),
     }).toEqual({
-      settlement: { kind: "resolved", value: true },
       identityReadStarted: true,
       identityCalls: 2,
       admissionReadStarted: false,
@@ -3068,6 +3102,11 @@ test("a shutdown that lands after the rate-limited identity probe cancels the ne
       requeueState: { state: "QUEUED" },
     });
   } finally {
+    if (identityChildPid !== undefined) {
+      try {
+        if (fs.existsSync(`/proc/${identityChildPid}`)) process.kill(identityChildPid, "SIGKILL");
+      } catch {}
+    }
     database.close();
     release();
     await rm(root, { recursive: true, force: true });
