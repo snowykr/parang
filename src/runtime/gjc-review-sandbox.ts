@@ -1,6 +1,7 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildGjcReviewProviderView, type ReviewProviderView } from "./gjc-review-provider-view.js";
 
 function contains(root: string, path: string): boolean {
   const suffix = relative(root, path);
@@ -17,10 +18,18 @@ export async function buildGjcReviewSandbox(input: {
   readonly agentDir: string;
   readonly executionPath?: string;
   readonly terminalSocket?: string;
-}): Promise<{ command: string; args: string[]; environment: Record<string, string> }> {
+}): Promise<{
+  command: string;
+  args: string[];
+  environment: Record<string, string>;
+  provider: ReviewProviderView;
+}> {
   if (process.platform !== "linux") throw new Error("Review sandbox requires Linux bubblewrap");
   const cwd = await canonical(input.cwd);
   const agentDir = await canonical(input.agentDir);
+  // The provider directory must stay outside the admitted checkout; the model
+  // can name any absolute path inside its mount namespace.
+  if (contains(agentDir, cwd) || contains(cwd, agentDir)) throw new Error("Unsafe review sandbox binding");
   // Explicit child sessions spill ordinary tool text into these profile caches.
   // Keep opaque auth/config shared, but never restore another review's content.
   const privateProfileDirectories = ["resident-cache", "blobs", "sidecar-cache", "sessions"];
@@ -43,13 +52,17 @@ export async function buildGjcReviewSandbox(input: {
   const source = await canonical(resolve(fileURLToPath(new URL("../", import.meta.url))));
   const modules = await canonical(fileURLToPath(new URL("../../node_modules", import.meta.url)));
   const executable = await canonical(process.execPath);
+  // Only a synthesized, non-secret provider view is mounted. The real provider
+  // directory is read host-side; credential rows travel to the review process
+  // over stdin and never appear as a mounted path.
+  const provider = await buildGjcReviewProviderView(agentDir);
+  const viewDir = provider.directory;
   const protectedRoot = join(dirname(cwd), ".review-diagnostics");
-  const writable = [cwd, agentDir];
+  const writable = [cwd, viewDir];
   const readonly = [source, modules, executable];
   const aliases = new Map<string, string>();
   for (const [original, target] of [
     [input.cwd, cwd],
-    [input.agentDir, agentDir],
     [process.execPath, executable],
     [fileURLToPath(new URL("../", import.meta.url)).replace(/\/$/, ""), source],
     [fileURLToPath(new URL("../../node_modules", import.meta.url)), modules],
@@ -123,7 +136,7 @@ export async function buildGjcReviewSandbox(input: {
       if (
         root !== other &&
         contains(root, other) &&
-        (root === cwd || root === agentDir || other === cwd || other === agentDir || exceptions.includes(other))
+        (root === cwd || root === viewDir || other === cwd || other === viewDir || exceptions.includes(other))
       )
         throw new Error("Overlapping review sandbox bindings");
     }
@@ -191,10 +204,10 @@ export async function buildGjcReviewSandbox(input: {
   // mount view. Failed log writes are best-effort SDK diagnostics, not retained
   // review evidence, and must fail before an error journal append can happen.
   for (const name of privateProfileDirectories) {
-    const directory = join(agentDir, name);
+    const directory = join(viewDir, name);
     args.push("--tmpfs", directory, "--chmod", "0700", directory);
   }
-  for (const name of privateProfileFiles) args.push("--ro-bind", "/dev/null", join(agentDir, name));
+  for (const name of privateProfileFiles) args.push("--ro-bind", "/dev/null", join(viewDir, name));
   for (const [alias, target] of aliases) {
     // An alias inside an admitted mount is already present there; recreating it
     // could mutate the checkout/provider directory or fail on a read-only root.
@@ -203,5 +216,5 @@ export async function buildGjcReviewSandbox(input: {
   }
   const environment = { TMPDIR: "/tmp", XDG_RUNTIME_DIR: "/tmp/runtime" };
   args.push("--chdir", cwd);
-  return { command: "/usr/bin/bwrap", args, environment };
+  return { command: "/usr/bin/bwrap", args, environment, provider };
 }

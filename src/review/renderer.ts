@@ -56,6 +56,31 @@ export interface FormalReviewRenderInput {
   readonly hostFiles?: ReadonlyMap<string, Uint8Array>;
 }
 
+const CREDENTIAL_PATTERNS: readonly (readonly [RegExp, string])[] = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[redacted private key]"],
+  [/\bsk-(?:proj-|ant-[a-z0-9]+-)?[A-Za-z0-9_-]{20,}/g, "[redacted provider key]"],
+  [/\bgh[pousr]_[A-Za-z0-9]{30,}\b/g, "[redacted GitHub token]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[redacted GitHub token]"],
+  [/\bglpat-[A-Za-z0-9_-]{20,}\b/g, "[redacted GitLab token]"],
+  [/\bxox[abposr]-[A-Za-z0-9-]{20,}\b/g, "[redacted Slack token]"],
+  [/\bnpm_[A-Za-z0-9]{30,}\b/g, "[redacted npm token]"],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted AWS key]"],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, "[redacted Google key]"],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[redacted JWT]"],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/gi, "Bearer [redacted]"],
+];
+
+/**
+ * Defense in depth for the publication boundary: credential-shaped material is
+ * replaced before neutral escaping. Patterns are provider-prefixed or framed so
+ * ordinary code, hashes and prose are not rewritten.
+ */
+export function redactCredentialMaterial(value: string): string {
+  let result = value;
+  for (const [pattern, replacement] of CREDENTIAL_PATTERNS) result = result.replace(pattern, replacement);
+  return result;
+}
+
 export function neutralizeUntrustedText(value: string): string {
   return decoder
     .decode(encoder.encode(value))
@@ -86,7 +111,7 @@ function assertFormalInput(
 export function renderFormalReview(input: FormalReviewRenderInput): string {
   assertFormalInput(input);
   const clean = (value: string, limit = 1_024) => {
-    const normalized = neutralizeUntrustedText(value).replace(/\n+/g, " ").trim();
+    const normalized = neutralizeUntrustedText(redactCredentialMaterial(value)).replace(/\n+/g, " ").trim();
     if (!normalized) return "None.";
     return normalized.length <= limit ? normalized : `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
   };

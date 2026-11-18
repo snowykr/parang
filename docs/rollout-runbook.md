@@ -98,10 +98,14 @@ boundary: confinement applies to the coordinator and every canonical SDK child,
 including direct/absolute paths, symlinks, archive/database outer files and Git operands.
 The supported SDK does not propagate a mandatory root extension veto into all task
 children, so a root-only hook or discovery-only extension is not relied on for privacy.
-The dedicated provider profile keeps its opaque authentication/configuration and token
-refresh persistence, but SDK-generated resident/blob/session caches are private to
-each attempt. SDK raw error/crash journals are unavailable in the review view; use
-the bounded host diagnostics instead. A shared provider directory is not treated as
+The dedicated provider profile is never mounted. The host synthesizes a per-attempt
+provider view containing only non-secret configuration (`config.yml`, `models.yml`,
+`settings.json` after credential-key removal). Authentication rows are read host-side,
+delivered over the review's private stdin channel into an in-process store, and any
+refreshed rows are handed back after the model session disposes. Unknown, opaque or
+symlinked provider entries are omitted or rejected, never copied. SDK-generated
+resident/blob/session caches are private to each attempt. SDK raw error/crash journals
+are unavailable in the review view; use the bounded host diagnostics instead. A shared provider directory is not treated as
 safe merely because its configuration is trusted: normal SDK cache/error writers
 can otherwise copy review text into it. This scope assumes a dedicated worker
 profile, not arbitrary interactive sessions or memory stores sharing its auth DB.
@@ -696,10 +700,12 @@ application tool policy layered with Linux Bubblewrap filesystem confinement, no
 network isolation. Install `bubblewrap` and permit unprivileged user/mount namespaces
 under the actual worker service policy, including `NoNewPrivileges`; missing or
 unusable isolation fails closed. The filesystem view includes only the admitted
-checkout, selected trusted runtime/system paths, existing provider state and current
-checkpoint/socket surfaces, with private temporary storage. It preserves host PID,
-UID, process-group and `.gjc` custody identities rather than creating a PID namespace.
-Same-user binaries, provider state and SDK internals remain trusted. Control and worker must use identical source
+checkout, selected trusted runtime/system paths, a synthesized non-secret provider
+view and current checkpoint/socket surfaces, with private temporary storage. It
+preserves host PID, UID, process-group and `.gjc` custody identities rather than
+creating a PID namespace. Same-user binaries and SDK internals remain trusted; the
+real provider directory, its credential database and its `.env` are not mounted and
+their contents are not reachable by model-invocable filesystem tools. Control and worker must use identical source
 artifacts; their policy identity includes the renderer, validation, execution policy
 and publication implementation. Ordinary
 discussion comments do not complete jobs, and disabling self-review comments does

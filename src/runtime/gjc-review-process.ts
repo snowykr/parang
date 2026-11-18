@@ -1,22 +1,138 @@
+import { Database } from "bun:sqlite";
+import { closeSync, openSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import {
+  AuthBrokerClient,
+  AuthStorage,
+  RemoteAuthCredentialStore,
+  SqliteAuthCredentialStore,
+} from "@gajae-code/ai/core";
 import { ReviewDiagnosticsObserver } from "./gjc-review-diagnostics.js";
 import { REVIEW_CRITIC_EVIDENCE_ERROR, ReviewCriticEvidence } from "./gjc-review-evidence.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
+import {
+  REVIEW_CREDENTIAL_HEADER,
+  type ReviewCredentialRow,
+  type ReviewCredentialSnapshot,
+} from "./gjc-review-provider-view.js";
 import { writeReviewExecutionDiagnostics } from "./review-diagnostic-store.js";
 import { sendReviewTerminalAnalysis } from "./review-terminal-handoff.js";
 
-/** Embedding API owns tool authority; stdout carries only the terminal assistant text. */
-export async function runReviewProcess(preset: string, prompt: string): Promise<void> {
+/**
+ * The host stdin is a memfd that still contains the credential envelope after
+ * Bun has consumed it. Close fd 0 and reopen /dev/null before any model tool
+ * can name /proc/self/fd/0 or /dev/stdin.
+ */
+export function detachReviewStdin(): void {
+  try {
+    closeSync(0);
+  } catch {}
+  try {
+    openSync("/dev/null", "r");
+  } catch {}
+}
+
+/** The host prepends its credential envelope; the model prompt is the remainder. */
+export function splitReviewStdin(stdin: string): { credentials?: string; prompt: string } {
+  if (!stdin.startsWith(REVIEW_CREDENTIAL_HEADER)) return { prompt: stdin };
+  const end = stdin.indexOf("\n", REVIEW_CREDENTIAL_HEADER.length);
+  if (end === -1) throw new Error("Review credential envelope is incomplete");
+  return {
+    credentials: stdin.slice(REVIEW_CREDENTIAL_HEADER.length, end),
+    prompt: stdin.slice(end + 1),
+  };
+}
+
+interface ReviewCredentialState {
+  readonly authStorage: AuthStorage;
+  readonly database?: Database;
+  readonly rows: readonly ReviewCredentialRow[];
+}
+
+/** Credentials live only in process memory; the provider database is never mounted. */
+export async function createReviewCredentialState(encoded: string): Promise<ReviewCredentialState> {
+  const snapshot = JSON.parse(encoded) as ReviewCredentialSnapshot;
+  if (snapshot.version !== 1) throw new Error("Review credential envelope version is unsupported");
+  if (snapshot.broker !== null) {
+    const client = new AuthBrokerClient({ url: snapshot.broker.url, token: snapshot.broker.token });
+    const initial = await client.fetchSnapshot();
+    if (initial.status !== 200) throw new Error("Review auth broker returned no initial snapshot");
+    const store = new RemoteAuthCredentialStore({ client, initialSnapshot: initial.snapshot });
+    return {
+      authStorage: new AuthStorage(store, {
+        credentialRankingMode: snapshot.startupAuth.credentialRankingMode,
+        credentialPreferences: snapshot.startupAuth.credentialPreferences,
+        sourceLabel: "review broker snapshot",
+      }),
+      rows: [],
+    };
+  }
+  const database = new Database(":memory:");
+  const store = new SqliteAuthCredentialStore(database);
+  const insert = database.query(
+    "INSERT INTO auth_credentials (id, provider, credential_type, data, disabled_cause, identity_key, revision) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  );
+  for (const row of snapshot.rows)
+    insert.run(row.id, row.provider, row.credentialType, row.data, row.disabledCause, row.identityKey, row.revision);
+  const authStorage = new AuthStorage(store, {
+    credentialRankingMode: snapshot.startupAuth.credentialRankingMode,
+    credentialPreferences: snapshot.startupAuth.credentialPreferences,
+    sourceLabel: "review in-memory snapshot",
+  });
+  await authStorage.reload();
+  return { authStorage, database, rows: snapshot.rows };
+}
+
+/** Hands only refreshed rows back to the host; no other write reaches the provider store. */
+export async function writeReviewCredentialPatch(path: string, state: ReviewCredentialState): Promise<void> {
+  if (state.database === undefined) return;
+  const current = state.database
+    .query<
+      { id: number; credential_type: string; data: string; disabled_cause: string | null; identity_key: string | null },
+      []
+    >("SELECT id, credential_type, data, disabled_cause, identity_key FROM auth_credentials ORDER BY id ASC")
+    .all();
+  const previous = new Map(state.rows.map((row) => [row.id, row]));
+  const rows = [];
+  for (const row of current) {
+    const original = previous.get(row.id);
+    if (
+      original === undefined ||
+      (original.data === row.data &&
+        original.credentialType === row.credential_type &&
+        original.disabledCause === row.disabled_cause &&
+        original.identityKey === row.identity_key)
+    )
+      continue;
+    rows.push({
+      id: row.id,
+      originalData: original.data,
+      data: row.data,
+      credentialType: row.credential_type,
+      disabledCause: row.disabled_cause,
+      identityKey: row.identity_key,
+    });
+  }
+  if (rows.length === 0) return;
+  await writeFile(path, JSON.stringify({ version: 1, rows }), { mode: 0o600 });
+}
+
+export async function runReviewProcess(preset: string, prompt: string, credentials?: string): Promise<void> {
+  if (credentials !== undefined) detachReviewStdin();
   const diagnosticPath = process.env.PARANG_REVIEW_DIAGNOSTIC_PATH;
   const terminalSocket = process.env.PARANG_REVIEW_TERMINAL_SOCKET;
+  const credentialPatchPath = process.env.PARANG_REVIEW_CREDENTIAL_PATCH;
   // Host custody metadata is not model context, including the environment of model-invoked tools.
   delete process.env.PARANG_REVIEW_DIAGNOSTIC_PATH;
   delete process.env.PARANG_REVIEW_TERMINAL_SOCKET;
+  delete process.env.PARANG_REVIEW_CREDENTIAL_PATCH;
   if ((diagnosticPath === undefined) !== (terminalSocket === undefined))
     throw new Error("Review diagnostic handoff is incomplete");
   const diagnostics = diagnosticPath
     ? new ReviewDiagnosticsObserver((snapshot) => writeReviewExecutionDiagnostics(diagnosticPath, snapshot))
     : undefined;
   diagnostics?.stage("startup");
+  let credentialState: ReviewCredentialState | undefined;
   const { session, eventBus } = await (async () => {
     const agentDir = process.env.GJC_CODING_AGENT_DIR;
     if (!agentDir) throw new TypeError("Review SDK requires its dedicated provider state directory");
@@ -24,10 +140,12 @@ export async function runReviewProcess(preset: string, prompt: string): Promise<
       import("@gajae-code/coding-agent"),
       import("@gajae-code/coding-agent/sdk"),
     ]);
+    credentialState = credentials === undefined ? undefined : await createReviewCredentialState(credentials);
     return createAgentSession({
       ...GJC_REVIEW_EXECUTION_POLICY,
       cwd: process.cwd(),
       agentDir,
+      ...(credentialState === undefined ? {} : { authStorage: credentialState.authStorage }),
       sessionManager: SessionManager.inMemory(process.cwd()),
       hasUI: false,
     });
@@ -149,13 +267,17 @@ export async function runReviewProcess(preset: string, prompt: string): Promise<
       diagnostics?.finish("error");
       return Promise.reject(error);
     });
+    if (credentialPatchPath !== undefined && credentialState !== undefined)
+      await writeReviewCredentialPatch(credentialPatchPath, credentialState).catch(() => {
+        throw new Error("Review credential refresh could not be retained");
+      });
   }
 }
 
 if (import.meta.main) {
   const [preset, ...extra] = process.argv.slice(2);
   if (!preset || extra.length) throw new TypeError("Expected review preset only; host prompt must use stdin");
-  const prompt = await Bun.stdin.text();
-  if (!prompt.trim()) throw new TypeError("Expected host prompt on stdin");
-  await runReviewProcess(preset, prompt);
+  const input = splitReviewStdin(await Bun.stdin.text());
+  if (!input.prompt.trim()) throw new TypeError("Expected host prompt on stdin");
+  await runReviewProcess(preset, input.prompt, input.credentials);
 }

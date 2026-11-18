@@ -129,6 +129,7 @@ export async function startReviewTerminalHandoff(
   }
   return {
     path,
+    directory,
     assertRetained(): void {
       if (failure) throw failure;
       if (!retained) throw new Error("Review terminal evidence was not acknowledged");

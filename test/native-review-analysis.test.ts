@@ -413,3 +413,41 @@ test("shared renderer fails closed for oversized findings without disposition me
     }),
   ).toThrow("Blocking findings exceed the review findings byte budget");
 });
+
+test("published review bodies redact credential-shaped analysis text without mangling code", () => {
+  const openai = `sk-proj-${"A1b2C3d4E5".repeat(3)}`;
+  const github = `ghp_${"a1B2c3D4e5".repeat(4)}`;
+  const jwt = `eyJ${"a".repeat(12)}.${"b".repeat(12)}.${"c".repeat(12)}`;
+  const slack = `xoxb-${"1234567890-".repeat(3)}abcDEF`;
+  const value = fixture();
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  value.summary = `Credential material observed: ${openai} and ${github}.`;
+  value.findings = [
+    {
+      ...finding(),
+      explanation: `The provider credential ${slack} appears in the diff.`,
+      action: `Rotate ${jwt} before publishing.`,
+    },
+  ];
+  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, []);
+  for (const secret of [openai, github, jwt, slack]) expect(body).not.toContain(secret);
+  expect(body).toContain("redacted provider key");
+  expect(body).toContain("redacted GitHub token");
+  expect(body).toContain("redacted JWT");
+  expect(body).toContain("redacted Slack token");
+
+  const harmless = fixture();
+  harmless.summary =
+    "Uses `scikit-learn`/sk-learn, commit " +
+    "0123456789abcdef0123456789abcdef01234567" +
+    ", digest " +
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" +
+    ", and header `Authorization: Bearer short`.";
+  const harmlessBody = renderNativeReview(parse(harmless), sha256Hex("evidence"), marker, []);
+  expect(harmlessBody).toContain("scikit-learn");
+  expect(harmlessBody).toContain("0123456789abcdef0123456789abcdef01234567");
+  expect(harmlessBody).toContain("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+  expect(harmlessBody).toContain("Authorization: Bearer short");
+  expect(harmlessBody).not.toContain("redacted");
+});
