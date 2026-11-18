@@ -68,6 +68,14 @@ export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.
 /** Active analysis sessions observe PR closure, never remote publication success. */
 export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 60_000;
 
+/**
+ * Hard budget for the one closure observation that runs after a review deadline.
+ * The review signal is already aborted there, so this probe carries its own
+ * bounded signal; a stalled `gh` child is terminated instead of running to the
+ * 600-second command timeout while the worktree and custody are still held.
+ */
+const TERMINAL_CLOSURE_PROBE_MS = 500;
+
 function boundedReviewCheckContext(checks: readonly PullRequestCheck[]) {
   const retained: JsonValue[] = [];
   let retainedBytes = 2;
@@ -1159,6 +1167,24 @@ async function createProductionRoleRuntime(
       let diagnosticError: unknown;
       const jobSignal = activeJobAborters.get(job.id)?.signal;
       try {
+        // The review AbortController is wired before any worktree work so the one
+        // bound gateway below exists before the first review-path read.
+        const reviewAborter = new AbortController();
+        const abortReview = (): void =>
+          reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
+        if (jobSignal?.aborted) abortReview();
+        else jobSignal?.addEventListener("abort", abortReview, { once: true });
+        // One gateway per review, bound to a signal whose runner terminates the
+        // supervised `gh` child on abort, so a stalled review-path read can never
+        // outlive the abort that ends the review. Every GitHub read on the review
+        // path (remote-state poll, post-race confirmation, publication preflight)
+        // builds from this factory. The declaration shadows the session gateway in
+        // this whole block: the only `gateway` nameable here is the bound one, so
+        // `gateway.<read>` cannot silently bypass the binding.
+        const boundGateway = (signal: AbortSignal): GhGateway =>
+          options.seams?.gateway ??
+          createGhGateway(credential, (request) => runner({ ...request, signal }), environment);
+        const gateway: GhGateway = boundGateway(reviewAborter.signal);
         if (sealed === null) {
           diagnostics = createReviewDiagnosticStore({
             workspaceRoot,
@@ -1233,11 +1259,6 @@ async function createProductionRoleRuntime(
           }
         }
         const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
-        const reviewAborter = new AbortController();
-        const abortReview = (): void =>
-          reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
-        if (jobSignal?.aborted) abortReview();
-        else jobSignal?.addEventListener("abort", abortReview, { once: true });
         const pollingAborter = new AbortController();
         const waitForRemoteTerminalState = async (): Promise<{ readonly kind: "closed" } | undefined> => {
           while (!pollingAborter.signal.aborted) {
@@ -1357,7 +1378,18 @@ async function createProductionRoleRuntime(
               if (jobSignal?.aborted) throw jobSignal.reason;
               if (first.kind === "closed")
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
-              const afterTimeout = await gateway.getPullRequest(reviewRef).catch(() => undefined);
+              // The deadline already aborted the review, so this closure observation
+              // is the one read allowed past it: bound to the worker shutdown signal
+              // and a hard budget, it never starts after a shutdown and cannot hold
+              // the worktree past that budget. Closure the poll observed OPEN is
+              // caught here rather than by an unbounded post-abort `gh pr view`.
+              const terminalProbeSignal = AbortSignal.any([
+                ...(jobSignal === undefined ? [] : [jobSignal]),
+                AbortSignal.timeout(TERMINAL_CLOSURE_PROBE_MS),
+              ]);
+              const afterTimeout = await boundGateway(terminalProbeSignal)
+                .getPullRequest(reviewRef)
+                .catch(() => undefined);
               if (afterTimeout !== undefined && afterTimeout.state !== "OPEN")
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
               const detail = {
@@ -1381,6 +1413,7 @@ async function createProductionRoleRuntime(
             }
             pollingAborter.abort();
             if (first.kind === "ended" || first.kind === "failed") {
+              if (jobSignal?.aborted) throw jobSignal.reason;
               const current = await gateway.getPullRequest(reviewRef);
               if (current.state !== "OPEN") {
                 diagnosticOutcome = "closed";
@@ -1460,19 +1493,12 @@ async function createProductionRoleRuntime(
           const identity: PublicationIntentV2Identity = { ...identityBase, verdict };
           const publicationMarker = publicationMarkerV2(identity);
           let disposition: Extract<PublicationOutcome, { kind: "stale" }>["code"] | undefined;
-          // Every read the preflight performs is served by this gateway, whose
-          // runner binds the per-review abort signal into the command request.
-          // A read that is in flight when the deadline/shutdown/closed abort
-          // fires is terminated and drained; one that is attempted afterwards
-          // never spawns a `gh` child. Keep it the only gateway used below.
-          const publicationGateway =
-            options.seams?.gateway ??
-            createGhGateway(credential, (request) => runner({ ...request, signal: reviewAborter.signal }), environment);
-          const readPreflight = async (readGateway: GhGateway): Promise<boolean> => {
-            // Reads here are not part of the session race, so they run under the
-            // review signal: a stalled gateway read unwinds on deadline/shutdown.
+          // The preflight reads through the review's bound gateway: an in-flight
+          // read is terminated and drained on deadline/shutdown/closed, and one
+          // attempted afterwards never spawns a `gh` child.
+          const readPreflight = async (): Promise<boolean> => {
             reviewAborter.signal.throwIfAborted();
-            const authenticated = await readGateway.verifyUser(credential.login);
+            const authenticated = await gateway.verifyUser(credential.login);
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
             const liveRepository = options.repositories.getEnabledRepository(repository.id);
@@ -1493,19 +1519,14 @@ async function createProductionRoleRuntime(
               return reject("review_config_changed");
             if (gjcReviewPolicyDigest() !== job.policyDigest || liveRepository.policyDigest !== job.policyDigest)
               return reject("controller_policy_changed");
-            const current = await readGateway.getPullRequest(reviewRef);
+            const current = await gateway.getPullRequest(reviewRef);
             if (current.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
             if (current.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
             if (current.state !== "OPEN" || (current.isDraft && job.requestAuthority !== "manual"))
               return reject("request_not_active");
             let latest: CoherentPullRequestObservation;
             try {
-              latest = await observeCoherentPullRequest(
-                readGateway,
-                liveRepository,
-                job.pullRequestNumber,
-                job.headSha,
-              );
+              latest = await observeCoherentPullRequest(gateway, liveRepository, job.pullRequestNumber, job.headSha);
             } catch (error) {
               if (!(error instanceof CoherentPullRequestObservationError)) throw error;
               return reject(
@@ -1549,7 +1570,7 @@ async function createProductionRoleRuntime(
             if (
               job.requestAuthority !== "manual" &&
               !(await reviewRequestAuthorityIsCurrent(
-                readGateway,
+                gateway,
                 liveRepository,
                 job.pullRequestNumber,
                 job.headSha,
@@ -1587,11 +1608,10 @@ async function createProductionRoleRuntime(
             reviewAborter.signal.throwIfAborted();
             return true;
           };
-          const preflight = (): Promise<boolean> =>
-            untilAborted(reviewAborter.signal, () => readPreflight(publicationGateway));
+          const preflight = (): Promise<boolean> => untilAborted(reviewAborter.signal, () => readPreflight());
           const outcome = await publishReview(verdict, {
             repositories: options.repositories,
-            gateway: publicationGateway,
+            gateway,
             ...(viewer.id === undefined ? {} : { publisherUserId: viewer.id }),
             publisherLogin: viewer.login,
             ...(credential.login === undefined ? {} : { publisherLoginPin: credential.login }),

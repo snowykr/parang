@@ -1933,8 +1933,10 @@ test("a deadline inside the preflight terminates its supervised gh read and star
     await writeFile(
       helperScript,
       `
-import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(helperRecord)}, JSON.stringify({ pid: process.pid, parent: process.ppid }));
+import { renameSync, writeFileSync } from "node:fs";
+const record = ${JSON.stringify(helperRecord)};
+writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, parent: process.ppid }));
+renameSync(record + ".tmp", record);
 await Bun.sleep(2_000);
 process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
 `,
@@ -2016,7 +2018,14 @@ process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
     const pending = runtime.executeReview(job);
     const startedAt = Date.now();
     while (!fs.existsSync(helperRecord) && Date.now() - startedAt < 5_000) await Bun.sleep(5);
-    if (fs.existsSync(helperRecord)) heldChild = JSON.parse(readFileSync(helperRecord, "utf8"));
+    if (fs.existsSync(helperRecord)) {
+      const contents = readFileSync(helperRecord, "utf8");
+      try {
+        heldChild = JSON.parse(contents);
+      } catch (error) {
+        throw new Error(`held read record is unreadable: ${JSON.stringify(contents)}`, { cause: error });
+      }
+    }
     const execution = await pending;
     abortedAt = Date.now();
     expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
@@ -2067,6 +2076,491 @@ process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+// The review path's GitHub reads share one gateway bound to the review signal.
+// These hold that read as a real supervised `gh` child and prove the deadline or
+// shutdown abort reaches it: the child is terminated instead of running to its
+// natural exit, worktree custody is released promptly, and no read starts after
+// the review has ended unless it is the single bounded terminal closure probe.
+const REVIEW_HELD_READ_MS = 4_000;
+// The custody scenarios pay a real `git` clone and reclaim, so their stall is
+// longer: settling well inside it proves the abort ended the read rather than
+// the read ending the review.
+const REVIEW_CUSTODY_HELD_READ_MS = 8_000;
+
+function heldReviewPullRequestJson(
+  overrides: { readonly headRefOid?: string; readonly baseRefOid?: string } = {},
+): string {
+  return JSON.stringify({
+    number: pullRequest.number,
+    author: { login: pullRequest.authorLogin },
+    reviewRequests: [{ __typename: "User", login: "reviewer" }],
+    headRefOid: overrides.headRefOid ?? pullRequest.headRefOid,
+    baseRefOid: overrides.baseRefOid ?? pullRequest.baseRefOid,
+    baseRefName: pullRequest.baseRefName,
+    title: pullRequest.title,
+    body: pullRequest.body,
+    state: pullRequest.state,
+    isDraft: pullRequest.isDraft,
+    mergeable: pullRequest.mergeable,
+  });
+}
+
+function cannedHeldReadResponse(args: readonly string[], prView: string): string | undefined {
+  if (args[0] === "api" && args[1] === "user") return JSON.stringify({ login: "reviewer", id: 101 });
+  if (args[0] === "pr" && args[1] === "view") return prView;
+  if (args.some((arg) => arg.includes("/check-runs"))) return JSON.stringify({ total_count: 0, check_runs: [] });
+  if (args.some((arg) => arg.includes("/reviews?"))) return "[]";
+  return undefined;
+}
+
+type HeldReviewRead = {
+  readonly args: string;
+  readonly at: number;
+  readonly bound: boolean;
+  readonly stalled: boolean;
+};
+
+type HeldReviewChild = { readonly pid: number; readonly parent: number };
+
+type HeldReviewReadFixture = {
+  readonly root: string;
+  readonly stallScript: string;
+  readonly responderScript: string;
+  readonly children: () => readonly HeldReviewChild[];
+};
+
+/**
+ * A supervised read child that records its pid before stalling. Each record is
+ * written to a private temp file and renamed into place, so a reader can never
+ * observe a truncated record: `writeFileSync` on the final path truncates first
+ * and a loaded run caught the empty intermediate file as a JSON parse error.
+ */
+async function heldReviewReadFixture(
+  stallMs: number,
+  prView = heldReviewPullRequestJson(),
+): Promise<HeldReviewReadFixture> {
+  const root = await mkdtemp(join(tmpdir(), "parang-held-review-read-"));
+  const stallScript = join(root, "held-gh-read.ts");
+  const responderScript = join(root, "gh-response.ts");
+  await writeFile(
+    stallScript,
+    [
+      'import { renameSync, writeFileSync } from "node:fs";',
+      "const recordDir = process.env.PARANG_HELD_RECORD_DIR;",
+      'if (recordDir === undefined) throw new Error("held read record directory is missing");',
+      'const record = recordDir + "/held-" + process.pid + ".json";',
+      'writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, parent: process.ppid }));',
+      'renameSync(record + ".tmp", record);',
+      `await Bun.sleep(${stallMs});`,
+      `process.stdout.write(${JSON.stringify(prView)});`,
+      "",
+    ].join("\n"),
+  );
+  await writeFile(responderScript, 'process.stdout.write(process.env.PARANG_GH_STDOUT ?? "");\n');
+  const children = (): HeldReviewChild[] =>
+    fs
+      .readdirSync(root)
+      .filter((entry: string) => /^held-\d+\.json$/.test(entry))
+      .sort()
+      .map((entry: string) => {
+        const contents = readFileSync(join(root, entry), "utf8");
+        try {
+          return JSON.parse(contents) as HeldReviewChild;
+        } catch (error) {
+          throw new Error(`held read record ${entry} is unreadable: ${JSON.stringify(contents)}`, { cause: error });
+        }
+      });
+  return { root, stallScript, responderScript, children };
+}
+
+async function heldReviewChildrenGone(children: readonly HeldReviewChild[], budgetMs: number): Promise<boolean> {
+  const deadline = Date.now() + budgetMs;
+  for (;;) {
+    if (children.every(({ pid, parent }) => !fs.existsSync(`/proc/${pid}`) && !fs.existsSync(`/proc/${parent}`)))
+      return true;
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(10);
+  }
+}
+
+test.each([
+  "deadline",
+  "shutdown",
+] as const)("a %s abort inside the remote-state poll terminates its supervised read and releases worktree custody promptly", async (source) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-poll-abort-"));
+  const workspaceRoot = join(root, "workspaces");
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  let fixture: HeldReviewReadFixture | undefined;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const sourcePath = join(root, "source");
+    const remote = join(root, "remote.git");
+    await mkdir(sourcePath);
+    await runGit(["init", "--quiet"], sourcePath);
+    await runGit(["config", "user.email", "test@example.invalid"], sourcePath);
+    await runGit(["config", "user.name", "Test"], sourcePath);
+    await writeFile(join(sourcePath, "review.txt"), "review fixture\n");
+    await runGit(["add", "."], sourcePath);
+    await runGit(["commit", "--quiet", "-m", "review fixture"], sourcePath);
+    const exactHead = await runGit(["rev-parse", "HEAD"], sourcePath);
+    await runGit(["clone", "--bare", "--quiet", sourcePath, remote], root);
+    const exactView = heldReviewPullRequestJson({ headRefOid: exactHead, baseRefOid: exactHead });
+    fixture = await heldReviewReadFixture(REVIEW_CUSTODY_HELD_READ_MS, exactView);
+    const held = fixture;
+    const exactPullRequest = { ...pullRequest, headRefOid: exactHead, baseRefOid: exactHead };
+    const description = createDescriptionObservationV1({
+      title: exactPullRequest.title,
+      body: exactPullRequest.body,
+    });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: exactHead,
+      baseSha: exactHead,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, exactHead, "PASSED");
+    expect(
+      repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        exactHead,
+        { ...reviewJob(description), baseSha: exactHead, requestEpoch: new Date().toISOString() },
+        undefined,
+        true,
+        0,
+        "manual",
+      ),
+    ).not.toBeNull();
+    const job = repositories.claimNextReviewJob();
+    expect(job).not.toBeNull();
+    let sessionStarted = false;
+    let abortedAt: number | undefined;
+    const reads: HeldReviewRead[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") {
+        if (request.args[0] === "remote" && request.args[1] === "add")
+          return { ...request, args: [...request.args.slice(0, 3), remote] };
+        return request;
+      }
+      const stalled = sessionStarted && request.args[0] === "pr" && request.args[1] === "view";
+      reads.push({ args: request.args.join(" "), at: Date.now(), bound: request.signal !== undefined, stalled });
+      if (stalled && abortedAt === undefined)
+        request.signal?.addEventListener(
+          "abort",
+          () => {
+            abortedAt = Date.now();
+          },
+          { once: true },
+        );
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [held.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: held.root },
+        };
+      const response = cannedHeldReadResponse(request.args, exactView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [held.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      executionDatabasePath: databasePath,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        runReviewSession: async ({ signal }) => {
+          sessionStarted = true;
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    const startedAt = Date.now();
+    const pending = runtime.executeReview(job!);
+    if (source === "shutdown") {
+      const childDeadline = Date.now() + 5_000;
+      while (held.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+      abortedAt = Date.now();
+      runtime.stopReviewRuntime!();
+      await expect(pending).rejects.toThrow("review worker shutdown");
+    } else {
+      const execution = await pending;
+      expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    }
+    const settledAt = Date.now();
+    const elapsed = settledAt - startedAt;
+    const settledAfterAbort = abortedAt === undefined ? -1 : settledAt - abortedAt;
+    const children = held.children();
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_500));
+    const afterAbort = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    const checkoutName = controllerWorktreeName({
+      repository: { owner: repository.owner, name: repository.name },
+      pullRequestNumber: 7,
+      attemptId: job!.claimToken!,
+    });
+    expect({
+      settledAfterAbortUnderBound: settledAfterAbort >= 0 && settledAfterAbort < 2_500,
+      elapsedUnderStall: elapsed < REVIEW_CUSTODY_HELD_READ_MS,
+      custody: database.sqlite.query<{ state: string }, []>("SELECT state FROM controller_worktree_custody_v1").all(),
+      worktreeGone: !fs.existsSync(join(workspaceRoot, checkoutName)),
+      terminated,
+      stalled: reads.filter((read) => read.stalled).length,
+      boundStalled: reads.filter((read) => read.stalled && read.bound).length,
+      afterAbort: afterAbort.length,
+      unboundAfterAbort: afterAbort.filter((read) => !read.bound).length,
+    }).toEqual({
+      settledAfterAbortUnderBound: true,
+      elapsedUnderStall: true,
+      custody: [{ state: "RECLAIMED" }],
+      worktreeGone: true,
+      terminated: true,
+      stalled: source === "deadline" ? 2 : 1,
+      boundStalled: source === "deadline" ? 2 : 1,
+      afterAbort: source === "deadline" ? 1 : 0,
+      unboundAfterAbort: 0,
+    });
+  } finally {
+    for (const { pid, parent } of fixture?.children() ?? []) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    if (fixture !== undefined) await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("a deadline inside the post-analysis confirmation read terminates its supervised read and starts no follow-on read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-confirm-abort-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    let abortedAt: number | undefined;
+    const reads: HeldReviewRead[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      const stalled =
+        sessionStarted && request.command === "gh" && request.args[0] === "pr" && request.args[1] === "view";
+      if (request.command === "gh") {
+        reads.push({ args: request.args.join(" "), at: Date.now(), bound: request.signal !== undefined, stalled });
+        if (stalled && abortedAt === undefined)
+          request.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedAt = Date.now();
+            },
+            { once: true },
+          );
+      }
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+        };
+      const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    let cleaned = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => {
+          sessionStarted = true;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    const startedAt = Date.now();
+    const execution = await runtime.executeReview(job);
+    const settledAt = Date.now();
+    const elapsed = settledAt - startedAt;
+    const settledAfterAbort = abortedAt === undefined ? -1 : settledAt - abortedAt;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    const children = fixture.children();
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_500));
+    const afterAbort = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    expect({
+      settledAfterAbortUnderBound: settledAfterAbort >= 0 && settledAfterAbort < 1_200,
+      elapsedUnderStall: elapsed < REVIEW_HELD_READ_MS,
+      stalled: reads.filter((read) => read.stalled).length,
+      boundStalled: reads.filter((read) => read.stalled && read.bound).length,
+      terminated,
+      afterAbort: afterAbort.length,
+      unboundAfterAbort: afterAbort.filter((read) => !read.bound).length,
+      cleaned,
+      reservations: database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get(),
+    }).toEqual({
+      settledAfterAbortUnderBound: true,
+      elapsedUnderStall: true,
+      stalled: 2,
+      boundStalled: 2,
+      terminated: true,
+      afterAbort: 0,
+      unboundAfterAbort: 0,
+      cleaned: true,
+      reservations: { count: 0 },
+    });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("an aborted review's stalled remote-state read no longer holds the worker singleton lock", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-lock-reacquire-"));
+  const lockPath = join(root, "worker.lock");
+  const release = await acquireNativeFileLock(lockPath, 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    const stalled = createSupervisedCommandRunner(release.fd, (request) => ({
+      ...request,
+      command: process.execPath,
+      args: [fixture.stallScript],
+      env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+    }));
+    const runner: CommandRunner = (request) => {
+      if (sessionStarted && request.args[0] === "pr" && request.args[1] === "view") return stalled(request);
+      const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return Promise.resolve({ exitCode: 0, stdout: response, stderr: "" });
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        reviewSessionTimeoutMs: 60_000,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          sessionStarted = true;
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    const pending = runtime.executeReview(job).then(
+      (value) => ({ kind: "resolved" as const, value }),
+      (error: unknown) => ({ kind: "rejected" as const, error }),
+    );
+    const childDeadline = Date.now() + 5_000;
+    while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+    const children = fixture.children();
+    expect(children.length).toBe(1);
+    // Drop the parent's own lock descriptor: only the live supervised child still
+    // holds the inherited open file description that carries the singleton lock.
+    release();
+    const abortAt = Date.now();
+    runtime.abortReviewJob!(job.id, "review cancelled");
+    let reacquired = false;
+    try {
+      const reused = await acquireNativeFileLock(lockPath, 1_000);
+      reused();
+      reacquired = true;
+    } catch {}
+    const waited = Date.now() - abortAt;
+    const settled = await pending;
+    expect(settled.kind).toBe("rejected");
+    expect(settled.kind === "rejected" ? settled.error : undefined).toMatchObject({
+      name: "AbortError",
+      message: "review cancelled",
+    });
+    expect({
+      reacquired,
+      withinAttemptBudget: waited < 1_000,
+      whileChildWouldStillStall: waited < REVIEW_HELD_READ_MS,
+      childGone: await heldReviewChildrenGone(children, 1_000),
+    }).toEqual({ reacquired: true, withinAttemptBudget: true, whileChildWouldStillStall: true, childGone: true });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
 
 test.each([
   undefined,
