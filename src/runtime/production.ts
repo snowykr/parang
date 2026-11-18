@@ -403,13 +403,14 @@ async function createProductionRoleRuntime(
     viewer = { login: cachedLogin };
   }
   const reviewRequestDecision = async (
+    readGateway: GhGateway,
     repository: Pick<RepositoryConfig, "owner" | "name">,
     pullRequestNumber: number,
     requestedList: readonly OpenPullRequest[],
     headSha?: string,
     authenticatedLogin = viewer.login,
   ): Promise<ReviewRequestAuthorityDecision> => {
-    if (!gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests)
+    if (!readGateway.getPullRequestReviews || !readGateway.getPullRequestReviewRequests)
       throw new Error("Authenticated GitHub review-request evidence is unavailable");
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
     const requested = requestedList.find(
@@ -419,8 +420,8 @@ async function createProductionRoleRuntime(
     );
     if (requested === undefined) return { kind: "not_requested", reason: "viewer_not_assigned" };
     const [requests, reviews] = await Promise.all([
-      gateway.getPullRequestReviewRequests(pr),
-      gateway.getPullRequestReviews(pr),
+      readGateway.getPullRequestReviewRequests(pr),
+      readGateway.getPullRequestReviews(pr),
     ]);
     const decision = resolveReviewRequestAuthority({
       repositoryIdentity: `${repository.owner}/${repository.name}`,
@@ -445,7 +446,7 @@ async function createProductionRoleRuntime(
       owner: repository.owner,
       repo: repository.name,
     });
-    const decision = await reviewRequestDecision(repository, pullRequestNumber, requestedList, headSha);
+    const decision = await reviewRequestDecision(gateway, repository, pullRequestNumber, requestedList, headSha);
     return decision.kind === "requested"
       ? { requested: true, requestEpoch: decision.requestEpoch }
       : { requested: false, requestEpoch: "" };
@@ -464,7 +465,14 @@ async function createProductionRoleRuntime(
       owner: repository.owner,
       repo: repository.name,
     });
-    return reviewRequestDecision(repository, pullRequestNumber, requestedList, headSha, authenticatedLogin);
+    return reviewRequestDecision(
+      readGateway,
+      repository,
+      pullRequestNumber,
+      requestedList,
+      headSha,
+      authenticatedLogin,
+    );
   };
   const durableRequestEpoch = (
     repositoryId: string,
@@ -978,6 +986,24 @@ async function createProductionRoleRuntime(
         );
       if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
         return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
+      // The review signal is wired before the first review-path read, and every
+      // read below - admission, remote poll, post-race confirmation, publication
+      // preflight - is issued through this one gateway. A read that outlives the
+      // abort that ends the review would keep its supervised `gh` child and the
+      // inherited singleton lock fd alive until the command timeout.
+      const jobSignal = activeJobAborters.get(job.id)?.signal;
+      const reviewAborter = new AbortController();
+      const abortReview = (): void =>
+        reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
+      if (jobSignal?.aborted) abortReview();
+      else jobSignal?.addEventListener("abort", abortReview, { once: true });
+      // The factory keeps the post-deadline closure probe on its own bounded
+      // signal, and shares the session rate-limit gate so a 403 on this review
+      // pauses the worker loop instead of only this gateway.
+      const boundGateway = (signal: AbortSignal): GhGateway =>
+        options.seams?.gateway ??
+        createGhGateway(credential, (request) => runner({ ...request, signal }), environment, startupGate);
+      const gateway: GhGateway = boundGateway(reviewAborter.signal);
       const pr = await gateway.getPullRequest({
         owner: repository.owner,
         repo: repository.name,
@@ -1165,26 +1191,7 @@ async function createProductionRoleRuntime(
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
       let diagnosticOutcome: ReviewDiagnosticOutcome = "failed";
       let diagnosticError: unknown;
-      const jobSignal = activeJobAborters.get(job.id)?.signal;
       try {
-        // The review AbortController is wired before any worktree work so the one
-        // bound gateway below exists before the first review-path read.
-        const reviewAborter = new AbortController();
-        const abortReview = (): void =>
-          reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
-        if (jobSignal?.aborted) abortReview();
-        else jobSignal?.addEventListener("abort", abortReview, { once: true });
-        // One gateway per review, bound to a signal whose runner terminates the
-        // supervised `gh` child on abort, so a stalled review-path read can never
-        // outlive the abort that ends the review. Every GitHub read on the review
-        // path (remote-state poll, post-race confirmation, publication preflight)
-        // builds from this factory. The declaration shadows the session gateway in
-        // this whole block: the only `gateway` nameable here is the bound one, so
-        // `gateway.<read>` cannot silently bypass the binding.
-        const boundGateway = (signal: AbortSignal): GhGateway =>
-          options.seams?.gateway ??
-          createGhGateway(credential, (request) => runner({ ...request, signal }), environment);
-        const gateway: GhGateway = boundGateway(reviewAborter.signal);
         if (sealed === null) {
           diagnostics = createReviewDiagnosticStore({
             workspaceRoot,
@@ -2019,7 +2026,7 @@ async function createProductionRoleRuntime(
               ? createDescriptionObservationV1({ title: current.title, body: current.body })
               : undefined;
           const decision = exactOpen
-            ? await reviewRequestDecision(repository, pr.number, pullRequests, pr.headSha)
+            ? await reviewRequestDecision(gateway, repository, pr.number, pullRequests, pr.headSha)
             : undefined;
           requested.push({
             pr,
