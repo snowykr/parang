@@ -163,9 +163,16 @@ export function createGhGateway(
   credential: GitHubUserCredential,
   runner: CommandRunner,
   ambient: Readonly<Record<string, string | undefined>> = process.env,
+  /**
+   * The host-scoped circuit breaker this gateway trips and admits against.
+   * Callers that derive additional gateways for the same credential (a review
+   * signal binds its own runner) pass the session gate so one 403 pauses the
+   * whole credential instead of only the derived gateway.
+   */
+  rateLimitGate?: RateLimitGate,
 ): GhGateway {
   const env = githubUserEnvironment(credential, ambient);
-  const gate = new RateLimitGate();
+  const gate = rateLimitGate ?? new RateLimitGate();
   const recordedRateErrors = new WeakSet<GhRateLimitedError>();
   const runRaw = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
     const result = await runner({ command: "gh", args: [...args], env, ...(stdin === undefined ? {} : { stdin }) });

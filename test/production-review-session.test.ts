@@ -21,7 +21,11 @@ import {
 } from "../src/runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest, runGjcReviewSession } from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
-import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
+import {
+  createProductionControlRuntime,
+  createProductionReviewWorkerRuntime,
+  untilAborted,
+} from "../src/runtime/production.js";
 import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
@@ -1579,6 +1583,1588 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
     }
   });
 }
+
+// The post-analysis preflight re-reads GitHub after the session race has
+// already settled, so it is the read that used to outlive the review deadline.
+for (const scenario of ["deadline", "shutdown"] as const) {
+  test(`a stalled publication preflight read unwinds on ${scenario} without publishing`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const job = admitNativeJob(repositories);
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      let analyzed = false;
+      let stalled = false;
+      let cleaned = false;
+      let posts = 0;
+      let releaseStall: () => void = () => {};
+      const stalledRead = new Promise<void>((resolveStall) => {
+        releaseStall = resolveStall;
+      });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} }, repositories: [repository] },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
+        },
+        seams: {
+          reviewSessionTimeoutMs: scenario === "deadline" ? 300 : 60_000,
+          remoteObservationIntervalMs: 1,
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => pullRequest,
+            getCoherentPullRequestObservation: async () => {
+              // Only the post-analysis preflight observes coherence after the
+              // session ended; holding this read open simulates a stalled
+              // GitHub read without any network access.
+              if (analyzed) {
+                stalled = true;
+                releaseStall();
+                await new Promise<never>(() => {});
+              }
+              return { pullRequest, checks: [], description };
+            },
+            getPullRequestReviews: async () => [],
+            run: async () => {
+              posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          createWorktree: async () => ({
+            path: "/reviews/pr7",
+            cleanup: async () => {
+              expect(stalled).toBeTrue();
+              cleaned = true;
+            },
+          }),
+          runReviewSession: async () => {
+            analyzed = true;
+            return { stdout: analysisOutput(), stderr: "" };
+          },
+        },
+      });
+      const pending = runtime.executeReview(job);
+      const startedAt = Date.now();
+      if (scenario === "shutdown") {
+        await stalledRead;
+        const stoppedAt = Date.now();
+        await runtime.stopReviewRuntime!();
+        // The review drains on the abort, not on the stalling read.
+        await expect(pending).rejects.toThrow("review worker shutdown");
+        expect(Date.now() - stoppedAt).toBeLessThan(2_000);
+      } else {
+        const execution = await pending;
+        expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+        // The deadline, not the stalled read, ends the review.
+        expect(Date.now() - startedAt).toBeLessThan(5_000);
+      }
+      expect(stalled).toBeTrue();
+      expect(cleaned).toBeTrue();
+      expect(posts).toBe(0);
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+        count: 0,
+      });
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get()).toEqual({
+        count: 0,
+      });
+    } finally {
+      database.close();
+    }
+  }, 15_000);
+}
+
+test("an already-aborted publication preflight signal starts no read and observes the abort exactly once", async () => {
+  const aborted = new AbortController();
+  const reason = new DOMException("review execution deadline exceeded", "AbortError");
+  aborted.abort(reason);
+  let invocations = 0;
+  const outcomes = await Promise.all(
+    Array.from({ length: 2 }, () =>
+      untilAborted(aborted.signal, async () => {
+        invocations += 1;
+        throw new Error("publication preflight read failed");
+      }).then(
+        () => "resolved",
+        (error: unknown) => error,
+      ),
+    ),
+  );
+  // Nothing is invoked, so the rejected read never exists unobserved.
+  expect(invocations).toBe(0);
+  expect(outcomes).toEqual([reason, reason]);
+
+  const live = new AbortController();
+  let liveInvocations = 0;
+  await expect(
+    untilAborted(live.signal, async () => {
+      liveInvocations += 1;
+      return "read";
+    }),
+  ).resolves.toBe("read");
+  expect(liveInvocations).toBe(1);
+
+  const failing = new AbortController();
+  let failingInvocations = 0;
+  await expect(
+    untilAborted(failing.signal, async () => {
+      failingInvocations += 1;
+      throw new Error("read failed");
+    }),
+  ).rejects.toThrow("read failed");
+  expect(failingInvocations).toBe(1);
+});
+
+// bun 1.4.2 exits 1 on an unhandled rejection, so the already-aborted shape is
+// also asserted in a subprocess that reports the same outcome for both signals.
+test("an already-aborted preflight reads nothing and leaves no unhandled rejection", async () => {
+  const fixturePath = join(fixtureWorkspaceRoot, "abortable-preflight-fixture.ts");
+  await writeFile(
+    fixturePath,
+    `
+import { untilAborted } from ${JSON.stringify(new URL("../src/runtime/production.ts", import.meta.url).href)};
+const aborted = new AbortController();
+aborted.abort(new DOMException("review execution deadline exceeded", "AbortError"));
+let invocations = 0;
+let outcome = "none";
+try {
+  await untilAborted(aborted.signal, async () => {
+    invocations += 1;
+    throw new Error("publication preflight read failed");
+  });
+} catch (error) {
+  outcome = (error as Error).name;
+}
+const live = new AbortController();
+let liveInvocations = 0;
+const value = await untilAborted(live.signal, async () => {
+  liveInvocations += 1;
+  return "read";
+});
+console.log(JSON.stringify({ outcome, invocations, liveInvocations, value }));
+await Bun.sleep(25);
+console.log("drained");
+`,
+  );
+  const child = Bun.spawn([process.execPath, fixturePath], { stdout: "pipe", stderr: "pipe" });
+  expect(await child.exited).toBe(0);
+  expect(await new Response(child.stderr).text()).toBe("");
+  const stdout = (await new Response(child.stdout).text()).trim().split("\n");
+  expect(stdout[stdout.length - 1]).toBe("drained");
+  expect(JSON.parse(stdout[0]!)).toEqual({
+    outcome: "AbortError",
+    invocations: 0,
+    liveInvocations: 1,
+    value: "read",
+  });
+}, 15_000);
+
+// The sealed-target preflight is the second preflight. When the deadline lands
+// after the first one but before the second one starts, the second preflight
+// must not start a read whose rejection nothing observes.
+test("an abort between the two preflights skips the sealed-target reads and still releases the reservation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const deadlineMs = 500;
+    let identityReads = 0;
+    let coherenceReads = 0;
+    let posts = 0;
+    let cleaned = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        reviewSessionTimeoutMs: deadlineMs,
+        remoteObservationIntervalMs: 1,
+        gateway: nativeGateway({
+          verifyUser: async () => {
+            identityReads += 1;
+            // Read 1 is viewer resolution, 2 is the first preflight. Holding the
+            // publication identity read (3) past the deadline aborts the review
+            // before the sealed-target preflight is entered.
+            if (identityReads === 3) await Bun.sleep(deadlineMs + 150);
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => {
+            coherenceReads += 1;
+            return { pullRequest, checks: [], description };
+          },
+          getPullRequestReviews: async () => [],
+          run: async () => {
+            posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    // The sealed-target verifier was reached (4 is its identity read) but its
+    // preflight started no gateway read: only admission and the first preflight
+    // observed the pull request.
+    expect(identityReads).toBe(4);
+    expect(coherenceReads).toBe(2);
+    expect(database.sqlite.query("SELECT state, claim_token FROM action_reservations").all()).toEqual([
+      { state: "RELEASED", claim_token: null },
+    ]);
+    expect(database.sqlite.query("SELECT state FROM review_publication_intents").all()).toEqual([
+      { state: "RELEASED" },
+    ]);
+    expect(posts).toBe(0);
+    expect(cleaned).toBeTrue();
+  } finally {
+    database.close();
+  }
+}, 15_000);
+
+// The pre-reservation stall above cannot prove reservation release: nothing was
+// reserved yet. Stall the sealed-target preflight instead, which only runs after
+// the action is reserved, and cross the deadline there.
+test("a deadline that lands inside the sealed-target preflight releases the reservation and custody", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let coherenceReads = 0;
+    let reservationDuringStall: unknown;
+    let intentDuringStall: unknown;
+    let posts = 0;
+    let cleaned = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        reviewSessionTimeoutMs: 500,
+        remoteObservationIntervalMs: 1,
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => {
+            coherenceReads += 1;
+            if (coherenceReads === 3) {
+              // Observation 1 is admission, 2 is the first preflight. The third
+              // belongs to the sealed-target preflight, which only runs once the
+              // action reservation exists.
+              reservationDuringStall = database.sqlite
+                .query("SELECT state, claim_token IS NOT NULL AS claimed, publication_target FROM action_reservations")
+                .all();
+              intentDuringStall = database.sqlite.query("SELECT state FROM review_publication_intents").all();
+              await new Promise<never>(() => {});
+            }
+            return { pullRequest, checks: [], description };
+          },
+          getPullRequestReviews: async () => [],
+          run: async () => {
+            posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    const startedAt = Date.now();
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    // The deadline, not the stalled read, ends the review.
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    // The reservation and its intent were live when the stall began...
+    expect(reservationDuringStall).toEqual([{ state: "RESERVED", claimed: 1, publication_target: null }]);
+    expect(intentDuringStall).toEqual([{ state: "ACTIVE" }]);
+    // ...and the abort released both without sealing a target or posting.
+    expect(
+      database.sqlite.query("SELECT state, claim_token, publication_target FROM action_reservations").all(),
+    ).toEqual([{ state: "RELEASED", claim_token: null, publication_target: null }]);
+    expect(database.sqlite.query("SELECT state FROM review_publication_intents").all()).toEqual([
+      { state: "RELEASED" },
+    ]);
+    // No third observation followed the abort: the stalled read is the last.
+    expect(coherenceReads).toBe(3);
+    expect(posts).toBe(0);
+    expect(cleaned).toBeTrue();
+  } finally {
+    database.close();
+  }
+}, 15_000);
+
+// The unresolved-promise stalls above prove only that the caller's wait
+// settles. This holds the publication preflight's identity read as a real
+// supervised `gh` child and proves the review abort reaches that runner: the
+// child is terminated and drained, the operation settles, and the sequential
+// preflight starts no further read once the review has ended.
+test("a deadline inside the preflight terminates its supervised gh read and starts no follow-on read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-preflight-cancel-"));
+  const release = await acquireNativeFileLock(join(root, "custody.sqlite"), 0);
+  const database = new ParangDatabase(":memory:");
+  const helperRecord = join(root, "held-read.json");
+  const helperScript = join(root, "held-gh-read.ts");
+  let heldChild: { readonly pid: number; readonly parent: number } | undefined;
+  try {
+    // The held read would outlive the review by two seconds if the abort never
+    // reached the supervised runner; its exit also lets the preflight continue.
+    await writeFile(
+      helperScript,
+      `
+import { renameSync, writeFileSync } from "node:fs";
+const record = ${JSON.stringify(helperRecord)};
+writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, parent: process.ppid }));
+renameSync(record + ".tmp", record);
+await Bun.sleep(2_000);
+process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
+`,
+    );
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let posts = 0;
+    let cleaned = false;
+    let identityReads = 0;
+    let heldStarts = 0;
+    let heldSettlements = 0;
+    let abortedAt = 0;
+    const invocations: { readonly args: string; readonly at: number }[] = [];
+    const prView = JSON.stringify({
+      number: pullRequest.number,
+      author: { login: pullRequest.authorLogin },
+      reviewRequests: [{ __typename: "User", login: "reviewer" }],
+      headRefOid: pullRequest.headRefOid,
+      baseRefOid: pullRequest.baseRefOid,
+      baseRefName: pullRequest.baseRefName,
+      title: pullRequest.title,
+      body: pullRequest.body,
+      state: pullRequest.state,
+      isDraft: pullRequest.isDraft,
+      mergeable: pullRequest.mergeable,
+    });
+    // Every read except the preflight's identity read is served in-process; the
+    // identity read is the only child, so its lifetime is unambiguous.
+    const canned = (args: readonly string[]): string | undefined => {
+      if (args.includes("POST")) {
+        posts += 1;
+        return JSON.stringify({ id: 123 });
+      }
+      if (args[0] === "api" && args[1] === "user") {
+        identityReads += 1;
+        return identityReads === 1 ? JSON.stringify({ login: "reviewer", id: 101 }) : undefined;
+      }
+      if (args[0] === "pr" && args[1] === "view") return prView;
+      if (args.some((arg) => arg.includes("/check-runs"))) return JSON.stringify({ total_count: 0, check_runs: [] });
+      if (args.some((arg) => arg.includes("/reviews?"))) return "[]";
+      throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+    };
+    const supervised = createSupervisedCommandRunner(release.fd, (request) => ({
+      ...request,
+      command: process.execPath,
+      args: [helperScript],
+    }));
+    const runner: CommandRunner = (request) => {
+      invocations.push({ args: request.args.join(" "), at: Date.now() });
+      const response = canned(request.args);
+      if (response !== undefined) return Promise.resolve({ exitCode: 0, stdout: response, stderr: "" });
+      heldStarts += 1;
+      return supervised(request).finally(() => {
+        heldSettlements += 1;
+      });
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 800,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    const pending = runtime.executeReview(job);
+    const startedAt = Date.now();
+    while (!fs.existsSync(helperRecord) && Date.now() - startedAt < 5_000) await Bun.sleep(5);
+    if (fs.existsSync(helperRecord)) {
+      const contents = readFileSync(helperRecord, "utf8");
+      try {
+        heldChild = JSON.parse(contents);
+      } catch (error) {
+        throw new Error(`held read record is unreadable: ${JSON.stringify(contents)}`, { cause: error });
+      }
+    }
+    const execution = await pending;
+    abortedAt = Date.now();
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    expect(heldChild).toBeDefined();
+    // The child and its supervisor must be gone well before the stalled read
+    // would have finished on its own.
+    const terminationDeadline = Date.now() + 1_200;
+    let terminated = false;
+    while (Date.now() < terminationDeadline) {
+      if (!fs.existsSync(`/proc/${heldChild!.pid}`) && !fs.existsSync(`/proc/${heldChild!.parent}`)) {
+        terminated = true;
+        break;
+      }
+      await Bun.sleep(10);
+    }
+    // Give the stale operation its full natural lifetime before counting reads,
+    // so a preflight that continues after the abort is observed, not hidden.
+    const settlementDeadline = Date.now() + 4_000;
+    while (heldSettlements < heldStarts && Date.now() < settlementDeadline) await Bun.sleep(10);
+    const followOnReads = invocations.filter((entry) => entry.at >= abortedAt).map((entry) => entry.args);
+    expect({
+      terminated,
+      settled: `${heldSettlements}/${heldStarts}`,
+      followOnReads,
+      posts,
+      cleaned,
+      reservations: database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get(),
+      intents: database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get(),
+    }).toEqual({
+      terminated: true,
+      settled: "1/1",
+      followOnReads: [],
+      posts: 0,
+      cleaned: true,
+      reservations: { count: 0 },
+      intents: { count: 0 },
+    });
+  } finally {
+    if (heldChild !== undefined) {
+      for (const pid of [heldChild.pid, heldChild.parent]) {
+        try {
+          if (fs.existsSync(`/proc/${pid}`)) process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// The review path's GitHub reads share one gateway bound to the review signal.
+// These hold that read as a real supervised `gh` child and prove the deadline or
+// shutdown abort reaches it: the child is terminated instead of running to its
+// natural exit, worktree custody is released promptly, and no read starts after
+// the review has ended unless it is the single bounded terminal closure probe.
+const REVIEW_HELD_READ_MS = 4_000;
+// The custody scenarios pay a real `git` clone and reclaim, so their stall is
+// longer: settling well inside it proves the abort ended the read rather than
+// the read ending the review.
+const REVIEW_CUSTODY_HELD_READ_MS = 8_000;
+
+function heldReviewPullRequestJson(
+  overrides: { readonly headRefOid?: string; readonly baseRefOid?: string } = {},
+): string {
+  return JSON.stringify({
+    number: pullRequest.number,
+    author: { login: pullRequest.authorLogin },
+    reviewRequests: [{ __typename: "User", login: "reviewer" }],
+    headRefOid: overrides.headRefOid ?? pullRequest.headRefOid,
+    baseRefOid: overrides.baseRefOid ?? pullRequest.baseRefOid,
+    baseRefName: pullRequest.baseRefName,
+    title: pullRequest.title,
+    body: pullRequest.body,
+    state: pullRequest.state,
+    isDraft: pullRequest.isDraft,
+    mergeable: pullRequest.mergeable,
+  });
+}
+
+function cannedHeldReadResponse(args: readonly string[], prView: string): string | undefined {
+  if (args[0] === "api" && args[1] === "user") return JSON.stringify({ login: "reviewer", id: 101 });
+  if (args[0] === "pr" && args[1] === "view") return prView;
+  if (args.some((arg) => arg.includes("/check-runs"))) return JSON.stringify({ total_count: 0, check_runs: [] });
+  if (args.some((arg) => arg.includes("/reviews?"))) return "[]";
+  if (args.some((arg) => arg.includes("/timeline?"))) return "[]";
+  if (args.some((arg) => arg.includes("/pulls?state=open")))
+    return JSON.stringify([
+      {
+        number: pullRequest.number,
+        head: { sha: pullRequest.headRefOid },
+        base: { sha: pullRequest.baseRefOid },
+        requested_reviewers: pullRequest.requestedReviewers.map((login) => ({ login })),
+      },
+    ]);
+  return undefined;
+}
+
+type HeldReviewRead = {
+  readonly args: string;
+  readonly at: number;
+  readonly bound: boolean;
+  readonly stalled: boolean;
+};
+
+type HeldReviewChild = { readonly pid: number; readonly parent: number };
+
+type HeldReviewReadFixture = {
+  readonly root: string;
+  readonly stallScript: string;
+  readonly responderScript: string;
+  readonly children: () => readonly HeldReviewChild[];
+};
+
+/**
+ * A supervised read child that records its pid before stalling. Each record is
+ * written to a private temp file and renamed into place, so a reader can never
+ * observe a truncated record: `writeFileSync` on the final path truncates first
+ * and a loaded run caught the empty intermediate file as a JSON parse error.
+ */
+async function heldReviewReadFixture(
+  stallMs: number,
+  prView = heldReviewPullRequestJson(),
+): Promise<HeldReviewReadFixture> {
+  const root = await mkdtemp(join(tmpdir(), "parang-held-review-read-"));
+  const stallScript = join(root, "held-gh-read.ts");
+  const responderScript = join(root, "gh-response.ts");
+  await writeFile(
+    stallScript,
+    [
+      'import { renameSync, writeFileSync } from "node:fs";',
+      "const recordDir = process.env.PARANG_HELD_RECORD_DIR;",
+      'if (recordDir === undefined) throw new Error("held read record directory is missing");',
+      'const record = recordDir + "/held-" + process.pid + ".json";',
+      'writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, parent: process.ppid }));',
+      'renameSync(record + ".tmp", record);',
+      `await Bun.sleep(${stallMs});`,
+      `process.stdout.write(${JSON.stringify(prView)});`,
+      "",
+    ].join("\n"),
+  );
+  await writeFile(responderScript, 'process.stdout.write(process.env.PARANG_GH_STDOUT ?? "");\n');
+  const children = (): HeldReviewChild[] =>
+    fs
+      .readdirSync(root)
+      .filter((entry: string) => /^held-\d+\.json$/.test(entry))
+      .sort()
+      .map((entry: string) => {
+        const contents = readFileSync(join(root, entry), "utf8");
+        try {
+          return JSON.parse(contents) as HeldReviewChild;
+        } catch (error) {
+          throw new Error(`held read record ${entry} is unreadable: ${JSON.stringify(contents)}`, { cause: error });
+        }
+      });
+  return { root, stallScript, responderScript, children };
+}
+
+async function heldReviewChildrenGone(children: readonly HeldReviewChild[], budgetMs: number): Promise<boolean> {
+  const deadline = Date.now() + budgetMs;
+  for (;;) {
+    if (children.every(({ pid, parent }) => !fs.existsSync(`/proc/${pid}`) && !fs.existsSync(`/proc/${parent}`)))
+      return true;
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(10);
+  }
+}
+
+test.each([
+  "deadline",
+  "shutdown",
+] as const)("a %s abort inside the remote-state poll terminates its supervised read and releases worktree custody promptly", async (source) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-poll-abort-"));
+  const workspaceRoot = join(root, "workspaces");
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  let fixture: HeldReviewReadFixture | undefined;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const sourcePath = join(root, "source");
+    const remote = join(root, "remote.git");
+    await mkdir(sourcePath);
+    await runGit(["init", "--quiet"], sourcePath);
+    await runGit(["config", "user.email", "test@example.invalid"], sourcePath);
+    await runGit(["config", "user.name", "Test"], sourcePath);
+    await writeFile(join(sourcePath, "review.txt"), "review fixture\n");
+    await runGit(["add", "."], sourcePath);
+    await runGit(["commit", "--quiet", "-m", "review fixture"], sourcePath);
+    const exactHead = await runGit(["rev-parse", "HEAD"], sourcePath);
+    await runGit(["clone", "--bare", "--quiet", sourcePath, remote], root);
+    const exactView = heldReviewPullRequestJson({ headRefOid: exactHead, baseRefOid: exactHead });
+    fixture = await heldReviewReadFixture(REVIEW_CUSTODY_HELD_READ_MS, exactView);
+    const held = fixture;
+    const exactPullRequest = { ...pullRequest, headRefOid: exactHead, baseRefOid: exactHead };
+    const description = createDescriptionObservationV1({
+      title: exactPullRequest.title,
+      body: exactPullRequest.body,
+    });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: exactHead,
+      baseSha: exactHead,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, exactHead, "PASSED");
+    expect(
+      repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        exactHead,
+        { ...reviewJob(description), baseSha: exactHead, requestEpoch: new Date().toISOString() },
+        undefined,
+        true,
+        0,
+        "manual",
+      ),
+    ).not.toBeNull();
+    const job = repositories.claimNextReviewJob();
+    expect(job).not.toBeNull();
+    let sessionStarted = false;
+    let abortedAt: number | undefined;
+    const reads: HeldReviewRead[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") {
+        if (request.args[0] === "remote" && request.args[1] === "add")
+          return { ...request, args: [...request.args.slice(0, 3), remote] };
+        return request;
+      }
+      const stalled = sessionStarted && request.args[0] === "pr" && request.args[1] === "view";
+      reads.push({ args: request.args.join(" "), at: Date.now(), bound: request.signal !== undefined, stalled });
+      if (stalled && abortedAt === undefined)
+        request.signal?.addEventListener(
+          "abort",
+          () => {
+            abortedAt = Date.now();
+          },
+          { once: true },
+        );
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [held.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: held.root },
+        };
+      const response = cannedHeldReadResponse(request.args, exactView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [held.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      executionDatabasePath: databasePath,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        runReviewSession: async ({ signal }) => {
+          sessionStarted = true;
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    const startedAt = Date.now();
+    const pending = runtime.executeReview(job!);
+    if (source === "shutdown") {
+      const childDeadline = Date.now() + 5_000;
+      while (held.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+      abortedAt = Date.now();
+      runtime.stopReviewRuntime!();
+      await expect(pending).rejects.toThrow("review worker shutdown");
+    } else {
+      const execution = await pending;
+      expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    }
+    const settledAt = Date.now();
+    const elapsed = settledAt - startedAt;
+    const settledAfterAbort = abortedAt === undefined ? -1 : settledAt - abortedAt;
+    const children = held.children();
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_500));
+    const afterAbort = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    const checkoutName = controllerWorktreeName({
+      repository: { owner: repository.owner, name: repository.name },
+      pullRequestNumber: 7,
+      attemptId: job!.claimToken!,
+    });
+    expect({
+      settledAfterAbortUnderBound: settledAfterAbort >= 0 && settledAfterAbort < 2_500,
+      elapsedUnderStall: elapsed < REVIEW_CUSTODY_HELD_READ_MS,
+      custody: database.sqlite.query<{ state: string }, []>("SELECT state FROM controller_worktree_custody_v1").all(),
+      worktreeGone: !fs.existsSync(join(workspaceRoot, checkoutName)),
+      terminated,
+      stalled: reads.filter((read) => read.stalled).length,
+      boundStalled: reads.filter((read) => read.stalled && read.bound).length,
+      afterAbort: afterAbort.length,
+      unboundAfterAbort: afterAbort.filter((read) => !read.bound).length,
+    }).toEqual({
+      settledAfterAbortUnderBound: true,
+      elapsedUnderStall: true,
+      custody: [{ state: "RECLAIMED" }],
+      worktreeGone: true,
+      terminated: true,
+      stalled: source === "deadline" ? 2 : 1,
+      boundStalled: source === "deadline" ? 2 : 1,
+      afterAbort: source === "deadline" ? 1 : 0,
+      unboundAfterAbort: 0,
+    });
+  } finally {
+    for (const { pid, parent } of fixture?.children() ?? []) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    if (fixture !== undefined) await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("a deadline inside the post-analysis confirmation read terminates its supervised read and starts no follow-on read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-confirm-abort-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    let abortedAt: number | undefined;
+    const reads: HeldReviewRead[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      const stalled =
+        sessionStarted && request.command === "gh" && request.args[0] === "pr" && request.args[1] === "view";
+      if (request.command === "gh") {
+        reads.push({ args: request.args.join(" "), at: Date.now(), bound: request.signal !== undefined, stalled });
+        if (stalled && abortedAt === undefined)
+          request.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedAt = Date.now();
+            },
+            { once: true },
+          );
+      }
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+        };
+      const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    let cleaned = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => {
+          sessionStarted = true;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    const startedAt = Date.now();
+    const execution = await runtime.executeReview(job);
+    const settledAt = Date.now();
+    const elapsed = settledAt - startedAt;
+    const settledAfterAbort = abortedAt === undefined ? -1 : settledAt - abortedAt;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    const children = fixture.children();
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_500));
+    const afterAbort = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    expect({
+      settledAfterAbortUnderBound: settledAfterAbort >= 0 && settledAfterAbort < 1_200,
+      elapsedUnderStall: elapsed < REVIEW_HELD_READ_MS,
+      stalled: reads.filter((read) => read.stalled).length,
+      boundStalled: reads.filter((read) => read.stalled && read.bound).length,
+      terminated,
+      afterAbort: afterAbort.length,
+      unboundAfterAbort: afterAbort.filter((read) => !read.bound).length,
+      cleaned,
+      reservations: database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get(),
+    }).toEqual({
+      settledAfterAbortUnderBound: true,
+      elapsedUnderStall: true,
+      stalled: 2,
+      boundStalled: 2,
+      terminated: true,
+      afterAbort: 0,
+      unboundAfterAbort: 0,
+      cleaned: true,
+      reservations: { count: 0 },
+    });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+// The post-deadline closure probe is the one review read deliberately exempt
+// from the review abort: the deadline already fired that signal, so binding the
+// probe to it would make every closure observation fail before it starts.
+// Instead the probe keeps its own signal (worker shutdown plus a hard budget)
+// and still goes through the review gateway. This observes that exact read at
+// the supervised runner, on the production path: no gateway seam is injected,
+// so the probe's request is the one the real gateway hands its bound runner.
+test("the post-deadline closure probe starts live and through the review gateway", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-closure-probe-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const openView = heldReviewPullRequestJson();
+  const closedView = JSON.stringify({ ...JSON.parse(openView), state: "CLOSED" });
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let reviewAbortedAt: number | undefined;
+    let reviewSignal: AbortSignal | undefined;
+    const reads: {
+      readonly args: string;
+      readonly at: number;
+      readonly bound: boolean;
+      readonly live: boolean;
+      readonly reviewSignal: boolean;
+    }[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") return request;
+      const isPullRequestView = request.args[0] === "pr" && request.args[1] === "view";
+      const probe = isPullRequestView && reviewAbortedAt !== undefined && Date.now() >= reviewAbortedAt;
+      reads.push({
+        args: request.args.join(" "),
+        at: Date.now(),
+        bound: request.signal !== undefined,
+        live: request.signal !== undefined && !request.signal.aborted,
+        reviewSignal: request.signal !== undefined && request.signal === reviewSignal,
+      });
+      const response = probe ? closedView : cannedHeldReadResponse(request.args, openView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          reviewSignal = signal;
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            signal!.addEventListener(
+              "abort",
+              () => {
+                reviewAbortedAt = Date.now();
+              },
+              { once: true },
+            );
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    const execution = await runtime.executeReview(job);
+    // Only the closure probe is allowed past the review abort, so the reads
+    // recorded after it are exactly that read - asserted by property, not by a
+    // total read count.
+    const probeReads = reads.filter((read) => reviewAbortedAt !== undefined && read.at >= reviewAbortedAt);
+    expect({
+      probeReads: probeReads.length,
+      bound: probeReads.every((read) => read.bound),
+      live: probeReads.every((read) => read.live),
+      notReviewSignal: probeReads.every((read) => !read.reviewSignal),
+      isPullRequestView: probeReads.every((read) => read.args.startsWith("pr view")),
+      completion: execution.completion,
+    }).toEqual({
+      probeReads: 1,
+      bound: true,
+      live: true,
+      notReviewSignal: true,
+      isPullRequestView: true,
+      completion: expect.objectContaining({ kind: "stale_request", code: "review_request_removed" }),
+    });
+  } finally {
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// The probe is issued by the review gateway, not a fresh gateway built for the
+// one read: a 403 on this read must reach the session host gate, exactly like a
+// 403 on admission or the publication preflight. A private gateway would trip
+// only its own breaker and leave the worker loop claiming review jobs.
+test("a 403 on the post-deadline closure probe blocks the session startup gate", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-closure-rate-limit-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const openView = heldReviewPullRequestJson();
+  const rateLimitedScript = join(root, "rate-limited-gh.ts");
+  await writeFile(
+    rateLimitedScript,
+    'process.stderr.write("gh: API rate limit exceeded for user ID 101 (Retry-After: 60)\\n");\nprocess.exit(1);\n',
+  );
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let reviewAbortedAt: number | undefined;
+    let probeReads = 0;
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") return request;
+      const isPullRequestView = request.args[0] === "pr" && request.args[1] === "view";
+      // The probe, and the reset-epoch read its 403 triggers, are the only
+      // invocations that answer with a rate limit.
+      const rateLimited =
+        (isPullRequestView && reviewAbortedAt !== undefined && Date.now() >= reviewAbortedAt) ||
+        (request.args[0] === "api" && request.args[1] === "rate_limit");
+      if (rateLimited && isPullRequestView) probeReads += 1;
+      if (rateLimited)
+        return { ...request, command: process.execPath, args: [rateLimitedScript], env: { ...request.env } };
+      const response = cannedHeldReadResponse(request.args, openView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            signal!.addEventListener(
+              "abort",
+              () => {
+                reviewAbortedAt = Date.now();
+              },
+              { once: true },
+            );
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
+    const execution = await runtime.executeReview(job);
+    expect({ probeReads, blocked: runtime.rateLimitGate?.isBlocked(), completion: execution.completion }).toEqual({
+      probeReads: 1,
+      blocked: true,
+      completion: expect.objectContaining({ kind: "runtime_failure", code: "review_session_stale", retry: "defer" }),
+    });
+  } finally {
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// The probe's own signal is what keeps the exemption bounded: it carries the
+// worker shutdown abort and a hard budget. Stalling the probe as a real
+// supervised child proves the in-flight read is terminated by each: worker
+// shutdown cancels it with the shutdown reason, and the budget alone ends a
+// read that would otherwise sleep for the whole stall.
+for (const scenario of ["budget", "shutdown"] as const) {
+  test(`the post-deadline closure probe is terminated by ${scenario === "budget" ? "its own budget" : "worker shutdown"}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), `parang-closure-${scenario}-`));
+    const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+    const database = new ParangDatabase(":memory:");
+    const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+    try {
+      const repositories = new Repositories(database);
+      const job = admitNativeJob(repositories);
+      let reviewAbortedAt: number | undefined;
+      let probeSignal: AbortSignal | undefined;
+      let probeStartedAt: number | undefined;
+      const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+        if (request.command !== "gh") return request;
+        const isPullRequestView = request.args[0] === "pr" && request.args[1] === "view";
+        const probe = isPullRequestView && reviewAbortedAt !== undefined && Date.now() >= reviewAbortedAt;
+        if (probe) {
+          probeSignal = request.signal;
+          probeStartedAt = Date.now();
+          return {
+            ...request,
+            command: process.execPath,
+            args: [fixture.stallScript],
+            env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+          };
+        }
+        const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+        if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.responderScript],
+          env: { ...request.env, PARANG_GH_STDOUT: response },
+        };
+      };
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} }, repositories: [repository] },
+        repositories,
+        runner: createSupervisedCommandRunner(release.fd, prepare),
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+          PARANG_GJC_AGENT_DIR: join(root, "agent"),
+          PATH: process.env.PATH,
+        },
+        seams: {
+          reviewSessionTimeoutMs: 300,
+          remoteObservationIntervalMs: 60_000,
+          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          runReviewSession: async ({ signal }) => {
+            return await new Promise<never>((_resolve, reject) => {
+              const abort = (): void => reject(signal!.reason);
+              signal!.addEventListener(
+                "abort",
+                () => {
+                  reviewAbortedAt = Date.now();
+                },
+                { once: true },
+              );
+              if (signal!.aborted) abort();
+              else signal!.addEventListener("abort", abort, { once: true });
+            });
+          },
+        },
+      });
+      const pending = runtime.executeReview(job);
+      // Only the probe stalls, and its pid record is written before it sleeps,
+      // so its appearance proves the probe's read is in flight on its signal.
+      const childDeadline = Date.now() + 10_000;
+      while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+      const children = fixture.children();
+      const probeLiveAtStart = probeSignal !== undefined && !probeSignal.aborted;
+      if (scenario === "shutdown") runtime.abortReviewJob!(job.id, "closure probe shutdown");
+      const outcome = await Promise.race([
+        pending.then((execution) => ({ settled: "resolved" as const, completion: execution.completion })),
+        Bun.sleep(3_000).then(() => ({ settled: "hung" as const, completion: undefined })),
+      ]);
+      const settledAt = Date.now();
+      const abortedName = probeSignal?.aborted ? probeSignal.reason.name : "none";
+      expect({
+        probeReadObserved: probeSignal !== undefined,
+        probeLiveAtStart,
+        abortedName,
+        bounded: probeStartedAt !== undefined && settledAt - probeStartedAt < 2_500,
+        terminated: children.length > 0 && (await heldReviewChildrenGone(children, 1_500)),
+        settled: outcome.settled,
+        completion: outcome.completion?.kind,
+        code: outcome.completion?.code,
+      }).toEqual({
+        probeReadObserved: true,
+        probeLiveAtStart: true,
+        abortedName: scenario === "shutdown" ? "AbortError" : "TimeoutError",
+        bounded: true,
+        terminated: true,
+        settled: "resolved",
+        completion: "runtime_failure",
+        code: "review_session_stale",
+      });
+    } finally {
+      for (const { pid, parent } of fixture.children()) {
+        for (const candidate of [pid, parent]) {
+          try {
+            if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+          } catch {}
+        }
+      }
+      database.close();
+      release();
+      await rm(fixture.root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+}
+
+test("an abort inside the reviewer-authority reads binds every pre-POST read and terminates its supervised child", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-authority-abort-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  try {
+    const repositories = new Repositories(database);
+    const queued = admitNativeJob(repositories, repository, "2026-09-03T00:00:00.000Z", false);
+    // Assignment authority is the only path that reads the review-request
+    // timeline and the review history before the publication POST.
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(queued.id);
+    const job = repositories.claimNextReviewJob();
+    if (job === null) throw new Error("assignment probe job was not claimed");
+    let abortedAt: number | undefined;
+    let stalledStarts = 0;
+    let stalledSettlements = 0;
+    let currentIsStall = false;
+    const reads: HeldReviewRead[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") throw new Error(`unexpected command ${request.command}`);
+      const args = request.args.join(" ");
+      currentIsStall = args.includes("/timeline?");
+      const stalled = currentIsStall;
+      reads.push({ args, at: Date.now(), bound: request.signal !== undefined, stalled });
+      if (stalled && abortedAt === undefined)
+        request.signal?.addEventListener(
+          "abort",
+          () => {
+            abortedAt = Date.now();
+          },
+          { once: true },
+        );
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+        };
+      const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${args}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const supervised = createSupervisedCommandRunner(release.fd, prepare);
+    const runner: CommandRunner = (request) => {
+      const pendingRead = supervised(request);
+      if (!currentIsStall) return pendingRead;
+      stalledStarts += 1;
+      return pendingRead.finally(() => {
+        stalledSettlements += 1;
+      });
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        reviewSessionTimeoutMs: 5_000,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => {
+          throw new Error("review session must not start before the authority check settles");
+        },
+      },
+    });
+    const pending = runtime.executeReview(job);
+    void pending.catch(() => {});
+    const childDeadline = Date.now() + 5_000;
+    while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+    runtime.stopReviewRuntime?.();
+    // The stalled authority read must settle from the abort itself, not from its
+    // own natural exit, and no further read may start afterwards.
+    const settlementDeadline = Date.now() + 1_500;
+    while (stalledSettlements < stalledStarts && Date.now() < settlementDeadline) await Bun.sleep(10);
+    const settledUnderBudget = stalledStarts === 1 && stalledSettlements === stalledStarts;
+    const children = fixture.children();
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_000));
+    const afterAbort = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    // The startup identity probe is the one session-level read; every read this
+    // review issues for its own authority evidence must carry the review signal.
+    const reviewPathReads = reads.filter((read) => !read.args.startsWith("api user"));
+    const abortReason = await pending.then(
+      () => "resolved",
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    expect({
+      settledUnderBudget,
+      terminated,
+      afterAbort: afterAbort.length,
+      reviewPathReads: reviewPathReads.length,
+      unboundReviewPathReads: reviewPathReads.filter((read) => !read.bound).length,
+      stalled: reads.filter((read) => read.stalled).length,
+      boundStalled: reads.filter((read) => read.stalled && read.bound).length,
+      settlements: `${stalledSettlements}/${stalledStarts}`,
+      posts: reads.filter((read) => read.args.includes("POST")).length,
+      abortReason,
+    }).toEqual({
+      settledUnderBudget: true,
+      terminated: true,
+      afterAbort: 0,
+      reviewPathReads: 4,
+      unboundReviewPathReads: 0,
+      stalled: 1,
+      boundStalled: 1,
+      settlements: "1/1",
+      posts: 0,
+      abortReason: "review worker shutdown",
+    });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("a shutdown that lands after the rate-limited identity probe cancels the next admission read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-identity-abort-"));
+  const databasePath = join(root, "worker.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  const probe = join(root, "gh-probe.ts");
+  const probeState = join(root, "probe-state");
+  await mkdir(probeState);
+  // The supervised child is a real process: its argv is the `gh` invocation, so
+  // each branch proves which read actually reached the runner.
+  await writeFile(
+    probe,
+    [
+      'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      "const state = process.env.PARANG_PROBE_DIR;",
+      'if (state === undefined) throw new Error("probe directory is missing");',
+      'if (args[0] === "api" && args[1] === "user") {',
+      "  let seen = 0;",
+      '  if (existsSync(state + "/identity-calls")) seen = Number(readFileSync(state + "/identity-calls", "utf8"));',
+      '  writeFileSync(state + "/identity-calls", String(seen + 1));',
+      "  if (seen === 0) {",
+      '    process.stderr.write("gh: API rate limit exceeded (HTTP 403)\\nretry-after: 60\\n");',
+      "    process.exit(1);",
+      "  }",
+      '  writeFileSync(state + "/identity-read-started", "started");',
+      "  const deadline = Date.now() + 10_000;",
+      '  while (!existsSync(state + "/release-identity") && Date.now() < deadline) await Bun.sleep(5);',
+      '  if (!existsSync(state + "/release-identity")) throw new Error("identity release never arrived");',
+      '  process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));',
+      "  process.exit(0);",
+      "}",
+      'writeFileSync(state + "/admission-read-started", args.join(" "));',
+      'process.stdout.write("{}");',
+      "",
+    ].join("\n"),
+  );
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    repositories.recordGitHubIdentity("github.com", "reviewer");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      requestedAt: "2026-10-01T00:00:00.000Z",
+      source: "poll",
+    });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      policyDigest: repository.policyDigest,
+    });
+    if (job === null) throw new Error("expected a queued review job");
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] =>
+      request.command === "gh"
+        ? {
+            ...request,
+            command: process.execPath,
+            args: [probe, ...request.args],
+            env: { ...request.env, PARANG_PROBE_DIR: probeState },
+          }
+        : request;
+    // Real gateway over the real supervised runner: the 403 on the startup
+    // identity probe is the only input that leaves the viewer id unresolved.
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+    });
+    const gate = runtime.rateLimitGate;
+    if (gate === undefined) throw new Error("review worker runtime must expose its rate-limit gate");
+    expect(gate.isBlocked()).toBeTrue();
+    // The pump reopens this gate once the provider deadline passes; take the
+    // gate's own successful-read transition instead of sleeping out the block.
+    gate.recordSuccess(gate.generation());
+    const execution = runOneReview(repositories, runtime.executeReview);
+    const startedDeadline = Date.now() + 5_000;
+    while (!fs.existsSync(join(probeState, "identity-read-started")) && Date.now() < startedDeadline)
+      await Bun.sleep(5);
+    // The shutdown lands while the execution-time identity read is in flight and
+    // before the admission read below it has started.
+    await runtime.stopReviewRuntime!();
+    await writeFile(join(probeState, "release-identity"), "go");
+    const settlement = await execution.then(
+      (value) => ({ kind: "resolved" as const, value }),
+      (error: unknown) => ({
+        kind: "rejected" as const,
+        error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      }),
+    );
+    const identityReadStarted = fs.existsSync(join(probeState, "identity-read-started"));
+    const identityCalls = Number(readFileSync(join(probeState, "identity-calls"), "utf8"));
+    const admissionReadStarted = fs.existsSync(join(probeState, "admission-read-started"));
+    const jobRow = database.sqlite
+      .query<{ state: string; completion_code: string | null; finished_at: string }, [string]>(
+        "SELECT state, completion_code, finished_at FROM review_jobs WHERE id = ?",
+      )
+      .get(job.id)!;
+    const runRow = database.sqlite
+      .query<
+        { state: string; outcome_kind: string | null; outcome_code: string | null; detail_json: string },
+        [string]
+      >(
+        "SELECT state, outcome_kind, outcome_code, detail_json FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
+      )
+      .get(job.id)!;
+    repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+    database.sqlite
+      .query(
+        "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
+      )
+      .run(new Date(Date.parse(jobRow.finished_at) + 1).toISOString(), repository.id);
+    const requeued = repositories.requeueWorkerShutdownReviews();
+    expect({
+      settlement,
+      identityReadStarted,
+      identityCalls,
+      admissionReadStarted,
+      job: { state: jobRow.state, completionCode: jobRow.completion_code },
+      run: { state: runRow.state, outcomeKind: runRow.outcome_kind, outcomeCode: runRow.outcome_code },
+      reason: (JSON.parse(runRow.detail_json) as { reason?: string }).reason,
+      requeued,
+      requeueState: database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?")
+        .get(job.id),
+    }).toEqual({
+      settlement: { kind: "resolved", value: true },
+      identityReadStarted: true,
+      identityCalls: 2,
+      admissionReadStarted: false,
+      job: { state: "CANCELLED", completionCode: "claim_cancelled" },
+      run: { state: "CANCELLED", outcomeKind: "claim_cancelled", outcomeCode: "claim_cancelled" },
+      reason: "review worker shutdown",
+      requeued: 1,
+      requeueState: { state: "QUEUED" },
+    });
+  } finally {
+    database.close();
+    release();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("an aborted review's stalled remote-state read no longer holds the worker singleton lock", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-lock-reacquire-"));
+  const lockPath = join(root, "worker.lock");
+  const release = await acquireNativeFileLock(lockPath, 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    const stalled = createSupervisedCommandRunner(release.fd, (request) => ({
+      ...request,
+      command: process.execPath,
+      args: [fixture.stallScript],
+      env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+    }));
+    const runner: CommandRunner = (request) => {
+      if (sessionStarted && request.args[0] === "pr" && request.args[1] === "view") return stalled(request);
+      const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return Promise.resolve({ exitCode: 0, stdout: response, stderr: "" });
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        reviewSessionTimeoutMs: 60_000,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          sessionStarted = true;
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    const pending = runtime.executeReview(job).then(
+      (value) => ({ kind: "resolved" as const, value }),
+      (error: unknown) => ({ kind: "rejected" as const, error }),
+    );
+    const childDeadline = Date.now() + 5_000;
+    while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+    const children = fixture.children();
+    expect(children.length).toBe(1);
+    // Drop the parent's own lock descriptor: only the live supervised child still
+    // holds the inherited open file description that carries the singleton lock.
+    release();
+    const abortAt = Date.now();
+    runtime.abortReviewJob!(job.id, "review cancelled");
+    let reacquired = false;
+    try {
+      const reused = await acquireNativeFileLock(lockPath, 1_000);
+      reused();
+      reacquired = true;
+    } catch {}
+    const waited = Date.now() - abortAt;
+    const settled = await pending;
+    expect(settled.kind).toBe("rejected");
+    expect(settled.kind === "rejected" ? settled.error : undefined).toMatchObject({
+      name: "AbortError",
+      message: "review cancelled",
+    });
+    expect({
+      reacquired,
+      withinAttemptBudget: waited < 1_000,
+      whileChildWouldStillStall: waited < REVIEW_HELD_READ_MS,
+      childGone: await heldReviewChildrenGone(children, 1_000),
+    }).toEqual({ reacquired: true, withinAttemptBudget: true, whileChildWouldStillStall: true, childGone: true });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
 
 test.each([
   undefined,
@@ -3465,3 +5051,224 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
     }
   });
 }
+
+// The publication preflight's review-request decision must read through the
+// gateway bound to the review signal. Both of its reads (the timeline and the
+// submitted reviews) belong to the same decision, so a caller that holds the
+// exact-head list read open must not let the decision fall back to the session
+// gateway: that fallback outlives the abort and starts an unbound `gh` child.
+test("an abort inside the preflight review-request timeline read terminates its supervised child and starts no follow-on read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-timeline-abort-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const requestEpoch = "2026-09-03T00:00:00.000Z";
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, repository, requestEpoch, false);
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(job.id);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).not.toBeNull();
+
+    let sessionStarted = false;
+    let abortedAt: number | undefined;
+    const reads: {
+      readonly args: string;
+      readonly at: number;
+      readonly bound: boolean;
+      readonly stalled: boolean;
+      readonly preflight: boolean;
+      readonly kind: "timeline" | "reviews" | "other";
+    }[] = [];
+    const prView = heldReviewPullRequestJson();
+    const timelineAdmission = JSON.stringify([
+      [{ event: "review_requested", requested_reviewer: { login: "reviewer" }, created_at: requestEpoch }],
+    ]);
+    const listResponse = JSON.stringify([
+      { number: 7, head: { sha: headSha }, base: { sha: baseSha }, requested_reviewers: [{ login: "reviewer" }] },
+    ]);
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") throw new Error(`unexpected command: ${request.command}`);
+      const isTimeline = request.args.some((arg) => arg.includes("/issues/7/timeline"));
+      const isReviews = request.args.some((arg) => arg.includes("/pulls/7/reviews"));
+      // Only the publication preflight (after the session) holds the timeline.
+      const stalled = sessionStarted && isTimeline;
+      reads.push({
+        args: request.args.join(" "),
+        at: Date.now(),
+        bound: request.signal !== undefined,
+        stalled,
+        preflight: sessionStarted,
+        kind: isTimeline ? "timeline" : isReviews ? "reviews" : "other",
+      });
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+        };
+      let response: string | undefined;
+      if (request.args[0] === "api" && request.args[1] === "user")
+        response = JSON.stringify({ login: "reviewer", id: 101 });
+      else if (request.args[0] === "pr" && request.args[1] === "view") response = prView;
+      else if (request.args.some((arg) => arg.includes("/check-runs")))
+        response = JSON.stringify({ total_count: 0, check_runs: [] });
+      else if (isTimeline) response = timelineAdmission;
+      else if (isReviews) response = "[]";
+      else if (request.args.some((arg) => arg.includes("/pulls?state=open"))) response = listResponse;
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: root,
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 60_000,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => {
+          sessionStarted = true;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    const pending = runtime.executeReview(claimed!);
+    // The held timeline is the only read that writes a pid record, so its
+    // appearance proves the preflight decision is in flight on that read.
+    const childDeadline = Date.now() + 10_000;
+    while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+    expect(sessionStarted).toBeTrue();
+    expect(fixture.children().length).toBeGreaterThan(0);
+    abortedAt = Date.now();
+    runtime.abortReviewJob!(claimed!.id, "test abort");
+    const settled = await pending.then(
+      () => "resolved",
+      () => "rejected",
+    );
+    expect(settled).toBe("rejected");
+    const children = fixture.children();
+    // The held child stalls for REVIEW_HELD_READ_MS, so this budget only lets a
+    // cancelled child finish its termination grace; it cannot outlast the stall.
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_500));
+    // Let an orphan preflight that ignored the abort run to its natural exit so
+    // its reads are observed rather than hidden by the test ending.
+    await Bun.sleep(REVIEW_HELD_READ_MS);
+    const preflightDecisionReads = reads.filter(
+      (read) => read.preflight && (read.kind === "timeline" || read.kind === "reviews"),
+    );
+    const followOnReads = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    expect({
+      stalledReads: reads.filter((read) => read.stalled).length,
+      preflightDecision: [...new Set(preflightDecisionReads.map((read) => `${read.kind}:${read.bound}`))].sort(),
+      terminated,
+      followOnReads: followOnReads.map((read) => read.args),
+    }).toEqual({
+      stalledReads: 1,
+      preflightDecision: ["reviews:true", "timeline:true"],
+      terminated: true,
+      followOnReads: [],
+    });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+// One GitHub USER credential has one host-scoped quota. The review path builds
+// its own signal-bound gateway, so that gateway must share the session's gate:
+// otherwise a 403 observed while reviewing trips a private breaker, the worker
+// loop keeps claiming jobs, and every claim repeats the same rate-limited read.
+test("a 403 through the review-path gateway blocks the worker startup gate", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    const prView = JSON.stringify({
+      number: pullRequest.number,
+      author: { login: pullRequest.authorLogin },
+      reviewRequests: [{ __typename: "User", login: "reviewer" }],
+      headRefOid: pullRequest.headRefOid,
+      baseRefOid: pullRequest.baseRefOid,
+      baseRefName: pullRequest.baseRefName,
+      title: pullRequest.title,
+      body: pullRequest.body,
+      state: pullRequest.state,
+      isDraft: pullRequest.isDraft,
+      mergeable: pullRequest.mergeable,
+    });
+    const reviewPathReads: string[] = [];
+    const runner: CommandRunner = async (request) => {
+      if (request.args[0] === "api" && request.args[1] === "user")
+        return { exitCode: 0, stdout: JSON.stringify({ login: "reviewer", id: 101 }), stderr: "" };
+      if (request.args[0] === "pr" && request.args[1] === "view") {
+        if (request.signal !== undefined) {
+          reviewPathReads.push(request.args.join(" "));
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "gh: API rate limit exceeded for user ID 101 (Retry-After: 60)",
+          };
+        }
+        return { exitCode: 0, stdout: prView, stderr: "" };
+      }
+      if (request.args.some((arg) => arg.includes("/check-runs")))
+        return { exitCode: 0, stdout: JSON.stringify({ total_count: 0, check_runs: [] }), stderr: "" };
+      throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
+    const settlement = await runtime.executeReview(job).then(
+      () => "resolved",
+      (error: unknown) => error,
+    );
+    expect(settlement).toBeInstanceOf(Error);
+    expect(reviewPathReads.length).toBeGreaterThan(0);
+    expect(reviewPathReads[0]).toContain("pr view");
+    expect(runtime.rateLimitGate?.isBlocked()).toBeTrue();
+  } finally {
+    database.close();
+  }
+}, 15_000);

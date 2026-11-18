@@ -1,9 +1,15 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { startDaemonLifecycle } from "../src/cli/main.js";
 import { createGhGateway, type GhGateway } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandResult } from "../src/github-user/types.js";
-import { createProductionControlRuntime } from "../src/runtime/production.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -274,3 +280,173 @@ test("a rate-limited startup leaves durable queued reviews untouched", async () 
     database.close();
   }
 });
+
+const workerHeadSha = "d".repeat(40);
+const workerBaseSha = "e".repeat(40);
+const workerDescription = createDescriptionObservationV1({ title: "Gate probe", body: "Real gateway path" });
+const workerPullRequestView = JSON.stringify({
+  number: 7,
+  author: { login: "contributor" },
+  reviewRequests: [{ __typename: "User", login: "reviewer" }],
+  headRefOid: workerHeadSha,
+  baseRefOid: workerBaseSha,
+  baseRefName: "main",
+  title: "Gate probe",
+  body: "Real gateway path",
+  state: "OPEN",
+  isDraft: false,
+  mergeable: "MERGEABLE",
+});
+
+/**
+ * Every test here builds a real `createGhGateway` over a stub command runner:
+ * a seam-aliased `gateway` bypasses the gate wiring this file exists to pin, so
+ * no test may inject one.
+ */
+function enqueueWorkerJob(repositories: Repositories, pullRequestNumber: number) {
+  const job = repositories.recordCiAndEnqueue(repository.id, pullRequestNumber, workerHeadSha, "PASSED", undefined, {
+    baseSha: workerBaseSha,
+    reviewConfigId: repository.reviewConfigId,
+    observedDescriptionDigest: workerDescription.observedDescriptionDigest,
+    projectionDigest: workerDescription.projection.projectionDigest,
+    policyDigest: gjcReviewPolicyDigest(),
+  });
+  if (job === null) throw new Error("expected a queued review job");
+  return job;
+}
+
+function rateLimitedResponse(): CommandResult {
+  return { exitCode: 1, stdout: "", stderr: "gh: API rate limit exceeded (HTTP 403)\nretry-after: 60" };
+}
+
+test("a 403 at the startup identity probe blocks the gate through the real gateway path", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    repositories.recordGitHubIdentity("github.com", "reviewer");
+    const calls: string[] = [];
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: async (request) => {
+        calls.push(request.args.join(" "));
+        if (request.command === "gh" && request.args[0] === "api" && request.args[1] === "user")
+          return rateLimitedResponse();
+        throw new Error(`unexpected invocation: ${request.command} ${request.args.join(" ")}`);
+      },
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(tmpdir(), "parang-startup-gate-workspace"),
+        PARANG_GJC_AGENT_DIR: join(tmpdir(), "parang-startup-gate-agent"),
+      },
+    });
+    expect({ blocked: runtime.rateLimitGate?.isBlocked(), calls }).toEqual({
+      blocked: true,
+      calls: ["api user --method GET"],
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("a 403 on a review-path read blocks the gate and pauses the worker pump", async () => {
+  const database = new ParangDatabase(":memory:");
+  const root = await mkdtemp(join(tmpdir(), "parang-worker-gate-pump-"));
+  // Distinctive so the surfaced failure can prove the credential never travels
+  // with the provider's diagnosis.
+  const workerToken = "ghp_gateReviewPathSecret123456";
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    let sessionStarted = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner: async (request) => {
+        if (request.command !== "gh") throw new Error(`unexpected command ${request.command}`);
+        const args = request.args.join(" ");
+        if (request.args[0] === "api" && request.args[1] === "user")
+          return { exitCode: 0, stdout: JSON.stringify({ login: "reviewer", id: 101 }), stderr: "" };
+        if (request.args[0] === "pr" && request.args[1] === "view")
+          return sessionStarted ? rateLimitedResponse() : { exitCode: 0, stdout: workerPullRequestView, stderr: "" };
+        if (args.includes("/check-runs"))
+          return { exitCode: 0, stdout: JSON.stringify({ total_count: 0, check_runs: [] }), stderr: "" };
+        // No other read or publication may happen: a POST here would be the very
+        // follow-on the gate exists to prevent, and it must fail loudly.
+        throw new Error(`unexpected gh invocation: ${args}`);
+      },
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: workerToken,
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        reviewSessionTimeoutMs: 5_000,
+        remoteObservationIntervalMs: 1,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          sessionStarted = true;
+          return await new Promise((_resolve, reject) => {
+            const abort = (): void => reject(signal?.reason);
+            if (signal?.aborted) abort();
+            else signal?.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    const firstJob = enqueueWorkerJob(repositories, 7);
+    database.sqlite
+      .query("UPDATE review_jobs SET request_authority = 'manual', request_epoch = ? WHERE id = ?")
+      .run("2026-09-03T00:00:00.000Z", firstJob.id);
+    const claimed = repositories.claimNextReviewJob();
+    if (claimed === null) throw new Error("expected a claimed review job");
+    const settlement = runtime.executeReview(claimed).then(
+      () => undefined,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    const gateDeadline = Date.now() + 1_000;
+    while (runtime.rateLimitGate?.isBlocked() !== true && Date.now() < gateDeadline) await Bun.sleep(10);
+    const startupGateBlocked = runtime.rateLimitGate?.isBlocked() === true;
+    await runtime.stopReviewRuntime?.();
+    // The surfaced failure is the gated review's only output: the shutdown that
+    // ended it, which must never carry the credential that produced the 403.
+    const surfaced = await settlement;
+    // A second claimable job proves the pump itself is gated, not just this review.
+    enqueueWorkerJob(repositories, 8);
+    const started: string[] = [];
+    const stop = startReviewWorkerLifecycle(repositories, {
+      ...runtime,
+      reviewPollIntervalMs: 5,
+      executeReview: async (job) => {
+        started.push(job.id);
+        return await runtime.executeReview(job);
+      },
+    });
+    await stop.startupReady;
+    await Bun.sleep(200);
+    const pumpedJobState = database.sqlite
+      .query<{ state: string }, []>("SELECT state FROM review_jobs WHERE pull_request_number = 8")
+      .get();
+    await stop();
+    // The 403 is the gate's input, not the review's report: the remote-observation
+    // monitor drains a failed read by design, so the gated run can only end on the
+    // shutdown that follows, and the pump must stay idle while the gate is closed.
+    expect({
+      startupGateBlocked,
+      pumped: started,
+      secondJob: pumpedJobState,
+      surfaced,
+      leakedToken: surfaced?.includes(workerToken) === true,
+    }).toEqual({
+      startupGateBlocked: true,
+      pumped: [],
+      secondJob: { state: "QUEUED" },
+      surfaced: "review worker shutdown",
+      leakedToken: false,
+    });
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
