@@ -9,6 +9,8 @@ interface BrokerEntry {
   readonly token: string;
   readonly startupAuth: StartupAuthConfigSnapshot;
   references: number;
+  /** Set synchronously before shutdown so a racing acquire never reuses it. */
+  closing: boolean;
 }
 
 /** Worker-lifetime host authorities keyed by the resolved provider directory. */
@@ -129,6 +131,7 @@ async function start(agentDir: string): Promise<BrokerEntry> {
       token: (parsed as { token: string }).token,
       startupAuth: parseStartupAuth((parsed as { startupAuth?: unknown }).startupAuth),
       references: 0,
+      closing: false,
     };
   } catch (error) {
     child.kill("SIGKILL");
@@ -150,23 +153,35 @@ async function start(agentDir: string): Promise<BrokerEntry> {
  */
 export async function acquireReviewAuthBroker(agentDir: string): Promise<ReviewBrokerEndpoint> {
   const key = await realpath(agentDir);
-  let pending = brokers.get(key);
-  if (pending === undefined) {
-    pending = start(key);
-    brokers.set(key, pending);
-    // A crashed authority must not wedge later reviews.
-    pending.then(
-      (entry) =>
-        void entry.child.exited.then(() => {
+  let entry: BrokerEntry;
+  let authority: Promise<BrokerEntry>;
+  for (;;) {
+    let pending = brokers.get(key);
+    if (pending === undefined) {
+      pending = start(key);
+      brokers.set(key, pending);
+      // A crashed authority must not wedge later reviews.
+      pending.then(
+        (started) =>
+          void started.child.exited.then(() => {
+            if (brokers.get(key) === pending) brokers.delete(key);
+          }),
+        () => {
           if (brokers.get(key) === pending) brokers.delete(key);
-        }),
-      () => {
-        if (brokers.get(key) === pending) brokers.delete(key);
-      },
-    );
+        },
+      );
+    }
+    const started = await pending;
+    // A concurrent last release may have drained this authority while this
+    // acquisition awaited the startup promise. Re-read the map instead of
+    // handing out a broker whose child is already shutting down.
+    if (started.closing) continue;
+    started.references += 1;
+    entry = started;
+    authority = pending;
+    break;
   }
-  const entry = await pending;
-  entry.references += 1;
+  const releasedEntry = entry;
   let released = false;
   return {
     url: entry.url,
@@ -175,22 +190,25 @@ export async function acquireReviewAuthBroker(agentDir: string): Promise<ReviewB
     async release(): Promise<void> {
       if (released) return;
       released = true;
-      entry.references -= 1;
-      if (entry.references > 0) return;
-      if (brokers.get(key) === pending) brokers.delete(key);
+      releasedEntry.references -= 1;
+      if (releasedEntry.references > 0) return;
+      // Mark closing and unpublish before the first await: a concurrent
+      // acquire must observe this authority as gone, not reuse it.
+      releasedEntry.closing = true;
+      if (brokers.get(key) === authority) brokers.delete(key);
       try {
-        const stdin = entry.child.stdin;
+        const stdin = releasedEntry.child.stdin;
         if (stdin !== undefined && typeof stdin !== "number") stdin.end();
       } catch {}
       const stop = deadline(5_000, "timeout" as const);
       let exited: number | "timeout";
       try {
-        exited = await Promise.race([entry.child.exited, stop.promise]);
+        exited = await Promise.race([releasedEntry.child.exited, stop.promise]);
       } finally {
         stop.cancel();
       }
-      if (exited === "timeout") entry.child.kill("SIGKILL");
-      await entry.child.exited;
+      if (exited === "timeout") releasedEntry.child.kill("SIGKILL");
+      await releasedEntry.child.exited;
     },
   };
 }

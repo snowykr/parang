@@ -99,14 +99,26 @@ including direct/absolute paths, symlinks, archive/database outer files and Git 
 The supported SDK does not propagate a mandatory root extension veto into all task
 children, so a root-only hook or discovery-only extension is not relied on for privacy.
 The dedicated provider profile is never mounted. The host synthesizes a per-attempt
-provider view containing only non-secret configuration (`config.yml`, `models.yml`,
-`settings.json` after credential-key removal, URL userinfo redaction and removal of
-any URL query or fragment, which cannot be classified as non-secret). Authentication
+provider view from an explicit non-secret allowlist: only enumerated provider/model
+keys (`providers`, model ids, credential-source environment variable names,
+`baseUrl` without query/fragment, profiles and bindings) are copied from
+`config.yml`, `models.yml` and `settings.json`. Headers, request transforms, extra
+bodies, literal keys and every key the pinned SDK schema has not been classified
+as non-secret are dropped. Authentication
 is not copied into the review at all: a host-side auth broker process owns the real
 provider store, refreshes credentials there, and the review receives only its
 loopback endpoint, a bearer token and the non-secret startup-auth snapshot over the
-review's private stdin channel. Refreshed rows stay in the host store, so no
-credential material is written back into a sandbox path. The worker itself never
+review's private stdin channel; the review resolves credentials through that
+endpoint. Refreshed rows stay in the host store, so no credential material is
+written back into a sandbox path. The stdin memfd that carried the envelope is
+truncated and closed before model tools can run, and the command supervisor
+drops its inherited copy immediately after spawning the review, so no ancestor
+(or its `/proc/<pid>/fd` entry) retains the envelope. A provider or model
+`baseUrl` containing a URL query or fragment is dropped as unclassifiable;
+because a custom provider then has no usable endpoint, the pinned SDK rejects
+the whole `models.yml` (`modelsStatus: "error"`) instead of running with a
+value that was not provably non-secret. That fail-closed outcome is intended.
+The worker itself never
 imports the pinned SDK: the SDK module graph installs process-wide exit handlers that
 would pre-empt the worker's own graceful shutdown. Unknown, opaque or
 symlinked provider entries are omitted or rejected, never copied. SDK-generated
