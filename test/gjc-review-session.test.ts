@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,7 @@ import {
   runGjcReviewSession,
 } from "../src/runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../src/runtime/production-command.js";
+import { createReviewDiagnosticStore } from "../src/runtime/review-diagnostic-store.js";
 
 async function withCheckout<T>(run: (cwd: string) => Promise<T>): Promise<T> {
   const root = await mkdtemp(join(tmpdir(), "parang-review-critic-test-"));
@@ -172,10 +174,10 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
           { type: "text", text: JSON.stringify({ digest: createHash("sha256").update(prompt).digest("hex"),
             searchModel: process.env.GJC_OPENAI_CODE_WEB_SEARCH_MODEL,
             credentialsPresent: ["GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "PARANG_DASHBOARD_PASSWORD", "GJC_UNRELATED_SETTING"].some(key => process.env[key] !== undefined),
-            stdinEnvelopeVisible: ["/proc/self/fd/0", "/dev/stdin"].some(path => {
-              try { return require("node:fs").readFileSync(path, "utf8").includes("PARANG-REVIEW-CREDENTIALS"); }
-              catch { return false; }
-            }) }) },
+            stdinTarget: (() => {
+              try { return require("node:fs").readlinkSync("/proc/self/fd/0"); }
+              catch (error) { return String(error && error.message); }
+            })() }) },
         ] };
         session.state.messages.push(final);
         listener({ type: "message_end", message: final });
@@ -238,13 +240,280 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
         digest: sha256Hex(transportedPrompt),
         searchModel: "gpt-6-luna",
         credentialsPresent: false,
-        stdinEnvelopeVisible: false,
+        // The host envelope is consumed before analysis: fd 0 is /dev/null, not a pipe holding it.
+        stdinTarget: "/dev/null",
       }),
       stderr: "",
     });
     expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBeFalse();
   });
 });
+
+test("a broker-mode review child resolves startup auth from the host envelope, not the scrubbed view", async () => {
+  await withCheckout(async (cwd) => {
+    const agentDir = join(dirname(cwd), "provider-state");
+    const now = Date.now();
+    const broker = Bun.serve({
+      port: 0,
+      fetch: () =>
+        Response.json({
+          generation: 1,
+          generatedAt: now,
+          serverNowMs: now,
+          refresher: { enabled: false, intervalMs: 60_000, skewMs: 5_000, nextSweepInMs: 60_000 },
+          credentials: [
+            {
+              id: 7,
+              provider: "openai",
+              credential: { type: "api_key", key: "BROKER-SNAPSHOT-KEY" },
+              identityKey: null,
+              revision: 1,
+              rotatesInMs: null,
+            },
+          ],
+        }),
+    });
+    try {
+      const url = `http://127.0.0.1:${broker.port}`;
+      await writeFile(
+        join(agentDir, "config.yml"),
+        [
+          "auth:",
+          "  broker:",
+          `    url: ${url}`,
+          "    token: BROKER-TOKEN-CANARY",
+          "  credentialPins:",
+          "    openai: id:7",
+          `  credentialPinStoreIdentity: local:${join(agentDir, "agent.db")}`,
+          "modelProfile:",
+          "  default: review-low",
+          "",
+        ].join("\n"),
+      );
+      const preload = join(cwd, "startup-auth-fixture.ts");
+      await writeFile(preload, startupAuthProbePreload());
+      const result = await runGjcReviewSession(sessionInput(cwd, reviewProcessWithPreload(preload)));
+      expect(result.stdout).toBe('{"schemaVersion":1}');
+      const probe = JSON.parse(await readFile(join(cwd, "startup-auth-probe.json"), "utf8"));
+      expect(probe).toEqual({
+        fallbackResolved: false,
+        agentDir: expect.stringMatching(/\/\.review-provider-[^/]+$/),
+        store: `broker:${url}`,
+        pin: `local:${join(agentDir, "agent.db")}`,
+        pinsMatch: false,
+        pins: { openai: "id:7" },
+        broker: url,
+        mutationOwner: "cli-root",
+      });
+    } finally {
+      broker.stop(true);
+    }
+  });
+}, 30_000);
+
+test("a local id: credential pin keeps the real provider store identity in the review child", async () => {
+  await withCheckout(async (cwd) => {
+    const agentDir = join(dirname(cwd), "provider-state");
+    const database = new Database(join(agentDir, "agent.db"));
+    try {
+      database.exec(`
+        CREATE TABLE auth_credentials (
+          id INTEGER PRIMARY KEY,
+          provider TEXT NOT NULL,
+          credential_type TEXT NOT NULL,
+          data TEXT NOT NULL,
+          disabled_cause TEXT DEFAULT NULL,
+          identity_key TEXT,
+          revision INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL DEFAULT 0
+        )
+      `);
+      database
+        .query(
+          "INSERT INTO auth_credentials (id, provider, credential_type, data, revision) VALUES (7, 'openai', 'api_key', ?, 1)",
+        )
+        .run(JSON.stringify({ type: "api_key", key: "LOCAL-PIN-KEY" }));
+    } finally {
+      database.close();
+    }
+    const storeIdentity = `local:${join(agentDir, "agent.db")}`;
+    await writeFile(
+      join(agentDir, "config.yml"),
+      [
+        "auth:",
+        "  credentialPins:",
+        "    openai: id:7",
+        `  credentialPinStoreIdentity: ${storeIdentity}`,
+        "modelProfile:",
+        "  default: review-low",
+        "",
+      ].join("\n"),
+    );
+    const preload = join(cwd, "startup-auth-fixture.ts");
+    await writeFile(preload, startupAuthProbePreload());
+    const result = await runGjcReviewSession(sessionInput(cwd, reviewProcessWithPreload(preload)));
+    expect(result.stdout).toBe('{"schemaVersion":1}');
+    const probe = JSON.parse(await readFile(join(cwd, "startup-auth-probe.json"), "utf8"));
+    expect(probe).toEqual({
+      fallbackResolved: false,
+      agentDir: expect.stringMatching(/\/\.review-provider-[^/]+$/),
+      store: storeIdentity,
+      pin: storeIdentity,
+      pinsMatch: true,
+      pins: { openai: "id:7" },
+      broker: null,
+      mutationOwner: "cli-root",
+    });
+  });
+}, 30_000);
+
+test.each([
+  { rotated: true, refresh: "ROTATED-REFRESH-TOKEN" },
+  { rotated: false, refresh: "ORIGINAL-REFRESH-TOKEN" },
+])("an aborted review persists a rotated credential only when it rotated ($rotated)", async ({ rotated, refresh }) => {
+  await withCheckout(async (cwd) => {
+    const root = dirname(cwd);
+    const agentDir = join(root, "provider-state");
+    const database = new Database(join(agentDir, "agent.db"));
+    try {
+      database.exec(`
+          CREATE TABLE auth_credentials (
+            id INTEGER PRIMARY KEY,
+            provider TEXT NOT NULL,
+            credential_type TEXT NOT NULL,
+            data TEXT NOT NULL,
+            disabled_cause TEXT DEFAULT NULL,
+            identity_key TEXT,
+            revision INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+          )
+        `);
+      const expires = Date.now() + 3_600_000;
+      database
+        .query(
+          "INSERT INTO auth_credentials (id, provider, credential_type, data, identity_key, revision, updated_at) VALUES (7, 'openai', 'oauth', ?, 'email:review@example.invalid', 1, 5)",
+        )
+        .run(
+          JSON.stringify({
+            refresh: "ORIGINAL-REFRESH-TOKEN",
+            access: "ORIGINAL-ACCESS-TOKEN",
+            expires,
+            email: "review@example.invalid",
+          }),
+        );
+    } finally {
+      database.close();
+    }
+    await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
+    const preload = join(cwd, "rotation-fixture.ts");
+    await writeFile(
+      preload,
+      `import { mock } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, () => ({
+  SessionManager: { inMemory: (cwd) => ({ cwd }) },
+}));
+mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({
+  createAgentSession: async (options) => {
+    if (${rotated}) {
+      options.authStorage.upsertCredential("openai", {
+        type: "oauth",
+        refresh: ${JSON.stringify(refresh)},
+        access: "ROTATED-ACCESS-TOKEN",
+        expires: Date.now() + 3_600_000,
+        email: "review@example.invalid",
+      });
+    }
+    const session = {
+      state: { messages: [] },
+      subscribe: () => () => {},
+      getSubagentLifecycleStatuses: () => [],
+      activateModelProfileForControl: async () => true,
+      prompt: async () => {
+        await Bun.sleep(100);
+        writeFileSync(join(process.cwd(), "review-armed"), "armed");
+        await new Promise(() => {});
+      },
+      abort: async () => {},
+      dispose: async () => {},
+    };
+    return { session, eventBus: { on: () => () => {} } };
+  },
+}));
+`,
+    );
+    const diagnostic = createReviewDiagnosticStore({
+      workspaceRoot: root,
+      checkoutName: "checkout",
+      jobId: "job-1",
+      attemptId: "attempt-1",
+      headSha: head,
+      baseSha: base,
+      environment: {},
+    });
+    const controller = new AbortController();
+    const execution = runGjcReviewSession({
+      ...sessionInput(cwd, reviewProcessWithPreload(preload)),
+      diagnostics: {
+        executionPath: diagnostic.executionPath,
+        retainTerminalAnalysis: diagnostic.captureResult,
+        rejectTerminalResult: diagnostic.rejectTerminalResult,
+      },
+      signal: controller.signal,
+    });
+    const deadline = Date.now() + 15_000;
+    while (!(await Bun.file(join(cwd, "review-armed")).exists()) && Date.now() < deadline) await Bun.sleep(10);
+    expect(await Bun.file(join(cwd, "review-armed")).exists()).toBeTrue();
+    // Same shutdown shape as the review worker: SIGTERM, then SIGKILL after the grace period.
+    controller.abort();
+    const outcome = await execution.then(
+      () => ({ kind: "resolved" as const }),
+      (error: unknown) => ({
+        kind: "rejected" as const,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    expect(outcome).toEqual({ kind: "rejected", error: "The operation was aborted." });
+    const stored = new Database(join(agentDir, "agent.db"), { readonly: true });
+    try {
+      const row = stored
+        .query<{ data: string; revision: number; updated_at: number }, []>(
+          "SELECT data, revision, updated_at FROM auth_credentials WHERE id = 7",
+        )
+        .get()!;
+      expect({ ...row, data: JSON.parse(row.data) }).toEqual(
+        rotated
+          ? {
+              data: {
+                refresh,
+                access: "ROTATED-ACCESS-TOKEN",
+                expires: expect.any(Number),
+                email: "review@example.invalid",
+              },
+              revision: 2,
+              updated_at: expect.any(Number),
+            }
+          : {
+              data: {
+                refresh: "ORIGINAL-REFRESH-TOKEN",
+                access: "ORIGINAL-ACCESS-TOKEN",
+                expires: expect.any(Number),
+                email: "review@example.invalid",
+              },
+              revision: 1,
+              updated_at: 5,
+            },
+      );
+    } finally {
+      stored.close();
+    }
+    // No review provider view may outlive the sandbox.
+    expect((await readdir(root)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
+  });
+}, 30_000);
 
 test.each([
   { args: [], diagnostic: "Expected review preset only" },
@@ -373,6 +642,45 @@ test("assigns cross-version recovery evidence and risk-based challenges in the p
   expect(GJC_REVIEW_PROMPT).toContain("before a changed identity is consumed or a protected effect occurs");
   expect(GJC_REVIEW_PROMPT).toContain("whether assertions cover old persisted input, cross-version startup recovery");
   expect(GJC_REVIEW_PROMPT).toContain("Passing tests alone do not rebut an uncovered material failure path");
+});
+
+test("a failed credential patch update is reported without discarding a completed review", async () => {
+  await withCheckout(async (cwd) => {
+    const root = dirname(cwd);
+    const diagnostic = createReviewDiagnosticStore({
+      workspaceRoot: root,
+      checkoutName: "checkout",
+      jobId: "job-2",
+      attemptId: "attempt-2",
+      headSha: head,
+      baseSha: base,
+      environment: {},
+    });
+    const reports: string[] = [];
+    const originalError = console.error;
+    console.error = (entry: unknown) => {
+      reports.push(String(entry));
+    };
+    try {
+      const result = await runGjcReviewSession({
+        ...sessionInput(cwd, async (request) => {
+          await writeFile(request.env!.PARANG_REVIEW_CREDENTIAL_PATCH!, "not a credential patch");
+          const { sendReviewTerminalAnalysis } = await import("../src/runtime/review-terminal-handoff.js");
+          await sendReviewTerminalAnalysis(request.env!.PARANG_REVIEW_TERMINAL_SOCKET!, "retained analysis");
+          return { exitCode: 0, stdout: "retained analysis", stderr: "" };
+        }),
+        diagnostics: {
+          executionPath: diagnostic.executionPath,
+          retainTerminalAnalysis: () => {},
+          rejectTerminalResult: () => {},
+        },
+      });
+      expect(result).toEqual({ stdout: "retained analysis", stderr: "" });
+    } finally {
+      console.error = originalError;
+    }
+    expect(reports.join("\n")).toContain("review credential refresh was not applied");
+  });
 });
 
 test("returns final assistant text unchanged for the host parser", async () => {
@@ -654,6 +962,91 @@ function sessionInput(cwd: string, runner: GjcReviewSessionInput["runner"]): Gjc
     readonlyContext: "Host-observed CI: passed.",
     environment: {},
   };
+}
+
+/** Runs the real sandboxed review process with one preload module in front of it. */
+function reviewProcessWithPreload(preload: string): GjcReviewSessionInput["runner"] {
+  return (request) => {
+    const args = [...request.args];
+    const entrypointIndex = args.lastIndexOf(
+      fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
+    );
+    if (entrypointIndex <= 0) throw new Error("review sandbox did not name the review process entrypoint");
+    args.splice(entrypointIndex, 0, "--preload", preload);
+    return bunCommandRunner({ ...request, args });
+  };
+}
+
+/**
+ * The pinned SDK bootstraps startup auth with
+ * `options.startupAuthConfig ?? resolveStartupAuthConfig(agentDir)`. This
+ * fixture keeps that exact expression so the child proves which authority it
+ * actually used, then emits one accepted five-axis critic cohort.
+ */
+function startupAuthProbePreload(): string {
+  return `import { mock } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, () => ({
+  SessionManager: { inMemory: (cwd) => ({ cwd }) },
+}));
+mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({
+  createAgentSession: async (options) => {
+    const probe = (record) => writeFileSync(join(process.cwd(), "startup-auth-probe.json"), JSON.stringify(record));
+    let startupAuth;
+    let fallbackResolved = false;
+    try {
+      if (options.startupAuthConfig === undefined) {
+        fallbackResolved = true;
+        const { resolveStartupAuthConfig } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/session/startup-auth-config"))});
+        startupAuth = await resolveStartupAuthConfig(options.agentDir);
+      } else startupAuth = options.startupAuthConfig;
+    } catch (error) {
+      probe({ fallbackResolved, error: String(error && error.message) });
+      throw error;
+    }
+    probe({
+      fallbackResolved,
+      agentDir: process.env.GJC_CODING_AGENT_DIR,
+      store: startupAuth.credentialStoreIdentity,
+      pin: startupAuth.credentialPinStoreIdentity,
+      pinsMatch: startupAuth.credentialStoreIdentity === startupAuth.credentialPinStoreIdentity,
+      pins: startupAuth.credentialPins,
+      broker: startupAuth.broker === null ? null : startupAuth.broker.url,
+      mutationOwner: options.modelRegistryStartupMutation && options.modelRegistryStartupMutation.owner,
+    });
+    let listener;
+    const handlers = new Map();
+    let statuses = [];
+    const session = {
+      state: { messages: [] },
+      subscribe: fn => { listener = fn; return () => { listener = undefined; }; },
+      getSubagentLifecycleStatuses: () => statuses,
+      activateModelProfileForControl: async (preset) => preset === "review-low",
+      prompt: async () => {
+        const axes = ["A1", "A2", "A3", "A4", "A5"];
+        listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
+          agent: "critic", tasks: axes.map(id => ({ id, description: id, assignment: "Inspect admitted source", inheritContext: "none" })),
+          spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic analysis required", independence: "No shared conclusions", expectedReceiptShape: "Structured findings", maxInlineTokens: 2000 },
+        } });
+        for (const [index, axis] of axes.entries()) {
+          const id = index + "-" + axis;
+          handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "started", index: 0 });
+          handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [] } }] } } });
+          handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "completed", index: 0 });
+        }
+        statuses = axes.map(() => "completed");
+        const final = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "{\\"schemaVersion\\":1}" }] };
+        session.state.messages.push(final);
+        listener({ type: "message_end", message: final });
+      },
+      abort: async () => {},
+      dispose: async () => {},
+    };
+    return { session, eventBus: { on: (channel, fn) => { handlers.set(channel, fn); return () => handlers.delete(channel); } } };
+  },
+}));
+`;
 }
 
 test("GJC 0.18.12 discovers the code-review critic system role instead of the bundled plan critic", async () => {

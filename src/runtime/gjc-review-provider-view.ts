@@ -47,8 +47,8 @@ export interface ReviewProviderView {
   readonly directory: string;
   /** JSON envelope delivered to the review process over stdin. */
   readonly credentials: string;
-  /** Applies credential refreshes performed against the in-memory store. */
-  applyCredentialPatch(path: string): Promise<void>;
+  /** Applies credential refreshes performed against the in-memory store; returns rows applied. */
+  applyCredentialPatch(path: string): Promise<number>;
   cleanup(): Promise<void>;
 }
 
@@ -242,37 +242,42 @@ export async function buildGjcReviewProviderView(agentDir: string): Promise<Revi
     return {
       directory,
       credentials,
-      async applyCredentialPatch(path: string): Promise<void> {
+      async applyCredentialPatch(path: string): Promise<number> {
         let text: string;
         try {
           text = await readFile(path, "utf8");
         } catch (error) {
-          if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") return 0;
           throw error;
         }
         const patch = decodePatch(text);
         const captured = new Map(rows.map((row) => [row.id, row]));
         const database = new Database(join(agentDir, "agent.db"));
         try {
+          // Another worker legitimately holds the write lock while it refreshes
+          // or rotates credentials. Bun's zero default busy timeout fails in
+          // about a millisecond with `database is locked`, so wait it out.
+          database.exec("PRAGMA busy_timeout = 5000");
+          const update = database.query(
+            "UPDATE auth_credentials SET data = ?, credential_type = ?, disabled_cause = ?, identity_key = ?, revision = revision + 1, updated_at = strftime('%s','now') WHERE id = ? AND data = ?",
+          );
           const apply = database.transaction((entries: readonly ReviewCredentialPatchRow[]) => {
+            let applied = 0;
             for (const entry of entries) {
               const original = captured.get(entry.id);
               if (original === undefined || original.data !== entry.originalData) continue;
-              database
-                .query(
-                  "UPDATE auth_credentials SET data = ?, credential_type = ?, disabled_cause = ?, identity_key = ?, revision = revision + 1, updated_at = strftime('%s','now') WHERE id = ? AND data = ?",
-                )
-                .run(
-                  entry.data,
-                  entry.credentialType,
-                  entry.disabledCause,
-                  entry.identityKey,
-                  entry.id,
-                  entry.originalData,
-                );
+              applied += update.run(
+                entry.data,
+                entry.credentialType,
+                entry.disabledCause,
+                entry.identityKey,
+                entry.id,
+                entry.originalData,
+              ).changes;
             }
+            return applied;
           });
-          apply(patch);
+          return apply(patch);
         } finally {
           database.close();
         }

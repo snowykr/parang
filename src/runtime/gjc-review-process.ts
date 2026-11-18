@@ -1,12 +1,13 @@
 import { Database } from "bun:sqlite";
 import { closeSync, openSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { rename, writeFile } from "node:fs/promises";
 import {
   AuthBrokerClient,
   AuthStorage,
   RemoteAuthCredentialStore,
   SqliteAuthCredentialStore,
 } from "@gajae-code/ai/core";
+import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { ReviewDiagnosticsObserver } from "./gjc-review-diagnostics.js";
 import { REVIEW_CRITIC_EVIDENCE_ERROR, ReviewCriticEvidence } from "./gjc-review-evidence.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
@@ -45,14 +46,73 @@ export function splitReviewStdin(stdin: string): { credentials?: string; prompt:
 
 interface ReviewCredentialState {
   readonly authStorage: AuthStorage;
-  readonly database?: Database;
+  /** Startup authority the host resolved from the real provider store. */
+  readonly startupAuth: StartupAuthConfigSnapshot;
+  readonly database: Database | undefined;
   readonly rows: readonly ReviewCredentialRow[];
+  /** Persists every refresh to the host patch path as soon as it happens. */
+  retainTo(path: string | undefined): void;
+  /** Resolves after every queued retention write settled; rethrows the first failure. */
+  flush(): Promise<void>;
+  /** Releases broker background work so the process can exit deterministically. */
+  close(): void;
+}
+
+/**
+ * models.yml credential values may name an environment variable or a literal.
+ * Shell-command values must fail closed here: the pinned SDK default resolver
+ * would otherwise hand `!command` to the provider as a literal API key.
+ */
+async function reviewConfigValueResolver(config: string): Promise<string | undefined> {
+  if (config.startsWith("!")) throw new Error("Review sessions do not execute !command credential config values");
+  return process.env[config] || config;
+}
+
+const CREDENTIAL_STORE_MUTATIONS = new Set([
+  "updateAuthCredential",
+  "deleteAuthCredential",
+  "tryDisableAuthCredentialIfMatches",
+  "tryDisableAuthCredentialIfRevision",
+  "replaceAuthCredentialsForProvider",
+  "upsertAuthCredentialForProvider",
+  "upsertAuthCredentialForProviderIfAbsent",
+  "deleteAuthCredentialsForProvider",
+  "completeOAuthRefreshLease",
+]);
+
+/** Notifies `observe` after every store write without changing its return value. */
+function observeCredentialWrites<T extends object>(store: T, observe: () => void): T {
+  return new Proxy(store, {
+    get(target, property) {
+      const value = Reflect.get(target, property) as unknown;
+      if (typeof value !== "function" || typeof property !== "string" || !CREDENTIAL_STORE_MUTATIONS.has(property))
+        return typeof value === "function" ? value.bind(target) : value;
+      return (...args: unknown[]) => {
+        const result = (value as (...parameters: unknown[]) => unknown).apply(target, args);
+        observe();
+        return result;
+      };
+    },
+  });
 }
 
 /** Credentials live only in process memory; the provider database is never mounted. */
 export async function createReviewCredentialState(encoded: string): Promise<ReviewCredentialState> {
   const snapshot = JSON.parse(encoded) as ReviewCredentialSnapshot;
   if (snapshot.version !== 1) throw new Error("Review credential envelope version is unsupported");
+  let retainedPath: string | undefined;
+  let retention: Promise<void> = Promise.resolve();
+  let retentionFailure: Error | undefined;
+  const retain = (): void => {
+    const path = retainedPath;
+    if (path === undefined || database === undefined) return;
+    retention = retention
+      .then(() => writeReviewCredentialPatch(path, { database, rows: snapshot.rows }))
+      .catch((error: unknown) => {
+        retentionFailure ??= error instanceof Error ? error : new Error(String(error));
+      });
+  };
+  let database: Database | undefined;
   if (snapshot.broker !== null) {
     const client = new AuthBrokerClient({ url: snapshot.broker.url, token: snapshot.broker.token });
     const initial = await client.fetchSnapshot();
@@ -60,31 +120,59 @@ export async function createReviewCredentialState(encoded: string): Promise<Revi
     const store = new RemoteAuthCredentialStore({ client, initialSnapshot: initial.snapshot });
     return {
       authStorage: new AuthStorage(store, {
+        configValueResolver: reviewConfigValueResolver,
         credentialRankingMode: snapshot.startupAuth.credentialRankingMode,
         credentialPreferences: snapshot.startupAuth.credentialPreferences,
         sourceLabel: "review broker snapshot",
       }),
+      startupAuth: snapshot.startupAuth,
+      database: undefined,
       rows: [],
+      retainTo: (path) => {
+        retainedPath = path;
+      },
+      flush: async () => {
+        await retention;
+        if (retentionFailure) throw retentionFailure;
+      },
+      close: () => store.close(),
     };
   }
-  const database = new Database(":memory:");
-  const store = new SqliteAuthCredentialStore(database);
+  database = new Database(":memory:");
+  const store = observeCredentialWrites(new SqliteAuthCredentialStore(database), retain);
   const insert = database.query(
     "INSERT INTO auth_credentials (id, provider, credential_type, data, disabled_cause, identity_key, revision) VALUES (?, ?, ?, ?, ?, ?, ?)",
   );
   for (const row of snapshot.rows)
     insert.run(row.id, row.provider, row.credentialType, row.data, row.disabledCause, row.identityKey, row.revision);
   const authStorage = new AuthStorage(store, {
+    configValueResolver: reviewConfigValueResolver,
     credentialRankingMode: snapshot.startupAuth.credentialRankingMode,
     credentialPreferences: snapshot.startupAuth.credentialPreferences,
     sourceLabel: "review in-memory snapshot",
   });
   await authStorage.reload();
-  return { authStorage, database, rows: snapshot.rows };
+  return {
+    authStorage,
+    startupAuth: snapshot.startupAuth,
+    database,
+    rows: snapshot.rows,
+    retainTo: (path) => {
+      retainedPath = path;
+    },
+    flush: async () => {
+      await retention;
+      if (retentionFailure) throw retentionFailure;
+    },
+    close: () => {},
+  };
 }
 
 /** Hands only refreshed rows back to the host; no other write reaches the provider store. */
-export async function writeReviewCredentialPatch(path: string, state: ReviewCredentialState): Promise<void> {
+export async function writeReviewCredentialPatch(
+  path: string,
+  state: { readonly database: Database | undefined; readonly rows: readonly ReviewCredentialRow[] },
+): Promise<void> {
   if (state.database === undefined) return;
   const current = state.database
     .query<
@@ -114,7 +202,11 @@ export async function writeReviewCredentialPatch(path: string, state: ReviewCred
     });
   }
   if (rows.length === 0) return;
-  await writeFile(path, JSON.stringify({ version: 1, rows }), { mode: 0o600 });
+  // A SIGKILL between these two calls must never leave a truncated patch that
+  // the host would reject as invalid; the previous complete patch survives.
+  const temporary = `${path}.tmp`;
+  await writeFile(temporary, JSON.stringify({ version: 1, rows }), { mode: 0o600 });
+  await rename(temporary, path);
 }
 
 export async function runReviewProcess(preset: string, prompt: string, credentials?: string): Promise<void> {
@@ -141,11 +233,23 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       import("@gajae-code/coding-agent/sdk"),
     ]);
     credentialState = credentials === undefined ? undefined : await createReviewCredentialState(credentials);
+    credentialState?.retainTo(credentialPatchPath);
     return createAgentSession({
       ...GJC_REVIEW_EXECUTION_POLICY,
       cwd: process.cwd(),
       agentDir,
-      ...(credentialState === undefined ? {} : { authStorage: credentialState.authStorage }),
+      ...(credentialState === undefined
+        ? {}
+        : {
+            authStorage: credentialState.authStorage,
+            // The mounted view is scrubbed: it has no broker bearer token and
+            // its store identity is a throwaway path. Hand the host's startup
+            // snapshot to the session so nothing re-resolves auth from it.
+            startupAuthConfig: credentialState.startupAuth,
+            // The pinned SDK honours an injected startup snapshot only when the
+            // caller is its first-party root; this review process is that root.
+            modelRegistryStartupMutation: { owner: "cli-root" as const, onAttempt(): void {} },
+          }),
       sessionManager: SessionManager.inMemory(process.cwd()),
       hasUI: false,
     });
@@ -267,10 +371,14 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       diagnostics?.finish("error");
       return Promise.reject(error);
     });
-    if (credentialPatchPath !== undefined && credentialState !== undefined)
-      await writeReviewCredentialPatch(credentialPatchPath, credentialState).catch(() => {
+    if (credentialState !== undefined) {
+      await credentialState.flush().catch(() => {
         throw new Error("Review credential refresh could not be retained");
       });
+      // Broker snapshot streaming keeps the event loop alive; a finished review
+      // child must still exit on its own.
+      credentialState.close();
+    }
   }
 }
 

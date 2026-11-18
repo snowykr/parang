@@ -6,6 +6,7 @@ import { parseFrontmatter } from "@gajae-code/utils/frontmatter";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { PullRequestReview } from "../github-user/gh-gateway.js";
 import { assertHeadSha, type CommandRunner } from "../github-user/types.js";
+import { StructuredLogger } from "../observability/logger.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
@@ -149,6 +150,8 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
   const criticFile = await open(criticPath, "wx", 0o600);
   let handoff: Awaited<ReturnType<typeof startReviewTerminalHandoff>> | undefined;
   let providerView: Awaited<ReturnType<typeof buildGjcReviewSandbox>>["provider"] | undefined;
+  let credentialPatchPath: string | undefined;
+  let credentialPatchFailure: unknown;
   try {
     await criticFile.writeFile(GJC_REVIEW_CRITIC);
     if (input.diagnostics)
@@ -162,7 +165,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
       ...(input.diagnostics ? { executionPath: input.diagnostics.executionPath, terminalSocket: handoff!.path } : {}),
     });
     providerView = sandbox.provider;
-    const credentialPatchPath = handoff === undefined ? undefined : join(handoff.directory, "credential.patch.json");
+    credentialPatchPath = handoff === undefined ? undefined : join(handoff.directory, "credential.patch.json");
     const result = await input.runner({
       command: sandbox.command,
       // The supported SDK message API returns only final assistant text, never a shell transcript.
@@ -204,9 +207,22 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
       );
     }
     handoff?.assertRetained();
-    if (credentialPatchPath !== undefined) await sandbox.provider.applyCredentialPatch(credentialPatchPath);
     return { stdout: result.stdout, stderr: result.stderr };
   } finally {
+    // A provider-rotated credential is host-owned state. The child persists it
+    // as soon as it rotates, and the handoff directory that carries the patch
+    // is deleted below, so apply it whatever the session's exit status was. An
+    // existing patch only ever holds rows the child actually refreshed; a
+    // review that did not rotate leaves none.
+    if (credentialPatchPath !== undefined && providerView !== undefined) {
+      try {
+        await providerView.applyCredentialPatch(credentialPatchPath);
+      } catch (error) {
+        // Losing the refresh is worth reporting, but never worth discarding a
+        // completed review's analysis.
+        credentialPatchFailure = error;
+      }
+    }
     try {
       await handoff?.close();
     } finally {
@@ -217,5 +233,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
         await providerView?.cleanup();
       }
     }
+    if (credentialPatchFailure !== undefined)
+      new StructuredLogger().error("review credential refresh was not applied", { error: credentialPatchFailure });
   }
 }

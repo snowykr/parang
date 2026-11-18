@@ -276,3 +276,77 @@ test("the review process builds credentials in memory and hands refreshed rows b
     await rm(patch, { force: true });
   }
 });
+
+test("models.yml !command credential values fail closed instead of resolving literally", async () => {
+  createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "!printf LITERAL-CANARY" }) }]);
+  const view = await buildGjcReviewProviderView(agentDir);
+  try {
+    const { createReviewCredentialState } = await import("../src/runtime/gjc-review-process.js");
+    const state = await createReviewCredentialState(view.credentials);
+    await expect(state.authStorage.peekApiKey("openai")).rejects.toThrow(
+      "Review sessions do not execute !command credential config values",
+    );
+  } finally {
+    await view.cleanup();
+  }
+});
+
+test("credential patch updates wait out a concurrent writer instead of failing as locked", async () => {
+  createCredentialDatabase([{ id: 7, data: JSON.stringify({ key: "ORIGINAL-7" }) }]);
+  const view = await buildGjcReviewProviderView(agentDir);
+  const patch = join(root, "credential.patch.json");
+  const holder = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `const { Database } = require("bun:sqlite");
+const database = new Database(${JSON.stringify(join(agentDir, "agent.db"))});
+database.exec("BEGIN IMMEDIATE");
+database.exec("UPDATE auth_credentials SET revision = revision WHERE id = 7");
+require("node:fs").writeFileSync(${JSON.stringify(join(root, "writer-holding"))}, "holding");
+await Bun.sleep(400);
+database.exec("COMMIT");
+database.close();`,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  try {
+    const deadline = Date.now() + 10_000;
+    while (!(await Bun.file(join(root, "writer-holding")).exists()) && Date.now() < deadline) await Bun.sleep(10);
+    expect(await Bun.file(join(root, "writer-holding")).exists()).toBeTrue();
+    await writeFile(
+      patch,
+      JSON.stringify({
+        version: 1,
+        rows: [
+          {
+            id: 7,
+            originalData: JSON.stringify({ key: "ORIGINAL-7" }),
+            data: JSON.stringify({ key: "REFRESHED-7" }),
+            credentialType: "api_key",
+            disabledCause: null,
+            identityKey: null,
+          },
+        ],
+      }),
+    );
+    expect(await view.applyCredentialPatch(patch)).toBe(1);
+    expect(await holder.exited).toBe(0);
+    const database = new Database(join(agentDir, "agent.db"), { readonly: true });
+    try {
+      expect(
+        database
+          .query<{ data: string; revision: number }, [number]>(
+            "SELECT data, revision FROM auth_credentials WHERE id = ?",
+          )
+          .get(7),
+      ).toEqual({ data: JSON.stringify({ key: "REFRESHED-7" }), revision: 8 });
+    } finally {
+      database.close();
+    }
+  } finally {
+    holder.kill();
+    await view.cleanup();
+    await rm(patch, { force: true });
+  }
+}, 20_000);

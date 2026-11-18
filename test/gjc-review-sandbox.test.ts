@@ -562,3 +562,11 @@ test("provider content overlays reject symlinked caches and diagnostic files wit
   await expect(buildGjcReviewSandbox({ cwd, agentDir })).rejects.toThrow("provider content entry");
   expect(await readFile(join(target, "canary"), "utf8")).toBe("SYNTHETIC-UNTOUCHED");
 });
+
+test("a late sandbox rejection removes the throwaway provider view", async () => {
+  await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
+  await rm(join(cwd, ".git"), { recursive: true, force: true });
+  await symlink(join(root, "linked-gitdir"), join(cwd, ".git"));
+  await expect(buildGjcReviewSandbox({ cwd, agentDir })).rejects.toThrow("linked .git entries");
+  expect((await readdir(root)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
+});
