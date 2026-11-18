@@ -100,9 +100,15 @@ The supported SDK does not propagate a mandatory root extension veto into all ta
 children, so a root-only hook or discovery-only extension is not relied on for privacy.
 The dedicated provider profile is never mounted. The host synthesizes a per-attempt
 provider view containing only non-secret configuration (`config.yml`, `models.yml`,
-`settings.json` after credential-key removal). Authentication rows are read host-side,
-delivered over the review's private stdin channel into an in-process store, and any
-refreshed rows are handed back after the model session disposes. Unknown, opaque or
+`settings.json` after credential-key removal, URL userinfo redaction and removal of
+any URL query or fragment, which cannot be classified as non-secret). Authentication
+is not copied into the review at all: a host-side auth broker process owns the real
+provider store, refreshes credentials there, and the review receives only its
+loopback endpoint, a bearer token and the non-secret startup-auth snapshot over the
+review's private stdin channel. Refreshed rows stay in the host store, so no
+credential material is written back into a sandbox path. The worker itself never
+imports the pinned SDK: the SDK module graph installs process-wide exit handlers that
+would pre-empt the worker's own graceful shutdown. Unknown, opaque or
 symlinked provider entries are omitted or rejected, never copied. SDK-generated
 resident/blob/session caches are private to each attempt. SDK raw error/crash journals
 are unavailable in the review view; use the bounded host diagnostics instead. A shared provider directory is not treated as
@@ -707,7 +713,9 @@ creating a PID namespace. Same-user binaries and SDK internals remain trusted; t
 real provider directory, its credential database and its `.env` are not mounted and
 their contents are not reachable by model-invocable filesystem tools. OAuth refresh
 and credential mutation run on the worker's host auth authority, so no credential,
-refreshed or otherwise, is written to any path inside the sandbox. Control and worker must use identical source
+refreshed or otherwise, is written to any path inside the sandbox. That authority is
+its own host process; the worker holds only its loopback endpoint and bearer token,
+and a worker signal drain therefore never depends on SDK signal handlers. Control and worker must use identical source
 artifacts; their policy identity includes the renderer, validation, execution policy
 and publication implementation. Ordinary
 discussion comments do not complete jobs, and disabling self-review comments does
