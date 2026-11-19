@@ -70,16 +70,36 @@ const CREDENTIAL_PATTERNS: readonly (readonly [RegExp, string])[] = [
   [/\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/gi, "Bearer [redacted]"],
 ];
 
+/** Zero-width joiners and soft hyphens a secret can be split across. */
+const INVISIBLE_SPLITTERS = /(?:\u00AD|\u200B|\u200C|\u200D|\u2060|\uFEFF)/g;
+const INVISIBLE_SPLITTER_PRESENT = /(?:\u00AD|\u200B|\u200C|\u200D|\u2060|\uFEFF)/;
+/** ZWJ and ZWNJ are orthographically meaningful inside emoji and some scripts. */
+const ORTHOGRAPHIC_JOINERS = new Set(["\u200C", "\u200D"]);
+
+function applyCredentialPatterns(value: string): string {
+  let result = value;
+  for (const [pattern, replacement] of CREDENTIAL_PATTERNS) result = result.replace(pattern, replacement);
+  return result;
+}
+
 /**
  * Defense in depth for the publication boundary: credential-shaped material is
  * replaced before neutral escaping. Patterns are provider-prefixed or framed so
- * ordinary code, hashes and prose are not rewritten. Zero-width and soft-hyphen
- * code points are removed first so a secret split across them is still caught.
+ * ordinary code, hashes and prose are not rewritten.
+ *
+ * A secret can be split by invisible code points, so matching also runs on a
+ * fully collapsed copy. When that copy actually redacts something, the
+ * normalized text wins: removing a credential outranks preserving a joined
+ * emoji on the same line. Otherwise only purely invisible joiners are removed,
+ * so `👨‍💻` and `می‍خواهم` survive review text unchanged.
  */
 export function redactCredentialMaterial(value: string): string {
-  let result = value.replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, "");
-  for (const [pattern, replacement] of CREDENTIAL_PATTERNS) result = result.replace(pattern, replacement);
-  return result;
+  const redacted = applyCredentialPatterns(value);
+  if (!INVISIBLE_SPLITTER_PRESENT.test(redacted)) return redacted;
+  const collapsed = redacted.replace(INVISIBLE_SPLITTERS, "");
+  const collapsedRedacted = applyCredentialPatterns(collapsed);
+  if (collapsedRedacted !== collapsed) return collapsedRedacted;
+  return redacted.replace(INVISIBLE_SPLITTERS, (character) => (ORTHOGRAPHIC_JOINERS.has(character) ? character : ""));
 }
 
 export function neutralizeUntrustedText(value: string): string {

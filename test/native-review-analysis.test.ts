@@ -464,4 +464,17 @@ test("published review bodies redact credential-shaped analysis text without man
   expect(splicedBody).toContain("redacted provider key");
   expect(splicedBody).toContain("redacted GitHub token");
   expect(splicedBody).toContain("Observed ");
+
+  // Ordinary invisible characters are removed, but the joiners that carry
+  // meaning inside emoji sequences and some scripts are preserved.
+  const emojiSummary = "Reviewed 👨\u200D💻 and 👩🏽\u200D🚀: می\u200Cخواهم plus a\u200Bb\uFEFFc.";
+  const emojiFixture = fixture();
+  emojiFixture.summary = emojiSummary;
+  const emojiBody = renderNativeReview(parse(emojiFixture), sha256Hex("evidence"), marker, []);
+  expect(emojiBody).toContain("👨\u200D💻");
+  expect(emojiBody).toContain("👩🏽\u200D🚀");
+  expect(emojiBody).toContain("می\u200Cخواهم");
+  expect(emojiBody).toContain("abc");
+  expect(emojiBody).not.toContain("\u200B");
+  expect(emojiBody).not.toContain("\uFEFF");
 });
