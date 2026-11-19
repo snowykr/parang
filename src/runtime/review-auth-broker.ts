@@ -22,7 +22,15 @@ const HANDSHAKE_TIMEOUT_MS = 30_000;
 const CREDENTIAL_ENVIRONMENT = ["GJC_AUTH_BROKER_URL", "GJC_AUTH_BROKER_TOKEN", "GJC_CREDENTIAL_RANKING_MODE"];
 
 function brokerEnvironment(agentDir: string): Record<string, string> {
-  const environment: Record<string, string> = { PATH: "/usr/bin:/bin", PARANG_REVIEW_AUTH_AGENT_DIR: agentDir };
+  // The pinned SDK resolves `<agentDir>/.env` through GJC_CODING_AGENT_DIR at
+  // module load, exactly as a base GJC process does. The broker owns the real
+  // provider store, so it needs that same provider-dir context; the sandboxed
+  // review never receives it.
+  const environment: Record<string, string> = {
+    PATH: "/usr/bin:/bin",
+    GJC_CODING_AGENT_DIR: agentDir,
+    PARANG_REVIEW_AUTH_AGENT_DIR: agentDir,
+  };
   for (const name of CREDENTIAL_ENVIRONMENT) {
     const value = process.env[name];
     if (value !== undefined && value !== "") environment[name] = value;
@@ -87,6 +95,9 @@ function parseStartupAuth(value: unknown): StartupAuthConfigSnapshot {
 async function start(agentDir: string): Promise<BrokerEntry> {
   const child = Bun.spawn([process.execPath, BROKER_ENTRYPOINT], {
     env: brokerEnvironment(agentDir),
+    // The broker reads only host provider state. A review checkout's `.env`
+    // must never become a credential source through the inherited cwd.
+    cwd: "/",
     stdin: "pipe",
     stdout: "pipe",
     // Crash diagnostics belong to the worker's own service log.

@@ -7,6 +7,7 @@ import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
 import { sweepStaleReviewProviderViews } from "../runtime/gjc-review-provider-view.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
+import { disableProcessDumpable } from "../runtime/process-hardening.js";
 import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
 import { createSupervisedCommandRunner } from "../runtime/production-command.js";
 import { ParangDatabase } from "../storage/database.js";
@@ -45,6 +46,12 @@ function cleanupErrorDetails(cause: unknown) {
 
 /** Execution owns a kernel lock on the existing database, never the control listener. */
 export async function runReviewWorker(configPath: string, runtime?: ReviewWorkerRuntime): Promise<void> {
+  // The worker holds provider/GitHub/Slack credentials in memory and its pid is
+  // host-visible to the sandbox. PR_SET_DUMPABLE=0 denies same-uid
+  // /proc/<pid>/{mem,root,fd,environ} regardless of kernel.yama.ptrace_scope;
+  // stat and cmdline stay readable for supervision.
+  if (!disableProcessDumpable())
+    new StructuredLogger().error("review worker /proc hardening failed", { code: "dumpable-hardening-failed" });
   const shutdown = registerProcessShutdown();
   let releaseLock: Awaited<ReturnType<typeof acquireNativeFileLock>> | undefined;
   let database: ParangDatabase | undefined;

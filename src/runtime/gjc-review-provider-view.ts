@@ -1,10 +1,10 @@
-import { Database } from "bun:sqlite";
-import { type Dirent, lstatSync } from "node:fs";
-import { chmod, lstat, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { chmod, lstat, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { redactCredentialMaterial } from "../review/renderer.js";
+import { removeTreeBestEffort } from "./tree-cleanup.js";
 
 /**
  * Non-secret provider configuration copied into a review sandbox. Everything
@@ -24,37 +24,10 @@ const STALE_PROVIDER_VIEW_MS = 6 * 60 * 60 * 1_000;
 const URL_TOKEN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
 const URL_USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/i;
 
-/**
- * Fixed-prefix, code-only notice channel. The host reads only this sentinel so
- * child stderr prose never becomes host-visible evidence.
- */
-export const REVIEW_PROCESS_NOTICE_PREFIX = "PARANG-REVIEW-NOTICE ";
-export const REVIEW_CREDENTIAL_RETENTION_FAILED = "credential-retention-failed" as const;
-
-export interface ReviewCredentialRow {
-  readonly id: number;
-  readonly provider: string;
-  readonly credentialType: "api_key" | "oauth" | string;
-  readonly data: string;
-  readonly disabledCause: string | null;
-  readonly identityKey: string | null;
-  readonly revision: number;
-}
-
 export interface ReviewCredentialSnapshot {
-  readonly version: 1;
+  readonly version: 2;
   readonly startupAuth: StartupAuthConfigSnapshot;
   readonly broker: { readonly url: string; readonly token: string } | null;
-  readonly rows: readonly ReviewCredentialRow[];
-}
-
-export interface ReviewCredentialPatchRow {
-  readonly id: number;
-  readonly originalData: string;
-  readonly data: string;
-  readonly credentialType: string;
-  readonly disabledCause: string | null;
-  readonly identityKey: string | null;
 }
 
 export interface ReviewProviderView {
@@ -62,8 +35,6 @@ export interface ReviewProviderView {
   readonly directory: string;
   /** JSON envelope delivered to the review process over stdin. */
   readonly credentials: string;
-  /** Applies credential refreshes performed against the in-memory store; returns rows applied. */
-  applyCredentialPatch(path: string): Promise<number>;
   cleanup(): Promise<void>;
 }
 
@@ -80,24 +51,15 @@ export interface ReviewBrokerEndpoint {
   release(): Promise<void>;
 }
 
-export type ReviewProviderViewOptions =
-  | {
-      /**
-       * Host-owned authority for OAuth refresh. Refresh runs against this one
-       * host store instead of a private copy, so concurrent reviews cannot
-       * replay a rotating refresh token.
-       */
-      readonly acquireBroker: () => Promise<ReviewBrokerEndpoint>;
-      readonly startupAuth?: never;
-    }
-  | {
-      readonly acquireBroker?: never;
-      /**
-       * Direct-call authority for hosts that already resolved it. The view
-       * builder never resolves startup auth in-process.
-       */
-      readonly startupAuth: StartupAuthConfigSnapshot;
-    };
+export type ReviewProviderViewOptions = {
+  /**
+   * Host-owned authority for OAuth refresh. Refresh runs against this one host
+   * store instead of a private copy, so concurrent reviews cannot replay a
+   * rotating refresh token. Required: a review never resolves credentials in
+   * the sandbox, so there is no in-process fallback to mount.
+   */
+  readonly acquireBroker: () => Promise<ReviewBrokerEndpoint>;
+};
 
 /**
  * models.yml credential values may name an environment variable or a literal.
@@ -106,6 +68,15 @@ export type ReviewProviderViewOptions =
  * provider as a literal API key.
  */
 export async function reviewConfigValueResolver(config: string): Promise<string | undefined> {
+  return resolveReviewConfigValue(config);
+}
+
+/**
+ * Synchronous form of {@link reviewConfigValueResolver}. The broker resolves a
+ * stored credential name against its own trusted provider environment before
+ * serving it, so the sandboxed review never needs `<agentDir>/.env`.
+ */
+export function resolveReviewConfigValue(config: string): string {
   if (config.startsWith("!")) throw new Error("Review sessions do not execute !command credential config values");
   return process.env[config] || config;
 }
@@ -428,86 +399,11 @@ async function readVisibleFile(path: string): Promise<unknown | undefined> {
   return path.endsWith(".json") ? JSON.parse(text) : Bun.YAML.parse(text);
 }
 
-/** Reads only the credential rows; the provider database itself is never mounted. */
-function readCredentialRows(agentDir: string): ReviewCredentialRow[] {
-  const path = join(agentDir, "agent.db");
-  try {
-    const metadata = lstatSync(path);
-    if (metadata.isSymbolicLink() || !metadata.isFile())
-      throw new Error("Unsafe review sandbox provider content entry");
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
-    throw error;
-  }
-  let database: Database | undefined;
-  try {
-    database = new Database(path, { readonly: true });
-    const rows = database
-      .query<
-        {
-          id: number;
-          provider: string;
-          credential_type: string;
-          data: string;
-          disabled_cause: string | null;
-          identity_key: string | null;
-          revision: number;
-        },
-        []
-      >(
-        "SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials ORDER BY id ASC",
-      )
-      .all();
-    return rows.map((row) => ({
-      id: row.id,
-      provider: row.provider,
-      credentialType: row.credential_type,
-      data: row.data,
-      disabledCause: row.disabled_cause,
-      identityKey: row.identity_key,
-      revision: row.revision,
-    }));
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
-    throw error;
-  } finally {
-    database?.close();
-  }
-}
-
 function encodeSnapshot(snapshot: ReviewCredentialSnapshot): string {
   const encoded = JSON.stringify(snapshot);
   if (Buffer.byteLength(encoded) > MAX_CREDENTIAL_BYTES)
     throw new Error("Review provider credential snapshot exceeds its byte budget");
   return encoded;
-}
-
-function decodePatch(text: string): ReviewCredentialPatchRow[] {
-  const parsed: unknown = JSON.parse(text);
-  if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.rows) || parsed.rows.length > 1024)
-    throw new Error("Review credential patch is invalid");
-  return parsed.rows.map((entry) => {
-    if (
-      !isRecord(entry) ||
-      typeof entry.id !== "number" ||
-      !Number.isSafeInteger(entry.id) ||
-      entry.id <= 0 ||
-      typeof entry.originalData !== "string" ||
-      typeof entry.data !== "string" ||
-      typeof entry.credentialType !== "string" ||
-      (entry.disabledCause !== null && typeof entry.disabledCause !== "string") ||
-      (entry.identityKey !== null && typeof entry.identityKey !== "string")
-    )
-      throw new Error("Review credential patch is invalid");
-    return {
-      id: entry.id,
-      originalData: entry.originalData,
-      data: entry.data,
-      credentialType: entry.credentialType,
-      disabledCause: entry.disabledCause,
-      identityKey: entry.identityKey,
-    };
-  });
 }
 
 /**
@@ -551,7 +447,7 @@ export async function sweepStaleReviewProviderViews(
       try {
         const metadata = await lstat(path);
         if (now - metadata.mtimeMs < STALE_PROVIDER_VIEW_MS) continue;
-        await rm(path, { recursive: true, force: true });
+        await removeTreeBestEffort(path);
         removed += 1;
       } catch {
         // A view that cannot be inspected or removed is not worth failing startup.
@@ -602,78 +498,28 @@ export async function buildGjcReviewProviderView(
     // holds a raw credential, never performs a provider rotation, and never
     // writes credential material to a model-readable path. Concurrent reviews
     // also share the store refresh lease, so a rotating token cannot be
-    // replayed. The row-envelope transport below is only for direct callers
-    // that already resolved the startup authority themselves.
-    let startupAuth: StartupAuthConfigSnapshot;
-    let broker: StartupAuthConfigSnapshot["broker"];
-    let rows: readonly ReviewCredentialRow[];
-    if (options.acquireBroker !== undefined) {
-      const endpoint = await options.acquireBroker();
-      releaseBroker = endpoint.release;
-      startupAuth = endpoint.startupAuth;
-      broker = { url: endpoint.url, token: endpoint.token };
-      rows = [];
-    } else {
-      startupAuth = options.startupAuth;
-      broker = startupAuth.broker;
-      rows = broker === null ? readCredentialRows(agentDir) : [];
-    }
-    const credentials = encodeSnapshot({ version: 1, startupAuth, broker, rows });
+    // replayed.
+    const endpoint = await options.acquireBroker();
+    releaseBroker = endpoint.release;
+    const startupAuth = endpoint.startupAuth;
+    const broker = { url: endpoint.url, token: endpoint.token };
+    const credentials = encodeSnapshot({ version: 2, startupAuth, broker });
     return {
       directory,
       credentials,
-      async applyCredentialPatch(path: string): Promise<number> {
-        let text: string;
-        try {
-          text = await readFile(path, "utf8");
-        } catch (error) {
-          if (error instanceof Error && "code" in error && error.code === "ENOENT") return 0;
-          throw error;
-        }
-        const patch = decodePatch(text);
-        const captured = new Map(rows.map((row) => [row.id, row]));
-        const database = new Database(join(agentDir, "agent.db"));
-        try {
-          // Another worker legitimately holds the write lock while it refreshes
-          // or rotates credentials. Bun's zero default busy timeout fails in
-          // about a millisecond with `database is locked`, so wait it out.
-          database.exec("PRAGMA busy_timeout = 5000");
-          const update = database.query(
-            "UPDATE auth_credentials SET data = ?, credential_type = ?, disabled_cause = ?, identity_key = ?, revision = revision + 1, updated_at = strftime('%s','now') WHERE id = ? AND data = ?",
-          );
-          const apply = database.transaction((entries: readonly ReviewCredentialPatchRow[]) => {
-            let applied = 0;
-            for (const entry of entries) {
-              const original = captured.get(entry.id);
-              if (original === undefined || original.data !== entry.originalData) continue;
-              applied += update.run(
-                entry.data,
-                entry.credentialType,
-                entry.disabledCause,
-                entry.identityKey,
-                entry.id,
-                entry.originalData,
-              ).changes;
-            }
-            return applied;
-          });
-          return apply(patch);
-        } finally {
-          database.close();
-        }
-      },
       async cleanup(): Promise<void> {
         try {
-          await rm(directory, { recursive: true, force: true });
+          await removeTreeBestEffort(directory);
         } finally {
           const release = releaseBroker;
           releaseBroker = undefined;
-          await release?.();
+          // Teardown must not replace a finished review with a release error.
+          await release?.().catch(() => {});
         }
       },
     };
   } catch (error) {
-    await rm(directory, { recursive: true, force: true });
+    await removeTreeBestEffort(directory);
     const release = releaseBroker;
     releaseBroker = undefined;
     await release?.().catch(() => {});

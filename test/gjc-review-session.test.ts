@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -311,6 +311,72 @@ test("a broker-mode review child resolves startup auth from the host envelope, n
   });
 }, 30_000);
 
+test("an id: credential pin bound to the configured broker store identity stays authoritative", async () => {
+  await withCheckout(async (cwd) => {
+    const agentDir = join(dirname(cwd), "provider-state");
+    const now = Date.now();
+    const broker = Bun.serve({
+      port: 0,
+      fetch: () =>
+        Response.json({
+          generation: 1,
+          generatedAt: now,
+          serverNowMs: now,
+          refresher: { enabled: false, intervalMs: 60_000, skewMs: 5_000, nextSweepInMs: 60_000 },
+          credentials: [
+            {
+              id: 7,
+              provider: "openai",
+              credential: { type: "api_key", key: "BROKER-SNAPSHOT-KEY" },
+              identityKey: null,
+              revision: 1,
+              rotatesInMs: null,
+            },
+          ],
+        }),
+    });
+    try {
+      const url = `http://127.0.0.1:${broker.port}`;
+      // The SDK binds a numeric pin to the credential-store identity it actually
+      // uses. With an external auth broker that identity is `broker:<url>`, the
+      // value `gjc accounts pin` persists for the same authority. Parang's own
+      // host broker reports `local:<agent.db>` instead (next test).
+      await writeFile(
+        join(agentDir, "config.yml"),
+        [
+          "auth:",
+          "  broker:",
+          `    url: ${url}`,
+          "    token: BROKER-TOKEN-CANARY",
+          "  credentialPins:",
+          "    openai: id:7",
+          `  credentialPinStoreIdentity: broker:${url}`,
+          "modelProfile:",
+          "  default: review-low",
+          "",
+        ].join("\n"),
+      );
+      const preload = join(cwd, "startup-auth-fixture.ts");
+      await writeFile(preload, startupAuthProbePreload());
+      const result = await runGjcReviewSession(sessionInput(cwd, reviewProcessWithPreload(preload)));
+      expect(result.stdout).toBe('{"schemaVersion":1}');
+      const probe = JSON.parse(await readFile(join(cwd, "startup-auth-probe.json"), "utf8"));
+      expect(probe).toEqual({
+        fallbackResolved: false,
+        agentDir: expect.stringMatching(/\/\.review-provider-[^/]+$/),
+        store: `broker:${url}`,
+        pin: `broker:${url}`,
+        pinsMatch: true,
+        pins: { openai: "id:7" },
+        broker: url,
+        mutationOwner: "cli-root",
+      });
+    } finally {
+      broker.stop(true);
+    }
+  });
+}, 30_000);
+
 test("a local id: credential pin keeps the real provider store identity in the review child", async () => {
   await withCheckout(async (cwd) => {
     const agentDir = join(dirname(cwd), "provider-state");
@@ -426,7 +492,7 @@ test.each([
       await writeFile(
         preload,
         `import { mock } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 // Captured before the review process clears the host custody environment.
 const credentialPatchPath = process.env.PARANG_REVIEW_CREDENTIAL_PATCH;
@@ -440,17 +506,10 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       // row before this review reaches its abort.
       await options.authStorage.forceRefreshCredentialById(7);
     }
-    // B1: no credential material may land on a model-readable path. Retention
-    // writes are asynchronous, so observe the path for a bounded window.
-    const deadline = Date.now() + 2_500;
-    while (credentialPatchPath !== undefined && !existsSync(credentialPatchPath) && Date.now() < deadline)
-      await Bun.sleep(10);
+    // No credential material may land on a model-readable path. The review has
+    // no host-handoff file to write: every refresh stays in the host broker.
     writeFileSync(join(process.cwd(), "credential-patch-probe.json"), JSON.stringify({
-      declared: typeof credentialPatchPath === "string",
-      exists: credentialPatchPath !== undefined && existsSync(credentialPatchPath),
-      contents: credentialPatchPath !== undefined && existsSync(credentialPatchPath)
-        ? readFileSync(credentialPatchPath, "utf8").slice(0, 512)
-        : null,
+      declared: credentialPatchPath !== undefined,
     }));
     const session = {
       state: { messages: [] },
@@ -503,7 +562,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       );
       expect(outcome).toEqual({ kind: "rejected", error: "The operation was aborted." });
       expect(await readFile(join(cwd, "credential-patch-probe.json"), "utf8")).toBe(
-        JSON.stringify({ declared: true, exists: false, contents: null }),
+        JSON.stringify({ declared: false }),
       );
       const stored = new Database(join(agentDir, "agent.db"), { readonly: true });
       try {
@@ -679,7 +738,7 @@ test("assigns cross-version recovery evidence and risk-based challenges in the p
   expect(GJC_REVIEW_PROMPT).toContain("Passing tests alone do not rebut an uncovered material failure path");
 });
 
-test("a failed credential patch update is reported without discarding a completed review", async () => {
+test("teardown cannot discard a completed review through a mode-000 provider view", async () => {
   await withCheckout(async (cwd) => {
     const root = dirname(cwd);
     const diagnostic = createReviewDiagnosticStore({
@@ -691,30 +750,26 @@ test("a failed credential patch update is reported without discarding a complete
       baseSha: base,
       environment: {},
     });
-    const reports: string[] = [];
-    const originalError = console.error;
-    console.error = (entry: unknown) => {
-      reports.push(String(entry));
-    };
-    try {
-      const result = await runGjcReviewSession({
-        ...sessionInput(cwd, async (request) => {
-          await writeFile(request.env!.PARANG_REVIEW_CREDENTIAL_PATCH!, "not a credential patch");
-          const { sendReviewTerminalAnalysis } = await import("../src/runtime/review-terminal-handoff.js");
-          await sendReviewTerminalAnalysis(request.env!.PARANG_REVIEW_TERMINAL_SOCKET!, "retained analysis");
-          return { exitCode: 0, stdout: "retained analysis", stderr: "" };
-        }),
-        diagnostics: {
-          executionPath: diagnostic.executionPath,
-          retainTerminalAnalysis: () => {},
-          rejectTerminalResult: () => {},
-        },
-      });
-      expect(result).toEqual({ stdout: "retained analysis", stderr: "" });
-    } finally {
-      console.error = originalError;
-    }
-    expect(reports.join("\n")).toContain("review credential refresh was not applied");
+    let viewPath: string | undefined;
+    const result = await runGjcReviewSession({
+      ...sessionInput(cwd, async (request) => {
+        // A model-writable view can be left untraversable. Teardown repairs it
+        // best effort; it must never replace the acknowledged result.
+        viewPath = request.env!.GJC_CODING_AGENT_DIR!;
+        await chmod(viewPath, 0o000);
+        const { sendReviewTerminalAnalysis } = await import("../src/runtime/review-terminal-handoff.js");
+        await sendReviewTerminalAnalysis(request.env!.PARANG_REVIEW_TERMINAL_SOCKET!, "retained analysis");
+        return { exitCode: 0, stdout: "retained analysis", stderr: "" };
+      }),
+      diagnostics: {
+        executionPath: diagnostic.executionPath,
+        retainTerminalAnalysis: () => {},
+        rejectTerminalResult: () => {},
+      },
+    });
+    expect(result).toEqual({ stdout: "retained analysis", stderr: "" });
+    expect(viewPath).toBeDefined();
+    expect(await Bun.file(viewPath!).exists()).toBeFalse();
   });
 });
 
@@ -1313,131 +1368,5 @@ test.each([
     expect(launched).toBeFalse();
     expect(await readFile(path, "utf8")).toBe("untrusted checkout-owned content");
     expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBeFalse();
-  });
-});
-
-test("a credential-retention failure keeps a completed review and reports the lost refresh", async () => {
-  await withCheckout(async (cwd) => {
-    const agentDir = join(dirname(cwd), "provider-state");
-    const patchPath = join(dirname(cwd), "credential.patch.json");
-    const analysis = '{"schemaVersion":1,"verdict":"analysis"}';
-    const preload = join(cwd, "retention-fixture.ts");
-    await writeFile(
-      preload,
-      `import { mock } from "bun:test";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-// A real retention failure: the host patch path cannot be replaced by a file.
-mkdirSync(process.env.PARANG_REVIEW_CREDENTIAL_PATCH);
-mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, () => ({
-  SessionManager: { inMemory: (cwd) => ({ cwd }) },
-}));
-mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({
-  createAgentSession: async (options) => {
-    let listener;
-    const handlers = new Map();
-    let statuses = [];
-    const session = {
-      sessionId: "00000000-0000-4000-8000-000000000000",
-      state: { messages: [] },
-      subscribe: (fn) => { listener = fn; return () => { listener = undefined; }; },
-      getSubagentLifecycleStatuses: () => statuses,
-      activateModelProfileForControl: async (preset) => preset === "review-low",
-      prompt: async () => {
-        // A store mutation of an existing row schedules the host write-back.
-        options.authStorage.disableCredentialById(7, "revoked by provider");
-        const axes = ["A1", "A2", "A3", "A4", "A5"];
-        listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
-          agent: "critic", tasks: axes.map(id => ({ id, description: id, assignment: "Inspect admitted source", inheritContext: "none" })),
-          spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic required", independence: "None", expectedReceiptShape: "Findings", maxInlineTokens: 2000 },
-        } });
-        for (const [index, axis] of axes.entries()) {
-          const id = index + "-" + axis;
-          handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "started", index: 0 });
-          handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [] } }] } } });
-          handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "completed", index: 0 });
-        }
-        statuses = axes.map(() => "completed");
-        const final = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: ${JSON.stringify(analysis)} }] };
-        session.state.messages.push(final);
-        listener({ type: "message_end", message: final });
-      },
-      abort: async () => {},
-      dispose: async () => {},
-    };
-    return { session, eventBus: { on: (channel, fn) => { handlers.set(channel, fn); return () => handlers.delete(channel); } } };
-  },
-}));
-`,
-    );
-    const snapshot = {
-      version: 1,
-      startupAuth: {
-        broker: null,
-        credentialStoreIdentity: `local:${join(agentDir, "agent.db")}`,
-        credentialRankingMode: "balanced",
-        credentialPins: {},
-        credentialPreferences: {},
-      },
-      broker: null,
-      rows: [
-        {
-          id: 7,
-          provider: "openai",
-          credentialType: "api_key",
-          data: JSON.stringify({ key: "LOCAL-KEY" }),
-          disabledCause: null,
-          identityKey: null,
-          revision: 1,
-        },
-      ],
-    };
-    const result = await bunCommandRunner({
-      command: process.execPath,
-      args: [
-        "--preload",
-        preload,
-        fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
-        "review-low",
-      ],
-      cwd,
-      env: { GJC_CODING_AGENT_DIR: agentDir, PARANG_REVIEW_CREDENTIAL_PATCH: patchPath },
-      stdin: `PARANG-REVIEW-CREDENTIALS 1\n${JSON.stringify(snapshot)}\nreview prompt`,
-      timeoutMs: null,
-      truncateOutput: false,
-      maxStdoutBytes: 65_536,
-      maxStderrBytes: 65_536,
-    });
-    // A lost host-owned refresh is reported, but the terminal analysis is not.
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toBe(analysis);
-    expect(result.stderr.split("\n").filter((line) => line.length > 0)).toEqual([
-      'PARANG-REVIEW-NOTICE {"code":"credential-retention-failed"}',
-    ]);
-    expect(result.stderr).not.toContain("credential.patch.json");
-  });
-}, 30_000);
-
-test("the host records a reported retention failure without failing the review", async () => {
-  await withCheckout(async (cwd) => {
-    const reports: string[] = [];
-    const originalError = console.error;
-    console.error = (entry: unknown) => {
-      reports.push(String(entry));
-    };
-    try {
-      const result = await runGjcReviewSession(
-        sessionInput(cwd, async () => ({
-          exitCode: 0,
-          stdout: "retained analysis",
-          stderr: 'child prose\nPARANG-REVIEW-NOTICE {"code":"credential-retention-failed"}\n',
-        })),
-      );
-      expect(result.stdout).toBe("retained analysis");
-    } finally {
-      console.error = originalError;
-    }
-    expect(reports.join("\n")).toContain("review credential refresh was not retained");
-    expect(reports.join("\n")).not.toContain("child prose");
   });
 });

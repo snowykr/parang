@@ -1,21 +1,17 @@
 import { readFileSync } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseFrontmatter } from "@gajae-code/utils/frontmatter";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { PullRequestReview } from "../github-user/gh-gateway.js";
 import { assertHeadSha, type CommandRunner } from "../github-user/types.js";
-import { StructuredLogger } from "../observability/logger.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
-import {
-  REVIEW_CREDENTIAL_HEADER,
-  REVIEW_CREDENTIAL_RETENTION_FAILED,
-  REVIEW_PROCESS_NOTICE_PREFIX,
-} from "./gjc-review-provider-view.js";
+import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
 import { acquireReviewAuthBroker } from "./review-auth-broker.js";
 import { startReviewTerminalHandoff, type TerminalHandoffRejection } from "./review-terminal-handoff.js";
+import { removeTreeBestEffort } from "./tree-cleanup.js";
 
 export const GJC_REVIEW_PROMPT = readFileSync(new URL("./gjc-review-prompt.txt", import.meta.url), "utf8");
 export const GJC_REVIEW_CRITIC = readFileSync(new URL("./gjc-review-critic.txt", import.meta.url), "utf8");
@@ -117,25 +113,6 @@ function processEnvironment(source: Readonly<Record<string, string | undefined>>
   );
 }
 
-/** Reads only the fixed, code-only notice sentinel; child stderr prose stays opaque. */
-function reportedCredentialRetentionFailure(stderr: string): boolean {
-  for (const line of stderr.split("\n")) {
-    if (!line.startsWith(REVIEW_PROCESS_NOTICE_PREFIX)) continue;
-    try {
-      const notice: unknown = JSON.parse(line.slice(REVIEW_PROCESS_NOTICE_PREFIX.length));
-      if (
-        notice !== null &&
-        typeof notice === "object" &&
-        (notice as { code?: unknown }).code === REVIEW_CREDENTIAL_RETENTION_FAILED
-      )
-        return true;
-    } catch {
-      // A malformed or model-injected notice is not host evidence.
-    }
-  }
-  return false;
-}
-
 export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise<GjcReviewSessionResult> {
   assertHeadSha(input.headSha);
   assertHeadSha(input.baseSha);
@@ -176,8 +153,6 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
   const criticFile = await open(criticPath, "wx", 0o600);
   let handoff: Awaited<ReturnType<typeof startReviewTerminalHandoff>> | undefined;
   let providerView: Awaited<ReturnType<typeof buildGjcReviewSandbox>>["provider"] | undefined;
-  let credentialPatchPath: string | undefined;
-  let credentialPatchFailure: unknown;
   try {
     await criticFile.writeFile(GJC_REVIEW_CRITIC);
     if (input.diagnostics)
@@ -194,7 +169,6 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
       ...(input.diagnostics ? { executionPath: input.diagnostics.executionPath, terminalSocket: handoff!.path } : {}),
     });
     providerView = sandbox.provider;
-    credentialPatchPath = handoff === undefined ? undefined : join(handoff.directory, "credential.patch.json");
     const result = await input.runner({
       command: sandbox.command,
       // The supported SDK message API returns only final assistant text, never a shell transcript.
@@ -220,7 +194,6 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
           : {
               PARANG_REVIEW_DIAGNOSTIC_PATH: input.diagnostics.executionPath,
               PARANG_REVIEW_TERMINAL_SOCKET: handoff!.path,
-              ...(credentialPatchPath === undefined ? {} : { PARANG_REVIEW_CREDENTIAL_PATCH: credentialPatchPath }),
             }),
       },
       timeoutMs: null,
@@ -235,36 +208,16 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
         `GJC review session exited with code ${result.exitCode}: ${JSON.stringify({ stderrBytes: Buffer.byteLength(result.stderr), stderrDigest: sha256Hex(result.stderr) })}`,
       );
     }
-    if (reportedCredentialRetentionFailure(result.stderr))
-      new StructuredLogger().error("review credential refresh was not retained", {});
     handoff?.assertRetained();
     return { stdout: result.stdout, stderr: result.stderr };
   } finally {
-    // A provider-rotated credential is host-owned state. The child persists it
-    // as soon as it rotates, and the handoff directory that carries the patch
-    // is deleted below, so apply it whatever the session's exit status was. An
-    // existing patch only ever holds rows the child actually refreshed; a
-    // review that did not rotate leaves none.
-    if (credentialPatchPath !== undefined && providerView !== undefined) {
-      try {
-        await providerView.applyCredentialPatch(credentialPatchPath);
-      } catch (error) {
-        // Losing the refresh is worth reporting, but never worth discarding a
-        // completed review's analysis.
-        credentialPatchFailure = error;
-      }
-    }
-    try {
-      await handoff?.close();
-    } finally {
-      try {
-        await criticFile.close();
-        await unlink(criticPath);
-      } finally {
-        await providerView?.cleanup();
-      }
-    }
-    if (credentialPatchFailure !== undefined)
-      new StructuredLogger().error("review credential refresh was not applied", { error: credentialPatchFailure });
+    // Teardown is total and never converts a completed review into a failure:
+    // the retained analysis was already acknowledged over the handoff socket,
+    // and an abandoned view is removed by the stale sweep. The checkout is
+    // model-writable, so every scratch removal here is best effort.
+    await handoff?.close().catch(() => {});
+    await criticFile.close().catch(() => {});
+    await removeTreeBestEffort(criticPath);
+    await providerView?.cleanup();
   }
 }
