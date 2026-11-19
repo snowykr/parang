@@ -2,6 +2,9 @@ import { dlopen, FFIType } from "bun:ffi";
 
 const PR_SET_DUMPABLE = 4;
 
+/** One machine-readable stderr line for a host that could not remove /proc access. */
+export const DUMPABLE_HARDENING_FAILURE_NOTICE = 'PARANG-REVIEW-NOTICE {"code":"dumpable-hardening-failed"}';
+
 let applied: boolean | undefined;
 
 /**

@@ -745,3 +745,20 @@ test("mandatory critic gate remains active with diagnostics disabled", async () 
   expect(result.snapshot).toBeUndefined();
   expect(result.terminalResults).toEqual([]);
 });
+
+test("records the review process /proc hardening result and still parses earlier artifacts", () => {
+  const { observer } = fixture();
+  observer.setHardening(false);
+  const snapshot = observer.snapshot();
+  expect(snapshot.hardening).toBe("failed");
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).hardening).toBe("failed");
+  observer.setHardening(true);
+  expect(observer.snapshot().hardening).toBe("applied");
+  // A file written before the field existed stays readable; an unknown value does not.
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  delete legacy.hardening;
+  expect(parseReviewExecutionDiagnostics(legacy).hardening).toBeUndefined();
+  expect(() => parseReviewExecutionDiagnostics({ ...snapshot, hardening: "maybe" })).toThrow(
+    "Invalid review execution diagnostics",
+  );
+});

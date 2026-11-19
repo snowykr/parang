@@ -1,3 +1,6 @@
+// Loaded first: applies `PR_SET_DUMPABLE=0` before the pinned SDK graph loads
+// `<GJC_CODING_AGENT_DIR>/.env` into this process. Do not move below an import.
+import "./review-process-hardening.js";
 import { closeSync, ftruncateSync, openSync } from "node:fs";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "@gajae-code/ai/core";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
@@ -95,8 +98,10 @@ export async function createReviewCredentialState(encoded: string): Promise<Revi
 
 export async function runReviewProcess(preset: string, prompt: string, credentials?: string): Promise<void> {
   // Defense in depth for the credential-holding review process: a model-invoked
-  // tool is a same-uid descendant and must not read this process's memory.
-  disableProcessDumpable();
+  // tool is a same-uid descendant and must not read this process's memory. The
+  // module-scope call above already closed the window before the SDK loaded;
+  // this cached call keeps the guarantee if that import order is ever changed.
+  const hardened = disableProcessDumpable();
   if (credentials !== undefined) detachReviewStdin();
   const diagnosticPath = process.env.PARANG_REVIEW_DIAGNOSTIC_PATH;
   const terminalSocket = process.env.PARANG_REVIEW_TERMINAL_SOCKET;
@@ -108,6 +113,7 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
   const diagnostics = diagnosticPath
     ? new ReviewDiagnosticsObserver((snapshot) => writeReviewExecutionDiagnostics(diagnosticPath, snapshot))
     : undefined;
+  diagnostics?.setHardening(hardened);
   diagnostics?.stage("startup");
   let credentialState: ReviewCredentialState | undefined;
   const { session, eventBus } = await (async () => {

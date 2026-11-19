@@ -17,12 +17,12 @@ import { join } from "node:path";
 import { AuthStorage, startAuthBroker } from "@gajae-code/ai/core";
 import { resolveStartupAuthConfig } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { resolveReviewConfigValue, reviewConfigValueResolver } from "./gjc-review-provider-view.js";
-import { disableProcessDumpable } from "./process-hardening.js";
+import { DUMPABLE_HARDENING_FAILURE_NOTICE, disableProcessDumpable } from "./process-hardening.js";
 
 // This host process holds the real provider store. Other same-uid processes
 // (including a model-invoked shell in the review sandbox, which shares the host
 // PID namespace) must not read its /proc/<pid>/mem, root, fd or environ.
-if (!disableProcessDumpable()) process.stderr.write('PARANG-REVIEW-NOTICE {"code":"dumpable-hardening-failed"}\n');
+if (!disableProcessDumpable()) process.stderr.write(`${DUMPABLE_HARDENING_FAILURE_NOTICE}\n`);
 
 const agentDir = process.env.PARANG_REVIEW_AUTH_AGENT_DIR;
 if (!agentDir) throw new TypeError("Review auth broker requires its provider directory");

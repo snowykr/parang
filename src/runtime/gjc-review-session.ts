@@ -81,6 +81,7 @@ export const REVIEW_POLICY_SOURCE_FILES = [
   "./gjc-review-sandbox.ts",
   "./gjc-controller-worktree.ts",
   "./gjc-review-process.ts",
+  "./review-process-hardening.ts",
   "./process-hardening.ts",
   "./gjc-review-policy.ts",
   "./gjc-review-evidence.ts",
