@@ -2,7 +2,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ProviderAuthSchema, ProviderDiscoverySchema } from "@gajae-code/coding-agent/config/models-config-schema";
+import {
+  ModelsConfigSchema,
+  ProviderAuthSchema,
+  ProviderDiscoverySchema,
+} from "@gajae-code/coding-agent/config/models-config-schema";
 import { CREDENTIAL_RANKING_MODES } from "../src/runtime/credential-ranking-mode.js";
 import { REVIEW_MODELS_VIEW_FIELDS, REVIEW_SETTINGS_VIEW_FIELDS } from "../src/runtime/gjc-review-provider-view.js";
 
@@ -146,6 +150,49 @@ describe("credential ranking mode", () => {
   }, 30_000);
 });
 
+/** zod node definition for the pinned schema, independent of package internals. */
+function zodDef(node: unknown): Record<string, any> | undefined {
+  return (node as any)?._zod?.def ?? (node as any)?._def;
+}
+
+/** Strips optional/record/array wrappers so a path step can name an object key. */
+function unwrapZod(node: unknown): unknown {
+  let current = node;
+  for (;;) {
+    const def = zodDef(current);
+    if (def === undefined) return current;
+    if (["optional", "nullable", "default", "prefault", "catch", "readonly", "nonoptional"].includes(def.type)) {
+      current = def.innerType;
+      continue;
+    }
+    if (def.type === "record") {
+      current = def.valueType;
+      continue;
+    }
+    if (def.type === "array") {
+      current = def.element;
+      continue;
+    }
+    return current;
+  }
+}
+
+/** Object keys the pinned SDK schema declares at one path; `*` enters a record/array element. */
+function schemaKeys(path: readonly string[]): string[] {
+  let node: unknown = ModelsConfigSchema;
+  for (const step of path) {
+    node = unwrapZod(node);
+    if (step === "*") continue;
+    const def = zodDef(node);
+    if (def?.type !== "object") throw new Error(`The pinned SDK schema path ${path.join(".")} is not an object`);
+    node = def.shape[step];
+  }
+  node = unwrapZod(node);
+  const def = zodDef(node);
+  if (def?.type !== "object") throw new Error(`The pinned SDK schema path ${path.join(".")} has no object shape`);
+  return Object.keys(def.shape);
+}
+
 describe("models.yml allowlist", () => {
   let schemaSource = "";
 
@@ -242,6 +289,55 @@ describe("models.yml allowlist", () => {
       sameSet("Provider/model api", viewEnum(REVIEW_MODELS_VIEW_FIELDS, ["providers", "api"]), list);
     for (const list of apiLists)
       sameSet("Model api", viewEnum(REVIEW_MODELS_VIEW_FIELDS, ["providers", "models", "api"]), list);
+  });
+
+  test("every allowlisted models.yml key still exists in the pinned SDK schema", () => {
+    const contracts: Array<readonly [readonly string[], readonly string[]]> = [
+      [[], []],
+      [["providers"], ["providers", "*"]],
+      [
+        ["providers", "models"],
+        ["providers", "*", "models", "*"],
+      ],
+      [
+        ["providers", "modelOverrides"],
+        ["providers", "*", "modelOverrides", "*"],
+      ],
+      [
+        ["providers", "compat"],
+        ["providers", "*", "compat"],
+      ],
+      [
+        ["providers", "models", "compat"],
+        ["providers", "*", "models", "*", "compat"],
+      ],
+      [
+        ["providers", "models", "thinking"],
+        ["providers", "*", "models", "*", "thinking"],
+      ],
+      [
+        ["providers", "discovery"],
+        ["providers", "*", "discovery"],
+      ],
+      [
+        ["providers", "models", "cost"],
+        ["providers", "*", "models", "*", "cost"],
+      ],
+      [["modelBindings"], ["modelBindings"]],
+      [["profiles"], ["profiles", "*"]],
+      [["equivalence"], ["equivalence"]],
+    ];
+    for (const [viewPath, schemaPath] of contracts) {
+      const mounted = Object.keys(unwrapViewNode(REVIEW_MODELS_VIEW_FIELDS, viewPath).fields ?? {});
+      const declared = schemaKeys(schemaPath);
+      const unknown = mounted.filter((key) => !declared.includes(key));
+      // A renamed or removed SDK key must fail here: the view would silently
+      // drop a field the review needs instead of mounting it.
+      expect({ path: viewPath.join(".") || "<root>", unknown }).toEqual({
+        path: viewPath.join(".") || "<root>",
+        unknown: [],
+      });
+    }
   });
 
   test("the settings view mounts the same ranking modes the host accepts", () => {
