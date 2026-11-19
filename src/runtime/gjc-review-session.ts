@@ -75,6 +75,7 @@ export const GJC_REVIEW_PROMPT_DIGEST = sha256Hex(
 export const REVIEW_POLICY_SOURCE_FILES = [
   "./gjc-review-session.ts",
   "./gjc-review-provider-view.ts",
+  "./credential-ranking-mode.ts",
   "./review-auth-broker.ts",
   "./review-auth-broker-child.ts",
   "./gjc-review-sandbox.ts",

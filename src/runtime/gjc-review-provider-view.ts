@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { redactCredentialMaterial } from "../review/renderer.js";
+import { CREDENTIAL_RANKING_MODES } from "./credential-ranking-mode.js";
 import { removeTreeBestEffort } from "./tree-cleanup.js";
 
 /**
@@ -298,7 +299,8 @@ export const REVIEW_MODELS_VIEW_FIELDS: ReviewViewField = objectOf({
  * broker endpoints, credential pins, opaque extension state) stays host-side.
  */
 export const REVIEW_SETTINGS_VIEW_FIELDS: ReviewViewField = objectOf({
-  auth: objectOf({ credentialRankingMode: stringEnum("balanced", "earliest-reset") }),
+  // The accepted set is the pinned SDK's, never a second copy of it.
+  auth: objectOf({ credentialRankingMode: stringEnum(...CREDENTIAL_RANKING_MODES) }),
   modelProfile: objectOf({ default: STRING }),
   modelRoles: MODEL_ROLE_SELECTORS,
   theme: STRING,

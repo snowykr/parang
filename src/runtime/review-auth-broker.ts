@@ -1,6 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
+import { parseCredentialRankingMode } from "./credential-ranking-mode.js";
 import type { ReviewBrokerEndpoint } from "./gjc-review-provider-view.js";
 
 interface BrokerEntry {
@@ -21,6 +22,28 @@ const HANDSHAKE_TIMEOUT_MS = 30_000;
 /** Credential sources the broker child resolves exactly as this process would. */
 const CREDENTIAL_ENVIRONMENT = ["GJC_AUTH_BROKER_URL", "GJC_AUTH_BROKER_TOKEN", "GJC_CREDENTIAL_RANKING_MODE"];
 
+/**
+ * Non-secret networking and trust configuration that the pinned SDK's HTTP
+ * stack honours. A host behind a forward proxy or with a private CA publishes
+ * these so the credential authority can reach a token endpoint; without them
+ * every review fails at the first credential resolution. Both spellings of the
+ * proxy variables are forwarded because the stack (and its undici transport)
+ * read both. This set never carries a provider credential, an OAuth token or
+ * the broker's own bearer token, and the sandboxed review never receives it.
+ */
+export const BROKER_NETWORK_ENVIRONMENT = [
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "NO_PROXY",
+  "no_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+] as const;
+
+/** Exact environment of the broker child; total, so no host variable leaks in. */
 function brokerEnvironment(agentDir: string): Record<string, string> {
   // The pinned SDK resolves `<agentDir>/.env` through GJC_CODING_AGENT_DIR at
   // module load, exactly as a base GJC process does. The broker owns the real
@@ -31,7 +54,7 @@ function brokerEnvironment(agentDir: string): Record<string, string> {
     GJC_CODING_AGENT_DIR: agentDir,
     PARANG_REVIEW_AUTH_AGENT_DIR: agentDir,
   };
-  for (const name of CREDENTIAL_ENVIRONMENT) {
+  for (const name of [...CREDENTIAL_ENVIRONMENT, ...BROKER_NETWORK_ENVIRONMENT]) {
     const value = process.env[name];
     if (value !== undefined && value !== "") environment[name] = value;
   }
@@ -57,8 +80,6 @@ function deadline<T>(ms: number, onTimeout: T): { promise: Promise<T>; cancel():
   };
 }
 
-const RANKING_MODES = new Set(["balanced", "quality", "cost"]);
-
 function stringRecord(value: unknown): value is Record<string, string> {
   return (
     value !== null &&
@@ -79,8 +100,7 @@ function parseStartupAuth(value: unknown): StartupAuthConfigSnapshot {
         typeof (broker as { url?: unknown }).url !== "string" ||
         typeof (broker as { token?: unknown }).token !== "string")) ||
     typeof snapshot.credentialStoreIdentity !== "string" ||
-    typeof snapshot.credentialRankingMode !== "string" ||
-    !RANKING_MODES.has(snapshot.credentialRankingMode) ||
+    parseCredentialRankingMode(snapshot.credentialRankingMode) === undefined ||
     !stringRecord(snapshot.credentialPins) ||
     snapshot.credentialPreferences === null ||
     typeof snapshot.credentialPreferences !== "object" ||
@@ -161,6 +181,13 @@ async function start(agentDir: string): Promise<BrokerEntry> {
  * The startup-auth snapshot is resolved once when the authority starts, matching
  * the authority's own lifetime: pins and ranking changes apply from the next
  * authority, not mid-flight of a review already holding this one.
+ *
+ * The bearer token is per authority, not per worker process: it is minted when
+ * this authority starts, shared only by the reviews concurrently holding it for
+ * the same provider directory, and not accepted after the last release ends the
+ * child. The pinned broker API fixes its token set at start, so a token per
+ * review would need a separate authority (and a separate store refresh lease)
+ * per review; one shared authority is the deliberate trade.
  */
 export async function acquireReviewAuthBroker(agentDir: string): Promise<ReviewBrokerEndpoint> {
   const key = await realpath(agentDir);
