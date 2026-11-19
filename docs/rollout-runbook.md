@@ -110,7 +110,16 @@ provider store, refreshes credentials there, and the review receives only its
 loopback endpoint, a bearer token and the non-secret startup-auth snapshot over the
 review's private stdin channel; the review resolves credentials through that
 endpoint. Refreshed rows stay in the host store, so no credential material is
-written back into a sandbox path. The stdin memfd that carried the envelope is
+written back into a sandbox path. That bearer token is per credential authority,
+not process-wide: a worker mints one token (32 random bytes) when it starts the
+authority for a resolved provider directory, concurrent reviews against that same
+directory share it, and it stops being accepted when the last of those reviews
+releases the authority and the child exits (a child that does not exit within 5 s
+is killed). A later review starts a new authority with a new token, so a token
+copied out of one review's stdin envelope grants nothing after that review ends.
+The pinned broker API fixes its accepted token set when the broker starts, so a
+token per review would require a separate authority and therefore a separate
+store refresh lease per review; sharing one authority is deliberate. The stdin memfd that carried the envelope is
 truncated and closed before model tools can run, and the command supervisor
 drops its inherited copy immediately after spawning the review, so no ancestor
 (or its `/proc/<pid>/fd` entry) retains the envelope. A provider or model
@@ -130,7 +139,12 @@ delegates to an external GJC auth broker it is `broker:<url>`. A pin bound to
 any other identity is discarded fail-closed (`pinsMatch:false`), matching the
 identity `gjc accounts pin` writes for the same authority. The worker never
 rewrites one identity into the other, because that would retarget a numeric pin
-after the credential authority changed.
+after the credential authority changed. The two identities are therefore not
+interchangeable, and moving a deployment between local authority and an external
+broker — or changing the broker URL, including scheme, host, port or path —
+discards existing `id:` pins instead of carrying them to the new authority.
+Re-pin on the new authority with `gjc accounts pin`; a `broker:<url>` identity is
+the canonical origin without a trailing slash and without query or fragment.
 
 **`/proc` and PID-namespace boundary (deployment precondition).** The
 review keeps the host PID namespace and a host-mounted `/proc` on purpose: the
@@ -138,8 +152,15 @@ worker's cancellation, stall detection and drain use host-visible child PIDs.
 The worker, the review process and the auth broker therefore call
 `PR_SET_DUMPABLE=0` at startup. A same-UID process is then denied
 `/proc/<pid>/{mem,root,fd,environ}` even when `kernel.yama.ptrace_scope=0`,
-while `stat` and `cmdline` stay readable for supervision. A failure is recorded
-as `dumpable-hardening-failed` in the broker stderr or the worker service log.
+while `stat` and `cmdline` stay readable for supervision. The review child
+applies the call in the first module of its entry graph, before the pinned SDK's
+environment module loads `<GJC_CODING_AGENT_DIR>/.env` into `process.env`; the
+same loader still reads the same files, so credential resolution is unchanged
+and only the inspectable window closes. A failure is recorded
+as `dumpable-hardening-failed` in the broker stderr or the worker service log,
+and, when execution diagnostics are enabled, as
+`execution.hardening: "failed"` in the retained diagnostics (`applied`
+otherwise; artifacts written before the field existed omit it).
 This is not PID-namespace isolation: host PID entries remain listed and
 `/proc` stays host-mounted. If the dumpable call cannot be applied on a host,
 treat `kernel.yama.ptrace_scope>=1` as a required deployment setting; with
