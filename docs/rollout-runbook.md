@@ -118,6 +118,33 @@ drops its inherited copy immediately after spawning the review, so no ancestor
 because a custom provider then has no usable endpoint, the pinned SDK rejects
 the whole `models.yml` (`modelsStatus: "error"`) instead of running with a
 value that was not provably non-secret. That fail-closed outcome is intended.
+A credential stored as an environment-name value in the provider directory's
+`.env` is resolved by the host broker, which owns `<GJC_CODING_AGENT_DIR>`;
+the review process never receives that directory or the file.
+
+Numeric `auth.credentialPins` (`id:` selectors) apply only when the configured
+`auth.credentialPinStoreIdentity` equals the credential-store identity the
+review actually uses. For Parang's host broker that identity is
+`local:<GJC_CODING_AGENT_DIR>/agent.db`; when the provider configuration itself
+delegates to an external GJC auth broker it is `broker:<url>`. A pin bound to
+any other identity is discarded fail-closed (`pinsMatch:false`), matching the
+identity `gjc accounts pin` writes for the same authority. The worker never
+rewrites one identity into the other, because that would retarget a numeric pin
+after the credential authority changed.
+
+**`/proc` and PID-namespace boundary (deployment precondition).** The
+review keeps the host PID namespace and a host-mounted `/proc` on purpose: the
+worker's cancellation, stall detection and drain use host-visible child PIDs.
+The worker, the review process and the auth broker therefore call
+`PR_SET_DUMPABLE=0` at startup. A same-UID process is then denied
+`/proc/<pid>/{mem,root,fd,environ}` even when `kernel.yama.ptrace_scope=0`,
+while `stat` and `cmdline` stay readable for supervision. A failure is recorded
+as `dumpable-hardening-failed` in the broker stderr or the worker service log.
+This is not PID-namespace isolation: host PID entries remain listed and
+`/proc` stays host-mounted. If the dumpable call cannot be applied on a host,
+treat `kernel.yama.ptrace_scope>=1` as a required deployment setting; with
+`ptrace_scope=0` and no dumpable hardening, a sandboxed review could read the
+worker's or broker's `/proc/<pid>/root` or `/proc/<pid>/mem`.
 The worker itself never
 imports the pinned SDK: the SDK module graph installs process-wide exit handlers that
 would pre-empt the worker's own graceful shutdown. Unknown, opaque or
