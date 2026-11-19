@@ -19,7 +19,7 @@ import {
 } from "../github-user/gh-gateway.js";
 import type { CoherentPullRequestObservation } from "../github-user/gh-gateway-pr.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../github-user/pr-intent.js";
-import { PublicationFailure, reconcilePublishedVerdict } from "../github-user/publisher.js";
+import { type MutationTarget, PublicationFailure, reconcilePublishedVerdict } from "../github-user/publisher.js";
 import { classifyGhError, isTransientGhError, RateLimitGate, rateLimitDeadline } from "../github-user/rate-limit.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
@@ -38,7 +38,7 @@ import {
   publicationMarkerV2,
   type ReviewCompletion,
 } from "../storage/repository-types.js";
-import type { CiObservation } from "../workers/ci-gate.js";
+import { type CiObservation, processCiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
 import {
   controllerWorktreeMarker,
@@ -266,14 +266,6 @@ export function resolveReviewRequestAuthority(
   return { kind: "requested", requestEpoch, reason: "current_head_review_unmatched" };
 }
 
-export function reviewRequestEpochsConverge(
-  liveEpoch: string,
-  durableEpoch: string | undefined,
-  expectedEpoch: string | undefined,
-): boolean {
-  return expectedEpoch === undefined || (liveEpoch === expectedEpoch && durableEpoch === expectedEpoch);
-}
-
 function newestReviewOccurrence(reviews: readonly PullRequestReview[]): PullRequestReview | undefined {
   return [...reviews].sort((left, right) => {
     const byTime = Date.parse(right.submittedAt) - Date.parse(left.submittedAt);
@@ -473,81 +465,6 @@ async function createProductionRoleRuntime(
       headSha,
       authenticatedLogin,
     );
-  };
-  const durableRequestEpoch = (
-    repositoryId: string,
-    pullRequestNumber: number,
-    headSha: string,
-  ): string | undefined => {
-    const request = options.repositories
-      .listOpenReviewRequests(repositoryId)
-      .find(
-        (candidate) =>
-          candidate.pullRequestNumber === pullRequestNumber &&
-          candidate.headSha.toLowerCase() === headSha.toLowerCase(),
-      );
-    return request?.requestEpoch ?? request?.requestedAt;
-  };
-  const reviewRequestAuthorityIsCurrent = async (
-    readGateway: GhGateway,
-    repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
-    pullRequestNumber: number,
-    headSha: string,
-    expectedRequestEpoch?: string,
-    authenticatedLogin = viewer.login,
-  ): Promise<boolean> => {
-    const live = await freshReviewRequestAuthority(
-      readGateway,
-      repository,
-      pullRequestNumber,
-      headSha,
-      authenticatedLogin,
-    );
-    if (live.kind !== "requested") {
-      options.repositories.appendAudit(
-        repository.id,
-        "review.request.live_rejected",
-        `${pullRequestNumber}:${headSha}`,
-        {
-          reason: live.reason,
-          expectedRequestEpoch: expectedRequestEpoch ?? null,
-        },
-      );
-      return false;
-    }
-    const durableEpoch = durableRequestEpoch(repository.id, pullRequestNumber, headSha);
-    const current = reviewRequestEpochsConverge(live.requestEpoch, durableEpoch, expectedRequestEpoch);
-    // Every gate with a sealed epoch checks the same live + durable invariant
-    // locally; the final publication verifier is defense in depth, not a substitute.
-    if (!current) {
-      options.metrics?.reviewRequestAuthority("epoch_mismatch");
-      options.repositories.appendAudit(
-        repository.id,
-        "review.request.epoch_mismatch",
-        `${pullRequestNumber}:${headSha}`,
-        {
-          liveKind: live.kind,
-          liveRequestEpoch: live.requestEpoch,
-          durableRequestEpoch: durableEpoch ?? null,
-          expectedRequestEpoch: expectedRequestEpoch ?? null,
-        },
-      );
-      return false;
-    }
-    const completedRequestEpoch = expectedRequestEpoch ?? live.requestEpoch;
-    if (
-      options.repositories.hasEffectiveFormalReview(repository.id, pullRequestNumber, headSha, completedRequestEpoch)
-    ) {
-      options.metrics?.reviewRequestAuthority("current_head_review_effective");
-      options.repositories.appendAudit(
-        repository.id,
-        "review.request.live_rejected",
-        `${pullRequestNumber}:${headSha}`,
-        { reason: "current_head_review_effective", requestEpoch: completedRequestEpoch },
-      );
-      return false;
-    }
-    return true;
   };
   const discoverCompletedReviews = async (
     repository: RepositoryConfig,
@@ -869,11 +786,12 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     allowDraft = false,
+    readGateway = gateway,
   ): Promise<CiObservation | undefined> => {
     try {
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
-      const pr = await gateway.getPullRequest({
+      const pr = await readGateway.getPullRequest({
         owner: repository.owner,
         repo: repository.name,
         number: pullRequestNumber,
@@ -883,7 +801,7 @@ async function createProductionRoleRuntime(
       if (pr.state === "CLOSED" || pr.state === "MERGED")
         return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
-      const coherent = await observeCoherentPullRequest(gateway, repository, pullRequestNumber, headSha);
+      const coherent = await observeCoherentPullRequest(readGateway, repository, pullRequestNumber, headSha);
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
@@ -1021,13 +939,74 @@ async function createProductionRoleRuntime(
           startupGate,
         );
       const gateway: GhGateway = boundGateway(reviewAborter.signal);
-      const pr = await gateway.getPullRequest({
+      const reviewRef = {
         owner: repository.owner,
         repo: repository.name,
         number: job.pullRequestNumber,
-      });
+      };
+      const admitLatestHead = async (): Promise<void> => {
+        try {
+          const signal = reviewAborter.signal;
+          const authenticated = await gateway.verifyUser(credential.login);
+          if (viewer.id === undefined || authenticated.id !== viewer.id) return;
+          const current = await gateway.getPullRequest(reviewRef);
+          const headSha = current.headRefOid.toLowerCase();
+          const login = authenticated.login.toLowerCase();
+          if (
+            headSha === job.headSha.toLowerCase() ||
+            current.state !== "OPEN" ||
+            current.isDraft ||
+            !current.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login) ||
+            (current.authorLogin.toLowerCase() === login && repository.commentOnSelfReview === false)
+          )
+            return;
+          const observation = await refreshCi(
+            { ...repository, enabled: true },
+            job.pullRequestNumber,
+            headSha,
+            false,
+            gateway,
+          );
+          if (!observation || observation.status === "CANCELLED") return;
+          const request = await freshReviewRequestAuthority(gateway, repository, job.pullRequestNumber, headSha, login);
+          if (request.kind !== "requested") return;
+          const latest = await gateway.getPullRequest(reviewRef);
+          signal.throwIfAborted();
+          if (
+            latest.headRefOid.toLowerCase() !== headSha ||
+            latest.baseRefOid.toLowerCase() !== observation.baseSha?.toLowerCase() ||
+            latest.state !== "OPEN" ||
+            latest.isDraft ||
+            !latest.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login) ||
+            (latest.authorLogin.toLowerCase() === login && repository.commentOnSelfReview === false) ||
+            typeof latest.title !== "string" ||
+            typeof latest.body !== "string" ||
+            createDescriptionObservationV1({ title: latest.title, body: latest.body }).observedDescriptionDigest !==
+              observation.observedDescriptionDigest
+          )
+            return;
+          const enabled = options.repositories.getEnabledRepository(repository.id);
+          if (enabled?.reviewConfigId !== job.reviewConfigId || enabled?.policyDigest !== job.policyDigest) return;
+          options.repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: job.pullRequestNumber,
+            headSha,
+            requestedAt: request.requestEpoch,
+            source: "poll",
+          });
+          processCiObservation(options.repositories, { ...observation, reviewRequestAt: request.requestEpoch });
+        } catch (error) {
+          if (!reviewAborter.signal.aborted)
+            new StructuredLogger().error("unable to admit replacement review head", { error, jobId: job.id });
+        }
+      };
+      const pr = await gateway.getPullRequest(reviewRef);
       if (pr.state !== "OPEN")
         return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+      if (pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) {
+        await admitLatestHead();
+        return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
+      }
       const selfReview = pr.authorLogin.toLowerCase() === viewer.login.toLowerCase();
       if (selfReview && repository.commentOnSelfReview === false)
         return detailFailure(
@@ -1036,7 +1015,6 @@ async function createProductionRoleRuntime(
           "stale_request",
         );
       if (
-        pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() ||
         pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() ||
         pr.state !== "OPEN" ||
         (pr.isDraft && job.requestAuthority !== "manual")
@@ -1044,33 +1022,42 @@ async function createProductionRoleRuntime(
         return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
       if (
         job.requestAuthority !== "manual" &&
-        !(await reviewRequestAuthorityIsCurrent(
-          gateway,
-          repository,
+        options.repositories.hasEffectiveFormalReview(
+          repository.id,
           job.pullRequestNumber,
           job.headSha,
           job.requestEpoch,
-        ))
+        )
       )
         return detailFailure(
           "request_not_active",
-          "Review request is no longer active for this exact head.",
+          "This exact head already has an effective review for the admitted work.",
           "review_request_removed",
         );
-      const coherent = await observeCoherentPullRequest(gateway, repository, job.pullRequestNumber, job.headSha);
-      if (coherent.pullRequest.headRefOid.toLowerCase() !== job.headSha.toLowerCase())
+      let coherent: CoherentPullRequestObservation;
+      try {
+        coherent = await observeCoherentPullRequest(gateway, repository, job.pullRequestNumber, job.headSha);
+      } catch (error) {
+        if (
+          !(error instanceof CoherentPullRequestObservationError) ||
+          (error.kind !== "expected_head_mismatch" && error.kind !== "head_drift")
+        )
+          throw error;
+        await admitLatestHead();
         return detailFailure("head_changed", "Pull request head changed during admission.", "stale_head");
+      }
+      if (coherent.pullRequest.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) {
+        await admitLatestHead();
+        return detailFailure("head_changed", "Pull request head changed during admission.", "stale_head");
+      }
       if (coherent.pullRequest.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
         return detailFailure("base_changed", "Pull request base changed during admission.", "stale_base");
       if (coherent.pullRequest.state !== "OPEN" || (coherent.pullRequest.isDraft && job.requestAuthority !== "manual"))
         return detailFailure("request_not_active", "Pull request is no longer eligible for review.", "stale_request");
-      const commentReason =
-        coherent.pullRequest.authorLogin.toLowerCase() === viewer.login.toLowerCase()
-          ? "self_authored"
-          : coherent.pullRequest.requestedReviewers.some((login) => login.toLowerCase() === viewer.login.toLowerCase())
-            ? undefined
-            : "not_requested";
-      if (commentReason === "self_authored" && repository.commentOnSelfReview === false)
+      if (
+        coherent.pullRequest.authorLogin.toLowerCase() === viewer.login.toLowerCase() &&
+        repository.commentOnSelfReview === false
+      )
         return detailFailure(
           "self_review_unpublishable",
           "Self-review comments are disabled for this repository.",
@@ -1096,16 +1083,10 @@ async function createProductionRoleRuntime(
           "CI authorization is not satisfied for this exact head.",
           "stale_request",
         );
-      const reviewRef = {
-        owner: repository.owner,
-        repo: repository.name,
-        number: job.pullRequestNumber,
-      };
       if (
         !job.claimToken ||
         !job.evidenceEpoch ||
         !job.policyDigest ||
-        !job.requestEpoch ||
         !job.observedDescriptionDigest ||
         !job.projectionDigest ||
         !job.reviewConfigId
@@ -1133,7 +1114,7 @@ async function createProductionRoleRuntime(
         headSha: job.headSha,
         baseSha: job.baseSha,
         evidenceEpoch: job.evidenceEpoch,
-        requestEpoch: job.requestEpoch,
+        ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
         ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
         reviewConfigId: job.reviewConfigId,
         policyDigest: job.policyDigest,
@@ -1517,19 +1498,22 @@ async function createProductionRoleRuntime(
           const identity: PublicationIntentV2Identity = { ...identityBase, verdict };
           const publicationMarker = publicationMarkerV2(identity);
           let disposition: Extract<PublicationOutcome, { kind: "stale" }>["code"] | undefined;
+          let commentReason: "self_authored" | "not_requested" | undefined;
           // The preflight reads through the review's bound gateway: an in-flight
           // read is terminated and drained on deadline/shutdown/closed, and one
           // attempted afterwards never spawns a `gh` child.
-          const readPreflight = async (): Promise<boolean> => {
+          const readPreflight = async (
+            posting: boolean,
+          ): Promise<{ commentReason: typeof commentReason } | undefined> => {
             reviewAborter.signal.throwIfAborted();
             const authenticated = await gateway.verifyUser(credential.login);
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
             const liveRepository = options.repositories.getEnabledRepository(repository.id);
             const liveHost = githubHost(liveConfig.providers.github?.apiUrl) ?? "github.com";
-            const reject = (code: NonNullable<typeof disposition>): false => {
+            const reject = (code: NonNullable<typeof disposition>): undefined => {
               disposition = code;
-              return false;
+              return undefined;
             };
             if (viewer.id === undefined || authenticated.id !== viewer.id) return reject("request_not_active");
             if (
@@ -1577,30 +1561,14 @@ async function createProductionRoleRuntime(
               latest.description.projection.projectionDigest !== job.projectionDigest
             )
               return reject("description_changed");
-            const currentSelf = latest.pullRequest.authorLogin.toLowerCase() === authenticated.login.toLowerCase();
-            const currentReason = currentSelf
-              ? "self_authored"
-              : latest.pullRequest.requestedReviewers.some(
-                    (login) => login.toLowerCase() === authenticated.login.toLowerCase(),
-                  )
-                ? undefined
-                : "not_requested";
-            if (currentSelf && liveRepository.commentOnSelfReview === false) return reject("self_review_unpublishable");
-            if (
-              currentReason !== commentReason ||
-              latest.pullRequest.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase()
-            )
-              return reject("request_not_active");
             if (
               job.requestAuthority !== "manual" &&
-              !(await reviewRequestAuthorityIsCurrent(
-                gateway,
-                liveRepository,
+              options.repositories.hasEffectiveFormalReview(
+                repository.id,
                 job.pullRequestNumber,
                 job.headSha,
                 job.requestEpoch,
-                authenticated.login,
-              ))
+              )
             )
               return reject("request_not_active");
             const currentChecks = latest.checks.filter((check) => !isNeedsHuman(check));
@@ -1619,6 +1587,22 @@ async function createProductionRoleRuntime(
               return reject("ci_not_authorized");
             const finalConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
+            // No further asynchronous work before the fence: assignment and
+            // head come from the same, latest authenticated PR view.
+            const target = posting ? await gateway.getPullRequest(reviewRef) : latest.pullRequest;
+            if (target.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
+            if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
+            if (target.state !== "OPEN" || (target.isDraft && job.requestAuthority !== "manual"))
+              return reject("request_not_active");
+            if (
+              typeof target.title !== "string" ||
+              typeof target.body !== "string" ||
+              createDescriptionObservationV1({ title: target.title, body: target.body }).observedDescriptionDigest !==
+                job.observedDescriptionDigest
+            )
+              return reject("description_changed");
+            if (target.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase())
+              return reject("request_not_active");
             const finalRepository = options.repositories.getEnabledRepository(repository.id);
             if (
               !finalRepository ||
@@ -1629,10 +1613,20 @@ async function createProductionRoleRuntime(
               return reject("review_config_changed");
             if (finalRepository.policyDigest !== job.policyDigest || gjcReviewPolicyDigest() !== job.policyDigest)
               return reject("controller_policy_changed");
+            const login = authenticated.login.toLowerCase();
+            const currentSelf = target.authorLogin.toLowerCase() === login;
+            if (currentSelf && finalRepository.commentOnSelfReview === false)
+              return reject("self_review_unpublishable");
             reviewAborter.signal.throwIfAborted();
-            return true;
+            return {
+              commentReason: currentSelf
+                ? "self_authored"
+                : target.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login)
+                  ? undefined
+                  : "not_requested",
+            };
           };
-          const preflight = (): Promise<boolean> => untilAborted(reviewAborter.signal, () => readPreflight());
+          const preflight = (posting: boolean) => untilAborted(reviewAborter.signal, () => readPreflight(posting));
           const outcome = await publishReview(verdict, {
             repositories: options.repositories,
             gateway,
@@ -1656,11 +1650,15 @@ async function createProductionRoleRuntime(
             },
             jobId: job.id,
             jobClaimToken: job.claimToken,
-            allowCommentTarget: commentReason !== undefined,
-            isCurrent: preflight,
+            allowCommentTarget: true,
+            isCurrent: async () => (await preflight(false)) !== undefined,
             currentDisposition: async () => disposition,
-            verifyMutationTarget: async () => {
-              if (!(await preflight())) {
+            verifyMutationTarget: async (): Promise<MutationTarget> => {
+              const current = await preflight(true).catch((error: unknown) => {
+                if (error instanceof DOMException && error.name === "AbortError") throw error;
+                throw new PublicationFailure("preflight", "Unable to verify live publication state", { cause: error });
+              });
+              if (current === undefined) {
                 const reasons = {
                   head_changed: "head changed",
                   base_changed: "base changed",
@@ -1676,12 +1674,14 @@ async function createProductionRoleRuntime(
                 };
                 throw new PublicationFailure("preflight", reasons[disposition ?? "request_not_active"]);
               }
+              commentReason = current.commentReason;
               return commentReason === undefined ? "formal_review" : "pr_comment";
             },
             mutationAllowed: () =>
               !reviewAborter.signal.aborted && options.repositories.nativeTreeCustodyStatusV2().stranded === 0,
           });
           const outcomeCode = outcome.kind === "stale" ? (disposition ?? outcome.code) : outcome.code;
+          if (outcome.kind === "stale" && disposition === "head_changed") await admitLatestHead();
           const detail = {
             phase: "publication",
             code: outcomeCode,

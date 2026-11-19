@@ -617,13 +617,16 @@ then stop the control plane, retain the database and GJC state, and deploy a
 compatible build of both roles. Start the control plane first, then the worker.
 Parang's code-owned publisher is the sole external review writer; neither role merges pull requests.
 
-Before starting analysis, fresh authenticated PR metadata selects the publication mode.
+For otherwise eligible work, assignment changes on the analyzed head do not
+invalidate analysis. Immediately before fencing the POST, a fresh authenticated PR
+read verifies that the head still matches and selects the publication mode.
 A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
 review request to the authenticated viewer uses a GitHub `COMMENT` review.
-A requested, non-self PR uses `APPROVE`/`REQUEST_CHANGES`. Missing request data
-fails closed; historical request events and the manual admission flag do not
-determine publication mode. Both modes share the same strict analysis result contract
-and canonical host renderer. Model output never supplies publication commands, IDs,
+A requested, non-self PR uses `APPROVE`/`REQUEST_CHANGES`. A failed read is not
+proof of no request and prevents posting. Historical request events and the
+manual admission flag do not determine publication mode. Both modes share the
+same strict analysis result contract and canonical host renderer. Model output
+never supplies publication commands, IDs,
 markers or a final body. The host validates exact source citations, binds the accepted
 analysis digest to the active job claim, persists the immutable body/digest and one
 v2 marker, revalidates authorization, then fences the deterministic native review POST.

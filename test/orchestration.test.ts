@@ -362,9 +362,9 @@ test("only an exact-head formal review can settle queued work", () => {
       });
     }
     repositories.clearReviewRequest("repo-1", 7, "verified removal", headSha);
-    // Even an old writer restoring QUEUED cannot promote a removed assignment.
-    database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
-    expect(repositories.claimNextReviewJob()).toBeNull();
+    // A cleared request projection is visibility-only: already admitted work
+    // stays claimable until positive lifecycle evidence cancels it.
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
   } finally {
     database.close();
   }

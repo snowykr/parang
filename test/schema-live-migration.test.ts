@@ -962,7 +962,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
           claimToken: nativeReservation.claimToken,
           target: "formal_review",
         }),
-      ).toBeTrue();
+      ).toBeFalse(); // The same head still has an unresolved legacy publication.
       const first = repositories.listLegacyPublicationPublisherAttestationCandidatesV2()[0]!;
       repositories.attestLegacyPublicationPublisherV2({
         intentId: first.intentId,

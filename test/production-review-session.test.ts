@@ -1216,7 +1216,6 @@ for (const scenario of [
           "head_drift",
           "base_drift",
           "description_drift",
-          "mode_drift",
           "author_drift",
           "identity_drift",
           "configured_login_renamed",
@@ -1229,7 +1228,6 @@ for (const scenario of [
             head_drift: "head_changed",
             base_drift: "base_changed",
             description_drift: "description_changed",
-            mode_drift: "request_not_active",
             author_drift: "request_not_active",
             identity_drift: "request_not_active",
             configured_login_renamed: "publication_prepost_transient",
@@ -1256,8 +1254,10 @@ for (const scenario of [
           });
           expect(execution.detail).not.toHaveProperty("reviewId");
           expect(postedPayload).toMatchObject({ commit_id: headSha });
+          // A live mode change selects COMMENT for the same completed analysis;
+          // it does not discard the attempt.
           expect(postedPayload?.event).toBe(
-            scenario === "self" || scenario === "not_requested" ? "COMMENT" : "APPROVE",
+            scenario === "self" || scenario === "not_requested" || scenario === "mode_drift" ? "COMMENT" : "APPROVE",
           );
           expect(postedArgs[1]).toBe(
             scenario === "registered_only" ? "repos/Acme/Widget/pulls/7/reviews" : "repos/acme/widget/pulls/7/reviews",
@@ -2789,7 +2789,7 @@ for (const scenario of ["budget", "shutdown"] as const) {
   }, 15_000);
 }
 
-test("an abort inside the reviewer-authority reads binds every pre-POST read and terminates its supervised child", async () => {
+test("an abort inside admission CI binds every review read and terminates its supervised child", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-authority-abort-"));
   const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
   const database = new ParangDatabase(":memory:");
@@ -2797,8 +2797,7 @@ test("an abort inside the reviewer-authority reads binds every pre-POST read and
   try {
     const repositories = new Repositories(database);
     const queued = admitNativeJob(repositories, repository, "2026-09-03T00:00:00.000Z", false);
-    // Assignment authority is the only path that reads the review-request
-    // timeline and the review history before the publication POST.
+    // Assignment-driven analysis retains the independent CI admission guard.
     database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(queued.id);
     const job = repositories.claimNextReviewJob();
     if (job === null) throw new Error("assignment probe job was not claimed");
@@ -2810,7 +2809,7 @@ test("an abort inside the reviewer-authority reads binds every pre-POST read and
     const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
       if (request.command !== "gh") throw new Error(`unexpected command ${request.command}`);
       const args = request.args.join(" ");
-      currentIsStall = args.includes("/timeline?");
+      currentIsStall = args.includes("/check-runs");
       const stalled = currentIsStall;
       reads.push({ args, at: Date.now(), bound: request.signal !== undefined, stalled });
       if (stalled && abortedAt === undefined)
@@ -2860,7 +2859,7 @@ test("an abort inside the reviewer-authority reads binds every pre-POST read and
         remoteObservationIntervalMs: 60_000,
         createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
         runReviewSession: async () => {
-          throw new Error("review session must not start before the authority check settles");
+          throw new Error("review session must not start before the CI check settles");
         },
       },
     });
@@ -4834,14 +4833,35 @@ for (const running of [false, true]) {
         let assigned = scenario !== "manual";
         let worktrees = 0;
         let launches = 0;
+        let posts = 0;
+        const postEvents: string[] = [];
+        const livePullRequest = () => ({
+          ...pullRequest,
+          requestedReviewers: assigned ? ["reviewer"] : [],
+        });
         const gateway = nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
-          getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
+          getPullRequest: async () => livePullRequest(),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest: livePullRequest(),
+            checks,
+            description,
+          }),
           listReviewRequestedPullRequests: async () =>
             assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
-          getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+          getPullRequestReviewRequests: async () => (assigned ? [{ login: "reviewer", requestedAt }] : []),
           getPullRequestReviews: async () => [],
+          run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+            if (args.includes("POST")) {
+              posts += 1;
+              postEvents.push((JSON.parse(String(stdin)) as { event: string }).event);
+            }
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ submitted_at: new Date().toISOString() }),
+              stderr: "",
+            };
+          },
         } as unknown as GhGateway);
         const runtime = await createProductionReviewWorkerRuntime({
           config: { providers: { github: {} }, repositories: [configured] },
@@ -4900,18 +4920,22 @@ for (const running of [false, true]) {
             }),
           ).toBeTrue();
         }
-        const shouldLaunch = scenario !== "ordinary" && scenario !== "removed_request";
+        const shouldLaunch = scenario !== "ordinary";
         expect(worktrees).toBe(shouldLaunch ? 1 : 0);
         expect(launches).toBe(shouldLaunch ? 1 : 0);
         expect(execution).toMatchObject({
           completion: shouldLaunch
             ? { kind: "completed_publication", code: "publication_confirmed", retry: "none" }
-            : scenario === "removed_request"
-              ? { kind: "review_request_removed", code: "request_not_active", retry: "none" }
-              : running
-                ? { kind: "ci_running", code: "ci_running", retry: "defer" }
-                : { kind: "stale_request", code: "ci_not_authorized", retry: "none" },
+            : running
+              ? { kind: "ci_running", code: "ci_running", retry: "defer" }
+              : { kind: "stale_request", code: "ci_not_authorized", retry: "none" },
         });
+        // A withdrawn same-head assignment still publishes the completed
+        // analysis as a comment; an ordinary CI failure never launches.
+        expect(posts).toBe(shouldLaunch ? 1 : 0);
+        expect(postEvents).toEqual(
+          shouldLaunch ? [scenario === "manual" || scenario === "removed_request" ? "COMMENT" : "APPROVE"] : [],
+        );
       } finally {
         database.close();
       }
@@ -5052,12 +5076,9 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
   });
 }
 
-// The publication preflight's review-request decision must read through the
-// gateway bound to the review signal. Both of its reads (the timeline and the
-// submitted reviews) belong to the same decision, so a caller that holds the
-// exact-head list read open must not let the decision fall back to the session
-// gateway: that fallback outlives the abort and starts an unbound `gh` child.
-test("an abort inside the preflight review-request timeline read terminates its supervised child and starts no follow-on read", async () => {
+// Live assignment and head come from the PR read before the POST fence. It
+// must not fall back to the session gateway when the review is cancelled.
+test("an abort inside the final PR read terminates its supervised child and starts no follow-on read", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-timeline-abort-"));
   const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
   const database = new ParangDatabase(":memory:");
@@ -5084,29 +5105,20 @@ test("an abort inside the preflight review-request timeline read terminates its 
       readonly at: number;
       readonly bound: boolean;
       readonly stalled: boolean;
-      readonly preflight: boolean;
-      readonly kind: "timeline" | "reviews" | "other";
     }[] = [];
     const prView = heldReviewPullRequestJson();
-    const timelineAdmission = JSON.stringify([
-      [{ event: "review_requested", requested_reviewer: { login: "reviewer" }, created_at: requestEpoch }],
-    ]);
-    const listResponse = JSON.stringify([
-      { number: 7, head: { sha: headSha }, base: { sha: baseSha }, requested_reviewers: [{ login: "reviewer" }] },
-    ]);
     const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
       if (request.command !== "gh") throw new Error(`unexpected command: ${request.command}`);
-      const isTimeline = request.args.some((arg) => arg.includes("/issues/7/timeline"));
-      const isReviews = request.args.some((arg) => arg.includes("/pulls/7/reviews"));
-      // Only the publication preflight (after the session) holds the timeline.
-      const stalled = sessionStarted && isTimeline;
+      const isPrView = request.args[0] === "pr" && request.args[1] === "view";
+      const stalled =
+        isPrView &&
+        sessionStarted &&
+        database.sqlite.query("SELECT 1 FROM action_reservations WHERE state = 'RESERVED'").get() !== null;
       reads.push({
         args: request.args.join(" "),
         at: Date.now(),
         bound: request.signal !== undefined,
         stalled,
-        preflight: sessionStarted,
-        kind: isTimeline ? "timeline" : isReviews ? "reviews" : "other",
       });
       if (stalled)
         return {
@@ -5118,12 +5130,9 @@ test("an abort inside the preflight review-request timeline read terminates its 
       let response: string | undefined;
       if (request.args[0] === "api" && request.args[1] === "user")
         response = JSON.stringify({ login: "reviewer", id: 101 });
-      else if (request.args[0] === "pr" && request.args[1] === "view") response = prView;
+      else if (isPrView) response = prView;
       else if (request.args.some((arg) => arg.includes("/check-runs")))
         response = JSON.stringify({ total_count: 0, check_runs: [] });
-      else if (isTimeline) response = timelineAdmission;
-      else if (isReviews) response = "[]";
-      else if (request.args.some((arg) => arg.includes("/pulls?state=open"))) response = listResponse;
       if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
       return {
         ...request,
@@ -5153,7 +5162,7 @@ test("an abort inside the preflight review-request timeline read terminates its 
       },
     });
     const pending = runtime.executeReview(claimed!);
-    // The held timeline is the only read that writes a pid record, so its
+    // The held PR read is the only read that writes a pid record, so its
     // appearance proves the preflight decision is in flight on that read.
     const childDeadline = Date.now() + 10_000;
     while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
@@ -5173,18 +5182,15 @@ test("an abort inside the preflight review-request timeline read terminates its 
     // Let an orphan preflight that ignored the abort run to its natural exit so
     // its reads are observed rather than hidden by the test ending.
     await Bun.sleep(REVIEW_HELD_READ_MS);
-    const preflightDecisionReads = reads.filter(
-      (read) => read.preflight && (read.kind === "timeline" || read.kind === "reviews"),
-    );
     const followOnReads = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
     expect({
       stalledReads: reads.filter((read) => read.stalled).length,
-      preflightDecision: [...new Set(preflightDecisionReads.map((read) => `${read.kind}:${read.bound}`))].sort(),
+      boundStalledReads: reads.filter((read) => read.stalled && read.bound).length,
       terminated,
       followOnReads: followOnReads.map((read) => read.args),
     }).toEqual({
       stalledReads: 1,
-      preflightDecision: ["reviews:true", "timeline:true"],
+      boundStalledReads: 1,
       terminated: true,
       followOnReads: [],
     });
@@ -5272,3 +5278,450 @@ test("a 403 through the review-path gateway blocks the worker startup gate", asy
     database.close();
   }
 }, 15_000);
+
+// #73 head-first: the admitted head is the content identity; live assignment
+// only decides whether that same analysis is published formally or commented.
+interface HeadFirstAuthority {
+  headSha: string;
+  /** Live reviewer assignment at the exact head. */
+  requested: boolean;
+  /** Newest live review-request event for the exact head. */
+  requestedAt: string;
+  /** Makes the authenticated live exact-head read fail closed during publication. */
+  failLiveAuthority?: boolean;
+  afterCoherentRead?: () => void;
+}
+
+interface HeadFirstPost {
+  readonly event: string;
+  readonly commit_id: string;
+  readonly body: string;
+}
+
+async function headFirstReviewHarness(
+  repositories: Repositories,
+  authority: HeadFirstAuthority,
+  onSession: (session: {
+    readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
+  }) => void | Promise<void> = () => {},
+): Promise<{
+  readonly runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
+  readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
+  readonly posts: readonly HeadFirstPost[];
+  readonly launches: () => number;
+}> {
+  const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+  const posts: HeadFirstPost[] = [];
+  let launches = 0;
+  let publicationPreflight = false;
+  const livePullRequest = () => ({
+    ...pullRequest,
+    headRefOid: authority.headSha,
+    requestedReviewers: authority.requested ? ["reviewer"] : [],
+  });
+  const gateway = nativeGateway({
+    verifyUser: async () => {
+      if (authority.failLiveAuthority === true) publicationPreflight = true;
+      return { login: "reviewer" };
+    },
+    getPullRequest: async () => {
+      // The final publication preflight is bound to the live exact-head read,
+      // not to the admission-time snapshot or the historical request timeline.
+      if (authority.failLiveAuthority === true && publicationPreflight)
+        throw new Error("live pull request authority is unavailable");
+      return livePullRequest();
+    },
+    getCoherentPullRequestObservation: async () => {
+      const observation = { pullRequest: livePullRequest(), checks: [], description };
+      authority.afterCoherentRead?.();
+      return observation;
+    },
+    listReviewRequestedPullRequests: async () =>
+      authority.requested
+        ? [
+            {
+              number: pullRequest.number,
+              headSha: authority.headSha,
+              baseSha,
+              requestedReviewers: ["reviewer"],
+            },
+          ]
+        : [],
+    getPullRequestReviewRequests: async () =>
+      authority.requested ? [{ login: "reviewer", requestedAt: authority.requestedAt }] : [],
+    getPullRequestReviews: async () => [],
+    run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+      if (!args.includes("POST")) throw new Error(`unexpected gateway invocation: ${args.join(" ")}`);
+      posts.push(JSON.parse(String(stdin)) as HeadFirstPost);
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ submitted_at: "2026-09-03T00:30:00.000Z" }),
+        stderr: "",
+      };
+    },
+  } as unknown as GhGateway);
+  const control = await createProductionControlRuntime({
+    config: { providers: { github: {} }, repositories: [repository] },
+    repositories,
+    environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+    seams: { gateway },
+  });
+  const runtime = await createProductionReviewWorkerRuntime({
+    config: { providers: { github: {} }, repositories: [repository] },
+    repositories,
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "github-token",
+      PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+      PARANG_GJC_AGENT_DIR: "/gjc-agent",
+    },
+    seams: {
+      gateway,
+      createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-head-first", cleanup: async () => {} }),
+      runReviewSession: async () => {
+        launches += 1;
+        await onSession({ control });
+        return { stdout: analysisOutput(), stderr: "" };
+      },
+    },
+  });
+  return { runtime, control, posts, launches: () => launches };
+}
+
+async function admitHeadFirstAssignedJob(
+  repositories: Repositories,
+  control: Awaited<ReturnType<typeof createProductionControlRuntime>>,
+  sealedEpoch: string,
+): Promise<ReviewJob> {
+  repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestedAt: sealedEpoch,
+  });
+  const observation = await control.refreshCi(repository, 7, headSha);
+  expect(observation).toMatchObject({ headSha });
+  const admitted = processCiObservation(repositories, observation!);
+  if (admitted.job === null) throw new Error("assigned exact head did not admit");
+  expect(admitted.job).toMatchObject({
+    headSha,
+    state: "QUEUED",
+    requestAuthority: "assignment",
+    requestEpoch: sealedEpoch,
+  });
+  return admitted.job;
+}
+
+test("#73 head-first: a manual attempt admitted without a request publishes the same analysis formally once the reviewer is assigned", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const assignedEpoch = "2026-09-03T00:05:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: false, requestedAt: sealedEpoch };
+    const job = admitNativeJob(repositories, repository, sealedEpoch, false);
+    const harness = await headFirstReviewHarness(repositories, authority, () => {
+      // The reviewer request appears while the analysis is still running.
+      authority.requested = true;
+      authority.requestedAt = assignedEpoch;
+    });
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    expect(harness.posts[0]!.body).toContain(headSha);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+      { publication_target: "formal_review" },
+    ]);
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: a newer same-head re-request retains the admitted attempt and publishes one formal review", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = "2026-09-03T00:05:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority, async ({ control }) => {
+      // A `/re-review` re-adds the request at the identical head mid-run, and
+      // the control loop repeatedly observes the same eligible head.
+      authority.requestedAt = liveEpoch;
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: liveEpoch,
+      });
+      const observation = await control.refreshCi(repository, 7, headSha);
+      expect(observation).toMatchObject({ headSha });
+      processCiObservation(repositories, observation!);
+      processCiObservation(repositories, observation!);
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    // The original running attempt keeps its admitted epoch; the newer durable
+    // and live request epoch authorizes publication but cannot replace the work.
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ request_epoch: liveEpoch });
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?")
+        .get(headSha),
+    ).toEqual({ count: 1 });
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: an unassigned manual head publishes exactly one COMMENT with the same analysis", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: false, requestedAt: sealedEpoch };
+    const job = admitNativeJob(repositories, repository, sealedEpoch, false);
+    const harness = await headFirstReviewHarness(repositories, authority);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "COMMENT", commit_id: headSha });
+    expect(harness.posts[0]!.body).toContain("No blocking findings.");
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+      { publication_target: "pr_comment" },
+    ]);
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: an unchanged assigned head stays formal without replacing the admitted attempt", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ request_epoch: sealedEpoch });
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?")
+        .get(headSha),
+    ).toEqual({ count: 1 });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "eligible",
+  "unassigned",
+] as const)("#73 head-first: a head that changes at the final PR read sends no old POST (%s replacement)", async (replacement) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const advancedEpoch = "2026-09-03T00:05:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority, () => {
+      let preflights = 0;
+      authority.afterCoherentRead = () => {
+        if (++preflights !== 2) return;
+        // Reserve-preflight and the final coherent CI read both saw the old
+        // head. Only the last PR read before fencing can detect this change.
+        delete authority.afterCoherentRead;
+        authority.headSha = advancedHead;
+        authority.requested = replacement === "eligible";
+        authority.requestedAt = advancedEpoch;
+      };
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+
+    // The completed analysis belongs to the old head and must not be posted there.
+    expect(harness.posts).toHaveLength(0);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "CANCELLED",
+      completion_code: "head_changed",
+    });
+
+    const first = repositories.listActiveReviewJobs(repository.id);
+    if (replacement === "unassigned") {
+      expect(first).toEqual([]);
+      expect(await harness.control.discoverOpenPullRequests!(repository)).toEqual([]);
+      return;
+    }
+    expect(first).toEqual([expect.objectContaining({ headSha: advancedHead, state: "QUEUED" })]);
+    // The control loop sees the same advanced head and assignment again.
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: advancedHead,
+      source: "poll",
+      requestedAt: advancedEpoch,
+    });
+    const observation = await harness.control.refreshCi(repository, 7, advancedHead);
+    expect(observation).toMatchObject({ headSha: advancedHead });
+    const repeated = processCiObservation(repositories, observation!);
+    expect(repeated.job?.id).toBe(first[0]!.id);
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?")
+        .get(advancedHead),
+    ).toEqual({ count: 1 });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: first[0]!.id,
+      headSha: advancedHead,
+      state: "RUNNING",
+      requestAuthority: "assignment",
+      requestEpoch: advancedEpoch,
+    });
+    expect(harness.posts).toHaveLength(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: typed coherent admission drift queues the latest head without analyzing the stale one", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advancedHead;
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(harness.launches()).toBe(0);
+    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([
+      expect.objectContaining({ headSha: advancedHead, state: "QUEUED" }),
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: a failed live exact-head lookup keeps publication closed with no POST or intent", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority, () => {
+      authority.failLiveAuthority = true;
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+
+    expect(harness.posts).toHaveLength(0);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 0,
+    });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "QUEUED",
+      completion_code: "publication_prepost_transient",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: a cleared same-head assignment publishes exactly one COMMENT with the same analysis", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority, () => {
+      authority.requested = false;
+      repositories.clearReviewRequest(repository.id, 7, "reviewer removed", headSha);
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    // The analysis is unchanged, but live authority is no longer formal.
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "COMMENT", commit_id: headSha });
+    expect(harness.posts[0]!.body).toContain("No blocking findings.");
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+      { publication_target: "pr_comment" },
+    ]);
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+  } finally {
+    database.close();
+  }
+});

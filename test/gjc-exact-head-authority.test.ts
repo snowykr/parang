@@ -3,11 +3,7 @@ import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import {
-  createProductionReviewWorkerRuntime,
-  resolveReviewRequestAuthority,
-  reviewRequestEpochsConverge,
-} from "../src/runtime/production.js";
+import { createProductionReviewWorkerRuntime, resolveReviewRequestAuthority } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -113,14 +109,6 @@ test("R1 submitted after R2 cannot consume the exact same-head R2 request", () =
   ).toEqual({ kind: "requested", requestEpoch: requestR2, reason: "current_head_review_unmatched" });
 });
 
-test("sealed epoch convergence rejects live-ahead, durable-ahead, and missing durable authority", () => {
-  expect(reviewRequestEpochsConverge("T1", "T1", "T1")).toBeTrue();
-  expect(reviewRequestEpochsConverge("T3", "T1", "T1")).toBeFalse();
-  expect(reviewRequestEpochsConverge("T1", "T3", "T1")).toBeFalse();
-  expect(reviewRequestEpochsConverge("T1", undefined, "T1")).toBeFalse();
-  expect(reviewRequestEpochsConverge("T3", undefined, undefined)).toBeTrue();
-});
-
 test("epoch mismatch telemetry uses a bounded outcome", () => {
   const registry = new PrometheusMetrics();
   new ControlPlaneMetrics(registry).reviewRequestAuthority("epoch_mismatch");
@@ -145,7 +133,7 @@ test("GitHub authority history fails closed above its supported bound", async ()
   );
 });
 
-test("review admission rejects durable epoch divergence before creating a worktree", async () => {
+test("review admission preserves description and effective-review guards despite epoch divergence", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -298,9 +286,6 @@ test("review admission rejects durable epoch divergence before creating a worktr
     const legacyResult = await runtime.executeReview(legacy);
     expect(legacyResult.completion?.code).not.toBe("request_not_active");
     expect(legacyResult).toMatchObject({ completion: { code: "description_changed" } });
-    expect(await runtime.executeReview(claimed!)).toMatchObject({
-      completion: { code: "request_not_active", phase: "controller" },
-    });
     const r1SubmittedAt = new Date(Date.parse(durableEpoch) + 1_000).toISOString();
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
@@ -313,6 +298,10 @@ test("review admission rejects durable epoch divergence before creating a worktr
     });
     expect(repositories.hasEffectiveFormalReview(repository.id, 7, head, staleEpoch)).toBeTrue();
     expect(repositories.hasEffectiveFormalReview(repository.id, 7, head, durableEpoch)).toBeFalse();
+    expect(await runtime.executeReview(claimed!)).toMatchObject({
+      completion: { code: "request_not_active", phase: "controller" },
+    });
+    repositories.cancelReviewJobById(claimed!.id, "request_not_active");
     const r2Queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
       baseSha,
       reviewConfigId: repository.reviewConfigId,
