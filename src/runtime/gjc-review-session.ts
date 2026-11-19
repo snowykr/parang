@@ -66,31 +66,45 @@ export interface GjcReviewSessionResult {
 export const GJC_REVIEW_PROMPT_DIGEST = sha256Hex(
   canonicalizeJson({ critic: GJC_REVIEW_CRITIC, analysis: GJC_REVIEW_PROMPT, protocol: GJC_REVIEW_PROTOCOL }),
 );
+/**
+ * Every source file that implements the review security boundary. The policy
+ * identity digests exactly this set, so a change to any of them produces a new
+ * identity instead of a stale one; `test/gjc-review-session.test.ts` fails when
+ * a new `src/runtime` module is not listed here.
+ */
+export const REVIEW_POLICY_SOURCE_FILES = [
+  "./gjc-review-session.ts",
+  "./gjc-review-provider-view.ts",
+  "./review-auth-broker.ts",
+  "./review-auth-broker-child.ts",
+  "./gjc-review-sandbox.ts",
+  "./gjc-controller-worktree.ts",
+  "./gjc-review-process.ts",
+  "./process-hardening.ts",
+  "./gjc-review-policy.ts",
+  "./gjc-review-evidence.ts",
+  "./gjc-review-diagnostics.ts",
+  "./review-diagnostic-store.ts",
+  "./review-terminal-handoff.ts",
+  "./command-supervisor.ts",
+  "./native-child-process.ts",
+  "./tree-cleanup.ts",
+  "./git-evidence-process.ts",
+  "./process-wait.ts",
+  "./process-wait-worker.ts",
+  "./production-command.ts",
+  "./production.ts",
+  "../review/analysis.ts",
+  "../review/renderer.ts",
+  "../github-user/publisher.ts",
+  "../workers/publication.ts",
+  "../storage/repository-stores.ts",
+] as const;
+
 const hostSourceDigest = sha256Hex(
   canonicalizeJson(
     Object.fromEntries(
-      [
-        "./gjc-review-session.ts",
-        "./gjc-review-provider-view.ts",
-        "./review-auth-broker.ts",
-        "./review-auth-broker-child.ts",
-        "./gjc-review-sandbox.ts",
-        "./gjc-controller-worktree.ts",
-        "./gjc-review-process.ts",
-        "./gjc-review-evidence.ts",
-        "./gjc-review-diagnostics.ts",
-        "./review-diagnostic-store.ts",
-        "./review-terminal-handoff.ts",
-        "./git-evidence-process.ts",
-        "./process-wait.ts",
-        "./process-wait-worker.ts",
-        "./production.ts",
-        "../review/analysis.ts",
-        "../review/renderer.ts",
-        "../github-user/publisher.ts",
-        "../workers/publication.ts",
-        "../storage/repository-stores.ts",
-      ].map((path) => [path, sha256Hex(readFileSync(new URL(path, import.meta.url), "utf8"))]),
+      REVIEW_POLICY_SOURCE_FILES.map((path) => [path, sha256Hex(readFileSync(new URL(path, import.meta.url), "utf8"))]),
     ),
   ),
 );
