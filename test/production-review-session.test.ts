@@ -5298,6 +5298,8 @@ interface HeadFirstAuthority {
   reviews?: PullRequestReview[];
   /** Runs when GitHub accepts a review POST, e.g. to consume the review request. */
   onPost?: (post: HeadFirstPost) => void;
+  /** Live pull request state; open unless a test closes it. */
+  state?: "OPEN" | "CLOSED";
   /** Exact-head checks GitHub reports; none leaves CI unproven (PENDING). */
   checks?: readonly { name: string; state: string; bucket: string; link: null; running: boolean }[];
 }
@@ -5328,6 +5330,7 @@ async function headFirstReviewHarness(
     body: authority.body ?? pullRequest.body,
     headRefOid: authority.headSha,
     requestedReviewers: authority.requested ? ["reviewer"] : [],
+    state: authority.state ?? pullRequest.state,
   });
   const gateway = nativeGateway({
     verifyUser: async () => {
@@ -5982,6 +5985,131 @@ test.each([
           .query("SELECT state, request_authority, request_epoch FROM review_jobs WHERE id = ?")
           .get(manual!.id),
       ).toEqual({ state: "FAILED", request_authority: "manual", request_epoch: manualEpoch });
+  } finally {
+    database.close();
+  }
+});
+
+// #73 head-first, acceptance criterion 3: an admitted exact-head attempt is
+// not discarded because its request changed during the run. A worker restart
+// in that window must replay the attempt, not strand it; the replayed run
+// still fails closed when the pull request itself is gone.
+test.each([
+  { change: "withdrawn during the run", posts: ["COMMENT"], target: "pr_comment" },
+  { change: "re-added at a newer epoch during the run", posts: ["APPROVE"], target: "formal_review" },
+  { change: "cleared by the pull request closing", posts: [], target: undefined },
+] as const)("#73 head-first: a worker restart after the request was $change publishes $posts.length review(s)", async ({
+  change,
+  posts,
+  target,
+}) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = "2026-09-03T00:05:00.000Z";
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: sealedEpoch,
+      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+    };
+    let stopWorker: (() => Promise<void>) | undefined;
+    const harness = await headFirstReviewHarness(repositories, authority, async () => {
+      if (stopWorker === undefined) return;
+      const stop = stopWorker;
+      stopWorker = undefined;
+      if (change === "withdrawn during the run") {
+        authority.requested = false;
+        repositories.clearReviewRequest(repository.id, 7, "Review request is no longer active", headSha);
+      } else if (change === "re-added at a newer epoch during the run") {
+        authority.requestedAt = liveEpoch;
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestedAt: liveEpoch,
+        });
+      }
+      // A worker deploy lands while the analysis is still running.
+      await stop();
+    });
+    stopWorker = harness.runtime.stopReviewRuntime;
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    const interrupted = database.sqlite
+      .query<{ state: string; completion_code: string | null; finished_at: string }, [string]>(
+        "SELECT state, completion_code, finished_at FROM review_jobs WHERE id = ?",
+      )
+      .get(job.id)!;
+    const run = database.sqlite
+      .query<{ outcome_code: string | null; detail_json: string }, [string]>(
+        "SELECT outcome_code, detail_json FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
+      )
+      .get(job.id)!;
+    expect({
+      state: interrupted.state,
+      completionCode: interrupted.completion_code,
+      outcomeCode: run.outcome_code,
+      reason: (JSON.parse(run.detail_json) as { reason?: string }).reason,
+      posts: harness.posts.length,
+    }).toEqual({
+      state: "CANCELLED",
+      completionCode: "claim_cancelled",
+      outcomeCode: "claim_cancelled",
+      reason: "review worker shutdown",
+      posts: 0,
+    });
+
+    if (change === "withdrawn during the run") {
+      // Nothing else brings the attempt back: re-observed passed CI cannot
+      // re-admit a head whose projection is cleared and whose work is not live.
+      const observation = await harness.control.refreshCi(repository, 7, headSha);
+      expect(observation).toMatchObject({ headSha, status: "PASSED" });
+      await createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest())(observation!);
+      expect(repositories.getActiveReviewJobForHead(repository.id, 7, headSha)).toBeUndefined();
+      expect(repositories.claimNextReviewJob()).toBeNull();
+    }
+    if (change === "cleared by the pull request closing") {
+      // Closure handling only cancels live work, so it leaves the already
+      // interrupted attempt and clears the projection.
+      authority.state = "CLOSED";
+      authority.requested = false;
+      repositories.clearReviewRequest(repository.id, 7, "Pull request is closed");
+    }
+
+    // The restarted worker replays proven shutdowns once completed-review
+    // discovery has run after the interruption.
+    repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+    database.sqlite
+      .query(
+        "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
+      )
+      .run(new Date(Date.parse(interrupted.finished_at) + 1).toISOString(), repository.id);
+    const replayed = repositories.requeueWorkerShutdownReviews();
+    // A closed pull request may or may not be replayed; it must never publish.
+    if (posts.length > 0) expect(replayed).toBe(1);
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBe(replayed === 1);
+
+    expect(harness.launches()).toBe(posts.length === 0 ? 1 : 2);
+    expect(harness.posts.map((post) => ({ event: post.event, commit_id: post.commit_id }))).toEqual(
+      posts.map((event) => ({ event, commit_id: headSha })),
+    );
+    expect(
+      database.sqlite
+        .query("SELECT state, completion_code, request_epoch FROM review_jobs WHERE head_sha = ?")
+        .all(headSha),
+    ).toMatchObject([
+      posts.length === 0
+        ? { state: "CANCELLED", request_epoch: sealedEpoch }
+        : { state: "COMPLETED", completion_code: "completed_publication", request_epoch: sealedEpoch },
+    ]);
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual(
+      target === undefined ? [] : [{ publication_target: target }],
+    );
+    expect(repositories.requeueWorkerShutdownReviews()).toBe(0);
   } finally {
     database.close();
   }

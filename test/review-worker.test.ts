@@ -1625,8 +1625,7 @@ test("worker shutdown replays the same active request automatically as attempt t
 
 test.each([
   "missing request",
-  "cleared request",
-  "new request epoch",
+  "request moved to another head",
   "changed head",
   "running CI",
   "failed CI",
@@ -1664,11 +1663,14 @@ test.each([
       case "missing request":
         f.controlDb.sqlite.query("DELETE FROM review_requests").run();
         break;
-      case "cleared request":
-        f.controlDb.sqlite.query("UPDATE review_requests SET cleared_at = '2026-09-02T00:00:00.000Z'").run();
-        break;
-      case "new request epoch":
-        f.controlDb.sqlite.query("UPDATE review_requests SET request_epoch = '2026-09-02T00:00:00.000Z'").run();
+      case "request moved to another head":
+        f.control.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 5338,
+          headSha: "d".repeat(40),
+          requestedAt: "2026-09-02T00:00:00.000Z",
+          source: "poll",
+        });
         break;
       case "changed head":
         f.control.recordCiSnapshot(repository.id, 5338, "d".repeat(40), "PASSED");
@@ -1722,11 +1724,81 @@ test.each([
     }
     const before = f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
     const runs = f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ? ORDER BY attempt").all(job.id);
+    // Completed-review discovery has run since the shutdown, so only the blocker refuses.
+    f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+    f.controlDb.sqlite
+      .query(
+        "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
+      )
+      .run(new Date(Date.parse((before as { finished_at: string }).finished_at) + 1).toISOString(), repository.id);
     expect(f.worker.requeueWorkerShutdownReviews()).toBe(0);
     expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(before);
     expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ? ORDER BY attempt").all(job.id)).toEqual(
       runs,
     );
+  } finally {
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+// An admitted exact-head attempt outlives its request projection (#73): a
+// withdrawal or a same-head re-request after admission is not a reason to
+// drop work that a worker shutdown merely interrupted.
+test.each([
+  "cleared request",
+  "new request epoch",
+] as const)("shutdown replay keeps an admitted attempt across a same-head %s", (change) => {
+  const f = fixture();
+  try {
+    const request = {
+      repositoryId: repository.id,
+      pullRequestNumber: 5338,
+      headSha: "a".repeat(40),
+      requestedAt: "2026-09-01T00:00:00.000Z",
+      source: "poll" as const,
+    };
+    f.control.upsertReviewRequest(request);
+    const job = enqueue(f.control, 5338);
+    const claimed = f.control.claimNextReviewJob()!;
+    expect(claimed.requestEpoch).toBe(request.requestedAt);
+    if (change === "cleared request")
+      f.control.clearReviewRequest(repository.id, 5338, "Review request is no longer active", request.headSha);
+    else f.control.upsertReviewRequest({ ...request, requestedAt: "2026-09-02T00:00:00.000Z" });
+    // Neither projection change revokes the running claim.
+    expect(f.control.hasLiveReviewClaim(job.id, claimed.claimToken!)).toBeTrue();
+    const detail = { phase: "operator", code: "claim_cancelled", reason: "review worker shutdown" } as const;
+    f.control.cancelReviewJob(job.id, claimed.claimToken!, "claim_cancelled", detail, {
+      kind: "claim_cancelled",
+      code: "claim_cancelled",
+      detail,
+      retry: "none",
+      phase: "operator",
+    });
+    const finishedAt = f.controlDb.sqlite
+      .query<{ finished_at: string }, [string]>("SELECT finished_at FROM review_jobs WHERE id = ?")
+      .get(job.id)!.finished_at;
+    f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+    f.controlDb.sqlite
+      .query(
+        "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
+      )
+      .run(new Date(Date.parse(finishedAt) + 1).toISOString(), repository.id);
+
+    expect(f.worker.requeueWorkerShutdownReviews()).toBe(1);
+    const replayed = f.worker.claimNextReviewJob();
+    expect(replayed).toMatchObject({
+      id: job.id,
+      state: "RUNNING",
+      headSha: claimed.headSha,
+      evidenceEpoch: claimed.evidenceEpoch,
+      requestEpoch: claimed.requestEpoch,
+    });
+    expect(f.controlDb.sqlite.query("SELECT attempt FROM review_runs WHERE id = ?").get(replayed!.claimToken!)).toEqual(
+      { attempt: 2 },
+    );
+    expect(f.worker.requeueWorkerShutdownReviews()).toBe(0);
   } finally {
     f.controlDb.close();
     f.workerDb.close();

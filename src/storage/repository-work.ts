@@ -6472,7 +6472,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /** Replays only a proven worker shutdown, without manufacturing new admission evidence. */
+  /**
+   * Replays only a proven worker shutdown, without manufacturing new admission evidence.
+   * The interrupted automatic attempt was already admitted for this exact head, so its
+   * request projection only has to still name that head: a later clear or same-head
+   * epoch change is projection evidence the final publication boundary revalidates live.
+   */
   requeueWorkerShutdownReviews(): number {
     return this.database.transaction(() => {
       const candidates = this.database.sqlite
@@ -6497,12 +6502,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         JOIN review_requests AS requests ON requests.repository_id = jobs.repository_id
           AND requests.pull_request_number = jobs.pull_request_number
-          AND requests.head_sha = jobs.head_sha AND requests.request_epoch = jobs.request_epoch
-          AND requests.cleared_at IS NULL
+          AND requests.head_sha = jobs.head_sha
         JOIN discovery_health AS completed_reviews ON completed_reviews.repository_id = jobs.repository_id
           AND completed_reviews.component = 'completed_reviews'
           AND completed_reviews.last_success_at > jobs.finished_at
         WHERE jobs.state = 'CANCELLED' AND jobs.completion_code = 'claim_cancelled'
+          AND jobs.request_epoch IS NOT NULL
+          AND (jobs.request_authority IS NULL OR jobs.request_authority != 'manual')
           AND runs.state = 'CANCELLED' AND runs.outcome_kind = 'claim_cancelled'
           AND runs.outcome_code = 'claim_cancelled'
           AND CASE WHEN json_valid(runs.detail_json) THEN json_extract(runs.detail_json, '$.reason') END = 'review worker shutdown'
