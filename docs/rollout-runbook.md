@@ -713,6 +713,71 @@ atomically releases that stop and queues a new manual attempt. Failed validation
 leaves the stop intact; repeated clicks cannot admit duplicate attempts. This is
 an explicit operator action, not automatic retry of failed model executions.
 
+## Upgrading a schema-82 deployment
+
+This is the procedure for moving a deployment of the previous release (schema
+82, engine launched as the `gjc` CLI) to this one (schema 92, sandboxed SDK
+review process). Each statement below was measured against a database written
+by the previous release.
+
+What the upgrade does to existing state:
+
+- **The schema change cannot be undone in place.** Migrations 83 to 92 commit one
+  at a time, and the previous release refuses any database above 82. The way back
+  is a copy of the database taken before any new binary opened it. That includes
+  the offline `parang repo ...` commands, which migrate on open.
+- **Queued and running reviews are cancelled, not resumed.** The review identity
+  includes the review policy binding, which changes with this release, so the
+  first control-plane start cancels every `QUEUED` and `RUNNING` job as
+  `review_config_changed`. A pull request that still has a GitHub review request
+  is admitted again when it is next discovered. A manual review is not: request
+  it again.
+- **Checkouts on disk at upgrade time are not reclaimed** by the new cleanup.
+- **Reviews published by the previous release are not read by the local
+  "already reviewed" guards.** A head is reviewed again only if GitHub still lists
+  the account as a requested reviewer for it.
+
+Before stopping anything, on the running deployment:
+
+1. Repositories without a durable GitHub host stop the new control plane after it
+   has already migrated the database. List them:
+   `SELECT id, external_id FROM repositories WHERE github_host IS NULL;`
+   Each needs `parang repo bind-host` in step 6. `bind-host` cancels that
+   repository's live jobs.
+2. List manual reviews that will have to be requested again:
+   `SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE request_authority = 'manual' AND state IN ('QUEUED', 'RUNNING');`
+3. Check the provider credential. The review no longer reads the provider
+   directory; the host auth broker serves stored credentials only. A key that
+   exists only as a variable in `<PARANG_GJC_AGENT_DIR>/.env`, a literal `apiKey`,
+   `headers`, `requestTransform` or `extraBody` in `models.yml`, and a `baseUrl`
+   with a query string are not available to the review. Every provider the
+   selected profile uses needs a stored credential. With the store layout of the
+   pinned SDK, this lists them without printing secrets (never select `data`):
+   `SELECT id, provider, credential_type, disabled_cause FROM auth_credentials ORDER BY provider, id;`
+4. Check the host: `bun --version` is 1.4.0 or newer, and, as the service user,
+   `setpriv --no-new-privs bwrap --unshare-user --cap-drop ALL --die-with-parent --ro-bind / / -- /usr/bin/true`
+   succeeds. On the system units, also run the `systemd-run` probe under
+   "Service setup".
+
+Then:
+
+5. Stop the review worker, then the control plane. Do not restart one role on the
+   new code while the other still runs the old code: a running process has no
+   schema check, and jobs admitted across that window are cancelled or left
+   unclaimable until a new head, a new request or a manual retry.
+6. Copy the database file together with its `-wal` and `-shm` files, and the
+   provider directory. Update the checkout, run
+   `bun install --frozen-lockfile --ignore-scripts`, and run `parang repo
+   bind-host` for each repository from step 1.
+7. Start the control plane and wait until it stays up, then start the review
+   worker. Starting both at once makes one of them fail its first start while the
+   other migrates; `Restart=on-failure` recovers it, but the order avoids it.
+8. Request one manual review and let it publish before raising concurrency.
+   Abort and investigate if either unit restarts, the worker journal shows
+   `production review worker failed`, or that review ends `FAILED`. A failure of
+   the review process reports only an exit code and a stderr digest, so check the
+   credential and sandbox prerequisites above first.
+
 ## Recovery and rollback
 
 Inspect each role separately with `systemctl status` and `journalctl -u` for
