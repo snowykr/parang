@@ -563,6 +563,128 @@ for (const reconcile of [false, true]) {
   });
 }
 
+for (const reconcile of [false, true]) {
+  test(`native ${reconcile ? "reconciliation" : "confirmation"} keeps the fence-observed same-head request consumed when it is observed again`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      // The attempt was admitted at the original epoch; the newer same-head
+      // request is projected before the POST fence and is what the fence saw.
+      const newerRequest = new Date(Date.parse(requestEpoch) + 1_000).toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "webhook",
+        requestedAt: newerRequest,
+        requestEpoch: newerRequest,
+      });
+      const action = repositories.materializePublicationIntentV2(input);
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)!;
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(input),
+          bodyDigest: input.nativeAuthority.bodyDigest,
+          publisherUserId: input.publisherUserId,
+          publisherHost: input.publisherHost,
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      const review = { ...publicationReview(), submittedAt: new Date(Date.parse(requestEpoch) + 2_000).toISOString() };
+      if (reconcile) {
+        expect(
+          repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review"),
+        ).toBeTrue();
+        repositories.cancelReviewJob(owner.jobId, owner.jobClaimToken, "publication_ambiguous");
+        const work = repositories.claimPublicationReconciliationWork(1)[0]!;
+        expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "MATCH", review })).toBe(
+          "confirmed",
+        );
+      } else
+        expect(
+          repositories.confirmPublicationPostV2({ ...action, publicationTarget: "formal_review", review }),
+        ).toBeTrue();
+      const requestRows = () =>
+        database.sqlite
+          .query("SELECT request_epoch, cleared_reason FROM review_requests WHERE repository_id = ?")
+          .all(repository.id);
+      const consumed = [{ request_epoch: newerRequest, cleared_reason: "review_submitted" }];
+      expect(requestRows()).toEqual(consumed);
+      // The job, intent and completion all keep the admitted epoch, so only
+      // the confirmed fence knows the newer epoch was answered. A list read
+      // taken before the POST landed, or a late delivery, names it once more.
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: newerRequest,
+      });
+      expect(requestRows()).toEqual(consumed);
+      // A delivery without a GitHub timestamp carries only a local clock and
+      // proves no newer request either.
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "webhook",
+      });
+      expect(requestRows()).toEqual(consumed);
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      // With the request still consumed, a description edit admits no second
+      // review of the answered head.
+      const edited = createDescriptionObservationV1({ title: "Publication state", body: "Edited after publication" });
+      expect(
+        repositories.reconcileAutomaticDescriptionEdit({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestAuthority: "assignment",
+          requestEpoch: newerRequest,
+          ciFingerprint,
+          status: "PASSED",
+          observedDescriptionDigest: edited.observedDescriptionDigest,
+          projectionDigest: edited.projection.projectionDigest,
+          projection: edited.projection,
+        }),
+      ).toEqual({ outcome: "not_admitted" });
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(
+        database.sqlite.query("SELECT state, publication_target FROM action_reservations ORDER BY created_at").all(),
+      ).toEqual([{ state: "CONFIRMED", publication_target: "formal_review" }]);
+      // A strictly later request on the unchanged head is a new request and
+      // still produces a new review.
+      const laterRequest = new Date(Date.parse(newerRequest) + 1).toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: laterRequest,
+      });
+      expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: laterRequest }]);
+      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+        baseSha,
+        reviewConfigId,
+        policyDigest,
+        requestEpoch: laterRequest,
+        ciFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      });
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: owner.jobId, requestEpoch: laterRequest });
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("same-head pre-fence request waits for ambiguous publication settlement before admission", () => {
   const database = new ParangDatabase(":memory:");
   const clock = Date.now();
@@ -1097,8 +1219,8 @@ test("confirmed native publication answers a pre-fence same-head request despite
       database.sqlite.query("SELECT state FROM review_publication_intents WHERE id = ?").get(action.intentId),
     ).toEqual({ state: "CONFIRMED" });
     // A verified same-head withdrawal followed by an identical redelivery
-    // restores R2 alone. The fence keeps its own captured projection, so
-    // restoration neither rewrites nor extends what the confirmed POST owns.
+    // does not restore R2: the confirmed fence observed that epoch, so the
+    // redelivery names a consumed request and the projection stays cleared.
     setSystemTime(clock + 5_000);
     repositories.clearReviewRequest(repository.id, 7, "verified_same_head_withdrawal", headSha);
     setSystemTime(clock + 6_000);
@@ -1118,12 +1240,10 @@ test("confirmed native publication answers a pre-fence same-head request despite
         .get(repository.id),
     ).toEqual({
       request_epoch: newerRequest,
-      observed_at: new Date(clock + 6_000).toISOString(),
-      cleared_at: null,
+      observed_at: new Date(clock + 2_000).toISOString(),
+      cleared_at: new Date(clock + 3_000).toISOString(),
     });
-    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([
-      { requestEpoch: newerRequest, observedAt: new Date(clock + 6_000).toISOString() },
-    ]);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
     expect(
       database.sqlite
         .query<{ projected: string | null; state: string }, [string]>(
@@ -1132,8 +1252,8 @@ test("confirmed native publication answers a pre-fence same-head request despite
         .get(action.actionId),
     ).toEqual({ projected: newerRequest, state: "CONFIRMED" });
     setSystemTime(clock + 7_000);
-    // The restored request still names the exact identity the confirmed POST
-    // answered, so changed CI on that identity stays covered.
+    // The answered request stays consumed, so changed CI on that identity
+    // admits nothing.
     expect(
       repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
         baseSha,
@@ -1144,12 +1264,23 @@ test("confirmed native publication answers a pre-fence same-head request despite
         observedDescriptionDigest: description.observedDescriptionDigest,
         projectionDigest: description.projection.projectionDigest,
       }),
-    ).toMatchObject({ id: owner.jobId, state: "COMPLETED", evidenceEpoch: owner.jobEpoch, requestEpoch });
+    ).toBeNull();
     expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(completedJob);
     expect(repositories.claimNextReviewJob()).toBeNull();
-    // A genuinely changed base on the same head is a different review
-    // identity: normal CI admission queues and claims it under the restored
-    // request while the confirmed owner row is left untouched.
+    // A strictly later request reopens the head. A genuinely changed base on
+    // the same head is a different review identity: normal CI admission
+    // queues and claims it under that new request while the confirmed owner
+    // row is left untouched.
+    const laterRequest = new Date(clock + 7_500).toISOString();
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "webhook",
+      requestedAt: laterRequest,
+      requestEpoch: laterRequest,
+    });
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: laterRequest }]);
     const changedBaseSha = "e".repeat(40);
     const changedBaseCiFingerprint = sha256Hex("changed base CI authorization");
     repositories.insertOrGetReviewDescriptionSnapshot({
@@ -1166,7 +1297,7 @@ test("confirmed native publication answers a pre-fence same-head request despite
       baseSha: changedBaseSha,
       reviewConfigId,
       policyDigest,
-      requestEpoch: newerRequest,
+      requestEpoch: laterRequest,
       ciFingerprint: changedBaseCiFingerprint,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
@@ -1176,7 +1307,7 @@ test("confirmed native publication answers a pre-fence same-head request despite
       reviewConfigId,
       policyDigest,
       state: "QUEUED",
-      requestEpoch: newerRequest,
+      requestEpoch: laterRequest,
       ciFingerprint: changedBaseCiFingerprint,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
@@ -1187,7 +1318,7 @@ test("confirmed native publication answers a pre-fence same-head request despite
       id: changedBaseJob!.id,
       baseSha: changedBaseSha,
       state: "RUNNING",
-      requestEpoch: newerRequest,
+      requestEpoch: laterRequest,
       ciFingerprint: changedBaseCiFingerprint,
     });
     expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(completedJob);
