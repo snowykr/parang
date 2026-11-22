@@ -5789,19 +5789,18 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
   /**
-   * Binds a raw CI authorization fingerprint to the head's latest material
-   * transition into revoked CI authority. A job row holds either form of the
-   * same authorization: admission stores this bound form and a claim seals the
-   * raw fingerprint of the snapshot it ran under.
+   * The head's latest material transition into revoked CI authority under the
+   * current policy, or nothing when passed CI is not required or CI was never
+   * revoked for the head.
    */
-  private revocationBoundCiFingerprint(
+  private latestCiRevocationTransition(
     repository: Readonly<{ requirePassedCi?: boolean }>,
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
-    baseFingerprint: string,
-  ): string {
-    const lastRevocationTransition = this.database.sqlite
+  ): { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number } | null {
+    if (!requiresPassedCi(repository)) return null;
+    return this.database.sqlite
       .query<
         { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number },
         [string, number, string]
@@ -5824,13 +5823,54 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND prior.authorization_fingerprint IS snapshot.authorization_fingerprint)
       ORDER BY snapshot.rowid DESC LIMIT 1`)
       .get(repositoryId, pullRequestNumber, headSha);
+  }
+
+  /** Whether the CI snapshot a job last ran under is newer than the head's latest CI revocation. */
+  private reviewJobRanAfterLatestCiRevocation(
+    repository: Readonly<{ requirePassedCi?: boolean }>,
+    job: Pick<JobRow, "id" | "repository_id" | "pull_request_number" | "head_sha">,
+  ): boolean {
+    const revocation = this.latestCiRevocationTransition(
+      repository,
+      job.repository_id,
+      job.pull_request_number,
+      job.head_sha,
+    );
+    if (revocation === null || revocation === undefined) return true;
+    const ranUnder = this.database.sqlite
+      .query<{ rowid: number }, [string]>(
+        "SELECT snapshot.rowid FROM review_jobs AS jobs JOIN ci_snapshots AS snapshot ON snapshot.id = jobs.ci_snapshot_id WHERE jobs.id = ?",
+      )
+      .get(job.id);
+    return ranUnder !== null && ranUnder !== undefined && revocation.rowid < ranUnder.rowid;
+  }
+
+  /**
+   * Binds a raw CI authorization fingerprint to the head's latest material
+   * transition into revoked CI authority. A job row holds either form of the
+   * same authorization: admission stores this bound form and a claim seals the
+   * raw fingerprint of the snapshot it ran under.
+   */
+  private revocationBoundCiFingerprint(
+    repository: Readonly<{ requirePassedCi?: boolean }>,
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    baseFingerprint: string,
+  ): string {
+    const lastRevocationTransition = this.latestCiRevocationTransition(
+      repository,
+      repositoryId,
+      pullRequestNumber,
+      headSha,
+    );
     // Bind only the latest material transition into revoked CI authority.
     // Equivalent polling rows compare equal to their predecessor and cannot
     // churn the evidence epoch, while a real pass→revoke→pass cycle can
     // authorize one fresh evaluation. When passed CI is not required, failed
     // or pending CI does not revoke authority: retain the raw fingerprint
     // used at claim time so identical observations cannot requeue the job.
-    return !requiresPassedCi(repository) || lastRevocationTransition == null
+    return lastRevocationTransition == null
       ? baseFingerprint
       : sha256Hex(
           canonicalizeJson({
@@ -6096,7 +6136,21 @@ export class RepositoryWork extends RepositoryLifecycle {
       // pass the historical `force` flag. Only a materially newer request,
       // CI authorization, head, base, policy, or description identity changes
       // the epoch.
-      if (existing?.evidence_epoch === epoch.digest) {
+      //
+      // A claim reseals the epoch from the raw fingerprint of the snapshot it
+      // ran under, while `epoch` binds that fingerprint to the head's latest
+      // CI revocation. The claimed row therefore owns this evidence as well
+      // when its raw epoch matches and it ran after that revocation; a
+      // revocation newer than its snapshot is the pass→revoke→pass cycle that
+      // authorizes one fresh evaluation.
+      const ownsEvidenceEpoch =
+        existing !== null &&
+        existing !== undefined &&
+        (existing.evidence_epoch === epoch.digest ||
+          (fingerprint !== baseFingerprint &&
+            existing.evidence_epoch === evidenceEpoch({ ...epoch, ciFingerprint: baseFingerprint }).digest &&
+            this.reviewJobRanAfterLatestCiRevocation(repository, existing)));
+      if (existing !== null && existing !== undefined && ownsEvidenceEpoch) {
         // Equivalent CI rediscovery advances the queued job's authorization
         // pointer without advancing its evidence epoch. Otherwise the claim
         // query rejects the job because its older snapshot has a newer sibling.
