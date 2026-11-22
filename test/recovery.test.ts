@@ -356,6 +356,32 @@ test("CI polling prioritizes active review requests over orphaned historical hea
     database.close();
   }
 });
+
+test("CI polling does not starve an admitted withdrawn head behind orphaned snapshots", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    for (const number of [1, 2, 3, 4]) repositories.recordCiSnapshot(repository.id, number, head, "PENDING");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      source: "poll",
+    });
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
+    repositories.clearReviewRequest(repository.id, 7, "withdrawn", head);
+    expect(job?.state).toBe("QUEUED");
+    expect(repositories.listPendingCiObservations(4, true)).toEqual([
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
+    ]);
+    expect(repositories.claimNextReviewJob()?.id).toBe(job?.id);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
+    expect(repositories.getActiveReviewJobForHead(repository.id, 7, head)).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
 test("ambiguous CI publication proven absent remains durably distinct across PASSED replay", () => {
   const database = new ParangDatabase(":memory:");
   try {

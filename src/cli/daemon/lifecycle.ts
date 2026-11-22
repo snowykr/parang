@@ -22,6 +22,16 @@ function reviewRequestIsActive(check: ReviewRequestCheck): boolean {
   return typeof check === "boolean" ? check : check.requested;
 }
 
+/** Returns durable live work for one exact head, independent of request visibility. */
+function activeAdmittedReviewJob(
+  repositories: Repositories,
+  repositoryId: string,
+  pullRequestNumber: number,
+  headSha: string,
+): ReviewJob | undefined {
+  return repositories.getActiveReviewJobForHead(repositoryId, pullRequestNumber, headSha);
+}
+
 /** Composite capabilities for explicit in-process embedding; production roles use narrowed runtimes. */
 export interface DaemonRuntime {
   readonly refreshCi: (
@@ -102,7 +112,6 @@ interface WebhookRefreshState {
   stopped: boolean;
 }
 const webhookRefreshStates = new WeakMap<object, WebhookRefreshState>();
-const REVIEW_REQUEST_REMOVED_REASON = "Review request is no longer active for this exact head";
 
 export interface DaemonLifecycleStop {
   (): Promise<void>;
@@ -195,7 +204,7 @@ function webhookPullRequest(
     ].includes(action)
   )
     return undefined;
-  if (action === "review_requested") {
+  if (action === "review_requested" || action === "review_request_removed") {
     const requested = payload.requested_reviewer ?? pr.requested_reviewer;
     const login =
       requested !== null && typeof requested === "object" && !Array.isArray(requested)
@@ -459,54 +468,6 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       diagnose("reconciliation", error);
     }
   };
-  const reconcileUnrequestedReviewJobs = async (
-    repository: RepositoryConfig,
-    discovered: readonly CiObservation[],
-  ): Promise<void> => {
-    if (stopped || runtime.isReviewRequested === undefined) return;
-    const currentHeads = new Set(
-      discovered.map((observation) => `${observation.pullRequestNumber}:${observation.headSha.toLowerCase()}`),
-    );
-    for (const job of repositories.listActiveReviewJobs(repository.id, REVIEW_REQUEST_RECONCILIATION_LIMIT)) {
-      if (stopped) break;
-      if (job.requestAuthority === "manual") continue;
-      if (currentHeads.has(`${job.pullRequestNumber}:${job.headSha.toLowerCase()}`)) continue;
-      // Durable verified request evidence outranks a transient/lagging gateway
-      // answer; only verified removal/close clears this protection.
-      if (
-        repositories
-          .listOpenReviewRequests(repository.id)
-          .some(
-            (request) =>
-              request.pullRequestNumber === job.pullRequestNumber &&
-              request.headSha.toLowerCase() === job.headSha.toLowerCase(),
-          )
-      )
-        continue;
-      let requested: ReviewRequestCheck;
-      try {
-        requested = await runtime.isReviewRequested(repository, job.pullRequestNumber, job.headSha);
-      } catch (error) {
-        if (stopped) return;
-        diagnose("reconciliation", error);
-        continue;
-      }
-      if (stopped) return;
-      if (reviewRequestIsActive(requested)) continue;
-      try {
-        const cancellation = repositories.cancelDashboardJob(job.id, REVIEW_REQUEST_REMOVED_REASON);
-        repositories.clearReviewRequest(
-          job.repositoryId,
-          job.pullRequestNumber,
-          REVIEW_REQUEST_REMOVED_REASON,
-          job.headSha,
-        );
-        if (cancellation.outcome === "cancelled") runtime.abortReviewJob?.(job.id, REVIEW_REQUEST_REMOVED_REASON);
-      } catch (error) {
-        diagnose("reconciliation", error);
-      }
-    }
-  };
   const discoverOpenPullRequests = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || !runtime.discoverOpenPullRequests || runtime.rateLimitGate?.isBlocked()) return;
     const startedAt = Date.now();
@@ -547,15 +508,13 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             source: "poll",
           });
         }
-        const discoveredHeads = new Set(
-          discovered.map((pending) => `${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`),
-        );
         for (const current of repositories.listOpenReviewRequests(repository.id)) {
-          if (!discoveredHeads.has(`${current.pullRequestNumber}:${current.headSha.toLowerCase()}`))
+          if (!unique.has(`${current.repositoryId}:${current.pullRequestNumber}:${current.headSha.toLowerCase()}`))
             repositories.clearReviewRequest(
               repository.id,
               current.pullRequestNumber,
               "Review request is no longer active",
+              current.headSha,
             );
         }
         // A request projection is durable before CI exists. Bootstrap the
@@ -606,7 +565,6 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             throw new Error("CI refresh did not return the discovered pull request's exact head");
           await applyCiObservation(repository, pending, observation);
         }
-        await reconcileUnrequestedReviewJobs(repository, discovered);
         repositories.recordDiscoveryHealth(repository.id, "open_prs", "success");
         runtime.metrics?.api("discover_open", "success");
       }
@@ -643,10 +601,31 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()
     )
       throw new Error("CI refresh did not return the pending pull request's exact head");
+    // A cleared request projection must not hide independent CI evidence for
+    // an already admitted exact head. Reuse that head's durable admission
+    // epoch so the observation keeps its sealed identity; without an admitted
+    // job, a durable projection epoch remains the only admission source.
+    const projected = repositories
+      .listOpenReviewRequests(pending.repositoryId)
+      .find(
+        (request) =>
+          request.pullRequestNumber === pending.pullRequestNumber &&
+          request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
+      );
+    const admitted =
+      pending.reviewRequestAt === undefined && projected === undefined
+        ? activeAdmittedReviewJob(repositories, pending.repositoryId, pending.pullRequestNumber, pending.headSha)
+        : undefined;
+    const admissionEpoch =
+      pending.reviewRequestAt ??
+      projected?.requestEpoch ??
+      projected?.requestedAt ??
+      admitted?.requestEpoch ??
+      admitted?.requestedAt;
     const effective: CiObservation =
-      observation.reviewRequestAt !== undefined || pending.reviewRequestAt === undefined
+      observation.reviewRequestAt !== undefined || admissionEpoch === undefined
         ? observation
-        : { ...observation, reviewRequestAt: pending.reviewRequestAt };
+        : { ...observation, reviewRequestAt: admissionEpoch };
     let cancelledClaims: ReturnType<typeof processCiObservation>["cancelledClaims"] = [];
     if (effective.status === "CANCELLED") {
       if (requiresPassedCi(repository)) cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
@@ -689,7 +668,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           string,
           { readonly repository: RepositoryConfig; readonly pending: PendingCiObservation }[]
         >();
-        for (const pending of repositories.listPendingCiObservations(4)) {
+        for (const pending of repositories.listPendingCiObservations(4, true)) {
           const repository = repositories.getEnabledRepository(pending.repositoryId);
           if (!repository) continue;
           if (
@@ -703,49 +682,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           group.push({ repository: policyRepository(repository), pending });
           groups.set(repository.id, group);
         }
-        for (const group of groups.values()) {
+        for (const eligible of groups.values()) {
           if (stopped) break;
-          const eligible: typeof group = [];
-          const cancelled: PendingCiObservation[] = [];
-          for (const entry of group) {
-            const projected = repositories
-              .listOpenReviewRequests(entry.pending.repositoryId)
-              .some(
-                (request) =>
-                  request.pullRequestNumber === entry.pending.pullRequestNumber &&
-                  request.headSha.toLowerCase() === entry.pending.headSha.toLowerCase(),
-              );
-            if (
-              entry.pending.requestAuthority !== "manual" &&
-              !projected &&
-              runtime.isReviewRequested &&
-              !reviewRequestIsActive(
-                await runtime.isReviewRequested(
-                  entry.repository,
-                  entry.pending.pullRequestNumber,
-                  entry.pending.headSha,
-                ),
-              )
-            ) {
-              if (stopped) break;
-              cancelled.push(entry.pending);
-              continue;
-            }
-            eligible.push(entry);
-          }
-          if (eligible.length === 0) {
-            for (const entry of cancelled) {
-              repositories.recordCiSnapshot(entry.repositoryId, entry.pullRequestNumber, entry.headSha, "CANCELLED");
-              repositories.clearReviewRequest(
-                entry.repositoryId,
-                entry.pullRequestNumber,
-                "Review request is no longer active",
-                entry.headSha,
-              );
-            }
-            if (cancelled.length > 0) repositories.recordDiscoveryHealth(cancelled[0]!.repositoryId, "ci", "success");
-            continue;
-          }
           for (const entry of eligible)
             refreshedExactHeads.add(
               `${entry.pending.repositoryId}:${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
@@ -782,51 +720,17 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             );
             if (observation) await applyCiObservation(entry.repository, entry.pending, observation);
           }
-          for (const entry of cancelled) {
-            repositories.recordCiSnapshot(entry.repositoryId, entry.pullRequestNumber, entry.headSha, "CANCELLED");
-            repositories.clearReviewRequest(
-              entry.repositoryId,
-              entry.pullRequestNumber,
-              "Review request is no longer active",
-              entry.headSha,
-            );
-          }
           repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
         }
         return;
       }
-      for (const pending of repositories.listPendingCiObservations(4)) {
+      for (const pending of repositories.listPendingCiObservations(4, true)) {
         if (stopped) break;
         const repository = repositories.getEnabledRepository(pending.repositoryId);
         if (!repository) continue;
         const refreshKey = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
         if (refreshedExactHeads.has(refreshKey)) continue;
         refreshedExactHeads.add(refreshKey);
-        const projected = repositories
-          .listOpenReviewRequests(pending.repositoryId)
-          .some(
-            (request) =>
-              request.pullRequestNumber === pending.pullRequestNumber &&
-              request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
-          );
-        if (
-          pending.requestAuthority !== "manual" &&
-          !projected &&
-          runtime.isReviewRequested &&
-          !reviewRequestIsActive(
-            await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha),
-          )
-        ) {
-          if (stopped) break;
-          repositories.recordCiSnapshot(pending.repositoryId, pending.pullRequestNumber, pending.headSha, "CANCELLED");
-          repositories.clearReviewRequest(
-            pending.repositoryId,
-            pending.pullRequestNumber,
-            "Review request is no longer active",
-            pending.headSha,
-          );
-          continue;
-        }
         const observation = await runtime.refreshCi(
           policyRepository(repository),
           pending.pullRequestNumber,
@@ -1051,15 +955,34 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           webhook.payload !== null && typeof webhook.payload === "object" && !Array.isArray(webhook.payload)
             ? (webhook.payload as Record<string, unknown>).action
             : undefined;
-        // Removal/closure events carry positive destructive evidence and may be
+        if (pending && webhookAction === "review_request_removed") {
+          const repository = repositories.getEnabledRepository(pending.repositoryId);
+          if (
+            !repository ||
+            repository.useWebhook !== true ||
+            !webhookMatchesRepositoryHost(webhook, repository.githubHost)
+          ) {
+            assertClaim();
+            repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+            return;
+          }
+          // A withdrawal updates visibility for this exact head only. It is
+          // not destructive: no CI observation, cancellation, or enqueue, and
+          // an older removal cannot touch a newer exact-head projection.
+          assertClaim();
+          repositories.clearReviewRequest(
+            pending.repositoryId,
+            pending.pullRequestNumber,
+            "Review request is no longer active",
+            pending.headSha,
+          );
+          repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+          return;
+        }
+        // Closure/draft events carry positive destructive evidence and may be
         // applied before the rate-limit gate.  A review_requested event is
         // deliberately held until its fresh request/head validation below.
-        if (
-          pending &&
-          (webhookAction === "review_request_removed" ||
-            webhookAction === "closed" ||
-            webhookAction === "converted_to_draft")
-        ) {
+        if (pending && (webhookAction === "closed" || webhookAction === "converted_to_draft")) {
           const repository = repositories.getEnabledRepository(pending.repositoryId);
           if (
             !repository ||
@@ -1073,8 +996,24 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           repositories.clearReviewRequest(
             pending.repositoryId,
             pending.pullRequestNumber,
-            webhookAction === "closed" ? "Pull request is closed" : "Review request is no longer active",
+            webhookAction === "closed" ? "Pull request is closed" : "Pull request is a draft",
+            webhookAction === "closed" ? undefined : pending.headSha,
           );
+          const draftJob =
+            webhookAction === "converted_to_draft"
+              ? activeAdmittedReviewJob(repositories, pending.repositoryId, pending.pullRequestNumber, pending.headSha)
+              : undefined;
+          const jobIds =
+            webhookAction === "closed"
+              ? repositories.reviewJobIdsForPullRequest(pending.repositoryId, pending.pullRequestNumber)
+              : draftJob !== undefined && draftJob.requestAuthority !== "manual"
+                ? [draftJob.id]
+                : [];
+          const reason = webhookAction === "closed" ? "pull_request_closed" : "request_not_active";
+          for (const jobId of jobIds) {
+            if (repositories.cancelReviewJobById(jobId, reason) === "cancelled")
+              runtime.abortReviewJob?.(jobId, reason);
+          }
         }
         if (runtime.rateLimitGate?.isBlocked()) {
           runtime.metrics?.githubBlockedSeconds(
@@ -1097,7 +1036,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           }
           const action = webhookAction;
           const requested =
-            action === "closed" || action === "review_request_removed" || action === "converted_to_draft"
+            action === "closed" || action === "converted_to_draft"
               ? true
               : runtime.isReviewRequested === undefined
                 ? true
@@ -1111,7 +1050,6 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           if (requested) {
             if (
               action !== "closed" &&
-              action !== "review_request_removed" &&
               action !== "converted_to_draft" &&
               action !== "edited" &&
               (action === "review_requested" || runtime.isReviewRequested !== undefined)
@@ -1211,8 +1149,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 }
               }
             } else {
-              const invalidate =
-                action === "closed" || action === "review_request_removed" || action === "converted_to_draft";
+              const invalidate = action === "closed" || action === "converted_to_draft";
               const observation =
                 invalidate && refreshed === undefined
                   ? { ...pending, status: "CANCELLED" as const }
@@ -1369,13 +1306,26 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       observation.headSha.toLowerCase() !== item.headSha.toLowerCase()
                     )
                       throw new Error("CI refresh did not return the webhook check's exact head");
-                    const requestAt = repositories
+                    const projection = repositories
                       .listOpenReviewRequests(item.repository.id)
                       .find(
                         (request) =>
                           request.pullRequestNumber === item.pullRequestNumber &&
                           request.headSha.toLowerCase() === item.headSha.toLowerCase(),
-                      )?.requestedAt;
+                      );
+                    // A cleared projection must not strand check-driven CI
+                    // evidence for an admitted exact head; reuse its durable
+                    // admission epoch so failures still revoke the claim.
+                    const admitted =
+                      projection === undefined
+                        ? activeAdmittedReviewJob(
+                            repositories,
+                            item.repository.id,
+                            item.pullRequestNumber,
+                            item.headSha,
+                          )
+                        : undefined;
+                    const requestAt = projection?.requestedAt ?? admitted?.requestEpoch ?? admitted?.requestedAt;
                     const effective =
                       observation.reviewRequestAt !== undefined || requestAt === undefined
                         ? observation

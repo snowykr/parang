@@ -1339,6 +1339,7 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
           .get(intent.action.actionId),
       ).toEqual({ owner_job_id: null, owner_job_epoch: null });
 
+      if (claimed) repositories.cancelReviewJobById(claimed.id, "fixture_ownerless_publication");
       repositories.clearReviewRequest(repository.id, pullRequestNumber, "review_request_removed", sha);
       expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
       if (scenario.name !== "missing CI") {
@@ -1418,6 +1419,7 @@ test("pending publication changes follow exact-head CI boundaries without pollin
       },
       "pending publication timestamps",
     );
+    repositories.cancelReviewJobById(claimed.id, "fixture_ownerless_publication");
     repositories.clearReviewRequest(repository.id, pullRequestNumber, "review_request_removed", sha);
     const initial = cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber);
     await Bun.sleep(5);
