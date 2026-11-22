@@ -205,6 +205,23 @@ named, test-only AppArmor domain for both the NoNewPrivileges probe and native
 tests; it does not disable the kernel-wide restriction. This is not production
 service-policy qualification. An unusable production sandbox still fails closed.
 
+The system units carry two constraints that come from the runtime itself, and
+both are pinned by `test/recovery.test.ts`. The review worker's seccomp filter
+must allow `pivot_root` in addition to `clone clone3 unshare mount umount2`:
+bubblewrap calls it, it belongs to `@mount` rather than `@system-service`, and
+without it every review ends with the sandbox killed by `SIGSYS` (exit 159).
+Neither unit may set `MemoryDenyWriteExecute=yes`: the native command supervisor
+uses `bun:ffi`, which fails to load without the JIT (`bun:ffi requires the
+JIT`). To qualify a host's service policy, run bubblewrap under the worker
+unit's own directives as the service user:
+
+```sh
+sudo systemd-run --wait --pipe -p User=parang -p NoNewPrivileges=yes \
+  -p SystemCallFilter=@system-service \
+  -p "SystemCallFilter=clone clone3 unshare mount umount2 pivot_root" \
+  /usr/bin/bwrap --unshare-user --cap-drop ALL --die-with-parent --ro-bind / / -- /usr/bin/true
+```
+
 Host checkpoints retain stage, exact commits, result size/digest and terminal
 completion/timeout/cancel/rejection metadata. Schema-valid final analysis is retained
 with environment-secret and recognized credential redaction, even when citations or
