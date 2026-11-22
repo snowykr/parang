@@ -685,6 +685,60 @@ for (const reconcile of [false, true]) {
   });
 }
 
+for (const priorCi of ["PENDING", "FAILED"] as const) {
+  test(`a same-head re-request keeps the running attempt whose passed CI followed ${priorCi} CI`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { job } = setupPublicationAuthority(repositories, priorCi);
+      const jobRow = () =>
+        database.sqlite.query("SELECT state, request_epoch, evidence_epoch FROM review_jobs WHERE id = ?").get(job.id);
+      // The request is re-added at the same head before any CI rediscovery of
+      // the admitted request: the claim holds the raw passed fingerprint
+      // while admission binds it to the earlier revocation.
+      const newerRequest = new Date(Date.parse(requestEpoch) + 60_000).toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: newerRequest,
+      });
+      const rediscover = (fingerprint: string) =>
+        repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestEpoch: newerRequest,
+          ciFingerprint: fingerprint,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        });
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        expect(rediscover(ciFingerprint)).toMatchObject({
+          id: job.id,
+          state: "RUNNING",
+          requestEpoch,
+          evidenceEpoch: job.evidenceEpoch,
+        });
+        expect(repositories.hasLiveReviewClaim(job.id, job.claimToken!)).toBeTrue();
+        expect(jobRow()).toEqual({ state: "RUNNING", request_epoch: requestEpoch, evidence_epoch: job.evidenceEpoch });
+      }
+      // A genuinely different CI authorization is still a different epoch:
+      // it supersedes the attempt under the newer request.
+      expect(rediscover(changedCiFingerprint)).toMatchObject({
+        id: job.id,
+        state: "QUEUED",
+        requestEpoch: newerRequest,
+      });
+      expect(repositories.hasLiveReviewClaim(job.id, job.claimToken!)).toBeFalse();
+      expect(jobRow()).toMatchObject({ state: "QUEUED", request_epoch: newerRequest });
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("same-head pre-fence request waits for ambiguous publication settlement before admission", () => {
   const database = new ParangDatabase(":memory:");
   const clock = Date.now();
@@ -2512,7 +2566,7 @@ test("v86 preserves proved formal fences while unknown endpoints and unproved fe
   }
 });
 
-function setupPublicationAuthority(repositories: Repositories) {
+function setupPublicationAuthority(repositories: Repositories, priorCi?: "PENDING" | "FAILED") {
   repositories.upsertRepository(repository);
   repositories.upsertReviewRequest({
     repositoryId: repository.id,
@@ -2538,6 +2592,31 @@ function setupPublicationAuthority(repositories: Repositories) {
     projectionDigest: description.projection.projectionDigest,
     projection: description.projection,
   });
+  // With required CI the head is usually observed before its checks pass.
+  if (priorCi !== undefined) {
+    const priorFingerprint = sha256Hex(`${priorCi} CI authorization`);
+    const revoked = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      priorCi,
+      undefined,
+      {
+        baseSha,
+        reviewConfigId,
+        policyDigest,
+        requestEpoch,
+        ciFingerprint: priorFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      },
+      false,
+      false,
+      0,
+      priorFingerprint,
+    );
+    if (revoked !== null) throw new Error("expected unpassed CI to admit nothing");
+  }
   const queued = repositories.recordCiAndEnqueue(
     repository.id,
     7,

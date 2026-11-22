@@ -5788,6 +5788,61 @@ export class RepositoryWork extends RepositoryLifecycle {
         : null;
     });
   }
+  /**
+   * Binds a raw CI authorization fingerprint to the head's latest material
+   * transition into revoked CI authority. A job row holds either form of the
+   * same authorization: admission stores this bound form and a claim seals the
+   * raw fingerprint of the snapshot it ran under.
+   */
+  private revocationBoundCiFingerprint(
+    repository: Readonly<{ requirePassedCi?: boolean }>,
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    baseFingerprint: string,
+  ): string {
+    const lastRevocationTransition = this.database.sqlite
+      .query<
+        { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number },
+        [string, number, string]
+      >(`SELECT snapshot.authorization_fingerprint, snapshot.status, snapshot.running, snapshot.rowid
+      FROM ci_snapshots snapshot JOIN repositories ON repositories.id = snapshot.repository_id
+      WHERE snapshot.repository_id = ? AND snapshot.pull_request_number = ?
+        AND snapshot.head_sha = ? AND snapshot.status <> 'PASSED'
+        AND (repositories.review_config_id IS NULL OR snapshot.review_config_id IS NULL OR snapshot.review_config_id = repositories.review_config_id)
+        AND (repositories.policy_digest IS NULL OR snapshot.policy_digest IS NULL OR snapshot.policy_digest = repositories.policy_digest)
+        AND NOT EXISTS (SELECT 1 FROM ci_snapshots prior WHERE prior.repository_id = snapshot.repository_id
+          AND prior.pull_request_number = snapshot.pull_request_number AND prior.head_sha = snapshot.head_sha
+          AND (repositories.review_config_id IS NULL OR prior.review_config_id IS NULL OR prior.review_config_id = repositories.review_config_id)
+          AND (repositories.policy_digest IS NULL OR prior.policy_digest IS NULL OR prior.policy_digest = repositories.policy_digest)
+          AND prior.rowid = (SELECT MAX(previous.rowid) FROM ci_snapshots previous
+            WHERE previous.repository_id = snapshot.repository_id AND previous.pull_request_number = snapshot.pull_request_number
+              AND previous.head_sha = snapshot.head_sha AND previous.rowid < snapshot.rowid
+              AND (repositories.review_config_id IS NULL OR previous.review_config_id IS NULL OR previous.review_config_id = repositories.review_config_id)
+              AND (repositories.policy_digest IS NULL OR previous.policy_digest IS NULL OR previous.policy_digest = repositories.policy_digest))
+          AND prior.status = snapshot.status AND prior.running = snapshot.running
+          AND prior.authorization_fingerprint IS snapshot.authorization_fingerprint)
+      ORDER BY snapshot.rowid DESC LIMIT 1`)
+      .get(repositoryId, pullRequestNumber, headSha);
+    // Bind only the latest material transition into revoked CI authority.
+    // Equivalent polling rows compare equal to their predecessor and cannot
+    // churn the evidence epoch, while a real pass→revoke→pass cycle can
+    // authorize one fresh evaluation. When passed CI is not required, failed
+    // or pending CI does not revoke authority: retain the raw fingerprint
+    // used at claim time so identical observations cannot requeue the job.
+    return !requiresPassedCi(repository) || lastRevocationTransition == null
+      ? baseFingerprint
+      : sha256Hex(
+          canonicalizeJson({
+            current: baseFingerprint,
+            lastRevocation:
+              lastRevocationTransition.authorization_fingerprint ??
+              ciFingerprint(headSha, lastRevocationTransition.status, lastRevocationTransition.running === 1),
+            transition: lastRevocationTransition.rowid,
+          }),
+        );
+  }
+
   enqueueReviewForPassedHead(
     repositoryId: string,
     pullRequestNumber: number,
@@ -5860,47 +5915,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         identity.ciFingerprint ??
         current.authorization_fingerprint ??
         ciFingerprint(headSha, current.status, current.running === 1);
-      const lastRevocationTransition = this.database.sqlite
-        .query<
-          { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number },
-          [string, number, string]
-        >(`SELECT snapshot.authorization_fingerprint, snapshot.status, snapshot.running, snapshot.rowid
-        FROM ci_snapshots snapshot JOIN repositories ON repositories.id = snapshot.repository_id
-        WHERE snapshot.repository_id = ? AND snapshot.pull_request_number = ?
-          AND snapshot.head_sha = ? AND snapshot.status <> 'PASSED'
-          AND (repositories.review_config_id IS NULL OR snapshot.review_config_id IS NULL OR snapshot.review_config_id = repositories.review_config_id)
-          AND (repositories.policy_digest IS NULL OR snapshot.policy_digest IS NULL OR snapshot.policy_digest = repositories.policy_digest)
-          AND NOT EXISTS (SELECT 1 FROM ci_snapshots prior WHERE prior.repository_id = snapshot.repository_id
-            AND prior.pull_request_number = snapshot.pull_request_number AND prior.head_sha = snapshot.head_sha
-            AND (repositories.review_config_id IS NULL OR prior.review_config_id IS NULL OR prior.review_config_id = repositories.review_config_id)
-            AND (repositories.policy_digest IS NULL OR prior.policy_digest IS NULL OR prior.policy_digest = repositories.policy_digest)
-            AND prior.rowid = (SELECT MAX(previous.rowid) FROM ci_snapshots previous
-              WHERE previous.repository_id = snapshot.repository_id AND previous.pull_request_number = snapshot.pull_request_number
-                AND previous.head_sha = snapshot.head_sha AND previous.rowid < snapshot.rowid
-                AND (repositories.review_config_id IS NULL OR previous.review_config_id IS NULL OR previous.review_config_id = repositories.review_config_id)
-                AND (repositories.policy_digest IS NULL OR previous.policy_digest IS NULL OR previous.policy_digest = repositories.policy_digest))
-            AND prior.status = snapshot.status AND prior.running = snapshot.running
-            AND prior.authorization_fingerprint IS snapshot.authorization_fingerprint)
-        ORDER BY snapshot.rowid DESC LIMIT 1`)
-        .get(repositoryId, pullRequestNumber, headSha);
-      // Bind only the latest material transition into revoked CI authority.
-      // Equivalent polling rows compare equal to their predecessor and cannot
-      // churn the evidence epoch, while a real pass→revoke→pass cycle can
-      // authorize one fresh evaluation. When passed CI is not required, failed
-      // or pending CI does not revoke authority: retain the raw fingerprint
-      // used at claim time so identical observations cannot requeue the job.
-      const fingerprint =
-        !requiresPassedCi(repository) || lastRevocationTransition == null
-          ? baseFingerprint
-          : sha256Hex(
-              canonicalizeJson({
-                current: baseFingerprint,
-                lastRevocation:
-                  lastRevocationTransition.authorization_fingerprint ??
-                  ciFingerprint(headSha, lastRevocationTransition.status, lastRevocationTransition.running === 1),
-                transition: lastRevocationTransition.rowid,
-              }),
-            );
+      const fingerprint = this.revocationBoundCiFingerprint(
+        repository,
+        repositoryId,
+        pullRequestNumber,
+        headSha,
+        baseFingerprint,
+      );
       // An unresolved same-head review POST keeps its original job and epoch.
       // Automatic rediscovery must not mint a new evidence epoch or overwrite
       // the terminal owner row, whether or not CI authority changed meanwhile:
@@ -5955,7 +5976,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       // same-head projection update (or projection-only clear) cannot reset
       // analysis that already passed the independent base, policy,
       // description, and CI authorization gates above. A genuine CI
-      // fingerprint change remains an independent guard.
+      // fingerprint change remains an independent guard; the row may hold the
+      // raw claim-time fingerprint or its revocation-bound admission form.
       const preservesAdmittedEpoch =
         admittedLive &&
         effectiveAuthority !== "manual" &&
@@ -5964,7 +5986,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         existing.request_epoch !== null &&
         descriptionIdentityMatches &&
         (existing.policy_digest ?? null) === policyDigest &&
-        (existing.ci_fingerprint ?? null) === fingerprint;
+        (existing.ci_fingerprint === fingerprint || existing.ci_fingerprint === baseFingerprint);
       if (
         effectiveAuthority !== "manual" &&
         !preservesAdmittedEpoch &&
@@ -6594,7 +6616,19 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (
           !current ||
           current.head_sha.toLowerCase() !== job.head_sha.toLowerCase() ||
-          (job.ci_fingerprint !== null && job.ci_fingerprint !== current.authorization_fingerprint) ||
+          // The interrupted row holds the raw claim-time fingerprint or, after
+          // a CI rediscovery during the run, its revocation-bound form.
+          (job.ci_fingerprint !== null &&
+            job.ci_fingerprint !== current.authorization_fingerprint &&
+            (current.authorization_fingerprint === null ||
+              job.ci_fingerprint !==
+                this.revocationBoundCiFingerprint(
+                  repository,
+                  job.repository_id,
+                  job.pull_request_number,
+                  job.head_sha,
+                  current.authorization_fingerprint,
+                ))) ||
           !ciAllowsReview(requiresPassedCi(repository), current.status, current.running === 1, "assignment") ||
           this.hasEffectiveFormalReview(job.repository_id, job.pull_request_number, job.head_sha, job.request_epoch)
         )
