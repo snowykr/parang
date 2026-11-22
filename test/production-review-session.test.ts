@@ -5700,12 +5700,13 @@ test.each([
 async function pollPendingCiOnce(
   repositories: Repositories,
   control: Awaited<ReturnType<typeof createProductionControlRuntime>>,
+  configured: typeof repository = repository,
 ): Promise<readonly CiObservation[]> {
   const dispatchPassedReview = createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest());
   const applied: CiObservation[] = [];
   for (const pending of repositories.listPendingCiObservations(4, true)) {
     const observation = await control.refreshCi(
-      repository,
+      configured,
       pending.pullRequestNumber,
       pending.headSha,
       pending.requestAuthority === "manual",
@@ -6283,6 +6284,115 @@ test.each([
       target === undefined ? [] : [{ publication_target: target }],
     );
     expect(repositories.requeueWorkerShutdownReviews()).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
+// The worker replays a shutdown-interrupted attempt once, at startup, and only
+// when completed-review discovery has succeeded since the interruption. A
+// quick restart finds no such discovery yet. With required CI that was pending
+// before it passed, the next ordinary CI poll re-drives that attempt: an
+// interruption is not a result that owns the evidence. With CI that only ever
+// passed, the attempt waits for a later worker start instead.
+test.each([
+  { history: "pending then passed", redrivenByPoll: true },
+  { history: "passed only", redrivenByPoll: false },
+] as const)("after a quick worker restart the next CI poll re-drives the interrupted review of required CI that was $history: $redrivenByPoll", async ({
+  history,
+  redrivenByPoll,
+}) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true };
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const passed = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: sealedEpoch,
+      checks: history === "passed only" ? passed : [],
+    };
+    let stopWorker: (() => Promise<void>) | undefined;
+    const harness = await headFirstReviewHarness(
+      repositories,
+      authority,
+      async () => {
+        if (stopWorker === undefined) return;
+        const stop = stopWorker;
+        stopWorker = undefined;
+        // A worker deploy lands while the analysis is still running.
+        await stop();
+      },
+      configured,
+    );
+    stopWorker = harness.runtime.stopReviewRuntime;
+    repositories.upsertRepository({ ...configured, githubHost: "github.com" });
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: sealedEpoch,
+    });
+    if (history === "pending then passed") {
+      const unproven = await harness.control.refreshCi(configured, 7, headSha);
+      expect(unproven).toMatchObject({ headSha, status: "PENDING" });
+      expect(processCiObservation(repositories, unproven!).job).toBeNull();
+      authority.checks = passed;
+    }
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch, configured);
+    const outcome = () => ({
+      ...database.sqlite
+        .query<{ state: string; completion_code: string | null }, [string]>(
+          "SELECT state, completion_code FROM review_jobs WHERE id = ?",
+        )
+        .get(job.id)!,
+      launches: harness.launches(),
+      posts: harness.posts.map((post) => post.event),
+    });
+    const interrupted = { state: "CANCELLED", completion_code: "claim_cancelled", launches: 1, posts: [] };
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(outcome()).toEqual(interrupted);
+    expect(
+      database.sqlite
+        .query("SELECT json_extract(detail_json, '$.reason') AS reason FROM review_runs WHERE job_id = ?")
+        .all(job.id),
+    ).toEqual([{ reason: "review worker shutdown" }]);
+    // The restarted worker's one startup replay comes before any
+    // completed-review discovery has succeeded since the interruption.
+    expect(repositories.requeueWorkerShutdownReviews()).toBe(0);
+    expect(outcome()).toEqual(interrupted);
+
+    // The control loop then polls the unchanged passed head.
+    expect(await pollPendingCiOnce(repositories, harness.control, configured)).toMatchObject([
+      { headSha, status: "PASSED" },
+    ]);
+    const published = { state: "COMPLETED", completion_code: "completed_publication", launches: 2, posts: ["APPROVE"] };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBe(redrivenByPoll);
+    expect(outcome()).toEqual(redrivenByPoll ? published : interrupted);
+    for (let poll = 0; poll < 2; poll += 1) {
+      await pollPendingCiOnce(repositories, harness.control, configured);
+      expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeFalse();
+      expect(outcome()).toEqual(redrivenByPoll ? published : interrupted);
+    }
+    if (redrivenByPoll) return;
+    // Nothing is lost for good: a later worker start, after completed-review
+    // discovery has run, replays the attempt.
+    const finishedAt = database.sqlite
+      .query<{ finished_at: string }, [string]>("SELECT finished_at FROM review_jobs WHERE id = ?")
+      .get(job.id)!.finished_at;
+    repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+    database.sqlite
+      .query(
+        "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
+      )
+      .run(new Date(Date.parse(finishedAt) + 1).toISOString(), repository.id);
+    expect(repositories.requeueWorkerShutdownReviews()).toBe(1);
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(outcome()).toEqual(published);
   } finally {
     database.close();
   }
