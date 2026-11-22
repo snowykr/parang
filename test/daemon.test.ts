@@ -3146,6 +3146,9 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
           ...reviewIdentity,
         };
       },
+      // As in production, the live assignment check is what records the
+      // request projection; passed CI alone never admits a review.
+      isReviewRequested: async () => true,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     const webhook = {

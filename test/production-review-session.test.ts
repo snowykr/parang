@@ -5,6 +5,7 @@ import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dispatchDaemonWebhook } from "../src/cli/daemon/lifecycle.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
@@ -5297,6 +5298,8 @@ interface HeadFirstAuthority {
   reviews?: PullRequestReview[];
   /** Runs when GitHub accepts a review POST, e.g. to consume the review request. */
   onPost?: (post: HeadFirstPost) => void;
+  /** Exact-head checks GitHub reports; none leaves CI unproven (PENDING). */
+  checks?: readonly { name: string; state: string; bucket: string; link: null; running: boolean }[];
 }
 
 interface HeadFirstPost {
@@ -5341,7 +5344,7 @@ async function headFirstReviewHarness(
     getCoherentPullRequestObservation: async () => {
       const live = livePullRequest();
       const description = createDescriptionObservationV1({ title: live.title, body: live.body });
-      const observation = { pullRequest: live, checks: [], description };
+      const observation = { pullRequest: live, checks: [...(authority.checks ?? [])], description };
       authority.afterCoherentRead?.();
       return observation;
     },
@@ -5859,6 +5862,126 @@ test("#73 head-first: a cleared same-head assignment publishes exactly one COMME
     expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
       request_epoch: sealedEpoch,
     });
+  } finally {
+    database.close();
+  }
+});
+
+// #73 head-first: "no new review triggers". A completed check is CI evidence
+// for a head the daemon already tracks; it is never by itself a reason to
+// review a pull request nobody asked the bot to review.
+test.each([
+  { prior: "an orphaned CI snapshot", posts: [] },
+  { prior: "a failed manual attempt", posts: [] },
+  { prior: "a queued manual attempt", posts: ["COMMENT"] },
+] as const)("#73 head-first: a completed check after $prior publishes $posts.length review(s) on an unrequested head", async ({
+  prior,
+  posts,
+}) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, githubHost: "github.com", useWebhook: true };
+    repositories.upsertRepository(configured);
+    const manualEpoch = "2026-09-03T00:00:00.000Z";
+    // Nobody is assigned on GitHub and no request projection was ever recorded.
+    // Its one check has completed successfully: the exact head is PASSED.
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: false,
+      requestedAt: manualEpoch,
+      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+    };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    let manual: ReviewJob | undefined;
+    if (prior === "an orphaned CI snapshot") {
+      const seen = await harness.control.refreshCi(configured, 7, headSha);
+      if (seen === undefined) throw new Error("expected a live CI observation");
+      repositories.recordCiSnapshot(
+        seen.repositoryId,
+        seen.pullRequestNumber,
+        seen.headSha,
+        seen.status,
+        seen.sourceUrl,
+        seen.running,
+        seen.ciFingerprint,
+        seen,
+      );
+    } else {
+      manual = admitNativeJob(repositories, configured, manualEpoch, false);
+      if (prior === "a failed manual attempt") {
+        // The scheduler's own runtime-failure path terminates the manual attempt.
+        await expect(
+          runOneReview(repositories, async () => {
+            throw new Error("controller crashed");
+          }),
+        ).rejects.toThrow("controller crashed");
+        expect(
+          database.sqlite.query("SELECT state, request_authority FROM review_jobs WHERE id = ?").get(manual.id),
+        ).toEqual({ state: "FAILED", request_authority: "manual" });
+      }
+    }
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_requests").get()).toEqual({ count: 0 });
+    const snapshotsBefore = database.sqlite
+      .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM ci_snapshots")
+      .get()!.count;
+
+    const dispatched = Promise.withResolvers<CiObservation>();
+    const production = createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest());
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: { github: {} }, repositories: [configured] },
+      { ...harness.control, webhookDebounceMs: 1, diagnose: ({ error }) => dispatched.reject(error) },
+      {
+        deliveryId: "check-suite-completed",
+        event: "check_suite",
+        payload: {
+          action: "completed",
+          repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
+          check_suite: { head_sha: headSha },
+        },
+      },
+      async (observation) => {
+        try {
+          await production(observation);
+          dispatched.resolve(observation);
+        } catch (error) {
+          dispatched.reject(error);
+        }
+      },
+    );
+    // The debounced refresh reads the real control runtime and hands the
+    // settled PASSED observation to the production dispatcher.
+    const observation = await Promise.race([
+      dispatched.promise,
+      Bun.sleep(5_000).then(() => {
+        throw new Error("the check webhook never reached the passed-review dispatcher");
+      }),
+    ]);
+    expect(observation).toMatchObject({ headSha, status: "PASSED", running: false });
+    expect(observation.reviewRequestAt).toBe(prior === "a queued manual attempt" ? manualEpoch : undefined);
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM ci_snapshots").get()!.count,
+    ).toBe(snapshotsBefore + 1);
+
+    const live = database.sqlite
+      .query("SELECT request_authority, request_epoch FROM review_jobs WHERE state IN ('QUEUED','RUNNING')")
+      .all();
+    const ran = await runOneReview(repositories, harness.runtime.executeReview);
+
+    expect({ live, ran, launches: harness.launches(), posts: harness.posts.map((post) => post.event) }).toEqual({
+      live: posts.length === 0 ? [] : [{ request_authority: "manual", request_epoch: manualEpoch }],
+      ran: posts.length > 0,
+      launches: posts.length,
+      posts: [...posts],
+    });
+    if (prior === "a failed manual attempt")
+      expect(
+        database.sqlite
+          .query("SELECT state, request_authority, request_epoch FROM review_jobs WHERE id = ?")
+          .get(manual!.id),
+      ).toEqual({ state: "FAILED", request_authority: "manual", request_epoch: manualEpoch });
   } finally {
     database.close();
   }

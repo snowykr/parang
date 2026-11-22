@@ -426,6 +426,34 @@ export function createProductionPassedReviewDispatcher(
       observation.projectionDigest === undefined
     )
       return;
+    // Passed CI authorizes a review; it never requests one. Automatic
+    // admission needs request evidence for this exact head: the request epoch
+    // the caller captured, a durable open projection, or work that is already
+    // admitted (manual included). CI alone only refreshes the snapshot.
+    const requested =
+      observation.reviewRequestAt !== undefined ||
+      repositories
+        .listOpenReviewRequests(repository.id)
+        .some(
+          (request) =>
+            request.pullRequestNumber === observation.pullRequestNumber &&
+            request.headSha.toLowerCase() === observation.headSha.toLowerCase(),
+        ) ||
+      repositories.getActiveReviewJobForHead(repository.id, observation.pullRequestNumber, observation.headSha) !==
+        undefined;
+    if (!requested) {
+      repositories.recordCiSnapshot(
+        observation.repositoryId,
+        observation.pullRequestNumber,
+        observation.headSha,
+        "PASSED",
+        observation.sourceUrl,
+        observation.running === true,
+        observation.ciFingerprint,
+        observation,
+      );
+      return;
+    }
     repositories.recordCiObservationWithAuthority({
       repositoryId: observation.repositoryId,
       pullRequestNumber: observation.pullRequestNumber,
