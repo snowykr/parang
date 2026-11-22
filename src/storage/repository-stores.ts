@@ -3131,6 +3131,31 @@ export class Repositories extends RepositoryWork {
     );
   }
 
+  /**
+   * A confirmed job-owned review also answers the request projection its own
+   * POST fence observed: an admitted attempt keeps its original request epoch
+   * while a same-head re-request moves the projection. A request projected
+   * only after that fence is a later re-request and stays open.
+   */
+  private settleRequestProjectionAnsweredAtFence(actionId: string, intentId: string, timestamp: string): void {
+    this.database.sqlite
+      .query(`UPDATE review_requests SET cleared_at = ?, cleared_reason = 'review_submitted'
+      WHERE cleared_at IS NULL AND EXISTS (
+        SELECT 1 FROM action_reservations AS confirmed
+        JOIN review_publication_intents AS intents ON intents.id = confirmed.publication_intent_id
+        WHERE confirmed.id = ? AND intents.id = ? AND confirmed.state = 'CONFIRMED' AND intents.state = 'CONFIRMED'
+          AND intents.channel = 'review'
+          AND intents.repository_id = review_requests.repository_id
+          AND intents.pull_request_number = review_requests.pull_request_number
+          AND lower(intents.head_sha) = lower(review_requests.head_sha)
+          AND CASE WHEN json_valid(confirmed.detail_json) THEN
+            json_extract(confirmed.detail_json, '$.projectedRequestEpochAtFence') =
+              COALESCE(review_requests.request_epoch, review_requests.requested_at, review_requests.observed_at)
+          END
+      )`)
+      .run(timestamp, actionId, intentId);
+  }
+
   fencePublicationV2(input: {
     readonly intentId: string;
     readonly actionId: string;
@@ -3490,7 +3515,7 @@ export class Repositories extends RepositoryWork {
           proof.owner_job_epoch,
         ).changes;
       if (runCompleted !== 1) throw new Error("confirmed publication did not complete its exact owner run");
-      if (proof.channel === "review")
+      if (proof.channel === "review") {
         this.recordCompletedReviewSnapshot({
           repositoryId: proof.repository_id,
           pullRequestNumber: proof.pull_request_number,
@@ -3502,6 +3527,8 @@ export class Repositories extends RepositoryWork {
           verifiedCommentReview: review.reviewState === "COMMENTED",
           submittedAt: review.submittedAt,
         });
+        this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);
+      }
       return true;
     });
   }
@@ -4304,7 +4331,7 @@ export class Repositories extends RepositoryWork {
             if (run !== 1) throw new Error("publication absence did not terminalize its exact owner tuple");
           }
         }
-        if (review && authority.channel === "review")
+        if (review && authority.channel === "review") {
           this.recordCompletedReviewSnapshot({
             repositoryId: authority.repository_id,
             pullRequestNumber: authority.pull_request_number,
@@ -4316,6 +4343,8 @@ export class Repositories extends RepositoryWork {
             verifiedCommentReview: review.reviewState === "COMMENTED",
             submittedAt: review.submittedAt,
           });
+          this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);
+        }
       }
       return input.observation === "MATCH"
         ? "confirmed"

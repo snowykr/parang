@@ -5,6 +5,7 @@ import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
@@ -29,7 +30,7 @@ import {
 import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
+import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 
 let fixtureWorkspaceRoot: string;
@@ -5290,6 +5291,12 @@ interface HeadFirstAuthority {
   /** Makes the authenticated live exact-head read fail closed during publication. */
   failLiveAuthority?: boolean;
   afterCoherentRead?: () => void;
+  /** Live PR description body; the fixture body when absent. */
+  body?: string;
+  /** Reviews GitHub lists for the PR; none when absent. */
+  reviews?: PullRequestReview[];
+  /** Runs when GitHub accepts a review POST, e.g. to consume the review request. */
+  onPost?: (post: HeadFirstPost) => void;
 }
 
 interface HeadFirstPost {
@@ -5310,12 +5317,12 @@ async function headFirstReviewHarness(
   readonly posts: readonly HeadFirstPost[];
   readonly launches: () => number;
 }> {
-  const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
   const posts: HeadFirstPost[] = [];
   let launches = 0;
   let publicationPreflight = false;
   const livePullRequest = () => ({
     ...pullRequest,
+    body: authority.body ?? pullRequest.body,
     headRefOid: authority.headSha,
     requestedReviewers: authority.requested ? ["reviewer"] : [],
   });
@@ -5332,7 +5339,9 @@ async function headFirstReviewHarness(
       return livePullRequest();
     },
     getCoherentPullRequestObservation: async () => {
-      const observation = { pullRequest: livePullRequest(), checks: [], description };
+      const live = livePullRequest();
+      const description = createDescriptionObservationV1({ title: live.title, body: live.body });
+      const observation = { pullRequest: live, checks: [], description };
       authority.afterCoherentRead?.();
       return observation;
     },
@@ -5349,10 +5358,12 @@ async function headFirstReviewHarness(
         : [],
     getPullRequestReviewRequests: async () =>
       authority.requested ? [{ login: "reviewer", requestedAt: authority.requestedAt }] : [],
-    getPullRequestReviews: async () => [],
+    getPullRequestReviews: async () => authority.reviews ?? [],
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
       if (!args.includes("POST")) throw new Error(`unexpected gateway invocation: ${args.join(" ")}`);
-      posts.push(JSON.parse(String(stdin)) as HeadFirstPost);
+      const post = JSON.parse(String(stdin)) as HeadFirstPost;
+      posts.push(post);
+      authority.onPost?.(post);
       return {
         exitCode: 0,
         stdout: JSON.stringify({ submitted_at: "2026-09-03T00:30:00.000Z" }),
@@ -5497,6 +5508,133 @@ test("#73 head-first: a newer same-head re-request retains the admitted attempt 
         .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?")
         .get(headSha),
     ).toEqual({ count: 1 });
+  } finally {
+    database.close();
+  }
+});
+
+/**
+ * One turn of the daemon CI poller for every pollable exact head, mirroring
+ * `refreshPendingCi` -> `applyCiObservation` in src/cli/daemon/lifecycle.ts with
+ * the production passed-review dispatcher.
+ */
+async function pollPendingCiOnce(
+  repositories: Repositories,
+  control: Awaited<ReturnType<typeof createProductionControlRuntime>>,
+): Promise<readonly CiObservation[]> {
+  const dispatchPassedReview = createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest());
+  const applied: CiObservation[] = [];
+  for (const pending of repositories.listPendingCiObservations(4, true)) {
+    const observation = await control.refreshCi(
+      repository,
+      pending.pullRequestNumber,
+      pending.headSha,
+      pending.requestAuthority === "manual",
+    );
+    if (!observation) continue;
+    const projected = repositories
+      .listOpenReviewRequests(pending.repositoryId)
+      .find(
+        (request) =>
+          request.pullRequestNumber === pending.pullRequestNumber &&
+          request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
+      );
+    const admissionEpoch = pending.reviewRequestAt ?? projected?.requestEpoch ?? projected?.requestedAt;
+    const effective: CiObservation =
+      observation.reviewRequestAt !== undefined || admissionEpoch === undefined
+        ? observation
+        : { ...observation, reviewRequestAt: admissionEpoch };
+    if (effective.status === "PASSED" && !effective.running) await dispatchPassedReview(effective);
+    else processCiObservation(repositories, effective);
+    applied.push(effective);
+  }
+  return applied;
+}
+
+test("#73 head-first: a review published under a superseded same-head request epoch is not repeated after a description edit", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = "2026-09-03T00:05:00.000Z";
+    const submittedAt = "2026-09-03T00:30:00.000Z";
+    const laterEpoch = "2026-09-03T00:45:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch, reviews: [] };
+    // GitHub consumes the reviewer's request when the review is submitted and
+    // lists the submitted review from then on.
+    authority.onPost = (post) => {
+      authority.requested = false;
+      authority.reviews!.push({
+        id: 123 + authority.reviews!.length,
+        state: post.event === "COMMENT" ? "COMMENTED" : "APPROVED",
+        commitId: post.commit_id,
+        login: "reviewer",
+        submittedAt,
+        body: post.body,
+      });
+    };
+    const observeRequest = (requestedAt: string): void =>
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt,
+      });
+    const requestRow = () =>
+      database.sqlite
+        .query<{ request_epoch: string; cleared_reason: string | null }, [string]>(
+          "SELECT request_epoch, cleared_reason FROM review_requests WHERE repository_id = ? AND pull_request_number = 7",
+        )
+        .get(repository.id);
+    let sessions = 0;
+    const harness = await headFirstReviewHarness(repositories, authority, async ({ control }) => {
+      if (++sessions !== 1) return;
+      // The reviewer is removed and re-added at the identical head mid-run,
+      // and the control loop projects the newer request before the POST.
+      authority.requestedAt = liveEpoch;
+      observeRequest(liveEpoch);
+      expect(await pollPendingCiOnce(repositories, control)).toHaveLength(1);
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    // The admitted attempt kept its epoch while the projection moved on.
+    expect(database.sqlite.query("SELECT state, request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      request_epoch: sealedEpoch,
+    });
+
+    // The author edits the PR description before open-PR discovery runs
+    // again; the CI poller and the worker each get another turn.
+    authority.body = `${pullRequest.body}\n\nEdited after the review was published.`;
+    const repolled = await pollPendingCiOnce(repositories, harness.control);
+    await runOneReview(repositories, harness.runtime.executeReview);
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.launches()).toBe(1);
+    // The published review answered the request its POST fence observed, so
+    // the edited head was neither polled nor admitted again.
+    expect(repolled).toEqual([]);
+    expect(requestRow()).toEqual({ request_epoch: liveEpoch, cleared_reason: "review_submitted" });
+    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([]);
+
+    // A genuinely new request on the same head still earns one new review.
+    authority.requested = true;
+    authority.requestedAt = laterEpoch;
+    observeRequest(laterEpoch);
+    expect(await pollPendingCiOnce(repositories, harness.control)).toHaveLength(1);
+    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([
+      expect.objectContaining({ id: job.id, headSha, state: "QUEUED", requestEpoch: laterEpoch }),
+    ]);
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(2);
+    expect(harness.posts).toHaveLength(2);
+    expect(harness.posts[1]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    expect(requestRow()).toEqual({ request_epoch: laterEpoch, cleared_reason: "review_submitted" });
+    expect(await pollPendingCiOnce(repositories, harness.control)).toEqual([]);
+    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([]);
   } finally {
     database.close();
   }
