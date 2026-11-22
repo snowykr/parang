@@ -124,6 +124,26 @@ export class RepositoryLifecycle {
   }
 
   /**
+   * Revokes live automatic jobs superseded by positive evidence that the PR
+   * moved to `headSha`. A manual review needs no request, so a request for
+   * another head does not own its lifecycle.
+   */
+  protected cancelLiveReviewJobsForOtherHeads(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+  ): number {
+    const rows = this.database.sqlite
+      .query<{ id: string }, [string, number, string]>(
+        "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) <> lower(?) AND state IN ('QUEUED', 'RUNNING') AND (request_authority IS NULL OR request_authority <> 'manual')",
+      )
+      .all(repositoryId, pullRequestNumber, headSha);
+    let cancelled = 0;
+    for (const row of rows) if (this.cancelLiveReviewJob(row.id, "head_changed")) cancelled += 1;
+    return cancelled;
+  }
+
+  /**
    * Releases only pre-publication state superseded by an authenticated
    * description edit.  AMBIGUOUS/RECONCILING rows that may already have
    * crossed the POST boundary remain available for read-only reconciliation.

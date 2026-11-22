@@ -41,11 +41,34 @@ import {
   type ReviewLaneState,
   type StartupReconciliation,
 } from "./repository-types.js";
-import { RepositoryWork } from "./repository-work.js";
+import { confirmedReviewAnswersProjectedRequestSql, RepositoryWork } from "./repository-work.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
 const LANE_DIAGNOSTIC_BYTES = 8_192;
+
+/**
+ * Projected request epoch visible to a job-owned fence: the single
+ * `review_requests` row for the action's exact head, cleared or not, read in the
+ * fence statement itself. Presence at the transaction orders it; wall-clock
+ * times are never compared.
+ */
+const projectedRequestEpochAtFenceSql = `(SELECT COALESCE(requests.request_epoch, requests.requested_at, requests.observed_at)
+        FROM review_requests AS requests
+        JOIN review_publication_intents AS intents ON intents.id = action_reservations.publication_intent_id
+        WHERE requests.repository_id = intents.repository_id
+          AND requests.pull_request_number = intents.pull_request_number
+          AND intents.channel = 'review'
+          AND lower(requests.head_sha) = lower(intents.head_sha))`;
+
+/**
+ * Rewrites an action detail while carrying the code-owned fence snapshot of the
+ * projected request epoch forward. Any value on the supplied detail is dropped;
+ * only the value already stored on the action row is retained.
+ */
+const actionDetailRetainingProjectedRequestEpochAtFenceSql = `json_patch(?, json_object(
+          'projectedRequestEpochAtFence', CASE WHEN json_valid(detail_json) THEN
+            json_extract(detail_json, '$.projectedRequestEpochAtFence') END))`;
 
 function assertPublisherIdHost(userId: string, publisherHost: string): void {
   if (typeof userId !== "string" || !/^[1-9][0-9]*$/.test(userId) || userId.trim() !== userId)
@@ -3108,6 +3131,31 @@ export class Repositories extends RepositoryWork {
     );
   }
 
+  /**
+   * A confirmed job-owned review also answers the request projection its own
+   * POST fence observed: an admitted attempt keeps its original request epoch
+   * while a same-head re-request moves the projection. A request projected
+   * only after that fence is a later re-request and stays open.
+   */
+  private settleRequestProjectionAnsweredAtFence(actionId: string, intentId: string, timestamp: string): void {
+    this.database.sqlite
+      .query(`UPDATE review_requests SET cleared_at = ?, cleared_reason = 'review_submitted'
+      WHERE cleared_at IS NULL AND EXISTS (
+        SELECT 1 FROM action_reservations AS confirmed
+        JOIN review_publication_intents AS intents ON intents.id = confirmed.publication_intent_id
+        WHERE confirmed.id = ? AND intents.id = ? AND confirmed.state = 'CONFIRMED' AND intents.state = 'CONFIRMED'
+          AND intents.channel = 'review'
+          AND intents.repository_id = review_requests.repository_id
+          AND intents.pull_request_number = review_requests.pull_request_number
+          AND lower(intents.head_sha) = lower(review_requests.head_sha)
+          AND CASE WHEN json_valid(confirmed.detail_json) THEN
+            json_extract(confirmed.detail_json, '$.projectedRequestEpochAtFence') =
+              COALESCE(review_requests.request_epoch, review_requests.requested_at, review_requests.observed_at)
+          END
+      )`)
+      .run(timestamp, actionId, intentId);
+  }
+
   fencePublicationV2(input: {
     readonly intentId: string;
     readonly actionId: string;
@@ -3123,9 +3171,16 @@ export class Repositories extends RepositoryWork {
     const timestamp = now();
     return this.database.transaction(() => {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
+      const fenceDetail = canonicalizeJson({
+        event: "post-fenced",
+        actionId: input.actionId,
+        target: input.target,
+      });
       return (
         this.database.sqlite
-          .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, publication_protocol = 'github_review_v1', post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = ?, updated_at = ?
+          .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, publication_protocol = 'github_review_v1', post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL,
+        detail_json = json_patch(?, json_object('projectedRequestEpochAtFence',
+          CASE WHEN action_reservations.owner_job_id IS NOT NULL THEN ${projectedRequestEpochAtFenceSql} END)), updated_at = ?
       WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND action_key = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ? AND lease_expires_at > ?
         AND EXISTS (
           SELECT 1 FROM review_publication_intents AS intents JOIN repositories ON repositories.id = intents.repository_id
@@ -3140,6 +3195,19 @@ export class Repositories extends RepositoryWork {
                   AND b.publisher_host = repositories.github_host)))
             AND repositories.provider = 'github'
             AND intents.state = 'ACTIVE' AND repositories.enabled = 1
+            AND (intents.channel <> 'review' OR NOT EXISTS (
+              -- A same-head review POST that is already fenced or being
+              -- reconciled owns the review channel until it settles.
+              SELECT 1 FROM action_reservations AS unresolved
+              JOIN review_publication_intents AS unresolved_intents
+                ON unresolved_intents.id = unresolved.publication_intent_id
+              WHERE unresolved.id <> action_reservations.id
+                AND unresolved.repository_id = intents.repository_id
+                AND unresolved.pull_request_number = intents.pull_request_number
+                AND lower(unresolved.head_sha) = lower(intents.head_sha)
+                AND unresolved.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+                AND unresolved_intents.channel = 'review'
+            ))
             AND (repositories.review_config_id IS NULL OR intents.review_config_id = repositories.review_config_id)
             AND (repositories.policy_digest IS NULL OR intents.policy_digest = repositories.policy_digest)
             AND EXISTS (
@@ -3196,6 +3264,29 @@ export class Repositories extends RepositoryWork {
                   AND jobs.projection_digest = intents.projection_digest
                   AND jobs.state = 'RUNNING' AND jobs.claim_token IS NOT NULL AND jobs.lease_expires_at > ?
                   AND (jobs.request_authority = 'manual' OR (
+                    -- A predecessor can reconcile while the successor awaits
+                    -- its last GitHub read. Recheck exact completion atomically.
+                    intents.channel <> 'review' OR (
+                      NOT EXISTS (
+                        SELECT 1 FROM completed_review_snapshots AS completed
+                        WHERE completed.rowid = (
+                          SELECT MAX(latest.rowid) FROM completed_review_snapshots AS latest
+                          WHERE latest.repository_id = intents.repository_id
+                            AND latest.pull_request_number = intents.pull_request_number
+                        ) AND lower(completed.head_sha) = lower(intents.head_sha)
+                          AND completed.status = 'RESOLVED'
+                          AND (jobs.request_epoch IS NULL OR completed.request_epoch = jobs.request_epoch)
+                          AND julianday(completed.submitted_at) IS NOT NULL
+                          AND (completed.review_state IN ('APPROVED','CHANGES_REQUESTED')
+                            OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
+                      )
+                      -- A durable confirmation of the predecessor can serve this
+                      -- same-head projected request after the owner row and CI
+                      -- moved on; it must still deny the automatic successor.
+                      AND NOT ${confirmedReviewAnswersProjectedRequestSql}
+                    )
+                  ))
+                  AND (jobs.request_authority = 'manual' OR (
                     EXISTS (
                       SELECT 1 FROM ci_snapshots AS ci
                       WHERE ci.repository_id = intents.repository_id AND ci.pull_request_number = intents.pull_request_number
@@ -3209,11 +3300,14 @@ export class Repositories extends RepositoryWork {
                             AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
                             AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest))
                     )
-                    AND EXISTS (
+                    -- Job-owned exact-head publication does not depend on an
+                    -- active request epoch; it must only not fence across an
+                    -- independently active different head.
+                    AND NOT EXISTS (
                       SELECT 1 FROM review_requests AS requests
                       WHERE requests.repository_id = intents.repository_id AND requests.pull_request_number = intents.pull_request_number
-                        AND requests.head_sha = intents.head_sha AND requests.cleared_at IS NULL
-                        AND COALESCE(requests.request_epoch, requests.requested_at, requests.observed_at) = intents.request_epoch
+                        AND requests.cleared_at IS NULL
+                        AND lower(requests.head_sha) <> lower(intents.head_sha)
                     )
                   ))
               )
@@ -3222,7 +3316,7 @@ export class Repositories extends RepositoryWork {
           .run(
             input.target,
             timestamp,
-            canonicalizeJson({ event: "post-fenced", actionId: input.actionId, target: input.target }),
+            fenceDetail,
             timestamp,
             input.actionId,
             input.intentId,
@@ -3291,13 +3385,18 @@ export class Repositories extends RepositoryWork {
     detail?: JsonValue,
   ): boolean {
     const timestamp = now();
+    const replacement =
+      detail === undefined
+        ? null
+        : canonicalizeJson(
+            detail !== null && typeof detail === "object" && !Array.isArray(detail) ? detail : { detail },
+          );
     return (
       this.database.sqlite
         .query(
-          "UPDATE action_reservations SET state = 'AMBIGUOUS', claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, detail_json = COALESCE(?, detail_json), updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'POST_FENCED' AND publication_target = ?",
+          `UPDATE action_reservations SET state = 'AMBIGUOUS', claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, detail_json = COALESCE(${actionDetailRetainingProjectedRequestEpochAtFenceSql}, detail_json), updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'POST_FENCED' AND publication_target = ?`,
         )
-        .run(detail === undefined ? null : canonicalizeJson(detail), timestamp, actionId, intentId, target).changes ===
-      1
+        .run(replacement, timestamp, actionId, intentId, target).changes === 1
     );
   }
 
@@ -3310,15 +3409,20 @@ export class Repositories extends RepositoryWork {
     readonly review: PublicationReviewResult;
   }): boolean {
     const timestamp = now();
+    const confirmationDetail = canonicalizeJson({
+      event: "post-confirmed",
+      actionId: input.actionId,
+      target: input.publicationTarget,
+    });
     return this.database.transaction(() => {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
       const changed = this.database.sqlite
-        .query(`UPDATE action_reservations SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ?, detail_json = ?
+        .query(`UPDATE action_reservations SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ?, detail_json = ${actionDetailRetainingProjectedRequestEpochAtFenceSql}
         WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND state = 'POST_FENCED' AND publication_target = ? AND publication_protocol = 'github_review_v1'`)
         .run(
           timestamp,
           timestamp,
-          canonicalizeJson({ event: "post-confirmed", actionId: input.actionId, target: input.publicationTarget }),
+          confirmationDetail,
           input.actionId,
           input.intentId,
           input.identityDigest,
@@ -3353,15 +3457,17 @@ export class Repositories extends RepositoryWork {
         .get(input.actionId, input.intentId);
       if (proof == null) throw new Error("confirmed publication lost its exact owner proof");
       const review = verifiedPublicationReview(input.review, proof.head_sha, input.publicationTarget, proof.verdict);
-      this.database.sqlite.query("UPDATE action_reservations SET detail_json = ? WHERE id = ?").run(
-        canonicalizeJson({
-          event: "post-confirmed",
-          actionId: input.actionId,
-          target: input.publicationTarget,
-          ...review,
-        }),
-        input.actionId,
-      );
+      const confirmedDetail = canonicalizeJson({
+        event: "post-confirmed",
+        actionId: input.actionId,
+        target: input.publicationTarget,
+        ...review,
+      });
+      this.database.sqlite
+        .query(
+          `UPDATE action_reservations SET detail_json = ${actionDetailRetainingProjectedRequestEpochAtFenceSql} WHERE id = ?`,
+        )
+        .run(confirmedDetail, input.actionId);
       if (proof.source_tree_id !== null) {
         const tree = this.readReviewAgentTreeV2(proof.source_tree_id);
         const independentBinding = this.database.sqlite
@@ -3409,7 +3515,7 @@ export class Repositories extends RepositoryWork {
           proof.owner_job_epoch,
         ).changes;
       if (runCompleted !== 1) throw new Error("confirmed publication did not complete its exact owner run");
-      if (proof.channel === "review")
+      if (proof.channel === "review") {
         this.recordCompletedReviewSnapshot({
           repositoryId: proof.repository_id,
           pullRequestNumber: proof.pull_request_number,
@@ -3421,6 +3527,8 @@ export class Repositories extends RepositoryWork {
           verifiedCommentReview: review.reviewState === "COMMENTED",
           submittedAt: review.submittedAt,
         });
+        this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);
+      }
       return true;
     });
   }
@@ -4023,16 +4131,17 @@ export class Repositories extends RepositoryWork {
           typeof detail !== "object" ||
           !("absenceObservedAt" in detail)
         ) {
+          const absenceDetail = canonicalizeJson({
+            phase: "reconciliation",
+            code: "publication_absence_unconfirmed",
+            absenceObservedAt: timestamp,
+          });
           const deferred = this.database.sqlite
             .query(
-              "UPDATE action_reservations SET state = 'AMBIGUOUS', reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, detail_json = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ?",
+              `UPDATE action_reservations SET state = 'AMBIGUOUS', reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, detail_json = ${actionDetailRetainingProjectedRequestEpochAtFenceSql}, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ?`,
             )
             .run(
-              canonicalizeJson({
-                phase: "reconciliation",
-                code: "publication_absence_unconfirmed",
-                absenceObservedAt: timestamp,
-              }),
+              absenceDetail,
               timestamp,
               input.actionId,
               input.intentId,
@@ -4106,10 +4215,18 @@ export class Repositories extends RepositoryWork {
           state === "CONFIRMED"
             ? verifiedPublicationReview(input.review, authority.head_sha, input.publicationTarget, authority.verdict)
             : undefined;
-        if (review)
+        if (review) {
+          const reconciledDetail = canonicalizeJson({
+            phase: "publication",
+            code: "publication_reconciled",
+            ...review,
+          });
           this.database.sqlite
-            .query("UPDATE action_reservations SET detail_json = ? WHERE id = ?")
-            .run(canonicalizeJson({ phase: "publication", code: "publication_reconciled", ...review }), input.actionId);
+            .query(
+              `UPDATE action_reservations SET detail_json = ${actionDetailRetainingProjectedRequestEpochAtFenceSql} WHERE id = ?`,
+            )
+            .run(reconciledDetail, input.actionId);
+        }
         if (
           (authority.source_tree_id !== null || authority.channel === "review") &&
           (authority.owner_job_id === null ||
@@ -4214,7 +4331,7 @@ export class Repositories extends RepositoryWork {
             if (run !== 1) throw new Error("publication absence did not terminalize its exact owner tuple");
           }
         }
-        if (review && authority.channel === "review")
+        if (review && authority.channel === "review") {
           this.recordCompletedReviewSnapshot({
             repositoryId: authority.repository_id,
             pullRequestNumber: authority.pull_request_number,
@@ -4226,6 +4343,8 @@ export class Repositories extends RepositoryWork {
             verifiedCommentReview: review.reviewState === "COMMENTED",
             submittedAt: review.submittedAt,
           });
+          this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);
+        }
       }
       return input.observation === "MATCH"
         ? "confirmed"

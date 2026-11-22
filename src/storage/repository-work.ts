@@ -1903,6 +1903,33 @@ const encodePullRequestSummaryDocumentSafe = (document: PullRequestSummaryDocume
 const encodeNormalizedReviewDocumentSafe = (document: NormalizedReviewDocument): string =>
   encodeNormalizedReviewDocument(document);
 
+// Correlates with the candidate `intents` identity at admission and at the
+// POST fence. Request coverage is neither a new sealed epoch nor a property
+// of the mutable job row or its CI fingerprint.
+export const confirmedReviewAnswersProjectedRequestSql = `EXISTS (
+  SELECT 1 FROM review_requests AS projected
+  JOIN review_publication_intents AS predecessor
+    ON predecessor.repository_id = projected.repository_id
+    AND predecessor.pull_request_number = projected.pull_request_number
+    AND lower(predecessor.head_sha) = lower(projected.head_sha)
+  JOIN action_reservations AS confirmed ON confirmed.publication_intent_id = predecessor.id
+    AND confirmed.identity_digest = predecessor.identity_digest AND confirmed.action_key = predecessor.action_key
+  WHERE projected.repository_id = intents.repository_id
+    AND projected.pull_request_number = intents.pull_request_number
+    AND lower(projected.head_sha) = lower(intents.head_sha)
+    AND lower(predecessor.base_sha) = lower(intents.base_sha)
+    AND predecessor.review_config_id = intents.review_config_id AND predecessor.policy_digest IS intents.policy_digest
+    AND predecessor.observed_description_digest IS intents.observed_description_digest
+    AND predecessor.projection_digest IS intents.projection_digest
+    AND predecessor.channel = 'review' AND predecessor.state = 'CONFIRMED' AND confirmed.state = 'CONFIRMED'
+    AND confirmed.owner_job_epoch = predecessor.evidence_epoch
+    AND confirmed.publication_target IN ('formal_review','pr_comment')
+    AND CASE WHEN json_valid(confirmed.detail_json) THEN
+      json_extract(confirmed.detail_json, '$.projectedRequestEpochAtFence') =
+        COALESCE(projected.request_epoch, projected.requested_at, projected.observed_at)
+    END
+)`;
+
 export class RepositoryWork extends RepositoryLifecycle {
   /** Queue incarnation identity, not a wall-clock event or admission epoch. */
   private nextQueueRequestedAt(jobId: string): string {
@@ -2398,6 +2425,21 @@ export class RepositoryWork extends RepositoryLifecycle {
     return rows.map(mapJob);
   }
 
+  /** Returns the oldest live job for one exact head, independent of request visibility. */
+  getActiveReviewJobForHead(repositoryId: string, pullRequestNumber: number, headSha: string): ReviewJob | undefined {
+    const row = this.database.sqlite
+      .query<JobRow, [string, number, string]>(
+        `SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority
+       FROM review_jobs
+       WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+         AND state IN ('QUEUED', 'RUNNING')
+       ORDER BY requested_at, rowid, id
+       LIMIT 1`,
+      )
+      .get(repositoryId, pullRequestNumber, headSha);
+    return row === null || row === undefined ? undefined : mapJob(row);
+  }
+
   runningReviewJobIds(repositoryId: string, pullRequestNumber: number, headSha: string): readonly string[] {
     return this.database.sqlite
       .query<{ id: string }, [string, number, string]>(
@@ -2515,11 +2557,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       throw new TypeError("review request source must be webhook or poll");
     this.database.transaction(() => {
       const previous = this.database.sqlite
-        .query<
-          { head_sha: string; request_epoch: string | null; requested_at: string | null; cleared_at: string | null },
-          [string, number]
-        >(
-          "SELECT head_sha, request_epoch, requested_at, cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+        .query<{ head_sha: string; cleared_at: string | null }, [string, number]>(
+          "SELECT head_sha, cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
         )
         .get(request.repositoryId, request.pullRequestNumber);
       // A delayed review_requested delivery must not resurrect a consumed
@@ -2549,8 +2588,27 @@ export class RepositoryWork extends RepositoryLifecycle {
             "SELECT MAX(request_epoch) AS request_epoch FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED', 'MERGED')",
           )
           .get(request.repositoryId, request.pullRequestNumber, request.headSha);
-        const durableRequestEpoch = [local?.request_epoch, intent?.request_epoch, remote?.request_epoch]
-          .filter((value): value is string => value !== null && value !== undefined)
+        // Confirmation clears the projection its POST fence observed, which a
+        // same-head re-request during the run leaves later than the admitted
+        // epoch the job, intent, and snapshot keep. That fence-observed epoch
+        // is consumed too; only a strictly later request reopens the head.
+        const fenced = this.database.sqlite
+          .query<{ request_epoch: string | null }, [string, number, string]>(
+            `SELECT MAX(CASE WHEN json_valid(actions.detail_json) THEN
+               json_extract(actions.detail_json, '$.projectedRequestEpochAtFence') END) AS request_epoch
+           FROM action_reservations AS actions JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
+           WHERE intents.repository_id = ? AND intents.pull_request_number = ? AND lower(intents.head_sha) = lower(?)
+             AND intents.channel = 'review' AND actions.publication_target IN ('formal_review','pr_comment')
+             AND actions.state = 'CONFIRMED' AND intents.state = 'CONFIRMED'`,
+          )
+          .get(request.repositoryId, request.pullRequestNumber, request.headSha);
+        const durableRequestEpoch = [
+          local?.request_epoch,
+          intent?.request_epoch,
+          remote?.request_epoch,
+          fenced?.request_epoch,
+        ]
+          .filter((value): value is string => typeof value === "string")
           .sort()
           .at(-1);
         const requestAt = request.requestedAt === undefined ? undefined : Date.parse(request.requestedAt);
@@ -2596,23 +2654,24 @@ export class RepositoryWork extends RepositoryLifecycle {
           request.source,
           timestamp,
         );
-      const current = this.database.sqlite
-        .query<{ head_sha: string; request_epoch: string | null }, [string, number]>(
-          "SELECT head_sha, request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
-        )
-        .get(request.repositoryId, request.pullRequestNumber);
-      const requestEpochChanged =
-        previous !== null && previous.cleared_at === null && previous.request_epoch !== current?.request_epoch;
+      // A same-head request epoch change is projection evidence only: an
+      // admitted analysis keeps its original epoch and the final publication
+      // boundary reads live GitHub state. Only a true active different-head
+      // request supersedes live work here.
       const headChanged =
         previous !== null &&
         previous.cleared_at === null &&
         previous.head_sha.toLowerCase() !== request.headSha.toLowerCase();
-      if (headChanged || requestEpochChanged)
-        this.cancelLiveReviewJobs(
-          request.repositoryId,
-          request.pullRequestNumber,
-          headChanged ? "head_changed" : "stale_request",
-        );
+      if (headChanged) this.cancelLiveReviewJobs(request.repositoryId, request.pullRequestNumber, "head_changed");
+      // A withdrawal is projection-only, so live work can outlive a cleared
+      // (or never recorded) projection. A request this upsert establishes for
+      // a different head is the same positive evidence that the head moved:
+      // without it the old-head job stays QUEUED but unclaimable until the new
+      // head becomes eligible. Rediscovery of an already open same-head
+      // projection establishes nothing and supersedes nothing. Work already
+      // admitted for the requested head is untouched.
+      else if (previous === null || previous === undefined || previous.cleared_at !== null)
+        this.cancelLiveReviewJobsForOtherHeads(request.repositoryId, request.pullRequestNumber, request.headSha);
     });
   }
 
@@ -2625,13 +2684,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     const boundedReason = terminalError(reason);
     this.database.transaction(() => {
       const timestamp = now();
-      const updated = this.database.sqlite
+      // Projection-only clear: lifecycle closure/draft handling owns job
+      // cancellation. An already admitted exact-head analysis must survive a
+      // request removal while the final publication boundary revalidates live
+      // GitHub state.
+      this.database.sqlite
         .query(
           "UPDATE review_requests SET cleared_at = ?, cleared_reason = ? WHERE repository_id = ? AND pull_request_number = ? AND cleared_at IS NULL AND (? IS NULL OR lower(head_sha) = lower(?))",
         )
         .run(timestamp, boundedReason, repositoryId, pullRequestNumber, headSha ?? null, headSha ?? null);
-      if (updated.changes === 1)
-        this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "request_not_active", undefined, "assignment");
     });
   }
 
@@ -5414,15 +5475,17 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
         )
         .get(repositoryId, pullRequestNumber, headSha);
+      // A cleared projection blocks new automatic admission but must not
+      // revoke an already admitted live attempt; the final publication
+      // boundary revalidates live GitHub state.
       if (
         existingAuthority !== "manual" &&
         removedRequest &&
         removedRequest.cleared_at !== null &&
-        status !== "CANCELLED"
-      ) {
-        this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
+        status !== "CANCELLED" &&
+        existingRequest === null
+      )
         return null;
-      }
       if (running) {
         if (existingAuthority !== "manual") {
           this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "ci_running");
@@ -5467,7 +5530,10 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Returns each PR's latest exact-head observation that can still affect a review. */
-  listPendingCiObservations(limit = REVIEW_REQUEST_RECONCILIATION_LIMIT): readonly PendingCiObservation[] {
+  listPendingCiObservations(
+    limit = REVIEW_REQUEST_RECONCILIATION_LIMIT,
+    pollableOnly = false,
+  ): readonly PendingCiObservation[] {
     if (!Number.isSafeInteger(limit) || limit < 1)
       throw new TypeError("pending CI observation limit must be a positive safe integer");
     const rows = this.database.sqlite
@@ -5481,7 +5547,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           ci_fingerprint: string | null;
           request_authority: "assignment" | "manual" | null;
         },
-        [number]
+        [number, number]
       >(`WITH latest_ci_by_pr AS (
       SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
       FROM ci_snapshots GROUP BY repository_id, pull_request_number
@@ -5512,8 +5578,13 @@ export class RepositoryWork extends RepositoryLifecycle {
       AND current.pull_request_number = authorities.pull_request_number AND current.head_sha = authorities.head_sha
       JOIN latest_ci_by_head AS latest ON latest.rowid = current.rowid
     WHERE current.status IN ('PENDING','FAILED','PASSED')
+      AND (? = 0 OR authorities.review_request_at IS NOT NULL OR EXISTS (
+        SELECT 1 FROM review_jobs AS admitted WHERE admitted.repository_id = current.repository_id
+          AND admitted.pull_request_number = current.pull_request_number AND lower(admitted.head_sha) = lower(current.head_sha)
+          AND admitted.state IN ('QUEUED','RUNNING')
+      ))
     ORDER BY authorities.review_request_at IS NULL, current.rowid LIMIT ?`)
-      .all(Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT));
+      .all(pollableOnly ? 1 : 0, Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT));
     return rows
       .filter((row) => this.activeOperatorStopForPullRequest(row.repository_id, row.pull_request_number) === undefined)
       .map((row) => ({
@@ -5717,6 +5788,61 @@ export class RepositoryWork extends RepositoryLifecycle {
         : null;
     });
   }
+  /**
+   * Binds a raw CI authorization fingerprint to the head's latest material
+   * transition into revoked CI authority. A job row holds either form of the
+   * same authorization: admission stores this bound form and a claim seals the
+   * raw fingerprint of the snapshot it ran under.
+   */
+  private revocationBoundCiFingerprint(
+    repository: Readonly<{ requirePassedCi?: boolean }>,
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    baseFingerprint: string,
+  ): string {
+    const lastRevocationTransition = this.database.sqlite
+      .query<
+        { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number },
+        [string, number, string]
+      >(`SELECT snapshot.authorization_fingerprint, snapshot.status, snapshot.running, snapshot.rowid
+      FROM ci_snapshots snapshot JOIN repositories ON repositories.id = snapshot.repository_id
+      WHERE snapshot.repository_id = ? AND snapshot.pull_request_number = ?
+        AND snapshot.head_sha = ? AND snapshot.status <> 'PASSED'
+        AND (repositories.review_config_id IS NULL OR snapshot.review_config_id IS NULL OR snapshot.review_config_id = repositories.review_config_id)
+        AND (repositories.policy_digest IS NULL OR snapshot.policy_digest IS NULL OR snapshot.policy_digest = repositories.policy_digest)
+        AND NOT EXISTS (SELECT 1 FROM ci_snapshots prior WHERE prior.repository_id = snapshot.repository_id
+          AND prior.pull_request_number = snapshot.pull_request_number AND prior.head_sha = snapshot.head_sha
+          AND (repositories.review_config_id IS NULL OR prior.review_config_id IS NULL OR prior.review_config_id = repositories.review_config_id)
+          AND (repositories.policy_digest IS NULL OR prior.policy_digest IS NULL OR prior.policy_digest = repositories.policy_digest)
+          AND prior.rowid = (SELECT MAX(previous.rowid) FROM ci_snapshots previous
+            WHERE previous.repository_id = snapshot.repository_id AND previous.pull_request_number = snapshot.pull_request_number
+              AND previous.head_sha = snapshot.head_sha AND previous.rowid < snapshot.rowid
+              AND (repositories.review_config_id IS NULL OR previous.review_config_id IS NULL OR previous.review_config_id = repositories.review_config_id)
+              AND (repositories.policy_digest IS NULL OR previous.policy_digest IS NULL OR previous.policy_digest = repositories.policy_digest))
+          AND prior.status = snapshot.status AND prior.running = snapshot.running
+          AND prior.authorization_fingerprint IS snapshot.authorization_fingerprint)
+      ORDER BY snapshot.rowid DESC LIMIT 1`)
+      .get(repositoryId, pullRequestNumber, headSha);
+    // Bind only the latest material transition into revoked CI authority.
+    // Equivalent polling rows compare equal to their predecessor and cannot
+    // churn the evidence epoch, while a real pass→revoke→pass cycle can
+    // authorize one fresh evaluation. When passed CI is not required, failed
+    // or pending CI does not revoke authority: retain the raw fingerprint
+    // used at claim time so identical observations cannot requeue the job.
+    return !requiresPassedCi(repository) || lastRevocationTransition == null
+      ? baseFingerprint
+      : sha256Hex(
+          canonicalizeJson({
+            current: baseFingerprint,
+            lastRevocation:
+              lastRevocationTransition.authorization_fingerprint ??
+              ciFingerprint(headSha, lastRevocationTransition.status, lastRevocationTransition.running === 1),
+            transition: lastRevocationTransition.rowid,
+          }),
+        );
+  }
+
   enqueueReviewForPassedHead(
     repositoryId: string,
     pullRequestNumber: number,
@@ -5742,12 +5868,23 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (!repository) return null;
       if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return null;
       const effectiveAuthority = requestAuthority;
+      const existing = this.database.sqlite
+        .query<JobRow, [string, number, string, string, string]>(
+          "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
+        )
+        .get(repositoryId, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId);
+      const admittedLive =
+        existing !== null && existing !== undefined && (existing.state === "QUEUED" || existing.state === "RUNNING");
       const removedRequest = this.database.sqlite
         .query<{ cleared_at: string | null }, [string, number, string]>(
           "SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
         )
         .get(repositoryId, pullRequestNumber, headSha);
-      if (effectiveAuthority !== "manual" && removedRequest && removedRequest.cleared_at !== null) return null;
+      // Projection-only clear evidence blocks a fresh automatic admission but
+      // never revokes exact-head analysis that was already admitted. Lifecycle
+      // closure/draft handling owns cancellation of live work.
+      if (effectiveAuthority !== "manual" && removedRequest && removedRequest.cleared_at !== null && !admittedLive)
+        return null;
       const activeRequest = this.database.sqlite
         .query<{ head_sha: string }, [string, number]>(
           "SELECT head_sha FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND cleared_at IS NULL",
@@ -5774,74 +5911,38 @@ export class RepositoryWork extends RepositoryLifecycle {
         !ciAllowsReview(requiresPassedCi(repository), current.status, current.running === 1, effectiveAuthority)
       )
         return null;
-      const request = this.database.sqlite
-        .query<
-          { request_epoch: string | null; requested_at: string | null; observed_at: string },
-          [string, number, string]
-        >(
-          "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
-        )
-        .get(repositoryId, pullRequestNumber, headSha);
-      const durableRequestEpoch = request?.request_epoch ?? request?.requested_at ?? request?.observed_at;
-      if (
-        effectiveAuthority !== "manual" &&
-        identity.requestEpoch !== undefined &&
-        durableRequestEpoch !== identity.requestEpoch
-      )
-        return null;
-      const requestEpoch =
-        identity.requestEpoch ?? request?.request_epoch ?? request?.requested_at ?? request?.observed_at;
-      if (this.hasEffectiveFormalReview(repositoryId, pullRequestNumber, headSha, requestEpoch)) return null;
       const baseFingerprint =
         identity.ciFingerprint ??
         current.authorization_fingerprint ??
         ciFingerprint(headSha, current.status, current.running === 1);
-      const lastRevocationTransition = this.database.sqlite
-        .query<
-          { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number },
-          [string, number, string]
-        >(`SELECT snapshot.authorization_fingerprint, snapshot.status, snapshot.running, snapshot.rowid
-        FROM ci_snapshots snapshot JOIN repositories ON repositories.id = snapshot.repository_id
-        WHERE snapshot.repository_id = ? AND snapshot.pull_request_number = ?
-          AND snapshot.head_sha = ? AND snapshot.status <> 'PASSED'
-          AND (repositories.review_config_id IS NULL OR snapshot.review_config_id IS NULL OR snapshot.review_config_id = repositories.review_config_id)
-          AND (repositories.policy_digest IS NULL OR snapshot.policy_digest IS NULL OR snapshot.policy_digest = repositories.policy_digest)
-          AND NOT EXISTS (SELECT 1 FROM ci_snapshots prior WHERE prior.repository_id = snapshot.repository_id
-            AND prior.pull_request_number = snapshot.pull_request_number AND prior.head_sha = snapshot.head_sha
-            AND (repositories.review_config_id IS NULL OR prior.review_config_id IS NULL OR prior.review_config_id = repositories.review_config_id)
-            AND (repositories.policy_digest IS NULL OR prior.policy_digest IS NULL OR prior.policy_digest = repositories.policy_digest)
-            AND prior.rowid = (SELECT MAX(previous.rowid) FROM ci_snapshots previous
-              WHERE previous.repository_id = snapshot.repository_id AND previous.pull_request_number = snapshot.pull_request_number
-                AND previous.head_sha = snapshot.head_sha AND previous.rowid < snapshot.rowid
-                AND (repositories.review_config_id IS NULL OR previous.review_config_id IS NULL OR previous.review_config_id = repositories.review_config_id)
-                AND (repositories.policy_digest IS NULL OR previous.policy_digest IS NULL OR previous.policy_digest = repositories.policy_digest))
-            AND prior.status = snapshot.status AND prior.running = snapshot.running
-            AND prior.authorization_fingerprint IS snapshot.authorization_fingerprint)
-        ORDER BY snapshot.rowid DESC LIMIT 1`)
-        .get(repositoryId, pullRequestNumber, headSha);
-      // Bind only the latest material transition into revoked CI authority.
-      // Equivalent polling rows compare equal to their predecessor and cannot
-      // churn the evidence epoch, while a real pass→revoke→pass cycle can
-      // authorize one fresh evaluation. When passed CI is not required, failed
-      // or pending CI does not revoke authority: retain the raw fingerprint
-      // used at claim time so identical observations cannot requeue the job.
-      const fingerprint =
-        !requiresPassedCi(repository) || lastRevocationTransition == null
-          ? baseFingerprint
-          : sha256Hex(
-              canonicalizeJson({
-                current: baseFingerprint,
-                lastRevocation:
-                  lastRevocationTransition.authorization_fingerprint ??
-                  ciFingerprint(headSha, lastRevocationTransition.status, lastRevocationTransition.running === 1),
-                transition: lastRevocationTransition.rowid,
-              }),
-            );
-      const existing = this.database.sqlite
-        .query<JobRow, [string, number, string, string, string]>(
-          "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
-        )
-        .get(repositoryId, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId);
+      const fingerprint = this.revocationBoundCiFingerprint(
+        repository,
+        repositoryId,
+        pullRequestNumber,
+        headSha,
+        baseFingerprint,
+      );
+      // An unresolved same-head review POST keeps its original job and epoch.
+      // Automatic rediscovery must not mint a new evidence epoch or overwrite
+      // the terminal owner row, whether or not CI authority changed meanwhile:
+      // the publication fence stays closed until the prior action settles, so
+      // an admitted successor could only analyze, reserve, and be rejected.
+      // The successor waits for reconciliation; once the action is CONFIRMED or
+      // ABSENT the next CI observation is evaluated normally. Manual admission
+      // is fenced separately below.
+      if (effectiveAuthority !== "manual") {
+        const unresolvedPost = this.database.sqlite
+          .query<{ id: string }, [string, number, string]>(`SELECT actions.id
+            FROM action_reservations AS actions
+            JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
+            WHERE actions.repository_id = ? AND actions.pull_request_number = ?
+              AND lower(actions.head_sha) = lower(?) AND intents.channel = 'review'
+              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+            LIMIT 1`)
+          .get(repositoryId, pullRequestNumber, headSha);
+        if (unresolvedPost !== null && unresolvedPost !== undefined)
+          return existing === null || existing === undefined ? null : mapJob(existing);
+      }
       const descriptionIdentity =
         requestedDescriptionIdentity.observedDescriptionDigest === undefined &&
         requestedDescriptionIdentity.projectionDigest === undefined &&
@@ -5854,7 +5955,49 @@ export class RepositoryWork extends RepositoryLifecycle {
               projectionDigest: existing.projection_digest.toLowerCase(),
             }
           : requestedDescriptionIdentity;
+      const descriptionIdentityMatches =
+        existing === null || existing === undefined
+          ? false
+          : (existing.observed_description_digest?.toLowerCase() ?? undefined) ===
+              (descriptionIdentity.observedDescriptionDigest ?? undefined) &&
+            (existing.projection_digest?.toLowerCase() ?? undefined) ===
+              (descriptionIdentity.projectionDigest ?? undefined);
       const policyDigest = identity.policyDigest ?? identity.reviewConfigId;
+      const request = this.database.sqlite
+        .query<
+          { request_epoch: string | null; requested_at: string | null; observed_at: string },
+          [string, number, string]
+        >(
+          "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
+        )
+        .get(repositoryId, pullRequestNumber, headSha);
+      const durableRequestEpoch = request?.request_epoch ?? request?.requested_at ?? request?.observed_at;
+      // An admitted automatic attempt keeps its original request epoch. A
+      // same-head projection update (or projection-only clear) cannot reset
+      // analysis that already passed the independent base, policy,
+      // description, and CI authorization gates above. A genuine CI
+      // fingerprint change remains an independent guard; the row may hold the
+      // raw claim-time fingerprint or its revocation-bound admission form.
+      const preservesAdmittedEpoch =
+        admittedLive &&
+        effectiveAuthority !== "manual" &&
+        existing !== null &&
+        existing !== undefined &&
+        existing.request_epoch !== null &&
+        descriptionIdentityMatches &&
+        (existing.policy_digest ?? null) === policyDigest &&
+        (existing.ci_fingerprint === fingerprint || existing.ci_fingerprint === baseFingerprint);
+      if (
+        effectiveAuthority !== "manual" &&
+        !preservesAdmittedEpoch &&
+        identity.requestEpoch !== undefined &&
+        durableRequestEpoch !== identity.requestEpoch
+      )
+        return null;
+      const requestEpoch = preservesAdmittedEpoch
+        ? (existing?.request_epoch ?? undefined)
+        : (identity.requestEpoch ?? request?.request_epoch ?? request?.requested_at ?? request?.observed_at);
+      if (this.hasEffectiveFormalReview(repositoryId, pullRequestNumber, headSha, requestEpoch)) return null;
       const epoch = evidenceEpoch({
         repositoryId,
         pullRequestNumber,
@@ -5866,13 +6009,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         ciFingerprint: fingerprint,
         ...descriptionIdentity,
       });
-      const descriptionIdentityMatches =
-        existing === null || existing === undefined
-          ? false
-          : (existing.observed_description_digest?.toLowerCase() ?? undefined) ===
-              (descriptionIdentity.observedDescriptionDigest ?? undefined) &&
-            (existing.projection_digest?.toLowerCase() ?? undefined) ===
-              (descriptionIdentity.projectionDigest ?? undefined);
       if (effectiveAuthority === "manual") {
         const unsafePublication = this.database.sqlite
           .query<{ id: string }, [string, number]>(`SELECT actions.id FROM action_reservations actions
@@ -5895,6 +6031,29 @@ export class RepositoryWork extends RepositoryLifecycle {
           .get(existing.id, existing.evidence_epoch ?? null) !== null
       )
         return mapJob(existing);
+      if (effectiveAuthority !== "manual") {
+        const covered = this.database.sqlite
+          .query<{ covered: number }, [string, number, string, string, string, string, string | null, string | null]>(
+            `SELECT ${confirmedReviewAnswersProjectedRequestSql} AS covered FROM (
+              SELECT ? AS repository_id, ? AS pull_request_number, ? AS head_sha, ? AS base_sha,
+                ? AS review_config_id, ? AS policy_digest, ? AS observed_description_digest, ? AS projection_digest
+            ) AS intents`,
+          )
+          .get(
+            repositoryId,
+            pullRequestNumber,
+            headSha,
+            identity.baseSha,
+            identity.reviewConfigId,
+            policyDigest,
+            descriptionIdentity.observedDescriptionDigest ?? null,
+            descriptionIdentity.projectionDigest ?? null,
+          );
+        if (covered?.covered === 1)
+          return existing?.state === "COMPLETED" && existing.completion_code === "completed_publication"
+            ? mapJob(existing)
+            : null;
+      }
       if (
         existing !== null &&
         existing.state === "COMPLETED" &&
@@ -5915,13 +6074,15 @@ export class RepositoryWork extends RepositoryLifecycle {
         (existing.request_epoch ?? null) === (epoch.requestEpoch ?? null)
       ) {
         this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
+        // The claim sealed the raw fingerprint into the identity its worker
+        // publishes under. Rediscovery of that same authorization must not
+        // swap in the revocation-bound form: the exact-owner publication
+        // checks compare the row with the sealed identity.
+        const runningFingerprint = existing.ci_fingerprint === baseFingerprint ? baseFingerprint : fingerprint;
         this.database.sqlite
           .query("UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ? WHERE id = ? AND state = 'RUNNING'")
-          .run(current.id, epoch.ciFingerprint ?? null, existing.id);
-        return {
-          ...mapJob(existing),
-          ...(epoch.ciFingerprint === undefined ? {} : { ciFingerprint: epoch.ciFingerprint }),
-        };
+          .run(current.id, runningFingerprint, existing.id);
+        return { ...mapJob(existing), ciFingerprint: runningFingerprint };
       }
       if (existing !== null && existing.state === "RUNNING" && existing.evidence_epoch === epoch.digest) {
         this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
@@ -6186,13 +6347,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND lower(latest_ci.head_sha) = lower(review_jobs.head_sha)
         AND (review_jobs.request_authority = 'manual' OR latest_ci.running = 0)
         AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
-        AND (review_jobs.request_authority = 'manual' OR NOT EXISTS (
-          SELECT 1 FROM review_requests AS removed_request
-          WHERE removed_request.repository_id = review_jobs.repository_id
-            AND removed_request.pull_request_number = review_jobs.pull_request_number
-            AND lower(removed_request.head_sha) = lower(review_jobs.head_sha)
-            AND removed_request.cleared_at IS NOT NULL
-        ))
         AND NOT EXISTS (
           SELECT 1 FROM completed_review_snapshots AS completed
           WHERE completed.repository_id = review_jobs.repository_id
@@ -6220,6 +6374,24 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
               WHERE current.repository_id = completed.repository_id AND current.pull_request_number = completed.pull_request_number)
         )
+        AND NOT EXISTS (
+          -- A same-head review POST that is fenced or being reconciled keeps
+          -- the publication fence closed, so a successor queued meanwhile (for
+          -- example by a description edit, which bypasses CI admission) could
+          -- only analyze, reserve, and be denied in a one-second defer loop.
+          -- It waits unclaimed until that action settles. The action's own
+          -- owner epoch is not a successor.
+          SELECT 1 FROM action_reservations AS unresolved
+          JOIN review_publication_intents AS unresolved_intents
+            ON unresolved_intents.id = unresolved.publication_intent_id
+          WHERE unresolved.repository_id = review_jobs.repository_id
+            AND unresolved.pull_request_number = review_jobs.pull_request_number
+            AND lower(unresolved.head_sha) = lower(review_jobs.head_sha)
+            AND unresolved.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+            AND unresolved_intents.channel = 'review'
+            AND NOT (unresolved.owner_job_id IS review_jobs.id
+              AND unresolved.owner_job_epoch IS review_jobs.evidence_epoch)
+        )
         AND (review_jobs.completion_code IS NULL
           OR review_jobs.completion_code <> 'ci_running'
           OR (latest_ci.rowid > COALESCE(
@@ -6239,15 +6411,6 @@ export class RepositoryWork extends RepositoryLifecycle {
               AND lower(active_request.head_sha) = lower(review_jobs.head_sha)
           )
         ))
-        AND (review_jobs.request_authority = 'manual' OR NOT EXISTS (
-          SELECT 1 FROM review_requests AS newer_request
-          WHERE newer_request.repository_id = review_jobs.repository_id
-            AND newer_request.pull_request_number = review_jobs.pull_request_number
-            AND newer_request.cleared_at IS NULL
-            AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
-            AND COALESCE(newer_request.request_epoch, newer_request.requested_at, newer_request.observed_at)
-              > COALESCE(review_jobs.request_epoch, review_jobs.requested_at)
-        ))
       ORDER BY review_jobs.priority DESC, review_jobs.requested_at,
         review_jobs.rowid, review_jobs.id LIMIT 1`)
         .get(now());
@@ -6259,9 +6422,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         {
           baseSha: job.base_sha,
           reviewConfigId: job.review_config_id,
-          ...(job.request_authority === "manual" && job.request_epoch !== null
-            ? { requestEpoch: job.request_epoch }
-            : {}),
+          ...(job.request_epoch !== null && job.request_epoch !== undefined ? { requestEpoch: job.request_epoch } : {}),
           ...(job.policy_digest === null || job.policy_digest === undefined ? {} : { policyDigest: job.policy_digest }),
           ...(job.authorization_fingerprint === null ? {} : { ciFingerprint: job.authorization_fingerprint }),
           ...(job.observed_description_digest === null || job.observed_description_digest === undefined
@@ -6380,7 +6541,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /** Replays only a proven worker shutdown, without manufacturing new admission evidence. */
+  /**
+   * Replays only a proven worker shutdown, without manufacturing new admission evidence.
+   * The interrupted automatic attempt was already admitted for this exact head, so its
+   * request projection only has to still name that head: a later clear or same-head
+   * epoch change is projection evidence the final publication boundary revalidates live.
+   */
   requeueWorkerShutdownReviews(): number {
     return this.database.transaction(() => {
       const candidates = this.database.sqlite
@@ -6405,12 +6571,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         JOIN review_requests AS requests ON requests.repository_id = jobs.repository_id
           AND requests.pull_request_number = jobs.pull_request_number
-          AND requests.head_sha = jobs.head_sha AND requests.request_epoch = jobs.request_epoch
-          AND requests.cleared_at IS NULL
+          AND requests.head_sha = jobs.head_sha
         JOIN discovery_health AS completed_reviews ON completed_reviews.repository_id = jobs.repository_id
           AND completed_reviews.component = 'completed_reviews'
           AND completed_reviews.last_success_at > jobs.finished_at
         WHERE jobs.state = 'CANCELLED' AND jobs.completion_code = 'claim_cancelled'
+          AND jobs.request_epoch IS NOT NULL
+          AND (jobs.request_authority IS NULL OR jobs.request_authority != 'manual')
           AND runs.state = 'CANCELLED' AND runs.outcome_kind = 'claim_cancelled'
           AND runs.outcome_code = 'claim_cancelled'
           AND CASE WHEN json_valid(runs.detail_json) THEN json_extract(runs.detail_json, '$.reason') END = 'review worker shutdown'
@@ -6451,7 +6618,19 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (
           !current ||
           current.head_sha.toLowerCase() !== job.head_sha.toLowerCase() ||
-          (job.ci_fingerprint !== null && job.ci_fingerprint !== current.authorization_fingerprint) ||
+          // The interrupted row holds the raw claim-time fingerprint or, after
+          // a CI rediscovery during the run, its revocation-bound form.
+          (job.ci_fingerprint !== null &&
+            job.ci_fingerprint !== current.authorization_fingerprint &&
+            (current.authorization_fingerprint === null ||
+              job.ci_fingerprint !==
+                this.revocationBoundCiFingerprint(
+                  repository,
+                  job.repository_id,
+                  job.pull_request_number,
+                  job.head_sha,
+                  current.authorization_fingerprint,
+                ))) ||
           !ciAllowsReview(requiresPassedCi(repository), current.status, current.running === 1, "assignment") ||
           this.hasEffectiveFormalReview(job.repository_id, job.pull_request_number, job.head_sha, job.request_epoch)
         )
