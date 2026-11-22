@@ -492,6 +492,30 @@ test("a private key marker in one field cannot make the publication boundary era
   expect(body).toContain("Inspected exact-head tests");
   expect(redactCredentialMaterial(body)).toBe(body);
 
+  // Every model-supplied field is cleaned on its own, so none of them may leave
+  // an opening marker for a later closing marker to pair with at the boundary.
+  const opening = "-----BEGIN RSA PRIVATE KEY-----";
+  const everywhere = fixture();
+  everywhere.verdict = "CHANGES_REQUESTED";
+  everywhere.axes.A2!.verdict = "CHANGES_REQUESTED";
+  everywhere.summary = `Summary ${opening}`;
+  everywhere.verification = [`Verification ${opening}`];
+  everywhere.findings = [
+    {
+      ...finding(),
+      title: `Title ${opening}`,
+      explanation: `Explanation ${opening}`,
+      action: `Action ${opening}`,
+      evidence: { ...finding().evidence, quote: `quote ${opening}` },
+    },
+  ];
+  for (const axis of ["A1", "A2", "A3", "A4", "A5"]) everywhere.axes[axis]!.coverage = `Coverage ${opening}`;
+  everywhere.limitations = [`Limitation ${opening}`, "Closing -----END RSA PRIVATE KEY----- marker."];
+  const everywhereBody = renderNativeReview(parse(everywhere), sha256Hex("evidence"), marker, []);
+  expect(everywhereBody).not.toContain("BEGIN RSA PRIVATE KEY");
+  expect(everywhereBody).toContain("## Axis Coverage");
+  expect(redactCredentialMaterial(everywhereBody)).toBe(everywhereBody);
+
   // A key cut off before its closing line is still key material.
   const truncated = fixture();
   truncated.summary = `Leaked -----BEGIN OPENSSH PRIVATE KEY----- ${"b3BlbnNzaC1rZXktdjEA".repeat(4)}`;

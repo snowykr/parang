@@ -4599,6 +4599,13 @@ test("the host evidence reader never runs a checkout bunfig preload or loads its
     );
     // A loaded dotenv would point the reader's own git child at another repository.
     await writeFile(join(root, ".env"), "GIT_DIR=/nonexistent/pr-controlled\n");
+    // Other checkout files a runtime could consult from its working directory.
+    await mkdir(join(root, "node_modules", ".bin"), { recursive: true });
+    await writeFile(join(root, "node_modules", ".bin", "git"), "#!/bin/sh\necho shim > ./git-shim-ran\nexit 1\n", {
+      mode: 0o755,
+    });
+    await writeFile(join(root, "package.json"), '{"name":"pr","scripts":{"preinstall":"touch ./script-ran"}}\n');
+    await writeFile(join(root, "tsconfig.json"), '{"compilerOptions":{"baseUrl":".","paths":{"*":["./evil/*"]}}}\n');
     await runGit(["add", "."], root);
     await runGit(
       ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--quiet", "-m", "evidence"],
@@ -4630,7 +4637,8 @@ test("the host evidence reader never runs a checkout bunfig preload or loads its
     );
     const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
     expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: "expected evidence" });
-    expect(fs.existsSync(join(root, "pr-preload-ran"))).toBeFalse();
+    for (const marker of ["pr-preload-ran", "git-shim-ran", "script-ran"])
+      expect(fs.existsSync(join(root, marker))).toBeFalse();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
