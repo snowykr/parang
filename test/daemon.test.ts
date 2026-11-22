@@ -4547,7 +4547,7 @@ test("request-evidence errors, including rate limits, preserve active jobs", asy
     database.close();
   }
 });
-test("request discovery preserves an admitted old exact head while claims stay scoped to the active head", async () => {
+test("request discovery of a newer exact head supersedes an admitted old exact head", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -4577,9 +4577,209 @@ test("request discovery preserves an admitted old exact head while claims stay s
       database.sqlite
         .query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?")
         .get(stale.id),
-    ).toEqual({ state: "QUEUED", error: null });
-    // The newer active exact head still scopes claims; preservation is not promotion.
+    ).toEqual({ state: "CANCELLED", error: "head_changed" });
+    // An active request for a different head is positive evidence that the
+    // head moved; the old head must not linger as unclaimable QUEUED work.
     expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+test("#73: a re-request on a moved head supersedes old-head work that survived a withdrawal", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, externalId: "acme/widget", useWebhook: true, requirePassedCi: true };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    const config: ParangConfig = { providers: {}, repositories: [configured] };
+    const oldHead = "1".repeat(40);
+    const newHead = "2".repeat(40);
+    const live = { headSha: oldHead, requested: true, newHeadCi: "PENDING" as "PENDING" | "FAILED" | "PASSED" };
+    const runtime = {
+      isReviewRequested: async (_configured: unknown, _pullRequestNumber: number, observedHeadSha: string) =>
+        live.requested && observedHeadSha.toLowerCase() === live.headSha,
+      refreshCi: async (_configured: unknown, pullRequestNumber: number, observedHeadSha: string) => ({
+        repositoryId: configured.id,
+        pullRequestNumber,
+        headSha: observedHeadSha,
+        status: observedHeadSha === oldHead ? ("PASSED" as const) : live.newHeadCi,
+        ...reviewObservationIdentity(
+          configured.id,
+          pullRequestNumber,
+          observedHeadSha,
+          baseSha,
+          configured.reviewConfigId,
+        ),
+      }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+    };
+    let delivery = 0;
+    const deliver = (action: string, observedHeadSha: string) =>
+      dispatchDaemonWebhook(
+        repositories,
+        config,
+        runtime,
+        {
+          deliveryId: `moved-head-${++delivery}`,
+          event: "pull_request",
+          payload: {
+            action,
+            repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
+            pull_request: { number: 7, head: { sha: observedHeadSha } },
+            requested_reviewer: { login: "reviewer" },
+          },
+        },
+        dispatchPassedReview(repositories),
+      );
+    const jobs = () =>
+      database.sqlite
+        .query<{ head_sha: string; state: string; completion_code: string | null }, []>(
+          "SELECT head_sha, state, completion_code FROM review_jobs ORDER BY rowid",
+        )
+        .all();
+
+    await deliver("review_requested", oldHead);
+    expect(jobs()).toEqual([{ head_sha: oldHead, state: "QUEUED", completion_code: null }]);
+
+    // Withdrawal alone is projection-only: the admitted old-head job survives.
+    live.requested = false;
+    await deliver("review_request_removed", oldHead);
+    expect(repositories.listOpenReviewRequests(configured.id)).toEqual([]);
+    expect(jobs()).toEqual([{ head_sha: oldHead, state: "QUEUED", completion_code: null }]);
+
+    // The author pushes while nobody is requested: no request, no evidence.
+    live.headSha = newHead;
+    await deliver("synchronize", newHead);
+    expect(jobs()).toEqual([{ head_sha: oldHead, state: "QUEUED", completion_code: null }]);
+
+    // The reviewer is re-added on the new head whose CI is not yet eligible.
+    // The active different-head request is positive evidence that the head
+    // moved, so the old-head job must not linger as unclaimable QUEUED work.
+    live.requested = true;
+    await deliver("review_requested", newHead);
+    expect(repositories.listOpenReviewRequests(configured.id)).toMatchObject([{ headSha: newHead }]);
+    expect(jobs()).toEqual([{ head_sha: oldHead, state: "CANCELLED", completion_code: "head_changed" }]);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+
+    // Repeated observations of the pending head create nothing; the first
+    // eligible observation queues exactly one review for the latest head.
+    await deliver("review_requested", newHead);
+    live.newHeadCi = "FAILED";
+    await deliver("synchronize", newHead);
+    expect(jobs()).toEqual([{ head_sha: oldHead, state: "CANCELLED", completion_code: "head_changed" }]);
+    live.newHeadCi = "PASSED";
+    await deliver("synchronize", newHead);
+    await deliver("synchronize", newHead);
+    expect(jobs()).toEqual([
+      { head_sha: oldHead, state: "CANCELLED", completion_code: "head_changed" },
+      { head_sha: newHead, state: "QUEUED", completion_code: null },
+    ]);
+    expect(repositories.claimNextReviewJob()).toMatchObject({ headSha: newHead, state: "RUNNING" });
+  } finally {
+    database.close();
+  }
+});
+test("#73: a moved-head request spares same-head work and a plain withdrawal cancels nothing", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const oldHead = "1".repeat(40);
+    const newHead = "2".repeat(40);
+    const state = (jobId: string) =>
+      database.sqlite
+        .query<{ state: string; completion_code: string | null }, [string]>(
+          "SELECT state, completion_code FROM review_jobs WHERE id = ?",
+        )
+        .get(jobId);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 4712,
+      headSha: oldHead,
+      source: "webhook",
+    });
+    const admitted = repositories.recordCiAndEnqueue(repository.id, 4712, oldHead, "PASSED", undefined, reviewIdentity);
+    if (!admitted) throw new Error("expected an admitted old-head job");
+
+    // Withdraw, then re-request the identical head: same-head analysis is kept.
+    repositories.clearReviewRequest(repository.id, 4712, "Review request is no longer active", oldHead);
+    expect(state(admitted.id)).toEqual({ state: "QUEUED", completion_code: null });
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 4712,
+      headSha: oldHead,
+      source: "webhook",
+    });
+    expect(state(admitted.id)).toEqual({ state: "QUEUED", completion_code: null });
+    const running = repositories.claimNextReviewJob();
+    expect(running).toMatchObject({ id: admitted.id, state: "RUNNING" });
+
+    // Withdraw again, then a manual attempt is admitted head-first on the new
+    // head before any request names it.
+    repositories.clearReviewRequest(repository.id, 4712, "Review request is no longer active", oldHead);
+    repositories.recordCiSnapshot(repository.id, 4712, newHead, "PASSED");
+    const manual = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      4712,
+      newHead,
+      { ...reviewIdentity, requestEpoch: "2026-09-03T00:00:00.000Z" },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    if (!manual) throw new Error("expected a manual new-head job");
+    // Manual admission of the new head already superseded the old head.
+    expect(state(admitted.id)).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+
+    // The reviewer is then assigned on the new head. The cleared previous row
+    // names a different head, but the live job is for the requested head.
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 4712,
+      headSha: newHead,
+      source: "webhook",
+    });
+    expect(state(manual.id)).toEqual({ state: "QUEUED", completion_code: null });
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: manual.id, state: "RUNNING" });
+  } finally {
+    database.close();
+  }
+});
+test("#73: a moved-head request revokes a running old-head claim that survived a withdrawal", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const oldHead = "1".repeat(40);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 4712,
+      headSha: oldHead,
+      source: "webhook",
+    });
+    repositories.recordCiAndEnqueue(repository.id, 4712, oldHead, "PASSED", undefined, reviewIdentity);
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected a running old-head claim");
+    repositories.clearReviewRequest(repository.id, 4712, "Review request is no longer active", oldHead);
+    expect(repositories.heartbeatReviewJob(running.id, running.claimToken)).toBe("renewed");
+
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 4712,
+      headSha: "2".repeat(40),
+      source: "webhook",
+    });
+    // Same outcome as an uncleared previous projection: the claim is revoked
+    // and the worker heartbeat aborts the stale analysis.
+    expect(
+      database.sqlite
+        .query<{ state: string; completion_code: string | null }, [string]>(
+          "SELECT state, completion_code FROM review_jobs WHERE id = ?",
+        )
+        .get(running.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+    expect(repositories.heartbeatReviewJob(running.id, running.claimToken)).toBe("revoked");
   } finally {
     database.close();
   }
