@@ -178,7 +178,6 @@ export function githubWebhookReviewIntent(
         "reopened",
         "synchronize",
         "review_requested",
-
         "closed",
         "converted_to_draft",
         "ready_for_review",

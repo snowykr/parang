@@ -1340,13 +1340,11 @@ for (const predecessorOutcome of ["MATCH", "ABSENT"] as const) {
           evidence_epoch: owner.jobEpoch,
           request_epoch: requestEpoch,
         });
+        // Confirmation settled the request projection its fence observed, so
+        // rediscovery has no open request to admit under and returns nothing.
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          expect(rediscoverChangedCi(repositories, newerRequest)).toMatchObject({
-            id: owner.jobId,
-            state: "COMPLETED",
-            evidenceEpoch: owner.jobEpoch,
-            requestEpoch,
-          });
+          expect(rediscoverChangedCi(repositories, newerRequest)).toBeNull();
           expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(
             completedJob,
           );
