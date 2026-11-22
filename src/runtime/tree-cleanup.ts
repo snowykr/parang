@@ -1,5 +1,5 @@
 import type { Dirent } from "node:fs";
-import { chmod, readdir, rm } from "node:fs/promises";
+import { chmod, lstat, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 /**
@@ -10,7 +10,7 @@ import { join } from "node:path";
  * plain recursive remove fail with EACCES. Traversal is repaired once, then the
  * removal is best effort: an abandoned tree is removed by the stale sweep, and
  * a completed review is never discarded because its scratch directory resisted
- * deletion.
+ * deletion. A symbolic link is never followed, at the root or below it.
  */
 export async function removeTreeBestEffort(path: string): Promise<void> {
   const repair = async (target: string): Promise<void> => {
@@ -32,7 +32,15 @@ export async function removeTreeBestEffort(path: string): Promise<void> {
       await repair(join(target, entry.name));
     }
   };
-  await repair(path);
+  // Only a real directory is traversed. The path can sit in a model-writable
+  // checkout, where a review may have replaced it with a symbolic link: reading
+  // or chmodding through that link would walk and re-mode host files it names.
+  // Anything that is not a directory is unlinked as the single entry it is.
+  try {
+    if ((await lstat(path)).isDirectory()) await repair(path);
+  } catch {
+    // Already absent, or not inspectable: the removal below is still best effort.
+  }
   try {
     await rm(path, { recursive: true, force: true });
   } catch {}
