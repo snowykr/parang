@@ -5415,6 +5415,7 @@ async function headFirstReviewHarness(
   onSession: (session: {
     readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
   }) => void | Promise<void> = () => {},
+  configured: typeof repository = repository,
 ): Promise<{
   readonly runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
   readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
@@ -5477,13 +5478,13 @@ async function headFirstReviewHarness(
     },
   } as unknown as GhGateway);
   const control = await createProductionControlRuntime({
-    config: { providers: { github: {} }, repositories: [repository] },
+    config: { providers: { github: {} }, repositories: [configured] },
     repositories,
     environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
     seams: { gateway },
   });
   const runtime = await createProductionReviewWorkerRuntime({
-    config: { providers: { github: {} }, repositories: [repository] },
+    config: { providers: { github: {} }, repositories: [configured] },
     repositories,
     environment: {
       PARANG_GITHUB_USER_TOKEN: "github-token",
@@ -5507,8 +5508,9 @@ async function admitHeadFirstAssignedJob(
   repositories: Repositories,
   control: Awaited<ReturnType<typeof createProductionControlRuntime>>,
   sealedEpoch: string,
+  configured: typeof repository = repository,
 ): Promise<ReviewJob> {
-  repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+  repositories.upsertRepository({ ...configured, githubHost: "github.com" });
   repositories.upsertReviewRequest({
     repositoryId: repository.id,
     pullRequestNumber: 7,
@@ -5516,7 +5518,7 @@ async function admitHeadFirstAssignedJob(
     source: "poll",
     requestedAt: sealedEpoch,
   });
-  const observation = await control.refreshCi(repository, 7, headSha);
+  const observation = await control.refreshCi(configured, 7, headSha);
   expect(observation).toMatchObject({ headSha });
   const admitted = processCiObservation(repositories, observation!);
   if (admitted.job === null) throw new Error("assigned exact head did not admit");
@@ -5613,6 +5615,78 @@ test("#73 head-first: a newer same-head re-request retains the admitted attempt 
         .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?")
         .get(headSha),
     ).toEqual({ count: 1 });
+  } finally {
+    database.close();
+  }
+});
+
+// With required CI the exact head is normally observed before its checks
+// finish. Admission binds the passed fingerprint to that earlier revocation
+// while the claim seals the raw one; the attempt must still publish.
+test.each([
+  "the admitted request",
+  "a newer same-head request",
+] as const)("#73 head-first: required CI that was pending before it passed still publishes one formal review when CI is rediscovered for %s during the run", async (rediscovered) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true };
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = rediscovered === "the admitted request" ? sealedEpoch : "2026-09-03T00:05:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch, checks: [] };
+    const harness = await headFirstReviewHarness(
+      repositories,
+      authority,
+      async ({ control }) => {
+        // The control loop observes the same passed head again mid-run, with
+        // or without a `/re-review` having re-added the request meanwhile.
+        if (liveEpoch !== sealedEpoch) {
+          authority.requestedAt = liveEpoch;
+          repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestedAt: liveEpoch,
+          });
+        }
+        const observation = await control.refreshCi(configured, 7, headSha);
+        expect(observation).toMatchObject({ headSha, status: "PASSED" });
+        processCiObservation(repositories, observation!);
+        processCiObservation(repositories, observation!);
+      },
+      configured,
+    );
+    repositories.upsertRepository({ ...configured, githubHost: "github.com" });
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: sealedEpoch,
+    });
+    const unproven = await harness.control.refreshCi(configured, 7, headSha);
+    expect(unproven).toMatchObject({ headSha, status: "PENDING" });
+    expect(processCiObservation(repositories, unproven!).job).toBeNull();
+    authority.checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch, configured);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts.map((post) => ({ event: post.event, commit_id: post.commit_id }))).toEqual([
+      { event: "APPROVE", commit_id: headSha },
+    ]);
+    expect(
+      database.sqlite
+        .query("SELECT id, state, completion_code, request_epoch FROM review_jobs WHERE head_sha = ?")
+        .all(headSha),
+    ).toEqual([
+      { id: job.id, state: "COMPLETED", completion_code: "completed_publication", request_epoch: sealedEpoch },
+    ]);
+    expect(database.sqlite.query("SELECT state, publication_target FROM action_reservations").all()).toEqual([
+      { state: "CONFIRMED", publication_target: "formal_review" },
+    ]);
   } finally {
     database.close();
   }

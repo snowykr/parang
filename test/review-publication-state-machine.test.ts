@@ -739,6 +739,88 @@ for (const priorCi of ["PENDING", "FAILED"] as const) {
   });
 }
 
+for (const priorCi of ["PENDING", "FAILED"] as const)
+  for (const rediscovered of ["the admitted request", "a newer same-head request"] as const)
+    test(`a claimed attempt still fences after passed CI that followed ${priorCi} CI is rediscovered for ${rediscovered}`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories, priorCi);
+        const liveRequest =
+          rediscovered === "the admitted request"
+            ? requestEpoch
+            : new Date(Date.parse(requestEpoch) + 60_000).toISOString();
+        if (liveRequest !== requestEpoch)
+          repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestedAt: liveRequest,
+          });
+        // The worker holds the identity its claim sealed. An ordinary CI poll
+        // of the same authorization during the run must leave the job row
+        // naming that identity, or the exact-owner checks refuse to publish.
+        for (let attempt = 0; attempt < 2; attempt += 1)
+          expect(
+            repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+              baseSha,
+              reviewConfigId,
+              policyDigest,
+              requestEpoch: liveRequest,
+              ciFingerprint,
+              observedDescriptionDigest: description.observedDescriptionDigest,
+              projectionDigest: description.projection.projectionDigest,
+            }),
+          ).toMatchObject({
+            id: job.id,
+            state: "RUNNING",
+            requestEpoch,
+            evidenceEpoch: job.evidenceEpoch,
+            ciFingerprint: job.ciFingerprint,
+          });
+        expect(
+          database.sqlite
+            .query("SELECT state, request_epoch, evidence_epoch, ci_fingerprint FROM review_jobs WHERE id = ?")
+            .get(job.id),
+        ).toEqual({
+          state: "RUNNING",
+          request_epoch: requestEpoch,
+          evidence_epoch: job.evidenceEpoch!,
+          ci_fingerprint: job.ciFingerprint!,
+        });
+        const { input, owner } = nativePublicationFor(job, descriptionSnapshotKey);
+        const action = repositories.materializePublicationIntentV2(input);
+        const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+        if (!reservation) throw new Error("expected native reservation");
+        expect(
+          repositories.fencePublicationV2({
+            ...action,
+            actionKey: publicationActionKeyV2(input),
+            bodyDigest: input.nativeAuthority.bodyDigest,
+            publisherUserId: input.publisherUserId,
+            publisherHost: input.publisherHost,
+            claimToken: reservation.claimToken,
+            target: "formal_review",
+          }),
+        ).toBeTrue();
+        expect(
+          repositories.confirmPublicationPostV2({
+            ...action,
+            publicationTarget: "formal_review",
+            review: { ...publicationReview(), submittedAt: new Date(Date.parse(liveRequest) + 1_000).toISOString() },
+          }),
+        ).toBeTrue();
+        expect(
+          database.sqlite.query("SELECT state, publication_target FROM action_reservations ORDER BY created_at").all(),
+        ).toEqual([{ state: "CONFIRMED", publication_target: "formal_review" }]);
+        // The one review answered the request its fence observed.
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      } finally {
+        database.close();
+      }
+    });
+
 test("same-head pre-fence request waits for ambiguous publication settlement before admission", () => {
   const database = new ParangDatabase(":memory:");
   const clock = Date.now();

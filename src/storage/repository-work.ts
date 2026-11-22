@@ -6074,13 +6074,15 @@ export class RepositoryWork extends RepositoryLifecycle {
         (existing.request_epoch ?? null) === (epoch.requestEpoch ?? null)
       ) {
         this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
+        // The claim sealed the raw fingerprint into the identity its worker
+        // publishes under. Rediscovery of that same authorization must not
+        // swap in the revocation-bound form: the exact-owner publication
+        // checks compare the row with the sealed identity.
+        const runningFingerprint = existing.ci_fingerprint === baseFingerprint ? baseFingerprint : fingerprint;
         this.database.sqlite
           .query("UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ? WHERE id = ? AND state = 'RUNNING'")
-          .run(current.id, epoch.ciFingerprint ?? null, existing.id);
-        return {
-          ...mapJob(existing),
-          ...(epoch.ciFingerprint === undefined ? {} : { ciFingerprint: epoch.ciFingerprint }),
-        };
+          .run(current.id, runningFingerprint, existing.id);
+        return { ...mapJob(existing), ciFingerprint: runningFingerprint };
       }
       if (existing !== null && existing.state === "RUNNING" && existing.evidence_epoch === epoch.digest) {
         this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
