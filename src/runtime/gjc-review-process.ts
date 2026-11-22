@@ -2,6 +2,7 @@
 // `<GJC_CODING_AGENT_DIR>/.env` into this process. Do not move below an import.
 import "./review-process-hardening.js";
 import { closeSync, ftruncateSync, openSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "@gajae-code/ai/core";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { ReviewDiagnosticsObserver } from "./gjc-review-diagnostics.js";
@@ -269,8 +270,13 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
 }
 
 if (import.meta.main) {
-  const [preset, ...extra] = process.argv.slice(2);
-  if (!preset || extra.length) throw new TypeError("Expected review preset only; host prompt must use stdin");
+  const [preset, checkout, ...extra] = process.argv.slice(2);
+  if (!preset || !checkout || !isAbsolute(checkout) || extra.length)
+    throw new TypeError("Expected review preset and checkout only; host prompt must use stdin");
+  // The host starts this process outside the checkout so that neither Bun nor
+  // the SDK environment module, both evaluated before this line, could load a
+  // pull request's bunfig preload or dotenv. Only now does it become the cwd.
+  process.chdir(checkout);
   const input = splitReviewStdin(await Bun.stdin.text());
   if (!input.prompt.trim()) throw new TypeError("Expected host prompt on stdin");
   await runReviewProcess(preset, input.prompt, input.credentials);

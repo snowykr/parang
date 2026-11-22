@@ -1,6 +1,7 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { REVIEW_PROCESS_START_DIRECTORY } from "./bun-untrusted-cwd.js";
 import {
   buildGjcReviewProviderView,
   type ReviewBrokerEndpoint,
@@ -22,6 +23,12 @@ export async function buildGjcReviewSandbox(input: {
   readonly agentDir: string;
   readonly executionPath?: string;
   readonly terminalSocket?: string;
+  /**
+   * Starts the command in the sandbox's empty runtime directory instead of the
+   * checkout. A Bun process must not start in a reviewed checkout; it is given
+   * the returned `checkout` path and changes into it after its imports.
+   */
+  readonly startOutsideCheckout?: boolean;
   /** Required: a sandboxed child must never receive raw credentials. */
   readonly acquireAuthBroker: () => Promise<ReviewBrokerEndpoint>;
 }): Promise<{
@@ -29,6 +36,8 @@ export async function buildGjcReviewSandbox(input: {
   args: string[];
   environment: Record<string, string>;
   provider: ReviewProviderView;
+  /** Canonical checkout path as mounted inside the sandbox. */
+  checkout: string;
 }> {
   if (process.platform !== "linux") throw new Error("Review sandbox requires Linux bubblewrap");
   const cwd = await canonical(input.cwd);
@@ -162,10 +171,10 @@ export async function buildGjcReviewSandbox(input: {
       "--tmpfs",
       "/tmp",
       "--dir",
-      "/tmp/runtime",
+      REVIEW_PROCESS_START_DIRECTORY,
       "--chmod",
       "0700",
-      "/tmp/runtime",
+      REVIEW_PROCESS_START_DIRECTORY,
     ];
     const systemRoots = [
       "/usr/bin",
@@ -227,9 +236,9 @@ export async function buildGjcReviewSandbox(input: {
       if ([...bindings.keys(), ...writable].some((root) => contains(root, alias))) continue;
       args.push("--symlink", target, alias);
     }
-    const environment = { TMPDIR: "/tmp", XDG_RUNTIME_DIR: "/tmp/runtime" };
-    args.push("--chdir", cwd);
-    return { command: "/usr/bin/bwrap", args, environment, provider };
+    const environment = { TMPDIR: "/tmp", XDG_RUNTIME_DIR: REVIEW_PROCESS_START_DIRECTORY };
+    args.push("--chdir", input.startOutsideCheckout ? REVIEW_PROCESS_START_DIRECTORY : cwd);
+    return { command: "/usr/bin/bwrap", args, environment, provider, checkout: cwd };
   } catch (error) {
     await provider.cleanup();
     throw error;

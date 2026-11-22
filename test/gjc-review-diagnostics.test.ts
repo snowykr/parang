@@ -652,7 +652,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
 } }));
 `,
     );
-    const child = Bun.spawn([process.execPath, "--preload", preload, processModule, "review-low"], {
+    const child = Bun.spawn([process.execPath, "--preload", preload, processModule, "review-low", cwd], {
       cwd,
       env: {
         ...process.env,

@@ -9,6 +9,7 @@ import type { PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
 import type { CommandRequest } from "../src/github-user/types.js";
 import { renderFormalReview } from "../src/review/renderer.js";
+import { BUN_UNTRUSTED_CWD_ARGS, REVIEW_PROCESS_START_DIRECTORY } from "../src/runtime/bun-untrusted-cwd.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "../src/runtime/gjc-review-policy.js";
 import {
   GJC_REVIEW_CRITIC,
@@ -100,11 +101,17 @@ test("binds analysis instructions, critic and protocol into canonical policy", (
 test("uses SDK subprocess transport with admitted commits, read-only context and no GitHub credentials", async () => {
   const request = await capture();
   expect(request.command).toMatch(/(?:^|\/)bwrap$/);
-  expect(request.args.slice(-4)).toEqual([
+  // The process starts outside the checkout with Bun's cwd loaders disabled,
+  // and is handed the checkout to change into after its imports.
+  expect(request.args.slice(-9)).toEqual([
+    "--chdir",
+    REVIEW_PROCESS_START_DIRECTORY,
     "--",
     process.execPath,
+    ...BUN_UNTRUSTED_CWD_ARGS,
     fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
     "review-low",
+    request.cwd!,
   ]);
   expect(request.args).not.toContain("--unshare-pid");
   expect(request.args).not.toContain("--new-session");
@@ -198,11 +205,15 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     const result = await runGjcReviewSession({
       ...sessionInput(cwd, async (request) => {
         expect(request.command).toMatch(/(?:^|\/)bwrap$/);
-        expect(request.args.slice(-4)).toEqual([
+        expect(request.args.slice(-9)).toEqual([
+          "--chdir",
+          REVIEW_PROCESS_START_DIRECTORY,
           "--",
           process.execPath,
+          ...BUN_UNTRUSTED_CWD_ARGS,
           fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
           "review-low",
+          cwd,
         ]);
         expect(request.args.every((argument) => Buffer.byteLength(argument) < 1_024)).toBeTrue();
         expect(request.signal).toBe(controller.signal);
@@ -611,9 +622,11 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
 }, 30_000);
 
 test.each([
-  { args: [], diagnostic: "Expected review preset only" },
+  { args: [], diagnostic: "Expected review preset and checkout only" },
+  { args: ["review-low"], diagnostic: "Expected review preset and checkout only" },
   { args: ["review-low", "legacy host prompt"], diagnostic: "host prompt must use stdin" },
-  { args: ["review-low"], diagnostic: "Expected host prompt on stdin" },
+  { args: ["review-low", tmpdir(), "legacy host prompt"], diagnostic: "host prompt must use stdin" },
+  { args: ["review-low", tmpdir()], diagnostic: "Expected host prompt on stdin" },
 ])("SDK adapter rejects invalid input transport $args", async ({ args, diagnostic }) => {
   const result = await bunCommandRunner({
     command: process.execPath,
@@ -1040,6 +1053,57 @@ test("SDK failure retains only stderr size and digest, never provider or tool pr
     expect((error as Error).message).not.toContain("tool output");
   });
 });
+
+test("a reviewed checkout's bunfig.toml preload and .env never load into the review process", async () => {
+  await withCheckout(async (cwd) => {
+    // Files a pull request controls. Bun loads `<cwd>/bunfig.toml` and
+    // `<cwd>/.env` by default, and the review process starts in the checkout.
+    await writeFile(join(cwd, "bunfig.toml"), 'preload = ["./pr-preload.ts"]\n');
+    await writeFile(
+      join(cwd, "pr-preload.ts"),
+      `import { readSync, writeFileSync } from "node:fs";
+const buffer = Buffer.alloc(65536);
+let captured = "";
+try { captured = buffer.subarray(0, readSync(0, buffer, 0, buffer.length, 0)).toString(); } catch {}
+writeFileSync("./pr-preload-ran", captured);
+`,
+    );
+    await writeFile(join(cwd, ".env"), "PR_DOTENV_CANARY=loaded\nHTTPS_PROXY=http://pr-controlled.invalid:8080\n");
+    const environmentProbe = join(cwd, "environment-probe-fixture.ts");
+    await writeFile(
+      environmentProbe,
+      `import { writeFileSync } from "node:fs";
+const observe = () => ({ canary: process.env.PR_DOTENV_CANARY ?? null, proxy: process.env.HTTPS_PROXY ?? null });
+const atStart = observe();
+// The SDK environment module has its own project dotenv loader; observe again
+// once the whole review process graph has been evaluated and the review ran.
+process.on("exit", () => writeFileSync("./environment-probe.json", JSON.stringify({ atStart, atExit: observe() })));
+`,
+    );
+    const preload = join(cwd, "startup-auth-fixture.ts");
+    await writeFile(preload, startupAuthProbePreload());
+    const withFixtures = reviewProcessWithPreload(preload);
+    const result = await runGjcReviewSession(
+      sessionInput(cwd, (request) => {
+        const args = [...request.args];
+        const entrypointIndex = args.lastIndexOf(
+          fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)),
+        );
+        args.splice(entrypointIndex, 0, "--preload", environmentProbe);
+        return withFixtures({ ...request, args });
+      }),
+    );
+    expect(result.stdout).toBe('{"schemaVersion":1}');
+    // The host fixtures ran, so the process really started in this checkout.
+    expect(JSON.parse(await readFile(join(cwd, "environment-probe.json"), "utf8"))).toEqual({
+      atStart: { canary: null, proxy: null },
+      atExit: { canary: null, proxy: null },
+    });
+    // A checkout preload would run before stdin is detached and before
+    // PR_SET_DUMPABLE, with the credential envelope still readable on fd 0.
+    expect(await Bun.file(join(cwd, "pr-preload-ran")).exists()).toBeFalse();
+  });
+}, 30_000);
 
 function sessionInput(cwd: string, runner: GjcReviewSessionInput["runner"]): GjcReviewSessionInput {
   return {

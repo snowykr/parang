@@ -13,6 +13,7 @@ import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
+import { BUN_UNTRUSTED_CWD_ARGS } from "../src/runtime/bun-untrusted-cwd.js";
 import {
   controllerWorktreeMarker,
   controllerWorktreeMarkerName,
@@ -4475,7 +4476,7 @@ test("supervised immutable range transport accepts late citations in large blobs
       phase = `range-${JSON.stringify(args.slice(1))}`;
       const running = runner({
         command: process.execPath,
-        args: [helper, ...args],
+        args: [...BUN_UNTRUSTED_CWD_ARGS, helper, ...args],
         cwd: root,
         env: {
           PATH: process.env.PATH,
@@ -4584,6 +4585,56 @@ test("supervised immutable range transport accepts late citations in large blobs
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);
+test("the host evidence reader never runs a checkout bunfig preload or loads its dotenv", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-evidence-untrusted-cwd-"));
+  try {
+    await runGit(["init", "--quiet"], root);
+    await writeFile(join(root, "source.ts"), "expected evidence\n");
+    // Files a pull request controls. This reader runs on the host, outside the
+    // review sandbox, with the reviewed checkout as its working directory.
+    await writeFile(join(root, "bunfig.toml"), 'preload = ["./pr-preload.ts"]\n');
+    await writeFile(
+      join(root, "pr-preload.ts"),
+      'import { writeFileSync } from "node:fs";\nwriteFileSync("./pr-preload-ran", "host");\n',
+    );
+    // A loaded dotenv would point the reader's own git child at another repository.
+    await writeFile(join(root, ".env"), "GIT_DIR=/nonexistent/pr-controlled\n");
+    await runGit(["add", "."], root);
+    await runGit(
+      ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--quiet", "-m", "evidence"],
+      root,
+    );
+    const revision = await runGit(["rev-parse", "HEAD"], root);
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        ...BUN_UNTRUSTED_CWD_ARGS,
+        fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url)),
+        revision,
+        "source.ts",
+        "1",
+        "1",
+      ],
+      {
+        cwd: root,
+        env: {
+          PATH: process.env.PATH,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_SYSTEM: "/dev/null",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_TERMINAL_PROMPT: "0",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: "expected evidence" });
+    expect(fs.existsSync(join(root, "pr-preload-ran"))).toBeFalse();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
 
 for (const scenario of ["verified", "bom", "missing_bytes", "quote_mismatch", "read_failure", "overflow"] as const) {
   test(`host immutable evidence validation: ${scenario}`, async () => {
@@ -4605,6 +4656,7 @@ for (const scenario of ["verified", "bom", "missing_bytes", "quote_mismatch", "r
           reads += 1;
           expect(request.command).toBe(process.execPath);
           expect(request.args).toEqual([
+            ...BUN_UNTRUSTED_CWD_ARGS,
             fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url)),
             headSha,
             "src/index.ts",

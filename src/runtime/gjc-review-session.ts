@@ -6,6 +6,7 @@ import { parseFrontmatter } from "@gajae-code/utils/frontmatter";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { PullRequestReview } from "../github-user/gh-gateway.js";
 import { assertHeadSha, type CommandRunner } from "../github-user/types.js";
+import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
@@ -92,6 +93,7 @@ export const REVIEW_POLICY_SOURCE_FILES = [
   "./native-child-process.ts",
   "./tree-cleanup.ts",
   "./git-evidence-process.ts",
+  "./bun-untrusted-cwd.ts",
   "./process-wait.ts",
   "./process-wait-worker.ts",
   "./production-command.ts",
@@ -179,6 +181,9 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     const sandbox = await buildGjcReviewSandbox({
       cwd: input.cwd,
       agentDir: input.agentDir,
+      // The entrypoint changes into the checkout it is given below, after the
+      // SDK environment module can no longer read a pull request's dotenv.
+      startOutsideCheckout: true,
       // Refresher-capable credentials are served by one worker-lifetime host
       // store, so concurrent reviews share the store refresh lease.
       acquireAuthBroker: () => acquireReviewAuthBroker(input.agentDir),
@@ -192,8 +197,12 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
         ...sandbox.args,
         "--",
         command,
+        // The cwd is the reviewed checkout: its bunfig preload or dotenv must not
+        // run before the credential envelope is consumed and stdin is detached.
+        ...BUN_UNTRUSTED_CWD_ARGS,
         fileURLToPath(new URL("./gjc-review-process.ts", import.meta.url)),
         input.preset,
+        sandbox.checkout,
       ],
       // Full authenticated context can exceed Linux's per-argument limit. The
       // credential envelope is consumed before the model session starts.

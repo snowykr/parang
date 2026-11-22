@@ -40,6 +40,7 @@ import {
 } from "../storage/repository-types.js";
 import type { CiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
+import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import {
   controllerWorktreeMarker,
   controllerWorktreeName,
@@ -1459,6 +1460,8 @@ async function createProductionRoleRuntime(
               const result = await worktreeRunner({
                 command: process.execPath,
                 args: [
+                  // The cwd is the reviewed checkout and this helper is not sandboxed.
+                  ...BUN_UNTRUSTED_CWD_ARGS,
                   fileURLToPath(new URL("./git-evidence-process.ts", import.meta.url)),
                   revision,
                   path,

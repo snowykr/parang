@@ -269,7 +269,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
   try {
     running = bunCommandRunner({
       command: process.execPath,
-      args: ["--preload", preload, processModule, "review-low"],
+      args: ["--preload", preload, processModule, "review-low", root],
       cwd: root,
       env: {
         PATH: process.env.PATH,
