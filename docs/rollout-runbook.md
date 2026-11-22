@@ -120,7 +120,11 @@ is therefore not bound to one review: while reviews against the same provider
 directory overlap, the authority and its token stay alive, and a holder can read
 the served credential snapshot (API keys and access tokens; refresh tokens are
 withheld) and call the broker's refresh and store routes for as long as it does.
-The envelope that carries the token is the boundary, not the token's lifetime.
+The store route writes to the host credential store, and a stored credential
+that names an environment variable is served back resolved, so a holder can also
+read any variable in the broker's environment, including the provider
+directory's `.env`. The envelope that carries the token is the boundary, not
+the token's lifetime.
 The pinned broker API fixes its accepted token set when the broker starts, so a
 token per review would require a separate authority and therefore a separate
 store refresh lease per review; sharing one authority is deliberate. The stdin memfd that carried the envelope is
