@@ -98,10 +98,104 @@ boundary: confinement applies to the coordinator and every canonical SDK child,
 including direct/absolute paths, symlinks, archive/database outer files and Git operands.
 The supported SDK does not propagate a mandatory root extension veto into all task
 children, so a root-only hook or discovery-only extension is not relied on for privacy.
-The dedicated provider profile keeps its opaque authentication/configuration and token
-refresh persistence, but SDK-generated resident/blob/session caches are private to
-each attempt. SDK raw error/crash journals are unavailable in the review view; use
-the bounded host diagnostics instead. A shared provider directory is not treated as
+The dedicated provider profile is never mounted. The host synthesizes a per-attempt
+provider view from an explicit non-secret allowlist: only enumerated provider/model
+keys (`providers`, model ids, credential-source environment variable names,
+`baseUrl` without query/fragment, profiles and bindings) are copied from
+`config.yml`, `models.yml` and `settings.json`. Headers, request transforms, extra
+bodies, literal keys and every key the pinned SDK schema has not been classified
+as non-secret are dropped. Authentication
+is not copied into the review at all: a host-side auth broker process owns the real
+provider store, refreshes credentials there, and the review receives only its
+loopback endpoint, a bearer token and the non-secret startup-auth snapshot over the
+review's private stdin channel; the review resolves credentials through that
+endpoint. Refreshed rows stay in the host store, so no credential material is
+written back into a sandbox path. That bearer token is per credential authority,
+not process-wide: a worker mints one token (32 random bytes) when it starts the
+authority for a resolved provider directory, concurrent reviews against that same
+directory share it, and it stops being accepted when the last of those reviews
+releases the authority and the child exits (a child that does not exit within 5 s
+is killed). A later review starts a new authority with a new token. The token
+is therefore not bound to one review: while reviews against the same provider
+directory overlap, the authority and its token stay alive, and a holder can read
+the served credential snapshot (API keys and access tokens; refresh tokens are
+withheld) and call the broker's refresh and store routes for as long as it does.
+The store route writes to the host credential store, and a stored credential
+that names an environment variable is served back resolved, so a holder can also
+read any variable in the broker's environment, including the provider
+directory's `.env`. The envelope that carries the token is the boundary, not
+the token's lifetime.
+The pinned broker API fixes its accepted token set when the broker starts, so a
+token per review would require a separate authority and therefore a separate
+store refresh lease per review; sharing one authority is deliberate. The stdin memfd that carried the envelope is
+truncated and closed before model tools can run, and the command supervisor
+drops its inherited copy immediately after spawning the review, so no ancestor
+(or its `/proc/<pid>/fd` entry) retains the envelope. A provider or model
+`baseUrl` containing a URL query or fragment is dropped as unclassifiable;
+because a custom provider then has no usable endpoint, the pinned SDK rejects
+the whole `models.yml` (`modelsStatus: "error"`) instead of running with a
+value that was not provably non-secret. That fail-closed outcome is intended.
+A credential stored as an environment-name value in the provider directory's
+`.env` is resolved by the host broker, which owns `<GJC_CODING_AGENT_DIR>`;
+the review process never receives that directory or the file. Only a stored
+credential is served: a key that exists solely as a variable in that `.env`,
+with no stored credential naming it, is not available to the review, because
+the review no longer loads the file itself. Provision the credential in the
+registry as described under Credentials.
+
+The review process never starts in the reviewed checkout. Bun loads
+`<cwd>/bunfig.toml` (including `preload` modules) and `<cwd>/.env*` before an
+entrypoint runs, and the pinned SDK's environment module parses `<cwd>/.env*`
+again when it is imported. A pull request controls those files, so a process
+started there would run pull-request code and take pull-request environment
+before the credential envelope is consumed. The review therefore starts in the
+sandbox's empty runtime directory with `--config=/dev/null --no-env-file` and
+changes into the checkout only after its imports; the host evidence reader, which
+runs outside the sandbox with the checkout as its working directory, passes the
+same flags. Any new Bun process whose working directory is a checkout must do
+the same (`src/runtime/bun-untrusted-cwd.ts`).
+
+Numeric `auth.credentialPins` (`id:` selectors) apply only when the configured
+`auth.credentialPinStoreIdentity` equals the credential-store identity the
+review actually uses. For Parang's host broker that identity is
+`local:<GJC_CODING_AGENT_DIR>/agent.db`; when the provider configuration itself
+delegates to an external GJC auth broker it is `broker:<url>`. A pin bound to
+any other identity is discarded fail-closed (`pinsMatch:false`), matching the
+identity `gjc accounts pin` writes for the same authority. The worker never
+rewrites one identity into the other, because that would retarget a numeric pin
+after the credential authority changed. The two identities are therefore not
+interchangeable, and moving a deployment between local authority and an external
+broker — or changing the broker URL, including scheme, host, port or path —
+discards existing `id:` pins instead of carrying them to the new authority.
+Re-pin on the new authority with `gjc accounts pin`; a `broker:<url>` identity is
+the canonical origin without a trailing slash and without query or fragment.
+
+**`/proc` and PID-namespace boundary (deployment precondition).** The
+review keeps the host PID namespace and a host-mounted `/proc` on purpose: the
+worker's cancellation, stall detection and drain use host-visible child PIDs.
+The worker, the review process and the auth broker therefore call
+`PR_SET_DUMPABLE=0` at startup. A same-UID process is then denied
+`/proc/<pid>/{mem,root,fd,environ}` even when `kernel.yama.ptrace_scope=0`,
+while `stat` and `cmdline` stay readable for supervision. The review child
+applies the call in the first module of its entry graph, before the pinned SDK's
+environment module loads `<GJC_CODING_AGENT_DIR>/.env` into `process.env`; the
+same loader still reads the same files, so credential resolution is unchanged
+and only the inspectable window closes. A failure is recorded
+as `dumpable-hardening-failed` in the broker stderr or the worker service log,
+and, when execution diagnostics are enabled, as
+`execution.hardening: "failed"` in the retained diagnostics (`applied`
+otherwise; artifacts written before the field existed omit it).
+This is not PID-namespace isolation: host PID entries remain listed and
+`/proc` stays host-mounted. If the dumpable call cannot be applied on a host,
+treat `kernel.yama.ptrace_scope>=1` as a required deployment setting; with
+`ptrace_scope=0` and no dumpable hardening, a sandboxed review could read the
+worker's or broker's `/proc/<pid>/root` or `/proc/<pid>/mem`.
+The worker itself never
+imports the pinned SDK: the SDK module graph installs process-wide exit handlers that
+would pre-empt the worker's own graceful shutdown. Unknown, opaque or
+symlinked provider entries are omitted or rejected, never copied. SDK-generated
+resident/blob/session caches are private to each attempt. SDK raw error/crash journals
+are unavailable in the review view; use the bounded host diagnostics instead. A shared provider directory is not treated as
 safe merely because its configuration is trusted: normal SDK cache/error writers
 can otherwise copy review text into it. This scope assumes a dedicated worker
 profile, not arbitrary interactive sessions or memory stores sharing its auth DB.
@@ -696,10 +790,16 @@ application tool policy layered with Linux Bubblewrap filesystem confinement, no
 network isolation. Install `bubblewrap` and permit unprivileged user/mount namespaces
 under the actual worker service policy, including `NoNewPrivileges`; missing or
 unusable isolation fails closed. The filesystem view includes only the admitted
-checkout, selected trusted runtime/system paths, existing provider state and current
-checkpoint/socket surfaces, with private temporary storage. It preserves host PID,
-UID, process-group and `.gjc` custody identities rather than creating a PID namespace.
-Same-user binaries, provider state and SDK internals remain trusted. Control and worker must use identical source
+checkout, selected trusted runtime/system paths, a synthesized non-secret provider
+view and current checkpoint/socket surfaces, with private temporary storage. It
+preserves host PID, UID, process-group and `.gjc` custody identities rather than
+creating a PID namespace. Same-user binaries and SDK internals remain trusted; the
+real provider directory, its credential database and its `.env` are not mounted and
+their contents are not reachable by model-invocable filesystem tools. OAuth refresh
+and credential mutation run on the worker's host auth authority, so no credential,
+refreshed or otherwise, is written to any path inside the sandbox. That authority is
+its own host process; the worker holds only its loopback endpoint and bearer token,
+and a worker signal drain therefore never depends on SDK signal handlers. Control and worker must use identical source
 artifacts; their policy identity includes the renderer, validation, execution policy
 and publication implementation. Ordinary
 discussion comments do not complete jobs, and disabling self-review comments does

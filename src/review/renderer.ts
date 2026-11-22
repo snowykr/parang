@@ -56,6 +56,58 @@ export interface FormalReviewRenderInput {
   readonly hostFiles?: ReadonlyMap<string, Uint8Array>;
 }
 
+const CREDENTIAL_PATTERNS: readonly (readonly [RegExp, string])[] = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[redacted private key]"],
+  // An opening marker with no closing line: a key cut off before its end is
+  // still key material, and no opening marker may survive a single field. The
+  // publisher redacts the rendered body as a whole, where a marker left in one
+  // field and a closing marker in a later one would match the block pattern
+  // above and erase every field between them.
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\s]*/g, "[redacted private key]"],
+  [/\bsk-(?:proj-|ant-[a-z0-9]+-)?[A-Za-z0-9_-]{20,}/g, "[redacted provider key]"],
+  [/\bgh[pousr]_[A-Za-z0-9]{30,}\b/g, "[redacted GitHub token]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[redacted GitHub token]"],
+  [/\bglpat-[A-Za-z0-9_-]{20,}\b/g, "[redacted GitLab token]"],
+  [/\bxox[abposr]-[A-Za-z0-9-]{20,}\b/g, "[redacted Slack token]"],
+  [/\bnpm_[A-Za-z0-9]{30,}\b/g, "[redacted npm token]"],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted AWS key]"],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, "[redacted Google key]"],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[redacted JWT]"],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/gi, "Bearer [redacted]"],
+];
+
+/** Zero-width joiners and soft hyphens a secret can be split across. */
+const INVISIBLE_SPLITTERS = /(?:\u00AD|\u200B|\u200C|\u200D|\u2060|\uFEFF)/g;
+const INVISIBLE_SPLITTER_PRESENT = /(?:\u00AD|\u200B|\u200C|\u200D|\u2060|\uFEFF)/;
+/** ZWJ and ZWNJ are orthographically meaningful inside emoji and some scripts. */
+const ORTHOGRAPHIC_JOINERS = new Set(["\u200C", "\u200D"]);
+
+function applyCredentialPatterns(value: string): string {
+  let result = value;
+  for (const [pattern, replacement] of CREDENTIAL_PATTERNS) result = result.replace(pattern, replacement);
+  return result;
+}
+
+/**
+ * Defense in depth for the publication boundary: credential-shaped material is
+ * replaced before neutral escaping. Patterns are provider-prefixed or framed so
+ * ordinary code, hashes and prose are not rewritten.
+ *
+ * A secret can be split by invisible code points, so matching also runs on a
+ * fully collapsed copy. When that copy actually redacts something, the
+ * normalized text wins: removing a credential outranks preserving a joined
+ * emoji on the same line. Otherwise only purely invisible joiners are removed,
+ * so `👨‍💻` and `می‍خواهم` survive review text unchanged.
+ */
+export function redactCredentialMaterial(value: string): string {
+  const redacted = applyCredentialPatterns(value);
+  if (!INVISIBLE_SPLITTER_PRESENT.test(redacted)) return redacted;
+  const collapsed = redacted.replace(INVISIBLE_SPLITTERS, "");
+  const collapsedRedacted = applyCredentialPatterns(collapsed);
+  if (collapsedRedacted !== collapsed) return collapsedRedacted;
+  return redacted.replace(INVISIBLE_SPLITTERS, (character) => (ORTHOGRAPHIC_JOINERS.has(character) ? character : ""));
+}
+
 export function neutralizeUntrustedText(value: string): string {
   return decoder
     .decode(encoder.encode(value))
@@ -86,7 +138,7 @@ function assertFormalInput(
 export function renderFormalReview(input: FormalReviewRenderInput): string {
   assertFormalInput(input);
   const clean = (value: string, limit = 1_024) => {
-    const normalized = neutralizeUntrustedText(value).replace(/\n+/g, " ").trim();
+    const normalized = neutralizeUntrustedText(redactCredentialMaterial(value)).replace(/\n+/g, " ").trim();
     if (!normalized) return "None.";
     return normalized.length <= limit ? normalized : `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
   };

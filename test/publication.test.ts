@@ -944,3 +944,41 @@ test("native authority mismatch and owner confirmation reject before intent, act
     database.close();
   }
 });
+
+test("the publication boundary redacts credential-shaped bodies that no renderer processed", async () => {
+  const secret = `sk-proj-${"Z9y8X7w6V5".repeat(3)}`;
+  const raw = `Analysis body\n${secret}\n<!-- parang:boundary-redaction -->`;
+  const expected = "Analysis body\n[redacted provider key]\n<!-- parang:boundary-redaction -->";
+  let posted: { body?: string } = {};
+  const review = (body: string) => ({
+    id: 555,
+    body,
+    user: { id: 123, login: "owner" },
+    state: "APPROVED",
+    commit_id: headSha,
+    submitted_at: requestEpoch,
+  });
+  const api = gateway(async (args, stdin) => {
+    if (args.includes("POST")) {
+      posted = JSON.parse(String(stdin)) as { body?: string };
+      return { exitCode: 0, stdout: JSON.stringify(review(expected)), stderr: "" };
+    }
+    return { exitCode: 0, stdout: JSON.stringify([[review(expected)]]), stderr: "" };
+  });
+  const published = await publishVerdict(
+    api,
+    "APPROVED",
+    pr,
+    raw,
+    false,
+    async () => "formal_review",
+    () => {},
+  );
+  expect(posted.body).toBe(expected);
+  expect(published.body).toBe(expected);
+  // Reconciliation applies the same filter, so the stored raw body still matches.
+  await expect(reconcilePublishedVerdict(api, "formal_review", "APPROVED", pr, raw, "123")).resolves.toMatchObject({
+    kind: "MATCH",
+    publication: { body: expected },
+  });
+});

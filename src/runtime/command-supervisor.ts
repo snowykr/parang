@@ -85,6 +85,12 @@ function errno(): number {
   return new Int32Array(toArrayBuffer(address, 0, Int32Array.BYTES_PER_ELEMENT))[0]!;
 }
 
+function closeQuietly(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {}
+}
+
 function writeStatus(line: string): void {
   try {
     writeSync(STATUS_FD, `${line}\n`);
@@ -206,6 +212,10 @@ function spawnCommand(config: SupervisedCommandConfig): {
       }
     }
     if (result !== 0) throw new CommandSpawnError(result);
+    // The spawned command owns the only remaining reference through fd 0. Drop
+    // the supervisor's copy now: holding it for the whole review would keep the
+    // credential envelope readable through /proc/<supervisor>/fd/6.
+    closeQuietly(STDIN_FD);
     try {
       closeSync(stdoutPipe[1]!);
     } catch {}
@@ -454,10 +464,10 @@ async function runSupervisor(): Promise<void> {
       writeStatus("exit:-1");
       if (config.executionCustody !== undefined) persistDrained(config.executionCustody);
       writeStatus("drained");
-      closeSync(CONTROL_FD);
-      closeSync(CONFIG_FD);
-      closeSync(STDIN_FD);
-      closeSync(STATUS_FD);
+      closeQuietly(CONTROL_FD);
+      closeQuietly(CONFIG_FD);
+      closeQuietly(STDIN_FD);
+      closeQuietly(STATUS_FD);
       process.exit(0);
     }
     let command: ReturnType<typeof spawnCommand>;
@@ -473,10 +483,10 @@ async function runSupervisor(): Promise<void> {
       writeStatus(`exit:${code}`);
       if (config.executionCustody !== undefined) persistDrained(config.executionCustody);
       writeStatus("drained");
-      closeSync(CONTROL_FD);
-      closeSync(CONFIG_FD);
-      closeSync(STDIN_FD);
-      closeSync(STATUS_FD);
+      closeQuietly(CONTROL_FD);
+      closeQuietly(CONFIG_FD);
+      closeQuietly(STDIN_FD);
+      closeQuietly(STATUS_FD);
       process.exit(0);
     }
     activeCommand = command;
@@ -487,10 +497,10 @@ async function runSupervisor(): Promise<void> {
     writeStatus(`exit:${code}`);
     if (config.executionCustody !== undefined) persistDrained(config.executionCustody);
     writeStatus("drained");
-    closeSync(CONTROL_FD);
-    closeSync(CONFIG_FD);
-    closeSync(STDIN_FD);
-    closeSync(STATUS_FD);
+    closeQuietly(CONTROL_FD);
+    closeQuietly(CONFIG_FD);
+    closeQuietly(STDIN_FD);
+    closeQuietly(STATUS_FD);
     process.exit(0);
   } catch (error) {
     if (activeCommand !== undefined && !commandDrained) {

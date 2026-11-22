@@ -588,11 +588,10 @@ function spawnSupervisedCommandInternal(
       throw new Error("native supervisor could not detach the helper");
     const helperPath = fileURLToPath(new URL("./command-supervisor.ts", import.meta.url));
     const argv = pointerVector([process.execPath, helperPath, "--parang-command-supervisor"]);
-    const environment = pointerVector(
-      Object.entries(process.env)
-        .filter((entry): entry is [string, string] => entry[1] !== undefined)
-        .map(([key, value]) => `${key}=${value}`),
-    );
+    // The helper needs no host authority. The command environment arrives in its
+    // config memfd, so the worker's credential-bearing environment must not be
+    // inherited into a process whose /proc entry an in-sandbox scan can name.
+    const environment = pointerVector([`PATH=${process.env.PATH ?? "/usr/bin:/bin"}`]);
     const helperPid = new Int32Array(1);
     setHelperMayExist(true);
     const spawnResult = libc.posix_spawn(
