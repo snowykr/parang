@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -647,3 +647,41 @@ test("a late sandbox rejection removes the throwaway provider view", async () =>
   );
   expect((await readdir(root)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
 });
+
+test("actual bubblewrap mounts a fallback provider view created under the host temporary directory", async () => {
+  // Root ignores the permission bits, so the fallback cannot be exercised there.
+  if (process.getuid?.() === 0) return;
+  const parent = join(root, "read-only-parent");
+  const provider = join(parent, "provider");
+  await mkdir(provider, { recursive: true, mode: 0o700 });
+  await writeFile(join(provider, "config.yml"), "modelProfile:\n  default: review-low\n");
+  await chmod(parent, 0o500);
+  try {
+    const sandbox = await buildGjcReviewSandbox({ cwd, agentDir: provider, acquireAuthBroker: testBroker });
+    try {
+      const view = sandbox.provider.directory;
+      // The sandbox replaces /tmp with a private tmpfs before it binds the view.
+      // bubblewrap resolves a bind source on the host, so the fallback view under
+      // the host temporary directory must still mount, readable and writable.
+      expect(dirname(view)).toBe(tmpdir());
+      const result = await run(
+        sandbox,
+        `
+        const fs = require('node:fs');
+        const view = ${JSON.stringify(view)};
+        if (!fs.readFileSync(view + '/config.yml', 'utf8').includes('review-low')) throw new Error('view unreadable');
+        fs.writeFileSync(view + '/probe', 'written-in-sandbox');
+        if (fs.existsSync(${JSON.stringify(provider)})) throw new Error('real provider directory visible');
+        console.log('fallback-view-mounted');
+      `,
+      );
+      expect(result).toMatchObject({ exitCode: 0, stdout: "fallback-view-mounted\n", stderr: "" });
+      expect(await readFile(join(view, "probe"), "utf8")).toBe("written-in-sandbox");
+    } finally {
+      await sandbox.provider.cleanup();
+    }
+    expect((await readdir(tmpdir())).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
+  } finally {
+    await chmod(parent, 0o700);
+  }
+}, 30_000);
