@@ -58,6 +58,12 @@ export interface FormalReviewRenderInput {
 
 const CREDENTIAL_PATTERNS: readonly (readonly [RegExp, string])[] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[redacted private key]"],
+  // An opening marker with no closing line: a key cut off before its end is
+  // still key material, and no opening marker may survive a single field. The
+  // publisher redacts the rendered body as a whole, where a marker left in one
+  // field and a closing marker in a later one would match the block pattern
+  // above and erase every field between them.
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\s]*/g, "[redacted private key]"],
   [/\bsk-(?:proj-|ant-[a-z0-9]+-)?[A-Za-z0-9_-]{20,}/g, "[redacted provider key]"],
   [/\bgh[pousr]_[A-Za-z0-9]{30,}\b/g, "[redacted GitHub token]"],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[redacted GitHub token]"],

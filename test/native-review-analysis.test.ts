@@ -6,7 +6,7 @@ import {
   renderNativeReview,
   validateNativeReviewEvidence,
 } from "../src/review/analysis.js";
-import { renderFormalReview } from "../src/review/renderer.js";
+import { redactCredentialMaterial, renderFormalReview } from "../src/review/renderer.js";
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
@@ -477,4 +477,26 @@ test("published review bodies redact credential-shaped analysis text without man
   expect(emojiBody).toContain("abc");
   expect(emojiBody).not.toContain("\u200B");
   expect(emojiBody).not.toContain("\uFEFF");
+});
+
+test("a private key marker in one field cannot make the publication boundary erase the fields after it", () => {
+  // The publisher redacts the whole rendered body again. Fields are cleaned one
+  // at a time, so an opening marker left in one field and a closing marker in a
+  // later one would match as a single block there and delete everything between.
+  const value = fixture();
+  value.summary = "The fixture starts with -----BEGIN PRIVATE KEY----- and is truncated.";
+  value.limitations = ["The trailer -----END PRIVATE KEY----- is absent from the fixture."];
+  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, []);
+  expect(body).not.toContain("BEGIN PRIVATE KEY");
+  expect(body).toContain("A3: source and consumers inspected.");
+  expect(body).toContain("Inspected exact-head tests");
+  expect(redactCredentialMaterial(body)).toBe(body);
+
+  // A key cut off before its closing line is still key material.
+  const truncated = fixture();
+  truncated.summary = `Leaked -----BEGIN OPENSSH PRIVATE KEY----- ${"b3BlbnNzaC1rZXktdjEA".repeat(4)}`;
+  const truncatedBody = renderNativeReview(parse(truncated), sha256Hex("evidence"), marker, []);
+  expect(truncatedBody).not.toContain("b3BlbnNzaC1rZXktdjEA");
+  expect(truncatedBody).toContain("redacted private key");
+  expect(redactCredentialMaterial(truncatedBody)).toBe(truncatedBody);
 });
