@@ -717,8 +717,11 @@ an explicit operator action, not automatic retry of failed model executions.
 
 This is the procedure for moving a deployment of the previous release (schema
 82, engine launched as the `gjc` CLI) to this one (schema 92, sandboxed SDK
-review process). Each statement below was measured against a database written
-by the previous release.
+review process). The statements about migration, cancelled work, the missing
+host, the schema check, start order and checkouts were measured against a
+file-backed database written by the previous release's own storage code. The two
+queries in steps 2 and 3 were checked against the schema definitions only, and
+the last bullet below is reasoning from the code, not a measurement.
 
 What the upgrade does to existing state:
 
@@ -752,7 +755,9 @@ Before stopping anything, on the running deployment:
    `headers`, `requestTransform` or `extraBody` in `models.yml`, and a `baseUrl`
    with a query string are not available to the review. Every provider the
    selected profile uses needs a stored credential. With the store layout of the
-   pinned SDK, this lists them without printing secrets (never select `data`):
+   SDK pinned by this release, this lists them without printing secrets (never
+   select `data`). The store written by the previous release's SDK was not
+   inspected, so treat a query error there as "unknown", not as "missing":
    `SELECT id, provider, credential_type, disabled_cause FROM auth_credentials ORDER BY provider, id;`
 4. Check the host: `bun --version` is 1.4.0 or newer, and, as the service user,
    `setpriv --no-new-privs bwrap --unshare-user --cap-drop ALL --die-with-parent --ro-bind / / -- /usr/bin/true`
