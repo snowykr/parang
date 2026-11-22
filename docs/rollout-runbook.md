@@ -115,8 +115,12 @@ not process-wide: a worker mints one token (32 random bytes) when it starts the
 authority for a resolved provider directory, concurrent reviews against that same
 directory share it, and it stops being accepted when the last of those reviews
 releases the authority and the child exits (a child that does not exit within 5 s
-is killed). A later review starts a new authority with a new token, so a token
-copied out of one review's stdin envelope grants nothing after that review ends.
+is killed). A later review starts a new authority with a new token. The token
+is therefore not bound to one review: while reviews against the same provider
+directory overlap, the authority and its token stay alive, and a holder can read
+the served credential snapshot (API keys and access tokens; refresh tokens are
+withheld) and call the broker's refresh and store routes for as long as it does.
+The envelope that carries the token is the boundary, not the token's lifetime.
 The pinned broker API fixes its accepted token set when the broker starts, so a
 token per review would require a separate authority and therefore a separate
 store refresh lease per review; sharing one authority is deliberate. The stdin memfd that carried the envelope is
@@ -129,7 +133,23 @@ the whole `models.yml` (`modelsStatus: "error"`) instead of running with a
 value that was not provably non-secret. That fail-closed outcome is intended.
 A credential stored as an environment-name value in the provider directory's
 `.env` is resolved by the host broker, which owns `<GJC_CODING_AGENT_DIR>`;
-the review process never receives that directory or the file.
+the review process never receives that directory or the file. Only a stored
+credential is served: a key that exists solely as a variable in that `.env`,
+with no stored credential naming it, is not available to the review, because
+the review no longer loads the file itself. Provision the credential in the
+registry as described under Credentials.
+
+The review process never starts in the reviewed checkout. Bun loads
+`<cwd>/bunfig.toml` (including `preload` modules) and `<cwd>/.env*` before an
+entrypoint runs, and the pinned SDK's environment module parses `<cwd>/.env*`
+again when it is imported. A pull request controls those files, so a process
+started there would run pull-request code and take pull-request environment
+before the credential envelope is consumed. The review therefore starts in the
+sandbox's empty runtime directory with `--config=/dev/null --no-env-file` and
+changes into the checkout only after its imports; the host evidence reader, which
+runs outside the sandbox with the checkout as its working directory, passes the
+same flags. Any new Bun process whose working directory is a checkout must do
+the same (`src/runtime/bun-untrusted-cwd.ts`).
 
 Numeric `auth.credentialPins` (`id:` selectors) apply only when the configured
 `auth.credentialPinStoreIdentity` equals the credential-store identity the
