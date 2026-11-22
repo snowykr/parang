@@ -4784,6 +4784,98 @@ test("#73: a moved-head request revokes a running old-head claim that survived a
     database.close();
   }
 });
+/** A manual review of `manualHead` admitted head-first, before any request names that head. */
+function admitManualReviewWithoutRequest(repositories: Repositories, manualHead: string): string {
+  repositories.recordCiSnapshot(repository.id, 4712, manualHead, "PASSED");
+  const manual = repositories.enqueueReviewForPassedHead(
+    repository.id,
+    4712,
+    manualHead,
+    { ...reviewIdentity, requestEpoch: "2026-09-03T00:00:00.000Z" },
+    undefined,
+    true,
+    0,
+    "manual",
+  );
+  if (!manual) throw new Error("expected a manual job");
+  expect(manual).toMatchObject({ headSha: manualHead, state: "QUEUED", requestAuthority: "manual" });
+  return manual.id;
+}
+test("#73: rediscovering an already open same-head request cancels no review of another head", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const requestedHead = "1".repeat(40);
+    const request = {
+      repositoryId: repository.id,
+      pullRequestNumber: 4712,
+      headSha: requestedHead,
+      source: "poll" as const,
+      requestedAt: "2026-09-02T00:00:00.000Z",
+    };
+    repositories.upsertReviewRequest(request);
+    // The pull request moved on and an operator asks for a manual review of
+    // the new head while the projection still names the previous one.
+    const manualId = admitManualReviewWithoutRequest(repositories, "2".repeat(40));
+    const state = () =>
+      database.sqlite
+        .query<{ state: string; completion_code: string | null }, [string]>(
+          "SELECT state, completion_code FROM review_jobs WHERE id = ?",
+        )
+        .get(manualId);
+
+    // A list read taken before the push names the same head again. Nothing
+    // about the projection changed, so it is no evidence that the head moved.
+    repositories.upsertReviewRequest(request);
+    expect(state()).toEqual({ state: "QUEUED", completion_code: null });
+    // Neither is a same-head epoch change on the still-open projection.
+    repositories.upsertReviewRequest({ ...request, requestedAt: "2026-09-02T00:05:00.000Z" });
+    expect(state()).toEqual({ state: "QUEUED", completion_code: null });
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: manualId, state: "RUNNING" });
+    repositories.upsertReviewRequest({ ...request, requestedAt: "2026-09-02T00:05:00.000Z" });
+    expect(state()).toEqual({ state: "RUNNING", completion_code: null });
+  } finally {
+    database.close();
+  }
+});
+test.each([
+  "newly recorded",
+  "reopened after a withdrawal",
+] as const)("#73: a request %s for one head never cancels a manual review of another head", (establishment) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const requestedHead = "1".repeat(40);
+    const request = {
+      repositoryId: repository.id,
+      pullRequestNumber: 4712,
+      headSha: requestedHead,
+      source: "webhook" as const,
+    };
+    if (establishment === "reopened after a withdrawal") {
+      repositories.upsertReviewRequest(request);
+      repositories.clearReviewRequest(repository.id, 4712, "Review request is no longer active", requestedHead);
+    }
+    // A manual review needs no GitHub assignment, so the request that then
+    // establishes another head does not own its lifecycle.
+    const manualId = admitManualReviewWithoutRequest(repositories, "2".repeat(40));
+
+    repositories.upsertReviewRequest(request);
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ headSha: requestedHead }]);
+    expect(
+      database.sqlite
+        .query<{ state: string; completion_code: string | null }, [string]>(
+          "SELECT state, completion_code FROM review_jobs WHERE id = ?",
+        )
+        .get(manualId),
+    ).toEqual({ state: "QUEUED", completion_code: null });
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: manualId, state: "RUNNING" });
+  } finally {
+    database.close();
+  }
+});
 test("request discovery preserves an admitted running job without aborting", async () => {
   const database = new ParangDatabase(":memory:");
   try {

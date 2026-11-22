@@ -2664,11 +2664,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         previous.head_sha.toLowerCase() !== request.headSha.toLowerCase();
       if (headChanged) this.cancelLiveReviewJobs(request.repositoryId, request.pullRequestNumber, "head_changed");
       // A withdrawal is projection-only, so live work can outlive a cleared
-      // (or never recorded) projection. This active request for a different
-      // head is the same positive evidence that the head moved: without it the
-      // old-head job stays QUEUED but unclaimable until the new head becomes
-      // eligible. Work already admitted for the requested head is untouched.
-      else this.cancelLiveReviewJobsForOtherHeads(request.repositoryId, request.pullRequestNumber, request.headSha);
+      // (or never recorded) projection. A request this upsert establishes for
+      // a different head is the same positive evidence that the head moved:
+      // without it the old-head job stays QUEUED but unclaimable until the new
+      // head becomes eligible. Rediscovery of an already open same-head
+      // projection establishes nothing and supersedes nothing. Work already
+      // admitted for the requested head is untouched.
+      else if (previous === null || previous === undefined || previous.cleared_at !== null)
+        this.cancelLiveReviewJobsForOtherHeads(request.repositoryId, request.pullRequestNumber, request.headSha);
     });
   }
 
