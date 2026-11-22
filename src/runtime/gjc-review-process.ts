@@ -5,6 +5,7 @@ import { closeSync, ftruncateSync, openSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "@gajae-code/ai/core";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
+import { setProjectDir } from "@gajae-code/utils/dirs";
 import { ReviewDiagnosticsObserver } from "./gjc-review-diagnostics.js";
 import { REVIEW_CRITIC_EVIDENCE_ERROR, ReviewCriticEvidence } from "./gjc-review-evidence.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
@@ -95,6 +96,20 @@ export async function createReviewCredentialState(encoded: string): Promise<Revi
   // first provider dispatch resolves no key and the whole review fails.
   await authStorage.reload();
   return { authStorage, startupAuth: snapshot.startupAuth, close: () => store.close() };
+}
+
+/**
+ * Makes the reviewed checkout the working and SDK project directory.
+ *
+ * The host starts this process outside the checkout so that neither Bun nor the
+ * SDK environment module, both evaluated before the entrypoint body, could load
+ * a pull request's bunfig preload or dotenv. The pinned SDK also caches its
+ * project directory from the startup cwd when its directory module loads, and
+ * its tools and configuration discovery default to that cached value, so a bare
+ * `process.chdir` would leave them pointing at the start directory.
+ */
+export function enterReviewCheckout(checkout: string): void {
+  setProjectDir(checkout);
 }
 
 export async function runReviewProcess(preset: string, prompt: string, credentials?: string): Promise<void> {
@@ -273,10 +288,7 @@ if (import.meta.main) {
   const [preset, checkout, ...extra] = process.argv.slice(2);
   if (!preset || !checkout || !isAbsolute(checkout) || extra.length)
     throw new TypeError("Expected review preset and checkout only; host prompt must use stdin");
-  // The host starts this process outside the checkout so that neither Bun nor
-  // the SDK environment module, both evaluated before this line, could load a
-  // pull request's bunfig preload or dotenv. Only now does it become the cwd.
-  process.chdir(checkout);
+  enterReviewCheckout(checkout);
   const input = splitReviewStdin(await Bun.stdin.text());
   if (!input.prompt.trim()) throw new TypeError("Expected host prompt on stdin");
   await runReviewProcess(preset, input.prompt, input.credentials);

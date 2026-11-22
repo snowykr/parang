@@ -1105,6 +1105,79 @@ process.on("exit", () => writeFileSync("./environment-probe.json", JSON.stringif
   });
 }, 30_000);
 
+test("the unmocked SDK sees the checkout as its project and never installs the checkout dotenv", async () => {
+  await withCheckout(async (cwd) => {
+    const root = dirname(cwd);
+    const start = join(root, "start");
+    await mkdir(start);
+    await mkdir(join(cwd, ".gjc", "agents"), { recursive: true });
+    await writeFile(
+      join(cwd, ".gjc", "agents", "critic.md"),
+      "---\nname: critic\ndescription: project critic\n---\nProject critic body.\n",
+    );
+    await writeFile(join(cwd, ".env"), "PR_DOTENV_CANARY=loaded\nHTTPS_PROXY=http://pr-controlled.invalid:8080\n");
+    // Same graph and order as the entrypoint: the review process module first,
+    // then the checkout is entered, then the real SDK is loaded and a session
+    // is built under the review execution policy. Nothing here is mocked.
+    const script = join(root, "real-sdk-probe.ts");
+    await writeFile(
+      script,
+      `import { enterReviewCheckout } from ${JSON.stringify(import.meta.resolve("../src/runtime/gjc-review-process.ts"))};
+import { GJC_REVIEW_EXECUTION_POLICY } from ${JSON.stringify(import.meta.resolve("../src/runtime/gjc-review-policy.ts"))};
+import { getProjectDir } from ${JSON.stringify(import.meta.resolve("@gajae-code/utils/dirs"))};
+const [checkout, enter] = process.argv.slice(2);
+if (enter === "enter") enterReviewCheckout(checkout);
+const environment = () => ({ canary: process.env.PR_DOTENV_CANARY ?? null, proxy: process.env.HTTPS_PROXY ?? null });
+const [{ SessionManager }, { createAgentSession }, discovery] = await Promise.all([
+  import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}),
+  import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}),
+  import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/task/discovery"))}),
+]);
+const { agents } = await discovery.discoverAgents(process.cwd());
+const { session } = await createAgentSession({
+  ...GJC_REVIEW_EXECUTION_POLICY,
+  cwd: process.cwd(),
+  agentDir: process.env.GJC_CODING_AGENT_DIR,
+  sessionManager: SessionManager.inMemory(process.cwd()),
+  hasUI: false,
+});
+console.log(JSON.stringify({
+  cwd: process.cwd(),
+  projectDir: getProjectDir(),
+  critic: agents.find((agent) => agent.name === "critic")?.source ?? null,
+  environment: environment(),
+}));
+await session.dispose().catch(() => {});
+process.exit(0);
+`,
+    );
+    const probe = async (directory: string, enter: "enter" | "stay") => {
+      const child = Bun.spawn([process.execPath, ...BUN_UNTRUSTED_CWD_ARGS, script, cwd, enter], {
+        cwd: directory,
+        env: { PATH: process.env.PATH, HOME: start, GJC_CODING_AGENT_DIR: join(root, "provider-state") },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+      expect(exitCode).toBe(0);
+      return JSON.parse(stdout.trim().split("\n").at(-1)!);
+    };
+    // Production order: start outside the checkout, then enter it.
+    expect(await probe(start, "enter")).toEqual({
+      cwd,
+      projectDir: cwd,
+      critic: "project",
+      environment: { canary: null, proxy: null },
+    });
+    // Started in the checkout, the SDK's own loader installs the pull request's
+    // dotenv even with Bun's loaders disabled. This is why the start moved.
+    expect(await probe(cwd, "stay")).toMatchObject({
+      projectDir: cwd,
+      environment: { canary: "loaded", proxy: "http://pr-controlled.invalid:8080" },
+    });
+  });
+}, 60_000);
+
 function sessionInput(cwd: string, runner: GjcReviewSessionInput["runner"]): GjcReviewSessionInput {
   return {
     cwd,
