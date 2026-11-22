@@ -5882,22 +5882,23 @@ export class RepositoryWork extends RepositoryLifecycle {
               }),
             );
       // An unresolved same-head review POST keeps its original job and epoch.
-      // Automatic rediscovery over the same CI authorization must not mint a
-      // new evidence epoch or overwrite the terminal owner row; the successor
-      // waits for reconciliation. Materially changed CI authority may still be
-      // analyzed, but the publication fence stays closed until the prior action
-      // settles. Manual admission is unaffected.
+      // Automatic rediscovery must not mint a new evidence epoch or overwrite
+      // the terminal owner row, whether or not CI authority changed meanwhile:
+      // the publication fence stays closed until the prior action settles, so
+      // an admitted successor could only analyze, reserve, and be rejected.
+      // The successor waits for reconciliation; once the action is CONFIRMED or
+      // ABSENT the next CI observation is evaluated normally. Manual admission
+      // is fenced separately below.
       if (effectiveAuthority !== "manual") {
         const unresolvedPost = this.database.sqlite
-          .query<{ id: string }, [string, number, string, string]>(`SELECT actions.id
+          .query<{ id: string }, [string, number, string]>(`SELECT actions.id
             FROM action_reservations AS actions
             JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
             WHERE actions.repository_id = ? AND actions.pull_request_number = ?
               AND lower(actions.head_sha) = lower(?) AND intents.channel = 'review'
               AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
-              AND (intents.ci_fingerprint IS NULL OR intents.ci_fingerprint = ?)
             LIMIT 1`)
-          .get(repositoryId, pullRequestNumber, headSha, fingerprint);
+          .get(repositoryId, pullRequestNumber, headSha);
         if (unresolvedPost !== null && unresolvedPost !== undefined)
           return existing === null || existing === undefined ? null : mapJob(existing);
       }
@@ -6328,6 +6329,24 @@ export class RepositoryWork extends RepositoryLifecycle {
             )
             AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
               WHERE current.repository_id = completed.repository_id AND current.pull_request_number = completed.pull_request_number)
+        )
+        AND NOT EXISTS (
+          -- A same-head review POST that is fenced or being reconciled keeps
+          -- the publication fence closed, so a successor queued meanwhile (for
+          -- example by a description edit, which bypasses CI admission) could
+          -- only analyze, reserve, and be denied in a one-second defer loop.
+          -- It waits unclaimed until that action settles. The action's own
+          -- owner epoch is not a successor.
+          SELECT 1 FROM action_reservations AS unresolved
+          JOIN review_publication_intents AS unresolved_intents
+            ON unresolved_intents.id = unresolved.publication_intent_id
+          WHERE unresolved.repository_id = review_jobs.repository_id
+            AND unresolved.pull_request_number = review_jobs.pull_request_number
+            AND lower(unresolved.head_sha) = lower(review_jobs.head_sha)
+            AND unresolved.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+            AND unresolved_intents.channel = 'review'
+            AND NOT (unresolved.owner_job_id IS review_jobs.id
+              AND unresolved.owner_job_epoch IS review_jobs.evidence_epoch)
         )
         AND (review_jobs.completion_code IS NULL
           OR review_jobs.completion_code <> 'ci_running'

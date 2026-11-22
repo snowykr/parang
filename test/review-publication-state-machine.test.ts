@@ -117,8 +117,8 @@ function advanceNativeEpoch(repositories: Repositories) {
   return { jobId: next.id, jobEpoch: next.evidenceEpoch, jobClaimToken: next.claimToken, job: next };
 }
 
-function admitChangedCiSuccessor(repositories: Repositories, epoch = requestEpoch) {
-  const admitted = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+function rediscoverChangedCi(repositories: Repositories, epoch = requestEpoch) {
+  return repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
     baseSha,
     reviewConfigId,
     policyDigest,
@@ -129,6 +129,37 @@ function admitChangedCiSuccessor(repositories: Repositories, epoch = requestEpoc
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
   });
+}
+
+/**
+ * While a same-head review POST is unresolved, changed CI authority must not
+ * admit a successor: the owner row keeps its epoch and nothing new is reserved.
+ */
+function expectChangedCiWaitsForUnresolvedPost(
+  database: ParangDatabase,
+  repositories: Repositories,
+  owner: { readonly jobId: string; readonly jobEpoch: string },
+  epoch = requestEpoch,
+) {
+  const unresolvedOwner = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    expect(rediscoverChangedCi(repositories, epoch)).toMatchObject({
+      id: owner.jobId,
+      state: "CANCELLED",
+      evidenceEpoch: owner.jobEpoch,
+    });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(unresolvedOwner);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  }
+  expect(
+    database.sqlite
+      .query("SELECT count(*) AS count FROM action_reservations WHERE repository_id = ? AND pull_request_number = 7")
+      .get(repository.id),
+  ).toEqual({ count: 1 });
+}
+
+function admitChangedCiSuccessor(repositories: Repositories, epoch = requestEpoch) {
+  const admitted = rediscoverChangedCi(repositories, epoch);
   if (!admitted) throw new Error("expected changed-CI successor admission");
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint)
@@ -731,7 +762,7 @@ test("confirmed COMMENT cannot be replayed by a stale pre-fence same-head reques
 });
 
 for (const predecessorOutcome of ["MATCH", "ABSENT"] as const) {
-  test(`reserved changed-CI same-request successor ${predecessorOutcome === "MATCH" ? "cannot fence a second POST" : "can fence"} after predecessor ${predecessorOutcome}`, () => {
+  test(`changed-CI same-request successor waits for the unresolved predecessor and ${predecessorOutcome === "MATCH" ? "is not admitted" : "can fence"} after predecessor ${predecessorOutcome}`, () => {
     const database = new ParangDatabase(":memory:");
     const clock = Date.now();
     setSystemTime(clock);
@@ -754,9 +785,60 @@ for (const predecessorOutcome of ["MATCH", "ABSENT"] as const) {
       ).toBeTrue();
       expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review")).toBeTrue();
       repositories.cancelReviewJob(owner.jobId, owner.jobClaimToken, "publication_ambiguous");
-      // Changed CI authority admits a successor while the predecessor remains
-      // ambiguous, but the successor retains the same request epoch.
+      // Changed CI authority does not admit a successor while the predecessor
+      // remains ambiguous: there is no second analysis and no second reservation.
+      expectChangedCiWaitsForUnresolvedPost(database, repositories, owner);
+      const work = repositories.claimPublicationReconciliationWork(1)[0];
+      if (!work) throw new Error("expected predecessor reconciliation");
+      if (predecessorOutcome === "MATCH") {
+        expect(
+          repositories.applyPublicationReconciliationObservation({
+            ...work,
+            observation: "MATCH",
+            review: publicationReview(),
+          }),
+        ).toBe("confirmed");
+        expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, requestEpoch)).toBeTrue();
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+        ).toEqual({ state: "CONFIRMED" });
+        // The confirmed predecessor answers the same request, so the changed
+        // CI authority that waited buys no successor and no second POST.
+        expect(rediscoverChangedCi(repositories)).toBeNull();
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(
+          database.sqlite.query("SELECT state, evidence_epoch FROM review_jobs WHERE id = ?").get(owner.jobId),
+        ).toEqual({ state: "COMPLETED", evidence_epoch: owner.jobEpoch });
+        expect(
+          database.sqlite
+            .query(
+              "SELECT count(*) AS count FROM action_reservations WHERE repository_id = ? AND pull_request_number = 7",
+            )
+            .get(repository.id),
+        ).toEqual({ count: 1 });
+        return;
+      } else {
+        expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
+          "inconclusive",
+        );
+        // The repeated absence observation is only claimable after the quiescence window.
+        database.sqlite
+          .query("UPDATE action_reservations SET updated_at = ? WHERE id = ?")
+          .run(new Date(clock - 900_000).toISOString(), action.actionId);
+        const second = repositories.claimPublicationReconciliationWork(1)[0];
+        if (!second) throw new Error("expected repeated predecessor observation");
+        expect(repositories.applyPublicationReconciliationObservation({ ...second, observation: "NOT_OBSERVED" })).toBe(
+          "absent",
+        );
+        expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, requestEpoch)).toBeFalse();
+      }
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state: "ABSENT",
+      });
+      // The predecessor is proven absent, so the changed CI authority that
+      // waited is admitted by ordinary rediscovery under the same request epoch.
       const { job } = admitChangedCiSuccessor(repositories);
+      expect(job.id).toBe(owner.jobId);
       expect(job.requestEpoch).toBe(requestEpoch);
       expect(job.evidenceEpoch).not.toBe(owner.jobEpoch);
       const { input: successorInput, owner: successorOwner } = nativePublicationFor(
@@ -776,48 +858,20 @@ for (const predecessorOutcome of ["MATCH", "ABSENT"] as const) {
         successorOwner,
       );
       if (!successorReservation) throw new Error("expected successor reservation");
-      const work = repositories.claimPublicationReconciliationWork(1)[0];
-      if (!work) throw new Error("expected predecessor reconciliation");
-      if (predecessorOutcome === "MATCH") {
-        expect(
-          repositories.applyPublicationReconciliationObservation({
-            ...work,
-            observation: "MATCH",
-            review: publicationReview(),
-          }),
-        ).toBe("confirmed");
-        expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, requestEpoch)).toBeTrue();
-      } else {
-        expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
-          "inconclusive",
-        );
-        // The repeated absence observation is only claimable after the quiescence window.
-        database.sqlite
-          .query("UPDATE action_reservations SET updated_at = ? WHERE id = ?")
-          .run(new Date(clock - 900_000).toISOString(), action.actionId);
-        const second = repositories.claimPublicationReconciliationWork(1)[0];
-        if (!second) throw new Error("expected repeated predecessor observation");
-        expect(repositories.applyPublicationReconciliationObservation({ ...second, observation: "NOT_OBSERVED" })).toBe(
-          "absent",
-        );
-        expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, requestEpoch)).toBeFalse();
-      }
-      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
-        state: predecessorOutcome === "MATCH" ? "CONFIRMED" : "ABSENT",
-      });
-      const fenced = repositories.fencePublicationV2({
-        ...successorAction,
-        actionKey: publicationActionKeyV2(successorInput),
-        bodyDigest: successorInput.nativeAuthority.bodyDigest,
-        publisherUserId: successorInput.publisherUserId,
-        publisherHost: successorInput.publisherHost,
-        claimToken: successorReservation.claimToken,
-        target: "formal_review",
-      });
-      expect(fenced).toBe(predecessorOutcome === "ABSENT");
+      expect(
+        repositories.fencePublicationV2({
+          ...successorAction,
+          actionKey: publicationActionKeyV2(successorInput),
+          bodyDigest: successorInput.nativeAuthority.bodyDigest,
+          publisherUserId: successorInput.publisherUserId,
+          publisherHost: successorInput.publisherHost,
+          claimToken: successorReservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
       expect(
         database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(successorAction.actionId),
-      ).toEqual({ state: predecessorOutcome === "ABSENT" ? "POST_FENCED" : "RESERVED" });
+      ).toEqual({ state: "POST_FENCED" });
     } finally {
       setSystemTime();
       database.close();
@@ -825,7 +879,7 @@ for (const predecessorOutcome of ["MATCH", "ABSENT"] as const) {
   });
 }
 
-test("changed-CI successor for a newer request epoch still fences after predecessor MATCH", () => {
+test("changed-CI successor for a newer request epoch waits for the unresolved predecessor and fences after its MATCH", () => {
   const database = new ParangDatabase(":memory:");
   const clock = Date.now();
   setSystemTime(clock);
@@ -848,8 +902,29 @@ test("changed-CI successor for a newer request epoch still fences after predeces
     ).toBeTrue();
     expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review")).toBeTrue();
     repositories.cancelReviewJob(owner.jobId, owner.jobClaimToken, "publication_ambiguous");
+    // A newer request with changed CI authority is still a successor of the
+    // unresolved POST: it waits instead of analyzing against a closed fence.
+    const newerRequest = "2026-08-30T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: newerRequest,
+      requestEpoch: newerRequest,
+    });
+    expectChangedCiWaitsForUnresolvedPost(database, repositories, owner, newerRequest);
+    const work = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!work) throw new Error("expected predecessor reconciliation");
+    expect(
+      repositories.applyPublicationReconciliationObservation({
+        ...work,
+        observation: "MATCH",
+        review: publicationReview(),
+      }),
+    ).toBe("confirmed");
     const { job } = advanceNativeEpoch(repositories);
-    expect(job.requestEpoch).not.toBe(requestEpoch);
+    expect(job.requestEpoch).toBe(newerRequest);
     const { input: successorInput, owner: successorOwner } = nativePublicationFor(
       job,
       makeDescriptionSnapshotKey({
@@ -867,17 +942,8 @@ test("changed-CI successor for a newer request epoch still fences after predeces
       successorOwner,
     );
     if (!successorReservation) throw new Error("expected successor reservation");
-    const work = repositories.claimPublicationReconciliationWork(1)[0];
-    if (!work) throw new Error("expected predecessor reconciliation");
-    expect(
-      repositories.applyPublicationReconciliationObservation({
-        ...work,
-        observation: "MATCH",
-        review: publicationReview(),
-      }),
-    ).toBe("confirmed");
-    // The historical changed-CI successor answers a newer request epoch, so
-    // the predecessor's exact completion must not close its publication fence.
+    // The changed-CI successor answers a newer request epoch, so the
+    // predecessor's exact completion must not close its publication fence.
     expect(
       repositories.fencePublicationV2({
         ...successorAction,
@@ -1132,7 +1198,7 @@ test("confirmed native publication answers a pre-fence same-head request despite
 });
 
 for (const predecessorOutcome of ["MATCH", "ABSENT"] as const) {
-  test(`changed-CI successor for a pre-fence newer request ${predecessorOutcome === "MATCH" ? "cannot fence a second POST" : "can fence"} after predecessor ${predecessorOutcome}`, () => {
+  test(`changed-CI successor for a pre-fence newer request waits for the unresolved predecessor and ${predecessorOutcome === "MATCH" ? "is not admitted" : "can fence"} after predecessor ${predecessorOutcome}`, () => {
     const database = new ParangDatabase(":memory:");
     const clock = Date.now();
     setSystemTime(clock);
@@ -1209,29 +1275,9 @@ for (const predecessorOutcome of ["MATCH", "ABSENT"] as const) {
       });
       expect(Date.parse(restored!.observed_at)).toBeGreaterThan(Date.parse(predecessorFence!.post_fenced_at!));
       setSystemTime(clock + 3_000);
-      // Changed CI authority admits a successor for the newer projected request
-      // while the predecessor publication remains unresolved.
-      const { job } = admitChangedCiSuccessor(repositories, newerRequest);
-      expect(job.requestEpoch).toBe(newerRequest);
-      expect(job.evidenceEpoch).not.toBe(owner.jobEpoch);
-      const { input: successorInput, owner: successorOwner } = nativePublicationFor(
-        job,
-        makeDescriptionSnapshotKey({
-          repositoryId: repository.id,
-          pullRequestNumber: 7,
-          headSha,
-          baseSha,
-          observedDescriptionDigest: description.observedDescriptionDigest,
-        }),
-      );
-      expect(successorInput.requestEpoch).toBe(newerRequest);
-      const successorAction = repositories.materializePublicationIntentV2(successorInput);
-      const successorReservation = repositories.reservePublicationIntentV2(
-        successorAction.intentId,
-        successorAction.actionId,
-        successorOwner,
-      );
-      if (!successorReservation) throw new Error("expected successor reservation");
+      // Changed CI authority for the newer projected request does not admit a
+      // successor while the predecessor publication remains unresolved.
+      expectChangedCiWaitsForUnresolvedPost(database, repositories, owner, newerRequest);
       const work = repositories.claimPublicationReconciliationWork(1)[0];
       if (!work) throw new Error("expected predecessor reconciliation");
       if (predecessorOutcome === "MATCH") {
@@ -1280,14 +1326,56 @@ for (const predecessorOutcome of ["MATCH", "ABSENT"] as const) {
       expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
         state: predecessorOutcome === "MATCH" ? "CONFIRMED" : "ABSENT",
       });
-      // Re-admission replaces only the mutable job epoch; the sealed predecessor
-      // run and its CI authorization keep their exact R1 identity.
-      expect(
+      const predecessorRun = () =>
         database.sqlite
           .query("SELECT state, evidence_epoch, request_epoch, ci_fingerprint FROM review_runs WHERE id = ?")
-          .get(owner.jobClaimToken),
-      ).toEqual({
-        state: predecessorOutcome === "MATCH" ? "COMPLETED" : "FAILED",
+          .get(owner.jobClaimToken);
+      if (predecessorOutcome === "MATCH") {
+        // A confirmed predecessor that answers the projected newer request
+        // denies the automatic successor at admission: the changed CI authority
+        // that waited cannot replace the completed owner or buy a second POST.
+        const completedJob = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId);
+        expect(completedJob).toMatchObject({
+          state: "COMPLETED",
+          evidence_epoch: owner.jobEpoch,
+          request_epoch: requestEpoch,
+        });
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          expect(rediscoverChangedCi(repositories, newerRequest)).toMatchObject({
+            id: owner.jobId,
+            state: "COMPLETED",
+            evidenceEpoch: owner.jobEpoch,
+            requestEpoch,
+          });
+          expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(
+            completedJob,
+          );
+          expect(repositories.claimNextReviewJob()).toBeNull();
+        }
+        expect(predecessorRun()).toEqual({
+          state: "COMPLETED",
+          evidence_epoch: owner.jobEpoch,
+          request_epoch: requestEpoch,
+          ci_fingerprint: input.ciFingerprint,
+        });
+        expect(
+          database.sqlite
+            .query(
+              "SELECT count(*) AS count FROM action_reservations WHERE repository_id = ? AND pull_request_number = 7",
+            )
+            .get(repository.id),
+        ).toEqual({ count: 1 });
+        return;
+      }
+      // The predecessor is proven absent, so ordinary rediscovery admits the
+      // changed CI authority that waited, for the newer projected request.
+      const { job } = admitChangedCiSuccessor(repositories, newerRequest);
+      expect(job.requestEpoch).toBe(newerRequest);
+      expect(job.evidenceEpoch).not.toBe(owner.jobEpoch);
+      // Re-admission replaces only the mutable job epoch; the sealed predecessor
+      // run and its CI authorization keep their exact R1 identity.
+      expect(predecessorRun()).toEqual({
+        state: "FAILED",
         evidence_epoch: owner.jobEpoch,
         request_epoch: requestEpoch,
         ci_fingerprint: input.ciFingerprint,
@@ -1301,46 +1389,43 @@ for (const predecessorOutcome of ["MATCH", "ABSENT"] as const) {
         request_epoch: newerRequest,
         ci_fingerprint: job.ciFingerprint,
       });
-      // A confirmed predecessor that answers the projected newer request denies
-      // the automatic successor's POST in the same atomic statement.
-      const fenced = repositories.fencePublicationV2({
-        ...successorAction,
-        actionKey: publicationActionKeyV2(successorInput),
-        bodyDigest: successorInput.nativeAuthority.bodyDigest,
-        publisherUserId: successorInput.publisherUserId,
-        publisherHost: successorInput.publisherHost,
-        claimToken: successorReservation.claimToken,
-        target: "formal_review",
-      });
-      expect(fenced).toBe(predecessorOutcome === "ABSENT");
+      const { input: successorInput, owner: successorOwner } = nativePublicationFor(
+        job,
+        makeDescriptionSnapshotKey({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+        }),
+      );
+      expect(successorInput.requestEpoch).toBe(newerRequest);
+      const successorAction = repositories.materializePublicationIntentV2(successorInput);
+      const successorReservation = repositories.reservePublicationIntentV2(
+        successorAction.intentId,
+        successorAction.actionId,
+        successorOwner,
+      );
+      if (!successorReservation) throw new Error("expected successor reservation");
+      expect(
+        repositories.fencePublicationV2({
+          ...successorAction,
+          actionKey: publicationActionKeyV2(successorInput),
+          bodyDigest: successorInput.nativeAuthority.bodyDigest,
+          publisherUserId: successorInput.publisherUserId,
+          publisherHost: successorInput.publisherHost,
+          claimToken: successorReservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
       expect(
         database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(successorAction.actionId),
-      ).toEqual({ state: predecessorOutcome === "ABSENT" ? "POST_FENCED" : "RESERVED" });
+      ).toEqual({ state: "POST_FENCED" });
       expect(
         database.sqlite
           .query("SELECT state FROM review_publication_intents WHERE id = ?")
           .get(successorAction.intentId),
       ).toEqual({ state: "ACTIVE" });
-      if (predecessorOutcome === "MATCH") {
-        // The denied fence stays retryable but a repeated changed-CI
-        // rediscovery cannot displace the still-running successor either.
-        expect(
-          repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-            baseSha,
-            reviewConfigId,
-            policyDigest,
-            requestEpoch: newerRequest,
-            ciFingerprint: changedCiFingerprint,
-            observedDescriptionDigest: description.observedDescriptionDigest,
-            projectionDigest: description.projection.projectionDigest,
-          }),
-        ).toBeNull();
-        expect(
-          database.sqlite
-            .query("SELECT state, evidence_epoch, request_epoch FROM review_jobs WHERE id = ?")
-            .get(owner.jobId),
-        ).toEqual({ state: "RUNNING", evidence_epoch: job.evidenceEpoch, request_epoch: newerRequest });
-      }
     } finally {
       setSystemTime();
       database.close();
@@ -1464,14 +1549,45 @@ for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual({
         state: "CANCELLED",
       });
-      const successor = advanceNativeEpoch(repositories);
-      expect(successor.jobId).toBe(owner.jobId);
-      expect(successor.jobEpoch).not.toBe(owner.jobEpoch);
-      const successorBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(successor.jobId);
-      const successorRunBefore = database.sqlite
-        .query("SELECT * FROM review_runs WHERE id = ?")
-        .get(successor.jobClaimToken);
-      expect(repositories.retireSupersededNativePublicationsV2(successor)).toBe(0);
+      // Changed CI cannot supersede the unresolved owner. An authenticated
+      // description edit under a newer request is admitted outside CI admission
+      // and is the successor that can exist while the old POST is unresolved.
+      const nextRequest = "2026-08-30T00:00:00.000Z";
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: nextRequest,
+        requestEpoch: nextRequest,
+      });
+      expectChangedCiWaitsForUnresolvedPost(database, repositories, owner, nextRequest);
+      const edited = createDescriptionObservationV1({ title: "Publication state", body: "Edited authority" });
+      expect(
+        repositories.reconcileAutomaticDescriptionEdit({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestAuthority: "assignment",
+          requestEpoch: nextRequest,
+          ciFingerprint: changedCiFingerprint,
+          status: "PASSED",
+          observedDescriptionDigest: edited.observedDescriptionDigest,
+          projectionDigest: edited.projection.projectionDigest,
+          projection: edited.projection,
+        }).outcome,
+      ).toBe("requeued");
+      const successorBefore = database.sqlite
+        .query<{ state: string; evidence_epoch: string }, [string]>("SELECT * FROM review_jobs WHERE id = ?")
+        .get(owner.jobId);
+      expect(successorBefore).toMatchObject({ state: "QUEUED", request_epoch: nextRequest });
+      expect(successorBefore!.evidence_epoch).not.toBe(owner.jobEpoch);
+      // The successor waits unclaimed: it cannot analyze or reserve against the
+      // fence that the unresolved historical POST keeps closed.
+      expect(repositories.claimNextReviewJob()).toBeNull();
       let work = repositories.claimPublicationReconciliationWork(1)[0];
       if (!work) throw new Error("expected historical publication reconciliation");
       if (observation === "NOT_OBSERVED") {
@@ -1497,13 +1613,24 @@ for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
       expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(owner.jobClaimToken)).toEqual({
         state: observation === "MATCH" ? "COMPLETED" : "FAILED",
       });
-      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(successor.jobId)).toEqual(
-        successorBefore,
-      );
-      expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(successor.jobClaimToken)).toEqual(
-        successorRunBefore,
-      );
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(successorBefore);
       expect(repositories.claimPublicationReconciliationWork(1)).toEqual([]);
+      // Settlement releases the waiting successor to its own claim, and that
+      // claim retires nothing of the settled historical publication.
+      const successor = repositories.claimNextReviewJob();
+      if (!successor?.claimToken || !successor.evidenceEpoch) throw new Error("expected released successor claim");
+      expect(successor).toMatchObject({ id: owner.jobId, state: "RUNNING", requestEpoch: nextRequest });
+      expect(successor.evidenceEpoch).not.toBe(owner.jobEpoch);
+      expect(
+        repositories.retireSupersededNativePublicationsV2({
+          jobId: successor.id,
+          jobEpoch: successor.evidenceEpoch,
+          jobClaimToken: successor.claimToken,
+        }),
+      ).toBe(0);
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state,
+      });
     } finally {
       database.close();
     }

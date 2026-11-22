@@ -5,7 +5,7 @@ import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { dispatchDaemonWebhook } from "../src/cli/daemon/lifecycle.js";
+import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
@@ -6110,6 +6110,278 @@ test.each([
       target === undefined ? [] : [{ publication_target: target }],
     );
     expect(repositories.requeueWorkerShutdownReviews()).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
+interface UnresolvedPostLive {
+  checks: { name: string; state: string; bucket: string; link: null; running: boolean }[];
+  title: string;
+  failPost: boolean;
+  remoteReviews: unknown[];
+}
+
+/** Real control and worker runtimes over one gateway whose review POST outcome can be lost. */
+async function unresolvedPostHarness(repositories: Repositories, requestedAt: string) {
+  const live: UnresolvedPostLive = { checks: [], title: pullRequest.title, failPost: true, remoteReviews: [] };
+  const counts = { launches: 0, posts: 0, workerReads: 0, reconciliationReads: 0 };
+  const postedBodies: string[] = [];
+  let workerActive = false;
+  const livePullRequest = () => ({ ...pullRequest, title: live.title });
+  const read = <T>(value: T): T => {
+    if (workerActive) counts.workerReads += 1;
+    return value;
+  };
+  const gateway = nativeGateway({
+    verifyUser: async () => read({ login: "reviewer" }),
+    getPullRequest: async () => read(livePullRequest()),
+    getCoherentPullRequestObservation: async () =>
+      read({
+        pullRequest: livePullRequest(),
+        checks: live.checks,
+        description: createDescriptionObservationV1({ title: live.title, body: pullRequest.body }),
+      }),
+    listReviewRequestedPullRequests: async () => [
+      { number: pullRequest.number, headSha, baseSha, requestedReviewers: ["reviewer"] },
+    ],
+    getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+    getPullRequestReviews: async () => [],
+    run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+      if (args.includes("POST")) {
+        counts.posts += 1;
+        postedBodies.push(JSON.parse(String(stdin)).body);
+        if (live.failPost) throw new Error("connection lost after POST");
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: "2026-09-03T00:30:00.000Z" }), stderr: "" };
+      }
+      counts.reconciliationReads += 1;
+      return { exitCode: 0, stdout: JSON.stringify([live.remoteReviews]), stderr: "" };
+    },
+  } as unknown as GhGateway);
+  const options = {
+    config: { providers: { github: {} }, repositories: [repository] },
+    repositories,
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "github-token",
+      PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+      PARANG_GJC_AGENT_DIR: "/gjc-agent",
+    },
+    seams: {
+      gateway,
+      createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-unresolved", cleanup: async () => {} }),
+      runReviewSession: async () => {
+        counts.launches += 1;
+        return { stdout: analysisOutput({ summary: `Analysis ${counts.launches}.` }), stderr: "" };
+      },
+    },
+  };
+  const control = await createProductionControlRuntime(options);
+  const worker = await createProductionReviewWorkerRuntime(options);
+  return {
+    control,
+    live,
+    counts,
+    postedBodies,
+    /** One worker poll: claims and executes at most one review. */
+    workerPass: async (): Promise<boolean> => {
+      workerActive = true;
+      try {
+        return await runOneReview(repositories, worker.executeReview);
+      } finally {
+        workerActive = false;
+      }
+    },
+    /** One full control-plane pass: reconciliation, request discovery, then the pending CI refresh. */
+    controlPass: async (): Promise<void> => {
+      const stop = startDaemonLifecycle(
+        repositories,
+        { ...control, diagnose: () => {}, reconciliationIntervalMs: 600_000 },
+        createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
+      );
+      await stop.startupReady;
+      await stop();
+    },
+  };
+}
+
+const unresolvedPostState = (database: ParangDatabase) => ({
+  jobs: database.sqlite
+    .query<{ state: string; completion_code: string | null; evidence_epoch: string | null }, []>(
+      "SELECT state, completion_code, evidence_epoch FROM review_jobs ORDER BY rowid",
+    )
+    .all(),
+  actions: database.sqlite
+    .query<{ state: string }, []>("SELECT state FROM action_reservations ORDER BY rowid")
+    .all()
+    .map((action) => action.state),
+});
+
+/** Makes the unresolved action claimable for its next reconciliation read. */
+const elapseReconciliationQuiescence = (database: ParangDatabase): void => {
+  database.sqlite.exec(
+    "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
+  );
+};
+
+test.each([
+  "MATCH",
+  "ABSENT",
+] as const)("#73: a changed-CI successor waits for an unresolved prior POST and resumes after %s", async (settlement) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const harness = await unresolvedPostHarness(repositories, requestedAt);
+    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt);
+
+    // The POST outcome is lost: the action is ambiguous and reconciliation owns it.
+    expect(await harness.workerPass()).toBeTrue();
+    const ambiguous = unresolvedPostState(database);
+    expect(ambiguous).toEqual({
+      jobs: [{ state: "CANCELLED", completion_code: "publication_ambiguous", evidence_epoch: expect.any(String) }],
+      actions: ["AMBIGUOUS"],
+    });
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1 });
+    const readsAfterFirstRun = harness.counts.workerReads;
+
+    // A check changes state, so the CI authorization fingerprint changes while
+    // the prior POST is still unresolved. Repeated control passes observe it.
+    harness.live.checks = [{ name: "lint", state: "SUCCESS", bucket: "pass", link: null, running: false }];
+    await harness.controlPass();
+    await harness.controlPass();
+    expect(harness.counts.reconciliationReads).toBe(1);
+
+    // No successor is admitted or run: no second analysis, no second
+    // reservation, and no worker pass that only re-reads GitHub to be denied.
+    expect(unresolvedPostState(database)).toEqual(ambiguous);
+    for (let poll = 0; poll < 3; poll += 1) expect(await harness.workerPass()).toBeFalse();
+    expect(unresolvedPostState(database)).toEqual(ambiguous);
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1, workerReads: readsAfterFirstRun });
+
+    harness.live.failPost = false;
+    elapseReconciliationQuiescence(database);
+    if (settlement === "MATCH") {
+      harness.live.remoteReviews = [
+        {
+          id: 456,
+          body: harness.postedBodies[0],
+          user: { id: 101, login: "reviewer" },
+          state: "APPROVED",
+          commit_id: headSha,
+          submitted_at: "2026-09-03T00:20:00.000Z",
+        },
+      ];
+      // Reconciliation proves the first POST landed; the same control pass then
+      // re-observes the changed CI, which must not buy a second review.
+      await harness.controlPass();
+      await harness.controlPass();
+      expect(unresolvedPostState(database)).toEqual({
+        jobs: [
+          {
+            state: "COMPLETED",
+            completion_code: "completed_publication",
+            evidence_epoch: ambiguous.jobs[0]!.evidence_epoch,
+          },
+        ],
+        actions: ["CONFIRMED"],
+      });
+      expect(await harness.workerPass()).toBeFalse();
+      expect(harness.counts).toMatchObject({ launches: 1, posts: 1 });
+      return;
+    }
+
+    // The second absence observation proves the first POST never landed. The
+    // same control pass re-applies the pending CI observation, so the waiting
+    // successor is admitted by ordinary admission and nothing stays stuck.
+    await harness.controlPass();
+    const admitted = unresolvedPostState(database);
+    expect(admitted).toEqual({
+      jobs: [{ state: "QUEUED", completion_code: null, evidence_epoch: expect.any(String) }],
+      actions: ["ABSENT"],
+    });
+    expect(admitted.jobs[0]!.evidence_epoch).not.toBe(ambiguous.jobs[0]!.evidence_epoch);
+    expect(await harness.workerPass()).toBeTrue();
+    expect(unresolvedPostState(database)).toEqual({
+      jobs: [
+        {
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+          evidence_epoch: admitted.jobs[0]!.evidence_epoch,
+        },
+      ],
+      actions: ["ABSENT", "CONFIRMED"],
+    });
+    // One landed review: the absent POST plus exactly one successor POST.
+    expect(harness.counts).toMatchObject({ launches: 2, posts: 2 });
+    await harness.controlPass();
+    expect(await harness.workerPass()).toBeFalse();
+    expect(harness.counts).toMatchObject({ launches: 2, posts: 2 });
+  } finally {
+    database.close();
+  }
+});
+
+test("#73: a description-edit successor is not run while the prior POST is unresolved", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const harness = await unresolvedPostHarness(repositories, requestedAt);
+    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt);
+    expect(await harness.workerPass()).toBeTrue();
+    const ambiguous = unresolvedPostState(database);
+    expect(ambiguous.actions).toEqual(["AMBIGUOUS"]);
+    const readsAfterFirstRun = harness.counts.workerReads;
+
+    // An authenticated description edit is a different review identity and is
+    // admitted outside CI admission, while the old POST is still unresolved.
+    harness.live.title = "Edited review fixture";
+    const edited = await harness.control.refreshCi(repository, 7, headSha);
+    if (!edited?.baseSha || !edited.reviewConfigId || !edited.observedDescriptionDigest || !edited.projectionDigest)
+      throw new Error("expected a sealed edited observation");
+    expect(
+      repositories.reconcileAutomaticDescriptionEdit({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha: edited.baseSha,
+        reviewConfigId: edited.reviewConfigId,
+        ...(edited.policyDigest === undefined ? {} : { policyDigest: edited.policyDigest }),
+        requestAuthority: "assignment",
+        requestEpoch: requestedAt,
+        ...(edited.ciFingerprint === undefined ? {} : { ciFingerprint: edited.ciFingerprint }),
+        status: edited.status,
+        observedDescriptionDigest: edited.observedDescriptionDigest,
+        projectionDigest: edited.projectionDigest,
+        ...(edited.intentProjection === undefined ? {} : { projection: edited.intentProjection }),
+      }).outcome,
+    ).toBe("requeued");
+    const waiting = unresolvedPostState(database);
+    expect(waiting).toEqual({
+      jobs: [{ state: "QUEUED", completion_code: null, evidence_epoch: expect.any(String) }],
+      actions: ["AMBIGUOUS"],
+    });
+
+    // The queued successor is not claimable: no analysis, no second
+    // reservation, and no one-second defer loop against the closed fence.
+    for (let poll = 0; poll < 3; poll += 1) expect(await harness.workerPass()).toBeFalse();
+    await harness.controlPass();
+    expect(await harness.workerPass()).toBeFalse();
+    expect(unresolvedPostState(database)).toEqual(waiting);
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1, workerReads: readsAfterFirstRun });
+
+    // Once the first POST is proven absent the waiting successor runs once.
+    harness.live.failPost = false;
+    elapseReconciliationQuiescence(database);
+    await harness.controlPass();
+    expect(unresolvedPostState(database).actions).toEqual(["ABSENT"]);
+    expect(await harness.workerPass()).toBeTrue();
+    expect(unresolvedPostState(database)).toEqual({
+      jobs: [{ state: "COMPLETED", completion_code: "completed_publication", evidence_epoch: expect.any(String) }],
+      actions: ["ABSENT", "CONFIRMED"],
+    });
+    expect(harness.counts).toMatchObject({ launches: 2, posts: 2 });
+    expect(await harness.workerPass()).toBeFalse();
   } finally {
     database.close();
   }
