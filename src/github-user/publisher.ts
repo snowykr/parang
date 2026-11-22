@@ -1,3 +1,4 @@
+import { redactCredentialMaterial } from "../review/renderer.js";
 import type { PublicationReviewResult } from "../storage/repository-types.js";
 import type { GhGateway } from "./gh-gateway.js";
 import { parseGitHubUserJson } from "./gh-gateway-json.js";
@@ -175,9 +176,12 @@ export async function reconcilePublishedVerdict(
   target: PublicationTarget,
   verdict: Verdict,
   pr: HeadPullRequestRef,
-  body: string,
+  rawBody: string,
   expectedPublisherUserId: string,
 ): Promise<PublicationReconciliation> {
+  // Enforced here as well as in the renderer: a caller that never rendered the
+  // body must still not reconcile against a credential-bearing publication.
+  const body = redactCredentialMaterial(rawBody);
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
   if (target !== "formal_review" && target !== "pr_comment")
@@ -225,11 +229,14 @@ export async function publishVerdict(
   gateway: GhGateway,
   verdict: Verdict,
   pr: HeadPullRequestRef,
-  body: string,
+  rawBody: string,
   allowCommentTarget: boolean,
   verifyMutationTarget: MutationTargetVerifier,
   beforePost: BeforePost,
 ): Promise<PublishedVerdict> {
+  // The publication boundary enforces the same redaction as the renderer, so a
+  // future caller cannot publish credential-shaped text by skipping it.
+  const body = redactCredentialMaterial(rawBody);
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
   publicationMarker(body);

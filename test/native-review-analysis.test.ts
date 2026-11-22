@@ -6,7 +6,7 @@ import {
   renderNativeReview,
   validateNativeReviewEvidence,
 } from "../src/review/analysis.js";
-import { renderFormalReview } from "../src/review/renderer.js";
+import { redactCredentialMaterial, renderFormalReview } from "../src/review/renderer.js";
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
@@ -412,4 +412,115 @@ test("shared renderer fails closed for oversized findings without disposition me
       marker,
     }),
   ).toThrow("Blocking findings exceed the review findings byte budget");
+});
+
+test("published review bodies redact credential-shaped analysis text without mangling code", () => {
+  const openai = `sk-proj-${"A1b2C3d4E5".repeat(3)}`;
+  const github = `ghp_${"a1B2c3D4e5".repeat(4)}`;
+  const jwt = `eyJ${"a".repeat(12)}.${"b".repeat(12)}.${"c".repeat(12)}`;
+  const slack = `xoxb-${"1234567890-".repeat(3)}abcDEF`;
+  const value = fixture();
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  value.summary = `Credential material observed: ${openai} and ${github}.`;
+  value.findings = [
+    {
+      ...finding(),
+      explanation: `The provider credential ${slack} appears in the diff.`,
+      action: `Rotate ${jwt} before publishing.`,
+    },
+  ];
+  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, []);
+  for (const secret of [openai, github, jwt, slack]) expect(body).not.toContain(secret);
+  expect(body).toContain("redacted provider key");
+  expect(body).toContain("redacted GitHub token");
+  expect(body).toContain("redacted JWT");
+  expect(body).toContain("redacted Slack token");
+
+  const harmless = fixture();
+  harmless.summary =
+    "Uses `scikit-learn`/sk-learn, commit " +
+    "0123456789abcdef0123456789abcdef01234567" +
+    ", digest " +
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" +
+    ", and header `Authorization: Bearer short`.";
+  const harmlessBody = renderNativeReview(parse(harmless), sha256Hex("evidence"), marker, []);
+  expect(harmlessBody).toContain("scikit-learn");
+  expect(harmlessBody).toContain("0123456789abcdef0123456789abcdef01234567");
+  expect(harmlessBody).toContain("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+  expect(harmlessBody).toContain("Authorization: Bearer short");
+  expect(harmlessBody).not.toContain("redacted");
+
+  // A zero-width or soft-hyphen split must not smuggle a secret past matching,
+  // while the same invisible code points never rewrite ordinary evidence.
+  const splitOpenai = `sk-proj-${"A1b2C3d4E5".repeat(3)}`;
+  const splitGithub = `ghp_${"a1B2c3D4e5".repeat(4)}`;
+  const spliced = fixture();
+  spliced.summary = `Observed ${splitOpenai.slice(0, 10)}\u200B${splitOpenai.slice(10)} and ${splitGithub.slice(0, 8)}\u00AD${splitGithub.slice(8)}.`;
+  const splicedBody = renderNativeReview(parse(spliced), sha256Hex("evidence"), marker, []);
+  expect(splicedBody).not.toContain(splitOpenai);
+  expect(splicedBody).not.toContain(splitOpenai.replace(/\u200B/g, ""));
+  expect(splicedBody).not.toContain(splitGithub);
+  expect(splicedBody).toContain("redacted provider key");
+  expect(splicedBody).toContain("redacted GitHub token");
+  expect(splicedBody).toContain("Observed ");
+
+  // Ordinary invisible characters are removed, but the joiners that carry
+  // meaning inside emoji sequences and some scripts are preserved.
+  const emojiSummary = "Reviewed 👨\u200D💻 and 👩🏽\u200D🚀: می\u200Cخواهم plus a\u200Bb\uFEFFc.";
+  const emojiFixture = fixture();
+  emojiFixture.summary = emojiSummary;
+  const emojiBody = renderNativeReview(parse(emojiFixture), sha256Hex("evidence"), marker, []);
+  expect(emojiBody).toContain("👨\u200D💻");
+  expect(emojiBody).toContain("👩🏽\u200D🚀");
+  expect(emojiBody).toContain("می\u200Cخواهم");
+  expect(emojiBody).toContain("abc");
+  expect(emojiBody).not.toContain("\u200B");
+  expect(emojiBody).not.toContain("\uFEFF");
+});
+
+test("a private key marker in one field cannot make the publication boundary erase the fields after it", () => {
+  // The publisher redacts the whole rendered body again. Fields are cleaned one
+  // at a time, so an opening marker left in one field and a closing marker in a
+  // later one would match as a single block there and delete everything between.
+  const value = fixture();
+  value.summary = "The fixture starts with -----BEGIN PRIVATE KEY----- and is truncated.";
+  value.limitations = ["The trailer -----END PRIVATE KEY----- is absent from the fixture."];
+  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, []);
+  expect(body).not.toContain("BEGIN PRIVATE KEY");
+  expect(body).toContain("A3: source and consumers inspected.");
+  expect(body).toContain("Inspected exact-head tests");
+  expect(redactCredentialMaterial(body)).toBe(body);
+
+  // Every model-supplied field is cleaned on its own, so none of them may leave
+  // an opening marker for a later closing marker to pair with at the boundary.
+  const opening = "-----BEGIN RSA PRIVATE KEY-----";
+  const everywhere = fixture();
+  everywhere.verdict = "CHANGES_REQUESTED";
+  everywhere.axes.A2!.verdict = "CHANGES_REQUESTED";
+  everywhere.summary = `Summary ${opening}`;
+  everywhere.verification = [`Verification ${opening}`];
+  everywhere.findings = [
+    {
+      ...finding(),
+      title: `Title ${opening}`,
+      explanation: `Explanation ${opening}`,
+      action: `Action ${opening}`,
+      evidence: { ...finding().evidence, quote: `quote ${opening}` },
+    },
+  ];
+  for (const axis of ["A1", "A2", "A3", "A4", "A5"]) everywhere.axes[axis]!.coverage = `Coverage ${opening}`;
+  everywhere.limitations = [`Limitation ${opening}`, "Closing -----END RSA PRIVATE KEY----- marker."];
+  const everywhereBody = renderNativeReview(parse(everywhere), sha256Hex("evidence"), marker, []);
+  expect(everywhereBody).not.toContain("BEGIN RSA PRIVATE KEY");
+  expect(everywhereBody).toContain("## Axis Coverage");
+  expect(redactCredentialMaterial(everywhereBody)).toBe(everywhereBody);
+
+  // A key cut off before its closing line is still key material.
+  const truncated = fixture();
+  truncated.summary = `Leaked -----BEGIN OPENSSH PRIVATE KEY----- ${"b3BlbnNzaC1rZXktdjEA".repeat(4)}`;
+  const truncatedBody = renderNativeReview(parse(truncated), sha256Hex("evidence"), marker, []);
+  expect(truncatedBody).not.toContain("b3BlbnNzaC1rZXktdjEA");
+  expect(truncatedBody).toContain("redacted private key");
+  expect(redactCredentialMaterial(truncatedBody)).toBe(truncatedBody);
 });

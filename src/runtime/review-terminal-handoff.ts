@@ -1,7 +1,8 @@
-import { chmod, lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, realpath } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeTreeBestEffort } from "./tree-cleanup.js";
 
 const MAX_BYTES = 65_536;
 const ACK = "retained\n";
@@ -124,11 +125,12 @@ export async function startReviewTerminalHandoff(
     await chmod(path, 0o600);
   } catch (error) {
     server.close();
-    await rm(directory, { recursive: true, force: true });
+    await removeTreeBestEffort(directory);
     throw error;
   }
   return {
     path,
+    directory,
     assertRetained(): void {
       if (failure) throw failure;
       if (!retained) throw new Error("Review terminal evidence was not acknowledged");
@@ -139,7 +141,9 @@ export async function startReviewTerminalHandoff(
       await new Promise<void>((resolve, rejectClose) =>
         server.close((error) => (error ? rejectClose(error) : resolve())),
       );
-      await rm(directory, { recursive: true, force: true });
+      // A retained analysis is already acknowledged; a damaged handoff
+      // directory must not turn teardown into the review's failure.
+      await removeTreeBestEffort(directory);
     },
   };
 }

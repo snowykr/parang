@@ -803,6 +803,134 @@ test("stdin acquisition failure releases pipes allocated before openSync", async
   }
 });
 
+test("supervisor drops the credential stdin fd and detach truncates the shared memfd for every ancestor", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-stdin-channel-"));
+  const lockFd = fs.openSync(join(root, "lock"), "w+");
+  const canary = "PARANG-REVIEW-CANARY-STDIN-CHANNEL-4c1d";
+  const script = join(root, "probe.ts");
+  await writeFile(
+    script,
+    `
+import { readFileSync, readdirSync, readlinkSync, statSync } from "node:fs";
+const canary = process.env.PROBE_CANARY;
+let stdin = "";
+try { stdin = readFileSync(0, "utf8"); } catch {}
+const ppidOf = (pid: number): number => {
+  const stat = readFileSync(\`/proc/\${pid}/stat\`, "utf8");
+  return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+};
+function scan(): { pids: number[]; hits: { pid: number; fd: string; self: boolean }[]; holders: string[] } {
+  const pids: number[] = [];
+  const hits: { pid: number; fd: string; self: boolean }[] = [];
+  const holders: string[] = [];
+  let pid = process.pid;
+  while (pid > 1) {
+    pids.push(pid);
+    let names: string[] = [];
+    try { names = readdirSync(\`/proc/\${pid}/fd\`); } catch {}
+    for (const fd of names) {
+      let target = "";
+      try { target = readlinkSync(\`/proc/\${pid}/fd/\${fd}\`); } catch { continue; }
+      if (target.includes("parang-command-stdin")) holders.push(\`\${pid}:\${fd}\`);
+      if (!target.includes("parang-command-stdin")) continue;
+      let contents = "";
+      try {
+        if (!statSync(\`/proc/\${pid}/fd/\${fd}\`).isFile()) continue;
+        contents = readFileSync(\`/proc/\${pid}/fd/\${fd}\`, "utf8");
+      } catch {}
+      if (contents.includes(canary)) hits.push({ pid, fd, self: pid === process.pid });
+    }
+    const next = ppidOf(pid);
+    if (next === pid) break;
+    pid = next;
+  }
+  return { pids, hits, holders };
+}
+const before = scan();
+const { detachReviewStdin } = await import(process.env.PROBE_DETACH);
+detachReviewStdin();
+const after = scan();
+let selfFd0 = "";
+try { selfFd0 = readlinkSync("/proc/self/fd/0"); } catch {}
+process.stdout.write(JSON.stringify({
+  stdinHasCanary: stdin.includes(canary),
+  selfFd0,
+  trunc: stdin.includes(canary) ? "ok" : "missing",
+  before,
+  after,
+  leaked: after.hits.length > 0,
+}) + "\\n");
+`,
+  );
+  const child = spawnSupervisedCommand({
+    argv: ["/bin/sh", "-c", 'exec "$1" "$2"', "probe-shell", process.execPath, script],
+    env: {
+      PATH: "/usr/bin:/bin",
+      PROBE_CANARY: canary,
+      PROBE_DETACH: import.meta.resolve("../src/runtime/gjc-review-process.ts"),
+    },
+    lockFd,
+    stdin: Buffer.from(`PARANG-REVIEW-CREDENTIALS 1\n{"token":"${canary}"}\nprobe prompt\n`),
+  });
+  try {
+    const stdout = await new Response(child.stdout).text();
+    const stderr = await new Response(child.stderr).text();
+    expect(await child.exited).toBe(0);
+    expect(stderr).toBe("");
+    const probe = JSON.parse(stdout) as {
+      stdinHasCanary: boolean;
+      selfFd0: string;
+      trunc: string;
+      before: { pids: number[]; hits: { pid: number; fd: string; self: boolean }[]; holders: string[] };
+      after: { hits: unknown[]; holders: string[] };
+      leaked: boolean;
+    };
+    expect(probe.stdinHasCanary).toBeTrue();
+    expect(probe.trunc).toBe("ok");
+    // The process's own stdin no longer names the memfd after detach.
+    expect(probe.selfFd0).toBe("/dev/null");
+    // The supervisor releases fd 6 before the command runs; only the command's
+    // own fd 0 may still name the memfd, and detach empties it.
+    expect(probe.before.hits.filter((hit) => !hit.self)).toEqual([]);
+    expect(probe.before.holders.filter((holder) => !holder.startsWith(`${probe.before.pids[0]}:`))).toEqual([]);
+    expect(probe.after.hits).toEqual([]);
+    expect(probe.after.holders).toEqual([]);
+    expect(probe.leaked).toBeFalse();
+    expect(stdout).not.toContain(canary);
+  } finally {
+    fs.closeSync(lockFd);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("the supervisor helper inherits no host authority environment", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-supervisor-env-"));
+  const lockFd = fs.openSync(join(root, "lock"), "w+");
+  const key = "PARANG_TEST_SUPERVISOR_PARENT_SECRET";
+  const previous = process.env[key];
+  process.env[key] = "supervisor-parent-sentinel";
+  try {
+    const child = spawnSupervisedCommand({
+      argv: ["/bin/sh", "-c", 'printf "config:%s\\n" "$PROBE_CONFIG_ENV"; tr "\\0" "\\n" < /proc/$PPID/environ'],
+      env: { PATH: "/usr/bin:/bin", PROBE_CONFIG_ENV: "config-only" },
+      lockFd,
+    });
+    const stdout = await new Response(child.stdout).text();
+    expect(await child.exited).toBe(0);
+    expect(stdout).toContain("config:config-only");
+    // The command environment still arrives through the supervisor config...
+    expect(stdout).not.toContain("PROBE_CONFIG_ENV=config-only");
+    // ...but the helper itself carries no credential-bearing parent environment.
+    expect(stdout).not.toContain("supervisor-parent-sentinel");
+    expect(stdout).toContain("PATH=");
+  } finally {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+    fs.closeSync(lockFd);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("proven no-child launch failure records drain but missing proof never grants live cleanup", async () => {
   const f = await fixture();
   const release = await acquireNativeFileLock(f.databasePath, 0);

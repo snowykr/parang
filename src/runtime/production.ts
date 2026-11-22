@@ -40,6 +40,7 @@ import {
 } from "../storage/repository-types.js";
 import { type CiObservation, processCiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
+import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import {
   controllerWorktreeMarker,
   controllerWorktreeName,
@@ -871,6 +872,25 @@ async function createProductionRoleRuntime(
     const activeJobAborters = new Map<string, AbortController>();
     const activeWorktreeNames = new Set<string>();
     const workspaceRoot = resolve(required(options.environment ?? process.env, "PARANG_WORKSPACE_ROOT"));
+    // Every review-path read, including execution-time identity recovery, is
+    // issued through a gateway bound to that review's abort signal. A read that
+    // outlives the abort would keep its supervised `gh` child and the inherited
+    // singleton lock fd alive until the command timeout.
+    const boundGateway = (signal: AbortSignal): GhGateway =>
+      options.seams?.gateway ??
+      createGhGateway(
+        credential,
+        async (request) => {
+          try {
+            return await runner({ ...request, signal });
+          } catch (error) {
+            if (error instanceof CommandNotStartedError) throw error.cause;
+            throw error;
+          }
+        },
+        environment,
+        startupGate,
+      );
     const executeGjcReview = async (
       job: import("../storage/repositories.js").ReviewJob,
     ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
@@ -906,38 +926,19 @@ async function createProductionRoleRuntime(
         return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
       // The review signal is wired before the first review-path read, and every
       // read below - admission, remote poll, post-race confirmation, publication
-      // preflight - is issued through this one gateway. A read that outlives the
-      // abort that ends the review would keep its supervised `gh` child and the
-      // inherited singleton lock fd alive until the command timeout.
+      // preflight - is issued through this one gateway.
       const jobSignal = activeJobAborters.get(job.id)?.signal;
       const reviewAborter = new AbortController();
       const abortReview = (): void =>
         reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
       if (jobSignal?.aborted) abortReview();
       else jobSignal?.addEventListener("abort", abortReview, { once: true });
-      // The factory keeps the post-deadline closure probe on its own bounded
-      // signal, and shares the session rate-limit gate so a 403 on this review
-      // pauses the worker loop instead of only this gateway.
-      // The admission reads below run before the worktree catch that translates
-      // a review abort, so a pre-spawn refusal from the supervisor is unwrapped
-      // here: the scheduler recognises a shutdown cancellation only as the abort
-      // itself, and a CommandNotStartedError would end the job as a runtime
-      // failure instead of a requeueable claim cancellation.
-      const boundGateway = (signal: AbortSignal): GhGateway =>
-        options.seams?.gateway ??
-        createGhGateway(
-          credential,
-          async (request) => {
-            try {
-              return await runner({ ...request, signal });
-            } catch (error) {
-              if (error instanceof CommandNotStartedError) throw error.cause;
-              throw error;
-            }
-          },
-          environment,
-          startupGate,
-        );
+      // The post-deadline closure probe keeps its own bounded signal. The
+      // admission reads below run before the worktree catch that translates a
+      // review abort, so a pre-spawn refusal from the supervisor is unwrapped
+      // here: the scheduler recognises a shutdown cancellation only as the
+      // abort itself, and a CommandNotStartedError would end the job as a
+      // runtime failure instead of a requeueable claim cancellation.
       const gateway: GhGateway = boundGateway(reviewAborter.signal);
       const reviewRef = {
         owner: repository.owner,
@@ -1440,6 +1441,8 @@ async function createProductionRoleRuntime(
               const result = await worktreeRunner({
                 command: process.execPath,
                 args: [
+                  // The cwd is the reviewed checkout and this helper is not sandboxed.
+                  ...BUN_UNTRUSTED_CWD_ARGS,
                   fileURLToPath(new URL("./git-evidence-process.ts", import.meta.url)),
                   revision,
                   path,
@@ -1886,7 +1889,9 @@ async function createProductionRoleRuntime(
             };
             if (startupGate.isBlocked()) return deferred();
             try {
-              viewer = await gateway.verifyUser(credential.login);
+              // Recovery is part of the review path: share the job signal so a
+              // shutdown terminates this read instead of awaiting the child.
+              viewer = await boundGateway(reviewAborter.signal).verifyUser(credential.login);
               options.repositories.recordGitHubIdentity(identityHost, viewer.login);
             } catch (error) {
               const classified = classifyGhError(error);

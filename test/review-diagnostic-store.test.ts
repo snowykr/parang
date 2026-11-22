@@ -269,7 +269,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
   try {
     running = bunCommandRunner({
       command: process.execPath,
-      args: ["--preload", preload, processModule, "review-low"],
+      args: ["--preload", preload, processModule, "review-low", root],
       cwd: root,
       env: {
         PATH: process.env.PATH,
@@ -298,7 +298,8 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({
       outcome: "cancelled",
       analysis: { verdict: "APPROVED" },
-      execution: { terminalAssistantAccepted: true },
+      // The real review child records its own /proc posture in diagnostics.
+      execution: { terminalAssistantAccepted: true, hardening: "applied" },
     });
   } finally {
     controller.abort();

@@ -84,6 +84,10 @@ export interface ReviewDiagnosticChildRun {
  * Child runs pair lifecycle starts/ends only; overflow/unmatched events prevent full reconciliation.
  * Relative times are host monotonic observations, never producer-supplied timestamps.
  */
+/** Result of the review process's own `PR_SET_DUMPABLE=0` call. */
+export const REVIEW_HARDENING_RESULTS = ["applied", "failed"] as const;
+type Hardening = (typeof REVIEW_HARDENING_RESULTS)[number];
+
 export interface ReviewExecutionDiagnostics {
   schema: "parang.review-execution-diagnostics.v2";
   sessionId: string | null;
@@ -92,6 +96,12 @@ export interface ReviewExecutionDiagnostics {
   elapsedMs: number;
   abortRequested: boolean;
   terminalAssistantAccepted: boolean;
+  /**
+   * `failed` means this child was inspectable through `/proc` while it held
+   * provider context; it is recorded, never silently ignored. Absent in files
+   * written before the field existed.
+   */
+  hardening?: Hardening;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -175,6 +185,12 @@ export class ReviewDiagnosticsObserver {
     if (typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) {
       this.data.sessionId = value.toLowerCase();
     }
+  }
+
+  /** Records the child's own `/proc` posture; the caller observes, the host decides. */
+  setHardening(applied: boolean): void {
+    this.data.hardening = applied ? "applied" : "failed";
+    this.dirty = true;
   }
 
   private elapsed(): number {
@@ -423,6 +439,23 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
       invalid();
     return result!;
   }
+  /** Exact required keys plus a declared optional subset; unknown keys still fail. */
+  function objectWithOptional(
+    input: unknown,
+    keys: readonly string[],
+    optional: readonly string[],
+  ): Record<string, unknown> {
+    const result = record(input);
+    const allowed = [...keys, ...optional];
+    if (
+      !result ||
+      keys.some((key) => !Object.hasOwn(result, key)) ||
+      Object.keys(result).some((key) => !allowed.includes(key)) ||
+      optional.some((key) => Object.hasOwn(result, key) && result[key] === undefined)
+    )
+      invalid();
+    return result!;
+  }
   function number(input: unknown, max = MAX_NUMBER): void {
     if (typeof input !== "number" || !Number.isSafeInteger(input) || input < 0 || input > max) invalid();
   }
@@ -433,7 +466,7 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     const values = object(input, keys);
     for (const key of keys) number(values[key]);
   }
-  const root = object(value, [
+  const requiredRootKeys = [
     "schema",
     "sessionId",
     "outcome",
@@ -447,7 +480,9 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "stageNames",
     "aggregates",
     "childLifecycle",
-  ]);
+  ] as const;
+  const root = objectWithOptional(value, requiredRootKeys, ["hardening"]);
+  if (Object.hasOwn(root, "hardening")) enumeration(root.hardening, REVIEW_HARDENING_RESULTS);
   if (root.schema !== "parang.review-execution-diagnostics.v2") invalid();
   if (
     root.sessionId !== null &&

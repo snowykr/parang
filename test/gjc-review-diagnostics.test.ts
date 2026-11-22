@@ -652,7 +652,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
 } }));
 `,
     );
-    const child = Bun.spawn([process.execPath, "--preload", preload, processModule, "review-low"], {
+    const child = Bun.spawn([process.execPath, "--preload", preload, processModule, "review-low", cwd], {
       cwd,
       env: {
         ...process.env,
@@ -744,4 +744,21 @@ test("mandatory critic gate remains active with diagnostics disabled", async () 
   expect(result.stderr).toContain("Review required critic evidence is incomplete or invalid");
   expect(result.snapshot).toBeUndefined();
   expect(result.terminalResults).toEqual([]);
+});
+
+test("records the review process /proc hardening result and still parses earlier artifacts", () => {
+  const { observer } = fixture();
+  observer.setHardening(false);
+  const snapshot = observer.snapshot();
+  expect(snapshot.hardening).toBe("failed");
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).hardening).toBe("failed");
+  observer.setHardening(true);
+  expect(observer.snapshot().hardening).toBe("applied");
+  // A file written before the field existed stays readable; an unknown value does not.
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  delete legacy.hardening;
+  expect(parseReviewExecutionDiagnostics(legacy).hardening).toBeUndefined();
+  expect(() => parseReviewExecutionDiagnostics({ ...snapshot, hardening: "maybe" })).toThrow(
+    "Invalid review execution diagnostics",
+  );
 });

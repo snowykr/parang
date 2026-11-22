@@ -1,11 +1,124 @@
+// Loaded first: applies `PR_SET_DUMPABLE=0` before the pinned SDK graph loads
+// `<GJC_CODING_AGENT_DIR>/.env` into this process. Do not move below an import.
+import "./review-process-hardening.js";
+import { closeSync, ftruncateSync, openSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "@gajae-code/ai/core";
+import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
+import { setProjectDir } from "@gajae-code/utils/dirs";
 import { ReviewDiagnosticsObserver } from "./gjc-review-diagnostics.js";
 import { REVIEW_CRITIC_EVIDENCE_ERROR, ReviewCriticEvidence } from "./gjc-review-evidence.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
+import {
+  REVIEW_CREDENTIAL_HEADER,
+  type ReviewCredentialSnapshot,
+  reviewConfigValueResolver,
+} from "./gjc-review-provider-view.js";
+import { disableProcessDumpable } from "./process-hardening.js";
 import { writeReviewExecutionDiagnostics } from "./review-diagnostic-store.js";
 import { sendReviewTerminalAnalysis } from "./review-terminal-handoff.js";
 
-/** Embedding API owns tool authority; stdout carries only the terminal assistant text. */
-export async function runReviewProcess(preset: string, prompt: string): Promise<void> {
+/**
+ * The host stdin is a memfd that still contains the credential envelope after
+ * Bun has consumed it. Every ancestor that inherited the descriptor (the
+ * supervisor, the shell launch wrapper, bwrap) refers to the same inode, so
+ * closing this process's fd 0 alone leaves the envelope readable through their
+ * `/proc/<pid>/fd` entries. Truncate the shared inode first, then close fd 0 and
+ * reopen /dev/null so a model tool cannot name /proc/self/fd/0 or /dev/stdin.
+ */
+export function detachReviewStdin(): void {
+  // The memfd is created writable, so fd 0 is normally enough. A read-only
+  // descriptor (a pipe or a read-only reopen) cannot be truncated and reveals
+  // no retained envelope; reopening through /proc covers the writable-inode
+  // case where the file offset access mode differs.
+  try {
+    ftruncateSync(0, 0);
+  } catch {
+    let writable: number | undefined;
+    try {
+      writable = openSync("/proc/self/fd/0", "r+");
+      ftruncateSync(writable, 0);
+    } catch {
+    } finally {
+      if (writable !== undefined)
+        try {
+          closeSync(writable);
+        } catch {}
+    }
+  }
+  try {
+    closeSync(0);
+  } catch {}
+  try {
+    openSync("/dev/null", "r");
+  } catch {}
+}
+
+/** The host prepends its credential envelope; the model prompt is the remainder. */
+export function splitReviewStdin(stdin: string): { credentials?: string; prompt: string } {
+  if (!stdin.startsWith(REVIEW_CREDENTIAL_HEADER)) return { prompt: stdin };
+  const end = stdin.indexOf("\n", REVIEW_CREDENTIAL_HEADER.length);
+  if (end === -1) throw new Error("Review credential envelope is incomplete");
+  return {
+    credentials: stdin.slice(REVIEW_CREDENTIAL_HEADER.length, end),
+    prompt: stdin.slice(end + 1),
+  };
+}
+
+interface ReviewCredentialState {
+  readonly authStorage: AuthStorage;
+  /** Startup authority the host resolved from the real provider store. */
+  readonly startupAuth: StartupAuthConfigSnapshot;
+  /** Releases broker background work so the process can exit deterministically. */
+  close(): void;
+}
+
+/**
+ * Credentials live only in broker memory. The review receives an endpoint, a
+ * bearer token and the non-secret startup snapshot; refresh runs host-side and
+ * no credential row or rotated token is ever written to a model-readable path.
+ */
+export async function createReviewCredentialState(encoded: string): Promise<ReviewCredentialState> {
+  const snapshot = JSON.parse(encoded) as ReviewCredentialSnapshot;
+  if (snapshot.version !== 2 || snapshot.broker === null)
+    throw new Error("Review credential envelope requires a host auth broker");
+  const client = new AuthBrokerClient({ url: snapshot.broker.url, token: snapshot.broker.token });
+  const initial = await client.fetchSnapshot();
+  if (initial.status !== 200) throw new Error("Review auth broker returned no initial snapshot");
+  const store = new RemoteAuthCredentialStore({ client, initialSnapshot: initial.snapshot });
+  const authStorage = new AuthStorage(store, {
+    configValueResolver: reviewConfigValueResolver,
+    credentialRankingMode: snapshot.startupAuth.credentialRankingMode,
+    credentialPreferences: snapshot.startupAuth.credentialPreferences,
+    sourceLabel: "review broker snapshot",
+  });
+  // The broker snapshot is authoritative only once loaded. Without this the
+  // first provider dispatch resolves no key and the whole review fails.
+  await authStorage.reload();
+  return { authStorage, startupAuth: snapshot.startupAuth, close: () => store.close() };
+}
+
+/**
+ * Makes the reviewed checkout the working and SDK project directory.
+ *
+ * The host starts this process outside the checkout so that neither Bun nor the
+ * SDK environment module, both evaluated before the entrypoint body, could load
+ * a pull request's bunfig preload or dotenv. The pinned SDK also caches its
+ * project directory from the startup cwd when its directory module loads, and
+ * its tools and configuration discovery default to that cached value, so a bare
+ * `process.chdir` would leave them pointing at the start directory.
+ */
+export function enterReviewCheckout(checkout: string): void {
+  setProjectDir(checkout);
+}
+
+export async function runReviewProcess(preset: string, prompt: string, credentials?: string): Promise<void> {
+  // Defense in depth for the credential-holding review process: a model-invoked
+  // tool is a same-uid descendant and must not read this process's memory. The
+  // module-scope call above already closed the window before the SDK loaded;
+  // this cached call keeps the guarantee if that import order is ever changed.
+  const hardened = disableProcessDumpable();
+  if (credentials !== undefined) detachReviewStdin();
   const diagnosticPath = process.env.PARANG_REVIEW_DIAGNOSTIC_PATH;
   const terminalSocket = process.env.PARANG_REVIEW_TERMINAL_SOCKET;
   // Host custody metadata is not model context, including the environment of model-invoked tools.
@@ -16,7 +129,9 @@ export async function runReviewProcess(preset: string, prompt: string): Promise<
   const diagnostics = diagnosticPath
     ? new ReviewDiagnosticsObserver((snapshot) => writeReviewExecutionDiagnostics(diagnosticPath, snapshot))
     : undefined;
+  diagnostics?.setHardening(hardened);
   diagnostics?.stage("startup");
+  let credentialState: ReviewCredentialState | undefined;
   const { session, eventBus } = await (async () => {
     const agentDir = process.env.GJC_CODING_AGENT_DIR;
     if (!agentDir) throw new TypeError("Review SDK requires its dedicated provider state directory");
@@ -24,10 +139,23 @@ export async function runReviewProcess(preset: string, prompt: string): Promise<
       import("@gajae-code/coding-agent"),
       import("@gajae-code/coding-agent/sdk"),
     ]);
+    credentialState = credentials === undefined ? undefined : await createReviewCredentialState(credentials);
     return createAgentSession({
       ...GJC_REVIEW_EXECUTION_POLICY,
       cwd: process.cwd(),
       agentDir,
+      ...(credentialState === undefined
+        ? {}
+        : {
+            authStorage: credentialState.authStorage,
+            // The mounted view is scrubbed: it has no broker bearer token and
+            // its store identity is a throwaway path. Hand the host's startup
+            // snapshot to the session so nothing re-resolves auth from it.
+            startupAuthConfig: credentialState.startupAuth,
+            // The pinned SDK honours an injected startup snapshot only when the
+            // caller is its first-party root; this review process is that root.
+            modelRegistryStartupMutation: { owner: "cli-root" as const, onAttempt(): void {} },
+          }),
       sessionManager: SessionManager.inMemory(process.cwd()),
       hasUI: false,
     });
@@ -149,13 +277,19 @@ export async function runReviewProcess(preset: string, prompt: string): Promise<
       diagnostics?.finish("error");
       return Promise.reject(error);
     });
+    // Broker snapshot streaming keeps the event loop alive; a finished review
+    // child must still exit on its own. Cleanup cannot change the exit status:
+    // the acknowledged analysis and stdout result are already durable.
+    credentialState?.close();
   }
 }
 
 if (import.meta.main) {
-  const [preset, ...extra] = process.argv.slice(2);
-  if (!preset || extra.length) throw new TypeError("Expected review preset only; host prompt must use stdin");
-  const prompt = await Bun.stdin.text();
-  if (!prompt.trim()) throw new TypeError("Expected host prompt on stdin");
-  await runReviewProcess(preset, prompt);
+  const [preset, checkout, ...extra] = process.argv.slice(2);
+  if (!preset || !checkout || !isAbsolute(checkout) || extra.length)
+    throw new TypeError("Expected review preset and checkout only; host prompt must use stdin");
+  enterReviewCheckout(checkout);
+  const input = splitReviewStdin(await Bun.stdin.text());
+  if (!input.prompt.trim()) throw new TypeError("Expected host prompt on stdin");
+  await runReviewProcess(preset, input.prompt, input.credentials);
 }
