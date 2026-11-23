@@ -734,10 +734,6 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       throw new Error(
         `Repository ${repository.id} is durably bound to GitHub host ${repository.githubHost}; configured host is ${githubHost}`,
       );
-    if (repository.githubHost === undefined)
-      throw new Error(
-        `Repository ${repository.id} has no durable GitHub host identity; use repo bind-host to explicitly bind it to ${githubHost}`,
-      );
   }
   for (const repository of config.repositories) {
     const reviewConfigId = policyReviewConfigId(repository, config.providers);

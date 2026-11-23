@@ -477,8 +477,12 @@ containing `/` are percent-encoded in dashboard API paths.
 정규화한 저장소 slug에서 결정적인 `github-` ID를 생성합니다. `/`가 포함된 ID는
 대시보드 API 경로에서 퍼센트 인코딩됩니다.
 
-For upgrades with durable repositories that have no GitHub host binding, use
-the explicit pre-seed command before ordinary repository administration:
+A durable repository that has no GitHub host binding (a database written before
+host binding existed) is bound to the configured GitHub host by the first daemon
+start, which then keeps running. That binding cancels the repository's queued and
+running reviews as `review_config_changed`; a job that owns an unresolved
+publication fence is left as it is. To bind explicitly with an operator receipt
+before starting the daemon, use the pre-seed command:
 `parang repo bind-host --id ID --provider github --external-id OWNER/REPO
 --host HOST --operator NAME --reason REASON --receipt-id RECEIPT`. `HOST` must
 exactly match the configured GitHub API host. This command does not contact
@@ -529,8 +533,11 @@ the stable ID is sealed transactionally with its authorized rearm before any POS
 Fenced intents are never repaired from current credentials and still require the
 exact-fence operator attestation above.
 
-저장소 호스트 바인딩이 없는 기존 데이터베이스를 업그레이드할 때는 일반
-저장소 관리 명령 전에 명시적으로 `parang repo bind-host`를 실행합니다.
+저장소 호스트 바인딩이 없는 기존 데이터베이스는 데몬이 처음 시작할 때 해당
+저장소를 설정된 GitHub 호스트에 바인딩하고 계속 실행합니다. 이때 그 저장소의
+대기 중이거나 실행 중인 리뷰는 `review_config_changed`로 취소되며, 미해결 게시
+펜스를 소유한 작업은 그대로 둡니다. 데몬을 시작하기 전에 운영자 기록과 함께
+명시적으로 바인딩하려면 `parang repo bind-host`를 실행합니다.
 지정한 `HOST`는 설정된 GitHub API 호스트와 정확히 같아야 합니다. 이 명령은
 GitHub에 접속하거나 리뷰를 게시하지 않으며, 이미 바인딩된 저장소는 변경하지
 않습니다. 미해결 게시 펜스가 있는 경우 NULL 호스트와 운영자 감사 기록만

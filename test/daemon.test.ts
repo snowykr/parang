@@ -278,7 +278,7 @@ test("daemon policy identity binds the controller execution contract", () => {
   }
 });
 
-test("daemon rejects unbound legacy repositories before seeding or reconciling on every configured host", () => {
+test("daemon binds unbound legacy repositories to the configured host and keeps starting", () => {
   for (const [providers, host, configuredLegacy] of [
     [{}, "github.com", true],
     [{}, "github.com", false],
@@ -303,37 +303,80 @@ test("daemon rejects unbound legacy repositories before seeding or reconciling o
         providers,
         repositories: configuredLegacy ? [existing, added, legacy] : [existing, added],
       };
-      const before = database.sqlite.query("SELECT * FROM repositories ORDER BY id").all();
-      const seed = spyOn(repositories, "seedRepository");
-      const reconcile = spyOn(repositories, "reconcileRepositoryPolicy");
-
-      expect(() => seedRepositoryPolicies(config, repositories)).toThrow(
-        "Repository legacy has no durable GitHub host identity",
-      );
-      expect(seed).not.toHaveBeenCalled();
-      expect(reconcile).not.toHaveBeenCalled();
-      expect(database.sqlite.query("SELECT * FROM repositories ORDER BY id").all()).toEqual(before);
-
-      const binding = createRepositoryHostBindingCliApi(config, repositories);
-      binding.bindLegacyRepositoryHostV1!({
-        repositoryId: legacy.id,
-        expectedIdentity: { id: legacy.id, provider: "github", externalId: legacy.externalId },
-        fromHost: null,
-        toHost: host,
-        operator: "operator",
-        reason: "Confirmed repository host",
-        requestReceiptId: "legacy-host-receipt",
+      expect(database.sqlite.query("SELECT github_host FROM repositories WHERE id = 'legacy'").get()).toEqual({
+        github_host: null,
       });
+
       seedRepositoryPolicies(config, repositories);
-      expect(repositories.listRepositories().find(({ id }) => id === legacy.id)).toMatchObject({
-        enabled: configuredLegacy,
-        githubHost: host,
-      });
-      expect(repositories.listRepositories().find(({ id }) => id === added.id)).toMatchObject({ githubHost: host });
-      expect(repositories.listRepositories().find(({ id }) => id === existing.id)).toMatchObject({ githubHost: host });
+
+      const stored = (id: string) => repositories.listRepositories().find((candidate) => candidate.id === id)!;
+      expect(stored(legacy.id)).toMatchObject({ enabled: configuredLegacy, githubHost: host });
+      expect(stored(legacy.id).reviewConfigId).toBe(policyReviewConfigId(stored(legacy.id), providers));
+      expect(stored(added.id)).toMatchObject({ githubHost: host });
+      expect(stored(existing.id)).toMatchObject({ githubHost: host });
+
+      // The next start finds every repository bound and changes nothing.
+      const bound = database.sqlite.query("SELECT * FROM repositories ORDER BY id").all();
+      seedRepositoryPolicies(config, repositories);
+      expect(database.sqlite.query("SELECT * FROM repositories ORDER BY id").all()).toEqual(bound);
+
+      // The explicit command stays available; it has nothing left to bind here.
+      const binding = createRepositoryHostBindingCliApi(config, repositories);
+      expect(() =>
+        binding.bindLegacyRepositoryHostV1!({
+          repositoryId: legacy.id,
+          expectedIdentity: { id: legacy.id, provider: "github", externalId: legacy.externalId },
+          fromHost: null,
+          toHost: host,
+          operator: "operator",
+          reason: "Confirmed repository host",
+          requestReceiptId: "legacy-host-receipt",
+        }),
+      ).toThrow("Legacy host binding repository is already bound");
     } finally {
       database.close();
     }
+  }
+});
+
+test("binding an unbound repository at daemon start cancels that repository's live reviews", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const config: ParangConfig = { providers: {}, repositories: [] };
+    const { githubHost: _githubHost, ...unbound } = repository;
+    // The stored identity is already current, so only the host binding changes.
+    const reviewConfigId = policyReviewConfigId(unbound, config.providers);
+    const policyDigest = gjcReviewPolicyDigest();
+    repositories.upsertRepository({ ...unbound, reviewConfigId, policyDigest });
+    const enqueue = (pullRequestNumber: number, head: string) => {
+      const job = repositories.recordCiAndEnqueue(unbound.id, pullRequestNumber, head, "PASSED", undefined, {
+        ...reviewJobIdentity(baseSha, reviewConfigId),
+        policyDigest,
+      });
+      if (!job) throw new Error("expected an admitted review job");
+    };
+    enqueue(7, headSha);
+    if (!repositories.claimNextReviewJob()) throw new Error("expected a running review job");
+    enqueue(8, "d".repeat(40));
+    const jobs = () =>
+      database.sqlite
+        .query("SELECT pull_request_number, state, completion_code FROM review_jobs ORDER BY pull_request_number")
+        .all();
+    expect(jobs()).toEqual([
+      { pull_request_number: 7, state: "RUNNING", completion_code: null },
+      { pull_request_number: 8, state: "QUEUED", completion_code: null },
+    ]);
+
+    seedRepositoryPolicies(config, repositories);
+
+    expect(repositories.listRepositories()[0]).toMatchObject({ githubHost: "github.com", reviewConfigId });
+    expect(jobs()).toEqual([
+      { pull_request_number: 7, state: "CANCELLED", completion_code: "review_config_changed" },
+      { pull_request_number: 8, state: "CANCELLED", completion_code: "review_config_changed" },
+    ]);
+  } finally {
+    database.close();
   }
 });
 

@@ -179,7 +179,7 @@ function laneDiagnosticProjection(
 export class Repositories extends RepositoryWork {
   readonly controllerWorktrees = new ControllerWorktreeCustody(this.database);
 
-  /** Explicit operator-attested upgrade; normal reseeding never binds a legacy host. */
+  /** Explicit operator-attested binding of a legacy NULL host; daemon start also binds one on its own. */
   bindLegacyRepositoryHostV1(input: LegacyRepositoryHostBindingRequestV1): LegacyRepositoryHostBindingV1 {
     const boundedText = (value: unknown, limit: number): value is string =>
       typeof value === "string" &&
