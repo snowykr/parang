@@ -1256,7 +1256,19 @@ for (const [change, code] of [
 // Ordinary events while a review runs. A review is the analysis of one exact head: once claimed, a description
 // edit or a CI change on that head neither cancels it, nor re-analyses it, nor refuses its POST. If the posted
 // review turns out wrong, the operator presses Retry.
+const HEAD_D = "d".repeat(40);
 const EDITED_BODY = "Review body, edited while the review runs";
+const RUNNING_CI: Check[] = [
+  { name: "CI", state: "in_progress", bucket: "pending", link: null, workflow: null, running: true },
+];
+const LATE_CHECK: Check = {
+  name: "lint",
+  state: "success",
+  bucket: "pass",
+  link: null,
+  workflow: null,
+  running: false,
+};
 
 /** The `edited` pull_request webhook the daemon receives for a title or body change. */
 async function deliverEditedWebhook(w: World, deliveryId: string): Promise<void> {
@@ -1278,6 +1290,13 @@ async function deliverEditedWebhook(w: World, deliveryId: string): Promise<void>
     },
     createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
   );
+}
+
+/** A passing observation of the head as GitHub shows it now, as discovery or a check webhook delivers it. */
+async function observeHeadAgain(w: World): Promise<void> {
+  const observation = await w.control.refreshCi(w.configured, 7, w.live.headSha);
+  if (observation === undefined) throw new Error("expected a CI observation");
+  await createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest())(observation);
 }
 
 /** Nothing reviews the pull request again: the control plane and the worker each get another turn. */
@@ -1308,6 +1327,8 @@ for (const via of ["CI poll", "edited webhook"] as const)
         ]);
         expect(w.actions()).toEqual(["CONFIRMED"]);
         await expectSettled(w, ["APPROVE"], 1);
+        await observeHeadAgain(w);
+        await expectSettled(w, ["APPROVE"], 1);
       } finally {
         w.close();
       }
@@ -1329,6 +1350,93 @@ test(
         { id: jobId, state: "COMPLETED", completion_code: "completed_publication", request_authority: "manual" },
       ]);
       await expectSettled(w, ["COMMENT"], 1);
+      // Nor does a later observation of the edited head queue it again.
+      await observeHeadAgain(w);
+      await expectSettled(w, ["COMMENT"], 1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const [change, steps] of [
+  ["a check re-runs (passing, pending, passing)", [RUNNING_CI, PASSED]],
+  ["a late extra check appears", [[...PASSED, LATE_CHECK]]],
+  ["required CI turns red", [FAILED_CI]],
+] as const)
+  test(
+    `${change} during a review: the review is posted once for the analysed head, without a second analysis`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        w.session.hook = async () => {
+          for (const checks of steps) {
+            w.live.checks = [...checks];
+            await w.poll();
+            expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
+          }
+        };
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.jobs()).toMatchObject([
+          { id: jobId, head_sha: HEAD_A, state: "COMPLETED", completion_code: "completed_publication", runs: 1 },
+        ]);
+        await expectSettled(w, ["APPROVE"], 1);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+for (const via of ["dashboard", "cli"] as const)
+  test(
+    `a manual submit from the ${via} while an assigned review runs on the same head returns that review; one review is posted`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        w.session.hook = async () => {
+          if (via === "dashboard")
+            expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({ status: 202 });
+          else
+            expect(await w.cli(["review", "request", PR_URL])).toMatchObject({
+              exit: 0,
+              out: { ok: true, data: { outcome: "accepted" } },
+            });
+          expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING", request_authority: "assignment", runs: 1 }]);
+        };
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.jobs()).toMatchObject([
+          { id: jobId, state: "COMPLETED", completion_code: "completed_publication", runs: 1 },
+        ]);
+        await expectSettled(w, ["APPROVE"], 1);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a head moved during a review: nothing is posted for the old head and the new head is reviewed once",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.session.hook = async () => {
+        w.live.headSha = HEAD_D;
+        w.observeRequest();
+        await w.poll();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual([]);
+      expect(w.job(jobId)).toMatchObject({ head_sha: HEAD_A, state: "CANCELLED", completion_code: "head_changed" });
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, head_sha: HEAD_A, state: "CANCELLED" },
+        { head_sha: HEAD_D, state: "COMPLETED", completion_code: "completed_publication" },
+      ]);
+      await expectSettled(w, ["APPROVE"], 2);
     } finally {
       w.close();
     }
@@ -1344,6 +1452,27 @@ for (const [change, requirePassedCi, apply] of [
       w.live.body = EDITED_BODY;
     },
   ],
+  [
+    "a check re-run",
+    false,
+    (w: World) => {
+      w.live.checks = [...RUNNING_CI];
+    },
+  ],
+  [
+    "a check re-run",
+    true,
+    (w: World) => {
+      w.live.checks = [...RUNNING_CI];
+    },
+  ],
+  [
+    "required CI turning red",
+    true,
+    (w: World) => {
+      w.live.checks = [...FAILED_CI];
+    },
+  ],
 ] as const)
   test(
     `${change} while a review is queued${requirePassedCi ? " (required CI)" : ""}: the review is neither lost nor posted twice`,
@@ -1352,6 +1481,15 @@ for (const [change, requirePassedCi, apply] of [
       try {
         apply(w);
         await w.poll();
+        // The review stays queued, and its card shows the head's CI as observed.
+        const running = w.live.checks.some((check) => check.running);
+        const failed = w.live.checks.some((check) => check.bucket === "fail");
+        expect(w.jobs()).toMatchObject([{ state: "QUEUED", runs: 0 }]);
+        expect(await w.card()).toMatchObject({
+          kind: "QUEUED",
+          tag: running ? "CI RUNNING" : "QUEUED",
+          ciObservation: { status: running ? "PENDING" : failed ? "FAILED" : "PASSED" },
+        });
         // CI passes again; the queued review is claimed only now.
         w.live.checks = [...PASSED];
         await w.poll();
@@ -1364,3 +1502,27 @@ for (const [change, requirePassedCi, apply] of [
     },
     T,
   );
+
+test(
+  "a description edit and a CI re-run between the POST fence and its confirmation leave exactly one review",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.live.onPost = async () => {
+        w.live.body = EDITED_BODY;
+        w.live.checks = [...RUNNING_CI];
+        await w.poll();
+        w.live.checks = [...PASSED];
+        await w.poll();
+        expect(w.actions()).toEqual(["POST_FENCED"]);
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      expect(w.actions()).toEqual(["CONFIRMED"]);
+      await expectSettled(w, ["APPROVE"], 1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

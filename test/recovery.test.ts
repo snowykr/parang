@@ -242,7 +242,7 @@ test("a reconciliation cycle never reauthors an intent captured before an earlie
     database.close();
   }
 });
-test("lifecycle revokes a recovered review when its active exact head becomes PENDING", async () => {
+test("lifecycle keeps a recovered review claimed when its exact head becomes PENDING", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -273,10 +273,9 @@ test("lifecycle revokes a recovered review when its active exact head becomes PE
 
     const stop = startDaemonLifecycle(repositories, runtime);
     await new Promise((resolve) => setTimeout(resolve, 20));
+    // The claim admitted the head's CI; a later PENDING observation leaves it alone.
     expect(executeStarted).toBeFalse();
-    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe(
-      "CANCELLED",
-    );
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("RUNNING");
     releaseExecution();
     await stop();
   } finally {
@@ -376,8 +375,12 @@ test("CI polling does not starve an admitted withdrawn head behind orphaned snap
       { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
     ]);
     expect(repositories.claimNextReviewJob()?.id).toBe(job?.id);
+    // A later failure is recorded; the claimed review keeps running.
     repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
-    expect(repositories.getActiveReviewJobForHead(repository.id, 7, head)).toBeUndefined();
+    expect(repositories.getActiveReviewJobForHead(repository.id, 7, head)).toMatchObject({
+      id: job?.id,
+      state: "RUNNING",
+    });
   } finally {
     database.close();
   }

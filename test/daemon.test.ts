@@ -2539,7 +2539,7 @@ test("atomic CI admission rejects a descriptor outside its observed identity wit
   }
 });
 
-test("current negative CI aborts only the claim committed cancelled by its observation", async () => {
+test("a passing or failed CI change on a claimed head neither rewrites nor aborts the claim", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const configured = {
@@ -2607,7 +2607,7 @@ test("current negative CI aborts only the claim committed cancelled by its obser
           WHERE jobs.id = ?`)
         .get(claimed.id),
     ).toEqual({
-      job_fingerprint: fingerprintB,
+      job_fingerprint: fingerprintA,
       run_fingerprint: fingerprintA,
       claim_token: claimed.claimToken,
       job_epoch: claimed.evidenceEpoch,
@@ -2651,19 +2651,15 @@ test("current negative CI aborts only the claim committed cancelled by its obser
     await stop.startupReady;
     await stop();
 
-    expect(cancelledClaims).toEqual([
-      {
-        jobId: claimed.id,
-        claimToken: claimed.claimToken,
-        evidenceEpoch: claimed.evidenceEpoch,
-        requestEpoch,
-        ciFingerprint: fingerprintA,
-      },
-    ]);
-    expect(aborts).toEqual([claimed.id]);
-    expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({
-      state: "CANCELLED",
-      claim_token: null,
+    // The claimed review keeps the CI authorization it was claimed under.
+    expect(cancelledClaims).toEqual([]);
+    expect(aborts).toEqual([]);
+    expect(
+      database.sqlite.query("SELECT state, claim_token, ci_fingerprint FROM review_jobs WHERE id = ?").get(claimed.id),
+    ).toEqual({
+      state: "RUNNING",
+      claim_token: claimed.claimToken,
+      ci_fingerprint: fingerprintA,
     });
     expect(
       database.sqlite
@@ -2672,7 +2668,7 @@ test("current negative CI aborts only the claim committed cancelled by its obser
         )
         .get(claimed.claimToken, claimed.id),
     ).toEqual({
-      state: "CANCELLED",
+      state: "RUNNING",
       evidence_epoch: claimed.evidenceEpoch,
       request_epoch: requestEpoch,
       ci_fingerprint: fingerprintA,
@@ -5282,7 +5278,7 @@ test("a fresh daemon instance does not resurrect a repository removed from SQLit
     database.close();
   }
 });
-test("daemon heartbeat stops benignly when CI revokes a held review claim", async () => {
+test("daemon heartbeat stops benignly when a closed pull request revokes a held review claim", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -5321,7 +5317,7 @@ test("daemon heartbeat stops benignly when CI revokes a held review claim", asyn
     });
 
     await executionStarted;
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED");
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "CANCELLED");
     for (let attempt = 0; attempt < 20 && heartbeatCalls < 2; attempt += 1) await Bun.sleep(2);
 
     expect(heartbeatCalls).toBeGreaterThanOrEqual(2);

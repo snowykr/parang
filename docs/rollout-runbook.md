@@ -846,11 +846,17 @@ then stop the control plane, retain the database and GJC state, and deploy a
 compatible build of both roles. Start the control plane first, then the worker.
 Parang's code-owned publisher is the sole external review writer; neither role merges pull requests.
 
-For otherwise eligible work, assignment changes and title/body edits on the
-analyzed head do not invalidate analysis. A claimed review is the analysis of
-one exact head: an edit while it runs neither cancels nor re-analyses it, and its
-POST is not refused for it. An edit to a queued review is admitted into that
-queued review. If a posted review turns out wrong, the operator presses Retry.
+For otherwise eligible work, assignment changes, title/body edits and CI
+changes on the analyzed head do not invalidate analysis. A claimed review is the
+analysis of one exact head: an edit, a re-run or newly reported check, or CI
+turning pending or red while it runs neither cancels nor re-analyses it, and its
+POST is not refused for it. Required CI gates the claim only: a queued automatic
+review stays queued until the head's CI passes again. An edit to a queued review
+is admitted into that queued review. A manual request for a head whose review is
+already running is answered by that review. A new head, a closed pull request
+(or, for an automatic review, a draft), a base change or a policy change still
+stops the running review. If a posted review turns out wrong, the operator
+presses Retry.
 Immediately before fencing the POST, a fresh authenticated PR
 read verifies that the head still matches and selects the publication mode.
 A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
@@ -905,8 +911,8 @@ Only unfenced actions may transfer to a live successor claim for the same job an
 immutable publication payload after the prior claim has ended.
 A same-epoch unfenced retry reuses that persisted body and source/analysis digests
 instead of rerunning GJC or rendering refreshed non-gating context into the old
-identity. Fresh authenticated head, request, policy and CI authority
-checks still precede the transfer and POST fence. New semantic epochs cannot reuse
+identity. Fresh authenticated head, request and policy checks still precede
+the transfer and POST fence. New semantic epochs cannot reuse
 the earlier payload, and fenced actions remain reconciliation-only.
 Current epoch authority transactionally retires exact superseded, unfenced native
 intents/actions so stale deferrals cannot pin workspaces indefinitely. This never

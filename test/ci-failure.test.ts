@@ -418,10 +418,12 @@ test("stale CI policy observations remain evidence without mutating current-poli
         .get(policyA.reviewConfigId, policyA.policyDigest)?.count,
     ).toBe(2);
 
+    // A current-policy failure is recorded as well; the claimed review keeps running.
     const currentFailure = makeObservation("FAILED", policyB);
     expect(processCiObservation(repositories, currentFailure).job).toBeNull();
-    expect(currentJobRow()?.state).toBe("CANCELLED");
-    expect(repositories.hasLiveReviewClaim(claimed.id, claimed.claimToken)).toBeFalse();
+    expectCapturedSnapshot(currentFailure);
+    expect(currentJobRow()).toEqual(claimedRow);
+    expect(repositories.hasLiveReviewClaim(claimed.id, claimed.claimToken)).toBeTrue();
   } finally {
     database.close();
   }
@@ -753,7 +755,7 @@ for (const authority of ["assignment", "manual"] as const) {
         if (freshCi) {
           expect(
             repositories.deferReviewJob(running.id, running.claimToken, {
-              kind: "ci_running",
+              kind: "runtime_failure",
               code: "ci_running",
               detail: { reason: "original execution deferred" },
               retry: "defer",
@@ -1028,7 +1030,7 @@ test("a repeated same-head CI failure updates status without publishing a review
     database.close();
   }
 });
-test("FAILED revokes queued and running same-head work, and a later PASSED generation runs", async () => {
+test("FAILED and a later PASSED leave a claimed same-head review running without a second run", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1036,26 +1038,23 @@ test("FAILED revokes queued and running same-head work, and a later PASSED gener
     recordSealedCi(repositories, "PASSED");
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken) throw new Error("review job was not claimed");
-    recordSealedCi(repositories, "FAILED");
-
     let executions = 0;
-    expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeFalse();
-    expect(
-      await runOneReview(repositories, async () => {
+    const work = () =>
+      runOneReview(repositories, async () => {
         executions += 1;
         return { verdict: "APPROVED", detail: {} };
-      }),
-    ).toBeFalse();
-    expect(executions).toBe(0);
+      });
 
+    recordSealedCi(repositories, "FAILED");
+    expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
+    expect(await work()).toBeFalse();
     recordSealedCi(repositories, "PASSED");
-    expect(
-      await runOneReview(repositories, async () => {
-        executions += 1;
-        return { verdict: "APPROVED", detail: {} };
-      }),
-    ).toBeTrue();
-    expect(executions).toBe(1);
+    expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
+    expect(await work()).toBeFalse();
+    expect(executions).toBe(0);
+    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([
+      expect.objectContaining({ id: running.id, state: "RUNNING" }),
+    ]);
   } finally {
     database.close();
   }

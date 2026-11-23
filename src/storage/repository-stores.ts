@@ -3279,12 +3279,14 @@ export class Repositories extends RepositoryWork {
                     )
                   ))
                   AND (jobs.request_authority = 'manual' OR (
+                    -- A claimed review is the analysis of its exact head: the
+                    -- claim admitted its CI, so a later CI change of that head
+                    -- does not refuse its POST. The latest CI observation must
+                    -- still be of that head, not of a newer one.
                     EXISTS (
                       SELECT 1 FROM ci_snapshots AS ci
                       WHERE ci.repository_id = intents.repository_id AND ci.pull_request_number = intents.pull_request_number
-                        AND ci.head_sha = intents.head_sha AND ci.running = 0
-                        AND (repositories.require_passed_ci = 0 OR ci.status = 'PASSED')
-                        AND (intents.ci_fingerprint IS NULL OR ci.authorization_fingerprint = intents.ci_fingerprint)
+                        AND ci.head_sha = intents.head_sha
                         AND (repositories.review_config_id IS NULL OR ci.review_config_id IS NULL OR ci.review_config_id = repositories.review_config_id)
                         AND (repositories.policy_digest IS NULL OR ci.policy_digest IS NULL OR ci.policy_digest = repositories.policy_digest)
                         AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer

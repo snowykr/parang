@@ -1596,6 +1596,7 @@ for (const scenario of ["deadline", "shutdown"] as const) {
       const job = admitNativeJob(repositories);
       const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
       let analyzed = false;
+      let preflighting = false;
       let stalled = false;
       let cleaned = false;
       let posts = 0;
@@ -1615,19 +1616,22 @@ for (const scenario of ["deadline", "shutdown"] as const) {
           reviewSessionTimeoutMs: scenario === "deadline" ? 300 : 60_000,
           remoteObservationIntervalMs: 1,
           gateway: nativeGateway({
-            verifyUser: async () => ({ login: "reviewer" }),
-            getPullRequest: async () => pullRequest,
-            getCoherentPullRequestObservation: async () => {
-              // Only the post-analysis preflight observes coherence after the
-              // session ended; holding this read open simulates a stalled
+            verifyUser: async () => {
+              preflighting = analyzed;
+              return { login: "reviewer" };
+            },
+            getPullRequest: async () => {
+              // The post-analysis preflight reads the pull request right after
+              // its identity read; holding that read open simulates a stalled
               // GitHub read without any network access.
-              if (analyzed) {
+              if (preflighting) {
                 stalled = true;
                 releaseStall();
                 await new Promise<never>(() => {});
               }
-              return { pullRequest, checks: [], description };
+              return pullRequest;
             },
+            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
             getPullRequestReviews: async () => [],
             run: async () => {
               posts += 1;
@@ -1773,7 +1777,7 @@ test("an abort between the two preflights skips the sealed-target reads and stil
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     const deadlineMs = 500;
     let identityReads = 0;
-    let coherenceReads = 0;
+    let preflightPullRequestReads = 0;
     let posts = 0;
     let cleaned = false;
     const runtime = await createProductionReviewWorkerRuntime({
@@ -1796,11 +1800,11 @@ test("an abort between the two preflights skips the sealed-target reads and stil
             if (identityReads === 3) await Bun.sleep(deadlineMs + 150);
             return { login: "reviewer" };
           },
-          getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => {
-            coherenceReads += 1;
-            return { pullRequest, checks: [], description };
+          getPullRequest: async () => {
+            if (identityReads >= 2) preflightPullRequestReads += 1;
+            return pullRequest;
           },
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
           getPullRequestReviews: async () => [],
           run: async () => {
             posts += 1;
@@ -1819,10 +1823,10 @@ test("an abort between the two preflights skips the sealed-target reads and stil
     const execution = await runtime.executeReview(job);
     expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
     // The sealed-target verifier was reached (4 is its identity read) but its
-    // preflight started no gateway read: only admission and the first preflight
-    // observed the pull request.
+    // preflight started no gateway read: only the first preflight read the
+    // pull request after the analysis.
     expect(identityReads).toBe(4);
-    expect(coherenceReads).toBe(2);
+    expect(preflightPullRequestReads).toBe(1);
     expect(database.sqlite.query("SELECT state, claim_token FROM action_reservations").all()).toEqual([
       { state: "RELEASED", claim_token: null },
     ]);
@@ -1845,7 +1849,8 @@ test("a deadline that lands inside the sealed-target preflight releases the rese
     const repositories = new Repositories(database);
     const job = admitNativeJob(repositories);
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    let coherenceReads = 0;
+    let identityReads = 0;
+    let preflightReads = 0;
     let reservationDuringStall: unknown;
     let intentDuringStall: unknown;
     let posts = 0;
@@ -1862,22 +1867,25 @@ test("a deadline that lands inside the sealed-target preflight releases the rese
         reviewSessionTimeoutMs: 500,
         remoteObservationIntervalMs: 1,
         gateway: nativeGateway({
-          verifyUser: async () => ({ login: "reviewer" }),
-          getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => {
-            coherenceReads += 1;
-            if (coherenceReads === 3) {
-              // Observation 1 is admission, 2 is the first preflight. The third
-              // belongs to the sealed-target preflight, which only runs once the
-              // action reservation exists.
+          verifyUser: async () => {
+            identityReads += 1;
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => {
+            // Identity read 1 is viewer resolution and 2 opens the first
+            // preflight, so later pull request reads belong to the preflights.
+            // The second is the sealed-target preflight's, which only runs once
+            // the action reservation exists.
+            if (identityReads >= 2 && ++preflightReads === 2) {
               reservationDuringStall = database.sqlite
                 .query("SELECT state, claim_token IS NOT NULL AS claimed, publication_target FROM action_reservations")
                 .all();
               intentDuringStall = database.sqlite.query("SELECT state FROM review_publication_intents").all();
               await new Promise<never>(() => {});
             }
-            return { pullRequest, checks: [], description };
+            return pullRequest;
           },
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
           getPullRequestReviews: async () => [],
           run: async () => {
             posts += 1;
@@ -1908,8 +1916,8 @@ test("a deadline that lands inside the sealed-target preflight releases the rese
     expect(database.sqlite.query("SELECT state FROM review_publication_intents").all()).toEqual([
       { state: "RELEASED" },
     ]);
-    // No third observation followed the abort: the stalled read is the last.
-    expect(coherenceReads).toBe(3);
+    // No read followed the abort: the stalled read is the last.
+    expect(preflightReads).toBe(2);
     expect(posts).toBe(0);
     expect(cleaned).toBeTrue();
   } finally {
@@ -4986,13 +4994,16 @@ for (const running of [false, true]) {
           });
         }
 
-        // Ordinary CI may regress after admission; execution must still recheck it.
+        // Ordinary CI may regress after admission. The claim, not the claimed
+        // analysis, is gated on it: once observed, the queued review is held.
         checks = [passed, adverse];
         const expectedCi = {
           status: ignored ? "PASSED" : running ? "PENDING" : "FAILED",
           running: !ignored && running,
         };
-        expect(await control.refreshCi(configured, 7, headSha)).toMatchObject(expectedCi);
+        const regressed = await control.refreshCi(configured, 7, headSha);
+        expect(regressed).toMatchObject(expectedCi);
+        if (scenario === "ordinary") expect(processCiObservation(repositories, regressed!).job).toBeNull();
         const batch = await control.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
         expect(batch.get(`7:${headSha}`)).toMatchObject(expectedCi);
         if (scenario === "removed_request") assigned = false;
@@ -5006,18 +5017,21 @@ for (const running of [false, true]) {
               execution = await runtime.executeReview(job);
               return execution;
             }),
-          ).toBeTrue();
+          ).toBe(scenario !== "ordinary");
         }
         const shouldLaunch = scenario !== "ordinary";
         expect(worktrees).toBe(shouldLaunch ? 1 : 0);
         expect(launches).toBe(shouldLaunch ? 1 : 0);
-        expect(execution).toMatchObject({
-          completion: shouldLaunch
-            ? { kind: "completed_publication", code: "publication_confirmed", retry: "none" }
-            : running
-              ? { kind: "ci_running", code: "ci_running", retry: "defer" }
-              : { kind: "stale_request", code: "ci_not_authorized", retry: "none" },
-        });
+        if (shouldLaunch)
+          expect(execution).toMatchObject({
+            completion: { kind: "completed_publication", code: "publication_confirmed", retry: "none" },
+          });
+        else {
+          expect(execution).toBeUndefined();
+          expect(repositories.listActiveReviewJobs(repository.id)).toEqual([
+            expect.objectContaining({ headSha, state: "QUEUED" }),
+          ]);
+        }
         // A withdrawn same-head assignment still publishes the completed
         // analysis as a comment; an ordinary CI failure never launches.
         expect(posts).toBe(shouldLaunch ? 1 : 0);
@@ -5378,6 +5392,8 @@ interface HeadFirstAuthority {
   /** Makes the authenticated live exact-head read fail closed during publication. */
   failLiveAuthority?: boolean;
   afterCoherentRead?: () => void;
+  /** Runs after each plain live PR read has been answered. */
+  afterPullRequestRead?: () => void;
   /** Live PR description body; the fixture body when absent. */
   body?: string;
   /** Reviews GitHub lists for the PR; none when absent. */
@@ -5429,7 +5445,9 @@ async function headFirstReviewHarness(
       // not to the admission-time snapshot or the historical request timeline.
       if (authority.failLiveAuthority === true && publicationPreflight)
         throw new Error("live pull request authority is unavailable");
-      return livePullRequest();
+      const live = livePullRequest();
+      authority.afterPullRequestRead?.();
+      return live;
     },
     getCoherentPullRequestObservation: async () => {
       const live = livePullRequest();
@@ -5885,12 +5903,12 @@ test.each([
     const advancedHead = "f".repeat(40);
     const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
     const harness = await headFirstReviewHarness(repositories, authority, () => {
-      let preflights = 0;
-      authority.afterCoherentRead = () => {
-        if (++preflights !== 2) return;
-        // Reserve-preflight and the final coherent CI read both saw the old
-        // head. Only the last PR read before fencing can detect this change.
-        delete authority.afterCoherentRead;
+      let reads = 0;
+      authority.afterPullRequestRead = () => {
+        if (++reads !== 2) return;
+        // The reserve preflight and the first read of the final preflight both
+        // saw the old head. Only the last PR read before fencing can detect this.
+        delete authority.afterPullRequestRead;
         authority.headSha = advancedHead;
         authority.requested = replacement === "eligible";
         authority.requestedAt = advancedEpoch;

@@ -7,7 +7,7 @@ import type { ReviewWorkerRuntime } from "../cli/daemon/review-worker.js";
 import { policyReviewConfigId } from "../cli/policy-identity.js";
 import { resolveGjcPreset } from "../config/gjc-preset.js";
 import { loadConfigFile } from "../config/load.js";
-import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../config/types.js";
+import type { ParangConfig, RepositoryConfig } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import {
   createGhGateway,
@@ -54,7 +54,6 @@ import { CommandNotStartedError } from "./native-child-process.js";
 import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
-  ciProofPassed,
   ciStatus,
   githubHost,
   isNeedsHuman,
@@ -908,7 +907,7 @@ async function createProductionRoleRuntime(
             kind,
             code,
             { phase: "controller", code, reason, preset },
-            kind === "ci_running" ? "defer" : "none",
+            "none",
             "controller",
           ),
         };
@@ -1063,15 +1062,6 @@ async function createProductionRoleRuntime(
         return detailFailure(
           "self_review_unpublishable",
           "Self-review comments are disabled for this repository.",
-          "stale_request",
-        );
-      const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
-      if (job.requestAuthority !== "manual" && checks.some((check) => check.running === true))
-        return detailFailure("ci_running", "CI is still running for this exact head.", "ci_running");
-      if (job.requestAuthority !== "manual" && requiresPassedCi(repository) && !ciProofPassed(repository, checks))
-        return detailFailure(
-          "ci_not_authorized",
-          "CI authorization is not satisfied for this exact head.",
           "stale_request",
         );
       if (
@@ -1520,34 +1510,12 @@ async function createProductionRoleRuntime(
               return reject("review_config_changed");
             if (gjcReviewPolicyDigest() !== job.policyDigest || liveRepository.policyDigest !== job.policyDigest)
               return reject("controller_policy_changed");
+            // The review stays the analysis of the head it claimed: a description
+            // edit or a CI change on that head since the claim does not refuse it.
             const current = await gateway.getPullRequest(reviewRef);
             if (current.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
             if (current.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
             if (current.state !== "OPEN" || (current.isDraft && job.requestAuthority !== "manual"))
-              return reject("request_not_active");
-            let latest: CoherentPullRequestObservation;
-            try {
-              latest = await observeCoherentPullRequest(gateway, liveRepository, job.pullRequestNumber, job.headSha);
-            } catch (error) {
-              if (!(error instanceof CoherentPullRequestObservationError)) throw error;
-              return reject(
-                error.kind === "expected_head_mismatch" || error.kind === "head_drift"
-                  ? "head_changed"
-                  : error.kind === "base_drift"
-                    ? "base_changed"
-                    : error.kind === "description_drift"
-                      ? "description_changed"
-                      : "request_not_active",
-              );
-            }
-            if (latest.pullRequest.headRefOid.toLowerCase() !== job.headSha.toLowerCase())
-              return reject("head_changed");
-            if (latest.pullRequest.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
-              return reject("base_changed");
-            if (
-              latest.pullRequest.state !== "OPEN" ||
-              (latest.pullRequest.isDraft && job.requestAuthority !== "manual")
-            )
               return reject("request_not_active");
             if (
               job.requestAuthority !== "manual" &&
@@ -1559,25 +1527,11 @@ async function createProductionRoleRuntime(
               )
             )
               return reject("request_not_active");
-            const currentChecks = latest.checks.filter((check) => !isNeedsHuman(check));
-            if (job.requestAuthority !== "manual" && currentChecks.some((check) => check.running === true))
-              return reject("ci_running");
-            if (
-              job.requestAuthority !== "manual" &&
-              requiresPassedCi(liveRepository) &&
-              !ciProofPassed(liveRepository, currentChecks)
-            )
-              return reject("ci_not_authorized");
-            if (
-              normalizedCiFingerprint(liveRepository, job.headSha, job.baseSha, currentChecks) !==
-              normalizedCiFingerprint(repository, job.headSha, job.baseSha, checks)
-            )
-              return reject("ci_not_authorized");
             const finalConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
             // No further asynchronous work before the fence: assignment and
             // head come from the same, latest authenticated PR view.
-            const target = posting ? await gateway.getPullRequest(reviewRef) : latest.pullRequest;
+            const target = posting ? await gateway.getPullRequest(reviewRef) : current;
             if (target.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
             if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
             if (target.state !== "OPEN" || (target.isDraft && job.requestAuthority !== "manual"))
@@ -1643,12 +1597,9 @@ async function createProductionRoleRuntime(
                 const reasons = {
                   head_changed: "head changed",
                   base_changed: "base changed",
-                  description_changed: "description changed",
                   request_not_active: "request no longer active",
                   review_config_changed: "configuration changed",
                   controller_policy_changed: "policy changed",
-                  ci_running: "CI authorization changed",
-                  ci_not_authorized: "CI authorization changed",
                   publication_marker_absent: "request no longer active",
                   publication_authority_mismatch: "request no longer active",
                   self_review_unpublishable: "self-review issue comments cannot be bound",
@@ -1739,19 +1690,10 @@ async function createProductionRoleRuntime(
                 ? "stale_base"
                 : outcomeCode === "review_config_changed" || outcomeCode === "controller_policy_changed"
                   ? "stale_policy"
-                  : outcomeCode === "ci_running"
-                    ? "ci_running"
-                    : "stale_request";
+                  : "stale_request";
           return {
             detail,
-            completion: executionCompletion(
-              job,
-              kind,
-              outcomeCode,
-              detail,
-              kind === "ci_running" ? "defer" : "none",
-              "publication",
-            ),
+            completion: executionCompletion(job, kind, outcomeCode, detail, "none", "publication"),
           };
         } catch (error) {
           diagnosticError = error;

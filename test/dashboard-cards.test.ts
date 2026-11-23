@@ -45,8 +45,9 @@ function fixture(requirePassedCi = true): { database: ParangDatabase; repositori
 function cards(repositories: Repositories): readonly DashboardCard[] {
   return repositories.dashboardStatus().cards ?? [];
 }
+// Earlier releases deferred a claimed review as `ci_running` while CI ran; such rows can still be in a database.
 function completion(code: string): ReviewCompletion {
-  return { kind: "ci_running", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
+  return { kind: "runtime_failure", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
 }
 test("card status uses repository metadata casing and hyphens without changing durable identity", async () => {
   const database = new ParangDatabase(":memory:");
@@ -3615,7 +3616,8 @@ test("a legitimate live CI fingerprint refresh retains the deferred attempt chan
         "SELECT jobs.ci_fingerprint AS job_ci, runs.ci_fingerprint AS run_ci FROM review_jobs jobs JOIN review_runs runs ON runs.id=jobs.claim_token WHERE jobs.id=?",
       )
       .get(claim.id)!;
-    expect(fingerprints.job_ci).not.toBe(fingerprints.run_ci);
+    // The claimed row keeps the CI authorization it was claimed under.
+    expect(fingerprints.job_ci).toBe(fingerprints.run_ci);
     expect(repositories.deferReviewJob(claim.id, claim.claimToken, completion("ci_running"))).toBeTrue();
     database.sqlite.query("UPDATE review_runs SET finished_at = ? WHERE id = ?").run(deferredAt, claim.claimToken);
     expect(cards(repositories)).toMatchObject([{ kind: "QUEUED", updatedAt: deferredAt }]);

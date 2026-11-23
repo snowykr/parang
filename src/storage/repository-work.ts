@@ -5448,26 +5448,24 @@ export class RepositoryWork extends RepositoryLifecycle {
         existingRequest === null
       )
         return null;
-      if (running) {
-        if (existingAuthority !== "manual") {
-          this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "ci_running");
-          return null;
-        }
-      }
       const activeRequest = this.database.sqlite
         .query<{ head_sha: string }, [string, number, string]>(
           "SELECT head_sha FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
         )
         .get(repositoryId, pullRequestNumber, headSha);
+      // CANCELLED is the closed or draft pull request, which stops its reviews.
       if (status === "CANCELLED" && !activeRequest) {
         this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
         return null;
       }
-      if (!ciAllowsReview(requiresPassedCi(repository), status, false, existingAuthority)) {
-        const code = status === "PENDING" ? "ci_running" : "ci_not_authorized";
-        this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, code);
+      if (status === "CANCELLED" && !ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority)) {
+        this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "ci_not_authorized");
         return null;
       }
+      // Running, pending or failed CI cancels nothing. A queued review waits for
+      // the claim, which takes it only once CI allows it; a claimed review keeps
+      // the analysis of the head it claimed.
+      if (!ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority)) return null;
       if (!identity) {
         throw new TypeError("current base SHA and review policy identity are required");
       }
@@ -6013,16 +6011,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       });
       if (effectiveAuthority === "manual" && this.manualAdmissionPublicationFenced(repositoryId, pullRequestNumber))
         return null;
-      if (
-        existing !== null &&
-        existing.state === "RUNNING" &&
-        this.database.sqlite
-          .query<{ id: string }, [string, string | null]>(
-            "SELECT id FROM action_reservations WHERE owner_job_id = ? AND owner_job_epoch IS ? AND state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT') LIMIT 1",
-          )
-          .get(existing.id, existing.evidence_epoch ?? null) !== null
-      )
+      // A claimed review of this exact head, base and policy is the analysis of
+      // that head. A description edit, a CI change or a manual request for the
+      // same head meanwhile neither cancels nor re-admits it: the request is
+      // answered by the review already running. Its row stays as claimed, so
+      // the publication fence still matches the identity it publishes under.
+      if (existing !== null && existing !== undefined && existing.state === "RUNNING") {
+        this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
         return mapJob(existing);
+      }
       if (effectiveAuthority !== "manual") {
         const covered = this.database.sqlite
           .query<{ covered: number }, [string, number, string, string, string, string, string | null, string | null]>(
@@ -6059,30 +6056,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)))
       )
         return mapJob(existing);
-      // A claimed review keeps analysing the head it claimed when the PR
-      // description is edited meanwhile.
-      if (
-        existing !== null &&
-        existing.state === "RUNNING" &&
-        (existing.request_epoch ?? null) === (epoch.requestEpoch ?? null)
-      ) {
-        this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
-        // The claim sealed the raw fingerprint into the identity its worker
-        // publishes under. Rediscovery of that same authorization must not
-        // swap in the revocation-bound form: the exact-owner publication
-        // checks compare the row with the sealed identity.
-        const runningFingerprint = existing.ci_fingerprint === baseFingerprint ? baseFingerprint : fingerprint;
-        this.database.sqlite
-          .query("UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ? WHERE id = ? AND state = 'RUNNING'")
-          .run(current.id, runningFingerprint, existing.id);
-        return { ...mapJob(existing), ciFingerprint: runningFingerprint };
-      }
-      if (existing !== null && existing.state === "RUNNING" && existing.evidence_epoch === epoch.digest) {
-        this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
-        return mapJob(existing);
-      }
-      if (existing !== null && existing.state === "RUNNING")
-        this.cancelLiveReviewJob(existing.id, "head_changed", "head_changed");
       this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing?.id);
       // A terminal controller/publication result owns its evidence epoch. A
       // repeated webhook/poll/CI row may not re-admit it, even when callers

@@ -604,6 +604,8 @@ export function createReviewIngress(
           0,
           request.requestAuthority ?? "assignment",
         );
+        // A review already running on this exact head, base and policy answers
+        // the request as it was claimed; a queued one carries the request.
         if (
           !job ||
           (job.state !== "QUEUED" && job.state !== "RUNNING") ||
@@ -614,10 +616,11 @@ export function createReviewIngress(
           typeof job.baseSha !== "string" ||
           job.baseSha.toLowerCase() !== request.baseSha.toLowerCase() ||
           job.reviewConfigId !== request.presetId ||
-          (request.requestAuthority === "manual" &&
-            (job.requestAuthority !== "manual" || job.requestEpoch !== request.requestEpoch)) ||
-          job.observedDescriptionDigest !== request.observedDescriptionDigest ||
-          job.projectionDigest !== request.projectionDigest ||
+          (job.state === "QUEUED" &&
+            ((request.requestAuthority === "manual" &&
+              (job.requestAuthority !== "manual" || job.requestEpoch !== request.requestEpoch)) ||
+              job.observedDescriptionDigest !== request.observedDescriptionDigest ||
+              job.projectionDigest !== request.projectionDigest)) ||
           (policyDigest !== undefined && job.policyDigest !== policyDigest)
         )
           throw new ReviewIngressQueueRefused();
