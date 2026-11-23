@@ -14,7 +14,8 @@ export class GhApiError extends Error {
   }
 }
 
-function isNotFound(error: unknown): boolean {
+/** A GitHub read refused as missing, which GitHub also answers for a resource the account cannot see. */
+export function isGhNotFound(error: unknown): boolean {
   return error instanceof GhApiError && (error.exitCode === 404 || /\b404\b|not found/i.test(error.stderr));
 }
 
@@ -51,7 +52,7 @@ export async function preflightRepository(
       ),
     );
   } catch (error) {
-    if (!isNotFound(error)) throw error;
+    if (!isGhNotFound(error)) throw error;
   }
   const rules = slurpedPaginatedArray(
     (

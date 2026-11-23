@@ -1836,6 +1836,7 @@ test("repository CI policy persists and permits a failing exact head without rev
       {
         ...repository,
         enabled: true,
+        listed: true,
         useWebhook: false,
         ciSource: "rest_check_runs",
         webhookState: "disabled",
@@ -3191,8 +3192,12 @@ test("repository seed conflicts fail while same-id seeds remain idempotent and p
 
     expect(() => repositories.seedRepository({ ...repository, id: "repo-2" })).toThrow(RepositoryIdentityConflictError);
     repositories.removeRepository(repository.id);
-    repositories.seedRepository(repository);
+    const removed = database.sqlite.query("SELECT * FROM repositories").get();
+    // A reseed leaves the removed row exactly as it is: not listed, automatic reviews off.
+    expect(repositories.seedRepository(repository)).toBe(false);
+    expect(database.sqlite.query("SELECT * FROM repositories").get()).toEqual(removed);
     expect(repositories.listEnabledRepositories()).toEqual([]);
+    expect(repositories.listRepositories()).toMatchObject([{ id: repository.id, listed: false, enabled: false }]);
   } finally {
     database.close();
   }

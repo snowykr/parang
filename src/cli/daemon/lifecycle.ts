@@ -601,6 +601,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()
     )
       throw new Error("CI refresh did not return the pending pull request's exact head");
+    // For a repository that is off or removed only settled passed CI is recorded,
+    // which lets its admitted review be claimed; the worker's own live CI read
+    // still decides running and failed CI, as it does for any claimed review.
+    if (
+      repositories.getEnabledRepository(pending.repositoryId) === undefined &&
+      (observation.status !== "PASSED" || observation.running === true)
+    )
+      return;
     // A cleared request projection must not hide independent CI evidence for
     // an already admitted exact head. Reuse that head's durable admission
     // epoch so the observation keeps its sealed identity; without an admitted
@@ -660,6 +668,16 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       runtime.abortReviewJob?.(claim.jobId, "Pull request observation cancelled this review");
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
+  // Switching automatic reviews off or removing a repository leaves admitted work
+  // alone: CI of a head with a queued or running review is still refreshed, so a
+  // review deferred while CI ran can be claimed again. Admission itself still
+  // requires the repository to be listed with automatic reviews on.
+  const pendingCiRepository = (pending: PendingCiObservation) =>
+    repositories.getEnabledRepository(pending.repositoryId) ??
+    (repositories.getActiveReviewJobForHead(pending.repositoryId, pending.pullRequestNumber, pending.headSha) ===
+    undefined
+      ? undefined
+      : repositories.getRepository(pending.repositoryId));
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
     refreshingCi = true;
@@ -670,7 +688,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           { readonly repository: RepositoryConfig; readonly pending: PendingCiObservation }[]
         >();
         for (const pending of repositories.listPendingCiObservations(4, true)) {
-          const repository = repositories.getEnabledRepository(pending.repositoryId);
+          const repository = pendingCiRepository(pending);
           if (!repository) continue;
           if (
             refreshedExactHeads.has(
@@ -727,7 +745,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       }
       for (const pending of repositories.listPendingCiObservations(4, true)) {
         if (stopped) break;
-        const repository = repositories.getEnabledRepository(pending.repositoryId);
+        const repository = pendingCiRepository(pending);
         if (!repository) continue;
         const refreshKey = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
         if (refreshedExactHeads.has(refreshKey)) continue;

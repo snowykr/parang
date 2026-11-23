@@ -2188,12 +2188,11 @@ export class RepositoryWork extends RepositoryLifecycle {
           owner: string;
           name: string;
           github_host: string | null;
-          enabled: number;
         },
         [string]
       >(
         `SELECT jobs.repository_id, jobs.pull_request_number, repositories.owner, repositories.name,
-          repositories.github_host, repositories.enabled
+          repositories.github_host
          FROM review_jobs AS jobs
          JOIN repositories ON repositories.id = jobs.repository_id
          WHERE jobs.id = ?`,
@@ -2252,7 +2251,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (attempt.state === "COMPLETED" || attempt.answered === 1) return { outcome: "blocked_publication_committed" };
     if (this.manualAdmissionPublicationFenced(job.repository_id, job.pull_request_number))
       return { outcome: "blocked_publication_unresolved" };
-    if (job.enabled !== 1) return { outcome: "blocked_stale" };
     return {
       outcome: "retryable",
       jobId,
@@ -5864,7 +5862,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (carriesDescriptionIdentity && !descriptionIdentityIsCurrent(requestedDescriptionIdentity))
       throw new TypeError("review admission requires both description digests");
     return this.database.transaction(() => {
-      const repository = this.getEnabledRepository(repositoryId);
+      // Callers gate automatic admission on the repository toggle; admission
+      // itself (manual requests included) only needs the durable row.
+      const repository = this.getRepository(repositoryId);
       if (!repository) return null;
       if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return null;
       const effectiveAuthority = requestAuthority;
@@ -6345,7 +6345,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       WHERE review_jobs.state = 'QUEUED'
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
-        AND repositories.enabled = 1
         AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
         AND lower(latest_ci.head_sha) = lower(review_jobs.head_sha)

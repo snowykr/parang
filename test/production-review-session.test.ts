@@ -1429,7 +1429,12 @@ for (const scenario of [
       )
         await expect(control.reconcilePublications!()).rejects.toThrow();
       else await control.reconcilePublications!();
-      const reconciled = scenario === "match" || scenario === "registered_only" || scenario === "publisher_renamed";
+      // Reconciliation does not look at whether the repository is listed or has automatic reviews on.
+      const reconciled =
+        scenario === "match" ||
+        scenario === "registered_only" ||
+        scenario === "publisher_renamed" ||
+        scenario === "disabled";
       if (reconciled)
         expect(repositories.dashboardReviewExecutions()).toMatchObject([
           {
@@ -1485,8 +1490,7 @@ for (const scenario of [
         expect(reads).toBe(1);
       }
       expect(reads).toBe(
-        scenario === "disabled" ||
-          scenario === "historical_protocol" ||
+        scenario === "historical_protocol" ||
           scenario === "publisher_changed" ||
           scenario === "publisher_missing" ||
           scenario === "host_changed"
