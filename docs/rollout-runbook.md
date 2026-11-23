@@ -683,15 +683,19 @@ TOML seeds missing repositories and lists again a repository that is not in the
 list; durable policy edits survive restart. Provider and bundled review-policy
 identity are still reconciled against durable policies to revoke stale queued
 work. A repository row records two facts: listed (shown by `repo list` and the
-dashboard) and `enabled` (automatic reviews on). Only admission paths read
+dashboard) and `enabled` (automatic reviews on). Only automatic paths (open-PR
+polling, completed-review discovery, latest-head admission, webhooks, chat) read
 them; claim, worker, publication preflight and fence, retry and reconciliation do
 not. `repo update <id> --enabled false` and `repo remove` therefore stop only
 future automatic admission: queued and running reviews continue (use the review's
-Stop) and neither changes the review identity. `repo
+Stop), manual reviews still work, and neither changes the review identity. `repo
 remove` keeps history and requests known webhook cleanup; webhook intent can
 remain pending until the normal reconciliation loop succeeds. `repo add` (or the
 dashboard add form) lists a removed repository again with the same id, settings,
-identity and history.
+identity and history. A manual review (`review request`, dashboard **Queue
+review**) of a repository with no row creates one once from GitHub metadata with
+the `repo add` defaults, not listed and with automatic reviews off; a pull
+request GitHub reports as not found is a usage error (dashboard 400).
 
 Overview's **Updated** row has a right-aligned **Newest first / Oldest first**
 toggle. Each status column is sorted independently by the card's recorded

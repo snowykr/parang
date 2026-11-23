@@ -62,6 +62,16 @@ export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
   list(): Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   status(id?: string): Promise<unknown> | unknown;
   requestReview?(pullRequestUrl: string): Promise<unknown> | unknown;
+  /**
+   * Makes sure a manual review target has a durable row: an unknown repository on the
+   * configured host is created once from GitHub metadata, unlisted and with automatic
+   * reviews off. A known row (listed or not) is left as it is.
+   */
+  ensureManualRepository?(target: {
+    readonly host: string;
+    readonly owner: string;
+    readonly name: string;
+  }): Promise<void>;
   retryReview?(jobId: string): Promise<RetryReviewOutcome>;
   ensureWebhookEvents?(repository: RepositoryConfig): Promise<void>;
   setUseWebhook?(
@@ -482,10 +492,39 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       throw new ControlError("USAGE", error instanceof Error ? error.message : "Repository metadata is invalid");
     }
   };
+  const ensureManualRepository = async (target: {
+    readonly host: string;
+    readonly owner: string;
+    readonly name: string;
+  }): Promise<void> => {
+    if (target.host !== githubHost) return;
+    const known = (): boolean =>
+      options.repositories
+        .listRepositories()
+        .some(
+          (repository) =>
+            repository.provider === "github" &&
+            repository.githubHost === githubHost &&
+            repository.externalId.toLowerCase() === `${target.owner}/${target.name}`.toLowerCase(),
+        );
+    if (known()) return;
+    const parsed = await repositoryFromGitHub(`${target.owner}/${target.name}`);
+    // Concurrent requests for the same repository may both reach here; the
+    // loser's createRepository is a no-op and the request reuses the winner's row.
+    options.repositories.createRepository({
+      ...parsed,
+      enabled: false,
+      listed: false,
+      reviewConfigId: policyReviewConfigId(parsed, options.config.providers),
+      policyDigest: gjcReviewPolicyDigest(),
+      githubHost,
+    });
+  };
   return {
     ...createRepositoryHostBindingCliApi(options.config, options.repositories),
     ensureWebhookEvents,
     setUseWebhook,
+    ensureManualRepository,
     async addFromSlug(slug, requestedId, requestedBranch) {
       const parsed = await repositoryFromGitHub(slug, requestedId, requestedBranch);
       const id = parsed.id;

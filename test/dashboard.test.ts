@@ -3416,7 +3416,7 @@ test("dashboard separates invalid review requests from upstream failures", async
   const invalidResponse = await invalid(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }));
   expect(invalidResponse.status).toBe(400);
   expect(await invalidResponse.json()).toEqual({
-    error: "Invalid review request. Use a pull request URL for an enabled repository.",
+    error: "Invalid review request. Use a pull request URL on the configured GitHub host.",
   });
   // Opaque failures, including base TypeErrors from downstream calls, are server failures.
   for (const failure of [new Error("token leaked from upstream"), new TypeError("password=private downstream")]) {

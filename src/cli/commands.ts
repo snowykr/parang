@@ -207,6 +207,7 @@ const controlCommands: readonly OperationalCommand[] = [
     summary: "Queue a manual pull-request review.",
     details: [
       "Example: parang review request https://github.com/owner/repo/pull/123",
+      "Works for any pull request the configured GitHub account can read on the configured host, whether or not the repository is listed or has automatic reviews on; an unknown repository is recorded once without being listed.",
       "Returns {outcome, jobs}; outcome is accepted, duplicate, or stale. accepted means admitted, not completed.",
       "stale means no review was admitted, including when an earlier receipt cannot safely be matched or reopened.",
       "Inspect returned jobs with review show. Deferred webhook outcomes may remain queued; mutations are not retried automatically.",

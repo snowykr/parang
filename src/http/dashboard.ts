@@ -4,7 +4,7 @@ import type { RepositoryConfig } from "../config/types.js";
 import type { RepositoryPolicyPatch } from "../control/protocol.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { isGitHubRepositoryOwner } from "../github-user/types.js";
-import { GitHubReviewTargetError } from "../ingress/github.js";
+import { GitHubPullRequestNotAccessibleError, GitHubReviewTargetError } from "../ingress/github.js";
 import { errorLocation, StructuredLogger } from "../observability/logger.js";
 import {
   type DashboardCard,
@@ -227,8 +227,10 @@ function reviewSubmissionFailure(error: unknown): Response {
       { error: "GitHub rate limit reached. Please retry later.", code: "github_rate_limited", retryable: true },
       429,
     );
+  if (error instanceof GitHubPullRequestNotAccessibleError)
+    return json({ error: "Pull request not found or not accessible with the configured GitHub account." }, 400);
   if (invalidTarget)
-    return json({ error: "Invalid review request. Use a pull request URL for an enabled repository." }, 400);
+    return json({ error: "Invalid review request. Use a pull request URL on the configured GitHub host." }, 400);
   return json({ error: "Unable to validate the review request with GitHub", diagnosticId }, 502);
 }
 
