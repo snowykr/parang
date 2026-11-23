@@ -1,4 +1,4 @@
-import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
+import { ConfigError, configuredGitHubHost, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { createControlService } from "../../control/service.js";
 import { GhApiError, isGhNotFound } from "../../github-user/gh-gateway-repository.js";
@@ -42,7 +42,6 @@ import { Repositories } from "../../storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import {
-  configuredGitHubHost,
   createProductionRepositoryCliApiFromEnvironment,
   policyRepository,
   type RepositoryCliApi,

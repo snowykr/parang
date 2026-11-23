@@ -2,6 +2,7 @@ import type { RateLimitGate } from "../../github-user/rate-limit.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
+import { DEFAULT_DASHBOARD_CONCURRENCY } from "../../storage/repository-work.js";
 import { reconcileExpiredLeases } from "../../workers/reconciler.js";
 import { type ReviewExecution, runOneReview } from "../../workers/scheduler.js";
 import type { DaemonDiagnostic, DaemonLifecycleStop } from "./lifecycle.js";
@@ -45,12 +46,12 @@ export function startReviewWorkerLifecycle(
       () => inFlight.delete(work),
     );
   };
-  // Read the saved dashboard target every turn (three when none is saved; zero
+  // Read the saved dashboard target every turn (the default when none is saved; zero
   // pauses new starts): lowering it drains, never aborts.
   const concurrencyTarget = (): number => {
     if (stopped) return 0;
     try {
-      return repositories.getDashboardConcurrencyTarget() ?? 3;
+      return repositories.getDashboardConcurrencyTarget() ?? DEFAULT_DASHBOARD_CONCURRENCY;
     } catch (error) {
       diagnose("review-worker", error);
       return 0;

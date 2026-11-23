@@ -23,7 +23,7 @@ export interface PolicyRepositoryIdentityV1 {
  * host (`github.com` for api.github.com, however the file spells it) and the
  * single-turn review policy.
  */
-export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, githubHost = "github.com"): string {
+export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, githubHost: string): string {
   const policyBinding = gjcReviewPolicyBinding();
   return sha256Hex(
     canonicalizeJson({
@@ -35,8 +35,6 @@ export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, git
         name: repository.name,
         defaultBranch: repository.defaultBranch,
         // Constant so that toggling automatic reviews never rotates the identity.
-        // Identities of enabled rows stay as they were; a row that was disabled
-        // before this was constant gets a new identity once, at its first seed.
         enabled: true,
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],

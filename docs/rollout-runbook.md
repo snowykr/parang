@@ -691,7 +691,7 @@ zero pauses starts, and lowering the limit drains existing reviews without abort
 The daemon never creates or changes repositories from `config.toml`; a removal
 and every policy edit survive restart. At start it recomputes each row's review
 identity (repository settings, normalised GitHub host and bundled review policy)
-and revokes queued work bound to an older identity. Writing the same host
+and cancels queued and running work bound to an older identity. Writing the same host
 differently in `apiUrl` (omitted, `https://api.github.com`, a trailing slash)
 does not change any identity. A repository row records two facts: listed (shown by `repo list` and the
 dashboard) and `enabled` (automatic reviews on). Only automatic paths (open-PR
@@ -808,9 +808,11 @@ What the upgrade does to existing state:
   is a copy of the database taken before any new binary opened it. That includes
   the offline `parang repo ...` commands, which migrate on open.
 - **Queued and running reviews are cancelled, not resumed.** The review identity
-  includes the review policy binding, which changes with this release, so the
+  includes the review policy binding, which changes with this release, and the
+  identity is now computed from the normalised GitHub host instead of the
+  provider configuration. Every review identity therefore changes once, and the
   first control-plane start cancels every `QUEUED` and `RUNNING` job as
-  `review_config_changed`. A pull request that still has a GitHub review request
+  `review_config_changed`. This happens once; later restarts keep the identities. A pull request that still has a GitHub review request
   is admitted again when it is next discovered. A manual review is not: request
   it again.
 - **Checkouts on disk at upgrade time are not reclaimed** by the new cleanup.

@@ -49,7 +49,7 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
       },
     } as unknown as JsonValue),
   );
-  expect(policyReviewConfigId(repository)).toBe(expected);
+  expect(policyReviewConfigId(repository, "github.com")).toBe(expected);
 });
 
 test("a deploy that only changes host source keeps queued and running reviews; a prompt change still cancels them", () => {
@@ -144,20 +144,25 @@ test("a start keeps review identity stable across model preset changes", () => {
 });
 
 test("policy identity rotates when passed-CI admission changes", () => {
-  expect(policyReviewConfigId(repository)).not.toBe(policyReviewConfigId({ ...repository, requirePassedCi: false }));
-  expect(policyReviewConfigId(repository)).not.toBe(
-    policyReviewConfigId({ ...repository, requiredCiChecks: ["required"] }),
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId({ ...repository, requirePassedCi: false }, "github.com"),
   );
-  expect(policyReviewConfigId(repository)).not.toBe(
-    policyReviewConfigId({ ...repository, commentOnSelfReview: false }),
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId({ ...repository, requiredCiChecks: ["required"] }, "github.com"),
   );
-  expect(policyReviewConfigId(repository)).not.toBe(
-    policyReviewConfigId({ ...repository, ciSource: "graphql_status_check_rollup" }),
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId({ ...repository, commentOnSelfReview: false }, "github.com"),
   );
-  expect(policyReviewConfigId(repository)).toBe(policyReviewConfigId({ ...repository, useWebhook: true }));
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId({ ...repository, ciSource: "graphql_status_check_rollup" }, "github.com"),
+  );
+  expect(policyReviewConfigId(repository, "github.com")).toBe(
+    policyReviewConfigId({ ...repository, useWebhook: true }, "github.com"),
+  );
 });
 
 test("policy identity binds the normalised GitHub host, not the apiUrl text", () => {
-  expect(policyReviewConfigId(repository)).toBe(policyReviewConfigId(repository, "github.com"));
-  expect(policyReviewConfigId(repository)).not.toBe(policyReviewConfigId(repository, "github.enterprise.example"));
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId(repository, "github.enterprise.example"),
+  );
 });

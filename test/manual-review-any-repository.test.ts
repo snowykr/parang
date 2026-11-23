@@ -58,7 +58,7 @@ const listedBase = {
 /** acme/widget is in the repository list (added once, as `parang repo add` would). */
 const config: ParangConfig = { providers: { github: {} } };
 // Its review identity, as the daemon computes it at start.
-const listed = { ...listedBase, reviewConfigId: policyReviewConfigId(listedBase) };
+const listed = { ...listedBase, reviewConfigId: policyReviewConfigId(listedBase, "github.com") };
 const ONE_OFF = "other/tool";
 const ONE_OFF_ID = githubRepositoryId(ONE_OFF);
 const url = (slug: string, number: number) => `https://github.com/${slug}/pull/${number}`;
@@ -359,7 +359,7 @@ test("a manual review of an unregistered repository records it once, unlisted, a
       useWebhook: false,
       githubHost: "github.com",
     });
-    expect(row.reviewConfigId).toBe(policyReviewConfigId({ ...row, enabled: true }));
+    expect(row.reviewConfigId).toBe(policyReviewConfigId({ ...row, enabled: true }, "github.com"));
     // A repeated request returns the existing outcome and creates no second row.
     const again = await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url(ONE_OFF, 7) } });
     expect(again.status).toBe(200);

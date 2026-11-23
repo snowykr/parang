@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   ConfigError,
-  githubApiHost,
+  configuredGitHubHost,
   githubRepositoryId,
   isValidRepositoryId,
   parseRepository,
@@ -104,11 +104,6 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     ...(repository.reviewConfigId === undefined ? {} : { reviewConfigId: repository.reviewConfigId }),
     ...(repository.policyDigest === undefined ? {} : { policyDigest: repository.policyDigest }),
   };
-}
-
-export function configuredGitHubHost(config: ParangConfig): string | undefined {
-  const apiUrl = config.providers.github?.apiUrl;
-  return apiUrl === undefined ? undefined : githubApiHost(apiUrl);
 }
 
 export function createRepositoryHostBindingCliApi(

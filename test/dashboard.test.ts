@@ -300,11 +300,11 @@ test("dashboard zero concurrency write responds successfully and survives a fres
   try {
     const repositories = new Repositories(database);
     const controls: Partial<DashboardControl> = {
-      status: () => repositories.dashboardStatus(3),
-      concurrency: () => repositories.dashboardStatus(3).concurrency,
+      status: () => repositories.dashboardStatus(),
+      concurrency: () => repositories.dashboardStatus().concurrency,
       setConcurrency: (value) => {
         repositories.setDashboardConcurrencyTarget(value);
-        return repositories.dashboardStatus(3).concurrency;
+        return repositories.dashboardStatus().concurrency;
       },
     };
     const response = await handler(controls)(
@@ -2469,9 +2469,9 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
       commentOnSelfReview: true,
       useWebhook: true,
     };
-    repositories.seedRepository({
+    repositories.createRepository({
       ...repository,
-      reviewConfigId: policyReviewConfigId(repository),
+      reviewConfigId: policyReviewConfigId(repository, "github.com"),
       githubHost: "github.com",
     });
     const gateway = {
@@ -2526,7 +2526,7 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
     expect(
       repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PENDING", undefined, {
         baseSha: "b".repeat(40),
-        reviewConfigId: policyReviewConfigId(repository),
+        reviewConfigId: policyReviewConfigId(repository, "github.com"),
       }),
     ).toBeNull();
     expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
@@ -2556,8 +2556,8 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
         ciSource: "graphql_status_check_rollup",
         commentOnSelfReview: true,
       };
-      const reviewConfigId = policyReviewConfigId(repository);
-      repositories.seedRepository({ ...repository, reviewConfigId, githubHost: "github.com" });
+      const reviewConfigId = policyReviewConfigId(repository, "github.com");
+      repositories.createRepository({ ...repository, reviewConfigId, githubHost: "github.com" });
       const stale = repositories.recordCiAndEnqueue(
         id,
         7,
@@ -2639,7 +2639,7 @@ test("dashboard repository creation never reports a derived ID for a conflicting
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.seedRepository({
+    repositories.createRepository({
       id: "legacy-widget",
       provider: "github",
       externalId: "acme/widget",

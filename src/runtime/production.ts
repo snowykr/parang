@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { ControlPlaneRuntime } from "../cli/daemon/lifecycle.js";
 import type { ReviewWorkerRuntime } from "../cli/daemon/review-worker.js";
 import { resolveGjcPreset } from "../config/gjc-preset.js";
-import { loadConfigFile } from "../config/load.js";
+import { configuredGitHubHost, loadConfigFile } from "../config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import {
@@ -54,7 +54,6 @@ import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
   ciStatus,
-  githubHost,
   isNeedsHuman,
   isReviewGeneratedCheck,
   isSupervisedCommandRunner,
@@ -292,7 +291,7 @@ async function createProductionRoleRuntime(
 ): Promise<ControlPlaneRuntime | ReviewWorkerRuntime> {
   const environment = options.environment ?? process.env;
   const policyDigest = gjcReviewPolicyDigest();
-  const host = githubHost(options.config.providers.github?.apiUrl);
+  const host = configuredGitHubHost(options.config);
   const credential: GitHubUserCredential = {
     kind: "github_user",
     token: required(environment, "PARANG_GITHUB_USER_TOKEN"),
@@ -913,7 +912,7 @@ async function createProductionRoleRuntime(
       };
       if (!repository || repository.reviewConfigId !== job.reviewConfigId)
         return detailFailure("review_config_changed", "Review configuration is no longer current.", "stale_policy");
-      const executionHost = githubHost(executionConfig.providers.github?.apiUrl) ?? "github.com";
+      const executionHost = configuredGitHubHost(executionConfig) ?? "github.com";
       const gatewayHost = host ?? "github.com";
       if (repository.githubHost !== executionHost || repository.githubHost !== gatewayHost)
         return detailFailure(
@@ -1497,7 +1496,7 @@ async function createProductionRoleRuntime(
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
             const liveRepository = options.repositories.getRepository(repository.id);
-            const liveHost = githubHost(liveConfig.providers.github?.apiUrl) ?? "github.com";
+            const liveHost = configuredGitHubHost(liveConfig) ?? "github.com";
             const reject = (code: NonNullable<typeof disposition>): undefined => {
               disposition = code;
               return undefined;

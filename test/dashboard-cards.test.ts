@@ -135,8 +135,8 @@ test("same-head CI readiness requires the policy that evaluated the observation"
     const sha = head("a");
     const originalPolicy = { ...repository, requiredCiChecks: ["A"], policyDigest: "f".repeat(64) };
     const nextPolicy = { ...originalPolicy, requiredCiChecks: ["A", "B"] };
-    const originalConfig = policyReviewConfigId(originalPolicy);
-    const nextConfig = policyReviewConfigId(nextPolicy);
+    const originalConfig = policyReviewConfigId(originalPolicy, "github.com");
+    const nextConfig = policyReviewConfigId(nextPolicy, "github.com");
     repositories.upsertRepository({ ...originalPolicy, reviewConfigId: originalConfig });
     repositories.upsertReviewRequest({
       repositoryId: repository.id,
@@ -645,7 +645,7 @@ test("deferred automatic publication cannot borrow a same-ID manual replacement 
     const sha = head("9");
     const policyDigest = gjcReviewPolicyDigest();
     const policy = { ...repository, requiredCiChecks: ["Required check"], policyDigest };
-    const currentReviewConfigId = policyReviewConfigId(policy);
+    const currentReviewConfigId = policyReviewConfigId(policy, "github.com");
     repositories.upsertRepository({ ...policy, reviewConfigId: currentReviewConfigId });
     repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber, headSha: sha, source: "poll" });
     const description = createDescriptionObservationV1({ title: "Automatic request", body: "Current description." });

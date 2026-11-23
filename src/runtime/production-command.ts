@@ -389,22 +389,3 @@ export function required(environment: Readonly<Record<string, string | undefined
     throw new TypeError(`${name} must be set for the production review runtime`);
   return value;
 }
-export function githubHost(apiUrl: string | undefined): string | undefined {
-  if (apiUrl === undefined) return undefined;
-  let url: URL;
-  try {
-    url = new URL(apiUrl);
-  } catch {
-    throw new TypeError("github.apiUrl must be an absolute URL");
-  }
-  if (
-    url.protocol !== "https:" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    url.pathname !== "/" ||
-    url.search !== "" ||
-    url.hash !== ""
-  )
-    throw new TypeError("github.apiUrl must be an HTTPS origin");
-  return url.host === "api.github.com" ? "github.com" : url.host;
-}

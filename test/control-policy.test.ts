@@ -158,7 +158,7 @@ test("policy updates preserve webhook metadata and rotate the durable review ide
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const initialIdentity = policyReviewConfigId({ ...baseRepository, useWebhook: true });
+    const initialIdentity = policyReviewConfigId({ ...baseRepository, useWebhook: true }, "github.com");
     repositories.upsertRepository({
       ...baseRepository,
       useWebhook: true,
@@ -212,7 +212,10 @@ test("webhook enable failures are persisted and reported as pending", async () =
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...baseRepository, reviewConfigId: policyReviewConfigId(baseRepository) });
+    repositories.upsertRepository({
+      ...baseRepository,
+      reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
+    });
     const gateway = makeGateway(undefined, async () => {
       throw new Error("temporary GitHub failure");
     });
@@ -234,7 +237,10 @@ test("policy updates reject unknown and malformed fields without changing durabl
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...baseRepository, reviewConfigId: policyReviewConfigId(baseRepository) });
+    repositories.upsertRepository({
+      ...baseRepository,
+      reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
+    });
     const api = apiFor(repositories);
 
     await expect(api.update!("widget", { unknownPolicy: true } as never)).rejects.toMatchObject({
@@ -277,7 +283,7 @@ test("a start keeps durable repository settings and rejects provider host rebind
       commentOnSelfReview: false,
       ciSource: "graphql_status_check_rollup",
     });
-    expect(first.reviewConfigId).toBe(policyReviewConfigId(first));
+    expect(first.reviewConfigId).toBe(policyReviewConfigId(first, "github.com"));
 
     const providerConfig: ParangConfig = {
       ...config,
@@ -361,7 +367,7 @@ test("a start revokes stale work without replaying sealed authority and permits 
       commentOnSelfReview: false,
       useWebhook: true,
     });
-    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted));
+    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted, "github.com"));
     expect(persisted.reviewConfigId).not.toBe("stale-cli-generation");
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(staleJob.id)
@@ -389,7 +395,10 @@ test("disabling through policy update uses repository removal semantics", async 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...baseRepository, reviewConfigId: policyReviewConfigId(baseRepository) });
+    repositories.upsertRepository({
+      ...baseRepository,
+      reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
+    });
     const api = apiFor(repositories);
 
     const result = await api.update!("widget", { enabled: false });
@@ -408,7 +417,7 @@ test("disabling is durable before webhook cleanup waits on GitHub", async () => 
     repositories.upsertRepository({
       ...baseRepository,
       useWebhook: true,
-      reviewConfigId: policyReviewConfigId({ ...baseRepository, useWebhook: true }),
+      reviewConfigId: policyReviewConfigId({ ...baseRepository, useWebhook: true }, "github.com"),
       webhookUrl: "https://parang.example/webhook",
       webhookId: 72,
       webhookState: "enabled",
@@ -444,7 +453,7 @@ test("queued disable wins over an in-flight webhook provision without restoring 
     const repositories = new Repositories(database);
     repositories.upsertRepository({
       ...baseRepository,
-      reviewConfigId: policyReviewConfigId(baseRepository),
+      reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
     });
     let beginProvision!: () => void;
     const provisionStarted = new Promise<void>((resolve) => {
@@ -687,7 +696,7 @@ test("policy A B A cancels queued jobs without replay and fresh authenticated re
   try {
     const repositories = new Repositories(database);
     const initial = { ...baseRepository, requirePassedCi: false, commentOnSelfReview: true };
-    const identityA = policyReviewConfigId(initial);
+    const identityA = policyReviewConfigId(initial, "github.com");
     repositories.upsertRepository({ ...initial, reviewConfigId: identityA, githubHost: "github.com" });
     const api = apiFor(repositories, reviewGateway());
     expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
@@ -706,7 +715,7 @@ test("policy A B A cancels queued jobs without replay and fresh authenticated re
     await api.update!(baseRepository.id, { commentOnSelfReview: true });
     const stored = repositories.listRepositories()[0]!;
     expect(stored.reviewConfigId).toBe(identityA);
-    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored));
+    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored, "github.com"));
     expect(jobs().every((job) => job.state === "CANCELLED")).toBe(true);
     expect(repositories.claimNextReviewJob()).toBeNull();
     // Explicit manual authority uses a millisecond request epoch; make this request materially newer.
@@ -727,7 +736,7 @@ for (const transition of ["disable", "enable", "ci"] as const) {
       const initial = { ...baseRepository, enabled, requirePassedCi: false, useWebhook: enabled };
       repositories.upsertRepository({
         ...initial,
-        reviewConfigId: policyReviewConfigId(initial),
+        reviewConfigId: policyReviewConfigId(initial, "github.com"),
         policyDigest: "e".repeat(64),
         githubHost: "github.example.com",
         webhookId: 72,
@@ -743,7 +752,7 @@ for (const transition of ["disable", "enable", "ci"] as const) {
             "a".repeat(40),
             {
               baseSha: "b".repeat(40),
-              reviewConfigId: policyReviewConfigId(initial),
+              reviewConfigId: policyReviewConfigId(initial, "github.com"),
             },
             snapshot,
             true,

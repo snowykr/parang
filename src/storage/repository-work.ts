@@ -268,6 +268,8 @@ const OPERATOR_STOP_EVENT = "review.operator_stopped" as const;
 const OPERATOR_STOP_RELEASE_EVENT = "review.operator_stop_released" as const;
 const STOPPED_CARD_DISMISSED_EVENT = "dashboard.stopped_card_dismissed" as const;
 export const MAX_DASHBOARD_CONCURRENCY = 32;
+/** Concurrent reviews when no target is saved. */
+export const DEFAULT_DASHBOARD_CONCURRENCY = 3;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
 export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
@@ -2941,10 +2943,8 @@ export class RepositoryWork extends RepositoryLifecycle {
    * A deliberately bounded, read-only dashboard projection. It excludes claim
    * tokens and controller internals so status cannot expose execution authority.
    */
-  dashboardStatus(defaultConcurrency = 3): DashboardStatus {
-    if (!Number.isSafeInteger(defaultConcurrency) || defaultConcurrency < 0)
-      throw new TypeError("default dashboard concurrency must be a nonnegative safe integer");
-    const target = this.getDashboardConcurrencyTarget() ?? defaultConcurrency;
+  dashboardStatus(): DashboardStatus {
+    const target = this.getDashboardConcurrencyTarget() ?? DEFAULT_DASHBOARD_CONCURRENCY;
     const rows = this.database.sqlite
       .query<
         DashboardJobRow,
@@ -4999,9 +4999,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       .get(now());
     if (candidate === null) return null;
     return this.database.transaction(() => {
-      // Policy reseeding and delayed CI writers may have inserted a fresh
-      // queued row for a stopped head. Close those rows before the claim
-      // query can allocate a lease; other heads of the PR are not stopped.
+      // Delayed CI writers may have inserted a fresh queued row for a stopped
+      // head. Close those rows before the claim query can allocate a lease;
+      // other heads of the PR are not stopped.
       const timestamp = now();
       for (const stop of this.activeOperatorStops()) {
         this.database.sqlite

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { runCli } from "../src/cli/commands.js";
 import { createControlClient } from "../src/cli/control-client.js";
 import { createDashboardControls, createReviewIngress, runDaemon } from "../src/cli/daemon/run.js";
-import { configuredGitHubHost } from "../src/cli/repository-api.js";
+import { configuredGitHubHost } from "../src/config/load.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createControlHandler } from "../src/http/control.js";

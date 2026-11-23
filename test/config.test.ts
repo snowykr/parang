@@ -8,7 +8,6 @@ import {
   bunCommandRunner,
   ciProofPassed,
   ciStatus,
-  githubHost,
   isReviewGeneratedCheck,
 } from "../src/runtime/production-command.js";
 
@@ -87,24 +86,24 @@ test("repository CI policy defaults to passed checks and accepts only booleans",
     "unit",
   ]);
   expect(() => parseRepository({ ...repository, requirePassedCi: "false" })).toThrow(
-    new ConfigError("repositories[0].requirePassedCi: must be a boolean"),
+    new ConfigError("repository.requirePassedCi: must be a boolean"),
   );
   expect(parseRepository({ ...repository, commentOnSelfReview: false }).commentOnSelfReview).toBeFalse();
   expect(() => parseRepository({ ...repository, commentOnSelfReview: "false" })).toThrow(
-    new ConfigError("repositories[0].commentOnSelfReview: must be a boolean"),
+    new ConfigError("repository.commentOnSelfReview: must be a boolean"),
   );
   expect(() => parseRepository({ ...repository, requiredCiChecks: ["lint", "lint"] })).toThrow(
-    new ConfigError("repositories[0].requiredCiChecks: must be an array of unique non-empty exact check names"),
+    new ConfigError("repository.requiredCiChecks: must be an array of unique non-empty exact check names"),
   );
   expect(parseRepository({ ...repository, useWebhook: true, ciSource: "graphql_status_check_rollup" })).toMatchObject({
     useWebhook: true,
     ciSource: "graphql_status_check_rollup",
   });
   expect(() => parseRepository({ ...repository, useWebhook: "true" })).toThrow(
-    new ConfigError("repositories[0].useWebhook: must be a boolean"),
+    new ConfigError("repository.useWebhook: must be a boolean"),
   );
   expect(() => parseRepository({ ...repository, ciSource: "graphql" })).toThrow(
-    new ConfigError("repositories[0].ciSource: must be rest_check_runs or graphql_status_check_rollup"),
+    new ConfigError("repository.ciSource: must be rest_check_runs or graphql_status_check_rollup"),
   );
 });
 
@@ -140,11 +139,6 @@ test("needs-human CI checks are excluded from review authorization", () => {
 test("GitHub API URLs resolve to the corresponding web host", () => {
   expect(githubApiHost("https://api.github.com")).toBe("github.com");
   expect(githubApiHost("https://github.example.com")).toBe("github.example.com");
-});
-
-test("production cloning normalizes the public GitHub API host", () => {
-  expect(githubHost("https://api.github.com")).toBe("github.com");
-  expect(githubHost("https://github.example.com")).toBe("github.example.com");
 });
 
 test("production command runner preserves stdin and nonzero exit status through native libc", async () => {
@@ -303,7 +297,7 @@ apiUrl = "https://gitlab.com"
   ).toThrow(new ConfigError("providers.gitlab: is not supported"));
 
   expect(() => parseRepository({ ...widget, provider: "gitlab", externalId: "1" })).toThrow(
-    new ConfigError("repositories[0].provider: must be a supported provider"),
+    new ConfigError("repository.provider: must be a supported provider"),
   );
 });
 test("repository settings keep GitHub owner/name as the repository full_name identity", () => {
@@ -311,7 +305,7 @@ test("repository settings keep GitHub owner/name as the repository full_name ide
 });
 test("repository settings reject removed merge-mode configuration", () => {
   expect(() => parseRepository({ ...widget, mergeMode: "review_only" })).toThrow(
-    new ConfigError("repositories[0].mergeMode: is not supported"),
+    new ConfigError("repository.mergeMode: is not supported"),
   );
 });
 test("configuration rejects removed Pi keys as unknown", () => {
@@ -323,7 +317,7 @@ test("configuration rejects removed Pi keys as unknown", () => {
     new ConfigError("config.pi_harness_profile: is not supported"),
   );
   expect(() => parseRepository({ ...widget, piHarnessEnabled: false })).toThrow(
-    new ConfigError("repositories[0].piHarnessEnabled: is not supported"),
+    new ConfigError("repository.piHarnessEnabled: is not supported"),
   );
   expect(() =>
     loadConfigText(`

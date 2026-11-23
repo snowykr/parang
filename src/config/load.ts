@@ -67,6 +67,12 @@ export function githubApiHost(value: string): string {
   return url.host === "api.github.com" ? "github.com" : url.host;
 }
 
+/** The configured GitHub host, normalised; undefined when the file names none (github.com). */
+export function configuredGitHubHost(config: ParangConfig): string | undefined {
+  const apiUrl = config.providers.github?.apiUrl;
+  return apiUrl === undefined ? undefined : githubApiHost(apiUrl);
+}
+
 export function githubRepositoryId(externalId: string): string {
   return `github-${sha256Hex(externalId.toLowerCase())}`;
 }
@@ -89,8 +95,8 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
 }
 
 /** Validates one repository's settings (dashboard add and `repo update`). */
-export function parseRepository(value: unknown, index = 0): RepositoryConfig {
-  const path = `repositories[${index}]`;
+export function parseRepository(value: unknown): RepositoryConfig {
+  const path = "repository";
   if (!isRecord(value)) format(path, "must be an object");
   noUnknownKeys(
     value,

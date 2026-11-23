@@ -109,7 +109,7 @@ test("fresh enabled TOML repositories default to polling without webhook provisi
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.seedRepository(repository);
+    repositories.createRepository(repository);
     const provisioned: string[] = [];
 
     await provisionRepositoryWebhooks(repositories, {
@@ -132,7 +132,7 @@ test("rate-limited startup opt-in webhook provisioning does not stop the daemon"
   try {
     const repositories = new Repositories(database);
     const config = { providers: {}, repositories: [{ ...repository, enabled: true, useWebhook: true }] };
-    repositories.seedRepository({ ...repository, useWebhook: true });
+    repositories.createRepository({ ...repository, useWebhook: true });
     let attempted = 0;
     const gateway = {
       createPullRequestWebhook: async () => {

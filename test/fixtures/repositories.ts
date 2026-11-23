@@ -10,7 +10,7 @@ export function seedRepositories(
   githubHost = "github.com",
 ): void {
   for (const repository of list)
-    repositories.seedRepository({
+    repositories.createRepository({
       ...repository,
       reviewConfigId: policyReviewConfigId(repository, githubHost),
       policyDigest: gjcReviewPolicyDigest(),

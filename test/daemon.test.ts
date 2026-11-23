@@ -253,8 +253,10 @@ test("daemon policy identity binds the controller execution contract", () => {
     const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } } };
     repositories.upsertRepository({ ...configured, githubHost: "github.com", reviewConfigId: "0".repeat(64) });
     reconcileRepositoryPolicies(config, repositories);
-    expect(repositories.listRepositories()[0]?.reviewConfigId).toBe(policyReviewConfigId(configured));
-    expect(policyReviewConfigId(configured)).not.toBe(policyReviewConfigId(configured, "git.example.com"));
+    expect(repositories.listRepositories()[0]?.reviewConfigId).toBe(policyReviewConfigId(configured, "github.com"));
+    expect(policyReviewConfigId(configured, "github.com")).not.toBe(
+      policyReviewConfigId(configured, "git.example.com"),
+    );
   } finally {
     database.close();
   }
@@ -323,7 +325,7 @@ test("binding an unbound repository at daemon start cancels that repository's li
     const config: ParangConfig = { providers: {} };
     const { githubHost: _githubHost, ...unbound } = repository;
     // The stored identity is already current, so only the host binding changes.
-    const reviewConfigId = policyReviewConfigId(unbound);
+    const reviewConfigId = policyReviewConfigId(unbound, "github.com");
     const policyDigest = gjcReviewPolicyDigest();
     repositories.upsertRepository({ ...unbound, reviewConfigId, policyDigest });
     const enqueue = (pullRequestNumber: number, head: string) => {
@@ -401,7 +403,7 @@ test("daemon startup reconciles a stale repository policy identity without chang
     reconcileRepositoryPolicies(config, repositories);
 
     expect(repositories.listRepositories()[0]).toMatchObject({
-      reviewConfigId: policyReviewConfigId(configured),
+      reviewConfigId: policyReviewConfigId(configured, "github.com"),
       commentOnSelfReview: false,
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
@@ -523,8 +525,8 @@ test("a start repairs repositories without changing history or operational setti
       requiredCiChecks: ["Legacy"],
       commentOnSelfReview: true,
     };
-    const activeReviewConfigId = policyReviewConfigId(activeSettings);
-    const disabledReviewConfigId = policyReviewConfigId(disabledSettings);
+    const activeReviewConfigId = policyReviewConfigId(activeSettings, "github.com");
+    const disabledReviewConfigId = policyReviewConfigId(disabledSettings, "github.com");
     const digest = gjcReviewPolicyDigest();
     const oldDigest = "1".repeat(64);
     repositories.upsertRepository({
@@ -628,8 +630,8 @@ test("a start applies review identity transitions with normal job cancellation",
     };
     const config: ParangConfig = { providers: {} };
     // Stored under an older setting; the start recomputes it from the row.
-    const previousReviewConfigId = policyReviewConfigId({ ...settings, requiredCiChecks: ["Old"] });
-    const currentReviewConfigId = policyReviewConfigId(settings);
+    const previousReviewConfigId = policyReviewConfigId({ ...settings, requiredCiChecks: ["Old"] }, "github.com");
+    const currentReviewConfigId = policyReviewConfigId(settings, "github.com");
     expect(currentReviewConfigId).not.toBe(previousReviewConfigId);
     const digest = gjcReviewPolicyDigest();
     repositories.upsertRepository({
@@ -684,9 +686,9 @@ test("a start that rotates the identity waits for an authenticated PASSED refres
       requirePassedCi: true,
     };
     const config: ParangConfig = { providers: {} };
-    const previousReviewConfigId = policyReviewConfigId(settings);
+    const previousReviewConfigId = policyReviewConfigId(settings, "github.com");
     const currentSettings = { ...settings, requirePassedCi: false };
-    const currentReviewConfigId = policyReviewConfigId(currentSettings);
+    const currentReviewConfigId = policyReviewConfigId(currentSettings, "github.com");
     expect(currentReviewConfigId).not.toBe(previousReviewConfigId);
     const policyDigest = gjcReviewPolicyDigest();
     const requestEpoch = "2026-08-25T00:00:00.000Z";
