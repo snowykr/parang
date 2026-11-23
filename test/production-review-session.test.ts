@@ -1141,8 +1141,12 @@ for (const scenario of [
             description: createDescriptionObservationV1({ title: pr.title, body: pr.body }),
           };
         },
+        // Only a review that is not requested reads the account's own reviews,
+        // and only to choose its event.
         getPullRequestReviews: async () => {
-          throw new Error("Remote reviews are not native session success authority");
+          if (scenario !== "not_requested" && scenario !== "mode_drift")
+            throw new Error("Remote reviews are not native session success authority");
+          return [];
         },
         run: async (args: readonly string[], stdin?: string | Uint8Array) => {
           posts += 1;
@@ -1288,6 +1292,168 @@ for (const scenario of [
       database.close();
     }
   });
+}
+
+// GitHub keeps the account's own CHANGES_REQUESTED until a later APPROVED or
+// CHANGES_REQUESTED from it; a COMMENT review never clears it.
+{
+  const olderHead = "d".repeat(40);
+  const own = (id: number, state: string, minute: number): PullRequestReview => ({
+    id,
+    login: "Reviewer",
+    commitId: olderHead,
+    state,
+    submittedAt: `2026-09-02T00:${String(minute).padStart(2, "0")}:00Z`,
+  });
+  const otherBlock: PullRequestReview = { ...own(1, "CHANGES_REQUESTED", 0), login: "someone-else" };
+  const cases = [
+    // block -> approve: a formal APPROVE replaces the account's own block.
+    { name: "own block, approve", reviews: [own(10, "CHANGES_REQUESTED", 1)], blocking: false, event: "APPROVE" },
+    {
+      name: "own block, request changes",
+      reviews: [own(10, "CHANGES_REQUESTED", 1)],
+      blocking: true,
+      event: "REQUEST_CHANGES",
+    },
+    {
+      name: "own block then own comment",
+      reviews: [own(10, "CHANGES_REQUESTED", 1), own(11, "COMMENTED", 2)],
+      blocking: false,
+      event: "APPROVE",
+    },
+    {
+      name: "own block then own approval",
+      reviews: [own(10, "CHANGES_REQUESTED", 1), own(11, "APPROVED", 2), otherBlock],
+      blocking: true,
+      event: "COMMENT",
+    },
+    {
+      name: "no own decisive review",
+      reviews: [own(10, "COMMENTED", 1), otherBlock],
+      blocking: false,
+      event: "COMMENT",
+    },
+    { name: "own block dismissed", reviews: [own(10, "DISMISSED", 1)], blocking: false, event: "COMMENT" },
+    // A dismissed latest review no longer blocks, and the older block does not come back.
+    {
+      name: "older own block, later own block dismissed",
+      reviews: [own(10, "CHANGES_REQUESTED", 1), own(11, "DISMISSED", 2)],
+      blocking: true,
+      event: "COMMENT",
+    },
+    // Self-authored stays COMMENT: GitHub refuses a formal review of one's own PR.
+    {
+      name: "self-authored with own block",
+      reviews: [own(10, "CHANGES_REQUESTED", 1)],
+      blocking: true,
+      event: "COMMENT",
+      self: true,
+    },
+  ] as const;
+  for (const scenario of cases) {
+    test(`a review that is not requested: ${scenario.name} posts ${scenario.event}`, async () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const job = admitNativeJob(repositories);
+        const current = {
+          ...pullRequest,
+          authorLogin: "self" in scenario ? "reviewer" : "contributor",
+          requestedReviewers: [],
+        };
+        let reviewReads = 0;
+        const posted: Record<string, unknown>[] = [];
+        const runtime = await createProductionReviewWorkerRuntime({
+          config: { providers: { github: {} } },
+          repositories,
+          environment: {
+            PARANG_GITHUB_USER_TOKEN: "token",
+            PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+            PARANG_GJC_AGENT_DIR: "/agent",
+          },
+          runner: async () => ({
+            exitCode: 0,
+            stdout: "expected code",
+            stdoutBytes: new TextEncoder().encode("expected code"),
+            stderr: "",
+          }),
+          seams: {
+            gateway: nativeGateway({
+              verifyUser: async () => ({ login: "reviewer" }),
+              getPullRequest: async () => current,
+              getCoherentPullRequestObservation: async () => ({
+                pullRequest: current,
+                checks: [],
+                description: createDescriptionObservationV1({ title: current.title, body: current.body }),
+              }),
+              getPullRequestReviews: async () => {
+                reviewReads += 1;
+                return scenario.reviews;
+              },
+              run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
+                posted.push(JSON.parse(String(stdin)));
+                return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+              },
+            } as unknown as GhGateway),
+            createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+            runReviewSession: async () => ({
+              stdout: analysisOutput({
+                verdict: scenario.blocking ? "CHANGES_REQUESTED" : "APPROVED",
+                summary: scenario.blocking ? "One blocking finding." : "No blocking findings.",
+                findings: [
+                  {
+                    severity: scenario.blocking ? "P1" : "P3",
+                    title: "Check",
+                    explanation: "Observed behavior.",
+                    action: "Correct it.",
+                    blocking: scenario.blocking,
+                    axes: ["A1"],
+                    evidence: {
+                      revision: "head",
+                      path: "src/index.ts",
+                      startLine: 1,
+                      endLine: 1,
+                      quote: "expected code",
+                    },
+                  },
+                ],
+                axes: Object.fromEntries(
+                  ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+                    axis,
+                    {
+                      verdict: scenario.blocking && axis === "A1" ? "CHANGES_REQUESTED" : "APPROVED",
+                      coverage: "Reviewed.",
+                    },
+                  ]),
+                ),
+              }),
+              stderr: "",
+            }),
+          },
+        });
+        const execution = await runtime.executeReview(job);
+        expect(execution.completion).toMatchObject({ kind: "completed_publication", code: "publication_confirmed" });
+        expect(posted).toHaveLength(1);
+        expect(posted[0]).toMatchObject({ event: scenario.event, commit_id: headSha });
+        expect(execution.detail).toMatchObject(
+          scenario.event === "COMMENT"
+            ? {
+                publicationMode: "comment_review",
+                commentReason: "self" in scenario ? "self_authored" : "not_requested",
+              }
+            : { publicationMode: "formal_review" },
+        );
+        if (scenario.event !== "COMMENT") expect(execution.detail).not.toHaveProperty("commentReason");
+        expect(database.sqlite.query("SELECT publication_target FROM action_reservations").get()).toEqual({
+          publication_target: scenario.event === "COMMENT" ? "pr_comment" : "formal_review",
+        });
+        // A self-authored review never reads the account's reviews.
+        expect(reviewReads > 0).toBe(!("self" in scenario));
+      } finally {
+        database.close();
+      }
+    });
+  }
 }
 
 for (const scenario of [
