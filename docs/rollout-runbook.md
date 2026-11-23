@@ -238,11 +238,12 @@ with environment-secret and recognized credential redaction, even when citations
 publication are later rejected. It is diagnostic evidence, not an accepted review:
 check the stage/outcome and normal immutable citation/publication fences. Malformed
 or incomplete output and exception/SDK stderr prose are not copied; only bounded
-metadata/digests are retained. Separately, a non-zero review process exit writes a
-credential-redacted 4,000-character tail of its stderr to the worker journal.
-Redaction is not universal DLP for arbitrary project content; restrict access as
-for unpublished review results. No intermediate thoughts,
-private transcripts, tool arguments/results, prompts or provider state are collected.
+metadata/digests are retained. Separately, a non-zero review process exit writes
+up to the last 4,000 characters of its stderr (stdout when stderr is empty),
+credential-redacted, to the worker journal. Redaction is not universal DLP for
+arbitrary project content; restrict access as for unpublished review results. No
+intermediate thoughts, private transcripts, tool arguments/results, prompts or
+provider state are collected.
 
 The SDK helper hands off only terminal-eligible assistant text over one private,
 bounded local socket. Only the host validates against admitted commits, redacts
@@ -841,8 +842,8 @@ Then:
    `production review worker failed`, or that review ends `FAILED`. A failure of
    the review process keeps only an exit code and a stderr size and digest in the
    job; the worker journal also logs `GJC review session failed` with the same
-   digest and the last 4,000 characters of its stderr (stdout when stderr is
-   empty), credential-redacted, in `outputTail`. Read that line, then check the
+   digest and up to the last 4,000 characters of its stderr (stdout when stderr
+   is empty), credential-redacted, in `outputTail`. Read that line, then check the
    credential and sandbox prerequisites above.
 
 ## Recovery and rollback
