@@ -147,6 +147,7 @@ import {
   normalizedReviewDocumentDigest,
   publicationDescriptionIdentityIsCurrent,
   pullRequestSummaryDocumentDigest,
+  REVIEW_DEADLINE_MAX_ATTEMPTS,
   REVIEW_NORMALIZED_DOCUMENT_MAX_BYTES,
   REVIEW_SESSION_BINDING_ROLES,
   REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
@@ -6858,10 +6859,29 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /** Defers only the current claimed execution; CI admission remains durable. */
+  /**
+   * Defers only the current claimed execution; CI admission remains durable.
+   * A review that exceeds its deadline is bounded: once its evidence epoch has
+   * had REVIEW_DEADLINE_MAX_ATTEMPTS attempts it fails, visibly, instead.
+   */
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
     return this.database.transaction(() => {
+      if (completion.code === "review_session_stale" && this.hasLiveReviewClaim(jobId, claimToken)) {
+        const attempts =
+          this.database.sqlite
+            .query<{ count: number }, [string, string]>(
+              `SELECT COUNT(*) AS count FROM review_runs AS runs
+               JOIN review_runs AS current ON current.id = ? AND current.job_id = runs.job_id
+               WHERE runs.job_id = ? AND runs.evidence_epoch IS current.evidence_epoch`,
+            )
+            .get(claimToken, jobId)?.count ?? 0;
+        if (attempts >= REVIEW_DEADLINE_MAX_ATTEMPTS) {
+          const { retryNotBefore: _deferral, ...terminal } = completion;
+          this.failReviewJob(jobId, claimToken, completion.code, completion.detail, { ...terminal, retry: "none" });
+          return false;
+        }
+      }
       const timestamp = now();
       const detail = canonicalizeJson(boundedOutcomeDetail(completion.detail));
       const intent = this.database.sqlite

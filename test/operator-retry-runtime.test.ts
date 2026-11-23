@@ -470,6 +470,13 @@ async function stoppedFromDashboard(history: History = "passed-only"): Promise<B
   return built;
 }
 
+/** The moment the 60 second deferral has elapsed. */
+const elapseDeferral = (w: World): void => {
+  w.database.sqlite.exec(
+    "UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z' WHERE state = 'QUEUED' AND retry_not_before IS NOT NULL",
+  );
+};
+
 const retryable: Record<string, { build: () => Promise<Built>; state: string; code: string; event: string }> = {
   "runtime_failure after CI that passed directly": {
     build: () => failedRuntime("passed-only"),
@@ -860,3 +867,62 @@ test(
   },
   T,
 );
+
+for (const history of ["passed-only", "pending-then-passed"] as const)
+  test(
+    `the review deadline fails visibly after three attempts and is then retryable (${history})`,
+    async () => {
+      const { w, jobId } = await assigned(history, { timeoutMs: 300 });
+      try {
+        w.session.mode = "hang";
+        for (const attempt of [1, 2]) {
+          expect(await w.work()).toEqual({ ran: true });
+          expect(w.job(jobId)).toMatchObject({
+            state: "QUEUED",
+            completion_code: "review_session_stale",
+            runs: attempt,
+          });
+          // The control loop keeps polling the unchanged passed head while the deferral runs out.
+          await w.controlPass();
+          elapseDeferral(w);
+          await w.controlPass();
+        }
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(jobId)).toMatchObject({
+          state: "FAILED",
+          completion_code: "review_session_stale",
+          retry_not_before: null,
+          runs: 3,
+        });
+        expect(w.counts.launches).toBe(3);
+        const card = await w.card();
+        expect(card).toMatchObject({ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", jobId, retryable: true });
+        expect(
+          w.database.sqlite
+            .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.runtime_failure'")
+            .get(),
+        ).toEqual({ count: 1 });
+
+        // The failure is terminal: neither the worker nor the control loop runs it a fourth time.
+        for (let pass = 0; pass < 3; pass += 1) {
+          await w.controlPass();
+          elapseDeferral(w);
+          expect(await w.work()).toEqual({ ran: false });
+        }
+        expect(w.counts.launches).toBe(3);
+
+        // The operator's retry runs at once and gets its own three attempts.
+        w.session.mode = "ok";
+        expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+          status: 202,
+          body: { status: "requeued", jobId },
+        });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication", runs: 4 });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );

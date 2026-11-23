@@ -2328,6 +2328,8 @@ export const REVIEW_SESSION_BINDING_STATES = [
 ] as const;
 export type ReviewSessionBindingState = (typeof REVIEW_SESSION_BINDING_STATES)[number];
 export const REVIEW_WRAP_UP_MAX_ATTEMPTS = 5;
+/** Attempts one evidence epoch gets before a review that exceeds its deadline fails instead of deferring again. */
+export const REVIEW_DEADLINE_MAX_ATTEMPTS = 3;
 export const REVIEW_LANE_DOCUMENT_MAX_BYTES = 1_048_576;
 export const REVIEW_SUMMARY_DOCUMENT_MAX_BYTES = 65_536;
 export const REVIEW_NORMALIZED_DOCUMENT_MAX_BYTES = 2_097_152;
