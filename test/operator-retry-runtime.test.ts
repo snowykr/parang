@@ -1596,3 +1596,56 @@ test(
   },
   T,
 );
+
+// A review POST left unresolved on an old head does not refuse a manual review of the current head; on its own
+// head it still does, since a second review could then be posted.
+test(
+  "an unresolved POST on an old head: a manual review of the new head runs and publishes once; the old head is refused",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.live.failPost = true;
+      expect(await w.work()).toEqual({ ran: true });
+      w.live.failPost = false;
+      expect(w.job(jobId)).toMatchObject({
+        head_sha: HEAD_A,
+        state: "CANCELLED",
+        completion_code: "publication_ambiguous",
+      });
+      expect(w.actions()).toEqual(["AMBIGUOUS"]);
+
+      // The old head itself is still refused while its POST is unresolved.
+      expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+        status: 200,
+        body: { status: "stale" },
+      });
+      expect(w.jobs()).toHaveLength(1);
+      expect(await w.work()).toEqual({ ran: false });
+
+      // The pull request moves on; the operator asks for a review of the new head.
+      w.live.headSha = HEAD_H2;
+      w.live.requested = false;
+      expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+        status: 202,
+        body: { status: "accepted" },
+      });
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, head_sha: HEAD_A },
+        { head_sha: HEAD_H2, state: "QUEUED", request_authority: "manual" },
+      ]);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toHaveLength(2);
+      expect(w.jobs()[1]).toMatchObject({
+        head_sha: HEAD_H2,
+        state: "COMPLETED",
+        completion_code: "completed_publication",
+      });
+      expect(w.live.reviews).toHaveLength(1);
+      expect(w.live.reviews[0]).toMatchObject({ commitId: HEAD_H2 });
+      expect(await w.work()).toEqual({ ran: false });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

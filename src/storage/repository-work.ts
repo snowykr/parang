@@ -2157,20 +2157,23 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
-   * Whether a manual admission for the pull request would meet a review POST
-   * that is fenced or being reconciled, or a settled one whose owner is live.
+   * Whether a manual admission for this exact head would meet a review POST
+   * of the same head that is fenced or being reconciled, or a settled one
+   * whose owner is still live. Only then could a second review be posted; an
+   * unresolved POST on another head of the pull request does not refuse it.
    */
-  private manualAdmissionPublicationFenced(repositoryId: string, pullRequestNumber: number): boolean {
+  private manualAdmissionPublicationFenced(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
     return (
       this.database.sqlite
-        .query<{ id: string }, [string, number]>(`SELECT actions.id FROM action_reservations actions
+        .query<{ id: string }, [string, number, string]>(`SELECT actions.id FROM action_reservations actions
           LEFT JOIN review_jobs owner ON owner.id = actions.owner_job_id
-          WHERE actions.repository_id = ? AND actions.pull_request_number = ? AND (
+          WHERE actions.repository_id = ? AND actions.pull_request_number = ?
+            AND lower(actions.head_sha) = lower(?) AND (
             actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
             OR (actions.state IN ('CONFIRMED','ABSENT') AND actions.owner_job_epoch IS owner.evidence_epoch
               AND owner.state IN ('QUEUED','RUNNING'))
           ) LIMIT 1`)
-        .get(repositoryId, pullRequestNumber) != null
+        .get(repositoryId, pullRequestNumber, headSha) != null
     );
   }
 
@@ -2228,8 +2231,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     // formal review answers it - the same exact-head evidence that keeps a
     // queued job from being claimed.
     const attempt = this.database.sqlite
-      .query<{ state: JobState; answered: number }, [string, number]>(
-        `SELECT attempt.state, EXISTS (
+      .query<{ state: JobState; head_sha: string; answered: number }, [string, number]>(
+        `SELECT attempt.state, attempt.head_sha, EXISTS (
             SELECT 1 FROM completed_review_snapshots AS completed
             WHERE completed.repository_id = attempt.repository_id
               AND completed.pull_request_number = attempt.pull_request_number
@@ -2259,7 +2262,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       .get(job.repository_id, job.pull_request_number);
     if (attempt === null || attempt === undefined) return { outcome: "not_found" };
     if (attempt.state === "COMPLETED" || attempt.answered === 1) return { outcome: "blocked_publication_committed" };
-    if (this.manualAdmissionPublicationFenced(job.repository_id, job.pull_request_number))
+    // The newest attempt's head is the one a retry would review again; the
+    // admission itself re-checks the head GitHub reports now.
+    if (this.manualAdmissionPublicationFenced(job.repository_id, job.pull_request_number, attempt.head_sha))
       return { outcome: "blocked_publication_unresolved" };
     return {
       outcome: "retryable",
@@ -6050,7 +6055,10 @@ export class RepositoryWork extends RepositoryLifecycle {
         ciFingerprint: fingerprint,
         ...descriptionIdentity,
       });
-      if (effectiveAuthority === "manual" && this.manualAdmissionPublicationFenced(repositoryId, pullRequestNumber))
+      if (
+        effectiveAuthority === "manual" &&
+        this.manualAdmissionPublicationFenced(repositoryId, pullRequestNumber, headSha)
+      )
         return null;
       // A claimed review of this exact head, base and policy is the analysis of
       // that head. A description edit, a CI change or a manual request for the
