@@ -774,7 +774,9 @@ intact; repeated clicks cannot admit duplicate attempts.
 neither live nor published offers it: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
 cancelled one (`claim_cancelled`, `request_not_active`, `review_config_changed`,
-`controller_policy_changed`), and a queued one still waiting out a deferral. The button and `parang review retry
+`controller_policy_changed`; the Retry button is on manual reviews' cards, and
+`parang review retry <job-id>` works for automatic ones too), and a queued one
+still waiting out a deferral. The button and `parang review retry
 <job-id>` do the same thing: observe the pull request on GitHub and queue a
 fresh manual-authority attempt at its current head, which the worker claims at
 once. Required CI is recorded but not waited for, because the attempt is the
@@ -849,8 +851,10 @@ What the upgrade does to existing state:
   `superseded_evidence_epoch`. A job that admission refuses is cancelled as
   `review_config_changed` and can be retried. Later restarts keep the identities.
 - **A review the previous worker was running when it stopped is not resumed.**
-  That worker records it `CANCELLED` `claim_cancelled` and replayed it at its own
-  next start; this release does not. Use Retry on its card or
+  That worker records it `CANCELLED` `claim_cancelled` and, if its request was
+  still active, replayed it at its own next start; this release does not. An
+  automatic review whose GitHub review request is still active is admitted again
+  when it is next discovered; a manual one needs Retry or
   `parang review retry <job-id>`. Only a job left `RUNNING` (a worker that was
   killed or crashed) reaches the requeue above.
 - **Repositories and concurrency come from the database only.** `[[repositories]]`
@@ -883,8 +887,11 @@ Before stopping anything, on the running deployment:
 2. List live reviews, to check them after the start:
    `SELECT repository_id, pull_request_number, head_sha, request_authority, state FROM review_jobs WHERE state IN ('QUEUED', 'RUNNING');`
    A `QUEUED` row should reappear queued for the same repository, pull request
-   and head (a new job id). A `RUNNING` row is cancelled when the worker stops
-   in step 6 and needs Retry. Note the saved concurrency on the dashboard too.
+   and head (a new job id), unless admission refuses it (for example an automatic
+   review whose CI is running or has not passed), in which case it is cancelled
+   `review_config_changed`. A `RUNNING` row is cancelled when the worker stops in
+   step 6: a manual one needs Retry, an automatic one with an active request is
+   admitted again by discovery. Note the saved concurrency on the dashboard too.
 3. Check the provider credential. The review no longer reads the provider
    directory; the host auth broker serves stored credentials only. A key that
    exists only as a variable in `<PARANG_GJC_AGENT_DIR>/.env`, a literal `apiKey`,
@@ -917,7 +924,8 @@ Then:
    worker. Starting both at once makes one of them fail its first start while the
    other migrates; `Restart=on-failure` recovers it, but the order avoids it. To
    run the first review alone, set concurrency to 1 on the dashboard (or
-   `parang runtime concurrency set 1`) before starting the worker.
+   `parang runtime concurrency set 1`, which needs the running control plane, its
+   control endpoint and `PARANG_CONTROL_TOKEN`) before starting the worker.
 9. Let one review publish (request one manually if none is queued), then set
    concurrency back to the value noted in step 2. Abort and investigate if
    either unit restarts, the worker journal shows
@@ -952,7 +960,8 @@ review stays queued until the head's CI passes again. An edit to a queued review
 is admitted into that queued review. A manual request while a review of the same
 head and base is queued or running is answered by that review. A new head, a closed pull request
 (or, for an automatic review, a draft) or a base change still stops the running
-review; a policy change stops it and queues it again under the new policy. If a
+review; a policy change stops it and queues it again under the new policy, or
+cancels it as `review_config_changed` if the new policy does not admit it. If a
 posted review turns out wrong, the operator presses Retry.
 Immediately before fencing the POST, a fresh authenticated PR
 read verifies that the head still matches and selects the publication mode.

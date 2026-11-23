@@ -2862,9 +2862,12 @@ test.each([
         status: "STALE",
         staleReason: disposition === "new_head" ? "not_resolved" : disposition,
       });
-      // A newer head keeps the failure and its Retry, which reviews that head.
+      // A newer head keeps the failure and its Retry, which reviews that head; so does a dismissed review. Only a
+      // closed or merged pull request, or a newer request, hides it.
       expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject(
-        disposition === "new_head" || disposition === "stale_head" ? [{ kind: "INACTIVE", headSha: sha }] : [],
+        disposition === "new_head" || disposition === "stale_head" || disposition === "dismissed"
+          ? [{ kind: "INACTIVE", headSha: sha }]
+          : [],
       );
     }
   } finally {

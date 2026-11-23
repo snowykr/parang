@@ -73,7 +73,10 @@ export interface DaemonRuntime {
     | undefined
   >;
   /** Authenticated startup and periodic projection of currently resolved reviews. */
-  readonly discoverCompletedReviews?: (repository: RepositoryConfig) => Promise<readonly CompletedReviewObservation[]>;
+  readonly discoverCompletedReviews?: (
+    repository: RepositoryConfig,
+    scope?: "all" | "terminal_candidates",
+  ) => Promise<readonly CompletedReviewObservation[]>;
   /** Bounded read-only recovery of durably fenced publication attempts. */
   readonly reconcilePublications?: () => Promise<void>;
   /** Whether the authenticated reviewer is currently requested on this exact head, with a fresh request epoch when observed. */
@@ -782,10 +785,25 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     lastCompletedRefreshAt = startedAt;
     refreshingCompleted = true;
     try {
-      for (const stored of repositories.listEnabledRepositories()) {
+      // A repository with automatic reviews off or removed from the list is
+      // searched only for the pull requests of its ended jobs, so the closure
+      // or merge that hides their cards is recorded.
+      const enabled = repositories.listEnabledRepositories();
+      const searched = [
+        ...enabled.map((stored) => ({ stored, scope: "all" as const })),
+        ...repositories
+          .listRepositories()
+          .filter(
+            (stored) =>
+              !enabled.some((candidate) => candidate.id === stored.id) &&
+              repositories.listTerminalReviewCandidates(stored.id).length > 0,
+          )
+          .map((stored) => ({ stored, scope: "terminal_candidates" as const })),
+      ];
+      for (const { stored, scope } of searched) {
         if (stopped) break;
         const repository = policyRepository(stored);
-        const discovered = await runtime.discoverCompletedReviews(repository);
+        const discovered = await runtime.discoverCompletedReviews(repository, scope);
         if (stopped) break;
         const unique = new Set<string>();
         for (const observation of discovered) {
@@ -829,7 +847,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             if (stopped) return;
           }
         }
-        repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+        if (scope === "all") repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
         runtime.metrics?.api("discover_completed", "success");
       }
     } catch (error) {

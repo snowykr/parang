@@ -473,8 +473,96 @@ async function createProductionRoleRuntime(
       authenticatedLogin,
     );
   };
+  /**
+   * What completed-review discovery records for a pull request GitHub reports
+   * closed or merged: merged after this account's requested changes without a
+   * further commit (MERGED, the "merged without fix" card), merged otherwise,
+   * or closed. The worker records the same when it ends a review for that
+   * reason, so a repository discovery does not search gets it too.
+   */
+  const endedPullRequestObservation = async (
+    readGateway: GhGateway,
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
+    pullRequestNumber: number,
+    current: { readonly state: string; readonly headRefOid: string },
+  ): Promise<CompletedReviewObservation> => {
+    const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+    const headSha = current.headRefOid;
+    const viewerLogin = viewer.login.toLowerCase();
+    if (current.state.toUpperCase() === "MERGED") {
+      const reviews = await readGateway.getPullRequestReviews!(pr);
+      const latestReview = newestReviewOccurrence(
+        reviews.filter((review) => review.login.toLowerCase() === viewerLogin),
+      );
+      if (latestReview?.state.toUpperCase() !== "CHANGES_REQUESTED") {
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber,
+          headSha,
+          status: "STALE" as const,
+          staleReason: "merged",
+        };
+      }
+      const commitShas = await readGateway.getPullRequestCommitShas!(pr);
+      const finalSha = commitShas[commitShas.length - 1];
+      if (
+        finalSha === undefined ||
+        !/^[0-9a-f]{40}$/i.test(finalSha) ||
+        finalSha.toLowerCase() !== latestReview.commitId.toLowerCase()
+      ) {
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber,
+          headSha,
+          status: "STALE" as const,
+          staleReason: "merged_with_fix",
+        };
+      }
+      return {
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha: finalSha,
+        status: "MERGED" as const,
+        reviewState: "CHANGES_REQUESTED" as const,
+        submittedAt: latestReview.submittedAt,
+      };
+    }
+    return {
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha,
+      status: "STALE" as const,
+      staleReason: "closed",
+    };
+  };
+  /**
+   * Records, as discovery would, that a review ended because GitHub reports
+   * its pull request closed or merged. Best effort: discovery, where it
+   * searches, observes the same later.
+   */
+  const recordEndedPullRequest = async (
+    readGateway: GhGateway,
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
+    pullRequestNumber: number,
+    current: { readonly state: string; readonly headRefOid: string },
+  ): Promise<void> => {
+    if (current.state.toUpperCase() !== "CLOSED" && current.state.toUpperCase() !== "MERGED") return;
+    try {
+      options.repositories.recordCompletedReviewSnapshot(
+        await endedPullRequestObservation(readGateway, repository, pullRequestNumber, current),
+      );
+    } catch (error) {
+      new StructuredLogger().error("unable to record an ended pull request", { error, pullRequestNumber });
+    }
+  };
+  /**
+   * `terminal_candidates` observes only the pull requests of the repository's
+   * ended jobs (`listTerminalReviewCandidates`): a repository with automatic
+   * reviews off or removed from the list is searched for nothing else.
+   */
   const discoverCompletedReviews = async (
     repository: RepositoryConfig,
+    scope: "all" | "terminal_candidates" = "all",
   ): Promise<readonly CompletedReviewObservation[]> => {
     if (
       repository.provider !== "github" ||
@@ -486,7 +574,7 @@ async function createProductionRoleRuntime(
     }
     const storedSnapshots = options.repositories.listOpenCompletedReviewSnapshots();
     const candidateClasses: Array<Array<readonly [number, string]>> = [];
-    if (gateway.listReviewRequestedPullRequests) {
+    if (scope === "all" && gateway.listReviewRequestedPullRequests) {
       candidateClasses.push(
         (await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name })).map(
           (pullRequest) => [pullRequest.number, pullRequest.headSha] as const,
@@ -498,12 +586,13 @@ async function createProductionRoleRuntime(
         .listTerminalReviewCandidates(repository.id)
         .map((candidate) => [candidate.pullRequestNumber, candidate.headSha] as const),
     );
-    candidateClasses.push(
-      storedSnapshots
-        .filter((snapshot) => snapshot.repositoryId === repository.id)
-        .map((snapshot) => [snapshot.pullRequestNumber, snapshot.headSha] as const),
-    );
-    if (gateway.listReviewedByMePullRequests) {
+    if (scope === "all")
+      candidateClasses.push(
+        storedSnapshots
+          .filter((snapshot) => snapshot.repositoryId === repository.id)
+          .map((snapshot) => [snapshot.pullRequestNumber, snapshot.headSha] as const),
+      );
+    if (scope === "all" && gateway.listReviewedByMePullRequests) {
       candidateClasses.push(
         (await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name })).map(
           (pullRequest) => [pullRequest.number, pullRequest.headSha] as const,
@@ -532,53 +621,8 @@ async function createProductionRoleRuntime(
         const current = await gateway.getPullRequest(pr);
         options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, current.authorLogin);
         const headSha = current.headRefOid;
-        if (current.state.toUpperCase() === "MERGED") {
-          const reviews = await gateway.getPullRequestReviews!(pr);
-          const latestReview = newestReviewOccurrence(
-            reviews.filter((review) => review.login.toLowerCase() === viewerLogin),
-          );
-          if (latestReview?.state.toUpperCase() !== "CHANGES_REQUESTED") {
-            return {
-              repositoryId: repository.id,
-              pullRequestNumber,
-              headSha,
-              status: "STALE" as const,
-              staleReason: "merged",
-            };
-          }
-          const commitShas = await gateway.getPullRequestCommitShas!(pr);
-          const finalSha = commitShas[commitShas.length - 1];
-          if (
-            finalSha === undefined ||
-            !/^[0-9a-f]{40}$/i.test(finalSha) ||
-            finalSha.toLowerCase() !== latestReview.commitId.toLowerCase()
-          ) {
-            return {
-              repositoryId: repository.id,
-              pullRequestNumber,
-              headSha,
-              status: "STALE" as const,
-              staleReason: "merged_with_fix",
-            };
-          }
-          return {
-            repositoryId: repository.id,
-            pullRequestNumber,
-            headSha: finalSha,
-            status: "MERGED" as const,
-            reviewState: "CHANGES_REQUESTED" as const,
-            submittedAt: latestReview.submittedAt,
-          };
-        }
-        if (current.state.toUpperCase() !== "OPEN") {
-          return {
-            repositoryId: repository.id,
-            pullRequestNumber,
-            headSha,
-            status: "STALE" as const,
-            staleReason: "closed",
-          };
-        }
+        if (current.state.toUpperCase() !== "OPEN")
+          return await endedPullRequestObservation(gateway, repository, pullRequestNumber, current);
         const [reviews, requests] = await Promise.all([
           gateway.getPullRequestReviews!(pr),
           gateway.getPullRequestReviewRequests!(pr),
@@ -734,7 +778,7 @@ async function createProductionRoleRuntime(
             pullRequestNumber: entry.pullRequestNumber,
             headSha: entry.headSha,
             status: "CANCELLED",
-            ...(observed.state === "CLOSED" ? { pullRequestClosed: true } : {}),
+            endedPullRequest: await endedPullRequestObservation(gateway, repository, entry.pullRequestNumber, observed),
           });
           continue;
         }
@@ -812,7 +856,7 @@ async function createProductionRoleRuntime(
           pullRequestNumber,
           headSha,
           status: "CANCELLED",
-          ...(pr.state === "CLOSED" ? { pullRequestClosed: true } : {}),
+          endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, pr),
         };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
       const coherent = await observeCoherentPullRequest(readGateway, repository, pullRequestNumber, headSha);
@@ -826,7 +870,7 @@ async function createProductionRoleRuntime(
           pullRequestNumber,
           headSha,
           status: "CANCELLED",
-          ...(observed.state === "CLOSED" ? { pullRequestClosed: true } : {}),
+          endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, observed),
         };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
       options.metrics?.api("refresh_ci", "success");
@@ -1021,8 +1065,10 @@ async function createProductionRoleRuntime(
         }
       };
       const pr = await gateway.getPullRequest(reviewRef);
-      if (pr.state !== "OPEN")
+      if (pr.state !== "OPEN") {
+        await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, pr);
         return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+      }
       if (pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) {
         await admitLatestHead();
         return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
@@ -1079,8 +1125,13 @@ async function createProductionRoleRuntime(
       }
       if (coherent.pullRequest.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
         return detailFailure("base_changed", "Pull request base changed during admission.", "stale_base");
-      if (coherent.pullRequest.state !== "OPEN" || (coherent.pullRequest.isDraft && job.requestAuthority !== "manual"))
+      if (
+        coherent.pullRequest.state !== "OPEN" ||
+        (coherent.pullRequest.isDraft && job.requestAuthority !== "manual")
+      ) {
+        await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, coherent.pullRequest);
         return detailFailure("request_not_active", "Pull request is no longer eligible for review.", "stale_request");
+      }
       if (
         coherent.pullRequest.authorLogin.toLowerCase() === viewer.login.toLowerCase() &&
         repository.commentOnSelfReview === false
@@ -1272,11 +1323,14 @@ async function createProductionRoleRuntime(
         }
         const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
         const pollingAborter = new AbortController();
-        const waitForRemoteTerminalState = async (): Promise<{ readonly kind: "closed" } | undefined> => {
+        const waitForRemoteTerminalState = async (): Promise<
+          | { readonly kind: "closed"; readonly pullRequest: { readonly state: string; readonly headRefOid: string } }
+          | undefined
+        > => {
           while (!pollingAborter.signal.aborted) {
             const current = await gateway.getPullRequest(reviewRef).catch(() => undefined);
             if (pollingAborter.signal.aborted) return undefined;
-            if (current !== undefined && current.state !== "OPEN") return { kind: "closed" };
+            if (current !== undefined && current.state !== "OPEN") return { kind: "closed", pullRequest: current };
             await new Promise<void>((resolveDelay) => {
               const finish = (): void => {
                 clearTimeout(timer);
@@ -1388,22 +1442,26 @@ async function createProductionRoleRuntime(
               );
               await session;
               if (jobSignal?.aborted) throw jobSignal.reason;
-              if (first.kind === "closed")
+              // The review is aborted, so the reads allowed past it are bound to
+              // the worker shutdown signal and a hard budget: they never start
+              // after a shutdown and cannot hold the worktree past that budget.
+              const terminalProbe = boundGateway(
+                AbortSignal.any([
+                  ...(jobSignal === undefined ? [] : [jobSignal]),
+                  AbortSignal.timeout(TERMINAL_CLOSURE_PROBE_MS),
+                ]),
+              );
+              if (first.kind === "closed") {
+                await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, first.pullRequest);
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
-              // The deadline already aborted the review, so this closure observation
-              // is the one read allowed past it: bound to the worker shutdown signal
-              // and a hard budget, it never starts after a shutdown and cannot hold
-              // the worktree past that budget. Closure the poll observed OPEN is
-              // caught here rather than by an unbounded post-abort `gh pr view`.
-              const terminalProbeSignal = AbortSignal.any([
-                ...(jobSignal === undefined ? [] : [jobSignal]),
-                AbortSignal.timeout(TERMINAL_CLOSURE_PROBE_MS),
-              ]);
-              const afterTimeout = await boundGateway(terminalProbeSignal)
-                .getPullRequest(reviewRef)
-                .catch(() => undefined);
-              if (afterTimeout !== undefined && afterTimeout.state !== "OPEN")
+              }
+              // Closure the poll observed OPEN is caught here rather than by an
+              // unbounded post-abort `gh pr view`.
+              const afterTimeout = await terminalProbe.getPullRequest(reviewRef).catch(() => undefined);
+              if (afterTimeout !== undefined && afterTimeout.state !== "OPEN") {
+                await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, afterTimeout);
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+              }
               const detail = {
                 phase: "controller",
                 code: "review_session_stale",
@@ -1429,6 +1487,7 @@ async function createProductionRoleRuntime(
               const current = await gateway.getPullRequest(reviewRef);
               if (current.state !== "OPEN") {
                 diagnosticOutcome = "closed";
+                await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, current);
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
               }
             }
@@ -1539,8 +1598,10 @@ async function createProductionRoleRuntime(
             const target = await gateway.getPullRequest(reviewRef);
             if (target.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
             if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
-            if (target.state !== "OPEN" || (target.isDraft && job.requestAuthority !== "manual"))
+            if (target.state !== "OPEN" || (target.isDraft && job.requestAuthority !== "manual")) {
+              await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, target);
               return reject("request_not_active");
+            }
             if (
               job.requestAuthority !== "manual" &&
               options.repositories.hasEffectiveFormalReview(
