@@ -677,7 +677,7 @@ test(
 );
 
 test(
-  "a retry is refused while the review POST of the pull request is unresolved",
+  "a retry is refused while the review POST of the head it would review is unresolved",
   async () => {
     const { w, jobId } = await assigned();
     try {
@@ -1643,6 +1643,90 @@ test(
       expect(w.live.reviews).toHaveLength(1);
       expect(w.live.reviews[0]).toMatchObject({ commitId: HEAD_H2 });
       expect(await w.work()).toEqual({ ran: false });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+// A retry reviews the head GitHub reports now, so only an unresolved POST of that head refuses it; the old head's
+// ambiguous POST does not.
+test(
+  "a retry after the head moved past an unresolved POST reviews the new head once and leaves the old head's POST alone",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.live.failPost = true;
+      expect(await w.work()).toEqual({ ran: true });
+      w.live.failPost = false;
+      expect(w.job(jobId)).toMatchObject({ head_sha: HEAD_A, completion_code: "publication_ambiguous" });
+      expect(w.actions()).toEqual(["AMBIGUOUS"]);
+
+      // The pull request moves on; no review of the new head exists yet.
+      w.live.headSha = HEAD_H2;
+      w.live.requested = false;
+      expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({
+        status: 202,
+        body: { status: "requeued" },
+      });
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, head_sha: HEAD_A },
+        { head_sha: HEAD_H2, state: "QUEUED", request_authority: "manual" },
+      ]);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.jobs()[1]).toMatchObject({
+        head_sha: HEAD_H2,
+        state: "COMPLETED",
+        completion_code: "completed_publication",
+      });
+      expect(w.posts).toHaveLength(2);
+      expect(w.live.reviews).toHaveLength(1);
+      expect(w.live.reviews[0]).toMatchObject({ commitId: HEAD_H2 });
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toHaveLength(2);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "after a Stop, a manual review of a new head without a request takes over the card: QUEUED, then RUNNING",
+  async () => {
+    const { w, jobId } = await stoppedFromDashboard();
+    try {
+      const launches = w.counts.launches;
+      expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "STOPPED", jobId, headSha: HEAD_A });
+
+      // The pull request moves on and nobody requests the reviewer; the operator queues the new head by hand.
+      w.live.headSha = HEAD_H2;
+      w.live.requested = false;
+      await w.controlPass();
+      expect(w.jobs()).toHaveLength(1);
+      expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "STOPPED", jobId, headSha: HEAD_A });
+      expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+        status: 202,
+        body: { status: "accepted" },
+      });
+      const queued = w.jobs()[1];
+      expect(queued).toMatchObject({ head_sha: HEAD_H2, state: "QUEUED", request_authority: "manual" });
+      expect(await w.card()).toMatchObject({ kind: "QUEUED", jobId: queued!.id, headSha: HEAD_H2 });
+
+      let running: CardView | undefined;
+      w.session.hook = async () => {
+        running = await w.card();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      expect(running).toMatchObject({ kind: "RUNNING", jobId: queued!.id, headSha: HEAD_H2 });
+      expect(w.counts.launches - launches).toBe(1);
+      // An unrequested manual review posts a comment.
+      expect(w.posts).toEqual(["COMMENT"]);
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, head_sha: HEAD_A, state: "CANCELLED", completion_code: "cancelled_by_dashboard" },
+        { id: queued!.id, head_sha: HEAD_H2, state: "COMPLETED", completion_code: "completed_publication" },
+      ]);
     } finally {
       w.close();
     }

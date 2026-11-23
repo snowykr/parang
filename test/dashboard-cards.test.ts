@@ -1997,7 +1997,7 @@ test("failed explicit stop admission rolls back release and nested evidence writ
       )
       .get(repository.id, 103)?.count;
     expect(
-      repositories.retryOperatorReview(claimed.id, stopped.stopToken, () => {
+      repositories.retryOperatorReview(claimed.id, stopped.stopToken, sha, () => {
         repositories.recordCiSnapshot(repository.id, 103, sha, "PASSED");
         return null;
       }),
@@ -2037,6 +2037,7 @@ test("a retry from another head's card of the pull request releases the stop and
       repositories.retryOperatorReview(
         "other-head-105",
         disposition.outcome === "retryable" ? disposition.stopToken : undefined,
+        stoppedHead,
         () =>
           repositories.enqueueReviewForPassedHead(
             repository.id,
@@ -2082,7 +2083,7 @@ test("retry acknowledges every older same-PR stop without consuming a later stop
     if (!latest) throw new Error("expected the latest same-PR stop");
 
     expect(
-      repositories.retryOperatorReview(secondId, latest.stopToken, () =>
+      repositories.retryOperatorReview(secondId, latest.stopToken, secondHead, () =>
         repositories.enqueueReviewForPassedHead(repository.id, 104, secondHead, identity, undefined, true, 0, "manual"),
       ),
     ).toBe("requeued");
