@@ -24,6 +24,12 @@ beforeEach(async () => {
     join(directory, "daemon.ts"),
     `
 import { runDaemon } from ${JSON.stringify(controlEntry)};
+// Sends Telegram's Bot API calls to a local receiver.
+const telegramApi = process.env.TELEGRAM_API;
+if (telegramApi !== undefined) {
+  const send = globalThis.fetch;
+  globalThis.fetch = (input, init) => send(String(input).replace("https://api.telegram.org", telegramApi), init);
+}
 const runtime = {
   refreshCi: async () => undefined,
   executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
@@ -276,6 +282,159 @@ test("notification targets come from the environment; [notifications] in the fil
     expect(messages[0]).toContain("PARANG_DISCORD_WEBHOOK_URL");
   } finally {
     receiver.stop(true);
+  }
+}, 60_000);
+
+test("Slack and Telegram notification targets come from the environment; Telegram needs both values", async () => {
+  const received: string[] = [];
+  const receiver = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) => {
+      received.push(new URL(request.url).pathname);
+      return Response.json({ ok: true });
+    },
+  });
+  try {
+    const base = `http://127.0.0.1:${receiver.port}`;
+    await writeFile(configPath, "[providers.github]\n");
+    withRepositories((repositories) => {
+      repositories.enqueueOutbox("review.failed", { pullRequestNumber: 7, provider: "slack" });
+      repositories.enqueueOutbox("review.failed", { pullRequestNumber: 8, provider: "telegram" });
+    });
+    const telegram = { PARANG_TELEGRAM_BOT_TOKEN: "fixture-bot", TELEGRAM_API: base };
+    // A bot token without a chat id starts the daemon without Telegram.
+    await (await startDaemon(telegram)).stop();
+    expect(received).toEqual([]);
+
+    const daemon = await startDaemon({
+      ...telegram,
+      PARANG_TELEGRAM_CHAT_ID: "42",
+      PARANG_SLACK_WEBHOOK_URL: `${base}/slack`,
+    });
+    const deadline = Date.now() + 10_000;
+    while (received.length < 2 && Date.now() < deadline) await Bun.sleep(20);
+    await daemon.stop();
+    expect(received.sort()).toEqual(["/botfixture-bot/sendMessage", "/slack"]);
+  } finally {
+    receiver.stop(true);
+  }
+}, 60_000);
+
+test("a daemon whose start fails after the webhook timer started exits non-zero", async () => {
+  // The production runtime needs real GitHub credentials, so this runs `parang daemon`
+  // the way src/cli/bin.ts does, with the fake runtime.
+  await writeFile(
+    join(directory, "cli.ts"),
+    `
+import { runCli } from ${JSON.stringify(new URL("../src/cli/main.ts", import.meta.url).href)};
+import { runDaemon } from ${JSON.stringify(controlEntry)};
+const runtime = { refreshCi: async () => undefined, executeReview: async () => ({ verdict: "APPROVED", detail: {} }) };
+process.exitCode = await runCli(["daemon"], { startDaemon: (path) => runDaemon(path, runtime) });
+`,
+  );
+  await writeFile(
+    configPath,
+    '[providers.github]\n\n[ingress.slack]\nworkspaceId = "T1"\nchannelId = "C1"\nactorId = "U1"\n',
+  );
+  const child = Bun.spawn([process.execPath, join(directory, "cli.ts")], {
+    env: {
+      ...process.env,
+      PARANG_CONFIG_PATH: configPath,
+      PARANG_DATABASE_PATH: databasePath,
+      PARANG_GITHUB_USER_TOKEN: "fixture-token",
+      PARANG_GITHUB_USER_LOGIN: "fixture",
+      PARANG_HTTP_HOST: "127.0.0.1",
+      PARANG_HTTP_PORT: String(availablePort()),
+      PARANG_GITHUB_WEBHOOK_SECRET: "",
+      PARANG_SLACK_SIGNING_SECRET: "fixture-secret",
+      PARANG_SLACK_BOT_TOKEN: "",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const stderr = new Response(child.stderr).text();
+  // A timer left running would keep the process alive.
+  const timeout = setTimeout(() => child.kill("SIGKILL"), 10_000);
+  try {
+    expect(await child.exited).toBe(2);
+  } finally {
+    clearTimeout(timeout);
+  }
+  expect(await stderr).toContain("PARANG_SLACK_BOT_TOKEN must be set");
+}, 30_000);
+
+test("settings that change the review identity stop queued reviews; automatic reviews off does not", async () => {
+  await writeFile(configPath, "[providers.github]\n");
+  const daemon = await startDaemon();
+  const added = await daemon.http("/dashboard/api/repositories", {
+    repositoryUrl: "https://github.com/acme/widget",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: true,
+    commentOnSelfReview: true,
+  });
+  const id = (added.body as { id: string }).id;
+  let pullRequestNumber = 0;
+  const queue = (): string =>
+    withRepositories((repositories) => {
+      pullRequestNumber += 1;
+      const description = createDescriptionObservationV1({ title: "Fixture", body: "Settings" });
+      const job = repositories.recordCiAndEnqueue(
+        id,
+        pullRequestNumber,
+        String(pullRequestNumber).repeat(40),
+        "PASSED",
+        undefined,
+        {
+          baseSha: "b".repeat(40),
+          reviewConfigId: repositories.getRepository(id)!.reviewConfigId!,
+          policyDigest: gjcReviewPolicyDigest(),
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+      );
+      if (!job) throw new Error("expected a queued review");
+      return job.id;
+    });
+  const job = (jobId: string) =>
+    withRepositories((_, database) =>
+      database.sqlite
+        .query<{ state: string; completion_code: string | null }, [string]>(
+          "SELECT state, completion_code FROM review_jobs WHERE id = ?",
+        )
+        .get(jobId),
+    );
+  let jobId: string | undefined;
+  try {
+    for (const [setting, stopped] of [
+      [{ enabled: false }, false],
+      [{ enabled: true }, false],
+      [{ requiredCiChecks: [] }, false],
+      [{ requirePassedCi: false }, true],
+      [{ commentOnSelfReview: false }, true],
+      [{ ciSource: "graphql_status_check_rollup" }, true],
+      [{ requiredCiChecks: ["build"] }, true],
+      [{ requiredCiChecks: ["build"] }, false],
+    ] as const) {
+      // A disabled repository admits nothing, so a new job is queued only after one was stopped.
+      if (jobId === undefined) jobId = queue();
+      expect(await daemon.http("/dashboard/api/repositories/settings", { repositoryId: id, ...setting })).toMatchObject(
+        {
+          status: 200,
+          body: { reviewsStopped: stopped },
+        },
+      );
+      expect([setting, job(jobId)]).toEqual([
+        setting,
+        stopped
+          ? { state: "CANCELLED", completion_code: "review_config_changed" }
+          : { state: "QUEUED", completion_code: null },
+      ]);
+      if (stopped) jobId = undefined;
+    }
+  } finally {
+    await daemon.stop();
   }
 }, 60_000);
 
