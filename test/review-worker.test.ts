@@ -16,12 +16,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type DaemonLifecycleStop, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
+import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
 import { createReviewDiagnosticStore, REVIEW_DIAGNOSTIC_MAX_AGE_MS } from "../src/runtime/review-diagnostic-store.js";
 import { ParangDatabase } from "../src/storage/database.js";
-import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
+import { makeDescriptionSnapshotKey, Repositories, type ReviewJob } from "../src/storage/repositories.js";
+import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { type ReviewExecution, runOneReview } from "../src/workers/scheduler.js";
 
 const repository = {
@@ -1873,6 +1875,230 @@ for (const priorCi of ["PENDING", "FAILED"] as const)
         f.controlDb.close();
         f.workerDb.close();
         rmSync(f.directory, { recursive: true, force: true });
+      }
+    });
+
+// A terminal result owns its evidence epoch: the daemon CI poller keeps
+// observing an open request's passed head, and an identical observation must
+// not run the review again. The claim seals the epoch from the raw passed
+// fingerprint while admission binds it to the head's latest CI revocation, so
+// the histories below differ only in whether such a revocation exists.
+const polledPullRequest = 5338;
+const polledHead = "a".repeat(40);
+const polledRequestAt = "2026-09-01T00:00:00.000Z";
+const passedCi = "1".repeat(64);
+interface LiveCi {
+  readonly status: "PENDING" | "FAILED" | "PASSED";
+  readonly ciFingerprint: string;
+  readonly description?: typeof description;
+  readonly baseSha?: string;
+  readonly policyDigest?: string;
+}
+const passedLive: LiveCi = { status: "PASSED", ciFingerprint: passedCi };
+
+/**
+ * One turn of the daemon CI poller for the head, mirroring `refreshPendingCi`
+ * -> `applyCiObservation` in src/cli/daemon/lifecycle.ts with the production
+ * passed-review dispatcher. The first observation of a head comes from request
+ * discovery instead, with the same durable request epoch.
+ */
+async function pollCiOnce(repositories: Repositories, live: LiveCi): Promise<void> {
+  const pending = repositories
+    .listPendingCiObservations(4, true)
+    .find((entry) => entry.pullRequestNumber === polledPullRequest && entry.headSha === polledHead);
+  const reviewRequestAt =
+    pending?.reviewRequestAt ??
+    repositories
+      .listOpenReviewRequests(repository.id)
+      .find((request) => request.pullRequestNumber === polledPullRequest && request.headSha === polledHead)
+      ?.requestEpoch;
+  if (reviewRequestAt === undefined) throw new Error("expected an open request for the polled head");
+  const observed = live.description ?? description;
+  const baseSha = live.baseSha ?? identity.baseSha;
+  const observation: CiObservation = {
+    repositoryId: repository.id,
+    pullRequestNumber: polledPullRequest,
+    headSha: polledHead,
+    status: live.status,
+    running: false,
+    reviewRequestAt,
+    ciFingerprint: live.ciFingerprint,
+    baseSha,
+    reviewConfigId: repository.reviewConfigId,
+    snapshotKey: makeDescriptionSnapshotKey({
+      repositoryId: repository.id,
+      pullRequestNumber: polledPullRequest,
+      headSha: polledHead,
+      baseSha,
+      observedDescriptionDigest: observed.observedDescriptionDigest,
+    }),
+    observedDescriptionDigest: observed.observedDescriptionDigest,
+    projectionDigest: observed.projection.projectionDigest,
+    intentProjection: observed.projection,
+  };
+  if (live.status === "PASSED")
+    await createProductionPassedReviewDispatcher(repositories, live.policyDigest ?? "9".repeat(64))(observation);
+  else processCiObservation(repositories, observation);
+}
+
+/**
+ * A passed head, optionally seen unpassed first, whose one claimed review ends
+ * terminally: by its own failure, or because CI is revoked while it runs.
+ */
+async function polledTerminalReview(
+  priorCi: "PENDING" | "FAILED" | undefined,
+  terminal: "runtime_failure" | "claim_cancelled" = "runtime_failure",
+  revokedMidRun?: "PENDING" | "FAILED",
+) {
+  const f = fixture();
+  let executions = 0;
+  const run = async () => {
+    await runOneReview(f.worker, async () => {
+      executions += 1;
+      if (executions === 1 && revokedMidRun !== undefined)
+        await pollCiOnce(f.control, { status: revokedMidRun, ciFingerprint: "3".repeat(64) });
+      throw terminal === "runtime_failure"
+        ? new Error("model backend exploded")
+        : new DOMException("review aborted", "AbortError");
+    }).catch(() => undefined);
+  };
+  const jobs = () =>
+    f.controlDb.sqlite
+      .query<{ state: string; completion_code: string | null }, []>(
+        "SELECT state, completion_code FROM review_jobs ORDER BY rowid",
+      )
+      .all();
+  f.control.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: polledPullRequest,
+    headSha: polledHead,
+    requestedAt: polledRequestAt,
+    source: "poll",
+  });
+  if (priorCi !== undefined) {
+    await pollCiOnce(f.control, { status: priorCi, ciFingerprint: "2".repeat(64) });
+    expect(jobs()).toEqual([]);
+  }
+  await pollCiOnce(f.control, passedLive);
+  expect(jobs()).toEqual([{ state: "QUEUED", completion_code: null }]);
+  await run();
+  const ended = {
+    state: terminal === "runtime_failure" ? "FAILED" : "CANCELLED",
+    completion_code: terminal,
+  };
+  expect({ executions, jobs: jobs() }).toEqual({
+    executions: 1,
+    jobs: [
+      revokedMidRun === undefined
+        ? ended
+        : { state: "CANCELLED", completion_code: revokedMidRun === "PENDING" ? "ci_running" : "ci_not_authorized" },
+    ],
+  });
+  /** Identical polls leave the terminal rows alone and give the worker nothing to run. */
+  const expectIdenticalPollsAdmitNothing = async (live: LiveCi, expected: { executions: number; jobs: unknown }) => {
+    for (let poll = 0; poll < 4; poll += 1) {
+      // The poller still lists the head: only admission can stop the re-run.
+      expect(f.control.listPendingCiObservations(4, true)).toMatchObject([
+        { pullRequestNumber: polledPullRequest, headSha: polledHead },
+      ]);
+      await pollCiOnce(f.control, live);
+      expect(jobs()).toEqual(expected.jobs as never);
+      await run();
+      expect({ executions, jobs: jobs() }).toEqual(expected as never);
+    }
+  };
+  const close = () => {
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  };
+  return { f, run, jobs, ended, executions: () => executions, expectIdenticalPollsAdmitNothing, close };
+}
+
+for (const priorCi of [undefined, "PENDING", "FAILED"] as const)
+  for (const terminal of ["runtime_failure", "claim_cancelled"] as const)
+    test(`identical CI polls do not re-run a review that ended ${terminal} after ${priorCi ?? "no unpassed"} CI`, async () => {
+      const t = await polledTerminalReview(priorCi, terminal);
+      try {
+        await t.expectIdenticalPollsAdmitNothing(passedLive, { executions: 1, jobs: [t.ended] });
+        expect(t.f.controlDb.sqlite.query("SELECT attempt, outcome_code FROM review_runs").all()).toEqual([
+          { attempt: 1, outcome_code: terminal },
+        ]);
+      } finally {
+        t.close();
+      }
+    });
+
+for (const priorCi of [undefined, "PENDING"] as const)
+  for (const revocation of ["FAILED", "PENDING"] as const)
+    test(`a ${revocation} CI revocation after a failed review authorizes exactly one fresh evaluation when the identical CI passes again (${priorCi ?? "no unpassed"} CI first)`, async () => {
+      const t = await polledTerminalReview(priorCi);
+      try {
+        // CI authority is really revoked, observed twice, and then the very
+        // same passing authorization returns.
+        const revoked: LiveCi = { status: revocation, ciFingerprint: "3".repeat(64) };
+        await pollCiOnce(t.f.control, revoked);
+        await pollCiOnce(t.f.control, revoked);
+        expect(t.jobs()).toEqual([t.ended]);
+        await pollCiOnce(t.f.control, passedLive);
+        expect(t.jobs()).toEqual([{ state: "QUEUED", completion_code: null }]);
+        await t.run();
+        expect({ executions: t.executions(), jobs: t.jobs() }).toEqual({ executions: 2, jobs: [t.ended] });
+        // That evaluation ran after the revocation, so it owns the evidence.
+        await t.expectIdenticalPollsAdmitNothing(passedLive, { executions: 2, jobs: [t.ended] });
+      } finally {
+        t.close();
+      }
+    });
+
+for (const priorCi of [undefined, "PENDING"] as const)
+  for (const revocation of ["FAILED", "PENDING"] as const)
+    test(`a ${revocation} CI revocation that cancels a running review authorizes exactly one fresh evaluation when the identical CI passes again (${priorCi ?? "no unpassed"} CI first)`, async () => {
+      // The usual order: the revocation itself revokes the claim mid-run.
+      const t = await polledTerminalReview(priorCi, "runtime_failure", revocation);
+      try {
+        await pollCiOnce(t.f.control, passedLive);
+        expect(t.jobs()).toEqual([{ state: "QUEUED", completion_code: null }]);
+        await t.run();
+        expect({ executions: t.executions(), jobs: t.jobs() }).toEqual({ executions: 2, jobs: [t.ended] });
+        await t.expectIdenticalPollsAdmitNothing(passedLive, { executions: 2, jobs: [t.ended] });
+      } finally {
+        t.close();
+      }
+    });
+
+const editedPolledDescription = createDescriptionObservationV1({ title: "Worker split", body: "Edited afterwards" });
+for (const priorCi of [undefined, "PENDING"] as const)
+  for (const [change, live, added] of [
+    ["CI authorization", { ...passedLive, ciFingerprint: "4".repeat(64) }, false],
+    ["request epoch", passedLive, false],
+    ["description", { ...passedLive, description: editedPolledDescription }, false],
+    ["base", { ...passedLive, baseSha: "d".repeat(40) }, true],
+    ["policy", { ...passedLive, policyDigest: "8".repeat(64) }, false],
+  ] as const)
+    test(`a changed ${change} still re-admits a failed review exactly once (${priorCi ?? "no unpassed"} CI first)`, async () => {
+      const t = await polledTerminalReview(priorCi);
+      try {
+        if (change === "request epoch")
+          t.f.control.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: polledPullRequest,
+            headSha: polledHead,
+            requestedAt: "2026-09-02T00:00:00.000Z",
+            source: "poll",
+          });
+        await pollCiOnce(t.f.control, live);
+        // A changed base is a different durable job; everything else re-admits the same row.
+        const admitted = added
+          ? [t.ended, { state: "QUEUED", completion_code: null }]
+          : [{ state: "QUEUED", completion_code: null }];
+        expect(t.jobs()).toEqual(admitted);
+        await t.run();
+        const settled = added ? [t.ended, t.ended] : [t.ended];
+        expect({ executions: t.executions(), jobs: t.jobs() }).toEqual({ executions: 2, jobs: settled });
+        await t.expectIdenticalPollsAdmitNothing(live, { executions: 2, jobs: settled });
+      } finally {
+        t.close();
       }
     });
 
