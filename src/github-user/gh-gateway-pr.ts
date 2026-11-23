@@ -436,6 +436,7 @@ export async function listReviewRequestedPullRequests(
       headSha: string(head.sha, "pull.head.sha"),
       baseSha: string(base.sha, "pull.base.sha"),
       requestedReviewers: requested.map((entry) => string(object(entry).login, "requested_reviewers.login")),
+      draft: pull.draft === true,
     };
     if (current.number < 1) throw new Error("gh JSON field number must be a positive integer");
     assertHeadSha(current.headSha);
