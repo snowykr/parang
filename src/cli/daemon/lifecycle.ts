@@ -601,14 +601,6 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()
     )
       throw new Error("CI refresh did not return the pending pull request's exact head");
-    // For a repository that is off or removed only settled passed CI is recorded,
-    // which lets its admitted review be claimed; the worker's own live CI read
-    // still decides running and failed CI, as it does for any claimed review.
-    if (
-      repositories.getEnabledRepository(pending.repositoryId) === undefined &&
-      (observation.status !== "PASSED" || observation.running === true)
-    )
-      return;
     // A cleared request projection must not hide independent CI evidence for
     // an already admitted exact head. Reuse that head's durable admission
     // epoch so the observation keeps its sealed identity; without an admitted
@@ -669,9 +661,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
   // Switching automatic reviews off or removing a repository leaves admitted work
-  // alone: CI of a head with a queued or running review is still refreshed, so a
-  // review deferred while CI ran can be claimed again. Admission itself still
-  // requires the repository to be listed with automatic reviews on.
+  // alone: CI of a head with a queued or running review is still refreshed and
+  // recorded, so the claim decides on it as for a repository that is on.
+  // Admission itself still requires the repository to be listed and on.
   const pendingCiRepository = (pending: PendingCiObservation) =>
     repositories.getEnabledRepository(pending.repositoryId) ??
     (repositories.getActiveReviewJobForHead(pending.repositoryId, pending.pullRequestNumber, pending.headSha) ===

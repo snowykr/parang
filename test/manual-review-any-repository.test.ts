@@ -628,11 +628,23 @@ test("a repository removed on the dashboard stays removed after a restart reseed
   }
 });
 
-test("a review deferred while CI runs is claimed once CI passes after its repository is switched off", async () => {
+const RUNNING_CI = [{ name: "CI", state: "pending", bucket: "pending", link: null, workflow: null, running: true }];
+const FAILED_CI = [{ name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false }];
+
+/** A queued automatic review of PR 7, then the repository switched off on the dashboard. */
+async function queuedThenSwitchedOff(w: Awaited<ReturnType<typeof makeWorld>>): Promise<string> {
+  const jobId = await w.automatic(7, "1".repeat(40));
+  expect(
+    (await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } })).status,
+  ).toBe(200);
+  return jobId;
+}
+
+test("switched off: a queued review waits while CI is pending and publishes once when it passes", async () => {
   const w = await makeWorld();
   try {
-    const jobId = await w.automatic(7, "1".repeat(40));
-    // Another requested head of the same repository, not admitted yet.
+    const jobId = await queuedThenSwitchedOff(w);
+    // Another requested head of the same repository, not admitted.
     w.pull("acme/widget", 9, "9".repeat(40), true);
     w.repositories.upsertReviewRequest({
       repositoryId: listed.id,
@@ -641,28 +653,17 @@ test("a review deferred while CI runs is claimed once CI passes after its reposi
       source: "poll",
       requestedAt: EPOCH,
     });
-    expect(
-      (await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } }))
-        .status,
-    ).toBe(200);
 
-    // CI runs again on the admitted head: the worker defers the review.
-    w.pulls.get("acme/widget#7")!.checks = [
-      { name: "CI", state: "pending", bucket: "pending", link: null, workflow: null, running: true },
-    ];
-    expect(await w.work()).toBe(true);
-    expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED", completion_code: "ci_running" }]);
-    w.database.sqlite.exec("UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z'");
+    w.pulls.get("acme/widget#7")!.checks = [...RUNNING_CI];
     await w.controlPass();
     expect(await w.work()).toBe(false);
+    expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED" }]);
 
-    // CI passes: the pending-CI refresh still observes the admitted head, and the review publishes once.
     w.pulls.get("acme/widget#7")!.checks = [...PASSED];
     await w.controlPass();
     expect(await w.work()).toBe(true);
     expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED" }]);
     expect(w.posts).toEqual([{ slug: "acme/widget", number: 7, event: "APPROVE" }]);
-    // Nothing else of the switched-off repository was admitted.
     await w.controlPass();
     expect(w.jobs()).toHaveLength(1);
     expect(await w.work()).toBe(false);
@@ -671,18 +672,47 @@ test("a review deferred while CI runs is claimed once CI passes after its reposi
   }
 });
 
-test("failed CI still ends an admitted review of a switched-off repository", async () => {
+test("switched off: a queued review stays queued while required CI is red and publishes once it passes", async () => {
+  const w = await makeWorld();
+  try {
+    expect(listed.requirePassedCi).toBe(true);
+    const jobId = await queuedThenSwitchedOff(w);
+    w.pulls.get("acme/widget#7")!.checks = [...FAILED_CI];
+    await w.controlPass();
+    expect(await w.work()).toBe(false);
+    expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED" }]);
+
+    w.pulls.get("acme/widget#7")!.checks = [...PASSED];
+    await w.controlPass();
+    expect(await w.work()).toBe(true);
+    expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED" }]);
+    expect(w.posts).toEqual([{ slug: "acme/widget", number: 7, event: "APPROVE" }]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("switched off while running: CI turning red does not stop the review; it publishes once", async () => {
   const w = await makeWorld();
   try {
     const jobId = await w.automatic(7, "1".repeat(40));
-    await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } });
-    w.pulls.get("acme/widget#7")!.checks = [
-      { name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
-    ];
-    await w.controlPass();
+    w.session.hook = async () => {
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
+      expect(
+        (await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } }))
+          .status,
+      ).toBe(200);
+      w.pulls.get("acme/widget#7")!.checks = [...FAILED_CI];
+      await w.controlPass();
+      expect(
+        w.database.sqlite
+          .query("SELECT status FROM ci_snapshots WHERE pull_request_number = 7 ORDER BY rowid DESC LIMIT 1")
+          .get(),
+      ).toEqual({ status: "FAILED" });
+    };
     expect(await w.work()).toBe(true);
-    expect(w.jobs()).toMatchObject([{ id: jobId, state: "CANCELLED", completion_code: "ci_not_authorized" }]);
-    expect(w.posts).toEqual([]);
+    expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED" }]);
+    expect(w.posts).toEqual([{ slug: "acme/widget", number: 7, event: "APPROVE" }]);
   } finally {
     w.database.close();
   }
