@@ -690,7 +690,7 @@ test("failed currentness makes zero POST invocations", async () => {
   }
 });
 
-test("safe mode before the synchronous fence defers with zero POST invocations", async () => {
+test("a disallowed mutation before the synchronous fence defers with zero POST invocations", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);

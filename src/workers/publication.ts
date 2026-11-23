@@ -364,7 +364,7 @@ export async function publishReview(
   let fencedTarget: PublicationTarget | undefined;
   const beforePost = (target: PublicationTarget): void => {
     if (dependencies.mutationAllowed?.() === false)
-      throw new PublicationMutationDisabledError("Publication disabled by native custody safe mode");
+      throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
     if (
       !store.fencePublicationV2({
         intentId: action.intentId,
