@@ -757,3 +757,67 @@ for (const build of [failedRuntime, stoppedFromDashboard] as const)
     },
     T,
   );
+
+test(
+  "a manual re-request is accepted for a manual review whose POST was proven absent",
+  async () => {
+    const { w, jobId } = await publicationAbsent(manualSubmitted);
+    try {
+      expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+        status: 202,
+        body: { status: "accepted" },
+      });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "manual" });
+      expect(await w.work()).toEqual({ ran: true });
+      // The lost POST and exactly one landed review.
+      expect(w.posts).toEqual(["COMMENT", "COMMENT"]);
+      expect(w.live.reviews).toHaveLength(1);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual re-request is accepted after an earlier one when the latest attempt was cancelled as an assignment job",
+  async () => {
+    const { w, jobId } = await failedRuntime();
+    try {
+      // An earlier manual request for this head leaves its ingress receipt behind; its run fails too.
+      expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({ status: 202 });
+      expect(await w.work()).toMatchObject({ ran: true, threw: "model backend exploded" });
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", request_authority: "manual" });
+      // The reviewer is requested again, so the head is an assignment job once more ...
+      w.live.requestedAt = new Date(Date.now() + 1_000).toISOString();
+      w.observeRequest();
+      await w.poll();
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "assignment" });
+      // ... and a worker deploy interrupts that attempt.
+      w.session.mode = "ok";
+      w.session.hook = async () => {
+        await w.worker.stopReviewRuntime?.();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      await w.rebuild();
+      expect(w.repositories.requeueWorkerShutdownReviews()).toBe(0);
+      expect(w.job(jobId)).toMatchObject({
+        state: "CANCELLED",
+        completion_code: "claim_cancelled",
+        request_authority: "assignment",
+      });
+
+      expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+        status: 202,
+        body: { status: "accepted" },
+      });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "manual" });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

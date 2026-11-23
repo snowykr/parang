@@ -2424,22 +2424,27 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /**
+   * Whether a repeated manual request for the head reopens its newest attempt
+   * instead of being a duplicate: the attempt failed or was cancelled, under
+   * either authority, and no review POST of it landed or is unresolved. A
+   * POST proven ABSENT is a non-publication, not a fence.
+   */
   manualReviewCanRetry(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
     if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return false;
     const job = this.database.sqlite
       .query<
         {
           state: JobState;
-          request_authority: "assignment" | "manual";
           completion_code: string | null;
           publication_fenced: number;
         },
         [string, number, string]
       >(
-        `SELECT state, request_authority, completion_code,
+        `SELECT state, completion_code,
           EXISTS (SELECT 1 FROM action_reservations actions
             WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch
-              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')) AS publication_fenced
         FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
         ORDER BY requested_at DESC LIMIT 1`,
       )
@@ -2447,7 +2452,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return (
       job === null ||
       job === undefined ||
-      ((job.state === "FAILED" || (job.state === "CANCELLED" && job.request_authority === "manual")) &&
+      ((job.state === "FAILED" || job.state === "CANCELLED") &&
         job.publication_fenced === 0 &&
         job.completion_code !== "controller_summary_rejected")
     );
