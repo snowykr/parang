@@ -14,9 +14,9 @@
 # silently using the previous preset. GJC rejects unavailable profile names.
 # Preset-only changes do not change admission policy or reopen completed work.
 # This reloads only the execution preset, not other daemon configuration.
-# Operate one daemon per durable database. On restart, recovery reaps abandoned
-# controller lanes, replays only current exact-head work, and observes ambiguous
-# publication attempts before it permits another action.
+# Operate one daemon per durable database. On restart, recovery replays only
+# current exact-head work and observes ambiguous publication attempts before it
+# permits another action.
 # The verified GitHub login is cached (never the token) in this database. If
 # startup lands inside a GitHub rate-limit window, that cache allows the HTTP
 # dashboard and durable queue to remain available while reconciliation waits.

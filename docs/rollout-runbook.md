@@ -517,9 +517,10 @@ containing `/` are percent-encoded in dashboard API paths.
 
 A durable repository that has no GitHub host binding (a database written before
 host binding existed) is bound to the configured GitHub host by the first daemon
-start, which then keeps running. That binding cancels the repository's queued and
-running reviews as `review_config_changed`; a job that owns an unresolved
-publication fence is left as it is. To bind explicitly with an operator receipt
+start, which then keeps running. That binding puts the repository's queued and
+running reviews back in the queue, as any review identity change does; a review
+that admission no longer accepts is cancelled as `review_config_changed`, and a
+job that owns an unresolved publication fence is left as it is. To bind explicitly with an operator receipt
 before starting the daemon, use the offline command:
 `parang repo bind-host --id ID --provider github --external-id OWNER/REPO
 --host HOST --operator NAME --reason REASON --receipt-id RECEIPT`. `HOST` must
@@ -573,8 +574,9 @@ exact-fence operator attestation above.
 
 저장소 호스트 바인딩이 없는 기존 데이터베이스는 데몬이 처음 시작할 때 해당
 저장소를 설정된 GitHub 호스트에 바인딩하고 계속 실행합니다. 이때 그 저장소의
-대기 중이거나 실행 중인 리뷰는 `review_config_changed`로 취소되며, 미해결 게시
-펜스를 소유한 작업은 그대로 둡니다. 데몬을 시작하기 전에 운영자 기록과 함께
+대기 중이거나 실행 중인 리뷰는 다른 리뷰 식별자 변경과 마찬가지로 다시 대기열에
+들어갑니다. 승인 조건을 더 이상 만족하지 않는 리뷰는 `review_config_changed`로
+취소되며, 미해결 게시 펜스를 소유한 작업은 그대로 둡니다. 데몬을 시작하기 전에 운영자 기록과 함께
 명시적으로 바인딩하려면 `parang repo bind-host`를 실행합니다.
 지정한 `HOST`는 설정된 GitHub API 호스트와 정확히 같아야 합니다. 이 명령은
 GitHub에 접속하거나 리뷰를 게시하지 않으며, 이미 바인딩된 저장소는 변경하지
@@ -850,9 +852,9 @@ Before stopping anything, on the running deployment:
    Each host must be the one `providers.github.apiUrl` normalises to (`github.com`
    for `https://api.github.com` or no `apiUrl`); any other host makes the new
    control plane exit at start, after it has migrated the database. A `NULL` host
-   needs no step: the first start binds it to the configured host, but cancels
-   that repository's queued and running reviews as `review_config_changed`
-   instead of queuing them again.
+   needs no step: the first start binds it to the configured host and queues
+   that repository's queued and running reviews again, like any other identity
+   change.
 2. List live reviews, to check them after the start:
    `SELECT repository_id, pull_request_number, head_sha, request_authority, state FROM review_jobs WHERE state IN ('QUEUED', 'RUNNING');`
    A `QUEUED` row should reappear queued for the same repository, pull request

@@ -154,8 +154,41 @@ export class RepositoryLifecycle {
     pullRequestNumber: number,
     headSha: string,
   ): void {
+    this.releaseUnfencedPublicationState(
+      repositoryId,
+      pullRequestNumber,
+      headSha,
+      "description_changed",
+      `(owner_job_id IS NULL OR EXISTS (
+           SELECT jobs.id FROM review_jobs AS jobs
+           WHERE jobs.id = action_reservations.owner_job_id
+             AND jobs.evidence_epoch IS action_reservations.owner_job_epoch
+             AND jobs.repository_id = ? AND jobs.pull_request_number = ?
+             AND lower(jobs.head_sha) = lower(?)
+             AND (jobs.request_authority IS NULL OR jobs.request_authority = 'assignment')
+         ))`,
+      [repositoryId, pullRequestNumber, headSha],
+    );
+  }
+
+  /**
+   * Releases the review publication state of one head that no POST fence has
+   * sealed - PENDING, DEFERRED and RESERVED actions without a target, of the
+   * owners `owners` (a condition on `action_reservations`) selects - and the
+   * intents of the released actions, recording `code`. POST_FENCED and later
+   * rows stay as they are. Callers invoke this inside their surrounding
+   * transaction.
+   */
+  protected releaseUnfencedPublicationState(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    code: string,
+    owners: string,
+    ownerParameters: readonly (string | number | null)[],
+  ): void {
     const timestamp = now();
-    const detail = canonicalizeJson({ phase: "admission", code: "description_changed" });
+    const detail = canonicalizeJson({ phase: "admission", code });
     this.database.sqlite
       .query(
         `UPDATE action_reservations
@@ -170,30 +203,13 @@ export class RepositoryLifecycle {
              AND intents.identity_digest = action_reservations.identity_digest
              AND intents.channel = 'review'
          )
-         AND (owner_job_id IS NULL OR EXISTS (
-           SELECT jobs.id FROM review_jobs AS jobs
-           WHERE jobs.id = action_reservations.owner_job_id
-             AND jobs.evidence_epoch IS action_reservations.owner_job_epoch
-             AND jobs.repository_id = ? AND jobs.pull_request_number = ?
-             AND lower(jobs.head_sha) = lower(?)
-             AND (jobs.request_authority IS NULL OR jobs.request_authority = 'assignment')
-         ))`,
+         AND ${owners}`,
       )
-      .run(
-        timestamp,
-        timestamp,
-        detail,
-        repositoryId,
-        pullRequestNumber,
-        headSha,
-        repositoryId,
-        pullRequestNumber,
-        headSha,
-      );
+      .run(timestamp, timestamp, detail, repositoryId, pullRequestNumber, headSha, ...ownerParameters);
     this.database.sqlite
       .query(
         `UPDATE review_publication_intents
-       SET state = 'RELEASED', detail_json = ?, last_error = 'description_changed',
+       SET state = 'RELEASED', detail_json = ?, last_error = ?,
            retry_not_before = NULL, released_at = ?, updated_at = ?
        WHERE repository_id = ? AND pull_request_number = ?
          AND lower(head_sha) = lower(?) AND state IN ('PENDING', 'DEFERRED', 'ACTIVE')
@@ -204,7 +220,7 @@ export class RepositoryLifecycle {
              AND actions.state = 'RELEASED' AND actions.released_at = ?
          )`,
       )
-      .run(detail, timestamp, timestamp, repositoryId, pullRequestNumber, headSha, timestamp);
+      .run(detail, code, timestamp, timestamp, repositoryId, pullRequestNumber, headSha, timestamp);
   }
 
   protected auditLiveConstraintOutcome(
@@ -317,7 +333,11 @@ export class RepositoryLifecycle {
       );
     });
   }
-  /** Applies policy fields, intent, job revocation, and identity rotation atomically. */
+  /**
+   * Applies policy fields, intent, job revocation, and identity rotation
+   * atomically. False when the repository does not exist; otherwise whether a
+   * review live under the previous identity is queued again under the new one.
+   */
   applyRepositoryPolicy(
     id: string,
     prepare: (current: RepositoryInput) => {
@@ -325,7 +345,7 @@ export class RepositoryLifecycle {
       nextReviewConfigId: string;
       webhookIntent: boolean | undefined;
     },
-  ): boolean {
+  ): false | { readonly reviewsRequeued: boolean } {
     return this.database.transaction(() => {
       const current = this.listRepositories().find((repository) => repository.id === id);
       if (current === undefined) return false;
@@ -343,12 +363,23 @@ export class RepositoryLifecycle {
         const intent = this.setUseWebhookIntent(input.id, nextWebhookIntent);
         if (intent === "not_found") throw new Error("Repository disappeared during policy update");
       }
+      const previouslyLive = this.database.sqlite
+        .query<{ pull_request_number: number }, [string, string]>(
+          "SELECT pull_request_number FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING') AND review_config_id IS NOT ?",
+        )
+        .all(input.id, nextReviewConfigId)
+        .map((job) => job.pull_request_number);
       this.reconcileRepositoryPolicy(input.id, nextReviewConfigId, input.commentOnSelfReview, input.policyDigest);
       if (
         this.listRepositories().find((repository) => repository.id === input.id)?.reviewConfigId !== nextReviewConfigId
       )
         throw new Error("Repository policy generation was not reconciled");
-      return true;
+      const requeued = this.database.sqlite
+        .query<{ id: string }, [string, string, string]>(
+          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number IN (SELECT value FROM json_each(?)) AND state IN ('QUEUED', 'RUNNING') AND review_config_id = ? LIMIT 1",
+        )
+        .get(input.id, JSON.stringify(previouslyLive), nextReviewConfigId);
+      return { reviewsRequeued: requeued !== null };
     });
   }
   /** Revokes obsolete work without replaying its sealed admission authority. */
@@ -391,9 +422,8 @@ export class RepositoryLifecycle {
               )
               .all(id, hostBindingChanged ? 1 : 0, reviewConfigId)
           : [];
-      for (const stale of staleLive) {
-        this.cancelLiveReviewJob(stale.id, "review_config_changed", "review_config_changed");
-      }
+      for (const stale of staleLive)
+        this.supersedeLiveReviewJob(stale.id, reviewConfigId, policyDigest ?? current.policy_digest ?? undefined);
       return (
         this.database.sqlite
           .query(
@@ -414,6 +444,14 @@ export class RepositoryLifecycle {
           ).changes === 1
       );
     });
+  }
+  /**
+   * Ends one live review that a review identity change left behind, given the
+   * new identity. Here it is cancelled; RepositoryWork queues it again under
+   * the new identity when admission accepts it.
+   */
+  protected supersedeLiveReviewJob(jobId: string, _reviewConfigId: string | null, _policyDigest?: string): void {
+    this.cancelLiveReviewJob(jobId, "review_config_changed", "review_config_changed");
   }
   /** Updates only the durable CI admission policy for an existing repository. */
   setRequirePassedCi(id: string, requirePassedCi: boolean): "updated" | "not_found" {

@@ -102,7 +102,11 @@ export interface DashboardRepositories {
   readonly update?: (
     id: string,
     patch: RepositoryPolicyPatch,
-  ) => Promise<{ readonly repository: RepositoryConfig; readonly outcome: "updated" | "pending" }>;
+  ) => Promise<{
+    readonly repository: RepositoryConfig;
+    readonly outcome: "updated" | "pending";
+    readonly reviewsRequeued?: boolean;
+  }>;
   readonly remove: (id: string) => Promise<boolean> | boolean;
   readonly setUseWebhook?: (
     repositoryId: string,
@@ -1090,9 +1094,13 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       if (current === undefined) return json({ error: "not_found" }, 404);
       try {
         const result = await repositories.update(repositoryId, patch as RepositoryPolicyPatch);
-        // A changed review identity queues reviews queued or running under the previous one again under the new one.
-        const reviewsRequeued = result.repository.reviewConfigId !== current.reviewConfigId;
-        return json({ status: result.outcome, repositoryId, ...patch, reviewsRequeued });
+        // Whether a review queued or running under the previous review identity was queued again under the new one.
+        return json({
+          status: result.outcome,
+          repositoryId,
+          ...patch,
+          reviewsRequeued: result.reviewsRequeued === true,
+        });
       } catch (error) {
         return json(
           { error: error instanceof Error ? error.message : String(error) },

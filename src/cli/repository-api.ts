@@ -54,7 +54,12 @@ export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
   update?(
     id: string,
     patch: RepositoryPolicyPatch,
-  ): Promise<{ readonly repository: RepositoryConfig; readonly outcome: "updated" | "pending" }>;
+  ): Promise<{
+    readonly repository: RepositoryConfig;
+    readonly outcome: "updated" | "pending";
+    /** A review queued or running under the previous review identity was queued again under the new one. */
+    readonly reviewsRequeued?: boolean;
+  }>;
   remove(id: string): Promise<boolean> | boolean;
   list(): Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   status(id?: string): Promise<unknown> | unknown;
@@ -562,32 +567,30 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       if (invalidPolicyPatch(rawPatch)) throw new ControlError("USAGE", "patch is not a valid repository policy patch");
       const patch = rawPatch as RepositoryPolicyPatch;
       const webhookIntent = patch.enabled === false ? false : patch.useWebhook;
-      if (
-        !options.repositories.applyRepositoryPolicy(id, (current) => {
-          let parsed: RepositoryConfig;
-          try {
-            const {
-              reviewConfigId: _reviewConfigId,
-              policyDigest: _policyDigest,
-              ...currentPolicy
-            } = policyRepository(current);
-            parsed = parseRepository({ ...currentPolicy, ...patch });
-          } catch (error) {
-            throw new ControlError(
-              "USAGE",
-              error instanceof Error ? error.message : "Repository policy patch is invalid",
-            );
-          }
-          if (patch.useWebhook === true && !parsed.enabled)
-            throw new ControlError("USAGE", "a repository with automatic reviews off cannot have webhooks enabled");
-          return {
-            input: { ...current, ...parsed },
-            nextReviewConfigId: policyReviewConfigId(parsed, githubHost),
-            webhookIntent,
-          };
-        })
-      )
-        throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
+      const applied = options.repositories.applyRepositoryPolicy(id, (current) => {
+        let parsed: RepositoryConfig;
+        try {
+          const {
+            reviewConfigId: _reviewConfigId,
+            policyDigest: _policyDigest,
+            ...currentPolicy
+          } = policyRepository(current);
+          parsed = parseRepository({ ...currentPolicy, ...patch });
+        } catch (error) {
+          throw new ControlError(
+            "USAGE",
+            error instanceof Error ? error.message : "Repository policy patch is invalid",
+          );
+        }
+        if (patch.useWebhook === true && !parsed.enabled)
+          throw new ControlError("USAGE", "a repository with automatic reviews off cannot have webhooks enabled");
+        return {
+          input: { ...current, ...parsed },
+          nextReviewConfigId: policyReviewConfigId(parsed, githubHost),
+          webhookIntent,
+        };
+      });
+      if (!applied) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
 
       if (webhookIntent !== undefined) {
         const webhookResult = await enqueueWebhookOperation(id, () => performSetUseWebhook(id));
@@ -598,6 +601,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       return {
         repository: policy(updated),
         outcome: webhookIsPending(updated) ? "pending" : "updated",
+        reviewsRequeued: applied.reviewsRequeued,
       };
     },
     async add(repository): Promise<RepositoryConfig> {
