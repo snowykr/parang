@@ -1902,7 +1902,7 @@ async function createProductionRoleRuntime(
   if (role === "review-worker") return createWorker();
   // Per repository: the listing entries validated by the last lifecycle discovery
   // pass, keyed by pull request number. A light pass re-reads only listed entries
-  // whose head, base or viewer assignment differs from this memory. Other callers
+  // whose head, base, draft state or viewer assignment differs from this memory. Other callers
   // read everything and leave it alone, since the lifecycle never applies their result.
   const validatedListings = new Map<string, Map<number, string>>();
   return {
@@ -2018,7 +2018,7 @@ async function createProductionRoleRuntime(
       });
       const viewerLogin = viewer.login.toLowerCase();
       const listingKey = (pr: (typeof pullRequests)[number]): string =>
-        `${pr.headSha.toLowerCase()}:${pr.baseSha.toLowerCase()}:${
+        `${pr.headSha.toLowerCase()}:${pr.baseSha.toLowerCase()}:${pr.draft === true}:${
           pr.requestedReviewers?.some((login) => login.toLowerCase() === viewerLogin) === true
         }`;
       const previous = validatedListings.get(repository.id);

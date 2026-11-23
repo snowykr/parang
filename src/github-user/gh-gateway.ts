@@ -72,6 +72,7 @@ export interface OpenPullRequest {
   readonly headSha: string;
   readonly baseSha: string;
   readonly requestedReviewers?: readonly string[];
+  readonly draft?: boolean;
 }
 export interface RepositoryPreflight {
   readonly login: string;

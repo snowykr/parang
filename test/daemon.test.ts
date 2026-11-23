@@ -5110,7 +5110,14 @@ test("discovery keeps every requested pull request beyond the 25th open", async 
     database.close();
   }
 });
-type ListedRequest = { readonly number: number; readonly head: string; readonly reviewers: readonly string[] };
+type ListedRequest = {
+  readonly number: number;
+  readonly head: string;
+  readonly reviewers: readonly string[];
+  readonly draft?: boolean;
+  /** Fails this pull request's `pr view` read, as a GitHub 502 would. */
+  readonly failView?: boolean;
+};
 /**
  * Runs the production control runtime's request discovery under the daemon
  * lifecycle. Each reconciliation cadence starts with a "tick" event (from
@@ -5147,6 +5154,7 @@ async function runDiscoveryCadences(
               number: listed.number,
               head: { sha: listed.head },
               base: { sha: baseSha },
+              draft: listed.draft === true,
               requested_reviewers: listed.reviewers.map((login) => ({ login })),
             })),
           );
@@ -5171,6 +5179,7 @@ async function runDiscoveryCadences(
         if (args[0] === "pr" && endpoint === "view") {
           record(`view ${number}`);
           const listed = current().find((candidate) => candidate.number === number);
+          if (listed?.failView) return { exitCode: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" };
           return json({
             number,
             headRefOid: listed?.head ?? headSha,
@@ -5181,7 +5190,7 @@ async function runDiscoveryCadences(
             author: { login: "contributor" },
             reviewRequests: (listed?.reviewers ?? []).map((login) => ({ __typename: "User", login })),
             state: "OPEN",
-            isDraft: false,
+            isDraft: listed?.draft === true,
             mergeable: "MERGEABLE",
           });
         }
@@ -5267,6 +5276,28 @@ test("#29: a discovery read outside the lifecycle does not hide a fresh request 
     async (cadence, control) => cadence === 1 && control.discoverOpenPullRequests!(repository),
   );
   expect(open).toEqual([{ number: 7, head: headSha }]);
+});
+test("#29: a draft marked ready for review is read on the next cadence", async () => {
+  const { segments, open } = await runDiscoveryCadences(
+    (cadence) => [{ number: 7, head: headSha, reviewers: ["reviewer"], draft: cadence === 0 }],
+    2,
+  );
+  expect(segments[1]?.[0]).toBe("list");
+  expect([...segments[1]!.slice(1)].sort()).toEqual(fullRead(7));
+  expect(open).toEqual([{ number: 7, head: headSha }]);
+});
+test("#29: a failed full pass makes the next cadence a full pass", async () => {
+  const { segments } = await runDiscoveryCadences(
+    (cadence) => [
+      { number: 7, head: headSha, reviewers: ["reviewer"] },
+      { number: 8, head: "b".repeat(40), reviewers: ["reviewer"], failView: cadence === 4 },
+    ],
+    7,
+  );
+  expect(segments[4]).toContain("view 8");
+  expect(segments[5]?.[0]).toBe("list");
+  expect([...segments[5]!.slice(1)].sort()).toEqual([...fullRead(7), ...fullRead(8)].sort());
+  expect(segments[6]).toEqual(["list"]);
 });
 test("#29: a withdrawn review request is cleared on the next cadence", async () => {
   const { segments, open } = await runDiscoveryCadences(

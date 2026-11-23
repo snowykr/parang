@@ -593,6 +593,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         diagnose("reconciliation", error);
         return;
       }
+      // A failed full pass, rate-limited ones included, is retried in full next cadence.
+      if (full) discoveryPass = 0;
       const kind = transientFailureKind(error);
       if (kind) recordRateMetric(error);
       for (const repository of repositories.listEnabledRepositories())

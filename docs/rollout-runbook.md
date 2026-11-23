@@ -872,10 +872,13 @@ What the upgrade does to existing state:
 - **Review requests are discovered on every polling cadence.** The previous
   release looked for them only every fourth cadence (8 minutes at the default
   `PARANG_POLL_INTERVAL_MS` of 120000). Each cadence now lists the requests and
-  reads only those that are new or whose head, base or reviewer assignment
-  changed; a request that disappears from that list is cleared on that same
-  cadence. Every fourth cadence still re-reads all of them. That list is now
-  fetched four times as often per repository.
+  reads only those that are new or whose head, base, draft state or reviewer
+  assignment changed; a request that disappears from that list is cleared on
+  that same cadence. Every fourth cadence still re-reads all of them, and a
+  failed full pass is repeated in full on the next cadence. A review and a
+  re-request of the same head within one cadence leave the list unchanged and
+  wait for the next full pass. That list is now fetched four times as often per
+  repository.
 - **Checkouts on disk at upgrade time are not reclaimed** by the new cleanup.
 - **Reviews published by the previous release are not read by the local
   "already reviewed" guards.** A head is reviewed again only if GitHub still lists

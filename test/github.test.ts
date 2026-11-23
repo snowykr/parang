@@ -1368,6 +1368,7 @@ test("review-request discovery queries the authenticated user's open requests an
           number: 1,
           head: { sha: "c".repeat(40) },
           base: { sha: "d".repeat(40) },
+          draft: true,
           requested_reviewers: [{ login: "reviewer" }],
         },
       ]),
@@ -1375,8 +1376,8 @@ test("review-request discovery queries the authenticated user's open requests an
     };
   });
   await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
-    { number: 2, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"] },
-    { number: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40), requestedReviewers: ["reviewer"] },
+    { number: 2, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"], draft: false },
+    { number: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40), requestedReviewers: ["reviewer"], draft: true },
   ]);
   expect(request?.args).toEqual(["api", "repos/acme/widget/pulls?state=open&per_page=100&page=1", "--method", "GET"]);
   expect(request?.env.GH_TOKEN).toBe("test-token");
@@ -1406,7 +1407,7 @@ test("review-request discovery paginates past ineligible page-one items", async 
   });
 
   await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
-    { number: 101, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"] },
+    { number: 101, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"], draft: false },
   ]);
   expect(calls).toEqual([
     "repos/acme/widget/pulls?state=open&per_page=100&page=1",
@@ -1435,6 +1436,7 @@ test("review-request discovery returns every requested pull request beyond the 2
     headSha: requested[29]!.head.sha,
     baseSha: "b".repeat(40),
     requestedReviewers: ["reviewer"],
+    draft: false,
   });
 });
 
