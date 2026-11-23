@@ -691,10 +691,36 @@ A hidden job can still be explicitly retried through
 `POST /dashboard/api/retry` with its `jobId`. Polling, CI changes, new commits, policy
 refreshes, and daemon restarts do not clear the stop. Prior completed-review
 evidence is retained but does not hide the stopped card. Retry observes the
-current GitHub head, description, repository policy, and required CI, then
-atomically releases that stop and queues a new manual attempt. Failed validation
-leaves the stop intact; repeated clicks cannot admit duplicate attempts. This is
-an explicit operator action, not automatic retry of failed model executions.
+current GitHub head, description and repository policy, then atomically releases
+that stop and queues a new manual attempt. Failed validation leaves the stop
+intact; repeated clicks cannot admit duplicate attempts.
+
+**Retry** is not limited to stopped reviews. The card of every review that is
+neither live nor published offers it: a failed review (any completion code,
+including `runtime_failure`, `publication_absent` and a deadline failure), a
+cancelled one (`claim_cancelled`, `request_not_active`,
+`controller_policy_changed`, a repository-level `operator_stopped`), and a
+queued one still waiting out a deferral. The button and
+`parang review retry <job-id>` do the same thing: observe the pull request on
+GitHub and queue a fresh manual-authority attempt at its current head, which the
+worker claims at once. Required CI is recorded but not waited for, because the
+attempt is the operator's own request. A retry is refused, queuing nothing,
+when the review is queued or running (`terminal`), when it was already published
+for that head and request (`blocked_publication_committed`), while a review POST
+for the pull request is unresolved (`blocked_publication_unresolved`), or when
+the pull request is closed or merged (`blocked_closed`); the dashboard answers
+409 with that code and the CLI exits 4 (`CONFLICT`) with the reason. The same
+409 / `CONFLICT` with `blocked_stale` means the pull request's current state did
+not admit an attempt, for example because the repository is disabled or a stop
+was recorded or released while the retry was in flight. When GitHub cannot be
+read the dashboard answers 502 `retry_validation_failed` and the CLI fails;
+nothing is queued and a stop stays in place. An unknown job is 404 /
+`NOT_FOUND`. A retried run that fails again stays failed with the
+Retry button; nothing runs it again until the operator retries it or the
+reviewer is requested anew. Apart from this explicit operator action, failed
+model executions are not retried automatically, with one bound exception: a
+review that exceeds its deadline is deferred and run again until its evidence
+has had three attempts, and then fails visibly.
 
 ## Recovery and rollback
 
