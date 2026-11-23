@@ -97,48 +97,52 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
     await provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
     if (shutdown.signal.aborted) return;
-    const webhookConvergenceTimer = setInterval(() => {
-      void provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch((error) =>
-        daemonRuntime.diagnose?.({ component: "reconciliation", error }),
-      );
-    }, pollIntervalMs);
-    const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
-    const dispatcher = createOutboxDispatcher(repositories, config);
-    const stopWorkers = dispatcher === undefined ? async () => {} : startOutboxWorker(dispatcher, diagnose);
-    const reviewPolicyDigest = gjcReviewPolicyDigest();
-    const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
-    const stopLifecycle = startDaemonLifecycle(
-      repositories,
-      daemonRuntime,
-      createProductionPassedReviewDispatcher(repositories, reviewPolicyDigest),
-    );
-    const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
-    const dashboardUser = process.env.PARANG_DASHBOARD_USER;
-    const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
-    const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
-    const controls = createDashboardControls(repositories, daemonRuntime, repositoryLifecycle, ingress);
-    const control =
-      controlToken === undefined
-        ? undefined
-        : createControlHandler({
-            token: controlToken,
-            service: createControlService(controls, repositoryLifecycle, createControlReviewReader(database)),
-            diagnose: (component, error) => daemonRuntime.diagnose?.({ component, error }),
-          });
-    const dashboard =
-      trustedTailnetDashboard ||
-      (dashboardUser !== undefined &&
-        dashboardPassword !== undefined &&
-        dashboardUser.length > 0 &&
-        dashboardPassword.length > 0)
-        ? createDashboardHandler({
-            ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
-            repositoryHost: configuredGitHubHost(config) ?? "github.com",
-            controls,
-          })
-        : undefined;
+    // Everything started below is stopped in the finally, also when a later start step throws.
+    let webhookConvergenceTimer: ReturnType<typeof setInterval> | undefined;
+    let stopWorkers = async (): Promise<void> => {};
+    let stopLifecycle = async (): Promise<void> => {};
     let server: ReturnType<typeof startWebhookServer> | undefined;
     try {
+      webhookConvergenceTimer = setInterval(() => {
+        void provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch(
+          (error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }),
+        );
+      }, pollIntervalMs);
+      const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
+      const dispatcher = createOutboxDispatcher(repositories, config);
+      if (dispatcher !== undefined) stopWorkers = startOutboxWorker(dispatcher, diagnose);
+      const reviewPolicyDigest = gjcReviewPolicyDigest();
+      const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
+      stopLifecycle = startDaemonLifecycle(
+        repositories,
+        daemonRuntime,
+        createProductionPassedReviewDispatcher(repositories, reviewPolicyDigest),
+      );
+      const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
+      const dashboardUser = process.env.PARANG_DASHBOARD_USER;
+      const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
+      const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
+      const controls = createDashboardControls(repositories, daemonRuntime, repositoryLifecycle, ingress);
+      const control =
+        controlToken === undefined
+          ? undefined
+          : createControlHandler({
+              token: controlToken,
+              service: createControlService(controls, repositoryLifecycle, createControlReviewReader(database)),
+              diagnose: (component, error) => daemonRuntime.diagnose?.({ component, error }),
+            });
+      const dashboard =
+        trustedTailnetDashboard ||
+        (dashboardUser !== undefined &&
+          dashboardPassword !== undefined &&
+          dashboardUser.length > 0 &&
+          dashboardPassword.length > 0)
+          ? createDashboardHandler({
+              ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
+              repositoryHost: configuredGitHubHost(config) ?? "github.com",
+              controls,
+            })
+          : undefined;
       server = startWebhookServer({
         port,
         ...(tls === undefined ? {} : { tls }),
@@ -180,7 +184,6 @@ interface ReviewIngress {
 interface DashboardRepositoryApi {
   readonly setReviewPriority?: (jobId: string, priority: number) => unknown;
   readonly setReviewJobPriority?: (jobId: string, priority: number) => unknown;
-  readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
   readonly setUseWebhook?: (
     repositoryId: string,
     useWebhook: boolean,
@@ -294,16 +297,6 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
         ? {}
         : { update: repositoryLifecycle.update.bind(repositoryLifecycle) }),
       remove: (id: string) => repositoryLifecycle.remove(id),
-      setRequirePassedCi: async (repositoryId: string, requirePassedCi: boolean) => {
-        if (repositoryLifecycle.update !== undefined) {
-          if (!(await repositoryLifecycle.list()).some((repository) => repository.id === repositoryId))
-            return "not_found";
-          await repositoryLifecycle.update(repositoryId, { requirePassedCi });
-          return "updated";
-        }
-        const result = store.setRequirePassedCi?.(repositoryId, requirePassedCi);
-        return result ?? "not_found";
-      },
       ...(repositoryLifecycle.setUseWebhook === undefined
         ? {}
         : {
@@ -763,9 +756,8 @@ function createOutboxDispatcher(repositories: Repositories, config: ParangConfig
   const slackWebhookUrl = setting("PARANG_SLACK_WEBHOOK_URL");
   const telegramBotToken = setting("PARANG_TELEGRAM_BOT_TOKEN");
   const telegramChatId = setting("PARANG_TELEGRAM_CHAT_ID");
-  if ((telegramBotToken === undefined) !== (telegramChatId === undefined))
-    throw new ConfigError("PARANG_TELEGRAM_BOT_TOKEN and PARANG_TELEGRAM_CHAT_ID must be set together");
-  const notifies = discordWebhookUrl !== undefined || slackWebhookUrl !== undefined || telegramBotToken !== undefined;
+  const telegram = telegramBotToken !== undefined && telegramChatId !== undefined;
+  const notifies = discordWebhookUrl !== undefined || slackWebhookUrl !== undefined || telegram;
   if (!notifies && config.ingress === undefined) return undefined;
   const slackReplyToken = config.ingress?.slack === undefined ? "" : requiredEnvironment("PARANG_SLACK_BOT_TOKEN");
   // Command replies are always provider-native callback deliveries, never notification webhooks.
@@ -775,8 +767,7 @@ function createOutboxDispatcher(repositories: Repositories, config: ParangConfig
   ];
   if (discordWebhookUrl !== undefined) transports.push(new DiscordTransport(discordWebhookUrl));
   if (slackWebhookUrl !== undefined) transports.push(new SlackTransport(slackWebhookUrl));
-  if (telegramBotToken !== undefined && telegramChatId !== undefined)
-    transports.push(new TelegramTransport(telegramBotToken, telegramChatId));
+  if (telegram) transports.push(new TelegramTransport(telegramBotToken, telegramChatId));
   return new OutboxDispatcher(repositories, transports);
 }
 

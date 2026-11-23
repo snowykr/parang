@@ -623,7 +623,6 @@ const safeConfigMessages = new Set([
   "PARANG_DISCORD_PUBLIC_KEY must be set",
   "PARANG_SLACK_SIGNING_SECRET must be set",
   "PARANG_SLACK_BOT_TOKEN must be set",
-  "PARANG_TELEGRAM_BOT_TOKEN and PARANG_TELEGRAM_CHAT_ID must be set together",
   "PARANG_TLS_CERT_FILE and PARANG_TLS_KEY_FILE must be configured together",
   "Unable to read daemon TLS certificate/key files",
   "PARANG_HTTP_PORT must be an integer between 1 and 65535",
