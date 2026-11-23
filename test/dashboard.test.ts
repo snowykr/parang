@@ -2056,7 +2056,10 @@ test("a dashboard-cancelled exact-head job cannot be resurrected by a later enqu
         true,
       ),
     ).toBeNull();
-    expect(repositories.getOperatorStoppedReview(first.id)).toBeDefined();
+    expect(repositories.operatorRetryDisposition(first.id)).toMatchObject({
+      outcome: "retryable",
+      stopToken: expect.any(String),
+    });
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();

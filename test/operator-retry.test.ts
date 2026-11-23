@@ -9,6 +9,12 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
+/** The operator stop that a retry of the job would release, if there is one. */
+function stopTokenOf(repositories: Repositories, jobId: string): string | undefined {
+  const disposition = repositories.operatorRetryDisposition(jobId);
+  return disposition.outcome === "retryable" ? disposition.stopToken : undefined;
+}
+
 async function fixture(
   databasePath = ":memory:",
   options: { queued?: boolean; initialObservation?: () => Promise<void> } = {},
@@ -139,13 +145,13 @@ test("failed or stale retry validation leaves the explicit stop intact", async (
   try {
     f.setFailure(true);
     expect((await f.retry()).status).toBe(502);
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeDefined();
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
     expect(f.repositories.claimNextReviewJob()).toBeNull();
     f.setFailure(false);
     f.setOpen(false);
     expect((await f.retry()).status).toBe(409);
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", retryable: true }]);
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeDefined();
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
     f.setOpen(true);
     expect((await f.retry()).status).toBe(202);
   } finally {
@@ -157,7 +163,7 @@ test("ordinary manual submission does not release an operator stop", async () =>
   const f = await fixture();
   try {
     expect(await f.api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "stale" });
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeDefined();
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
     expect(f.repositories.claimNextReviewJob()).toBeNull();
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", retryable: true }]);
   } finally {
@@ -179,14 +185,14 @@ test("hiding a stopped card persists without releasing Stop or changing review h
       schema.close();
     }
     f = await fixture(path);
-    const stop = f.repositories.getOperatorStoppedReview(f.claimed.id)!;
+    const stopToken = stopTokenOf(f.repositories, f.claimed.id)!;
     const jobs = f.database.sqlite.query("SELECT * FROM review_jobs").all();
     const runs = f.database.sqlite.query("SELECT * FROM review_runs").all();
-    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", stopToken: stop.stopToken }]);
-    expect(f.repositories.dismissStoppedCard("missing", stop.stopToken)).toBe("not_found");
+    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", stopToken }]);
+    expect(f.repositories.dismissStoppedCard("missing", stopToken)).toBe("not_found");
     expect(f.repositories.dismissStoppedCard(f.claimed.id, "wrong-stop")).toBe("conflict");
-    expect(f.repositories.dismissStoppedCard(f.claimed.id, stop.stopToken)).toBe("dismissed");
-    expect(f.repositories.dismissStoppedCard(f.claimed.id, stop.stopToken)).toBe("dismissed");
+    expect(f.repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("dismissed");
+    expect(f.repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("dismissed");
     expect(f.repositories.dashboardStatus().cards).toEqual([]);
     expect(f.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
     expect(f.database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
@@ -199,7 +205,7 @@ test("hiding a stopped card persists without releasing Stop or changing review h
     try {
       const repositories = new Repositories(reopened);
       expect(repositories.dashboardStatus().cards).toEqual([]);
-      expect(repositories.getOperatorStoppedReview(f.claimed.id)).toEqual(stop);
+      expect(stopTokenOf(repositories, f.claimed.id)).toBe(stopToken);
       expect(repositories.claimNextReviewJob()).toBeNull();
     } finally {
       reopened.close();
@@ -208,10 +214,10 @@ test("hiding a stopped card persists without releasing Stop or changing review h
     expect(await f.api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "stale" });
     expect(f.repositories.dashboardStatus().cards).toEqual([]);
     expect(f.repositories.claimNextReviewJob()).toBeNull();
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeDefined();
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
     expect((await f.retry()).status).toBe(202);
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", headSha: "c".repeat(40) }]);
-    expect(f.repositories.dismissStoppedCard(f.claimed.id, stop.stopToken)).toBe("conflict");
+    expect(f.repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("conflict");
   } finally {
     f?.database.close();
     rmSync(directory, { recursive: true, force: true });
@@ -221,25 +227,25 @@ test("hiding a stopped card persists without releasing Stop or changing review h
 test.each([false, true])("a later stop rejects stale dismissal on a reused job (hidden=%s)", async (hidden) => {
   const f = await fixture();
   try {
-    const firstStop = f.repositories.getOperatorStoppedReview(f.claimed.id)!;
-    if (hidden) expect(f.repositories.dismissStoppedCard(f.claimed.id, firstStop.stopToken)).toBe("dismissed");
+    const firstStop = stopTokenOf(f.repositories, f.claimed.id)!;
+    if (hidden) expect(f.repositories.dismissStoppedCard(f.claimed.id, firstStop)).toBe("dismissed");
     expect((await f.retry()).status).toBe(202);
     const claimed = f.repositories.claimNextReviewJob()!;
     expect(claimed.id).toBe(f.claimed.id);
-    expect(f.repositories.dismissStoppedCard(claimed.id, firstStop.stopToken)).toBe("conflict");
+    expect(f.repositories.dismissStoppedCard(claimed.id, firstStop)).toBe("conflict");
     expect(f.repositories.cancelDashboardJob(claimed.id, "cancelled_by_chat").outcome).toBe("cancelled");
-    const secondStop = f.repositories.getOperatorStoppedReview(claimed.id)!;
-    expect(secondStop.stopToken).not.toBe(firstStop.stopToken);
+    const secondStop = stopTokenOf(f.repositories, claimed.id)!;
+    expect(secondStop).not.toBe(firstStop);
     const before = f.database.sqlite.query("SELECT * FROM audit_log").all();
-    expect(f.repositories.dismissStoppedCard(claimed.id, firstStop.stopToken)).toBe("conflict");
-    expect((await f.hide(firstStop.stopToken)).status).toBe(409);
+    expect(f.repositories.dismissStoppedCard(claimed.id, firstStop)).toBe("conflict");
+    expect((await f.hide(firstStop)).status).toBe(409);
     expect(f.database.sqlite.query("SELECT * FROM audit_log").all()).toEqual(before);
     expect(f.repositories.dashboardStatus().cards).toMatchObject([
-      { kind: "INACTIVE", tag: "STOPPED", jobId: claimed.id, stopToken: secondStop.stopToken },
+      { kind: "INACTIVE", tag: "STOPPED", jobId: claimed.id, stopToken: secondStop },
     ]);
-    expect((await f.hide(secondStop.stopToken)).status).toBe(200);
+    expect((await f.hide(secondStop)).status).toBe(200);
     expect(f.repositories.dashboardStatus().cards).toEqual([]);
-    expect(f.repositories.getOperatorStoppedReview(claimed.id)).toBeDefined();
+    expect(stopTokenOf(f.repositories, claimed.id)).toBeDefined();
   } finally {
     f.database.close();
   }
@@ -250,7 +256,7 @@ test("concurrent retry clicks release one stop and admit only one review", async
   try {
     const responses = await Promise.all([f.retry(), f.retry()]);
     expect(responses.map((response) => response.status).sort()).toEqual([202, 409]);
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeUndefined();
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeUndefined();
     expect(f.repositories.queuedReviewDepth()).toBe(1);
     expect(f.repositories.claimNextReviewJob()).not.toBeNull();
     expect(f.repositories.claimNextReviewJob()).toBeNull();
@@ -268,11 +274,11 @@ test.each([
     const start = Date.parse("2026-10-01T00:00:00.000Z");
     setSystemTime(start);
     f = await fixture();
-    const stop = f.repositories.getOperatorStoppedReview(f.claimed.id);
+    const stopToken = stopTokenOf(f.repositories, f.claimed.id);
     f.database.sqlite.query("UPDATE review_jobs SET requested_at = ? WHERE id = ?").run(timestamp, f.claimed.id);
     setSystemTime(start + 1_000);
     await expect(f.api.retryReview!(f.claimed.id)).rejects.toThrow("persisted queue timestamp is invalid");
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toEqual(stop);
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBe(stopToken);
     expect(f.repositories.listActiveReviewJobs("repo")).toEqual([]);
     expect(
       f.database.sqlite.query("SELECT state, requested_at FROM review_jobs WHERE id = ?").get(f.claimed.id),

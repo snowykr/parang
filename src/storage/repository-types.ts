@@ -962,19 +962,6 @@ export interface DashboardStatus {
 }
 
 /**
- * Server-side identity used to authorize an explicit retry of an operator
- * stopped review.  The stop token is an immutable audit event id; it changes
- * whenever a newer stop is recorded, even when the job id is reused.
- */
-export interface OperatorStoppedReview {
-  readonly jobId: string;
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly pullRequestUrl: string;
-  readonly stopToken: string;
-}
-
-/**
  * The one definition of "the operator may retry this review now", from durable
  * state alone. The dashboard card draws its Retry button from it and the retry
  * itself re-evaluates it inside its transaction. `stopToken` is present when

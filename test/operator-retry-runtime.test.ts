@@ -638,14 +638,20 @@ for (const [name, scenario] of Object.entries(retryable))
     );
 
 test(
-  "a retry of a closed pull request is refused and its card offers none",
+  "a retry of a closed pull request is refused and the closed pull request leaves the dashboard",
   async () => {
     const { w, jobId } = await failedRuntime();
     try {
       w.live.state = "CLOSED";
-      await w.controlPass();
-      expect(offersRetry(await w.card())).toBeFalse();
       w.session.mode = "ok";
+      // Before the control plane sees the closure the card still offers Retry; the retry checks GitHub and refuses.
+      expect(offersRetry(await w.card())).toBeTrue();
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 409,
+        body: { error: "blocked_closed" },
+      });
+      await w.controlPass();
+      expect(await w.card()).toBeUndefined();
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
         body: { error: "blocked_closed" },
@@ -968,6 +974,119 @@ for (const history of ["passed-only", "pending-then-passed"] as const)
       },
       T,
     );
+
+test(
+  "a queued retry of a requested pull request is its card, with Stop and Retry",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { timeoutMs: 300 });
+    try {
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+      // The retried attempt exceeds its deadline and waits out its deferral.
+      w.session.mode = "hang";
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, state: "QUEUED", completion_code: "review_session_stale", request_authority: "manual" },
+      ]);
+      const card = await w.card();
+      expect(card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "RATE LIMITED",
+        jobId,
+        cancellation: { kind: "queued" },
+        retryable: true,
+      });
+      expect(offersRetry(card)).toBeTrue();
+
+      // Retry runs it at once.
+      w.session.mode = "ok";
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 202,
+        body: { status: "requeued", jobId },
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "Stop on a queued retry of a requested pull request stops it",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { timeoutMs: 300 });
+    try {
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+      w.session.mode = "hang";
+      expect(await w.work()).toEqual({ ran: true });
+      const cancellation = (await w.card())?.cancellation;
+      expect(cancellation).toMatchObject({ kind: "queued" });
+      expect(
+        await w.http("/dashboard/api/cancel-queued", {
+          jobId,
+          queuedAt: cancellation?.queuedAt,
+          afterAttempt: cancellation?.afterAttempt,
+        }),
+      ).toMatchObject({ status: 200 });
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED" });
+      expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "STOPPED", jobId, retryable: true });
+      elapseDeferral(w);
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const history of ["passed-only", "pending-then-passed"] as const)
+  test(
+    `a cancelled retry stays cancelled with a Retry button and is not run automatically (${history})`,
+    async () => {
+      const { w, jobId } = await failedRuntime(history);
+      try {
+        expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+        w.session.mode = "ok";
+        w.session.hook = () => {
+          w.worker.abortReviewJob?.(jobId, "review claim revoked");
+        };
+        expect(await w.work()).toEqual({ ran: true });
+        const cancelled = {
+          id: jobId,
+          state: "CANCELLED",
+          completion_code: "claim_cancelled",
+          request_authority: "manual",
+        };
+        expect(w.jobs()).toMatchObject([cancelled]);
+        expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "CANCELLED", jobId, retryable: true });
+        const launches = w.counts.launches;
+
+        // The control loop keeps polling the unchanged passed head of the still-open request.
+        for (let pass = 0; pass < 4; pass += 1) {
+          await w.controlPass();
+          expect(await w.work()).toEqual({ ran: false });
+          expect(w.jobs()).toMatchObject([cancelled]);
+        }
+        expect(w.counts.launches).toBe(launches);
+        expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "CANCELLED", jobId, retryable: true });
+
+        expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
 
 test(
   "a reviewer request made after a failed retry is still admitted once",
