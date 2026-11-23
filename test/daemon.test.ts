@@ -5110,6 +5110,215 @@ test("discovery keeps every requested pull request beyond the 25th open", async 
     database.close();
   }
 });
+type ListedRequest = {
+  readonly number: number;
+  readonly head: string;
+  readonly reviewers: readonly string[];
+  readonly draft?: boolean;
+  /** Fails this pull request's `pr view` read, as a GitHub 502 would. */
+  readonly failView?: boolean;
+};
+/**
+ * Runs the production control runtime's request discovery under the daemon
+ * lifecycle. Each reconciliation cadence starts with a "tick" event (from
+ * reconcilePublications), so the GitHub reads of cadence k are segment k.
+ * `listingAt(k)` is the review-requested listing GitHub shows during cadence k.
+ */
+async function runDiscoveryCadences(
+  listingAt: (cadence: number) => readonly ListedRequest[],
+  cadences: number,
+  atCadenceStart?: (
+    cadence: number,
+    control: Awaited<ReturnType<typeof createProductionControlRuntime>>,
+  ) => Promise<unknown>,
+): Promise<{ readonly segments: readonly string[][]; readonly open: readonly { number: number; head: string }[] }> {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const segments: string[][] = [];
+    const current = () => listingAt(Math.max(0, segments.length - 1));
+    const json = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "user-token" },
+      runner: async ({ args }: { readonly args: readonly string[] }) => {
+        const endpoint = args[1] ?? "";
+        if (endpoint === "user") return json({ id: 123, login: "reviewer" });
+        const record = (event: string) => segments.at(-1)?.push(event);
+        if (endpoint.startsWith("repos/acme/widget/pulls?state=open")) {
+          record("list");
+          return json(
+            current().map((listed) => ({
+              number: listed.number,
+              head: { sha: listed.head },
+              base: { sha: baseSha },
+              draft: listed.draft === true,
+              requested_reviewers: listed.reviewers.map((login) => ({ login })),
+            })),
+          );
+        }
+        const number = Number(args[0] === "pr" ? args[2] : endpoint.split("/")[4]);
+        if (endpoint.endsWith("/reviews?per_page=100")) {
+          record(`reviews ${number}`);
+          return json([[]]);
+        }
+        if (endpoint.endsWith("/timeline?per_page=100")) {
+          record(`timeline ${number}`);
+          return json([
+            [
+              {
+                event: "review_requested",
+                requested_reviewer: { login: "reviewer" },
+                created_at: "2026-09-01T00:00:00Z",
+              },
+            ],
+          ]);
+        }
+        if (args[0] === "pr" && endpoint === "view") {
+          record(`view ${number}`);
+          const listed = current().find((candidate) => candidate.number === number);
+          if (listed?.failView) return { exitCode: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" };
+          return json({
+            number,
+            headRefOid: listed?.head ?? headSha,
+            baseRefOid: baseSha,
+            baseRefName: "main",
+            title: "Requested",
+            body: "",
+            author: { login: "contributor" },
+            reviewRequests: (listed?.reviewers ?? []).map((login) => ({ __typename: "User", login })),
+            state: "OPEN",
+            isDraft: listed?.draft === true,
+            mergeable: "MERGEABLE",
+          });
+        }
+        throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      },
+    });
+    const stop = startControlPlaneLifecycle(repositories, {
+      discoverOpenPullRequests: control.discoverOpenPullRequests!,
+      reconcilePublications: async () => {
+        segments.push([]);
+        await atCadenceStart?.(segments.length - 1, control);
+      },
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconciliationIntervalMs: 10,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    // Cadence k is complete once cadence k + 1 has started (reconciliation is single-flight).
+    for (let attempt = 0; attempt < 400 && segments.length <= cadences; attempt += 1) await Bun.sleep(5);
+    await stop();
+    expect(segments.length).toBeGreaterThan(cadences);
+    return {
+      segments: segments.slice(0, cadences),
+      open: repositories
+        .listOpenReviewRequests(repository.id)
+        .map((request) => ({ number: request.pullRequestNumber, head: request.headSha }))
+        .sort((left, right) => left.number - right.number),
+    };
+  } finally {
+    database.close();
+  }
+}
+const fullRead = (number: number) => [`reviews ${number}`, `timeline ${number}`, `view ${number}`];
+test("#29: a fresh review request is stored on the next polling cadence", async () => {
+  const { segments, open } = await runDiscoveryCadences(
+    (cadence) => (cadence === 0 ? [] : [{ number: 7, head: headSha, reviewers: ["reviewer"] }]),
+    2,
+  );
+  expect(segments[0]).toEqual(["list"]);
+  expect(segments[1]?.[0]).toBe("list");
+  expect([...segments[1]!.slice(1)].sort()).toEqual(fullRead(7));
+  expect(open).toEqual([{ number: 7, head: headSha }]);
+});
+test("#29: light passes over an unchanged listing only list, and every 4th cadence re-validates all", async () => {
+  const listed = [
+    { number: 7, head: headSha, reviewers: ["reviewer"] },
+    { number: 8, head: "b".repeat(40), reviewers: ["someone-else"] },
+  ];
+  const { segments, open } = await runDiscoveryCadences(() => listed, 9);
+  const reads = (segment: readonly string[]) => [...segment.slice(1)].sort();
+  for (const cadence of [0, 4, 8]) {
+    expect(segments[cadence]?.[0]).toBe("list");
+    expect(reads(segments[cadence]!)).toEqual([...fullRead(7), ...fullRead(8)].sort());
+  }
+  for (const cadence of [1, 2, 3, 5, 6, 7]) expect(segments[cadence]).toEqual(["list"]);
+  expect(open).toEqual([{ number: 7, head: headSha }]);
+});
+test("#29: a head change or a new viewer assignment on a listed pull request is read on the next cadence", async () => {
+  const movedHead = "c".repeat(40);
+  const { segments, open } = await runDiscoveryCadences(
+    (cadence) => [
+      { number: 7, head: cadence === 0 ? headSha : movedHead, reviewers: ["reviewer"] },
+      { number: 8, head: "b".repeat(40), reviewers: cadence === 0 ? ["someone-else"] : ["someone-else", "reviewer"] },
+      { number: 9, head: "d".repeat(40), reviewers: ["reviewer"] },
+    ],
+    3,
+  );
+  expect(segments[1]?.[0]).toBe("list");
+  expect([...segments[1]!.slice(1)].sort()).toEqual([...fullRead(7), ...fullRead(8)].sort());
+  expect(segments[2]).toEqual(["list"]);
+  expect(open).toEqual([
+    { number: 7, head: movedHead },
+    { number: 8, head: "b".repeat(40) },
+    { number: 9, head: "d".repeat(40) },
+  ]);
+});
+test("#29: a discovery read outside the lifecycle does not hide a fresh request from the next light pass", async () => {
+  const { open } = await runDiscoveryCadences(
+    (cadence) => (cadence === 0 ? [] : [{ number: 7, head: headSha, reviewers: ["reviewer"] }]),
+    2,
+    // A manual intent resolves its head through discovery without applying the result.
+    async (cadence, control) => cadence === 1 && control.discoverOpenPullRequests!(repository),
+  );
+  expect(open).toEqual([{ number: 7, head: headSha }]);
+});
+test("#29: a draft marked ready for review is read on the next cadence", async () => {
+  const { segments, open } = await runDiscoveryCadences(
+    (cadence) => [{ number: 7, head: headSha, reviewers: ["reviewer"], draft: cadence === 0 }],
+    2,
+  );
+  expect(segments[1]?.[0]).toBe("list");
+  expect([...segments[1]!.slice(1)].sort()).toEqual(fullRead(7));
+  expect(open).toEqual([{ number: 7, head: headSha }]);
+});
+test("#29: a failed full pass makes the next cadence a full pass", async () => {
+  const { segments } = await runDiscoveryCadences(
+    (cadence) => [
+      { number: 7, head: headSha, reviewers: ["reviewer"] },
+      { number: 8, head: "b".repeat(40), reviewers: ["reviewer"], failView: cadence === 4 },
+    ],
+    7,
+  );
+  expect(segments[4]).toContain("view 8");
+  expect(segments[5]?.[0]).toBe("list");
+  expect([...segments[5]!.slice(1)].sort()).toEqual([...fullRead(7), ...fullRead(8)].sort());
+  expect(segments[6]).toEqual(["list"]);
+});
+test("#29: a withdrawn review request is cleared on the next cadence", async () => {
+  const { segments, open } = await runDiscoveryCadences(
+    (cadence) =>
+      cadence === 0
+        ? [
+            { number: 7, head: headSha, reviewers: ["reviewer"] },
+            { number: 8, head: "b".repeat(40), reviewers: ["reviewer", "someone-else"] },
+            { number: 9, head: "d".repeat(40), reviewers: ["reviewer"] },
+          ]
+        : [
+            // #7 left the listing; the viewer was withdrawn from #8 while another reviewer remains.
+            { number: 8, head: "b".repeat(40), reviewers: ["someone-else"] },
+            { number: 9, head: "d".repeat(40), reviewers: ["reviewer"] },
+          ],
+    2,
+  );
+  expect(segments[1]?.[0]).toBe("list");
+  expect([...segments[1]!.slice(1)].sort()).toEqual(fullRead(8));
+  expect(open).toEqual([{ number: 9, head: "d".repeat(40) }]);
+});
 test("production refresh persists a closed exact head without querying checks", async () => {
   const database = new ParangDatabase(":memory:");
   try {

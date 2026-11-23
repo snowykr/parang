@@ -1900,6 +1900,11 @@ async function createProductionRoleRuntime(
     };
   };
   if (role === "review-worker") return createWorker();
+  // Per repository: the listing entries validated by the last lifecycle discovery
+  // pass, keyed by pull request number. A light pass re-reads only listed entries
+  // whose head, base, draft state or viewer assignment differs from this memory. Other callers
+  // read everything and leave it alone, since the lifecycle never applies their result.
+  const validatedListings = new Map<string, Map<number, string>>();
   return {
     githubLogin: viewer.login,
     rateLimitGate: startupGate,
@@ -2004,12 +2009,23 @@ async function createProductionRoleRuntime(
         intentProjection: coherent.description.projection,
       };
     },
-    async discoverOpenPullRequests(repository): Promise<readonly CiObservation[]> {
+    async discoverOpenPullRequests(repository, pass): Promise<readonly CiObservation[]> {
       if (repository.provider !== "github" || !gateway.listReviewRequestedPullRequests)
         throw new Error("Authenticated GitHub review-request discovery is unavailable");
       const pullRequests = await gateway.listReviewRequestedPullRequests({
         owner: repository.owner,
         repo: repository.name,
+      });
+      const viewerLogin = viewer.login.toLowerCase();
+      const listingKey = (pr: (typeof pullRequests)[number]): string =>
+        `${pr.headSha.toLowerCase()}:${pr.baseSha.toLowerCase()}:${pr.draft === true}:${
+          pr.requestedReviewers?.some((login) => login.toLowerCase() === viewerLogin) === true
+        }`;
+      const previous = validatedListings.get(repository.id);
+      const toRead = pullRequests.filter((pr) => {
+        if (pass === undefined || pass.full || previous?.get(pr.number) !== listingKey(pr)) return true;
+        pass.unchanged.add(`${pr.number}:${pr.headSha.toLowerCase()}`);
+        return false;
       });
       const requested: {
         readonly pr: (typeof pullRequests)[number];
@@ -2020,7 +2036,7 @@ async function createProductionRoleRuntime(
       const worker = async (): Promise<void> => {
         while (true) {
           const index = next++;
-          const pr = pullRequests[index];
+          const pr = toRead[index];
           if (pr === undefined) return;
           const current = await gateway.getPullRequest({
             owner: repository.owner,
@@ -2048,7 +2064,9 @@ async function createProductionRoleRuntime(
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
       };
-      await Promise.all(Array.from({ length: Math.min(4, pullRequests.length) }, () => worker()));
+      await Promise.all(Array.from({ length: Math.min(4, toRead.length) }, () => worker()));
+      if (pass !== undefined)
+        validatedListings.set(repository.id, new Map(pullRequests.map((pr) => [pr.number, listingKey(pr)])));
       return requested
         .filter(({ requestedAt }) => requestedAt !== undefined)
         .map(({ pr, requestedAt, description }) => ({
