@@ -4,7 +4,6 @@ import { isGitHubPublicationLogin } from "../github-user/types.js";
 import { ControllerWorktreeCustody } from "./controller-worktree-custody.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import {
-  type AcceptedReviewTreePublicationAuthorityV1,
   type ActionReservation,
   assertPublicationPayloadV2,
   type LaneAllocation,
@@ -2067,10 +2066,8 @@ export class Repositories extends RepositoryWork {
       readonly publisherLogin?: string;
       readonly publisherHost: string;
       readonly publisherUserId: string;
-      readonly sourceTreeId?: string;
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
-      readonly sourceAuthority?: AcceptedReviewTreePublicationAuthorityV1;
       readonly nativeAuthority?: {
         readonly jobId: string;
         readonly jobClaimToken: string;
@@ -2112,8 +2109,6 @@ export class Repositories extends RepositoryWork {
         const authority = input.nativeAuthority;
         if (
           input.channel !== "review" ||
-          input.sourceTreeId !== undefined ||
-          input.sourceAuthority !== undefined ||
           !authority.jobId ||
           !authority.jobClaimToken ||
           !/^[0-9a-f]{64}$/.test(authority.sourceSnapshotDigest) ||
@@ -2176,291 +2171,14 @@ export class Repositories extends RepositoryWork {
           acceptedSynthesisDigest: authority.acceptedSynthesisDigest,
         };
       }
-      const reusable = this.database.sqlite
-        .query<
-          {
-            intent_id: string;
-            action_id: string;
-            intent_state: string;
-            action_state: string;
-            body: string;
-            publisher_user_id: string | null;
-            publisher_login: string | null;
-            publisher_host: string | null;
-            pre_post_login: string | null;
-            pre_post_host: string | null;
-          },
-          [string, string, string, string, string, number]
-        >(`SELECT intent.id AS intent_id, action.id AS action_id, intent.state AS intent_state,
-            action.state AS action_state, intent.body, intent.publisher_user_id, intent.publisher_login,
-            intent.publisher_host, pre_post.publisher_login AS pre_post_login,
-            pre_post.publisher_host AS pre_post_host
-          FROM review_publication_intents intent
-          JOIN action_reservations action ON action.publication_intent_id = intent.id
-          JOIN review_independent_publication_provenance_v1 provenance ON provenance.publication_intent_id = intent.id
-          LEFT JOIN publication_pre_post_publishers_v1 pre_post
-            ON pre_post.intent_id = intent.id AND pre_post.action_id = action.id
-          WHERE intent.channel = 'review' AND intent.action_key = ? AND intent.identity_digest = ?
-            AND intent.source_tree_id = ? AND intent.source_snapshot_digest = ?
-            AND intent.accepted_synthesis_digest = ?
-            AND provenance.source_tree_id = intent.source_tree_id
-            AND provenance.source_snapshot_digest = intent.source_snapshot_digest
-            AND provenance.accepted_synthesis_digest = intent.accepted_synthesis_digest
-            AND provenance.publication_identity_digest = intent.identity_digest
-            AND action.identity_digest = intent.identity_digest AND action.action_key = intent.action_key
-            AND action.publication_target IS NULL AND action.publication_protocol IS NULL
-            AND action.post_fenced_at IS NULL
-            AND intent.state IN ('PENDING','DEFERRED','ACTIVE','RELEASED')
-            AND action.state IN ('PENDING','DEFERRED','RESERVED','RELEASED') AND ? = 0`)
-        .get(
-          actionKey,
-          identityDigest,
-          input.sourceTreeId ?? "",
-          input.sourceSnapshotDigest ?? "",
-          input.acceptedSynthesisDigest ?? "",
-          input.nativeAuthority === undefined ? 0 : 1,
-        );
-      const provenance = [input.sourceTreeId, input.sourceSnapshotDigest, input.acceptedSynthesisDigest];
-      const provenanceCount = provenance.filter((value) => value !== undefined).length;
-      if (input.nativeAuthority === undefined && provenanceCount !== 0 && provenanceCount !== provenance.length) {
-        throw new TypeError("publication tree provenance must be all present or all absent");
-      }
       if (
-        (input.channel === "review" && input.nativeAuthority === undefined && provenanceCount !== provenance.length) ||
-        (input.channel === "ci_failure" &&
-          (provenanceCount !== 0 || input.sourceAuthority !== undefined || input.nativeAuthority !== undefined))
+        input.nativeAuthority === undefined &&
+        (input.sourceSnapshotDigest !== undefined || input.acceptedSynthesisDigest !== undefined)
       ) {
+        throw new TypeError("native provenance digests require nativeAuthority");
+      }
+      if (input.channel === "review" && input.nativeAuthority === undefined) {
         throw new TypeError("publication channel requires exact native provenance or no native provenance");
-      }
-      if (provenanceCount === provenance.length) {
-        const sourceTreeId = input.sourceTreeId as string;
-        const sourceSnapshotDigest = input.sourceSnapshotDigest as string;
-        const acceptedSynthesisDigest = input.acceptedSynthesisDigest as string;
-        if (!/^[0-9a-f]{64}$/.test(sourceSnapshotDigest) || !/^[0-9a-f]{64}$/.test(acceptedSynthesisDigest)) {
-          throw new TypeError("publication tree provenance digests must be lowercase SHA-256 digests");
-        }
-        if (
-          input.sourceAuthority === undefined ||
-          input.sourceAuthority.treeId !== sourceTreeId ||
-          input.sourceAuthority.acceptedSynthesisDigest !== acceptedSynthesisDigest
-        ) {
-          throw new Error("native publication requires exact accepted adjudication authority");
-        }
-        const independent = this.database.sqlite
-          .query<{ state: string }, [string]>("SELECT state FROM review_independent_trees_v1 WHERE tree_id = ?")
-          .get(sourceTreeId);
-        if (independent?.state === "PUBLICATION_READY") {
-          const tree = this.database.sqlite
-            .query<
-              { authority_digest: string; snapshot_digest: string; publication_intent_id: string | null },
-              [string]
-            >("SELECT authority_digest, snapshot_digest, publication_intent_id FROM review_agent_trees_v2 WHERE id = ?")
-            .get(sourceTreeId);
-          if (tree === null || tree === undefined) throw new Error("independent publication tree is unavailable");
-          const existingBinding = this.database.sqlite
-            .query<{ id: string }, [string, string]>(
-              "SELECT id FROM review_tree_publication_intents_v2 WHERE tree_id = ? AND action_key = ?",
-            )
-            .get(sourceTreeId, actionKey);
-          const publicationId = existingBinding?.id ?? randomUUID();
-          const descriptionIdentityJson = canonicalizeJson({
-            observedDescriptionDigest: input.observedDescriptionDigest,
-            projectionDigest: input.projectionDigest,
-            descriptionSnapshotKey: input.descriptionSnapshotKey,
-          });
-          if (existingBinding === null || existingBinding === undefined)
-            this.database.sqlite
-              .query(`INSERT INTO review_tree_publication_intents_v2
-                (id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch, request_epoch, ci_fingerprint, description_identity_json, action_key, state, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
-              .run(
-                publicationId,
-                sourceTreeId,
-                tree.authority_digest,
-                tree.snapshot_digest,
-                acceptedSynthesisDigest,
-                input.evidenceEpoch,
-                input.requestEpoch ?? null,
-                input.ciFingerprint ?? null,
-                descriptionIdentityJson,
-                actionKey,
-                now(),
-                now(),
-              );
-        }
-        const source = this.database.sqlite
-          .query<
-            {
-              tree_id: string;
-              repository_id: string;
-              pull_request_number: number;
-              head_sha: string;
-              base_sha: string;
-              review_config_id: string;
-              policy_digest: string | null;
-              tree_authority_digest: string;
-              tree_snapshot_digest: string;
-              tree_accepted_synthesis_digest: string | null;
-              tree_publication_intent_id: string | null;
-              tree_state: string;
-              binding_id: string;
-              binding_authority_digest: string;
-              binding_snapshot_digest: string;
-              binding_accepted_synthesis_digest: string;
-              binding_evidence_epoch: string;
-              binding_request_epoch: string | null;
-              binding_ci_fingerprint: string | null;
-              binding_description_identity_json: string | null;
-              binding_state: string;
-            },
-            [string, string]
-          >(`SELECT trees.id AS tree_id, trees.repository_id, trees.pull_request_number,
-          trees.head_sha, trees.base_sha, trees.review_config_id, trees.policy_digest,
-          trees.authority_digest AS tree_authority_digest, trees.snapshot_digest AS tree_snapshot_digest,
-          trees.accepted_synthesis_digest AS tree_accepted_synthesis_digest,
-          trees.publication_intent_id AS tree_publication_intent_id, trees.state AS tree_state,
-          bindings.id AS binding_id, bindings.authority_digest AS binding_authority_digest,
-          bindings.snapshot_digest AS binding_snapshot_digest,
-          bindings.accepted_synthesis_digest AS binding_accepted_synthesis_digest,
-          bindings.evidence_epoch AS binding_evidence_epoch, bindings.request_epoch AS binding_request_epoch,
-          bindings.ci_fingerprint AS binding_ci_fingerprint,
-          bindings.description_identity_json AS binding_description_identity_json,
-          bindings.state AS binding_state
-        FROM review_agent_trees_v2 AS trees
-        JOIN review_tree_publication_intents_v2 AS bindings ON bindings.tree_id = trees.id
-        WHERE trees.id = ? AND bindings.action_key = ?`)
-          .get(sourceTreeId, actionKey);
-        const descriptionIdentityJson = canonicalizeJson({
-          observedDescriptionDigest: input.observedDescriptionDigest,
-          projectionDigest: input.projectionDigest,
-          descriptionSnapshotKey: input.descriptionSnapshotKey,
-        });
-        const bindingIsCurrent =
-          source !== null &&
-          source !== undefined &&
-          source.binding_evidence_epoch === input.evidenceEpoch &&
-          source.binding_request_epoch === (input.requestEpoch ?? null) &&
-          source.binding_ci_fingerprint === (input.ciFingerprint ?? null) &&
-          source.binding_description_identity_json === descriptionIdentityJson;
-        const fresh =
-          ((independent !== null && independent !== undefined && source?.tree_state === "ADMITTED") ||
-            source?.tree_state === "FINALIZING") &&
-          source?.binding_state === "PENDING" &&
-          bindingIsCurrent;
-        // A FINALIZING tree has already sealed accepted synthesis and its
-        // original publication binding. A materially new request/evidence
-        // epoch may reuse that immutable semantic authority without rewriting
-        // the historical binding's validation metadata.
-        const immutableReuse =
-          (source?.tree_state === "COMPLETED" && source.binding_state === "COMPLETED") ||
-          (source?.tree_state === "FINALIZING" && source.binding_state === "PENDING" && !bindingIsCurrent);
-        if (
-          source === null ||
-          source === undefined ||
-          (!fresh && !immutableReuse) ||
-          source.repository_id !== input.repositoryId ||
-          source.pull_request_number !== input.pullRequestNumber ||
-          source.head_sha !== input.headSha ||
-          source.base_sha !== input.baseSha ||
-          source.review_config_id !== input.reviewConfigId ||
-          source.policy_digest !== input.policyDigest ||
-          source.tree_authority_digest !== source.binding_authority_digest ||
-          source.tree_snapshot_digest !== sourceSnapshotDigest ||
-          source.binding_snapshot_digest !== sourceSnapshotDigest ||
-          ((independent === null || independent === undefined) &&
-            source.tree_accepted_synthesis_digest !== acceptedSynthesisDigest) ||
-          source.binding_accepted_synthesis_digest !== acceptedSynthesisDigest ||
-          ((independent === null || independent === undefined) &&
-            source.tree_publication_intent_id !== source.binding_id)
-        ) {
-          throw new Error("publication tree provenance does not match its native binding");
-        }
-        const publicationVerdict =
-          independent === null || independent === undefined
-            ? this.readAcceptedReviewTreePublicationAuthorityV1(sourceTreeId).verdict
-            : input.sourceAuthority.verdict;
-        if (input.channel !== "review" || input.verdict !== publicationVerdict) {
-          throw new Error("native review tree provenance requires its accepted review verdict");
-        }
-      }
-      if (reusable !== null && reusable !== undefined) {
-        const intentReleased = reusable.intent_state === "RELEASED";
-        const actionReleased = reusable.action_state === "RELEASED";
-        if (intentReleased !== actionReleased) throw new PublicationIdentityConflictError();
-        if (intentReleased) {
-          const timestamp = now();
-          const intentRearmed = this.database.sqlite
-            .query(
-              "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
-            )
-            .run(timestamp, reusable.intent_id);
-          const actionRearmed = this.database.sqlite
-            .query(
-              "UPDATE action_reservations SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED' AND publication_target IS NULL AND post_fenced_at IS NULL",
-            )
-            .run(timestamp, reusable.action_id);
-          if (intentRearmed.changes !== 1 || actionRearmed.changes !== 1) throw new PublicationIdentityConflictError();
-        }
-        const intentLoginExists = reusable.publisher_login !== null;
-        const intentHostExists = reusable.publisher_host !== null;
-        if (intentLoginExists !== intentHostExists) throw new PublicationIdentityConflictError();
-        const missingHistoricalPublisher =
-          !intentLoginExists &&
-          !intentHostExists &&
-          reusable.pre_post_login === null &&
-          reusable.pre_post_host === null;
-        if (reusable.publisher_user_id === null && missingHistoricalPublisher) {
-          const canonicalLogin = input.publisherLogin?.toLowerCase();
-          if (!canonicalLogin || !isGitHubPublicationLogin(canonicalLogin))
-            throw new PublicationIdentityConflictError();
-          this.database.sqlite
-            .query(`INSERT INTO publication_pre_post_publishers_v1
-            (receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest,
-              marker, publisher_login, publisher_host, reason, evidence, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'runtime_pre_post_binding',
-              'authenticated_publisher_exact_unfenced_intent', ?)`)
-            .run(
-              randomUUID(),
-              reusable.intent_id,
-              reusable.action_id,
-              input.repositoryId,
-              identityDigest,
-              actionKey,
-              publicationBodyDigestV2(reusable.body),
-              marker,
-              canonicalLogin,
-              input.publisherHost,
-              now(),
-            );
-        } else {
-          if (reusable.pre_post_host !== null && reusable.pre_post_host !== input.publisherHost)
-            throw new PublicationIdentityConflictError();
-          const hostMatches = intentHostExists
-            ? reusable.publisher_host === input.publisherHost
-            : reusable.pre_post_host === input.publisherHost;
-          if (!hostMatches) throw new PublicationIdentityConflictError();
-        }
-        if (reusable.publisher_user_id === null) {
-          if (!missingHistoricalPublisher) {
-            const loginMatches = intentLoginExists
-              ? reusable.publisher_login === (input.publisherLogin ?? null)
-              : reusable.pre_post_login === input.publisherLogin?.toLowerCase();
-            if (
-              !loginMatches ||
-              (reusable.pre_post_login !== null && reusable.pre_post_login !== input.publisherLogin?.toLowerCase())
-            )
-              throw new PublicationIdentityConflictError();
-          }
-          const sealed = this.database.sqlite
-            .query(
-              "UPDATE review_publication_intents SET publisher_user_id = ? WHERE id = ? AND publisher_user_id IS NULL",
-            )
-            .run(input.publisherUserId, reusable.intent_id);
-          if (sealed.changes !== 1) throw new PublicationIdentityConflictError();
-        } else if (reusable.publisher_user_id !== input.publisherUserId) {
-          throw new PublicationIdentityConflictError();
-        }
-        return { intentId: reusable.intent_id, actionId: reusable.action_id, identityDigest, body: reusable.body };
       }
       const existing = this.database.sqlite
         .query<
@@ -2498,7 +2216,7 @@ export class Repositories extends RepositoryWork {
           existing.projection_digest !== input.projectionDigest ||
           existing.description_snapshot_key !== input.descriptionSnapshotKey ||
           existing.body_digest !== bodyDigest ||
-          existing.source_tree_id !== (input.sourceTreeId ?? null) ||
+          existing.source_tree_id !== null ||
           existing.source_snapshot_digest !== (input.sourceSnapshotDigest ?? null) ||
           existing.accepted_synthesis_digest !== (input.acceptedSynthesisDigest ?? null))
       )
@@ -2586,7 +2304,7 @@ export class Repositories extends RepositoryWork {
             row?.action_state === "RELEASED" &&
             row?.released_at !== null &&
             row?.action_released_at !== null &&
-            (input.sourceTreeId !== undefined || input.nativeAuthority !== undefined));
+            input.nativeAuthority !== undefined);
         if (
           !row ||
           !publisherIdentityMatches ||
@@ -2678,7 +2396,7 @@ export class Repositories extends RepositoryWork {
             marker,
             input.body,
             bodyDigest,
-            input.sourceTreeId ?? null,
+            null,
             input.sourceSnapshotDigest ?? null,
             input.acceptedSynthesisDigest ?? null,
             now(),
@@ -2763,18 +2481,8 @@ export class Repositories extends RepositoryWork {
         action?.state === "RELEASED" &&
         action.publication_target === null &&
         action.post_fenced_at === null &&
-        (input.sourceTreeId !== undefined || input.nativeAuthority !== undefined)
+        input.nativeAuthority !== undefined
       ) {
-        const exactBinding =
-          input.nativeAuthority !== undefined
-            ? { id: intentId }
-            : this.database.sqlite
-                .query<{ id: string }, [string, string, string]>(`SELECT binding.id FROM review_agent_trees_v2 tree
-          JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id AND binding.tree_id = tree.id
-          WHERE tree.id = ? AND tree.state = 'FINALIZING' AND binding.state = 'PENDING' AND binding.action_key = ?
-            AND binding.evidence_epoch = ?`)
-                .get(input.sourceTreeId!, actionKey, input.evidenceEpoch);
-        if (exactBinding == null) throw new PublicationIdentityConflictError();
         const timestamp = now();
         const rearmedAction = this.database.sqlite
           .query(
@@ -2798,224 +2506,21 @@ export class Repositories extends RepositoryWork {
         if (rearmed?.state !== "PENDING" || rearmed.action_state !== "PENDING")
           throw new PublicationIdentityConflictError();
       }
-      if (input.sourceAuthority !== undefined) {
-        this.insertReviewPublicationSourceProvenanceV1({
-          schema: "parang.review-publication-source-provenance.v1",
-          publicationIntentId: intentId,
-          publicationIdentityDigest: identityDigest,
-          sourceTreeId: input.sourceTreeId!,
-          sourceSnapshotDigest: input.sourceSnapshotDigest!,
-          engineBindingDigest: input.sourceAuthority.engineBindingDigest,
-          rawEvidenceDigest: input.sourceAuthority.rawEvidenceDigest,
-          receiptLedgerDigest: input.sourceAuthority.receiptLedgerDigest,
-          validatedFindingsDigest: input.sourceAuthority.validatedFindingsDigest,
-          acceptedAdjudicationDigest: input.sourceAuthority.acceptedAdjudicationDigest,
-          finalEvidenceDigest: input.sourceAuthority.finalEvidenceDigest,
-          acceptedSynthesisDigest: input.sourceAuthority.acceptedSynthesisDigest,
-        });
-        const tree = this.database.sqlite
-          .query<
-            {
-              state: string;
-              authority_digest: string;
-              snapshot_digest: string;
-              accepted_synthesis_digest: string | null;
-              publication_intent_id: string | null;
-              binding_evidence_epoch: string | null;
-              binding_request_epoch: string | null;
-              binding_ci_fingerprint: string | null;
-              binding_description_identity_json: string | null;
-              binding_action_key: string | null;
-              binding_state: string | null;
-            },
-            [string]
-          >(
-            `SELECT tree.state, tree.authority_digest, tree.snapshot_digest, tree.accepted_synthesis_digest, tree.publication_intent_id,
-            binding.evidence_epoch AS binding_evidence_epoch, binding.request_epoch AS binding_request_epoch,
-            binding.ci_fingerprint AS binding_ci_fingerprint, binding.description_identity_json AS binding_description_identity_json,
-            binding.action_key AS binding_action_key, binding.state AS binding_state
-          FROM review_agent_trees_v2 tree LEFT JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id
-          WHERE tree.id = ?`,
-          )
-          .get(input.sourceTreeId!);
-        const descriptionIdentityJson = canonicalizeJson({
-          observedDescriptionDigest: input.observedDescriptionDigest,
-          projectionDigest: input.projectionDigest,
-          descriptionSnapshotKey: input.descriptionSnapshotKey,
-        });
-        const bindingIsCurrent =
-          tree?.binding_evidence_epoch === input.evidenceEpoch &&
-          tree.binding_request_epoch === (input.requestEpoch ?? null) &&
-          tree.binding_ci_fingerprint === (input.ciFingerprint ?? null) &&
-          tree.binding_description_identity_json === descriptionIdentityJson &&
-          tree.binding_action_key === actionKey;
-        if (
-          (tree?.state === "FINALIZING" || tree?.state === "COMPLETED") &&
-          tree.accepted_synthesis_digest === input.acceptedSynthesisDigest &&
-          !bindingIsCurrent
-        ) {
-          if (
-            tree.binding_state === "PENDING" &&
-            tree.binding_action_key !== null &&
-            !tree.binding_action_key.startsWith("tree-seal:v2:")
-          ) {
-            const unfenced = this.database.sqlite
-              .query<
-                { binding_id: string; publication_id: string; action_id: string },
-                [string, string]
-              >(`SELECT binding.id AS binding_id, publication.id AS publication_id, action.id AS action_id
-              FROM review_tree_publication_intents_v2 binding
-              JOIN review_publication_intents publication ON publication.source_tree_id = binding.tree_id AND publication.action_key = binding.action_key
-              JOIN action_reservations action ON action.publication_intent_id = publication.id
-              WHERE binding.id = ? AND binding.tree_id = ? AND binding.state = 'PENDING'
-                AND publication.state IN ('PENDING','DEFERRED')
-                AND action.state IN ('PENDING','DEFERRED') AND action.publication_target IS NULL
-                AND action.post_fenced_at IS NULL AND action.confirmed_at IS NULL AND action.absent_at IS NULL`)
-              .get(tree.publication_intent_id!, input.sourceTreeId!);
-            if (unfenced == null) throw new PublicationIdentityConflictError();
-            const timestamp = now();
-            const releasedBinding = this.database.sqlite
-              .query(
-                "UPDATE review_tree_publication_intents_v2 SET state = 'RELEASED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING'",
-              )
-              .run(timestamp, unfenced.binding_id, input.sourceTreeId!);
-            const releasedAction = this.database.sqlite
-              .query(
-                "UPDATE action_reservations SET state = 'RELEASED', released_at = ?, updated_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('PENDING','DEFERRED') AND publication_target IS NULL AND post_fenced_at IS NULL",
-              )
-              .run(timestamp, timestamp, unfenced.action_id);
-            const releasedPublication = this.database.sqlite
-              .query(
-                "UPDATE review_publication_intents SET state = 'RELEASED', released_at = ?, updated_at = ? WHERE id = ? AND state IN ('PENDING','DEFERRED')",
-              )
-              .run(timestamp, timestamp, unfenced.publication_id);
-            if (releasedBinding.changes !== 1 || releasedAction.changes !== 1 || releasedPublication.changes !== 1)
-              throw new Error("unfenced publication binding recovery CAS failed");
-          }
-          const unresolvedBinding =
-            tree.binding_action_key === null
-              ? undefined
-              : this.database.sqlite
-                  .query<{ id: string }, [string, string]>(`SELECT action.id FROM action_reservations action
-            JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
-            WHERE publication.source_tree_id = ? AND publication.action_key = ?
-              AND action.state NOT IN ('RELEASED','ABSENT') LIMIT 1`)
-                  .get(input.sourceTreeId!, tree.binding_action_key);
-          if (unresolvedBinding != null) throw new PublicationIdentityConflictError();
-          const bindingId = `reuse:${intentId}`;
-          this.database.sqlite
-            .query(`INSERT INTO review_tree_publication_intents_v2
-            (id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch, request_epoch, ci_fingerprint, description_identity_json, action_key, state, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
-            ON CONFLICT(id) DO NOTHING`)
-            .run(
-              bindingId,
-              input.sourceTreeId!,
-              tree.authority_digest,
-              tree.snapshot_digest,
-              input.acceptedSynthesisDigest!,
-              input.evidenceEpoch,
-              input.requestEpoch ?? null,
-              input.ciFingerprint ?? null,
-              descriptionIdentityJson,
-              actionKey,
-              now(),
-              now(),
-            );
-          const rebound = this.database.sqlite
-            .query(
-              "UPDATE review_agent_trees_v2 SET publication_intent_id = ?, updated_at = ? WHERE id = ? AND state IN ('FINALIZING','COMPLETED') AND publication_intent_id IS ?",
-            )
-            .run(bindingId, now(), input.sourceTreeId!, tree.publication_intent_id);
-          if (
-            rebound.changes !== 1 &&
-            this.database.sqlite
-              .query<{ publication_intent_id: string | null }, [string]>(
-                "SELECT publication_intent_id FROM review_agent_trees_v2 WHERE id = ?",
-              )
-              .get(input.sourceTreeId!)?.publication_intent_id !== bindingId
-          ) {
-            throw new Error("review tree publication reuse binding CAS failed");
-          }
-        }
-      }
       return { intentId, actionId, identityDigest };
     });
   }
 
   private publicationSourceProvenanceCurrentV1(intentId: string): boolean {
-    const independent = this.database.sqlite
-      .query<{ current: number }, [string]>(`SELECT CASE WHEN
-        provenance.publication_identity_digest = intent.identity_digest
-        AND provenance.source_tree_id = intent.source_tree_id
-        AND provenance.source_snapshot_digest = intent.source_snapshot_digest
-        AND provenance.accepted_synthesis_digest = intent.accepted_synthesis_digest
-        AND provenance.engine_binding_digest = tree.engine_digest
-        AND provenance.raw_evidence_digest = json_extract(artifact.canonical_json, '$.rawEvidenceDigest')
-        AND provenance.receipt_ledger_digest = json_extract(artifact.canonical_json, '$.receiptLedgerDigest')
-        AND provenance.validated_findings_digest = json_extract(artifact.canonical_json, '$.laneSetDigest')
-        AND provenance.accepted_adjudication_digest = json_extract(artifact.canonical_json, '$.summaryDigest')
-        AND provenance.final_evidence_digest = json_extract(artifact.canonical_json, '$.finalEvidenceDigest')
-        AND artifact.artifact_digest = provenance.accepted_synthesis_digest
-        AND binding.evidence_epoch = intent.evidence_epoch
-        AND binding.request_epoch IS intent.request_epoch
-        AND binding.ci_fingerprint IS intent.ci_fingerprint
-        AND binding.action_key = intent.action_key
-        AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = intent.observed_description_digest
-        AND json_extract(binding.description_identity_json, '$.projectionDigest') = intent.projection_digest
-        AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = intent.description_snapshot_key
-        AND independent_tree.state IN ('PUBLICATION_READY','PUBLISHED') AND binding.state IN ('PENDING','COMPLETED')
-        THEN 1 ELSE 0 END AS current
-        FROM review_publication_intents intent
-        JOIN review_independent_publication_provenance_v1 provenance ON provenance.publication_intent_id = intent.id
-        JOIN review_independent_trees_v1 independent_tree ON independent_tree.tree_id = provenance.source_tree_id
-        JOIN review_agent_trees_v2 tree ON tree.id = independent_tree.tree_id
-        JOIN review_wrapup_artifacts_v1 artifact ON artifact.tree_id = tree.id AND artifact.phase = 'NORMALIZE'
-        JOIN review_tree_publication_intents_v2 binding ON binding.tree_id = tree.id AND binding.action_key = intent.action_key
-        WHERE intent.id = ?`)
-      .get(intentId);
-    if (independent?.current === 1) return true;
     const row = this.database.sqlite
       .query<{ current: number }, [string]>(`SELECT CASE
-      WHEN intent.source_tree_id IS NULL THEN CASE WHEN provenance.publication_intent_id IS NULL AND (
+      WHEN intent.source_tree_id IS NULL AND provenance.publication_intent_id IS NULL AND (
         (intent.channel = 'ci_failure' AND intent.source_snapshot_digest IS NULL AND intent.accepted_synthesis_digest IS NULL)
         OR (intent.channel = 'review'
           AND length(intent.source_snapshot_digest) = 64 AND intent.source_snapshot_digest NOT GLOB '*[^0-9a-f]*'
           AND length(intent.accepted_synthesis_digest) = 64 AND intent.accepted_synthesis_digest NOT GLOB '*[^0-9a-f]*')
-      ) THEN 1 ELSE 0 END
-      WHEN provenance.publication_intent_id IS NOT NULL
-        AND provenance.publication_identity_digest = intent.identity_digest
-        AND provenance.source_tree_id = intent.source_tree_id
-        AND provenance.source_snapshot_digest = intent.source_snapshot_digest
-        AND provenance.accepted_synthesis_digest = intent.accepted_synthesis_digest
-        AND provenance.engine_binding_digest = state.engine_binding_digest
-        AND provenance.raw_evidence_digest = state.raw_evidence_digest
-        AND provenance.receipt_ledger_digest = state.receipt_ledger_digest
-        AND provenance.validated_findings_digest = state.validated_findings_digest
-        AND provenance.accepted_adjudication_digest = final.accepted_adjudication_digest
-        AND provenance.final_evidence_digest = final.final_evidence_digest
-        AND synthesis.state = 'ACCEPTED' AND synthesis.accepted_digest = provenance.accepted_synthesis_digest
-        AND tree.id = provenance.source_tree_id
-        AND tree.publication_intent_id = binding.id
-        AND tree.authority_digest = binding.authority_digest
-        AND tree.snapshot_digest = binding.snapshot_digest
-        AND tree.accepted_synthesis_digest = binding.accepted_synthesis_digest
-        AND binding.evidence_epoch = intent.evidence_epoch
-        AND binding.request_epoch IS intent.request_epoch
-        AND binding.ci_fingerprint IS intent.ci_fingerprint
-        AND binding.action_key = intent.action_key
-        AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = intent.observed_description_digest
-        AND json_extract(binding.description_identity_json, '$.projectionDigest') = intent.projection_digest
-        AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = intent.description_snapshot_key
-        AND tree.state IN ('FINALIZING','COMPLETED') AND binding.state IN ('PENDING','COMPLETED')
-      THEN 1 ELSE 0 END AS current
+      ) THEN 1 ELSE 0 END AS current
       FROM review_publication_intents AS intent
       LEFT JOIN review_publication_source_provenance_v1 AS provenance ON provenance.publication_intent_id = intent.id
-      LEFT JOIN review_tree_adjudication_states_v1 AS state ON state.tree_id = intent.source_tree_id
-      LEFT JOIN review_adjudication_final_v1 AS final ON final.tree_id = intent.source_tree_id
-      LEFT JOIN review_synthesis_attempts_v2 AS synthesis ON synthesis.tree_id = intent.source_tree_id AND synthesis.state = 'ACCEPTED'
-      LEFT JOIN review_agent_trees_v2 AS tree ON tree.id = intent.source_tree_id
-      LEFT JOIN review_tree_publication_intents_v2 AS binding ON binding.tree_id = tree.id AND binding.id = tree.publication_intent_id
       WHERE intent.id = ?`)
       .get(intentId);
     return row?.current === 1;
@@ -3031,13 +2536,11 @@ export class Repositories extends RepositoryWork {
       if (!this.publicationSourceProvenanceCurrentV1(intentId)) return null;
       if (owner !== undefined && (!owner.jobId || !owner.jobEpoch || !owner.jobClaimToken)) return null;
       const source = this.database.sqlite
-        .query<{ channel: string; source_tree_id: string | null }, [string]>(
-          "SELECT channel, source_tree_id FROM review_publication_intents WHERE id = ?",
-        )
+        .query<{ channel: string }, [string]>("SELECT channel FROM review_publication_intents WHERE id = ?")
         .get(intentId);
       if (source?.channel === "review" && owner === undefined) return null;
       const timestamp = now();
-      if (source?.channel === "review" && source.source_tree_id === null && owner !== undefined) {
+      if (source?.channel === "review" && owner !== undefined) {
         this.database.sqlite
           .query(`UPDATE action_reservations SET owner_claim_token = ?
             WHERE id = ? AND publication_intent_id = ? AND state IN ('PENDING','DEFERRED','RELEASED')
@@ -3070,7 +2573,7 @@ export class Repositories extends RepositoryWork {
             WHERE intents.id = ? AND intents.state IN ('PENDING','DEFERRED')
               AND (repositories.review_config_id IS NULL OR intents.review_config_id = repositories.review_config_id)
               AND (repositories.policy_digest IS NULL OR intents.policy_digest = repositories.policy_digest)
-              AND (intents.channel <> 'review' OR intents.source_tree_id IS NOT NULL OR (
+              AND (intents.channel <> 'review' OR (
                 action_reservations.owner_job_id = ? AND action_reservations.owner_job_epoch = ?
                 AND action_reservations.owner_claim_token = ?)))
           AND (? IS NULL OR EXISTS (
@@ -3079,7 +2582,7 @@ export class Repositories extends RepositoryWork {
               AND jobs.repository_id = intents.repository_id AND jobs.pull_request_number = intents.pull_request_number
               AND jobs.head_sha = intents.head_sha AND jobs.base_sha = intents.base_sha
               AND jobs.review_config_id = intents.review_config_id AND jobs.policy_digest = intents.policy_digest
-              AND (intents.channel <> 'review' OR intents.source_tree_id IS NOT NULL OR (
+              AND (intents.channel <> 'review' OR (
                 jobs.request_epoch IS intents.request_epoch AND jobs.ci_fingerprint IS intents.ci_fingerprint
                 AND jobs.observed_description_digest = intents.observed_description_digest
                 AND jobs.projection_digest = intents.projection_digest))
@@ -3249,7 +2752,7 @@ export class Repositories extends RepositoryWork {
                   AND jobs.repository_id = intents.repository_id AND jobs.pull_request_number = intents.pull_request_number
                   AND jobs.head_sha = intents.head_sha AND jobs.base_sha = intents.base_sha
                   AND jobs.review_config_id = intents.review_config_id AND jobs.policy_digest = intents.policy_digest
-                  AND (intents.channel <> 'review' OR intents.source_tree_id IS NOT NULL OR (
+                  AND (intents.channel <> 'review' OR (
                     jobs.request_epoch IS intents.request_epoch AND jobs.ci_fingerprint IS intents.ci_fingerprint))
                   AND jobs.observed_description_digest = intents.observed_description_digest
                   AND jobs.projection_digest = intents.projection_digest
@@ -3439,11 +2942,10 @@ export class Repositories extends RepositoryWork {
             request_epoch: string | null;
             repository_id: string;
             pull_request_number: number;
-            source_tree_id: string | null;
             channel: string;
           },
           [string, string]
-        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.head_sha, publication.request_epoch, publication.repository_id, publication.pull_request_number, publication.source_tree_id, publication.channel
+        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.head_sha, publication.request_epoch, publication.repository_id, publication.pull_request_number, publication.channel
         FROM action_reservations action JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
         WHERE action.id = ? AND publication.id = ? AND action.state = 'CONFIRMED' AND publication.state = 'CONFIRMED'
           AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key`)
@@ -3461,23 +2963,11 @@ export class Repositories extends RepositoryWork {
           `UPDATE action_reservations SET detail_json = ${actionDetailRetainingProjectedRequestEpochAtFenceSql} WHERE id = ?`,
         )
         .run(confirmedDetail, input.actionId);
-      if (proof.source_tree_id !== null) {
-        const tree = this.readReviewAgentTreeV2(proof.source_tree_id);
-        const independentBinding = this.database.sqlite
-          .query<{ id: string }, [string, string]>(`SELECT binding.id FROM review_tree_publication_intents_v2 binding
-            JOIN review_publication_intents publication ON publication.action_key = binding.action_key
-            WHERE binding.tree_id = ? AND publication.id = ?`)
-          .get(proof.source_tree_id, input.intentId)?.id;
-        const bindingId = tree?.publicationIntentId ?? independentBinding;
-        if (!tree || bindingId === undefined || !this.completeReviewAgentTreeV2(tree.id, bindingId))
-          throw new Error("confirmed publication did not complete its exact native binding");
-      }
       if (proof.owner_job_id === null || proof.owner_job_epoch === null || proof.owner_claim_token === null) {
         if (
           proof.owner_job_id !== null ||
           proof.owner_job_epoch !== null ||
           proof.owner_claim_token !== null ||
-          proof.source_tree_id !== null ||
           proof.channel === "review"
         )
           throw new Error("confirmed publication has a partial owner tuple");
@@ -3973,7 +3463,7 @@ export class Repositories extends RepositoryWork {
             OR x.publisher_login IS NOT COALESCE(i.publisher_login, b.publisher_login)))
         THEN i.publisher_user_id ELSE v.publisher_user_id END AS publisher_user_id,
       COALESCE(v.request_receipt_id, p.request_receipt_id) AS publisher_attestation_receipt_id,
-      i.source_tree_id, i.source_snapshot_digest, i.accepted_synthesis_digest
+      i.source_snapshot_digest, i.accepted_synthesis_digest
       FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id AND i.identity_digest = a.identity_digest AND i.action_key = a.action_key
       LEFT JOIN legacy_publication_publishers_v2 v ON i.publisher_user_id IS NULL
         AND v.intent_id = i.id AND v.action_id = a.id AND v.repository_id = i.repository_id
@@ -4075,7 +3565,6 @@ export class Repositories extends RepositoryWork {
               ...(row.ci_fingerprint === null ? {} : { ciFingerprint: row.ci_fingerprint }),
               ...(row.owner_job_id === null ? {} : { ownerJobId: row.owner_job_id }),
               ...(row.owner_job_epoch === null ? {} : { ownerJobEpoch: row.owner_job_epoch }),
-              ...(row.source_tree_id === null ? {} : { sourceTreeId: row.source_tree_id }),
               ...(row.source_snapshot_digest === null ? {} : { sourceSnapshotDigest: row.source_snapshot_digest }),
               ...(row.accepted_synthesis_digest === null
                 ? {}
@@ -4171,11 +3660,6 @@ export class Repositories extends RepositoryWork {
               owner_job_id: string | null;
               owner_job_epoch: string | null;
               owner_claim_token: string | null;
-              source_tree_id: string | null;
-              accepted_synthesis_digest: string | null;
-              tree_intent_id: string | null;
-              tree_state: string | null;
-              independent_state: string | null;
               channel: string;
               head_sha: string;
               request_epoch: string | null;
@@ -4185,21 +3669,9 @@ export class Repositories extends RepositoryWork {
             },
             [string, string, string, string]
           >(
-            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.source_tree_id, intents.accepted_synthesis_digest, intents.channel, intents.head_sha, intents.request_epoch, intents.verdict, intents.repository_id, intents.pull_request_number, tree_intents.id AS tree_intent_id, trees.state AS tree_state, independent.state AS independent_state
+            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.channel, intents.head_sha, intents.request_epoch, intents.verdict, intents.repository_id, intents.pull_request_number
             FROM action_reservations AS actions
             JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
-            LEFT JOIN review_agent_trees_v2 AS trees ON trees.id = intents.source_tree_id
-            LEFT JOIN review_independent_trees_v1 AS independent ON independent.tree_id = trees.id
-            LEFT JOIN review_tree_publication_intents_v2 AS tree_intents ON tree_intents.tree_id = trees.id AND tree_intents.authority_digest = trees.authority_digest
-              AND tree_intents.snapshot_digest = intents.source_snapshot_digest
-              AND tree_intents.accepted_synthesis_digest = intents.accepted_synthesis_digest
-              AND tree_intents.evidence_epoch = intents.evidence_epoch
-              AND tree_intents.request_epoch IS intents.request_epoch
-              AND tree_intents.ci_fingerprint IS intents.ci_fingerprint
-              AND json_extract(tree_intents.description_identity_json, '$.observedDescriptionDigest') = intents.observed_description_digest
-              AND json_extract(tree_intents.description_identity_json, '$.projectionDigest') = intents.projection_digest
-              AND json_extract(tree_intents.description_identity_json, '$.descriptionSnapshotKey') = intents.description_snapshot_key
-              AND tree_intents.action_key = intents.action_key
             WHERE actions.id = ? AND actions.publication_intent_id = ? AND actions.identity_digest = ? AND actions.publication_target = ?`,
           )
           .get(input.actionId, input.intentId, input.identityDigest, input.publicationTarget);
@@ -4221,7 +3693,7 @@ export class Repositories extends RepositoryWork {
             .run(reconciledDetail, input.actionId);
         }
         if (
-          (authority.source_tree_id !== null || authority.channel === "review") &&
+          authority.channel === "review" &&
           (authority.owner_job_id === null ||
             authority.owner_job_epoch === null ||
             authority.owner_claim_token === null)
@@ -4233,60 +3705,7 @@ export class Repositories extends RepositoryWork {
           )
           .run(state, state, timestamp, state, timestamp, timestamp, input.intentId, input.identityDigest);
         if (intent.changes !== 1) throw new Error("publication reconciliation intent conflict");
-        if (authority.source_tree_id !== null) {
-          if (authority.accepted_synthesis_digest === null || authority.tree_intent_id === null)
-            throw new Error("native publication reconciliation lacks synthesis authority");
-          const treeState = state === "CONFIRMED" ? "COMPLETED" : "FAILED";
-          if (state === "CONFIRMED") {
-            const binding = this.database.sqlite
-              .query(
-                "UPDATE review_tree_publication_intents_v2 SET state = 'COMPLETED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING'",
-              )
-              .run(timestamp, authority.tree_intent_id, authority.source_tree_id);
-            if (binding.changes !== 1) throw new Error("native publication reconciliation binding conflict");
-          } else {
-            const binding = this.database.sqlite
-              .query(
-                "UPDATE review_tree_publication_intents_v2 SET state = 'RELEASED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING'",
-              )
-              .run(timestamp, authority.tree_intent_id, authority.source_tree_id);
-            if (binding.changes !== 1) throw new Error("native publication reconciliation release conflict");
-          }
-          if (authority.tree_state === "FINALIZING") {
-            const tree = this.database.sqlite
-              .query(
-                "UPDATE review_agent_trees_v2 SET state = ?, failure_code = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state = 'FINALIZING' AND publication_intent_id = ? AND accepted_synthesis_digest = ?",
-              )
-              .run(
-                treeState,
-                state === "CONFIRMED" ? null : "publication_not_observed",
-                timestamp,
-                authority.source_tree_id,
-                authority.tree_intent_id,
-                authority.accepted_synthesis_digest,
-              );
-            if (tree.changes !== 1) throw new Error("native publication reconciliation tree conflict");
-            const adjudication = this.database.sqlite
-              .query(
-                "UPDATE review_tree_adjudication_states_v1 SET state = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE tree_id = ? AND state = 'FINALIZING' AND accepted_adjudication_digest IS NOT NULL AND final_evidence_digest IS NOT NULL",
-              )
-              .run(treeState, timestamp, authority.source_tree_id);
-            if (adjudication.changes !== 1) throw new Error("native publication reconciliation adjudication conflict");
-          } else if (authority.independent_state === "PUBLICATION_READY") {
-            const independent = this.database.sqlite
-              .query(
-                "UPDATE review_independent_trees_v1 SET state = ?, updated_at = ? WHERE tree_id = ? AND state = 'PUBLICATION_READY'",
-              )
-              .run(state === "CONFIRMED" ? "PUBLISHED" : "FAILED", timestamp, authority.source_tree_id);
-            if (independent.changes !== 1) throw new Error("independent publication reconciliation tree conflict");
-          } else if (authority.tree_state !== "COMPLETED" && authority.independent_state !== "PUBLISHED")
-            throw new Error("native publication reconciliation tree is not terminal semantic authority");
-        }
-        if (
-          (authority.source_tree_id !== null || authority.channel === "review") &&
-          authority.owner_job_id !== null &&
-          authority.owner_job_epoch !== null
-        ) {
+        if (authority.channel === "review" && authority.owner_job_id !== null && authority.owner_job_epoch !== null) {
           if (authority.owner_claim_token === null)
             throw new Error("native publication reconciliation owner run is absent");
           // The sealed run remains authoritative after re-admission replaces the
@@ -4513,7 +3932,7 @@ export class Repositories extends RepositoryWork {
         .run(at, "publication_reconciliation");
       this.database.sqlite
         .query(
-          `UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owners JOIN review_agent_trees_v2 trees ON trees.id = owners.tree_id WHERE owners.job_id = review_jobs.id AND owners.claim_token = review_jobs.claim_token AND trees.state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING','FINALIZING')))`,
+          `UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}))`,
         )
         .run(
           at,
@@ -4522,15 +3941,10 @@ export class Repositories extends RepositoryWork {
           ...leaseParameters,
         );
       const recoveredReviewJobs = this.database.sqlite
-        .query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (
-        SELECT 1 FROM review_tree_job_owners_v1 owners JOIN review_agent_trees_v2 trees ON trees.id = owners.tree_id
-        WHERE owners.job_id = review_jobs.id AND owners.claim_token = review_jobs.claim_token AND (
-          (trees.state NOT IN ('COMPLETED','FAILED','CANCELLED') AND EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = trees.id))
-          OR
-          (trees.state IN ('RUNNING','ADJUDICATION_READY','ADJUDICATING','ADJUDICATED','SYNTHESIS_READY','SYNTHESIZING') AND trees.lease_expires_at > ?)
-          OR trees.state = 'FINALIZING'
-        ))`)
-        .run(at, ...leaseParameters, at).changes;
+        .query(
+          `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition})`,
+        )
+        .run(at, ...leaseParameters).changes;
       const outboxError = "Dispatcher lease expired during recovery";
       const recoveredOutboxMessages = this.database.sqlite
         .query(
@@ -4627,32 +4041,6 @@ export class Repositories extends RepositoryWork {
         cancelledReviewSessions: cancelledReviewSessions + cancelledUnownedSessions,
         ambiguousActions,
       };
-    });
-  }
-
-  /** Bounded custody projection for dashboard and daemon safe-mode decisions. */
-  nativeTreeCustodyStatusV2(): {
-    readonly stranded: number;
-    readonly claimed: number;
-    readonly bound: number;
-    readonly terminal: number;
-  } {
-    return this.database.transaction(() => {
-      const stranded =
-        this.database.sqlite
-          .query<{ count: number }, [string]>(`SELECT COUNT(*) AS count FROM review_tree_launch_materials_v1 material
-        LEFT JOIN review_tree_worker_exit_receipts_v1 receipt ON receipt.tree_id = material.tree_id AND receipt.launch_id = material.launch_id
-        LEFT JOIN review_agent_trees_v2 tree ON tree.id = material.tree_id
-        WHERE receipt.tree_id IS NULL AND (tree.lease_expires_at IS NULL OR tree.lease_expires_at <= ?)`)
-          .get(now())?.count ?? 0;
-      const states = this.database.sqlite
-        .query<{ state: "CLAIMED" | "BOUND" | "TERMINAL"; count: number }, []>(
-          "SELECT state, COUNT(*) AS count FROM review_tree_repair_work_v2 GROUP BY state",
-        )
-        .all();
-      const count = (state: "CLAIMED" | "BOUND" | "TERMINAL"): number =>
-        states.find((row) => row.state === state)?.count ?? 0;
-      return { stranded, claimed: count("CLAIMED"), bound: count("BOUND"), terminal: count("TERMINAL") };
     });
   }
 }
