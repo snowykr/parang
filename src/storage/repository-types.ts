@@ -1282,12 +1282,8 @@ export type LaneResumeOutcome =
   | { readonly kind: "exhausted"; readonly allocation?: LaneAllocation; readonly detail?: JsonValue }
   | { readonly kind: "invalid"; readonly reason: string };
 
-/** Native review-tree v2 lanes. The tuple is also the canonical synthesis order. */
-export const REVIEW_TREE_LANES_V2 = ["A1", "A2", "A3", "A4", "A5"] as const;
-export type ReviewTreeLaneV2 = (typeof REVIEW_TREE_LANES_V2)[number];
-
 export type SeverityV1 = "P0" | "P1" | "P2" | "P3";
-export type SourceRoleV1 = ReviewTreeLaneV2;
+export type SourceRoleV1 = "A1" | "A2" | "A3" | "A4" | "A5";
 
 export interface ExactTextEvidenceV1 {
   readonly type: "exact_text";
@@ -1375,7 +1371,8 @@ export type LimitationCategoryV1 =
   | "ci_unavailable"
   | "platform_unknown"
   | "binary_unsupported";
-export interface TypedLimitationWireV1 {
+export interface TypedLimitationV1 {
+  readonly limitationId: string;
   readonly schemaVersion: 1;
   readonly category: LimitationCategoryV1;
   readonly fact: string;
@@ -1383,9 +1380,6 @@ export interface TypedLimitationWireV1 {
   readonly evidence?: BinaryUnsupportedEvidenceV1 | HostPolicyEvidenceV1;
   readonly relatedRawFindingIndex?: number;
   readonly sourceRole: SourceRoleV1;
-}
-export interface TypedLimitationV1 extends TypedLimitationWireV1 {
-  readonly limitationId: string;
 }
 
 export interface FinalFindingV1 {

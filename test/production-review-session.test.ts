@@ -854,8 +854,13 @@ test("scheduler retires superseded prefence native work without bypassing custod
     let oldCustody: Parameters<typeof repositories.controllerWorktrees.reserve>[0] | undefined;
     let executionId: string | undefined;
     let launches = 0;
-    let publicationObservations = 0;
     const bodies: string[] = [];
+    // As above: a transient GitHub failure in the POST preflight, once the
+    // payload is sealed and reserved, defers without fencing a POST.
+    const reserved = () =>
+      database.sqlite
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations WHERE state = 'RESERVED'")
+        .get()!.count > 0;
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
@@ -867,8 +872,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
       seams: {
         gateway: nativeGateway({
           verifyUser: async () => {
-            if (blocked && launches > 0 && ++publicationObservations > 2)
-              throw new Error("temporary reviewer observation failure");
+            if (blocked && reserved()) throw new Error("temporary reviewer observation failure");
             return { login: "reviewer" };
           },
           getPullRequest: async () => pullRequest,

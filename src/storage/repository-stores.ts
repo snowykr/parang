@@ -2175,7 +2175,7 @@ export class Repositories extends RepositoryWork {
         input.nativeAuthority === undefined &&
         (input.sourceSnapshotDigest !== undefined || input.acceptedSynthesisDigest !== undefined)
       ) {
-        throw new TypeError("publication tree provenance must be all present or all absent");
+        throw new TypeError("native provenance digests require nativeAuthority");
       }
       if (input.channel === "review" && input.nativeAuthority === undefined) {
         throw new TypeError("publication channel requires exact native provenance or no native provenance");

@@ -235,18 +235,6 @@ export class ControlPlaneMetrics {
   reconcile(kind: "startup" | "poll", outcome: "success" | "failure"): void {
     this.registry.counter("parang_reconciliations_total", "Recovery reconciliations", { kind, outcome });
   }
-  nativeCustodyBarrier(outcome: "ready" | "safe_mode"): void {
-    this.registry.counter("parang_native_custody_barriers_total", "Native startup custody barrier outcomes", {
-      outcome,
-    });
-  }
-  nativeClaims(enabled: boolean): void {
-    this.registry.gauge(
-      "parang_native_claims_enabled",
-      "Whether native review claims are enabled after custody verification",
-      enabled ? 1 : 0,
-    );
-  }
   cleanup(outcome: "success" | "failure"): void {
     this.registry.counter("parang_cleanup_total", "Cleanup runs", { outcome });
   }
