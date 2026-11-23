@@ -1627,7 +1627,9 @@ for (const settledState of ["CONFIRMED", "ABSENT"] as const) {
       expect(successor.jobId).toBe(owner.jobId);
       expect(successor.jobEpoch).not.toBe(owner.jobEpoch);
       repositories.failReviewJob(successor.jobId, successor.jobClaimToken, "successor failed before publication");
-      expect(repositories.manualReviewRequestDisposition(repository.id, 7, headSha)).toEqual({ outcome: "admit" });
+      expect(repositories.manualReviewRequestDisposition(repository.id, 7, headSha, baseSha)).toEqual({
+        outcome: "admit",
+      });
       const admitted = repositories.admitReviewIngress("manual", "fresh-manual-retry", "fresh-payload", () =>
         repositories.enqueueReviewForPassedHead(
           repository.id,

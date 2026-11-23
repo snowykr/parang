@@ -150,7 +150,7 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
   }
 }, 30_000);
 
-test("real CLI reports the live review for repeated and changed manual requests without admitting another", async () => {
+test("real CLI reports the live review for repeated manual requests and replaces it only when the base moved", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   const repository = {
@@ -223,12 +223,17 @@ test("real CLI reports the live review for repeated and changed manual requests 
     });
     const before = snapshot();
     expect(await request(`${url}/`)).toBe("live");
-    baseSha = "e".repeat(40);
-    expect(await request(url)).toBe("live");
-    baseSha = "b".repeat(40);
     description = createDescriptionObservationV1({ title: "Changed", body: "Changed body" });
     expect(await request(url)).toBe("live");
     expect(snapshot()).toEqual(before);
+    // A moved base makes the queued review one of another identity: a new review replaces it.
+    baseSha = "e".repeat(40);
+    expect(await request(url)).toBe("accepted");
+    expect(database.sqlite.query("SELECT base_sha, state FROM review_jobs ORDER BY rowid").all()).toEqual([
+      { base_sha: "b".repeat(40), state: "CANCELLED" },
+      { base_sha: "e".repeat(40), state: "QUEUED" },
+    ]);
+    expect(await request(url)).toBe("live");
   } finally {
     server.stop(true);
     database.close();

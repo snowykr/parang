@@ -557,8 +557,8 @@ export function createReviewIngress(
       repositories,
       resolver,
       queue: (request) => {
-        // An operator's manual request is answered by a review of the pull
-        // request that is already queued or running; otherwise it starts a
+        // An operator's manual request is answered by a review of this head
+        // and base that is already queued or running; otherwise it starts a
         // new one (releasing an operator stop, as Retry does) unless a review
         // POST of this head is unresolved. A refused admission below rolls
         // the release back with the rest of the transaction.
@@ -567,6 +567,7 @@ export function createReviewIngress(
             request.repositoryId,
             request.pullRequestNumber,
             request.headSha,
+            request.baseSha,
           );
           if (disposition.outcome !== "admit") return disposition;
         }

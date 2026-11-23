@@ -1,7 +1,7 @@
 // Operator retry, the requeue of a review a worker shutdown interrupted, and ordinary pull request events while a
 // review runs, through the real control and worker runtimes, the dashboard handler and the CLI.
 // The GitHub gateway and the model session are the only fakes.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2628,6 +2628,76 @@ test(
       // Neither polling nor a restart runs the head again.
       await w.rebuild();
       await expectSettled(w, ["APPROVE"], 2);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request while an automatic review of the head is queued takes it over as the same review; it posts once",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      // The queued automatic review becomes the manual one (it no longer waits for required CI).
+      expect(await requestFromDashboard(w)).toMatchObject({ status: 202, body: { status: "accepted", jobId } });
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED", request_authority: "manual" }]);
+      expect(await requestFromDashboard(w)).toMatchObject({
+        status: 200,
+        body: { status: "live", jobId, jobState: "QUEUED" },
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      await expectSettled(w, ["APPROVE"], 1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request after the head moved supersedes the queued review of the old head; the new head posts once",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      w.live.headSha = HEAD_H2;
+      const response = await requestFromDashboard(w);
+      expect(response).toMatchObject({ status: 202, body: { status: "accepted" } });
+      const newId = response.body.jobId as string;
+      expect(newId).not.toBe(jobId);
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, head_sha: HEAD_A, state: "CANCELLED" },
+        { id: newId, head_sha: HEAD_H2, state: "QUEUED", request_authority: "manual" },
+      ]);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(newId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      expect(w.live.reviews).toMatchObject([{ commitId: HEAD_H2 }]);
+      await expectSettled(w, ["COMMENT"], 1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request after a Stop whose admission then fails keeps the stop",
+  async () => {
+    const { w, jobId } = await stoppedFromDashboard();
+    try {
+      const refuse = spyOn(w.repositories, "enqueueReviewForPassedHead").mockReturnValue(null);
+      try {
+        expect(await requestFromDashboard(w)).toMatchObject({ status: 409, body: { status: "stale" } });
+      } finally {
+        refuse.mockRestore();
+      }
+      expect(await w.card()).toMatchObject({ tag: "STOPPED", jobId });
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(await w.card()).toMatchObject({ tag: "STOPPED", jobId });
+      expect(w.posts).toEqual([]);
     } finally {
       w.close();
     }

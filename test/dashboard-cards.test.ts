@@ -3061,7 +3061,9 @@ test("manual summary rejection remains an inactive retryable card", () => {
       },
     );
     // A manual request of the head starts a new review, like every other failed one.
-    expect(repositories.manualReviewRequestDisposition(repository.id, 38, sha)).toEqual({ outcome: "admit" });
+    expect(repositories.manualReviewRequestDisposition(repository.id, 38, sha, identity.baseSha)).toEqual({
+      outcome: "admit",
+    });
     const failed = cards(repositories).filter((card) => card.pullRequestNumber === 38);
     expect(failed).toMatchObject([{ kind: "INACTIVE", tag: "FAILED", reason: "controller_summary_rejected" }]);
     // The operator's Retry is offered for every failed review, whatever its code.

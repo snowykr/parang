@@ -976,41 +976,47 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   /**
    * The queued or running review of the pull request, if any: the review an
-   * operator's Retry or manual request is answered by. A stop closes queued
-   * rows of its head before any claim, so a queued row of the stopped head is
-   * not live. Any other queued review is live once it is claimable; one
-   * waiting out a deferral is not.
+   * operator's Retry is answered by. With `exact`, only a review of that head
+   * and base counts: the one that answers a manual request (a review of
+   * another head or base would end as changed, so a new one supersedes it).
+   * A stop closes queued rows of its head before any claim, so a queued row
+   * of the stopped head is not live. Any other queued review is live once it
+   * is claimable; one waiting out a deferral is not.
    */
   private liveReviewOfPullRequest(
     repositoryId: string,
     pullRequestNumber: number,
     stop: ActiveOperatorStop | undefined,
+    exact?: { readonly headSha: string; readonly baseSha: string },
   ):
     | {
         readonly id: string;
         readonly state: "QUEUED" | "RUNNING";
-        readonly head_sha: string;
         readonly request_authority: "assignment" | "manual";
       }
     | undefined {
     const live = this.database.sqlite
       .query<
-        {
-          id: string;
-          state: "QUEUED" | "RUNNING";
-          head_sha: string;
-          request_authority: "assignment" | "manual";
-        },
-        [string, number, string, string]
+        { id: string; state: "QUEUED" | "RUNNING"; request_authority: "assignment" | "manual" },
+        [string, number, string | null, string | null, string | null, string, string]
       >(
-        `SELECT id, state, head_sha, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?
+        `SELECT id, state, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?
+          AND (? IS NULL OR (lower(head_sha) = lower(?) AND lower(base_sha) = lower(?)))
           AND (state = 'RUNNING'
             OR (state = 'QUEUED' AND lower(head_sha) IS NOT lower(?)
               AND (retry_not_before IS NULL OR retry_not_before <= ?)))
          ORDER BY state = 'RUNNING' DESC, rowid DESC
          LIMIT 1`,
       )
-      .get(repositoryId, pullRequestNumber, stop?.headSha ?? "", now());
+      .get(
+        repositoryId,
+        pullRequestNumber,
+        exact?.headSha ?? null,
+        exact?.headSha ?? null,
+        exact?.baseSha ?? null,
+        stop?.headSha ?? "",
+        now(),
+      );
     return live === null || live === undefined ? undefined : live;
   }
 
@@ -1258,20 +1264,23 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
-   * What an operator's manual request for the pull request at `headSha` does,
-   * decided inside the admission transaction. A queued or running review of
-   * the pull request answers it, except that a queued automatic review of
-   * the same head is taken over (as the same row, now under manual authority,
-   * so it no longer waits for required CI). Otherwise it starts a new review, whatever
-   * became of earlier ones (published, failed, cancelled), unless a review
-   * POST of that head is unresolved: only then could a second review be
-   * posted twice. Like Retry, an admitted request releases the pull request's
-   * operator stop; a caller whose admission then fails must roll back.
+   * What an operator's manual request for the pull request at `headSha` and
+   * `baseSha` does, decided inside the admission transaction. A queued or
+   * running review of that head and base answers it, except that a queued
+   * automatic review is taken over (as the same row, now under manual
+   * authority, so it no longer waits for required CI). Otherwise it starts a
+   * new review, whatever became of earlier ones (published, failed,
+   * cancelled), superseding live reviews of another head or base, unless a
+   * review POST of that head is unresolved: only then could a second review
+   * be posted twice. Like Retry, an admitted request releases the pull
+   * request's operator stop, so this writes; a caller whose admission then
+   * fails must roll back.
    */
   manualReviewRequestDisposition(
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
+    baseSha: string,
   ):
     | { readonly outcome: "live"; readonly jobId: string; readonly state: "QUEUED" | "RUNNING" }
     | { readonly outcome: "publication_unresolved" }
@@ -1279,15 +1288,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     const stop = this.activeOperatorStops().find(
       (candidate) => candidate.repositoryId === repositoryId && candidate.pullRequestNumber === pullRequestNumber,
     );
-    const live = this.liveReviewOfPullRequest(repositoryId, pullRequestNumber, stop);
-    if (
-      live !== undefined &&
-      !(
-        live.state === "QUEUED" &&
-        live.request_authority !== "manual" &&
-        live.head_sha.toLowerCase() === headSha.toLowerCase()
-      )
-    )
+    const live = this.liveReviewOfPullRequest(repositoryId, pullRequestNumber, stop, { headSha, baseSha });
+    if (live !== undefined && !(live.state === "QUEUED" && live.request_authority !== "manual"))
       return { outcome: "live", jobId: live.id, state: live.state };
     if (this.manualAdmissionPublicationFenced(repositoryId, pullRequestNumber, headSha))
       return { outcome: "publication_unresolved" };

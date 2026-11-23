@@ -1749,11 +1749,9 @@ test.each(
       returnedJob = enqueue(...args);
       return returnedJob;
     });
-    // The running owner answers the request; a POST of the head that is unresolved refuses it.
-    const answer =
-      boundary === "running" || boundary === "base-existing" || boundary === "base-absent"
-        ? "live"
-        : "publication_unresolved";
+    // The running owner of the requested head and base answers the request; otherwise the POST of the head that
+    // is unresolved refuses it (also for a request at another base, which would otherwise supersede the owner).
+    const answer = boundary === "running" ? "live" : "publication_unresolved";
     try {
       expect(await ingress.reviews.dispatch(intent)).toBe(answer);
       expect(returnedJob).toBeNull();

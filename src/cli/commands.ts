@@ -207,8 +207,8 @@ const controlCommands: readonly OperationalCommand[] = [
     details: [
       "Example: parang review request https://github.com/owner/repo/pull/123",
       "Works for any pull request the configured GitHub account can read on the configured host, whether or not the repository is listed or has automatic reviews on; an unknown repository is recorded once without being listed.",
-      "Every request starts a new review, even of a head that was already reviewed, unless a review of the pull request is queued or running.",
-      "Returns {outcome, jobId, message, jobs}: accepted queued a new review (admitted, not completed); live means the queued or running review jobId already answers the request and nothing new was queued.",
+      "Every request starts a new review, even of a head that was already reviewed, unless a review of the current head and base is queued or running.",
+      "Returns {outcome, jobId, message, jobs}: accepted queued a new review (admitted, not completed), or took over a queued automatic review of the head as jobId; live means the queued or running review jobId already answers the request and nothing new was queued.",
       "Fails with CONFLICT, queuing nothing, when the pull request is closed or merged (closed), a review POST for its current head is unresolved (publication_unresolved), or it changed while being read (stale).",
       "Inspect returned jobs with review show. Deferred webhook outcomes may remain queued; mutations are not retried automatically.",
     ],

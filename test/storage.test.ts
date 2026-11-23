@@ -205,7 +205,7 @@ test("a manual admission holds the writer lock; a competing request then finds t
          database.sqlite.exec("PRAGMA busy_timeout = 0");
          const repositories = new Repositories(database);
          const receipt = database.sqlite.query("SELECT payload_hash FROM review_ingress").get().payload_hash;
-         const disposition = () => repositories.manualReviewRequestDisposition("repo-1", 7, "a".repeat(40)).outcome;
+         const disposition = () => repositories.manualReviewRequestDisposition("repo-1", 7, "a".repeat(40), "b".repeat(40)).outcome;
          const preflight = disposition();
          let admissions = 0;
          let checks = 0;
