@@ -1628,16 +1628,17 @@ async function createProductionRoleRuntime(
             if (currentSelf) return { commentReason: "self_authored" };
             if (target.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login))
               return { commentReason: undefined };
-            // GitHub keeps the account's own CHANGES_REQUESTED until a later
-            // APPROVED or CHANGES_REQUESTED from it; a COMMENT never clears it.
-            // While that block stands, a review that was not requested is
-            // formal too, so its verdict replaces the block.
+            // GitHub blocks on the account's latest non-COMMENTED review when
+            // it is CHANGES_REQUESTED; a COMMENT never clears it, and once that
+            // review is dismissed an older block does not come back. While the
+            // block stands, a review that was not requested is formal too, so
+            // its verdict replaces the block.
             const ownBlock =
               newestReviewOccurrence(
                 (await gateway.getPullRequestReviews!(reviewRef)).filter(
                   (review) =>
                     review.login.toLowerCase() === login &&
-                    (review.state === "APPROVED" || review.state === "CHANGES_REQUESTED"),
+                    ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state),
                 ),
               )?.state === "CHANGES_REQUESTED";
             reviewAborter.signal.throwIfAborted();

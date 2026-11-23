@@ -968,9 +968,10 @@ read verifies that the head still matches and selects the publication mode.
 A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
 review request to the authenticated viewer uses a GitHub `COMMENT` review.
 A requested, non-self PR uses `APPROVE`/`REQUEST_CHANGES`. So does an unrequested,
-non-self PR whose latest `APPROVED`/`CHANGES_REQUESTED` review by the viewer is
-`CHANGES_REQUESTED` (dismissed and `COMMENTED` reviews are not counted): GitHub keeps
-that block until the viewer's next decisive review and a `COMMENT` never clears it.
+non-self PR whose latest non-`COMMENTED` review by the viewer is `CHANGES_REQUESTED`
+(a dismissed latest review does not block, and an older block does not come back):
+GitHub keeps that block until the viewer's next such review and a `COMMENT` never
+clears it.
 The viewer's reviews are read for this, after the PR read, only on that path; a
 pull request whose re-review is never published keeps the block until dismissed.
 A failed read is not proof of no request and prevents posting. Historical request

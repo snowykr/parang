@@ -1334,6 +1334,13 @@ for (const scenario of [
       event: "COMMENT",
     },
     { name: "own block dismissed", reviews: [own(10, "DISMISSED", 1)], blocking: false, event: "COMMENT" },
+    // A dismissed latest review no longer blocks, and the older block does not come back.
+    {
+      name: "older own block, later own block dismissed",
+      reviews: [own(10, "CHANGES_REQUESTED", 1), own(11, "DISMISSED", 2)],
+      blocking: true,
+      event: "COMMENT",
+    },
     // Self-authored stays COMMENT: GitHub refuses a formal review of one's own PR.
     {
       name: "self-authored with own block",
