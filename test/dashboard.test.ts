@@ -2838,7 +2838,7 @@ test("dashboard repository form submits only the URL creation contract", async (
   expect(refreshes).toBe(1);
 });
 
-test("dashboard settings route saves require passed CI and reports whether reviews were stopped", async () => {
+test("dashboard settings route saves require passed CI and reports whether reviews were queued again", async () => {
   const repository = {
     id: "repo",
     provider: "github" as const,
@@ -2876,11 +2876,11 @@ test("dashboard settings route saves require passed CI and reports whether revie
     status: "updated",
     repositoryId: "repo",
     requirePassedCi: false,
-    reviewsStopped: true,
+    reviewsRequeued: true,
   });
   nextReviewConfigId = repository.reviewConfigId;
   expect(await (await dashboard(request({ repositoryId: "repo", requirePassedCi: true }))).json()).toMatchObject({
-    reviewsStopped: false,
+    reviewsRequeued: false,
   });
   expect(calls).toEqual([
     { id: "repo", patch: { requirePassedCi: false } },

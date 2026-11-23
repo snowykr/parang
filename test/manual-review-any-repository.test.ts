@@ -293,6 +293,7 @@ async function makeWorld() {
   return {
     database,
     repositories,
+    worker,
     pulls,
     pull,
     posts,
@@ -326,7 +327,12 @@ async function makeWorld() {
         source: "poll",
         requestedAt: EPOCH,
       });
-      const observation = await control.refreshCi(listed, number, headSha);
+      // The stored row, whose review identity the daemon reconciles.
+      const observation = await control.refreshCi(
+        { ...listed, reviewConfigId: repositories.getRepository(listed.id)!.reviewConfigId! },
+        number,
+        headSha,
+      );
       const admitted = processCiObservation(repositories, observation!);
       if (admitted.job === null) throw new Error("automatic review was not admitted");
       return admitted.job.id;
@@ -847,3 +853,199 @@ for (const off of ["switched off", "removed"] as const)
       w.database.close();
     }
   });
+
+interface CardView {
+  kind: string;
+  pullRequestNumber: number;
+  jobId?: string;
+  retryable?: boolean;
+}
+const cards = async (w: Awaited<ReturnType<typeof makeWorld>>): Promise<CardView[]> =>
+  ((await w.http("/dashboard/api/status")).body as { cards: CardView[] }).cards;
+
+/**
+ * The repository's review identity changes (`change`) while a manual review of unrequested PR 9 runs, with an
+ * automatic review of requested PR 7 and a manual review of unrequested PR 8 queued. Each is moved back to the
+ * queue under the new identity; the running one is aborted as the worker's heartbeat aborts a revoked claim.
+ * Each then publishes exactly once and none shows as inactive.
+ */
+async function reviewsQueuedAgainAfterIdentityChange(
+  w: Awaited<ReturnType<typeof makeWorld>>,
+  change: () => Promise<void> | void,
+): Promise<void> {
+  w.pull("acme/widget", 9, "9".repeat(40), false);
+  w.pull("acme/widget", 8, "8".repeat(40), false);
+  expect((await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url("acme/widget", 9) } })).status).toBe(
+    202,
+  );
+  const previousIdentity = stored(w, listed.id)!.reviewConfigId;
+  const superseded: string[] = [];
+  let aborted = false;
+  w.session.hook = async () => {
+    await w.automatic(7, "7".repeat(40));
+    expect((await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url("acme/widget", 8) } })).status).toBe(
+      202,
+    );
+    const live = w.database.sqlite
+      .query<{ id: string; pull_request_number: number; state: string; claim_token: string | null }, []>(
+        "SELECT id, pull_request_number, state, claim_token FROM review_jobs ORDER BY pull_request_number",
+      )
+      .all();
+    expect(live.map((job) => [job.pull_request_number, job.state])).toEqual([
+      [7, "QUEUED"],
+      [8, "QUEUED"],
+      [9, "RUNNING"],
+    ]);
+    superseded.push(...live.map((job) => job.id));
+    const running = live[2]!;
+    await change();
+    // What the review worker's heartbeat does when it finds its claim revoked (src/cli/daemon/review-worker.ts).
+    expect(w.repositories.heartbeatReviewJob(running.id, running.claim_token!)).toBe("revoked");
+    w.worker.abortReviewJob?.(running.id, "review claim revoked");
+    aborted = true;
+  };
+  expect(await w.work()).toBe(true);
+  expect(aborted).toBeTrue();
+  expect(w.posts).toEqual([]);
+
+  const identity = stored(w, listed.id)!.reviewConfigId;
+  expect(identity).not.toBe(previousIdentity);
+  const rows = () =>
+    w.database.sqlite
+      .query<
+        {
+          id: string;
+          pull_request_number: number;
+          state: string;
+          completion_code: string | null;
+          request_authority: string;
+          review_config_id: string;
+        },
+        []
+      >(
+        "SELECT id, pull_request_number, state, completion_code, request_authority, review_config_id FROM review_jobs ORDER BY rowid",
+      )
+      .all();
+  // The previous rows end as superseded; the interrupted run is recorded as cancelled.
+  expect(
+    superseded.map((id) => rows().find((job) => job.id === id)).map((job) => [job?.state, job?.completion_code]),
+  ).toEqual([
+    ["CANCELLED", "superseded_evidence_epoch"],
+    ["CANCELLED", "superseded_evidence_epoch"],
+    ["CANCELLED", "superseded_evidence_epoch"],
+  ]);
+  expect(
+    w.database.sqlite.query("SELECT state, outcome_code FROM review_runs WHERE job_id = ?").all(superseded[2]!),
+  ).toEqual([{ state: "CANCELLED", outcome_code: "superseded_evidence_epoch" }]);
+  const queued = rows().filter((job) => !superseded.includes(job.id));
+  expect(
+    queued.map(({ id: _id, ...job }) => job).sort((a, b) => a.pull_request_number - b.pull_request_number),
+  ).toEqual([
+    {
+      pull_request_number: 7,
+      state: "QUEUED",
+      completion_code: null,
+      request_authority: "assignment",
+      review_config_id: identity!,
+    },
+    {
+      pull_request_number: 8,
+      state: "QUEUED",
+      completion_code: null,
+      request_authority: "manual",
+      review_config_id: identity!,
+    },
+    {
+      pull_request_number: 9,
+      state: "QUEUED",
+      completion_code: null,
+      request_authority: "manual",
+      review_config_id: identity!,
+    },
+  ]);
+  const shown = (await cards(w)).filter((card) => [7, 8, 9].includes(card.pullRequestNumber));
+  expect(shown.map((card) => [card.pullRequestNumber, card.kind]).sort()).toEqual([
+    [7, "QUEUED"],
+    [8, "QUEUED"],
+    [9, "QUEUED"],
+  ]);
+  expect(shown.map((card) => card.jobId).sort()).toEqual(queued.map((job) => job.id).sort());
+
+  // The control plane observes CI under the new identity; each review is then claimed and publishes once.
+  await w.controlPass();
+  for (let index = 0; index < 3; index += 1) expect(await w.work()).toBe(true);
+  expect(await w.work()).toBe(false);
+  expect([...w.posts].sort((a, b) => a.number - b.number)).toEqual([
+    { slug: "acme/widget", number: 7, event: "APPROVE" },
+    { slug: "acme/widget", number: 8, event: "COMMENT" },
+    { slug: "acme/widget", number: 9, event: "COMMENT" },
+  ]);
+  expect(
+    rows()
+      .filter((job) => !superseded.includes(job.id))
+      .map((job) => job.state),
+  ).toEqual(["COMPLETED", "COMPLETED", "COMPLETED"]);
+  await w.controlPass();
+  expect(await w.work()).toBe(false);
+  expect(w.posts).toHaveLength(3);
+  expect((await cards(w)).filter((card) => card.kind === "INACTIVE")).toEqual([]);
+}
+
+for (const setting of [{ requirePassedCi: false }, { commentOnSelfReview: false }] as const)
+  test(`a dashboard change of ${Object.keys(setting)[0]} queues the queued and running reviews again under the new settings`, async () => {
+    const w = await makeWorld();
+    try {
+      await reviewsQueuedAgainAfterIdentityChange(w, async () => {
+        expect(
+          await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, ...setting } }),
+        ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
+      });
+    } finally {
+      w.database.close();
+    }
+  });
+
+test("a deploy with another review policy queues the queued and running reviews again under the new identity", async () => {
+  const w = await makeWorld();
+  try {
+    // The row and its reviews carry the identity the previous build computed from its review policy.
+    w.database.sqlite.query("UPDATE repositories SET review_config_id = ? WHERE id = ?").run("e".repeat(64), listed.id);
+    await reviewsQueuedAgainAfterIdentityChange(w, () => w.restart());
+    expect(stored(w, listed.id)!.reviewConfigId).toBe(listed.reviewConfigId);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a setting turned off and on again queues a manual review again each time; it publishes once", async () => {
+  const w = await makeWorld();
+  try {
+    w.pull("acme/widget", 8, "8".repeat(40), false);
+    expect((await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url("acme/widget", 8) } })).status).toBe(
+      202,
+    );
+    const [original] = w.jobs();
+    for (const requirePassedCi of [false, true])
+      expect(
+        await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, requirePassedCi } }),
+      ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
+    // Back under its first identity, the review is its first row again; the row of the other identity is superseded.
+    expect(
+      w.jobs().map((job) => [job.id === original!.id, job.state, job.completion_code, job.request_authority]),
+    ).toEqual([
+      [true, "QUEUED", null, "manual"],
+      [false, "CANCELLED", "superseded_evidence_epoch", "manual"],
+    ]);
+    expect((await cards(w)).find((card) => card.pullRequestNumber === 8)).toMatchObject({
+      kind: "QUEUED",
+      jobId: original!.id,
+    });
+    await w.controlPass();
+    expect(await w.work()).toBe(true);
+    expect(await w.work()).toBe(false);
+    expect(w.posts).toEqual([{ slug: "acme/widget", number: 8, event: "COMMENT" }]);
+    expect((await cards(w)).find((card) => card.pullRequestNumber === 8)).toMatchObject({ kind: "COMPLETED" });
+  } finally {
+    w.database.close();
+  }
+});

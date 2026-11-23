@@ -1216,7 +1216,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /** Prevent a review identity change from leaving a replacement row claimable. */
+  /**
+   * A review identity change (a repository setting or the review policy)
+   * moves the repository's queued and running reviews back to the queue under
+   * the new identity; anything left live afterwards is cancelled by the base
+   * reconciliation as before. Prevent the change from leaving a stopped head
+   * claimable.
+   */
   reconcileRepositoryPolicy(
     id: string,
     reviewConfigId: string | null,
@@ -1227,15 +1233,31 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => {
       const previous = this.database.sqlite
         .query<
-          { review_config_id: string | null; comment_on_self_review: number; github_host: string | null },
+          {
+            review_config_id: string | null;
+            comment_on_self_review: number;
+            github_host: string | null;
+            policy_digest: string | null;
+          },
           [string]
-        >("SELECT review_config_id, comment_on_self_review, github_host FROM repositories WHERE id = ?")
+        >("SELECT review_config_id, comment_on_self_review, github_host, policy_digest FROM repositories WHERE id = ?")
         .get(id);
+      const hostBindingChanged = previous !== null && previous.github_host === null && githubHost !== undefined;
       const reviewIdentityChanged =
         previous !== null &&
         (previous.review_config_id !== reviewConfigId ||
           (previous.comment_on_self_review === 1) !== commentOnSelfReview ||
-          (previous.github_host === null && githubHost !== undefined));
+          hostBindingChanged);
+      // Binding a legacy repository to its host still cancels its live work.
+      if (reviewIdentityChanged && !hostBindingChanged && reviewConfigId !== null) {
+        const stale = this.database.sqlite
+          .query<{ id: string }, [string, string]>(
+            "SELECT id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING') AND review_config_id IS NOT ?",
+          )
+          .all(id, reviewConfigId);
+        const nextPolicyDigest = policyDigest ?? previous?.policy_digest ?? undefined;
+        for (const job of stale) this.requeueUnderReviewIdentity(job.id, reviewConfigId, nextPolicyDigest);
+      }
       const changed = super.reconcileRepositoryPolicy(
         id,
         reviewConfigId,
@@ -1266,6 +1288,62 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       return true;
     });
+  }
+
+  /**
+   * Moves one live review to the queue under a new review identity: the job is
+   * cancelled as superseded (its run, if any, is recorded as cancelled and its
+   * worker sees the claim revoked) and the same request - authority, request
+   * epoch, head, base, description and priority - is admitted again under the
+   * new identity. The identity is part of the job's key, so the replacement is
+   * a new row, or the row of this head that an earlier identity change
+   * superseded. When admission refuses, nothing changes here and the caller
+   * cancels the job as before; a job with a fenced review POST is left alone.
+   */
+  private requeueUnderReviewIdentity(jobId: string, reviewConfigId: string, policyDigest: string | undefined): void {
+    const job = this.database.sqlite
+      .query<JobRow, [string]>(
+        "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, request_epoch, policy_digest, observed_description_digest, projection_digest, request_authority FROM review_jobs WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",
+      )
+      .get(jobId);
+    if (job === null || job === undefined) return;
+    const rollback = Symbol("review_identity_requeue_rollback");
+    try {
+      this.database.transaction(() => {
+        if (!this.cancelLiveReviewJob(job.id, "superseded_evidence_epoch")) throw rollback;
+        this.database.sqlite
+          .query(
+            `UPDATE review_jobs SET state = 'QUEUED', evidence_epoch = NULL
+             WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ?
+               AND review_config_id = ? AND state = 'CANCELLED' AND completion_code = 'superseded_evidence_epoch'`,
+          )
+          .run(job.repository_id, job.pull_request_number, job.head_sha, job.base_sha, reviewConfigId);
+        const description =
+          typeof job.observed_description_digest === "string" && typeof job.projection_digest === "string"
+            ? { observedDescriptionDigest: job.observed_description_digest, projectionDigest: job.projection_digest }
+            : {};
+        const digest = policyDigest ?? job.policy_digest ?? undefined;
+        const queued = this.enqueueReviewForPassedHead(
+          job.repository_id,
+          job.pull_request_number,
+          job.head_sha,
+          {
+            baseSha: job.base_sha,
+            reviewConfigId,
+            ...(digest === undefined ? {} : { policyDigest: digest }),
+            ...(typeof job.request_epoch === "string" ? { requestEpoch: job.request_epoch } : {}),
+            ...description,
+          },
+          undefined,
+          true,
+          job.priority,
+          job.request_authority ?? "assignment",
+        );
+        if (queued?.state !== "QUEUED" || queued.reviewConfigId !== reviewConfigId) throw rollback;
+      });
+    } catch (error) {
+      if (error !== rollback) throw error;
+    }
   }
 
   recordPullRequestAuthor(repositoryId: string, pullRequestNumber: number, authorLogin: string): void {

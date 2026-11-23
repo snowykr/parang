@@ -94,6 +94,8 @@ interface Live {
   failPost: boolean;
   /** Runs once, while the next review POST is in flight (its action is fenced). */
   onPost?: (() => Promise<void> | void) | undefined;
+  /** The body of the latest review POST. */
+  postedBody?: string;
   remoteReviews: unknown[];
   reviews: PullRequestReview[];
 }
@@ -213,6 +215,7 @@ async function makeWorld(
       if (!args.includes("POST")) return { exitCode: 0, stdout: JSON.stringify([live.remoteReviews]), stderr: "" };
       const payload = JSON.parse(String(stdin)) as { event: string; commit_id: string; body: string };
       posts.push(payload.event);
+      live.postedBody = payload.body;
       const onPost = live.onPost;
       live.onPost = undefined;
       if (onPost !== undefined) await onPost();
@@ -1845,6 +1848,129 @@ test(
         { id: jobId, head_sha: HEAD_A, state: "CANCELLED", completion_code: "cancelled_by_dashboard" },
         { id: queued!.id, head_sha: HEAD_H2, state: "COMPLETED", completion_code: "completed_publication" },
       ]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+// A change of a setting in the review identity moves queued and running reviews back to the queue under the new
+// identity; a review whose POST is already fenced is left to publication reconciliation.
+
+test(
+  "a setting change leaves a review whose POST is unresolved to reconciliation; nothing is posted twice",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      // The POST reaches GitHub, but its response is lost.
+      w.live.failPost = true;
+      w.live.onPost = () => {
+        const submittedAt = new Date().toISOString();
+        w.live.requested = false;
+        w.live.reviews.push({
+          id: 456,
+          state: "APPROVED",
+          commitId: HEAD_A,
+          login: "reviewer",
+          submittedAt,
+          body: w.live.postedBody!,
+        });
+        w.live.remoteReviews = [
+          {
+            id: 456,
+            body: w.live.postedBody,
+            user: { id: 101, login: "reviewer" },
+            state: "APPROVED",
+            commit_id: HEAD_A,
+            submitted_at: submittedAt,
+          },
+        ];
+      };
+      const ran = await runOneReview(w.repositories, async (job) => {
+        const result = await w.worker.executeReview(job);
+        // The POST is AMBIGUOUS and the job still holds its claim when the operator changes a setting.
+        expect(w.actions()).toEqual(["AMBIGUOUS"]);
+        const before = w.job(jobId);
+        expect(before).toMatchObject({ state: "RUNNING" });
+        expect(
+          await w.http("/dashboard/api/repositories/settings", { repositoryId: repository.id, requirePassedCi: false }),
+        ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
+        expect(w.job(jobId)).toEqual(before);
+        expect(w.jobs()).toHaveLength(1);
+        return result;
+      });
+      expect(ran).toBeTrue();
+      w.live.failPost = false;
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous" });
+      for (let pass = 0; pass < 4 && w.actions()[0] !== "CONFIRMED"; pass += 1) {
+        w.database.sqlite.exec(
+          "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
+        );
+        await w.controlPass();
+      }
+      expect(w.actions()).toEqual(["CONFIRMED"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.jobs()).toHaveLength(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a review queued again by a setting change keeps every deadline attempt: the interrupted run is not one",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { timeoutMs: 300 });
+    try {
+      w.session.mode = "hang";
+      const deadlineRun = { state: "CANCELLED", outcome_code: "review_session_stale" };
+      // The first deadline expiry defers the review.
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", completion_code: "review_session_stale" });
+      elapseDeferral(w);
+      // The operator changes a setting while the retried analysis runs.
+      w.session.hook = async () => {
+        const claim = w.database.sqlite
+          .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id = ?")
+          .get(jobId)!;
+        expect(
+          await w.http("/dashboard/api/repositories/settings", { repositoryId: repository.id, requirePassedCi: false }),
+        ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
+        // What the review worker's heartbeat does when it finds its claim revoked (src/cli/daemon/review-worker.ts).
+        expect(w.repositories.heartbeatReviewJob(jobId, claim.claim_token)).toBe("revoked");
+        w.worker.abortReviewJob?.(jobId, "review claim revoked");
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "superseded_evidence_epoch" });
+      expect(runsOf(w, jobId)).toEqual([
+        { attempt: 1, ...deadlineRun },
+        { attempt: 2, state: "CANCELLED", outcome_code: "superseded_evidence_epoch" },
+      ]);
+      const requeued = w.jobs()[1]!;
+      expect(requeued).toMatchObject({ state: "QUEUED", request_authority: "assignment", runs: 0 });
+
+      // Under the new settings the review has all its deadline attempts: two expiries defer it, the third fails it.
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(requeued.id)).toMatchObject({ state: "QUEUED", completion_code: "review_session_stale" });
+      elapseDeferral(w);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(requeued.id)).toMatchObject({ state: "QUEUED", completion_code: "review_session_stale" });
+      elapseDeferral(w);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(requeued.id)).toMatchObject({ state: "FAILED", completion_code: "review_session_stale" });
+      expect(runsOf(w, requeued.id)).toEqual([
+        { attempt: 1, ...deadlineRun },
+        { attempt: 2, ...deadlineRun },
+        { attempt: 3, state: "FAILED", outcome_code: "review_session_stale" },
+      ]);
+      expect(w.counts.launches).toBe(5);
+      expect(w.posts).toEqual([]);
     } finally {
       w.close();
     }

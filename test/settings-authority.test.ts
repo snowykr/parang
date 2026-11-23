@@ -364,7 +364,7 @@ process.exitCode = await runCli(["daemon"], { startDaemon: (path) => runDaemon(p
   expect(await stderr).toContain("PARANG_SLACK_BOT_TOKEN must be set");
 }, 30_000);
 
-test("settings that change the review identity stop queued reviews; automatic reviews off does not", async () => {
+test("settings that change the review identity queue reviews again under it; automatic reviews off does not", async () => {
   await writeFile(configPath, "[providers.github]\n");
   const daemon = await startDaemon();
   const added = await daemon.http("/dashboard/api/repositories", {
@@ -405,9 +405,22 @@ test("settings that change the review identity stop queued reviews; automatic re
         )
         .get(jobId),
     );
-  let jobId: string | undefined;
+  const liveJob = () =>
+    withRepositories((repositories, database) =>
+      database.sqlite
+        .query<{ id: string; review_config_id: string }, [string]>(
+          "SELECT id, review_config_id FROM review_jobs WHERE repository_id = ? AND state = 'QUEUED'",
+        )
+        .all(id)
+        .map((live) => ({
+          ...live,
+          current: live.review_config_id === repositories.getRepository(id)!.reviewConfigId,
+        })),
+    );
+  const jobId = queue();
+  let liveId = jobId;
   try {
-    for (const [setting, stopped] of [
+    for (const [setting, requeued] of [
       [{ enabled: false }, false],
       [{ enabled: true }, false],
       [{ requiredCiChecks: [] }, false],
@@ -417,22 +430,21 @@ test("settings that change the review identity stop queued reviews; automatic re
       [{ requiredCiChecks: ["build"] }, true],
       [{ requiredCiChecks: ["build"] }, false],
     ] as const) {
-      // A disabled repository admits nothing, so a new job is queued only after one was stopped.
-      if (jobId === undefined) jobId = queue();
       expect(await daemon.http("/dashboard/api/repositories/settings", { repositoryId: id, ...setting })).toMatchObject(
         {
           status: 200,
-          body: { reviewsStopped: stopped },
+          body: { reviewsRequeued: requeued },
         },
       );
-      expect([setting, job(jobId)]).toEqual([
-        setting,
-        stopped
-          ? { state: "CANCELLED", completion_code: "review_config_changed" }
-          : { state: "QUEUED", completion_code: null },
-      ]);
-      if (stopped) jobId = undefined;
+      // The one queued review stays queued, as a new job under the new identity when it changed.
+      const [live, ...others] = liveJob();
+      expect([setting, others, live?.current, live?.id === liveId]).toEqual([setting, [], true, !requeued]);
+      if (requeued) {
+        expect(job(liveId)).toEqual({ state: "CANCELLED", completion_code: "superseded_evidence_epoch" });
+        liveId = live!.id;
+      }
     }
+    expect(job(jobId)).toEqual({ state: "CANCELLED", completion_code: "superseded_evidence_epoch" });
   } finally {
     await daemon.stop();
   }
