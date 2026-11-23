@@ -3217,14 +3217,6 @@ export class Repositories extends RepositoryWork {
                 AND descriptions.observed_description_digest = intents.observed_description_digest
                 AND descriptions.projection_digest = intents.projection_digest
                 AND intents.description_snapshot_key = intents.repository_id || ':' || intents.pull_request_number || ':' || intents.head_sha || ':' || intents.base_sha || ':' || intents.observed_description_digest
-                AND NOT EXISTS (
-                  SELECT 1 FROM review_description_snapshots AS newer_descriptions
-                  WHERE newer_descriptions.repository_id = descriptions.repository_id
-                    AND newer_descriptions.pull_request_number = descriptions.pull_request_number
-                    AND newer_descriptions.head_sha = descriptions.head_sha
-                    AND (newer_descriptions.observed_at > descriptions.observed_at
-                      OR (newer_descriptions.observed_at = descriptions.observed_at AND newer_descriptions.rowid > descriptions.rowid))
-                )
             )
             AND (
               (action_reservations.owner_job_id IS NULL AND intents.channel = 'ci_failure' AND intents.ci_fingerprint IS NOT NULL

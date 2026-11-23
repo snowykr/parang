@@ -1065,17 +1065,6 @@ async function createProductionRoleRuntime(
           "Self-review comments are disabled for this repository.",
           "stale_request",
         );
-      if (
-        (job.observedDescriptionDigest !== undefined &&
-          job.observedDescriptionDigest !== coherent.description.observedDescriptionDigest) ||
-        (job.projectionDigest !== undefined &&
-          job.projectionDigest !== coherent.description.projection.projectionDigest)
-      )
-        return detailFailure(
-          "description_changed",
-          "Pull request description changed after admission.",
-          "stale_request",
-        );
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       if (job.requestAuthority !== "manual" && checks.some((check) => check.running === true))
         return detailFailure("ci_running", "CI is still running for this exact head.", "ci_running");
@@ -1561,11 +1550,6 @@ async function createProductionRoleRuntime(
             )
               return reject("request_not_active");
             if (
-              latest.description.observedDescriptionDigest !== job.observedDescriptionDigest ||
-              latest.description.projection.projectionDigest !== job.projectionDigest
-            )
-              return reject("description_changed");
-            if (
               job.requestAuthority !== "manual" &&
               options.repositories.hasEffectiveFormalReview(
                 repository.id,
@@ -1598,13 +1582,6 @@ async function createProductionRoleRuntime(
             if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
             if (target.state !== "OPEN" || (target.isDraft && job.requestAuthority !== "manual"))
               return reject("request_not_active");
-            if (
-              typeof target.title !== "string" ||
-              typeof target.body !== "string" ||
-              createDescriptionObservationV1({ title: target.title, body: target.body }).observedDescriptionDigest !==
-                job.observedDescriptionDigest
-            )
-              return reject("description_changed");
             if (target.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase())
               return reject("request_not_active");
             const finalRepository = options.repositories.getEnabledRepository(repository.id);

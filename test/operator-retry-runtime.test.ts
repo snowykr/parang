@@ -1,11 +1,11 @@
-// Operator retry, and the requeue of a review a worker shutdown interrupted, through the real control and
-// worker runtimes, the dashboard handler and the CLI.
+// Operator retry, the requeue of a review a worker shutdown interrupted, and ordinary pull request events while a
+// review runs, through the real control and worker runtimes, the dashboard handler and the CLI.
 // The GitHub gateway and the model session are the only fakes.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
@@ -121,6 +121,7 @@ interface CardView {
 interface World {
   readonly database: ParangDatabase;
   readonly repositories: Repositories;
+  readonly configured: typeof repository;
   readonly live: Live;
   readonly session: { mode: "ok" | "throw" | "hang"; hook?: (() => Promise<void> | void) | undefined };
   readonly counts: { launches: number };
@@ -151,7 +152,10 @@ interface World {
 const offersRetry = (card: CardView | undefined): boolean =>
   card !== undefined && typeof card.jobId === "string" && card.retryable === true;
 
-async function makeWorld(options: { requested?: boolean; timeoutMs?: number } = {}): Promise<World> {
+async function makeWorld(
+  options: { requested?: boolean; timeoutMs?: number; requirePassedCi?: boolean } = {},
+): Promise<World> {
+  const configured = { ...repository, requirePassedCi: options.requirePassedCi ?? repository.requirePassedCi };
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   const live: Live = {
@@ -242,7 +246,7 @@ async function makeWorld(options: { requested?: boolean; timeoutMs?: number } = 
       };
     },
   } as unknown as GhGateway;
-  repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+  repositories.upsertRepository({ ...configured, githubHost: "github.com" });
 
   const jobs = (): JobView[] =>
     database.sqlite
@@ -255,6 +259,7 @@ async function makeWorld(options: { requested?: boolean; timeoutMs?: number } = 
   const w = {
     database,
     repositories,
+    configured,
     live,
     session,
     counts,
@@ -270,7 +275,7 @@ async function makeWorld(options: { requested?: boolean; timeoutMs?: number } = 
   } as World;
 
   w.rebuild = async () => {
-    const config = { providers: { github: {} }, repositories: [repository] };
+    const config = { providers: { github: {} }, repositories: [configured] };
     w.control = await createProductionControlRuntime({
       config,
       repositories,
@@ -363,7 +368,7 @@ async function makeWorld(options: { requested?: boolean; timeoutMs?: number } = 
     const dispatchPassedReview = createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest());
     for (const pending of repositories.listPendingCiObservations(4, true)) {
       const observation = await w.control.refreshCi(
-        repository,
+        configured,
         pending.pullRequestNumber,
         pending.headSha,
         pending.requestAuthority === "manual",
@@ -410,17 +415,20 @@ interface Built {
 }
 
 /** An assigned review of required CI, admitted as the daemon admits it (refreshCi -> processCiObservation). */
-async function assigned(history: History = "passed-only", options: { timeoutMs?: number } = {}): Promise<Built> {
+async function assigned(
+  history: History = "passed-only",
+  options: { timeoutMs?: number; requirePassedCi?: boolean } = {},
+): Promise<Built> {
   const w = await makeWorld(options);
   w.live.checks = history === "pending-then-passed" ? [] : [...PASSED];
   w.observeRequest();
   if (history === "pending-then-passed") {
-    const unproven = await w.control.refreshCi(repository, 7, HEAD_A);
+    const unproven = await w.control.refreshCi(w.configured, 7, HEAD_A);
     expect(unproven).toMatchObject({ status: "PENDING" });
     expect(processCiObservation(w.repositories, unproven!).job).toBeNull();
     w.live.checks = [...PASSED];
   }
-  const observation = await w.control.refreshCi(repository, 7, HEAD_A);
+  const observation = await w.control.refreshCi(w.configured, 7, HEAD_A);
   const admitted = processCiObservation(w.repositories, observation!);
   if (admitted.job === null) throw new Error("assigned exact head did not admit");
   return { w, jobId: admitted.job.id };
@@ -1238,6 +1246,118 @@ for (const [change, code] of [
           ...(change === "the head moved" ? [{ head_sha: "d".repeat(40), state: "COMPLETED" }] : []),
         ]);
         expect(w.posts).toEqual(change === "the head moved" ? ["APPROVE"] : []);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+// Ordinary events while a review runs. A review is the analysis of one exact head: once claimed, a description
+// edit or a CI change on that head neither cancels it, nor re-analyses it, nor refuses its POST. If the posted
+// review turns out wrong, the operator presses Retry.
+const EDITED_BODY = "Review body, edited while the review runs";
+
+/** The `edited` pull_request webhook the daemon receives for a title or body change. */
+async function deliverEditedWebhook(w: World, deliveryId: string): Promise<void> {
+  w.repositories.upsertRepository({ ...w.configured, githubHost: "github.com", useWebhook: true });
+  await dispatchDaemonWebhook(
+    w.repositories,
+    { providers: { github: {} }, repositories: [{ ...w.configured, useWebhook: true }] },
+    { ...w.control, abortReviewJob: (jobId: string, reason: string) => w.worker.abortReviewJob?.(jobId, reason) },
+    {
+      deliveryId,
+      event: "pull_request",
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        pull_request: { number: 7, head: { sha: w.live.headSha }, base: { sha: BASE }, title: "ignored", body: "x" },
+        sender: { login: "contributor" },
+      },
+    },
+    createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+  );
+}
+
+/** Nothing reviews the pull request again: the control plane and the worker each get another turn. */
+async function expectSettled(w: World, posts: readonly string[], launches: number): Promise<void> {
+  await w.poll();
+  expect(await w.work()).toEqual({ ran: false });
+  await w.controlPass();
+  expect(await w.work()).toEqual({ ran: false });
+  expect(w.posts).toEqual([...posts]);
+  expect(w.counts.launches).toBe(launches);
+}
+
+for (const via of ["CI poll", "edited webhook"] as const)
+  test(
+    `a description edit observed by the ${via} during an automatic review: the review is posted once, without a second analysis`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        w.session.hook = async () => {
+          w.live.body = EDITED_BODY;
+          if (via === "edited webhook") await deliverEditedWebhook(w, "edited-mid-run");
+          await w.poll();
+          expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
+        };
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.jobs()).toMatchObject([
+          { id: jobId, head_sha: HEAD_A, state: "COMPLETED", completion_code: "completed_publication", runs: 1 },
+        ]);
+        expect(w.actions()).toEqual(["CONFIRMED"]);
+        await expectSettled(w, ["APPROVE"], 1);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a description edit during a manual review: the review is posted once, without a second analysis",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      w.session.hook = async () => {
+        w.live.body = EDITED_BODY;
+        await w.poll();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, state: "COMPLETED", completion_code: "completed_publication", request_authority: "manual" },
+      ]);
+      await expectSettled(w, ["COMMENT"], 1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const [change, requirePassedCi, apply] of [
+  [
+    "a description edit",
+    true,
+    (w: World) => {
+      w.live.body = EDITED_BODY;
+    },
+  ],
+] as const)
+  test(
+    `${change} while a review is queued${requirePassedCi ? " (required CI)" : ""}: the review is neither lost nor posted twice`,
+    async () => {
+      const { w } = await assigned("passed-only", { requirePassedCi });
+      try {
+        apply(w);
+        await w.poll();
+        // CI passes again; the queued review is claimed only now.
+        w.live.checks = [...PASSED];
+        await w.poll();
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.jobs().filter((job) => job.state === "COMPLETED")).toHaveLength(1);
+        await expectSettled(w, ["APPROVE"], 1);
       } finally {
         w.close();
       }

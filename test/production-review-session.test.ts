@@ -1218,7 +1218,6 @@ for (const scenario of [
           "disabled",
           "head_drift",
           "base_drift",
-          "description_drift",
           "author_drift",
           "identity_drift",
           "configured_login_renamed",
@@ -1230,7 +1229,6 @@ for (const scenario of [
             disabled: "self_review_unpublishable",
             head_drift: "head_changed",
             base_drift: "base_changed",
-            description_drift: "description_changed",
             author_drift: "request_not_active",
             identity_drift: "request_not_active",
             configured_login_renamed: "publication_prepost_transient",
@@ -1258,7 +1256,8 @@ for (const scenario of [
           expect(execution.detail).not.toHaveProperty("reviewId");
           expect(postedPayload).toMatchObject({ commit_id: headSha });
           // A live mode change selects COMMENT for the same completed analysis;
-          // it does not discard the attempt.
+          // it does not discard the attempt. A description edited after the
+          // analysis does not discard it either.
           expect(postedPayload?.event).toBe(
             scenario === "self" || scenario === "not_requested" || scenario === "mode_drift" ? "COMMENT" : "APPROVE",
           );

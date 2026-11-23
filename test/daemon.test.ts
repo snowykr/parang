@@ -2946,33 +2946,32 @@ test("edited webhook with an obsolete same-config digest records evidence withou
         sender: { login: "owner" },
       },
     };
-    const listActiveReviewJobs = repositories.listActiveReviewJobs.bind(repositories);
     let currentJobId: string | undefined;
-    let policyChanged = false;
-    repositories.listActiveReviewJobs = (repositoryId, limit) => {
-      if (!policyChanged) {
-        policyChanged = true;
-        repositories.upsertRepository(current);
-        const currentJob = repositories.recordCiAndEnqueue(current.id, 7, headSha, "PASSED", undefined, {
-          baseSha,
-          reviewConfigId: current.reviewConfigId!,
-          policyDigest: current.policyDigest,
-          requestEpoch,
-          observedDescriptionDigest: currentDescription.observedDescriptionDigest,
-          projectionDigest: currentDescription.projection.projectionDigest,
-        });
-        if (!currentJob) throw new Error("expected a current-policy job");
-        currentJobId = currentJob.id;
-        expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
-      }
-      return listActiveReviewJobs(repositoryId, limit);
+    let requestReads = 0;
+    // The policy moves after the edit's request was revalidated, just before its admission.
+    const changePolicy = () => {
+      repositories.upsertRepository(current);
+      const currentJob = repositories.recordCiAndEnqueue(current.id, 7, headSha, "PASSED", undefined, {
+        baseSha,
+        reviewConfigId: current.reviewConfigId!,
+        policyDigest: current.policyDigest,
+        requestEpoch,
+        observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+        projectionDigest: currentDescription.projection.projectionDigest,
+      });
+      if (!currentJob) throw new Error("expected a current-policy job");
+      currentJobId = currentJob.id;
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
     };
 
     await dispatchDaemonWebhook(
       repositories,
       { providers: {}, repositories: [captured] },
       {
-        isReviewRequested: async () => ({ requested: true, requestEpoch }),
+        isReviewRequested: async () => {
+          if (++requestReads === 2) changePolicy();
+          return { requested: true, requestEpoch };
+        },
         refreshCi: async () => {
           return {
             repositoryId: captured.id,

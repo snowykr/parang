@@ -133,7 +133,7 @@ test("GitHub authority history fails closed above its supported bound", async ()
   );
 });
 
-test("review admission preserves description and effective-review guards despite epoch divergence", async () => {
+test("review admission preserves the effective-review guard despite epoch divergence", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -281,11 +281,11 @@ test("review admission preserves description and effective-review guards despite
       },
     });
 
+    // A job without a request epoch is not refused by the request guard: it reaches the analysis.
     const { requestEpoch: _sealedEpoch, ...legacyBase } = claimed!;
-    const legacy = { ...legacyBase, id: "legacy-authority-probe", observedDescriptionDigest: "0".repeat(64) };
-    const legacyResult = await runtime.executeReview(legacy);
-    expect(legacyResult.completion?.code).not.toBe("request_not_active");
-    expect(legacyResult).toMatchObject({ completion: { code: "description_changed" } });
+    const legacy = { ...legacyBase, id: "legacy-authority-probe" };
+    await expect(runtime.executeReview(legacy)).rejects.toThrow("worktree must not be created");
+    expect(worktrees).toBe(1);
     const r1SubmittedAt = new Date(Date.parse(durableEpoch) + 1_000).toISOString();
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
@@ -326,11 +326,9 @@ test("review admission preserves description and effective-review guards despite
         user: { login: "snowykr" },
       },
     ];
-    const r2Probe = { ...r2Claimed!, observedDescriptionDigest: "0".repeat(64) };
-    expect(await runtime.executeReview(r2Probe)).toMatchObject({
-      completion: { code: "description_changed" },
-    });
-    expect(worktrees).toBe(0);
+    // R1 answered the stale request only: R2 is not refused and reaches the analysis.
+    await expect(runtime.executeReview(r2Claimed!)).rejects.toThrow("worktree must not be created");
+    expect(worktrees).toBe(2);
   } finally {
     database.close();
   }

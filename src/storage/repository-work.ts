@@ -5118,8 +5118,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC, rowid DESC LIMIT 1",
         )
         .get(input.repositoryId, input.pullRequestNumber, input.headSha);
-      if (current?.request_authority === "manual" && (current.state === "QUEUED" || current.state === "RUNNING"))
-        return { outcome: "not_admitted" };
+      if (current?.request_authority === "manual" && current.state === "QUEUED") return { outcome: "not_admitted" };
+      // A claimed review is the analysis of this exact head and is published as
+      // it is: the edit neither cancels nor re-analyses it.
+      const claimed = this.database.sqlite
+        .query<{ id: string }, [string, number, string]>(
+          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND state = 'RUNNING' LIMIT 1",
+        )
+        .get(input.repositoryId, input.pullRequestNumber, input.headSha);
+      if (claimed !== null && claimed !== undefined) return { outcome: "not_admitted" };
       const identityMatches =
         current !== null &&
         current !== undefined &&
@@ -6052,10 +6059,11 @@ export class RepositoryWork extends RepositoryLifecycle {
             Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)))
       )
         return mapJob(existing);
+      // A claimed review keeps analysing the head it claimed when the PR
+      // description is edited meanwhile.
       if (
         existing !== null &&
         existing.state === "RUNNING" &&
-        descriptionIdentityMatches &&
         (existing.request_epoch ?? null) === (epoch.requestEpoch ?? null)
       ) {
         this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);

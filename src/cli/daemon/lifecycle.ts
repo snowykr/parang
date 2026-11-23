@@ -1112,15 +1112,6 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     { outcome: "not_admitted", reason: "request_not_active" },
                   );
                 } else {
-                  const runningAutomatic = repositories
-                    .listActiveReviewJobs(repository.id)
-                    .filter(
-                      (job) =>
-                        job.pullRequestNumber === pending.pullRequestNumber &&
-                        job.state === "RUNNING" &&
-                        job.requestAuthority !== "manual",
-                    )
-                    .map((job) => job.id);
                   const outcome = repositories.reconcileAutomaticDescriptionEdit({
                     repositoryId: refreshed.repositoryId,
                     pullRequestNumber: refreshed.pullRequestNumber,
@@ -1138,8 +1129,6 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     projectionDigest: refreshed.projectionDigest ?? "",
                     ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
                   });
-                  if (outcome.outcome !== "unchanged" && outcome.outcome !== "stale")
-                    for (const jobId of runningAutomatic) runtime.abortReviewJob?.(jobId, "PR description changed");
                   repositories.appendAudit(
                     refreshed.repositoryId,
                     "review.description_edit_admission",
