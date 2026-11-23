@@ -6514,7 +6514,7 @@ for (const retry of ["execution", "operator"] as const) {
         repositories.failReviewJob(running.id, running.claimToken, "transient lane failure");
         const snapshotId = repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
         expect(
-          repositories.retryOperatorReview(running.id, undefined, () =>
+          repositories.retryOperatorReview(running.id, undefined, "a".repeat(40), () =>
             repositories.enqueueReviewForPassedHead(
               repository.id,
               7,

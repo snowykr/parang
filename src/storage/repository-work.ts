@@ -2182,11 +2182,18 @@ export class RepositoryWork extends RepositoryLifecycle {
    * names its pull request; the newest attempt of that pull request decides.
    * Retryable is every review that is neither live nor published: failed,
    * cancelled, stopped, or deferred and not yet claimable. The only refusals
-   * are a live review, a published one, and an unresolved review POST.
+   * are a live review, a published one, and an unresolved review POST of the
+   * head the retry would review.
+   *
+   * `headSha` is that head. The retry call passes the head GitHub reports now
+   * and is the authority; the card's Retry button cannot see GitHub and
+   * leaves it out, so the newest attempt's head stands in for it. `null`
+   * skips the POST check, for a caller that has not read GitHub yet.
    */
   operatorRetryDisposition(
     jobId: string,
     activeStops: readonly ActiveOperatorStop[] = this.activeOperatorStops(),
+    headSha?: string | null,
   ): OperatorRetryDisposition {
     if (typeof jobId !== "string" || jobId.length === 0) return { outcome: "not_found" };
     const job = this.database.sqlite
@@ -2262,9 +2269,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       .get(job.repository_id, job.pull_request_number);
     if (attempt === null || attempt === undefined) return { outcome: "not_found" };
     if (attempt.state === "COMPLETED" || attempt.answered === 1) return { outcome: "blocked_publication_committed" };
-    // The newest attempt's head is the one a retry would review again; the
-    // admission itself re-checks the head GitHub reports now.
-    if (this.manualAdmissionPublicationFenced(job.repository_id, job.pull_request_number, attempt.head_sha))
+    if (
+      headSha !== null &&
+      this.manualAdmissionPublicationFenced(job.repository_id, job.pull_request_number, headSha ?? attempt.head_sha)
+    )
       return { outcome: "blocked_publication_unresolved" };
     return {
       outcome: "retryable",
@@ -2278,21 +2286,23 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   /**
    * Atomically retries one review for the operator: re-evaluates the retry
-   * disposition, releases the captured operator stop when there is one, and
-   * admits the caller's freshly GitHub-validated manual request. The callback
+   * disposition for `headSha`, the head GitHub reports now, releases the
+   * captured operator stop when there is one, and admits the caller's freshly
+   * GitHub-validated manual request of that head. The callback
    * runs inside this transaction, so its nested storage writes roll back when
    * it does not return the same repository/PR in QUEUED state.
    */
   retryOperatorReview(
     jobId: string,
     stopToken: string | undefined,
+    headSha: string,
     enqueue: () => ReviewJob | null,
   ): RetryReviewOutcome {
     const rollback = Symbol("operator_retry_rollback");
     try {
       return this.database.transaction(() => {
         const stops = this.activeOperatorStops();
-        const disposition = this.operatorRetryDisposition(jobId, stops);
+        const disposition = this.operatorRetryDisposition(jobId, stops, headSha);
         if (disposition.outcome !== "retryable") return disposition.outcome;
         // A stop recorded or released since the caller looked is a newer
         // operator decision; this retry no longer speaks for it.
@@ -5320,8 +5330,8 @@ export class RepositoryWork extends RepositoryLifecycle {
 
     return this.database.transaction((): CiObservationAdmissionOutcome => {
       const repository = this.getEnabledRepository(input.repositoryId);
-      // A closed or draft pull request (CANCELLED) still ends the queued and
-      // running reviews of a repository that is switched off or removed;
+      // A closed pull request (CANCELLED) still ends the queued and running
+      // reviews of a repository that is switched off or removed;
       // anything else is only recorded for it.
       if (!repository && input.status !== "CANCELLED") {
         this.recordCiSnapshot(
@@ -5457,7 +5467,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const repository = this.getEnabledRepository(repositoryId);
       if (!repository) {
         // Nothing is admitted for a repository that is switched off or removed,
-        // but a closed or draft pull request still ends its live reviews.
+        // but a closed pull request still ends its live reviews.
         if (status === "CANCELLED")
           this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
         return null;
@@ -5505,7 +5515,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT head_sha FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
         )
         .get(repositoryId, pullRequestNumber, headSha);
-      // CANCELLED is the closed or draft pull request, which stops its reviews.
+      // CANCELLED is the closed pull request, which stops its reviews.
       if (status === "CANCELLED" && !activeRequest) {
         this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
         return null;

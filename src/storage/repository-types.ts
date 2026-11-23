@@ -909,7 +909,7 @@ export type RetryReviewOutcome =
   | "terminal"
   /** The review was already published for that head and request. */
   | "blocked_publication_committed"
-  /** A review POST for the pull request is still being reconciled. */
+  /** A review POST for the head it would review is still being reconciled. */
   | "blocked_publication_unresolved"
   /** The pull request is closed or merged. */
   | "blocked_closed"

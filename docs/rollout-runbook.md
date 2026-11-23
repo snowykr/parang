@@ -734,11 +734,12 @@ gates the worker but does not create a dashboard settings row; changing the file
 does not live-reload concurrency or override a saved positive dashboard target.
 
 An explicit dashboard/chat stop applies to the head that was stopped: that head
-stays in **Inactive** and is not run again until the operator uses **Retry** or
-**Hide stopped card**. A new head of the same pull request (a new commit or a
-force-push) is reviewed by the usual automatic path, and the card then follows
-that head; a later Stop or Retry on the pull request supersedes the earlier stop. Hiding only removes the card from the
-dashboard; it preserves the stop, request history, and published reviews. The
+stays in **Inactive** and is not run again until the operator uses **Retry**;
+**Hide stopped card** only removes the card. A new head of the same pull request
+(a new commit or a force-push) is reviewed by the usual automatic path, and the
+card then follows that head; a later Stop or Retry on the pull request
+supersedes the earlier stop. Hiding only removes the card from the dashboard; it
+preserves the stop, request history, and published reviews. The
 dismissal survives restarts and applies to that stop, not a later stop after an
 explicit retry. `POST /dashboard/api/dismiss-stopped` requires the displayed
 card's `jobId` and `stopToken`; a stale stop identity is rejected with HTTP 409.
@@ -763,8 +764,8 @@ worker claims at once. Required CI is recorded but not waited for, because the
 attempt is the operator's own request. A retry is refused, queuing nothing,
 when the review is queued or running (`terminal`), when it was already published
 for that head and request (`blocked_publication_committed`), while a review POST
-for the head it would review is unresolved (`blocked_publication_unresolved`), or when
-the pull request is closed or merged (`blocked_closed`); the dashboard answers
+for the head it would review is unresolved (`blocked_publication_unresolved`),
+or when the pull request is closed or merged (`blocked_closed`); the dashboard answers
 409 with that code and the CLI exits 4 (`CONFLICT`) with the reason. The same
 409 / `CONFLICT` with `blocked_stale` means the pull request's current state did
 not admit an attempt, for example because a stop was recorded or released while
@@ -772,9 +773,9 @@ the retry was in flight. A manual review request (dashboard **Queue review**,
 `parang review request`, or a retry) is refused only while a review POST of the
 same head is unresolved (`POST_FENCED`, `AMBIGUOUS` or `RECONCILING`), since only
 then could a second review be posted; an unresolved POST on an older head of the
-pull request does not refuse a manual review of the current head. Whether the repository is listed or has automatic reviews
-on does not matter to a retry. When GitHub cannot be
-read the dashboard answers 502 `retry_validation_failed` and the CLI fails;
+pull request does not refuse a manual review of the current head. Whether the
+repository is listed or has automatic reviews on does not matter to a retry.
+When GitHub cannot be read the dashboard answers 502 `retry_validation_failed` and the CLI fails;
 nothing is queued and a stop stays in place. An unknown job is 404 /
 `NOT_FOUND`. A retried run that fails again stays failed with the
 Retry button; nothing runs it again until the operator retries it or the

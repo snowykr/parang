@@ -754,3 +754,30 @@ for (const off of ["switched off", "removed"] as const)
       w.database.close();
     }
   });
+
+for (const off of ["switched off", "removed"] as const)
+  test(`${off} while running: a review of a pull request that is closed is ended and nothing is posted`, async () => {
+    const w = await makeWorld();
+    try {
+      const jobId = await w.automatic(7, "1".repeat(40));
+      w.session.hook = async () => {
+        expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
+        const response =
+          off === "switched off"
+            ? await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } })
+            : await w.http(`/dashboard/api/repositories/${listed.id}`, { method: "DELETE" });
+        expect(response.status).toBe(200);
+        w.pulls.get("acme/widget#7")!.state = "CLOSED";
+        await w.controlPass();
+      };
+      expect(await w.work()).toBe(true);
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "CANCELLED", completion_code: "request_not_active" }]);
+      expect(w.posts).toEqual([]);
+      await w.controlPass();
+      expect(await w.work()).toBe(false);
+      expect(w.jobs()).toHaveLength(1);
+      expect(w.posts).toEqual([]);
+    } finally {
+      w.database.close();
+    }
+  });
