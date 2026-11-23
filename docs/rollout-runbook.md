@@ -749,8 +749,7 @@ intact; repeated clicks cannot admit duplicate attempts.
 neither live nor published offers it: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
 cancelled one (`claim_cancelled`, `request_not_active`,
-`controller_policy_changed`, a repository-level `operator_stopped`), and a
-queued one still waiting out a deferral. The button and
+`controller_policy_changed`), and a queued one still waiting out a deferral. The button and
 `parang review retry <job-id>` do the same thing: observe the pull request on
 GitHub and queue a fresh manual-authority attempt at its current head, which the
 worker claims at once. Required CI is recorded but not waited for, because the
@@ -776,7 +775,7 @@ has had three attempts, and then fails visibly.
 ## Upgrading a schema-82 deployment
 
 This is the procedure for moving a deployment of the previous release (schema
-82, engine launched as the `gjc` CLI) to this one (schema 92, sandboxed SDK
+82, engine launched as the `gjc` CLI) to this one (schema 93, sandboxed SDK
 review process). The statements about migration, cancelled work, the missing
 host, the schema check, start order and checkouts were measured against a
 file-backed database written by the previous release's own storage code. The two
@@ -785,7 +784,7 @@ the last bullet below is reasoning from the code, not a measurement.
 
 What the upgrade does to existing state:
 
-- **The schema change cannot be undone in place.** Migrations 83 to 92 commit one
+- **The schema change cannot be undone in place.** Migrations 83 to 93 commit one
   at a time, and the previous release refuses any database above 82. The way back
   is a copy of the database taken before any new binary opened it. That includes
   the offline `parang repo ...` commands, which migrate on open.
@@ -1104,7 +1103,7 @@ downgrade; never delete migration rows or execution receipts to force acceptance
 Issue #47's unified native publication implementation advances the database to
 schema **86** with exact-claim native provenance guards. A schema-85 runtime cannot
 open that retained database. This version of Parang migrates the database to schema
-**92** on open; a schema-86 runtime cannot open a retained schema-92 database.
+**93** on open; a schema-86 runtime cannot open a retained schema-93 database.
 The schema-85 fallback qualification below applies only to a retained schema-85
 database. Retain newer databases and qualify a correction compatible with the actual
 retained schema rather than selecting that older baseline. This does not authorize

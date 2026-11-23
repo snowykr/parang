@@ -38,8 +38,9 @@ export function policyReviewConfigId(
         owner: repository.owner,
         name: repository.name,
         defaultBranch: repository.defaultBranch,
-        // Constant so that toggling automatic reviews never rotates the identity
-        // and existing identities (all computed with enabled = true) stay stable.
+        // Constant so that toggling automatic reviews never rotates the identity.
+        // Identities of enabled rows stay as they were; a row that was disabled
+        // before this was constant gets a new identity once, at its first seed.
         enabled: true,
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],

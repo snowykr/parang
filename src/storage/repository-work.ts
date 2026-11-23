@@ -5512,7 +5512,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     FROM authorities JOIN ci_snapshots AS current ON current.repository_id = authorities.repository_id
       AND current.pull_request_number = authorities.pull_request_number AND current.head_sha = authorities.head_sha
       JOIN latest_ci_by_head AS latest ON latest.rowid = current.rowid
+      JOIN repositories ON repositories.id = current.repository_id
     WHERE current.status IN ('PENDING','FAILED','PASSED')
+      -- A switched-off or removed repository keeps refreshing CI only for a head
+      -- with a queued or running review; its other rows would hold the window.
+      AND ((repositories.enabled = 1 AND repositories.listed = 1) OR EXISTS (
+        SELECT 1 FROM review_jobs AS live WHERE live.repository_id = current.repository_id
+          AND live.pull_request_number = current.pull_request_number AND lower(live.head_sha) = lower(current.head_sha)
+          AND live.state IN ('QUEUED','RUNNING')
+      ))
       AND (? = 0 OR authorities.review_request_at IS NOT NULL OR EXISTS (
         SELECT 1 FROM review_jobs AS admitted WHERE admitted.repository_id = current.repository_id
           AND admitted.pull_request_number = current.pull_request_number AND lower(admitted.head_sha) = lower(current.head_sha)
