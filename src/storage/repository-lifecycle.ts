@@ -281,37 +281,40 @@ export class RepositoryLifecycle {
       );
       if (conflict) return false;
       const timestamp = now();
-      this.database.sqlite
-        .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at, listed)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(
-          input.id,
-          input.provider,
-          input.externalId,
-          input.owner,
-          input.name,
-          input.defaultBranch,
-          bool(input.enabled),
-          webhookBool(input.useWebhook),
-          input.ciSource ?? "rest_check_runs",
-          bool(input.requirePassedCi),
-          ciChecks(input.requiredCiChecks),
-          bool(input.commentOnSelfReview),
-          input.reviewConfigId ?? null,
-          input.policyDigest ?? null,
-          input.githubHost ?? null,
-          input.webhookUrl ?? null,
-          input.webhookId ?? null,
-          input.webhookState ??
-            (input.useWebhook === true ? "enabling" : input.webhookId === undefined ? "disabled" : "cleanup_pending"),
-          input.webhookLastError ?? null,
-          input.webhookAttempts ?? 0,
-          input.webhookNextAttemptAt ?? null,
-          timestamp,
-          timestamp,
-          input.listed === false ? 0 : 1,
-        );
-      return true;
+      // A row inserted by another process since the check above is left as it is.
+      return (
+        this.database.sqlite
+          .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at, listed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(provider, external_id) DO NOTHING`)
+          .run(
+            input.id,
+            input.provider,
+            input.externalId,
+            input.owner,
+            input.name,
+            input.defaultBranch,
+            bool(input.enabled),
+            webhookBool(input.useWebhook),
+            input.ciSource ?? "rest_check_runs",
+            bool(input.requirePassedCi),
+            ciChecks(input.requiredCiChecks),
+            bool(input.commentOnSelfReview),
+            input.reviewConfigId ?? null,
+            input.policyDigest ?? null,
+            input.githubHost ?? null,
+            input.webhookUrl ?? null,
+            input.webhookId ?? null,
+            input.webhookState ??
+              (input.useWebhook === true ? "enabling" : input.webhookId === undefined ? "disabled" : "cleanup_pending"),
+            input.webhookLastError ?? null,
+            input.webhookAttempts ?? 0,
+            input.webhookNextAttemptAt ?? null,
+            timestamp,
+            timestamp,
+            input.listed === false ? 0 : 1,
+          ).changes === 1
+      );
     });
   }
   /** Applies policy fields, intent, job revocation, and identity rotation atomically. */
