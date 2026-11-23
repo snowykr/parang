@@ -4328,6 +4328,12 @@ test("dashboard review executions preserve safe failure and cancellation diagnos
         expected: "timeout",
         summary: "Review execution timed out.",
       },
+      ...["45", "60", "1440"].map((minutes) => ({
+        error: `Review session exceeded its ${minutes} minute deadline.: ${secret}`,
+        code: "runtime_failure",
+        expected: "timeout",
+        summary: "Review execution timed out.",
+      })),
       {
         error: `GraphQL: API rate limit exceeded ${secret}`,
         code: "runtime_failure",

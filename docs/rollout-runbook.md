@@ -62,11 +62,15 @@ Durable dashboard cancellations reach worker children on the next claim heartbea
 
 ### Native review execution budget
 
-Each native review receives its own default 60-minute host execution deadline.
-This is a safety ceiling, not an investigation target: finish when the review has
+Each native review receives its own host execution deadline: 60 minutes by
+default, or the whole number of minutes in `PARANG_REVIEW_DEADLINE_MINUTES` in the
+worker's environment. The worker refuses to start when that value is 0, not an
+integer, or above 35791 (the longest timer the platform accepts); restart the
+worker after changing it. The failure detail names the configured minutes. This
+is a safety ceiling, not an investigation target: finish when the review has
 sufficient evidence. The timer starts after controller worktree preparation and
 before native analysis; workspace preparation and final cleanup/drain do not share
-an aggregate 60-minute worker budget. Concurrent and subsequent reviews each get
+an aggregate worker budget. Concurrent and subsequent reviews each get
 their own timer. The worker scheduler and Linux command supervisor impose no
 additional aggregate execution deadline.
 
@@ -84,7 +88,7 @@ analysis. The host awaits session settlement before workspace cleanup, and the
 supervisor requires descendant drain proof and output EOF before acknowledging
 completion. Cancellation sends SIGTERM and escalates after 250 milliseconds;
 that grace is not a cleanup completion guarantee. Drain/cleanup and remote API
-responses can extend total elapsed time beyond 60 minutes. There is no normal
+responses can extend total elapsed time beyond the deadline. There is no normal
 service runtime limit in either supported worker unit. On an explicit service
 stop, both system and user units instead apply a 90-second stop budget with
 `KillMode=control-group`; forced termination at that boundary must not be treated
