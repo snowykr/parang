@@ -1982,6 +1982,30 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .map((row) => `${row.repository_id}:${row.pull_request_number}`),
     );
+    // A completion (a confirmed publication, a remote formal review, a
+    // completed run of an earlier request of the same row) no longer decides
+    // the card once the pull request's newest attempt was requested after it,
+    // as when the operator runs a published head again: that attempt's card
+    // shows instead (queued, running, failed with Retry, or completed again by
+    // its own publication).
+    const newestAttemptRequestedAt = new Map<string, number>(
+      this.database.sqlite
+        .query<{ repository_id: string; pull_request_number: number; requested_at: string }, []>(
+          `SELECT jobs.repository_id, jobs.pull_request_number, jobs.requested_at FROM review_jobs AS jobs
+           WHERE jobs.rowid = ${newestAttemptRowid("jobs.repository_id", "jobs.pull_request_number")}`,
+        )
+        .all()
+        .map((row) => [`${row.repository_id}:${row.pull_request_number}`, Date.parse(row.requested_at)] as const),
+    );
+    const completionSuperseded = (key: string, completedAt: string | null | undefined): boolean => {
+      const requestedAt = newestAttemptRequestedAt.get(key);
+      return (
+        requestedAt !== undefined &&
+        typeof completedAt === "string" &&
+        Number.isFinite(Date.parse(completedAt)) &&
+        requestedAt > Date.parse(completedAt)
+      );
+    };
     const activeStops = this.activeOperatorStops();
     const jobs = this.database.sqlite
       .query<DashboardCardJobRow, [string, string]>(`WITH operator_stops AS (
@@ -2036,7 +2060,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
         WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch
         ORDER BY actions.updated_at DESC, actions.id DESC LIMIT 1) AS publication_state,
-      (SELECT runs.verdict FROM review_runs AS runs WHERE runs.job_id = jobs.id AND runs.state = 'COMPLETED' ORDER BY runs.attempt DESC LIMIT 1) AS completed_verdict,
+      (SELECT runs.verdict FROM review_runs AS runs WHERE runs.job_id = jobs.id AND runs.state = 'COMPLETED'
+        AND julianday(runs.started_at) >= julianday(jobs.requested_at)
+        ORDER BY runs.attempt DESC LIMIT 1) AS completed_verdict,
       (SELECT actions.action_key FROM action_reservations AS actions WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC, actions.id DESC LIMIT 1) AS completed_action_key,
       (SELECT json_extract(actions.detail_json, '$.code') FROM action_reservations AS actions WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC, actions.id DESC LIMIT 1) AS completed_publication_code,
       (SELECT actions.confirmed_at FROM action_reservations AS actions WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC, actions.id DESC LIMIT 1) AS completed_submitted_at,
@@ -2889,6 +2915,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const key = keyOf(publication.repository_id, publication.pull_request_number);
       if (terminalPullRequestKeys.has(key)) continue;
       if (cards.has(key)) continue;
+      if (publication.state === "COMPLETED" && completionSuperseded(key, publication.completed_at)) continue;
       const observedHead = observedHeads.get(key);
       if (observedHead !== undefined && !sameHead(observedHead, publication.head_sha)) continue;
       const publicationJob =
@@ -2956,7 +2983,9 @@ export class RepositoryWork extends RepositoryLifecycle {
             row.stale_reason === "new_request",
         );
         const remoteReview = completedReviews.some(
-          (review) => keyOf(review.repositoryId, review.pullRequestNumber) === key,
+          (review) =>
+            keyOf(review.repositoryId, review.pullRequestNumber) === key &&
+            !completionSuperseded(key, review.submittedAt),
         );
         if (
           (invalidation === undefined || Date.parse(job.requested_at) > Date.parse(invalidation.observed_at)) &&
@@ -2968,7 +2997,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     }
     for (const review of completedReviews) {
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
-      if (terminalPullRequestKeys.has(key)) continue;
+      if (terminalPullRequestKeys.has(key) || completionSuperseded(key, review.submittedAt)) continue;
       if (!cards.has(key)) cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }));
     }
     for (const ci of currentCi) {
@@ -2995,7 +3024,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     for (const review of completedReviews) {
       if (review.tag === MERGED_WITHOUT_FIX_TAG) continue;
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
-      if (shownStopKeys.has(key)) continue;
+      if (shownStopKeys.has(key) || completionSuperseded(key, review.submittedAt)) continue;
       const current = cards.get(key);
       if (current === undefined) continue;
       const request = requestByKey.get(key);

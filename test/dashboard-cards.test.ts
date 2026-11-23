@@ -2394,19 +2394,21 @@ test("matching remote resolved evidence upgrades a local provisional completion 
       { kind: "COMPLETED", completionSource: "LOCAL_PROVISIONAL" },
     ]);
 
+    // GitHub lists the review this job posted, submitted after the job was requested.
+    const submittedAt = new Date(Date.now() + 60_000).toISOString();
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 32,
       headSha: sha,
       status: "RESOLVED",
       reviewState: "APPROVED",
-      submittedAt: "2026-08-22T00:32:00.000Z",
+      submittedAt,
     });
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 32)).toMatchObject([
       {
         kind: "COMPLETED",
         completionSource: "REMOTE_VERIFIED",
-        submittedAt: "2026-08-22T00:32:00.000Z",
+        submittedAt,
         reviewState: "APPROVED",
         headSha: sha,
       },

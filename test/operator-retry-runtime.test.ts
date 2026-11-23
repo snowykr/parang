@@ -2837,3 +2837,103 @@ test(
   },
   T,
 );
+
+// A completion (a confirmed publication, a remote formal review) no longer decides the pull request's card once
+// its newest attempt was requested after it: a manual request that runs a published head again shows that attempt.
+
+/** The card of a review queued again on a published head: QUEUED, with its job and Stop. */
+async function expectQueuedCardOf(w: World, jobId: string): Promise<void> {
+  for (const pass of [false, true]) {
+    if (pass) await w.controlPass();
+    const card = await w.card();
+    expect(card).toMatchObject({ kind: "QUEUED", jobId, cancellation: { kind: "queued" } });
+  }
+}
+
+/** The run fails: the card offers Retry, and Retry posts once; the new publication then has the card. */
+async function expectFailedRunRetried(w: World, jobId: string, postsBefore: readonly string[]): Promise<void> {
+  w.session.mode = "throw";
+  expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+  expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
+  for (let pass = 0; pass < 2; pass += 1) await w.controlPass();
+  const failed = await w.card();
+  expect(failed).toMatchObject({ kind: "INACTIVE", tag: "FAILED", jobId });
+  expect(offersRetry(failed)).toBeTrue();
+  w.session.mode = "ok";
+  expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+  expect(await w.card()).toMatchObject({ kind: "QUEUED", jobId, cancellation: { kind: "queued" } });
+  expect(await w.work()).toEqual({ ran: true });
+  expect(w.posts).toEqual([...postsBefore, "COMMENT"]);
+  await w.controlPass();
+  expect(await w.work()).toEqual({ ran: false });
+  expect(w.posts).toEqual([...postsBefore, "COMMENT"]);
+  expect(await w.card()).toMatchObject({ kind: "COMPLETED", submittedAt: w.live.reviews.at(-1)!.submittedAt });
+}
+
+for (const [origin, build] of [
+  ["a manual", manualPublished],
+  ["an assigned", assignedPublished],
+] as const)
+  for (const discovered of [true, false])
+    test(
+      `after ${origin} review is published (${discovered ? "discovered" : "not yet discovered"}), a manual request's run has its card while queued and, failing, shows Retry`,
+      async () => {
+        const { w, jobId } = await build();
+        try {
+          if (discovered) await w.controlPass();
+          expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
+          const postsBefore = [...w.posts];
+          const response = await requestFromDashboard(w);
+          expect(response).toMatchObject({ status: 202, body: { status: "accepted", jobId } });
+          await expectQueuedCardOf(w, jobId);
+          await expectFailedRunRetried(w, jobId, postsBefore);
+        } finally {
+          w.close();
+        }
+      },
+      T,
+    );
+
+test(
+  "after a manual review is published, a manual request's run that publishes shows the new publication's card",
+  async () => {
+    const { w, jobId } = await manualPublished();
+    try {
+      await w.controlPass();
+      const first = await w.card();
+      expect(first).toMatchObject({ kind: "COMPLETED", submittedAt: w.live.reviews[0]!.submittedAt });
+      expect(await requestFromDashboard(w)).toMatchObject({ status: 202, body: { jobId } });
+      await expectQueuedCardOf(w, jobId);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["COMMENT", "COMMENT"]);
+      for (const pass of [false, true]) {
+        if (pass) await w.controlPass();
+        expect(await w.card()).toMatchObject({ kind: "COMPLETED", submittedAt: w.live.reviews[1]!.submittedAt });
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a published review, a closure and a reopen: a manual request's run has its card while queued and, failing, shows Retry",
+  async () => {
+    const { w, jobId } = await manualPublished();
+    try {
+      await w.controlPass();
+      w.live.state = "CLOSED";
+      await w.controlPass();
+      w.live.state = "OPEN";
+      await w.controlPass();
+      const postsBefore = [...w.posts];
+      expect(await requestFromDashboard(w)).toMatchObject({ status: 202, body: { status: "accepted", jobId } });
+      await expectQueuedCardOf(w, jobId);
+      await expectFailedRunRetried(w, jobId, postsBefore);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
