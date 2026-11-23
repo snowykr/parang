@@ -1036,8 +1036,15 @@ async function createProductionRoleRuntime(
           "review_request_removed",
         );
       let coherent: CoherentPullRequestObservation;
+      const observe = () => observeCoherentPullRequest(gateway, repository, job.pullRequestNumber, job.headSha);
       try {
-        coherent = await observeCoherentPullRequest(gateway, repository, job.pullRequestNumber, job.headSha);
+        // A description edit landing inside this read is read once more: the
+        // review analyses the description it then sees.
+        coherent = await observe().catch((error: unknown) => {
+          if (error instanceof CoherentPullRequestObservationError && error.kind === "description_drift")
+            return observe();
+          throw error;
+        });
       } catch (error) {
         if (
           !(error instanceof CoherentPullRequestObservationError) ||
@@ -1485,9 +1492,7 @@ async function createProductionRoleRuntime(
           // The preflight reads through the review's bound gateway: an in-flight
           // read is terminated and drained on deadline/shutdown/closed, and one
           // attempted afterwards never spawns a `gh` child.
-          const readPreflight = async (
-            posting: boolean,
-          ): Promise<{ commentReason: typeof commentReason } | undefined> => {
+          const readPreflight = async (): Promise<{ commentReason: typeof commentReason } | undefined> => {
             reviewAborter.signal.throwIfAborted();
             const authenticated = await gateway.verifyUser(credential.login);
             const liveConfig =
@@ -1510,12 +1515,16 @@ async function createProductionRoleRuntime(
               return reject("review_config_changed");
             if (gjcReviewPolicyDigest() !== job.policyDigest || liveRepository.policyDigest !== job.policyDigest)
               return reject("controller_policy_changed");
-            // The review stays the analysis of the head it claimed: a description
-            // edit or a CI change on that head since the claim does not refuse it.
-            const current = await gateway.getPullRequest(reviewRef);
-            if (current.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
-            if (current.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
-            if (current.state !== "OPEN" || (current.isDraft && job.requestAuthority !== "manual"))
+            const finalConfig =
+              options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
+            // No further asynchronous work before the fence: assignment and
+            // head come from the same, latest authenticated PR view. The review
+            // stays the analysis of the head it claimed: a description edit or a
+            // CI change on that head since the claim does not refuse it.
+            const target = await gateway.getPullRequest(reviewRef);
+            if (target.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
+            if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
+            if (target.state !== "OPEN" || (target.isDraft && job.requestAuthority !== "manual"))
               return reject("request_not_active");
             if (
               job.requestAuthority !== "manual" &&
@@ -1526,15 +1535,6 @@ async function createProductionRoleRuntime(
                 job.requestEpoch,
               )
             )
-              return reject("request_not_active");
-            const finalConfig =
-              options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
-            // No further asynchronous work before the fence: assignment and
-            // head come from the same, latest authenticated PR view.
-            const target = posting ? await gateway.getPullRequest(reviewRef) : current;
-            if (target.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
-            if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
-            if (target.state !== "OPEN" || (target.isDraft && job.requestAuthority !== "manual"))
               return reject("request_not_active");
             if (target.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase())
               return reject("request_not_active");
@@ -1561,7 +1561,7 @@ async function createProductionRoleRuntime(
                   : "not_requested",
             };
           };
-          const preflight = (posting: boolean) => untilAborted(reviewAborter.signal, () => readPreflight(posting));
+          const preflight = () => untilAborted(reviewAborter.signal, readPreflight);
           const outcome = await publishReview(verdict, {
             repositories: options.repositories,
             gateway,
@@ -1586,10 +1586,10 @@ async function createProductionRoleRuntime(
             jobId: job.id,
             jobClaimToken: job.claimToken,
             allowCommentTarget: true,
-            isCurrent: async () => (await preflight(false)) !== undefined,
+            isCurrent: async () => (await preflight()) !== undefined,
             currentDisposition: async () => disposition,
             verifyMutationTarget: async (): Promise<MutationTarget> => {
-              const current = await preflight(true).catch((error: unknown) => {
+              const current = await preflight().catch((error: unknown) => {
                 if (error instanceof DOMException && error.name === "AbortError") throw error;
                 throw new PublicationFailure("preflight", "Unable to verify live publication state", { cause: error });
               });

@@ -1028,6 +1028,7 @@ for (const scenario of [
   "head_drift",
   "base_drift",
   "description_drift",
+  "description_edit_at_start",
   "mode_drift",
   "author_drift",
   "identity_drift",
@@ -1091,6 +1092,7 @@ for (const scenario of [
       let analyzed = false;
       let posts = 0;
       let identities = 0;
+      let coherentReads = 0;
       let cleaned = false;
       let postedArgs: readonly string[] = [];
       let postedPayload: Record<string, unknown> | undefined;
@@ -1128,6 +1130,10 @@ for (const scenario of [
         },
         getPullRequest: async () => current(),
         getCoherentPullRequestObservation: async () => {
+          coherentReads += 1;
+          // The description is edited between the two reads of the start-of-run observation.
+          if (scenario === "description_edit_at_start" && coherentReads === 1)
+            throw new CoherentPullRequestObservationError("description_drift");
           const pr = current();
           return {
             pullRequest: pr,
