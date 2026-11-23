@@ -2206,6 +2206,94 @@ for (const ending of ["CLOSED", "MERGED"] as const)
     T,
   );
 
+/** Pull request 7's repository with automatic reviews off, or removed from the list. */
+async function outsideTheList(w: World, repositoryState: "automatic reviews off" | "removed"): Promise<void> {
+  if (repositoryState === "removed") expect(w.repositories.removeRepository(repository.id)).toBeTrue();
+  else
+    expect(
+      await w.http("/dashboard/api/repositories/settings", { repositoryId: repository.id, enabled: false }),
+    ).toMatchObject({ status: 200 });
+}
+
+// Completed-review discovery observes the closure or merge of a pull request whose ended manual review has a card,
+// whether or not its repository has automatic reviews on or is in the list.
+for (const repositoryState of ["automatic reviews off", "removed"] as const)
+  for (const [ended, ending] of [
+    ["queued", "MERGED"],
+    ["failed", "CLOSED"],
+    ["failed", "MERGED"],
+  ] as const)
+    test(
+      `a manual review ${ended} in a repository with ${repositoryState} leaves the dashboard within one pass once its pull request is ${ending.toLowerCase()}`,
+      async () => {
+        const w = await makeWorld({ requested: false });
+        try {
+          await outsideTheList(w, repositoryState);
+          expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({ status: 202 });
+          const [job] = w.jobs();
+          if (ended === "failed") {
+            w.session.mode = "throw";
+            expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+            w.session.mode = "ok";
+            expect(offersRetry(await w.card())).toBeTrue();
+          }
+
+          w.live.state = ending;
+          await w.controlPass();
+          expect(w.job(job!.id)).toMatchObject({ state: ended === "failed" ? "FAILED" : "CANCELLED" });
+          expect(await w.card()).toBeUndefined();
+          expect(await w.http("/dashboard/api/retry", { jobId: job!.id })).toEqual({
+            status: 409,
+            body: { error: "blocked_closed" },
+          });
+          expect(await w.work()).toEqual({ ran: false });
+          expect(w.posts).toEqual([]);
+
+          if (ending === "CLOSED") {
+            w.live.state = "OPEN";
+            await runAgain(w, job!.id, "review retry");
+            expect(await w.work()).toEqual({ ran: true });
+            expect(w.posts).toEqual(["COMMENT"]);
+          }
+        } finally {
+          w.close();
+        }
+      },
+      T,
+    );
+
+test(
+  "a failed manual review keeps its card and Retry after the account's latest review is dismissed; Retry publishes once",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      w.session.mode = "ok";
+      w.live.reviews.push({
+        id: 99,
+        state: "DISMISSED",
+        commitId: HEAD_A,
+        login: "reviewer",
+        submittedAt: new Date().toISOString(),
+      });
+      await w.controlPass();
+      expect(
+        w.database.sqlite.query("SELECT status, stale_reason FROM completed_review_snapshots").all(),
+      ).toContainEqual({ status: "STALE", stale_reason: "dismissed" });
+      const card = await w.card();
+      expect(card).toMatchObject({ kind: "INACTIVE", tag: "FAILED", jobId });
+      expect(offersRetry(card)).toBeTrue();
+      expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["COMMENT"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
 for (const tag of ["CANCELLED", "FAILED"] as const)
   test(
     `a manual review ${tag === "CANCELLED" ? "whose head moved while it ran" : "that failed before its head moved"} shows Retry; Retry reviews the current head once`,

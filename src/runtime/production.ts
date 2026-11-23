@@ -555,8 +555,14 @@ async function createProductionRoleRuntime(
       new StructuredLogger().error("unable to record an ended pull request", { error, pullRequestNumber });
     }
   };
+  /**
+   * `terminal_candidates` observes only the pull requests of the repository's
+   * ended jobs (`listTerminalReviewCandidates`): a repository with automatic
+   * reviews off or removed from the list is searched for nothing else.
+   */
   const discoverCompletedReviews = async (
     repository: RepositoryConfig,
+    scope: "all" | "terminal_candidates" = "all",
   ): Promise<readonly CompletedReviewObservation[]> => {
     if (
       repository.provider !== "github" ||
@@ -568,7 +574,7 @@ async function createProductionRoleRuntime(
     }
     const storedSnapshots = options.repositories.listOpenCompletedReviewSnapshots();
     const candidateClasses: Array<Array<readonly [number, string]>> = [];
-    if (gateway.listReviewRequestedPullRequests) {
+    if (scope === "all" && gateway.listReviewRequestedPullRequests) {
       candidateClasses.push(
         (await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name })).map(
           (pullRequest) => [pullRequest.number, pullRequest.headSha] as const,
@@ -580,12 +586,13 @@ async function createProductionRoleRuntime(
         .listTerminalReviewCandidates(repository.id)
         .map((candidate) => [candidate.pullRequestNumber, candidate.headSha] as const),
     );
-    candidateClasses.push(
-      storedSnapshots
-        .filter((snapshot) => snapshot.repositoryId === repository.id)
-        .map((snapshot) => [snapshot.pullRequestNumber, snapshot.headSha] as const),
-    );
-    if (gateway.listReviewedByMePullRequests) {
+    if (scope === "all")
+      candidateClasses.push(
+        storedSnapshots
+          .filter((snapshot) => snapshot.repositoryId === repository.id)
+          .map((snapshot) => [snapshot.pullRequestNumber, snapshot.headSha] as const),
+      );
+    if (scope === "all" && gateway.listReviewedByMePullRequests) {
       candidateClasses.push(
         (await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name })).map(
           (pullRequest) => [pullRequest.number, pullRequest.headSha] as const,
@@ -771,7 +778,7 @@ async function createProductionRoleRuntime(
             pullRequestNumber: entry.pullRequestNumber,
             headSha: entry.headSha,
             status: "CANCELLED",
-            ...(observed.state === "CLOSED" ? { pullRequestClosed: true } : {}),
+            endedPullRequest: await endedPullRequestObservation(gateway, repository, entry.pullRequestNumber, observed),
           });
           continue;
         }
@@ -849,7 +856,7 @@ async function createProductionRoleRuntime(
           pullRequestNumber,
           headSha,
           status: "CANCELLED",
-          ...(pr.state === "CLOSED" ? { pullRequestClosed: true } : {}),
+          endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, pr),
         };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
       const coherent = await observeCoherentPullRequest(readGateway, repository, pullRequestNumber, headSha);
@@ -863,7 +870,7 @@ async function createProductionRoleRuntime(
           pullRequestNumber,
           headSha,
           status: "CANCELLED",
-          ...(observed.state === "CLOSED" ? { pullRequestClosed: true } : {}),
+          endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, observed),
         };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
       options.metrics?.api("refresh_ci", "success");
@@ -1435,29 +1442,24 @@ async function createProductionRoleRuntime(
               );
               await session;
               if (jobSignal?.aborted) throw jobSignal.reason;
+              // The review is aborted, so the reads allowed past it are bound to
+              // the worker shutdown signal and a hard budget: they never start
+              // after a shutdown and cannot hold the worktree past that budget.
+              const terminalProbe = boundGateway(
+                AbortSignal.any([
+                  ...(jobSignal === undefined ? [] : [jobSignal]),
+                  AbortSignal.timeout(TERMINAL_CLOSURE_PROBE_MS),
+                ]),
+              );
               if (first.kind === "closed") {
-                await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, first.pullRequest);
+                await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, first.pullRequest);
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
               }
-              // The deadline already aborted the review, so this closure observation
-              // is the one read allowed past it: bound to the worker shutdown signal
-              // and a hard budget, it never starts after a shutdown and cannot hold
-              // the worktree past that budget. Closure the poll observed OPEN is
-              // caught here rather than by an unbounded post-abort `gh pr view`.
-              const terminalProbeSignal = AbortSignal.any([
-                ...(jobSignal === undefined ? [] : [jobSignal]),
-                AbortSignal.timeout(TERMINAL_CLOSURE_PROBE_MS),
-              ]);
-              const afterTimeout = await boundGateway(terminalProbeSignal)
-                .getPullRequest(reviewRef)
-                .catch(() => undefined);
+              // Closure the poll observed OPEN is caught here rather than by an
+              // unbounded post-abort `gh pr view`.
+              const afterTimeout = await terminalProbe.getPullRequest(reviewRef).catch(() => undefined);
               if (afterTimeout !== undefined && afterTimeout.state !== "OPEN") {
-                await recordEndedPullRequest(
-                  boundGateway(terminalProbeSignal),
-                  repository,
-                  job.pullRequestNumber,
-                  afterTimeout,
-                );
+                await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, afterTimeout);
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
               }
               const detail = {

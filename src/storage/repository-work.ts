@@ -370,8 +370,8 @@ export interface CiObservationAdmissionInput {
   /** Original captured source metadata; absent values remain absent in CI evidence. */
   readonly observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string };
   readonly descriptionSnapshot?: ReviewDescriptionSnapshotInput;
-  /** With status CANCELLED: GitHub reports the pull request closed without merge. */
-  readonly pullRequestClosed?: boolean;
+  /** With status CANCELLED: what completed-review discovery records for the closed or merged pull request. */
+  readonly endedPullRequest?: CompletedReviewObservation;
 }
 
 export interface CiCancelledReviewClaim {
@@ -1943,8 +1943,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           (row) =>
             row.terminal_holds === 1 &&
             (row.status === "MERGED" ||
-              (row.status === "STALE" &&
-                ["closed", "merged", "merged_with_fix", "dismissed"].includes(row.stale_reason ?? ""))),
+              (row.status === "STALE" && ["closed", "merged", "merged_with_fix"].includes(row.stale_reason ?? ""))),
         )
         .map((row) => `${row.repository_id}:${row.pull_request_number}`),
     );
@@ -3900,6 +3899,8 @@ export class RepositoryWork extends RepositoryLifecycle {
              AND terminal.pull_request_number = jobs.pull_request_number
              AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed')))
              AND julianday(terminal.observed_at) >= julianday(jobs.requested_at)
+             -- A dismissed review does not end the pull request: its manual review keeps its card.
+             AND NOT (terminal.stale_reason IS 'dismissed' AND ${manualReviewWithInactiveCard("jobs")})
              AND NOT EXISTS (
                SELECT 1 FROM completed_review_snapshots AS newer
                WHERE newer.repository_id = terminal.repository_id
@@ -4230,7 +4231,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
       if (input.descriptionSnapshot) this.insertOrGetReviewDescriptionSnapshot(input.descriptionSnapshot);
       const liveBeforeClosure =
-        input.status === "CANCELLED" && input.pullRequestClosed === true
+        input.status === "CANCELLED" && input.endedPullRequest !== undefined
           ? this.database.sqlite
               .query<{ id: string }, [string, number, string]>(
                 "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND state IN ('QUEUED', 'RUNNING')",
@@ -4251,10 +4252,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.authorizationFingerprint,
         input.observationPolicy,
       );
-      // A review the closure ended records the closure at once, whether or
-      // not completed-review discovery searches this repository: its card
-      // leaves the dashboard while Retry would be refused as closed.
+      // A review the closure or merge ended records it at once, as discovery
+      // would: its card leaves the dashboard while Retry would be refused as
+      // closed.
       if (
+        input.endedPullRequest !== undefined &&
         liveBeforeClosure.length > 0 &&
         this.database.sqlite
           .query<{ id: string }, [string]>(
@@ -4262,13 +4264,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           )
           .get(JSON.stringify(liveBeforeClosure)) !== null
       )
-        this.recordCompletedReviewSnapshot({
-          repositoryId: input.repositoryId,
-          pullRequestNumber: input.pullRequestNumber,
-          headSha: input.headSha,
-          status: "STALE",
-          staleReason: "closed",
-        });
+        this.recordCompletedReviewSnapshot(input.endedPullRequest);
       const cancelledClaims = priorClaims.flatMap((claim): CiCancelledReviewClaim[] => {
         const run = this.database.sqlite
           .query<{ state: string }, [string, string, string, string | null, string | null]>(
