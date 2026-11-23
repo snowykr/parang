@@ -295,17 +295,24 @@ test("seeding preserves durable repository mutations and rejects provider host r
   }
 });
 
-test("seeding refuses an unbound durable-only repository on a non-default host", () => {
+test("seeding binds an unbound durable-only repository to the configured host", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(baseRepository);
-    expect(() =>
-      seedRepositoryPolicies(
-        { providers: { github: { apiUrl: "https://github.enterprise.example" } }, repositories: [] },
-        repositories,
-      ),
-    ).toThrow(/has no durable GitHub host identity/);
+    const config: ParangConfig = {
+      providers: { github: { apiUrl: "https://github.enterprise.example" } },
+      repositories: [],
+    };
+    seedRepositoryPolicies(config, repositories);
+    expect(repositories.listRepositories()).toMatchObject([
+      {
+        id: baseRepository.id,
+        enabled: true,
+        githubHost: "github.enterprise.example",
+        reviewConfigId: policyReviewConfigId(baseRepository, config.providers),
+      },
+    ]);
   } finally {
     database.close();
   }

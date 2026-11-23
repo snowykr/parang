@@ -683,15 +683,13 @@ function localErrorMessage(error: unknown, path: readonly string[]): string {
     return "Local configuration is invalid; check the configuration file and settings";
   }
   if (error instanceof Error) {
-    if (path[0] === "daemon" && error.message.startsWith("Repository ")) {
-      if (error.message.includes(" has no durable GitHub host identity; use repo bind-host to explicitly bind it to "))
-        return "A repository has no durable GitHub host identity; use repo bind-host to bind it explicitly";
-      if (
-        error.message.includes(" is durably bound to GitHub host ") &&
-        error.message.includes("; configured host is ")
-      )
-        return "A repository is bound to a different GitHub host; configure the matching host or investigate the binding";
-    }
+    if (
+      path[0] === "daemon" &&
+      error.message.startsWith("Repository ") &&
+      error.message.includes(" is durably bound to GitHub host ") &&
+      error.message.includes("; configured host is ")
+    )
+      return "A repository is bound to a different GitHub host; configure the matching host or investigate the binding";
     if ((path[0] === "daemon" || path[0] === "review-worker") && "code" in error && error.code === "EADDRINUSE")
       return "Listener address is already in use; check for another process using the configured address";
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
