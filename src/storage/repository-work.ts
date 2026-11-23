@@ -267,6 +267,16 @@ export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_c
 const OPERATOR_STOP_EVENT = "review.operator_stopped" as const;
 const OPERATOR_STOP_RELEASE_EVENT = "review.operator_stop_released" as const;
 const STOPPED_CARD_DISMISSED_EVENT = "dashboard.stopped_card_dismissed" as const;
+/**
+ * A cancelled manual review is shown in the Inactive lane like a failed one,
+ * except after the operator's Stop (it has its STOPPED card) and when an
+ * identity change moved it to the queue (its replacement has the card).
+ */
+const CANCELLATIONS_WITHOUT_INACTIVE_CARD = new Set<string>([
+  ...DASHBOARD_STOP_REASONS,
+  "operator_stopped",
+  "superseded_evidence_epoch",
+]);
 export const MAX_DASHBOARD_CONCURRENCY = 32;
 /** Concurrent reviews when no target is saved. */
 export const DEFAULT_DASHBOARD_CONCURRENCY = 3;
@@ -2842,7 +2852,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       const completed = localCompletedCard(job);
       if (completed !== undefined) cards.set(key, completed);
-      else if (job.state === "FAILED" && job.request_authority === "manual" && !terminalManualFailureKeys.has(key)) {
+      else if (
+        job.request_authority === "manual" &&
+        (job.state === "FAILED" ||
+          (job.state === "CANCELLED" && !CANCELLATIONS_WITHOUT_INACTIVE_CARD.has(job.completion_code ?? ""))) &&
+        !terminalManualFailureKeys.has(key)
+      ) {
         const observedHead = observedHeads.get(key);
         // stale_head invalidates an older remote review, not matching-head
         // manual work. Both head observations below must agree with the job.

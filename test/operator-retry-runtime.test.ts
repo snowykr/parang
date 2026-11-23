@@ -1977,3 +1977,72 @@ test(
   },
   T,
 );
+
+// A manual review that ends cancelled by an ordinary pull request event is shown in the Inactive lane with Retry,
+// like a failed one.
+
+test(
+  "a manual review cancelled because its pull request closed shows Retry; after reopening, Retry publishes it once",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      w.live.state = "CLOSED";
+      await w.controlPass();
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "request_not_active" });
+      const card = await w.card();
+      expect(card).toMatchObject({ kind: "INACTIVE", lane: "Inactive", tag: "CANCELLED", jobId, headSha: HEAD_A });
+      expect(offersRetry(card)).toBeTrue();
+      expect(await w.work()).toEqual({ ran: false });
+
+      w.live.state = "OPEN";
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 202,
+        body: { status: "requeued", jobId },
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["COMMENT"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual(["COMMENT"]);
+      expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual review whose head moved while it ran shows Retry; Retry reviews the current head once",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      // The control plane observes GitHub while the review runs, and again after it ended.
+      w.session.hook = async () => {
+        w.live.headSha = HEAD_H2;
+        await w.controlPass();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "head_changed" });
+      expect(w.posts).toEqual([]);
+      await w.controlPass();
+      const card = await w.card();
+      expect(card).toMatchObject({ kind: "INACTIVE", lane: "Inactive", tag: "CANCELLED", jobId });
+      expect(offersRetry(card)).toBeTrue();
+      expect(await w.work()).toEqual({ ran: false });
+
+      expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["COMMENT"]);
+      expect(w.live.reviews).toMatchObject([{ commitId: HEAD_H2 }]);
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual(["COMMENT"]);
+      expect(await w.card()).toMatchObject({ kind: "COMPLETED", headSha: HEAD_H2 });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
