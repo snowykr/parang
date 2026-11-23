@@ -481,7 +481,7 @@ test("toggling automatic reviews off keeps queued and running reviews and manual
     const queued = await w.automatic(8, "2".repeat(40));
     const identity = stored(w, listed.id)!.reviewConfigId;
     w.session.hook = async () => {
-      const off = await w.http("/dashboard/api/repositories/enabled", {
+      const off = await w.http("/dashboard/api/repositories/settings", {
         body: { repositoryId: listed.id, enabled: false },
       });
       expect(off).toMatchObject({ status: 200, body: { repositoryId: listed.id, enabled: false } });
@@ -636,7 +636,8 @@ const FAILED_CI = [{ name: "CI", state: "failure", bucket: "fail", link: null, w
 async function queuedThenSwitchedOff(w: Awaited<ReturnType<typeof makeWorld>>): Promise<string> {
   const jobId = await w.automatic(7, "1".repeat(40));
   expect(
-    (await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } })).status,
+    (await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, enabled: false } }))
+      .status,
   ).toBe(200);
   return jobId;
 }
@@ -700,7 +701,7 @@ test("switched off while running: CI turning red does not stop the review; it pu
     w.session.hook = async () => {
       expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
       expect(
-        (await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } }))
+        (await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, enabled: false } }))
           .status,
       ).toBe(200);
       w.pulls.get("acme/widget#7")!.checks = [...FAILED_CI];
@@ -729,7 +730,7 @@ for (const off of ["switched off", "removed"] as const)
       const jobId = await w.automatic(7, "1".repeat(40));
       const response =
         off === "switched off"
-          ? await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } })
+          ? await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, enabled: false } })
           : await w.http(`/dashboard/api/repositories/${listed.id}`, { method: "DELETE" });
       expect(response.status).toBe(200);
       // Another requested pull request of the same repository, not admitted.

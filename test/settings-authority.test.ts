@@ -278,3 +278,40 @@ test("notification targets come from the environment; [notifications] in the fil
     receiver.stop(true);
   }
 }, 60_000);
+
+test("dashboard edits of self-review COMMENT, CI source and required checks are saved and survive a restart", async () => {
+  await writeFile(configPath, "[providers.github]\n");
+  const first = await startDaemon();
+  const added = await first.http("/dashboard/api/repositories", {
+    repositoryUrl: "https://github.com/acme/widget",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: true,
+    commentOnSelfReview: true,
+  });
+  const id = (added.body as { id: string }).id;
+  for (const setting of [
+    { commentOnSelfReview: false },
+    { ciSource: "graphql_status_check_rollup" },
+    { requiredCiChecks: ["build", "lint, strict"] },
+  ])
+    expect((await first.http("/dashboard/api/repositories/settings", { repositoryId: id, ...setting })).status).toBe(
+      200,
+    );
+  expect((await first.http("/dashboard/api/repositories/settings", { repositoryId: id, ciSource: "x" })).status).toBe(
+    400,
+  );
+  const edited = withRepositories((repositories) => repositories.getRepository(id));
+  await first.stop();
+
+  const second = await startDaemon();
+  const listed = ((await second.http("/dashboard/api/repositories")).body as Record<string, unknown>[])[0];
+  await second.stop();
+  expect(listed).toMatchObject({
+    id,
+    commentOnSelfReview: false,
+    ciSource: "graphql_status_check_rollup",
+    requiredCiChecks: ["build", "lint, strict"],
+  });
+  expect(withRepositories((repositories) => repositories.getRepository(id))).toEqual(edited);
+}, 60_000);

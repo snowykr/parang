@@ -125,14 +125,11 @@ The user-prefix installer copies runtime sources/assets and production dependenc
 
 ### 2. 서비스 기본 설정
 
-아래 예시는 **새 인스턴스**용입니다. 기존 설정 파일이 있다면 덮어쓰지 말고 필요한 항목만 반영하세요. 첫 저장소는 대시보드에서 추가할 것이므로 `repositories`는 비워 둡니다.
+아래 예시는 **새 인스턴스**용입니다. 기존 설정 파일이 있다면 덮어쓰지 말고 필요한 항목만 반영하세요. 첫 저장소는 대시보드에서 추가합니다.
 
 ```bash
 install -d -m 700 "$HOME/.config/parang" "$HOME/.local/share/parang"
 cat > "$HOME/.config/parang/config.toml" <<'TOML'
-maxConcurrentReviews = 3
-repositories = []
-
 [providers.github]
 apiUrl = "https://api.github.com"
 TOML
@@ -140,9 +137,9 @@ TOML
 parang config validate "$HOME/.config/parang/config.toml"
 ```
 
-이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다. 고급 설정과 파일 기반 저장소 초기 등록은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가합니다.
+이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다. 고급 설정은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가합니다.
 
-대시보드에서 등록한 저장소 설정은 DB에 저장되므로 TOML에 다시 옮겨 적을 필요가 없습니다. 파일의 저장소 항목은 최초 등록의 기본값이며, 등록 이후에는 DB에 저장된 관리 상태가 우선합니다.
+저장소와 저장소 설정, 동시 실행 수는 DB에 저장되며 대시보드나 `parang repo ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다.
 
 ### 3. 인증과 실행 환경
 
@@ -216,13 +213,13 @@ parang review-worker
 
 이 흐름에서는 CLI 리뷰 명령이 필요하지 않습니다. 목록에 있고 **Automatic reviews**가 켜진 저장소에 들어오는 유효한 GitHub 리뷰 요청은 자동으로 관찰·처리합니다.
 
-**저장소 목록:** 목록의 저장소마다 **Automatic reviews** 스위치와 **Remove** 버튼이 있습니다. 자동 리뷰를 끄면 저장소와 설정은 목록에 그대로 두고 새 자동 리뷰(와 webhook)만 멈춥니다. **Remove**는 저장소를 목록에서 뺍니다. 어느 쪽도 이미 대기·실행 중인 리뷰를 취소하지 않으며(취소는 리뷰별 Stop으로 합니다. PR을 닫으면 그 리뷰는 끝납니다), 수동 리뷰도 계속 됩니다. 뺀 저장소를 **Add repository**나 `repo add`로 다시 추가하면 같은 id·설정·이력을 가진 저장소가 목록에 돌아옵니다.
+**저장소 목록:** 목록의 저장소마다 **Automatic reviews** 스위치, **Require passed CI**, **Webhook**, **Self-review COMMENT**, **CI source**, **Required checks**(한 줄에 하나) 설정과 **Remove** 버튼이 있습니다. Self-review COMMENT, CI source, required checks를 바꾸면 `repo update`와 마찬가지로 이전 설정으로 대기·실행 중이던 리뷰가 멈춥니다. 자동 리뷰를 끄면 저장소와 설정은 목록에 그대로 두고 새 자동 리뷰(와 webhook)만 멈춥니다. **Remove**는 저장소를 목록에서 뺍니다. 어느 쪽도 이미 대기·실행 중인 리뷰를 취소하지 않으며(취소는 리뷰별 Stop으로 합니다. PR을 닫으면 그 리뷰는 끝납니다), 수동 리뷰도 계속 됩니다. 뺀 저장소를 **Add repository**나 `repo add`로 다시 추가하면 같은 id·설정·이력을 가진 저장소가 목록에 돌아옵니다.
 
 **Stop 보호:** 두 탭 모두 화면에 표시된 실행 시도만 중단합니다. Overview의 대기 요청 취소는 해당 대기 상태가 그대로인 경우에만 적용되며, 확인 전에 실행이 시작되거나 재시도되면 새 작업을 중단하는 대신 거부합니다. 충돌 시 새로고침 후 현재 카드를 확인하세요.
 
 **신규 리뷰 일시정지:** Overview의 동시 실행 목표값을 **0**으로 저장합니다. 수동 요청과 Retry를 포함한 유효한 PR은 큐에서 대기하고, 이미 실행이 승인된 리뷰는 정상적으로 완료됩니다. **1–32**로 올리면 워커 재시작 없이 기존 폴링으로 재개됩니다. PR 탐색·CI 관측·웹훅·대시보드는 계속 동작합니다.
 
-대시보드에 저장한 목표값은 재시작 후에도 유지되며 설정 파일의 `maxConcurrentReviews`(기본값 **3**)보다 우선합니다. 설정 파일의 **0**은 저장된 대시보드 목표값이 없을 때만 시작 시 일시정지하며, 저장값을 덮어쓰지 않습니다. 파일 수정은 동시성에 실시간 반영되지 않으므로 실행 중인 워커는 대시보드에서 제어합니다.
+대시보드에 저장한 목표값은 재시작 후에도 유지되며, 저장값이 없으면 워커는 한 번에 최대 **3**개 리뷰를 실행합니다. 설정 파일에는 동시성 설정이 없습니다.
 
 > **실제 동작 주의:** 자동 리뷰가 켜진 저장소를 추가하면 실행 중인 worker가 기존의 유효한 리뷰 요청을 처리할 수 있습니다. **Queue review**는 미리보기가 아니라 실제 수동 요청이며, 대시보드 수동 접수는 CI·draft 접수 제한을 우회할 수 있습니다. head·정책 검증과 운영자 Stop은 유지됩니다.
 
@@ -267,7 +264,7 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
 
-Repository policy edits survive restart; TOML seeds only missing records. Ordinary remote control commands do not open or seed SQLite. The explicit offline recovery commands `repo bind-host`, `repo recovery-list`, and `repo attest-publication` open the configured local database without seeding repository policy; follow the operator recovery procedure before using them. Every remote CLI connection requires authenticated HTTPS, including loopback, because a different local UID can occupy an HTTP port and capture the bearer while the daemon is stopped. Certificate chain/hostname verification is mandatory; inherited proxies are ignored and HTTP is rejected before sending credentials. Use an existing trusted HTTPS proxy, or configure both `PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE` before starting the single daemon to enable TLS on its existing listener. For a private CA, provide its public PEM via `PARANG_CONTROL_CA_FILE`; protect the server key and never distribute it. SSH tunnels retain verified TLS. See the [English TLS setup](README.md#5-add-a-repository-and-manage-reviews-in-the-browser) for an unprivileged local certificate example. This deliberately tightens the original loopback HTTP exception; dashboard Basic/trusted-tailnet authentication still does not authorize the machine API. Native process startup also requires Linux `setsid` on PATH; development TLS tests require OpenSSL.
+Repository policy edits survive restart unchanged. Ordinary remote control commands do not open SQLite. The explicit offline recovery commands `repo bind-host`, `repo recovery-list`, and `repo attest-publication` open the configured local database; follow the operator recovery procedure before using them. Every remote CLI connection requires authenticated HTTPS, including loopback, because a different local UID can occupy an HTTP port and capture the bearer while the daemon is stopped. Certificate chain/hostname verification is mandatory; inherited proxies are ignored and HTTP is rejected before sending credentials. Use an existing trusted HTTPS proxy, or configure both `PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE` before starting the single daemon to enable TLS on its existing listener. For a private CA, provide its public PEM via `PARANG_CONTROL_CA_FILE`; protect the server key and never distribute it. SSH tunnels retain verified TLS. See the [English TLS setup](README.md#5-add-a-repository-and-manage-reviews-in-the-browser) for an unprivileged local certificate example. This deliberately tightens the original loopback HTTP exception; dashboard Basic/trusted-tailnet authentication still does not authorize the machine API. Native process startup also requires Linux `setsid` on PATH; development TLS tests require OpenSSL.
 
 Offline recovery requires `PARANG_DATABASE_PATH`; `PARANG_CONFIG_PATH` selects the configuration file and defaults to `/etc/parang/config.toml`. Opening the database can create or migrate its schema. Host binding and publisher attestation write audited durable evidence; use them only under the documented operator procedure.
 

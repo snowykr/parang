@@ -14,9 +14,17 @@ sudo systemctl enable --now parang parang-review-worker
 sudo systemctl status parang parang-review-worker
 ```
 
-Set repository policy in `/etc/parang/config.toml`. Omit `[gjc]` for the built-in
-default preset. An explicit `gjc.preset` must name a valid profile in the
-service-owned GJC state directory.
+`/etc/parang/config.toml` holds process wiring only: `providers.github.apiUrl`,
+`gjc.preset` and the chat ingress allowlists. Repositories, their settings and
+review concurrency are saved in the database; manage them with `parang repo ...`
+and `parang runtime concurrency ...` or the dashboard. If the file still has
+`[[repositories]]` or `maxConcurrentReviews`, the daemon logs a warning and
+ignores them; `parang repo list --json` shows what the database holds.
+Notification targets come from `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`,
+`PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with
+`PARANG_TELEGRAM_CHAT_ID`); a `[notifications]` table in the file is ignored with
+a warning. Omit `[gjc]` for the built-in default preset. An explicit `gjc.preset`
+must name a valid profile in the service-owned GJC state directory.
 
 The review worker rereads its original configuration file at the start of each review
 execution and captures `gjc.preset` for that run. Changing it requires no restart:
@@ -511,7 +519,7 @@ host binding existed) is bound to the configured GitHub host by the first daemon
 start, which then keeps running. That binding cancels the repository's queued and
 running reviews as `review_config_changed`; a job that owns an unresolved
 publication fence is left as it is. To bind explicitly with an operator receipt
-before starting the daemon, use the pre-seed command:
+before starting the daemon, use the offline command:
 `parang repo bind-host --id ID --provider github --external-id OWNER/REPO
 --host HOST --operator NAME --reason REASON --receipt-id RECEIPT`. `HOST` must
 exactly match the configured GitHub API host. This command does not contact
@@ -642,10 +650,10 @@ Use a trusted HTTPS reverse proxy or configure both `PARANG_TLS_CERT_FILE` and
 `PARANG_TLS_KEY_FILE` on the existing daemon listener before startup. Private CAs
 use `PARANG_CONTROL_CA_FILE` on clients; certificate and hostname checks cannot be
 disabled. Protect the server key, and retain verified TLS inside SSH tunnels.
-Ordinary remote CLI clients need no SQLite or GitHub credentials and never seed
-repository state. The explicit offline `repo bind-host`, `repo recovery-list`, and
-`repo attest-publication` recovery commands open the configured local SQLite database
-without seeding repository policy. They require `PARANG_DATABASE_PATH` and load
+Ordinary remote CLI clients need no SQLite or GitHub credentials and never open
+the database. The explicit offline `repo bind-host`, `repo recovery-list`, and
+`repo attest-publication` recovery commands open the configured local SQLite
+database. They require `PARANG_DATABASE_PATH` and load
 `PARANG_CONFIG_PATH` (default `/etc/parang/config.toml`); opening the database may
 create or migrate its schema, while binding and attestation write audited evidence.
 Direct TLS transport ignores inherited proxy variables. `parang --help` and nested
@@ -679,11 +687,12 @@ distinguished without a remote access check, which this operation never performs
 `parang runtime concurrency get` / `set <0..32>` controls simultaneous PRs durably;
 zero pauses starts, and lowering the limit drains existing reviews without aborts.
 
-TOML seeds missing repositories only: an existing row, including a removed one,
-is left as it is, so a removal survives restart. Durable policy edits survive
-restart. Provider and bundled review-policy
-identity are still reconciled against durable policies to revoke stale queued
-work. A repository row records two facts: listed (shown by `repo list` and the
+The daemon never creates or changes repositories from `config.toml`; a removal
+and every policy edit survive restart. At start it recomputes each row's review
+identity (repository settings, normalised GitHub host and bundled review policy)
+and revokes queued work bound to an older identity. Writing the same host
+differently in `apiUrl` (omitted, `https://api.github.com`, a trailing slash)
+does not change any identity. A repository row records two facts: listed (shown by `repo list` and the
 dashboard) and `enabled` (automatic reviews on). Only automatic paths (open-PR
 polling, completed-review discovery, latest-head admission, webhooks, chat) read
 them; claim, worker, publication preflight and fence, retry and reconciliation do
@@ -727,11 +736,9 @@ resume on the next worker poll (normally within one second, subject to rate
 limits and admission gates), without a restart. Discovery, CI observation,
 webhooks, lease reconciliation, and cleanup continue while paused.
 
-Concurrency precedence is the saved dashboard target, an injected runtime
-override (embedding/tests), config `maxConcurrentReviews`, then default **3**.
-The saved target, including **0**, survives process restarts. A config-only zero
-gates the worker but does not create a dashboard settings row; changing the file
-does not live-reload concurrency or override a saved positive dashboard target.
+Concurrency is the saved dashboard target, or **3** when none has been saved.
+The saved target, including **0**, survives process restarts. `maxConcurrentReviews`
+in `config.toml` is ignored (the daemon logs a warning).
 
 An explicit dashboard/chat stop applies to the head that was stopped: that head
 stays in **Inactive** and is not run again until the operator uses **Retry** or
