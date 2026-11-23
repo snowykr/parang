@@ -124,7 +124,17 @@ async function makeWorld() {
     if (found === undefined) throw notFound();
     return found;
   };
+  /** `gh pr view`, which reports a missing pull request or repository through GraphQL, not as a 404. */
   const view = (pr: PullRequestRef) => {
+    if (!pulls.has(key(pr.owner, pr.repo, pr.number))) {
+      const slug = `${pr.owner}/${pr.repo}`.toLowerCase();
+      throw new GhApiError(
+        1,
+        existing.has(slug)
+          ? `GraphQL: Could not resolve to a PullRequest with the number of ${pr.number}. (repository.pullRequest)`
+          : `GraphQL: Could not resolve to a Repository with the name '${slug}'. (repository)`,
+      );
+    }
     const state = live(pr);
     return {
       number: pr.number,
@@ -381,8 +391,10 @@ test("a manual review of an unregistered repository records it once, unlisted, a
     expect(
       status.cards.filter((card) => card.repositoryId === ONE_OFF_ID).map((card) => card.pullRequestNumber),
     ).toEqual(expect.arrayContaining([7, 8]));
-    // ...but neither the repository list nor repo list shows the one-off repository.
+    // ...but neither the repository list, its status nor repo list shows the one-off repository.
     expect(listedIds((await w.http("/dashboard/api/repositories")).body)).toEqual([listed.id]);
+    const repositoryStatus = (await w.http("/dashboard/api/repositories/status")).body as { repositories: unknown };
+    expect(listedIds(repositoryStatus.repositories)).toEqual([listed.id]);
     expect(listedIds((await w.cli(["repo", "list"])).out?.data)).toEqual([listed.id]);
   } finally {
     w.database.close();
@@ -408,13 +420,20 @@ test("concurrent manual requests for one unknown repository create one row; a mi
       status: 400,
       body: { error: "Pull request not found or not accessible with the configured GitHub account." },
     });
-    const missingPullRequest = await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url(ONE_OFF, 404) } });
-    expect(missingPullRequest.status).toBe(400);
-    const cli = await w.cli(["review", "request", url("ghost/private", 1)]);
-    expect(cli.exit).not.toBe(0);
-    expect(cli.err).toMatchObject({
-      error: { code: "USAGE", message: "pull request not found or not accessible with the configured GitHub account" },
+    const missingPullRequest = await w.http("/dashboard/api/reviews", {
+      body: { pullRequestUrl: url(ONE_OFF, 999999) },
     });
+    expect(missingPullRequest).toEqual(missingRepository);
+    for (const target of [url("ghost/private", 1), url(ONE_OFF, 999999)]) {
+      const cli = await w.cli(["review", "request", target]);
+      expect(cli.exit).not.toBe(0);
+      expect(cli.err).toMatchObject({
+        error: {
+          code: "USAGE",
+          message: "pull request not found or not accessible with the configured GitHub account",
+        },
+      });
+    }
     expect(w.rows()).toHaveLength(2);
   } finally {
     w.database.close();
@@ -694,6 +713,50 @@ test("switched off: a queued review stays queued while required CI is red and pu
   }
 });
 
+test("switched off: pending CI of heads without a review does not starve a queued review's CI refresh", async () => {
+  const w = await makeWorld();
+  try {
+    // PRs 1-4 are requested while their CI runs, with the repository on: nothing is admitted for them.
+    for (const [index, number] of [1, 2, 3, 4].entries()) {
+      const sha = "abcd"[index]!.repeat(40);
+      w.pull("acme/widget", number, sha, true);
+      w.pulls.get(`acme/widget#${number}`)!.checks = [...RUNNING_CI];
+      w.repositories.upsertReviewRequest({
+        repositoryId: listed.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        source: "poll",
+        requestedAt: EPOCH,
+      });
+    }
+    await w.controlPass();
+    expect(w.jobs()).toEqual([]);
+    const jobId = await w.automatic(7, "7".repeat(40));
+    // The pending-CI window (four rows, oldest first) is full of PRs 1-4.
+    expect(w.repositories.listPendingCiObservations(4, true).map((pending) => pending.pullRequestNumber)).toEqual([
+      1, 2, 3, 4,
+    ]);
+    expect(
+      (await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } }))
+        .status,
+    ).toBe(200);
+    expect(w.repositories.listPendingCiObservations(4, true).map((pending) => pending.pullRequestNumber)).toEqual([7]);
+
+    w.pulls.get("acme/widget#7")!.checks = [...RUNNING_CI];
+    await w.controlPass();
+    expect(await w.work()).toBe(false);
+    expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED" }]);
+
+    w.pulls.get("acme/widget#7")!.checks = [...PASSED];
+    await w.controlPass();
+    expect(await w.work()).toBe(true);
+    expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED" }]);
+    expect(w.posts).toEqual([{ slug: "acme/widget", number: 7, event: "APPROVE" }]);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("switched off while running: CI turning red does not stop the review; it publishes once", async () => {
   const w = await makeWorld();
   try {
@@ -747,6 +810,33 @@ for (const off of ["switched off", "removed"] as const)
       await w.controlPass();
       expect(w.jobs()).toMatchObject([{ id: jobId, state: "CANCELLED", completion_code: "request_not_active" }]);
       expect(await w.work()).toBe(false);
+      await w.controlPass();
+      expect(await w.work()).toBe(false);
+      expect(w.jobs()).toHaveLength(1);
+      expect(w.posts).toEqual([]);
+    } finally {
+      w.database.close();
+    }
+  });
+
+for (const off of ["switched off", "removed"] as const)
+  test(`${off} while running: a review of a pull request that is closed is ended and nothing is posted`, async () => {
+    const w = await makeWorld();
+    try {
+      const jobId = await w.automatic(7, "1".repeat(40));
+      w.session.hook = async () => {
+        expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
+        const response =
+          off === "switched off"
+            ? await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } })
+            : await w.http(`/dashboard/api/repositories/${listed.id}`, { method: "DELETE" });
+        expect(response.status).toBe(200);
+        w.pulls.get("acme/widget#7")!.state = "CLOSED";
+        await w.controlPass();
+      };
+      expect(await w.work()).toBe(true);
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "CANCELLED", completion_code: "request_not_active" }]);
+      expect(w.posts).toEqual([]);
       await w.controlPass();
       expect(await w.work()).toBe(false);
       expect(w.jobs()).toHaveLength(1);

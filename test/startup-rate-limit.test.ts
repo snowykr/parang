@@ -252,7 +252,7 @@ test("control closure durably revokes manual claims without operator-stop author
     expect(claimed.state).toBe("RUNNING");
     await runtime.reconcileClosedPullRequest!(repository, 7, "STALE", "b".repeat(40));
     expect(repositories.heartbeatReviewJob(claimed.id, claimed.claimToken!)).not.toBe("renewed");
-    expect(repositories.getOperatorStoppedReview(claimed.id)).toBeUndefined();
+    expect(repositories.operatorRetryDisposition(claimed.id)).not.toHaveProperty("stopToken");
     expect(repositories.reviewJobIdsForPullRequest(repository.id, 7)).toEqual([]);
   } finally {
     database.close();

@@ -854,8 +854,13 @@ test("scheduler retires superseded prefence native work without bypassing custod
     let oldCustody: Parameters<typeof repositories.controllerWorktrees.reserve>[0] | undefined;
     let executionId: string | undefined;
     let launches = 0;
-    let publicationObservations = 0;
     const bodies: string[] = [];
+    // As above: a transient GitHub failure in the POST preflight, once the
+    // payload is sealed and reserved, defers without fencing a POST.
+    const reserved = () =>
+      database.sqlite
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations WHERE state = 'RESERVED'")
+        .get()!.count > 0;
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} } },
       repositories,
@@ -867,8 +872,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
       seams: {
         gateway: nativeGateway({
           verifyUser: async () => {
-            if (blocked && launches > 0 && ++publicationObservations > 2)
-              throw new Error("temporary reviewer observation failure");
+            if (blocked && reserved()) throw new Error("temporary reviewer observation failure");
             return { login: "reviewer" };
           },
           getPullRequest: async () => pullRequest,
@@ -1023,6 +1027,7 @@ for (const scenario of [
   "head_drift",
   "base_drift",
   "description_drift",
+  "description_edit_at_start",
   "mode_drift",
   "author_drift",
   "identity_drift",
@@ -1084,6 +1089,7 @@ for (const scenario of [
         return originalFence(input);
       });
       let analyzed = false;
+      let coherentReads = 0;
       let posts = 0;
       let identities = 0;
       let cleaned = false;
@@ -1107,6 +1113,7 @@ for (const scenario of [
         ...(analyzed && scenario === "head_drift" ? { headRefOid: "d".repeat(40) } : {}),
         ...(analyzed && scenario === "base_drift" ? { baseRefOid: "d".repeat(40) } : {}),
         ...(analyzed && scenario === "description_drift" ? { body: "Changed description" } : {}),
+        ...(coherentReads > 0 && scenario === "description_edit_at_start" ? { body: "Edited description" } : {}),
         ...(analyzed && scenario === "mode_drift" ? { requestedReviewers: [] } : {}),
         ...(analyzed && scenario === "author_drift" ? { authorLogin: "other" } : {}),
       });
@@ -1123,6 +1130,10 @@ for (const scenario of [
         },
         getPullRequest: async () => current(),
         getCoherentPullRequestObservation: async () => {
+          coherentReads += 1;
+          // The description is edited between the two reads of the start-of-run observation.
+          if (scenario === "description_edit_at_start" && coherentReads === 1)
+            throw new CoherentPullRequestObservationError("description_drift");
           const pr = current();
           return {
             pullRequest: pr,
@@ -1182,6 +1193,8 @@ for (const scenario of [
           runReviewSession: async (input) => {
             expect(input).toMatchObject({ headSha, baseSha });
             expect(JSON.parse(input.readonlyContext).pullRequest.headRefOid).toBe(headSha);
+            // The re-read description, not the one admitted, is what the review analyses.
+            if (scenario === "description_edit_at_start") expect(input.readonlyContext).toContain("Edited description");
             expect(input.environment?.PARANG_GITHUB_USER_TOKEN).toBeUndefined();
             expect(input.environment?.GH_TOKEN).toBeUndefined();
             expect(input.diagnostics?.executionPath).toStartWith(join(fixtureWorkspaceRoot, ".review-diagnostics"));

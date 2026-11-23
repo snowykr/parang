@@ -1344,6 +1344,53 @@ test("worker retries only the same deferred stale session and never restarts a m
   }
 });
 
+test("only deadline runs count toward the deadline bound of an evidence epoch", async () => {
+  const f = fixture();
+  try {
+    const queued = enqueue(f.control);
+    const outcomes: string[] = ["github_identity_unavailable", "github_identity_unavailable"];
+    const execute = async (): Promise<ReviewExecution> => {
+      const code = outcomes.shift() ?? "review_session_stale";
+      const detail = { phase: "controller", code } as const;
+      return {
+        detail,
+        completion: {
+          kind: "runtime_failure",
+          code,
+          phase: "controller",
+          retry: "defer",
+          detail,
+          retryNotBefore: new Date(Date.now() + 60_000).toISOString(),
+        },
+      };
+    };
+    const job = () =>
+      f.controlDb.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id) as {
+        state: string;
+        completion_code: string;
+      };
+    const run = async () => {
+      f.controlDb.sqlite.query("UPDATE review_jobs SET retry_not_before = NULL WHERE id = ?").run(queued.id);
+      expect(await runOneReview(f.worker, execute)).toBeTrue();
+    };
+    // Two identity deferrals, then the first deadline: one deadline run so far.
+    for (const _ of [1, 2]) await run();
+    expect(job()).toEqual({ state: "QUEUED", completion_code: "github_identity_unavailable" });
+    await run();
+    expect(job()).toEqual({ state: "QUEUED", completion_code: "review_session_stale" });
+    await run();
+    expect(job()).toEqual({ state: "QUEUED", completion_code: "review_session_stale" });
+    // The third deadline run of the epoch is final.
+    await run();
+    expect(job()).toEqual({ state: "FAILED", completion_code: "review_session_stale" });
+    expect(await runOneReview(f.worker, execute)).toBeFalse();
+  } finally {
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
 test("control-plane bounce and database close preserve a live worker; worker stop leaves monitoring usable", async () => {
   const f = fixture();
   const started = Promise.withResolvers<ReviewJob>();

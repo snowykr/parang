@@ -37,8 +37,6 @@ export interface GitHubRepositoryTarget {
   readonly externalId: string;
   readonly reviewConfigId: string;
   readonly githubHost?: string;
-  /** Chat ingress must never target a repository explicitly disabled in policy. */
-  readonly enabled?: boolean;
   /** Webhook events are authoritative only for explicit per-repository opt-in. */
   readonly useWebhook?: boolean;
 }
@@ -56,7 +54,6 @@ export function durableGitHubTargets(repositories: Repositories, allRepositories
       externalId: repository.externalId,
       reviewConfigId: repository.reviewConfigId ?? "",
       ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
-      enabled: true,
       useWebhook: repository.useWebhook === true,
     }));
 }
@@ -142,12 +139,10 @@ export function manualGitHubReviewIntent(
   const repositories = resolveGitHubRepositoryTargets(targets);
   const externalId = `${parsed.owner}/${parsed.name}`.toLowerCase();
   const target = repositories.find(
-    (candidate) =>
-      candidate.enabled !== false &&
-      candidate.externalId.toLowerCase() === externalId &&
-      candidate.githubHost === parsed.host,
+    (candidate) => candidate.externalId.toLowerCase() === externalId && candidate.githubHost === parsed.host,
   );
-  if (!target) throw new GitHubReviewTargetError("Pull request URL does not identify an enabled configured repository");
+  if (!target)
+    throw new GitHubReviewTargetError("Pull request URL does not identify a repository this request can review");
   const effectivePreset = presetId ?? target.reviewConfigId;
   if (!nonEmpty(effectivePreset)) throw new TypeError("Review preset is required");
   return {
@@ -208,9 +203,7 @@ export function githubWebhookReviewIntent(
     const review = object(payload.review);
     if (nonEmpty(review?.commit_id) !== headSha) return undefined;
   }
-  const target = repositories.find(
-    (candidate) => candidate.enabled !== false && candidate.useWebhook === true && candidate.externalId === externalId,
-  );
+  const target = repositories.find((candidate) => candidate.useWebhook === true && candidate.externalId === externalId);
   if (!target) return undefined;
   let parsed: ReturnType<typeof parseGitHubPullRequestUrl>;
   try {

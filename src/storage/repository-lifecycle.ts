@@ -622,6 +622,7 @@ export class RepositoryLifecycle {
     );
   }
 
+  /** Status of the listed repositories, the ones `repo list` shows. */
   repositoryStatus(id?: string): readonly {
     readonly id: string;
     readonly enabled: boolean;
@@ -645,7 +646,7 @@ export class RepositoryLifecycle {
       repositories.use_webhook, repositories.webhook_state,
       (SELECT COUNT(*) FROM ci_snapshots AS pending WHERE pending.repository_id = repositories.id AND pending.running = 1 AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid)) AS pending_ci,
       (SELECT COUNT(*) FROM review_jobs WHERE repository_id = repositories.id AND state IN ('QUEUED', 'RUNNING')) AS queued_reviews
-      FROM repositories WHERE (? IS NULL OR repositories.id = ?) ORDER BY repositories.id`)
+      FROM repositories WHERE repositories.listed = 1 AND (? IS NULL OR repositories.id = ?) ORDER BY repositories.id`)
       .all(id ?? null, id ?? null);
     return rows.map((row) => ({
       id: row.id,

@@ -832,7 +832,7 @@ test("daemon ingress target provider follows repository add, remove, and disable
       },
     };
 
-    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
+    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("does not identify a repository");
     expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
 
     repositories.upsertRepository(targetRepository);
@@ -846,11 +846,11 @@ test("daemon ingress target provider follows repository add, remove, and disable
     });
 
     expect(repositories.removeRepository(targetRepository.id)).toBeTrue();
-    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
+    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("does not identify a repository");
     expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
 
     repositories.upsertRepository({ ...targetRepository, enabled: false });
-    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
+    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("does not identify a repository");
     expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
   } finally {
     database.close();

@@ -246,11 +246,12 @@ with environment-secret and recognized credential redaction, even when citations
 publication are later rejected. It is diagnostic evidence, not an accepted review:
 check the stage/outcome and normal immutable citation/publication fences. Malformed
 or incomplete output and exception/SDK stderr prose are not copied; only bounded
-metadata/digests are retained. Separately, a non-zero review process exit writes a
-credential-redacted 4,000-character tail of its stderr to the worker journal.
-Redaction is not universal DLP for arbitrary project content; restrict access as
-for unpublished review results. No intermediate thoughts,
-private transcripts, tool arguments/results, prompts or provider state are collected.
+metadata/digests are retained. Separately, a non-zero review process exit writes
+up to the last 4,000 characters of its stderr (stdout when stderr is empty),
+credential-redacted, to the worker journal. Redaction is not universal DLP for
+arbitrary project content; restrict access as for unpublished review results. No
+intermediate thoughts, private transcripts, tool arguments/results, prompts or
+provider state are collected.
 
 The SDK helper hands off only terminal-eligible assistant text over one private,
 bounded local socket. Only the host validates against admitted commits, redacts
@@ -741,11 +742,12 @@ The saved target, including **0**, survives process restarts. `maxConcurrentRevi
 in `config.toml` is ignored (the daemon logs a warning).
 
 An explicit dashboard/chat stop applies to the head that was stopped: that head
-stays in **Inactive** and is not run again until the operator uses **Retry** or
-**Hide stopped card**. A new head of the same pull request (a new commit or a
-force-push) is reviewed by the usual automatic path, and the card then follows
-that head; a later Stop or Retry on the pull request supersedes the earlier stop. Hiding only removes the card from the
-dashboard; it preserves the stop, request history, and published reviews. The
+stays in **Inactive** and is not run again until the operator uses **Retry**;
+**Hide stopped card** only removes the card. A new head of the same pull request
+(a new commit or a force-push) is reviewed by the usual automatic path, and the
+card then follows that head; a later Stop or Retry on the pull request
+supersedes the earlier stop. Hiding only removes the card from the dashboard; it
+preserves the stop, request history, and published reviews. The
 dismissal survives restarts and applies to that stop, not a later stop after an
 explicit retry. `POST /dashboard/api/dismiss-stopped` requires the displayed
 card's `jobId` and `stopToken`; a stale stop identity is rejected with HTTP 409.
@@ -762,38 +764,37 @@ intact; repeated clicks cannot admit duplicate attempts.
 neither live nor published offers it: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
 cancelled one (`claim_cancelled`, `request_not_active`,
-`controller_policy_changed`, a repository-level `operator_stopped`), and a
-queued one still waiting out a deferral. The button and
-`parang review retry <job-id>` do the same thing: observe the pull request on
-GitHub and queue a fresh manual-authority attempt at its current head, which the
-worker claims at once. Required CI is recorded but not waited for, because the
-attempt is the operator's own request. A retry is refused, queuing nothing,
-when the review is queued or running (`terminal`), when it was already published
-for that head and request (`blocked_publication_committed`), while a review POST
-for the head it would review is unresolved (`blocked_publication_unresolved`), or when
-the pull request is closed or merged (`blocked_closed`); the dashboard answers
-409 with that code and the CLI exits 4 (`CONFLICT`) with the reason. The same
-409 / `CONFLICT` with `blocked_stale` means the pull request's current state did
-not admit an attempt, for example because a stop was recorded or released while
-the retry was in flight. A manual review request (dashboard **Queue review**,
+`controller_policy_changed`), and a queued one still waiting out a deferral. The button and `parang review retry
+<job-id>` do the same thing: observe the pull request on GitHub and queue a
+fresh manual-authority attempt at its current head, which the worker claims at
+once. Required CI is recorded but not waited for, because the attempt is the
+operator's own request. A retry is refused, queuing nothing, when the review is
+queued or running (`terminal`), when it was already published for that head and
+request (`blocked_publication_committed`), while a review POST for the head it
+would review is unresolved (`blocked_publication_unresolved`), or when the pull
+request is closed or merged (`blocked_closed`); the dashboard answers 409 with
+that code and the CLI exits 4 (`CONFLICT`) with the reason. The same 409 /
+`CONFLICT` with `blocked_stale` means the pull request's current state did not
+admit an attempt, for example because a stop was recorded or released while the
+retry was in flight. A manual review request (dashboard **Queue review**,
 `parang review request`, or a retry) is refused only while a review POST of the
-same head is unresolved (`POST_FENCED`, `AMBIGUOUS` or `RECONCILING`), since only
-then could a second review be posted; an unresolved POST on an older head of the
-pull request does not refuse a manual review of the current head. Whether the repository is listed or has automatic reviews
-on does not matter to a retry. When GitHub cannot be
-read the dashboard answers 502 `retry_validation_failed` and the CLI fails;
-nothing is queued and a stop stays in place. An unknown job is 404 /
-`NOT_FOUND`. A retried run that fails again stays failed with the
-Retry button; nothing runs it again until the operator retries it or the
-reviewer is requested anew. Apart from this explicit operator action, failed
-model executions are not retried automatically, with one bound exception: a
-review that exceeds its deadline is deferred and run again until its evidence
-has had three attempts, and then fails visibly.
+same head is unresolved (`POST_FENCED`, `AMBIGUOUS` or `RECONCILING`), since
+only then could a second review be posted; an unresolved POST on an older head
+of the pull request does not refuse a manual review of the current head. Whether
+the repository is listed or has automatic reviews on does not matter to a retry.
+When GitHub cannot be read the dashboard answers 502 `retry_validation_failed`
+and the CLI fails; nothing is queued and a stop stays in place. An unknown job
+is 404 / `NOT_FOUND`. A retried run that fails again stays failed with the Retry
+button; nothing runs it again until the operator retries it or the reviewer is
+requested anew. Apart from this explicit operator action, failed model
+executions are not retried automatically, with one bound exception: a review
+that exceeds its deadline is deferred and run again until its evidence has had
+three attempts, and then fails visibly.
 
 ## Upgrading a schema-82 deployment
 
 This is the procedure for moving a deployment of the previous release (schema
-82, engine launched as the `gjc` CLI) to this one (schema 92, sandboxed SDK
+82, engine launched as the `gjc` CLI) to this one (schema 93, sandboxed SDK
 review process). The statements about migration, cancelled work, the missing
 host, the schema check, start order and checkouts were measured against a
 file-backed database written by the previous release's own storage code. The two
@@ -802,7 +803,7 @@ the last bullet below is reasoning from the code, not a measurement.
 
 What the upgrade does to existing state:
 
-- **The schema change cannot be undone in place.** Migrations 83 to 92 commit one
+- **The schema change cannot be undone in place.** Migrations 83 to 93 commit one
   at a time, and the previous release refuses any database above 82. The way back
   is a copy of the database taken before any new binary opened it. That includes
   the offline `parang repo ...` commands, which migrate on open.
@@ -859,8 +860,8 @@ Then:
    `production review worker failed`, or that review ends `FAILED`. A failure of
    the review process keeps only an exit code and a stderr size and digest in the
    job; the worker journal also logs `GJC review session failed` with the same
-   digest and the last 4,000 characters of its stderr (stdout when stderr is
-   empty), credential-redacted, in `outputTail`. Read that line, then check the
+   digest and up to the last 4,000 characters of its stderr (stdout when stderr
+   is empty), credential-redacted, in `outputTail`. Read that line, then check the
    credential and sandbox prerequisites above.
 
 ## Recovery and rollback
@@ -1121,7 +1122,7 @@ downgrade; never delete migration rows or execution receipts to force acceptance
 Issue #47's unified native publication implementation advances the database to
 schema **86** with exact-claim native provenance guards. A schema-85 runtime cannot
 open that retained database. This version of Parang migrates the database to schema
-**92** on open; a schema-86 runtime cannot open a retained schema-92 database.
+**93** on open; a schema-86 runtime cannot open a retained schema-93 database.
 The schema-85 fallback qualification below applies only to a retained schema-85
 database. Retain newer databases and qualify a correction compatible with the actual
 retained schema rather than selecting that older baseline. This does not authorize

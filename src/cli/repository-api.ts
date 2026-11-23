@@ -45,10 +45,7 @@ export interface RepositoryHostBindingCliApi {
 
 export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
   /** Void adapters support new repositories only; production returns the durable policy. */
-  add(
-    repository: RepositoryConfig,
-    suppliedPolicy?: RepositoryPolicyPatch,
-  ): Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
+  add(repository: RepositoryConfig): Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
   addFromSlug?(
     slug: string,
     id?: string,
@@ -200,13 +197,15 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     let queued = false;
     const manualRequestEpoch = new Date().toISOString();
     const policyDigest = gjcReviewPolicyDigest();
-    const targets = options.repositories.listRepositories().map((repository) => ({
-      id: repository.id,
-      externalId: repository.externalId,
-      reviewConfigId: repository.reviewConfigId ?? "",
-      githubHost: repository.githubHost ?? "",
-      enabled: repository.githubHost === githubHost,
-    }));
+    const targets = options.repositories
+      .listRepositories()
+      .filter((repository) => repository.githubHost === githubHost)
+      .map((repository) => ({
+        id: repository.id,
+        externalId: repository.externalId,
+        reviewConfigId: repository.reviewConfigId ?? "",
+        githubHost,
+      }));
     const intent = manualGitHubReviewIntent(pullRequestUrl, "cli", targets, undefined, randomUUID());
     const dispatcher = new ReviewIngressDispatcher({
       repositories: options.repositories,
@@ -342,7 +341,12 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           const job = enqueue();
           queued = job?.state === "QUEUED" || job?.state === "RUNNING";
         } else {
-          retryOutcome = options.repositories.retryOperatorReview(retry.jobId, retry.stopToken, enqueue);
+          retryOutcome = options.repositories.retryOperatorReview(
+            retry.jobId,
+            retry.stopToken,
+            request.headSha,
+            enqueue,
+          );
           queued = retryOutcome === "requeued";
         }
       },
@@ -357,10 +361,11 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   /**
    * Retries a review that is neither live nor published by the same fresh
    * admission a manual request gets: the current head is observed on GitHub
-   * and queued as a new manual-authority attempt.
+   * and queued as a new manual-authority attempt. Whether a review POST is
+   * unresolved is decided for that head, inside the admission.
    */
   const retryReview = async (jobId: string): Promise<RetryReviewOutcome> => {
-    const review = options.repositories.operatorRetryDisposition(jobId);
+    const review = options.repositories.operatorRetryDisposition(jobId, undefined, null);
     if (review.outcome !== "retryable") return review.outcome;
     const result = await requestReview(review.pullRequestUrl, review);
     return result.retryOutcome ?? (result.closed ? "blocked_closed" : "blocked_stale");

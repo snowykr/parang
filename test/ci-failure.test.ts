@@ -756,7 +756,7 @@ for (const authority of ["assignment", "manual"] as const) {
           expect(
             repositories.deferReviewJob(running.id, running.claimToken, {
               kind: "runtime_failure",
-              code: "ci_running",
+              code: "review_session_stale",
               detail: { reason: "original execution deferred" },
               retry: "defer",
               phase: "admission",
