@@ -52,8 +52,17 @@ export interface DaemonRuntime {
   readonly reviewHeartbeatIntervalMs?: number;
   readonly webhookClaimLeaseMs?: number;
   readonly webhookHeartbeatIntervalMs?: number;
-  /** Authenticated startup and periodic discovery of currently open GitHub pull requests. */
-  readonly discoverOpenPullRequests?: (repository: RepositoryConfig) => Promise<readonly CiObservation[]>;
+  /**
+   * Authenticated startup and periodic discovery of currently open GitHub pull requests.
+   * The lifecycle passes `pass`, and only its passes update the runtime's memory of
+   * validated listings. On a light pass (`full: false`), listed requests that match the
+   * last validation are not read again: their `number:headSha` keys are added to
+   * `unchanged` and only freshly validated requests are returned.
+   */
+  readonly discoverOpenPullRequests?: (
+    repository: RepositoryConfig,
+    pass?: { readonly full: boolean; readonly unchanged: Set<string> },
+  ) => Promise<readonly CiObservation[]>;
   /**
    * Resolves an explicitly requested PR from one authenticated coherent PR/CI/description observation;
    * `{ closed: true }` when it is closed or merged.
@@ -419,7 +428,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   let refreshingCi = false;
   let discovering = false;
   let refreshingCompleted = false;
-  let lastOpenDiscoveryAt = 0;
+  // Every pass lists review requests; every 4th pass re-validates all of them.
+  let discoveryPass = 0;
   let lastCompletedRefreshAt = 0;
   const reconciliationCadenceMs = runtime.reconciliationIntervalMs ?? 30_000;
 
@@ -435,7 +445,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       return;
     if (isSqliteBusy(error)) {
       // Re-observe on the next turn, not by replaying partially applied writes.
-      lastOpenDiscoveryAt = 0;
+      discoveryPass = 0;
       lastCompletedRefreshAt = 0;
       error = new Error("SQLite busy: durable observation update failed; re-observe next turn", { cause: error });
     }
@@ -475,15 +485,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   };
   const discoverOpenPullRequests = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || !runtime.discoverOpenPullRequests || runtime.rateLimitGate?.isBlocked()) return;
-    const startedAt = Date.now();
-    if (lastOpenDiscoveryAt > 0 && startedAt - lastOpenDiscoveryAt < reconciliationCadenceMs * 4) return;
-    lastOpenDiscoveryAt = startedAt;
+    const full = discoveryPass % 4 === 0;
+    discoveryPass += 1;
     discovering = true;
     try {
       for (const stored of repositories.listEnabledRepositories()) {
         if (stopped) break;
         const repository = policyRepository(stored);
-        const discovered = await runtime.discoverOpenPullRequests(repository);
+        const unchanged = new Set<string>();
+        const discovered = await runtime.discoverOpenPullRequests(repository, { full, unchanged });
         if (stopped) break;
         const unique = new Set<string>();
         const uniquePullRequests = new Set<number>();
@@ -514,7 +524,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           });
         }
         for (const current of repositories.listOpenReviewRequests(repository.id)) {
-          if (!unique.has(`${current.repositoryId}:${current.pullRequestNumber}:${current.headSha.toLowerCase()}`))
+          if (
+            !unique.has(`${current.repositoryId}:${current.pullRequestNumber}:${current.headSha.toLowerCase()}`) &&
+            !unchanged.has(`${current.pullRequestNumber}:${current.headSha.toLowerCase()}`)
+          )
             repositories.clearReviewRequest(
               repository.id,
               current.pullRequestNumber,
@@ -528,10 +541,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         // for another CI poller turn.
         const bootstrapped = new Set<string>();
         let ciBootstrapSucceeded = false;
-        for (const request of repositories.listReviewRequestsNeedingCi(
-          repository.id,
-          REVIEW_REQUEST_RECONCILIATION_LIMIT,
-        )) {
+        // A light pass reads CI only for the requests it validated freshly (below).
+        for (const request of full
+          ? repositories.listReviewRequestsNeedingCi(repository.id, REVIEW_REQUEST_RECONCILIATION_LIMIT)
+          : []) {
           if (stopped) break;
           const key = `${request.pullRequestNumber}:${request.headSha.toLowerCase()}`;
           if (refreshedExactHeads.has(`${request.repositoryId}:${key}`)) continue;
