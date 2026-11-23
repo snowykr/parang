@@ -9,6 +9,7 @@ import { startWebhookServer } from "../../http/server.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
 import {
   dispatchVerifiedChatEvent,
+  manualReviewOutcomeMessage,
   ReviewIngressDispatcher,
   ReviewIngressQueueRefused,
 } from "../../ingress/dispatch.js";
@@ -270,9 +271,12 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
         const selected = repositories.getRepository(intent.repositoryId);
         if (selected?.githubHost === undefined || selected.githubHost !== target.host)
           throw new GitHubReviewTargetError("Review request does not identify a host-bound repository");
-        const status = await ingress.reviews.dispatch(intent);
+        const result = await ingress.reviews.dispatchDetailed(intent);
         return {
-          status,
+          status: result.outcome,
+          ...(result.jobId === undefined ? {} : { jobId: result.jobId }),
+          ...(result.jobState === undefined ? {} : { jobState: result.jobState }),
+          message: manualReviewOutcomeMessage(result),
           repositoryId: intent.repositoryId,
           repositoryHost: selected.githubHost,
           pullRequestNumber: intent.pullRequestNumber,
@@ -437,7 +441,7 @@ export function createReviewIngress(
   const targets = durableGitHubTargets(repositories);
   let lastManualRequestAt = 0;
   const resolver: ReviewIntentResolver = {
-    async resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | undefined> {
+    async resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | "closed" | undefined> {
       // A new explicit request can reopen a cancelled epoch. Keep this out of
       // the ingress dedupe key so concurrent clicks still admit only one job.
       const manualRequestAt = intent.headSha === undefined ? Math.max(Date.now(), lastManualRequestAt + 1) : undefined;
@@ -450,10 +454,12 @@ export function createReviewIngress(
           : repositories.getEnabledRepository(intent.repositoryId);
       if (!repository || repository.reviewConfigId !== intent.presetId) return undefined;
       const policyRepositoryConfig = policyRepository(repository);
-      const explicit =
+      const resolvedPullRequest =
         intent.headSha === undefined
           ? await runtime.resolvePullRequest?.(policyRepositoryConfig, intent.pullRequestNumber)
           : undefined;
+      if (resolvedPullRequest !== undefined && "closed" in resolvedPullRequest) return "closed";
+      const explicit = resolvedPullRequest;
       const discovered =
         explicit === undefined
           ? ((await runtime.discoverOpenPullRequests?.(policyRepositoryConfig)) ?? []).find(
@@ -476,6 +482,13 @@ export function createReviewIngress(
         observation?.projectionDigest ?? explicit?.projectionDigest ?? discovered?.projectionDigest;
       const intentProjection =
         observation?.intentProjection ?? explicit?.intentProjection ?? discovered?.intentProjection;
+      // The pull request was closed or merged after its head was read.
+      if (
+        intent.headSha === undefined &&
+        observation?.status === "CANCELLED" &&
+        observation.headSha.toLowerCase() === headSha.toLowerCase()
+      )
+        return "closed";
       if (
         !observation ||
         observation.repositoryId !== repository.id ||
@@ -544,6 +557,20 @@ export function createReviewIngress(
       repositories,
       resolver,
       queue: (request) => {
+        // An operator's manual request is answered by a review of this head
+        // and base that is already queued or running; otherwise it starts a
+        // new one (releasing an operator stop, as Retry does) unless a review
+        // POST of this head is unresolved. A refused admission below rolls
+        // the release back with the rest of the transaction.
+        if (request.requestAuthority === "manual") {
+          const disposition = repositories.manualReviewRequestDisposition(
+            request.repositoryId,
+            request.pullRequestNumber,
+            request.headSha,
+            request.baseSha,
+          );
+          if (disposition.outcome !== "admit") return disposition;
+        }
         const job = repositories.enqueueReviewForPassedHead(
           request.repositoryId,
           request.pullRequestNumber,
@@ -581,6 +608,7 @@ export function createReviewIngress(
           (policyDigest !== undefined && job.policyDigest !== policyDigest)
         )
           throw new ReviewIngressQueueRefused();
+        return { outcome: "accepted", jobId: job.id };
       },
       ...(runtime.metrics === undefined ? {} : { metrics: runtime.metrics }),
     }),

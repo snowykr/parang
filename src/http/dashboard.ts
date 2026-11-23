@@ -4,14 +4,10 @@ import type { RepositoryConfig } from "../config/types.js";
 import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { isGitHubRepositoryOwner } from "../github-user/types.js";
+import type { ReviewIngressOutcome } from "../ingress/dispatch.js";
 import { GitHubPullRequestNotAccessibleError, GitHubReviewTargetError } from "../ingress/github.js";
 import { errorLocation, StructuredLogger } from "../observability/logger.js";
-import {
-  type DashboardCard,
-  type DashboardReviewExecution,
-  type RetryReviewOutcome,
-  ReviewIngressPayloadConflictError,
-} from "../storage/repository-types.js";
+import type { DashboardCard, DashboardReviewExecution, RetryReviewOutcome } from "../storage/repository-types.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 
 export type { DashboardCard } from "../storage/repository-types.js";
@@ -80,7 +76,13 @@ export interface DashboardStatus {
 }
 
 export type DashboardReviewResult = {
-  readonly status: "accepted" | "duplicate" | "stale";
+  /** See `ReviewIngressOutcome`. */
+  readonly status: ReviewIngressOutcome;
+  /** The queued review (accepted) or the queued or running review that answers the request (live). */
+  readonly jobId?: string;
+  readonly jobState?: "QUEUED" | "RUNNING";
+  /** What happened, in the operator's terms. */
+  readonly message: string;
   readonly repositoryId: string;
   readonly repositoryHost: string;
   readonly pullRequestNumber: number;
@@ -177,22 +179,19 @@ function reviewSubmissionFailure(error: unknown): Response {
   const candidate = error as { readonly code?: unknown; readonly errno?: unknown; readonly message?: unknown } | null;
   const code = typeof candidate?.code === "string" ? candidate.code : "";
   const message = typeof candidate?.message === "string" ? candidate.message : "";
-  const ingressConflict = error instanceof ReviewIngressPayloadConflictError;
   const invalidTarget = error instanceof GitHubReviewTargetError;
   const storageBusy =
     /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ||
     (typeof candidate?.errno === "number" && [5, 6].includes(candidate.errno & 0xff)) ||
     /\b(?:SQLITE_(?:BUSY|LOCKED)|database (?:is (?:locked|busy)|table is locked))\b/i.test(message);
-  const rateLimited = storageBusy || ingressConflict ? undefined : classifyGhError(error);
-  const category = ingressConflict
-    ? "review_ingress_conflict"
-    : storageBusy
-      ? "local_storage_busy"
-      : rateLimited
-        ? "github_rate_limited"
-        : invalidTarget
-          ? "invalid_review_request"
-          : "github_unavailable";
+  const rateLimited = storageBusy ? undefined : classifyGhError(error);
+  const category = storageBusy
+    ? "local_storage_busy"
+    : rateLimited
+      ? "github_rate_limited"
+      : invalidTarget
+        ? "invalid_review_request"
+        : "github_unavailable";
   // Per-request correlation id: a hash of the withheld message would confirm message content
   // and repeat per failure class, so it could never locate one request in the log.
   const diagnosticId = randomUUID();
@@ -208,15 +207,6 @@ function reviewSubmissionFailure(error: unknown): Response {
     ...(storageBusy && /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ? { code } : {}),
     ...(rateLimited === undefined ? {} : { rateLimitKind: rateLimited.kind }),
   });
-  if (ingressConflict)
-    return json(
-      {
-        error: "Review request conflicts with a stored ingress receipt.",
-        code: "review_ingress_conflict",
-        retryable: false,
-      },
-      409,
-    );
   if (storageBusy)
     return json(
       { error: "Local review storage is busy. Please retry shortly.", code: "local_storage_busy", retryable: true },
@@ -778,7 +768,7 @@ $('dismiss-close').onclick=closeDismiss;$('dismiss-dialog').addEventListener('ca
 $('save-concurrency').onclick=async()=>{const input=$('concurrency'),value=input.valueAsNumber;if(input.value.trim()===''||!Number.isSafeInteger(value)||value<0||value>32){say(message,'Concurrency target must be an integer between 0 and 32.',true);return}try{const result=await call('/dashboard/api/concurrency',jsonOptions({value}));say(message,result.active>result.target?'Target saved; active reviews will drain.':'Concurrency updated');await refresh(true)}catch(error){say(message,error.message,true)}};
 function selectTab(name,persist=true){if(!['overview','reviews','repositories'].includes(name))name='overview';document.querySelectorAll('.tab').forEach(tab=>tab.setAttribute('aria-selected',tab.dataset.tab===name?'true':'false'));document.querySelectorAll('.tab-panel').forEach(panel=>panel.classList.toggle('active',panel.dataset.panel===name));if(persist)history.replaceState(null,'','#'+name);if(name==='repositories')refreshRepositories();if(name==='reviews')refreshSessions()}
 document.querySelectorAll('.tab').forEach(tab=>tab.onclick=()=>selectTab(tab.dataset.tab));
-$('review-form').onsubmit=async event=>{event.preventDefault();const url=$('review-url').value.trim();try{const result=await call('/dashboard/api/reviews',jsonOptions({pullRequestUrl:url}));say($('review-message'),result.status==='duplicate'?'Review already queued.':result.status==='stale'?'Review request is stale.':'Review queued.');$('review-url').value='';await refresh(true)}catch(error){say($('review-message'),error.message,true)}};
+$('review-form').onsubmit=async event=>{event.preventDefault();const url=$('review-url').value.trim();try{const result=await call('/dashboard/api/reviews',jsonOptions({pullRequestUrl:url}));say($('review-message'),typeof result.message==='string'?result.message:'Review queued.');$('review-url').value='';await refresh(true)}catch(error){say($('review-message'),error.message,true)}};
 function rows(value){if(Array.isArray(value))return value;if(value&&Array.isArray(value.repositories))return value.repositories;return []}
 async function refreshRepositories(){const root=$('repositories');try{const [list,status]=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);const repos=rows(list),statuses=new Map(rows(status).map(item=>[item.id,item]));if(!repos.length){root.innerHTML='<div class="empty">No repositories configured.</div>';return}const table=document.createElement('table');table.innerHTML='<thead><tr><th>Repository</th><th>Automatic reviews</th><th>Queued</th><th>Pending CI</th><th data-policy-heading="true">Require passed CI</th><th data-webhook-heading="true">Webhook</th><th>Self-review COMMENT</th><th>CI source</th><th>Required checks</th><th></th></tr></thead>';const body=document.createElement('tbody');repos.forEach(repo=>{const row=document.createElement('tr'),state= statuses.get(repo.id);const name=document.createElement('td'),nameValue=document.createElement('span');nameValue.className='repo-name';nameValue.textContent=String(repo.externalId||repo.id);name.append(nameValue);const stateCell=document.createElement('td');const toggleLabel=document.createElement('label');toggleLabel.className='check toggle-switch';const toggle=document.createElement('input');toggle.type='checkbox';toggle.checked=repo.enabled!==false;toggle.dataset.enabled='true';toggle.dataset.repositoryId=String(repo.id);toggle.setAttribute('aria-label','Automatic reviews for '+String(repo.externalId||repo.id));toggleLabel.append(toggle);stateCell.append(toggleLabel);toggle.onchange=async()=>{const value=toggle.checked;toggle.disabled=true;try{await call('/dashboard/api/repositories/settings',jsonOptions({repositoryId:String(repo.id),enabled:value}));say($('repository-message'),value?'Automatic reviews on.':'Automatic reviews off. Queued and running reviews continue.');await refreshRepositories()}catch(error){toggle.checked=!value;say($('repository-message'),error.message,true)}finally{toggle.disabled=false}};const queued=document.createElement('td');queued.textContent=String(state?.queuedReviews??0);const pending=document.createElement('td');pending.textContent=String(state?.pendingCi??0);const action=document.createElement('td');const button=document.createElement('button');button.className='danger small-button';button.textContent='Remove';button.onclick=async()=>{try{await call('/dashboard/api/repositories/'+encodeURIComponent(repo.id),{method:'DELETE'});say($('repository-message'),'Repository removed from the list. Queued and running reviews continue.');await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};action.append(button);const policyCell=document.createElement('td');policyCell.dataset.policyCell='true';const webhookCell=document.createElement('td');webhookCell.dataset.webhookCell='true';const label=String(repo.externalId||repo.id),lines=values=>(values||[]).join(String.fromCharCode(10));const saveSetting=async(setting,undo)=>{try{const saved=await call('/dashboard/api/repositories/settings',jsonOptions({repositoryId:String(repo.id),...setting}));say($('repository-message'),saved.reviewsRequeued?'Saved. Reviews queued or running under the previous settings were queued again under the new settings.':'Saved.');await refreshRepositories()}catch(error){undo();say($('repository-message'),error.message,true)}};const selfCell=document.createElement('td'),selfLabel=document.createElement('label'),self=document.createElement('input');selfLabel.className='check toggle-switch';self.type='checkbox';self.checked=repo.commentOnSelfReview!==false;self.dataset.commentOnSelfReview='true';self.setAttribute('aria-label','Comment on self review for '+label);self.onchange=()=>saveSetting({commentOnSelfReview:self.checked},()=>{self.checked=!self.checked});selfLabel.append(self);selfCell.append(selfLabel);const ciCell=document.createElement('td'),ci=document.createElement('select');ci.className='select';ci.dataset.ciSource='true';ci.setAttribute('aria-label','CI source for '+label);[['rest_check_runs','REST check runs'],['graphql_status_check_rollup','GraphQL status rollup']].forEach(([value,text])=>{const option=document.createElement('option');option.value=value;option.textContent=text;ci.append(option)});ci.value=repo.ciSource||'rest_check_runs';ci.onchange=()=>saveSetting({ciSource:ci.value},()=>{ci.value=repo.ciSource||'rest_check_runs'});ciCell.append(ci);const checksCell=document.createElement('td'),checks=document.createElement('textarea');checks.className='field';checks.rows=2;checks.placeholder='One check name per line';checks.dataset.requiredCiChecks='true';checks.setAttribute('aria-label','Required checks for '+label+', one per line');checks.value=lines(repo.requiredCiChecks);checks.onchange=()=>saveSetting({requiredCiChecks:checks.value.split(String.fromCharCode(10)).map(check=>check.trim()).filter(Boolean)},()=>{checks.value=lines(repo.requiredCiChecks)});checksCell.append(checks);row.append(name,stateCell,queued,pending,policyCell,webhookCell,selfCell,ciCell,checksCell,action);body.append(row)});table.append(body);root.replaceChildren(table)}catch(error){root.textContent='';const empty=document.createElement('div');empty.className='empty error';empty.textContent=error.message;root.append(empty)}}
 $('refresh-repositories').onclick=refreshRepositories;$('repository-form').onsubmit=async event=>{event.preventDefault();const form=new FormData(event.currentTarget);const body={repositoryUrl:String(form.get('repositoryUrl')||''),defaultBranch:String(form.get('defaultBranch')||''),enabled:form.get('enabled')==='on',requirePassedCi:form.get('requirePassedCi')==='on',commentOnSelfReview:form.get('commentOnSelfReview')==='on'};try{await call('/dashboard/api/repositories',jsonOptions(body));say($('repository-message'),'Repository added.');event.currentTarget.reset();$('repository-form').elements.enabled.checked=true;$('repository-form').elements.requirePassedCi.checked=true;$('repository-form').elements.commentOnSelfReview.checked=true;await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};
@@ -1050,7 +1040,11 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         return json({ error: "pullRequestUrl is required" }, 400);
       try {
         const result = await options.controls.submitReview(body.pullRequestUrl);
-        return json(result, result.status === "accepted" ? 202 : 200);
+        // A new review is 202 and a live one that answers the request is 200;
+        // a request that queued nothing for a known reason is 409.
+        if (result.status === "accepted") return json(result, 202);
+        if (result.status === "live" || result.status === "duplicate") return json(result, 200);
+        return json({ ...result, error: result.message, code: result.status }, 409);
       } catch (error) {
         return reviewSubmissionFailure(error);
       }

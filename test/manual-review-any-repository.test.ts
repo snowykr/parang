@@ -366,10 +366,10 @@ test("a manual review of an unregistered repository records it once, unlisted, a
       githubHost: "github.com",
     });
     expect(row.reviewConfigId).toBe(policyReviewConfigId({ ...row, enabled: true }, "github.com"));
-    // A repeated request returns the existing outcome and creates no second row.
+    // A repeated request is answered by the queued review and creates no second row.
     const again = await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url(ONE_OFF, 7) } });
     expect(again.status).toBe(200);
-    expect(again.body).toMatchObject({ status: "duplicate", repositoryId: ONE_OFF_ID });
+    expect(again.body).toMatchObject({ status: "live", jobState: "QUEUED", repositoryId: ONE_OFF_ID });
     expect(w.rows()).toHaveLength(2);
     expect(w.jobs()).toMatchObject([{ repository_id: ONE_OFF_ID, state: "QUEUED", request_authority: "manual" }]);
 

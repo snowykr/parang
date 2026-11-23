@@ -136,6 +136,7 @@ test("chat review targets follow durable repository add, removal, and disabled s
       },
       queue: (request) => {
         queued.push(request.repositoryId);
+        return { outcome: "accepted" };
       },
     });
     const event = (eventId: string) => ({
@@ -154,7 +155,7 @@ test("chat review targets follow durable repository add, removal, and disabled s
       "That pull request is not an enabled configured repository.",
     );
     repositories.upsertRepository(target);
-    expect(await dispatchVerifiedChatEvent(event("after-add"), options)).toBe("Review request accepted.");
+    expect(await dispatchVerifiedChatEvent(event("after-add"), options)).toBe("Review queued.");
     expect(queued).toEqual([target.id]);
 
     expect(repositories.removeRepository(target.id)).toBeTrue();
@@ -167,7 +168,7 @@ test("chat review targets follow durable repository add, removal, and disabled s
       "That pull request is not an enabled configured repository.",
     );
     repositories.upsertRepository(target);
-    expect(await dispatchVerifiedChatEvent(event("re-enabled"), options)).toBe("Review request accepted.");
+    expect(await dispatchVerifiedChatEvent(event("re-enabled"), options)).toBe("Review queued.");
     expect(queued).toEqual([target.id, target.id]);
   } finally {
     database.close();

@@ -54,7 +54,10 @@ export interface DaemonRuntime {
   readonly webhookHeartbeatIntervalMs?: number;
   /** Authenticated startup and periodic discovery of currently open GitHub pull requests. */
   readonly discoverOpenPullRequests?: (repository: RepositoryConfig) => Promise<readonly CiObservation[]>;
-  /** Resolves an explicitly requested PR from one authenticated coherent PR/CI/description observation. */
+  /**
+   * Resolves an explicitly requested PR from one authenticated coherent PR/CI/description observation;
+   * `{ closed: true }` when it is closed or merged.
+   */
   readonly resolvePullRequest?: (
     repository: RepositoryConfig,
     pullRequestNumber: number,
@@ -66,6 +69,7 @@ export interface DaemonRuntime {
         readonly projectionDigest: string;
         readonly intentProjection: PullRequestIntentProjectionV1;
       }>
+    | { readonly closed: true }
     | undefined
   >;
   /** Authenticated startup and periodic projection of currently resolved reviews. */

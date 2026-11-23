@@ -1,7 +1,7 @@
 // Operator retry, the requeue of a review a worker shutdown interrupted, and ordinary pull request events while a
 // review runs, through the real control and worker runtimes, the dashboard handler and the CLI.
 // The GitHub gateway and the model session are the only fakes.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -66,11 +66,11 @@ const repository = {
   requirePassedCi: true,
 };
 
-function analysisOutput(headSha: string): string {
+function analysisOutput(headSha: string, baseSha = BASE): string {
   return JSON.stringify({
     schemaVersion: 1,
     headSha,
-    baseSha: BASE,
+    baseSha,
     verdict: "APPROVED",
     summary: "No blocking findings.",
     findings: [],
@@ -85,6 +85,7 @@ function analysisOutput(headSha: string): string {
 /** What GitHub currently says about pull request 7. */
 interface Live {
   headSha: string;
+  baseSha: string;
   requested: boolean;
   requestedAt: string;
   body: string;
@@ -168,6 +169,7 @@ async function makeWorld(
   const repositories = new Repositories(database);
   const live: Live = {
     headSha: HEAD_A,
+    baseSha: BASE,
     requested: options.requested ?? true,
     requestedAt: EPOCH_1,
     body: "Review body",
@@ -184,7 +186,7 @@ async function makeWorld(
   const livePullRequest = () => ({
     number: 7,
     headRefOid: live.headSha,
-    baseRefOid: BASE,
+    baseRefOid: live.baseSha,
     baseRefName: "main",
     title: "Review fixture",
     body: live.body,
@@ -223,7 +225,7 @@ async function makeWorld(
     },
     listReviewRequestedPullRequests: async () =>
       live.requested && live.state === "OPEN"
-        ? [{ number: 7, headSha: live.headSha, baseSha: BASE, requestedReviewers: ["reviewer"] }]
+        ? [{ number: 7, headSha: live.headSha, baseSha: live.baseSha, requestedReviewers: ["reviewer"] }]
         : [],
     getPullRequestReviewRequests: async () =>
       live.requested ? [{ login: "reviewer", requestedAt: live.requestedAt }] : [],
@@ -330,7 +332,7 @@ async function makeWorld(
               if (signal.aborted) reject(signal.reason);
               signal.addEventListener("abort", () => reject(signal.reason), { once: true });
             });
-          return { stdout: analysisOutput(input.headSha), stderr: "" };
+          return { stdout: analysisOutput(input.headSha, input.baseSha), stderr: "" };
         },
       },
     });
@@ -1537,11 +1539,14 @@ for (const via of ["dashboard", "cli"] as const)
       try {
         w.session.hook = async () => {
           if (via === "dashboard")
-            expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({ status: 202 });
+            expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+              status: 200,
+              body: { status: "live", jobId, jobState: "RUNNING" },
+            });
           else
             expect(await w.cli(["review", "request", PR_URL])).toMatchObject({
               exit: 0,
-              out: { ok: true, data: { outcome: "accepted" } },
+              out: { ok: true, data: { outcome: "live", jobId } },
             });
           expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING", request_authority: "assignment", runs: 1 }]);
         };
@@ -1754,8 +1759,8 @@ test(
 
       // The old head itself is still refused while its POST is unresolved.
       expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
-        status: 200,
-        body: { status: "stale" },
+        status: 409,
+        body: { status: "publication_unresolved" },
       });
       expect(w.jobs()).toHaveLength(1);
       expect(await w.work()).toEqual({ ran: false });
@@ -2499,3 +2504,471 @@ test(
   },
   T,
 );
+
+// A manual request is an explicit operator action: it starts a new review unless a review of the pull request is
+// queued or running, whatever became of earlier reviews of the head. It is refused only when the pull request is
+// closed or merged, or when a review POST for the requested head is unresolved.
+
+/** A manual request from the dashboard and its HTTP answer. */
+const requestFromDashboard = (w: World) => w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL });
+
+/** A manual review of pull request 7, published by the worker. */
+async function manualPublished(): Promise<Built> {
+  const built = await manualSubmitted();
+  expect(await built.w.work()).toEqual({ ran: true });
+  expect(built.w.job(built.jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+  expect(built.w.posts).toEqual(["COMMENT"]);
+  return built;
+}
+
+/** An assigned review of pull request 7, published by the worker. */
+async function assignedPublished(): Promise<Built> {
+  const built = await assigned();
+  expect(await built.w.work()).toEqual({ ran: true });
+  expect(built.w.job(built.jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+  expect(built.w.posts).toEqual(["APPROVE"]);
+  return built;
+}
+
+/** The request is accepted from the dashboard, a new review runs and posts once, and nothing runs after it. */
+async function expectNewReviewPosted(w: World, postsBefore: number): Promise<string> {
+  const response = await requestFromDashboard(w);
+  expect(response.status).toBe(202);
+  expect(response.body).toMatchObject({ status: "accepted" });
+  const jobId = response.body.jobId as string;
+  expect(response.body.message).toBe(`Review queued (job ${jobId}).`);
+  expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "manual" });
+  await w.controlPass();
+  expect(await w.work()).toEqual({ ran: true });
+  expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+  expect(w.posts).toHaveLength(postsBefore + 1);
+  await w.poll();
+  await w.controlPass();
+  expect(await w.work()).toEqual({ ran: false });
+  expect(w.posts).toHaveLength(postsBefore + 1);
+  return jobId;
+}
+
+for (const [origin, build] of [
+  ["a manual", manualPublished],
+  ["an assigned", assignedPublished],
+] as const)
+  test(
+    `after ${origin} review is published, a manual request for the unchanged head runs a new review that posts once`,
+    async () => {
+      const { w } = await build();
+      try {
+        const launches = w.counts.launches;
+        await expectNewReviewPosted(w, 1);
+        expect(w.counts.launches).toBe(launches + 1);
+        // The second review of the head is intended; a CLI request then starts a third.
+        const cli = await w.cli(["review", "request", PR_URL]);
+        expect(cli.exit).toBe(0);
+        expect(cli.out).toMatchObject({ ok: true, data: { outcome: "accepted" } });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toHaveLength(3);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+for (const change of ["base", "description"] as const)
+  test(
+    `after a manual review is published, a manual request after a ${change} change runs a new review that posts once`,
+    async () => {
+      const { w } = await manualPublished();
+      try {
+        if (change === "base") w.live.baseSha = "f".repeat(40);
+        else w.live.body = "Review body, edited after the review was published";
+        await expectNewReviewPosted(w, 1);
+        expect(w.live.reviews.at(-1)).toMatchObject({ commitId: HEAD_A });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a manual request while a review of the pull request is queued answers with that review and queues nothing",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      const jobs = w.jobs();
+      const response = await requestFromDashboard(w);
+      expect(response).toMatchObject({ status: 200, body: { status: "live", jobId, jobState: "QUEUED" } });
+      expect(response.body.message).toBe(
+        `A review of this pull request is already queued (job ${jobId}); no second review was queued.`,
+      );
+      const cli = await w.cli(["review", "request", PR_URL]);
+      expect(cli.exit).toBe(0);
+      expect(cli.out).toMatchObject({ ok: true, data: { outcome: "live", jobId } });
+      expect((cli.out as { data: { message: string } }).data.message).toContain(`already queued (job ${jobId})`);
+      expect(w.jobs()).toEqual(jobs);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual(["COMMENT"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request while a review of the pull request is running answers with that review and queues nothing",
+  async () => {
+    const { w, jobId } = await assignedPublished();
+    try {
+      // A new manual review of the published head is queued and then running.
+      const queuedId = (await requestFromDashboard(w)).body.jobId as string;
+      w.session.hook = async () => {
+        const response = await requestFromDashboard(w);
+        expect(response).toMatchObject({
+          status: 200,
+          body: { status: "live", jobId: queuedId, jobState: "RUNNING" },
+        });
+        expect(response.body.message).toBe(
+          `A review of this pull request is already running (job ${queuedId}); no second review was queued.`,
+        );
+        const cli = await w.cli(["review", "request", PR_URL]);
+        expect(cli.exit).toBe(0);
+        expect(cli.out).toMatchObject({ ok: true, data: { outcome: "live", jobId: queuedId } });
+        expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED", completion_code: "completed_publication" }]);
+      expect(w.posts).toEqual(["APPROVE", "COMMENT"]);
+      await expectSettled(w, ["APPROVE", "COMMENT"], 2);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "two manual requests in a row (a double click) queue one review that posts once",
+  async () => {
+    const { w } = await manualPublished();
+    try {
+      const [first, second] = await Promise.all([requestFromDashboard(w), requestFromDashboard(w)]);
+      const answers = [first!, second!].sort((a, b) => b.status - a.status);
+      expect(answers[0]).toMatchObject({ status: 202, body: { status: "accepted" } });
+      const jobId = answers[0]!.body.jobId as string;
+      expect(answers[1]).toMatchObject({ status: 200, body: { status: "live", jobId, jobState: "QUEUED" } });
+      expect(w.jobs().filter((job) => job.state === "QUEUED")).toHaveLength(1);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual(["COMMENT", "COMMENT"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request for a closed pull request is refused as closed and queues nothing",
+  async () => {
+    const { w } = await manualPublished();
+    try {
+      w.live.state = "CLOSED";
+      const jobs = w.jobs();
+      const response = await requestFromDashboard(w);
+      expect(response).toMatchObject({
+        status: 409,
+        body: {
+          status: "closed",
+          code: "closed",
+          error: "The pull request is closed or merged; no review was queued.",
+        },
+      });
+      const cli = await w.cli(["review", "request", PR_URL]);
+      expect(cli.exit).toBe(4);
+      expect(cli.err).toEqual({
+        ok: false,
+        error: { code: "CONFLICT", message: "The pull request is closed or merged; no review was queued. (closed)" },
+      });
+      expect(w.jobs()).toEqual(jobs);
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual(["COMMENT"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request while a review POST of the head is unresolved is refused with that reason and queues nothing",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      w.live.failPost = true;
+      expect(await w.work()).toEqual({ ran: true });
+      w.live.failPost = false;
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous" });
+      expect(w.actions()).toEqual(["AMBIGUOUS"]);
+      const message =
+        "A review POST for the pull request's current head is unresolved; no review was queued. Request again after it is reconciled.";
+      expect(await requestFromDashboard(w)).toMatchObject({
+        status: 409,
+        body: { status: "publication_unresolved", code: "publication_unresolved", error: message },
+      });
+      const cli = await w.cli(["review", "request", PR_URL]);
+      expect(cli.exit).toBe(4);
+      expect(cli.err).toEqual({
+        ok: false,
+        error: { code: "CONFLICT", message: `${message} (publication_unresolved)` },
+      });
+      expect(w.jobs()).toHaveLength(1);
+      expect(await w.work()).toEqual({ ran: false });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request after a failed manual review of the head runs a new review that posts once",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED" });
+      w.session.mode = "ok";
+      expect(await expectNewReviewPosted(w, 0)).toBe(jobId);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request after a Stop releases the stop like Retry and runs a new review that posts once",
+  async () => {
+    const { w, jobId } = await stoppedFromDashboard();
+    try {
+      expect(await w.card()).toMatchObject({ tag: "STOPPED", jobId });
+      expect(await expectNewReviewPosted(w, 0)).toBe(jobId);
+      expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
+      // Neither polling nor a restart runs the head again.
+      await w.rebuild();
+      await expectSettled(w, ["APPROVE"], 2);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request while an automatic review of the head is queued takes it over as the same review; it posts once",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      // The queued automatic review becomes the manual one (it no longer waits for required CI).
+      expect(await requestFromDashboard(w)).toMatchObject({ status: 202, body: { status: "accepted", jobId } });
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED", request_authority: "manual" }]);
+      expect(await requestFromDashboard(w)).toMatchObject({
+        status: 200,
+        body: { status: "live", jobId, jobState: "QUEUED" },
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      await expectSettled(w, ["APPROVE"], 1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request after the head moved supersedes the queued review of the old head; the new head posts once",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      w.live.headSha = HEAD_H2;
+      const response = await requestFromDashboard(w);
+      expect(response).toMatchObject({ status: 202, body: { status: "accepted" } });
+      const newId = response.body.jobId as string;
+      expect(newId).not.toBe(jobId);
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, head_sha: HEAD_A, state: "CANCELLED" },
+        { id: newId, head_sha: HEAD_H2, state: "QUEUED", request_authority: "manual" },
+      ]);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(newId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      expect(w.live.reviews).toMatchObject([{ commitId: HEAD_H2 }]);
+      await expectSettled(w, ["COMMENT"], 1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual request after a Stop whose admission then fails keeps the stop",
+  async () => {
+    const { w, jobId } = await stoppedFromDashboard();
+    try {
+      const refuse = spyOn(w.repositories, "enqueueReviewForPassedHead").mockReturnValue(null);
+      try {
+        expect(await requestFromDashboard(w)).toMatchObject({ status: 409, body: { status: "stale" } });
+      } finally {
+        refuse.mockRestore();
+      }
+      expect(await w.card()).toMatchObject({ tag: "STOPPED", jobId });
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(await w.card()).toMatchObject({ tag: "STOPPED", jobId });
+      expect(w.posts).toEqual([]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+// A completion (a confirmed publication, a remote formal review) no longer decides the pull request's card once
+// its newest attempt was requested after it: a manual request that runs a published head again shows that attempt.
+
+/** The card of a review queued again on a published head: QUEUED, with its job and Stop. */
+async function expectQueuedCardOf(w: World, jobId: string): Promise<void> {
+  for (const pass of [false, true]) {
+    if (pass) await w.controlPass();
+    const card = await w.card();
+    expect(card).toMatchObject({ kind: "QUEUED", jobId, cancellation: { kind: "queued" } });
+  }
+}
+
+/** The run fails: the card offers Retry, and Retry posts once; the new publication then has the card. */
+async function expectFailedRunRetried(w: World, jobId: string, postsBefore: readonly string[]): Promise<void> {
+  w.session.mode = "throw";
+  expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+  expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
+  for (let pass = 0; pass < 2; pass += 1) await w.controlPass();
+  const failed = await w.card();
+  expect(failed).toMatchObject({ kind: "INACTIVE", tag: "FAILED", jobId });
+  expect(offersRetry(failed)).toBeTrue();
+  w.session.mode = "ok";
+  expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+  expect(await w.card()).toMatchObject({ kind: "QUEUED", jobId, cancellation: { kind: "queued" } });
+  expect(await w.work()).toEqual({ ran: true });
+  expect(w.posts).toEqual([...postsBefore, "COMMENT"]);
+  await w.controlPass();
+  expect(await w.work()).toEqual({ ran: false });
+  expect(w.posts).toEqual([...postsBefore, "COMMENT"]);
+  expect(await w.card()).toMatchObject({ kind: "COMPLETED", submittedAt: w.live.reviews.at(-1)!.submittedAt });
+}
+
+for (const [origin, build] of [
+  ["a manual", manualPublished],
+  ["an assigned", assignedPublished],
+] as const)
+  for (const discovered of [true, false])
+    test(
+      `after ${origin} review is published (${discovered ? "discovered" : "not yet discovered"}), a manual request's run has its card while queued and, failing, shows Retry`,
+      async () => {
+        const { w, jobId } = await build();
+        try {
+          if (discovered) await w.controlPass();
+          expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
+          const postsBefore = [...w.posts];
+          const response = await requestFromDashboard(w);
+          expect(response).toMatchObject({ status: 202, body: { status: "accepted", jobId } });
+          await expectQueuedCardOf(w, jobId);
+          await expectFailedRunRetried(w, jobId, postsBefore);
+        } finally {
+          w.close();
+        }
+      },
+      T,
+    );
+
+test(
+  "after a manual review is published, a manual request's run that publishes shows the new publication's card",
+  async () => {
+    const { w, jobId } = await manualPublished();
+    try {
+      await w.controlPass();
+      const first = await w.card();
+      expect(first).toMatchObject({ kind: "COMPLETED", submittedAt: w.live.reviews[0]!.submittedAt });
+      expect(await requestFromDashboard(w)).toMatchObject({ status: 202, body: { jobId } });
+      await expectQueuedCardOf(w, jobId);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["COMMENT", "COMMENT"]);
+      for (const pass of [false, true]) {
+        if (pass) await w.controlPass();
+        expect(await w.card()).toMatchObject({ kind: "COMPLETED", submittedAt: w.live.reviews[1]!.submittedAt });
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a published review, a closure and a reopen: a manual request's run has its card while queued and, failing, shows Retry",
+  async () => {
+    const { w, jobId } = await manualPublished();
+    try {
+      await w.controlPass();
+      w.live.state = "CLOSED";
+      await w.controlPass();
+      w.live.state = "OPEN";
+      await w.controlPass();
+      const postsBefore = [...w.posts];
+      expect(await requestFromDashboard(w)).toMatchObject({ status: 202, body: { status: "accepted", jobId } });
+      await expectQueuedCardOf(w, jobId);
+      await expectFailedRunRetried(w, jobId, postsBefore);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+// A newer attempt that has no card of its own (an automatic one whose review request was removed) does not hide
+// the published review: the completion it superseded stays the card.
+for (const phase of ["queued", "failed"] as const)
+  test(
+    `an assigned review is published, re-requested and the request removed while the new attempt is ${phase}: the published review keeps its card`,
+    async () => {
+      const { w, jobId } = await assignedPublished();
+      try {
+        await w.controlPass();
+        expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
+        // The author requests the review again on the same head: a new automatic attempt is admitted.
+        w.live.requested = true;
+        w.live.requestedAt = new Date(Date.now() + 1_000).toISOString();
+        w.observeRequest();
+        await w.controlPass();
+        expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "assignment" });
+        expect(await w.card()).toMatchObject({ kind: "QUEUED", jobId });
+        if (phase === "failed") {
+          w.session.mode = "throw";
+          expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+          expect(w.job(jobId)).toMatchObject({ state: "FAILED" });
+        }
+        // The author removes the request again.
+        w.live.requested = false;
+        for (let pass = 0; pass < 2; pass += 1) {
+          await w.controlPass();
+          expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
+        }
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );

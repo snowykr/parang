@@ -223,7 +223,7 @@ test("top-level and nested help expose the command contract without dependencies
   expect(await runCli(["review", "cancel", "--help"], { io: output.io })).toBe(0);
   expect(output.stdout.at(-1)).toContain("Copy cancellation identity from review show");
   expect(await runCli(["help", "review", "request"], { io: output.io })).toBe(0);
-  expect(output.stdout.at(-1)).toContain("accepted means admitted, not completed");
+  expect(output.stdout.at(-1)).toContain("accepted queued a new review (admitted, not completed)");
   expect(output.stdout[0]).toContain("PARANG_CONTROL_TOKEN");
   expect(output.stdout[0]).toContain("https://localhost:8787");
   expect(output.stdout[0]).toContain(

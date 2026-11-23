@@ -975,6 +975,52 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
+   * The queued or running review of the pull request, if any: the review an
+   * operator's Retry is answered by. With `exact`, only a review of that head
+   * and base counts: the one that answers a manual request (a review of
+   * another head or base would end as changed, so a new one supersedes it).
+   * A stop closes queued rows of its head before any claim, so a queued row
+   * of the stopped head is not live. Any other queued review is live once it
+   * is claimable; one waiting out a deferral is not.
+   */
+  private liveReviewOfPullRequest(
+    repositoryId: string,
+    pullRequestNumber: number,
+    stop: ActiveOperatorStop | undefined,
+    exact?: { readonly headSha: string; readonly baseSha: string },
+  ):
+    | {
+        readonly id: string;
+        readonly state: "QUEUED" | "RUNNING";
+        readonly request_authority: "assignment" | "manual";
+      }
+    | undefined {
+    const live = this.database.sqlite
+      .query<
+        { id: string; state: "QUEUED" | "RUNNING"; request_authority: "assignment" | "manual" },
+        [string, number, string | null, string | null, string | null, string, string]
+      >(
+        `SELECT id, state, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?
+          AND (? IS NULL OR (lower(head_sha) = lower(?) AND lower(base_sha) = lower(?)))
+          AND (state = 'RUNNING'
+            OR (state = 'QUEUED' AND lower(head_sha) IS NOT lower(?)
+              AND (retry_not_before IS NULL OR retry_not_before <= ?)))
+         ORDER BY state = 'RUNNING' DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(
+        repositoryId,
+        pullRequestNumber,
+        exact?.headSha ?? null,
+        exact?.headSha ?? null,
+        exact?.baseSha ?? null,
+        stop?.headSha ?? "",
+        now(),
+      );
+    return live === null || live === undefined ? undefined : live;
+  }
+
+  /**
    * The one definition of "the operator may retry this review now". A job id
    * names its pull request; the newest attempt of that pull request decides.
    * Retryable is every review that is neither live nor published: failed,
@@ -1018,19 +1064,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       (candidate) =>
         candidate.repositoryId === job.repository_id && candidate.pullRequestNumber === job.pull_request_number,
     );
-    // A stop closes queued rows of its head before any claim, so a queued row
-    // of the stopped head is not live. Any other queued review is live once
-    // it is claimable.
-    const live = this.database.sqlite
-      .query<{ id: string }, [string, number, string, string]>(
-        `SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?
-          AND (state = 'RUNNING'
-            OR (state = 'QUEUED' AND lower(head_sha) IS NOT lower(?)
-              AND (retry_not_before IS NULL OR retry_not_before <= ?)))
-         LIMIT 1`,
-      )
-      .get(job.repository_id, job.pull_request_number, stop?.headSha ?? "", now());
-    if (live !== null && live !== undefined) return { outcome: "terminal" };
+    if (this.liveReviewOfPullRequest(job.repository_id, job.pull_request_number, stop) !== undefined)
+      return { outcome: "terminal" };
     // Published: the newest attempt completed, or the pull request's current
     // formal review answers it - the same exact-head evidence that keeps a
     // queued job from being claimed.
@@ -1229,37 +1264,37 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
-   * Whether a repeated manual request for the head reopens its newest attempt
-   * instead of being a duplicate: the attempt failed or was cancelled, under
-   * either authority, and no review POST of it landed or is unresolved. A
-   * POST proven ABSENT is a non-publication, not a fence.
+   * What an operator's manual request for the pull request at `headSha` and
+   * `baseSha` does, decided inside the admission transaction. A queued or
+   * running review of that head and base answers it, except that a queued
+   * automatic review is taken over (as the same row, now under manual
+   * authority, so it no longer waits for required CI). Otherwise it starts a
+   * new review, whatever became of earlier ones (published, failed,
+   * cancelled), superseding live reviews of another head or base, unless a
+   * review POST of that head is unresolved: only then could a second review
+   * be posted twice. Like Retry, an admitted request releases the pull
+   * request's operator stop, so this writes; a caller whose admission then
+   * fails must roll back.
    */
-  manualReviewCanRetry(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
-    if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return false;
-    const job = this.database.sqlite
-      .query<
-        {
-          state: JobState;
-          completion_code: string | null;
-          publication_fenced: number;
-        },
-        [string, number, string]
-      >(
-        `SELECT state, completion_code,
-          EXISTS (SELECT 1 FROM action_reservations actions
-            WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch
-              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')) AS publication_fenced
-        FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
-        ORDER BY ${newestAttemptFirst("review_jobs")} LIMIT 1`,
-      )
-      .get(repositoryId, pullRequestNumber, headSha);
-    return (
-      job === null ||
-      job === undefined ||
-      ((job.state === "FAILED" || job.state === "CANCELLED") &&
-        job.publication_fenced === 0 &&
-        job.completion_code !== "controller_summary_rejected")
+  manualReviewRequestDisposition(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    baseSha: string,
+  ):
+    | { readonly outcome: "live"; readonly jobId: string; readonly state: "QUEUED" | "RUNNING" }
+    | { readonly outcome: "publication_unresolved" }
+    | { readonly outcome: "admit" } {
+    const stop = this.activeOperatorStops().find(
+      (candidate) => candidate.repositoryId === repositoryId && candidate.pullRequestNumber === pullRequestNumber,
     );
+    const live = this.liveReviewOfPullRequest(repositoryId, pullRequestNumber, stop, { headSha, baseSha });
+    if (live !== undefined && !(live.state === "QUEUED" && live.request_authority !== "manual"))
+      return { outcome: "live", jobId: live.id, state: live.state };
+    if (this.manualAdmissionPublicationFenced(repositoryId, pullRequestNumber, headSha))
+      return { outcome: "publication_unresolved" };
+    if (stop !== undefined) this.appendOperatorStopRelease(stop, now());
+    return { outcome: "admit" };
   }
 
   /**
@@ -1947,6 +1982,30 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .map((row) => `${row.repository_id}:${row.pull_request_number}`),
     );
+    // A completion (a confirmed publication, a remote formal review, a
+    // completed run of an earlier request of the same row) no longer decides
+    // the card once the pull request's newest attempt was requested after it,
+    // as when the operator runs a published head again: that attempt's card
+    // shows instead (queued, running, failed with Retry, or completed again by
+    // its own publication).
+    const newestAttemptRequestedAt = new Map<string, number>(
+      this.database.sqlite
+        .query<{ repository_id: string; pull_request_number: number; requested_at: string }, []>(
+          `SELECT jobs.repository_id, jobs.pull_request_number, jobs.requested_at FROM review_jobs AS jobs
+           WHERE jobs.rowid = ${newestAttemptRowid("jobs.repository_id", "jobs.pull_request_number")}`,
+        )
+        .all()
+        .map((row) => [`${row.repository_id}:${row.pull_request_number}`, Date.parse(row.requested_at)] as const),
+    );
+    const completionSuperseded = (key: string, completedAt: string | null | undefined): boolean => {
+      const requestedAt = newestAttemptRequestedAt.get(key);
+      return (
+        requestedAt !== undefined &&
+        typeof completedAt === "string" &&
+        Number.isFinite(Date.parse(completedAt)) &&
+        requestedAt > Date.parse(completedAt)
+      );
+    };
     const activeStops = this.activeOperatorStops();
     const jobs = this.database.sqlite
       .query<DashboardCardJobRow, [string, string]>(`WITH operator_stops AS (
@@ -2001,7 +2060,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
         WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch
         ORDER BY actions.updated_at DESC, actions.id DESC LIMIT 1) AS publication_state,
-      (SELECT runs.verdict FROM review_runs AS runs WHERE runs.job_id = jobs.id AND runs.state = 'COMPLETED' ORDER BY runs.attempt DESC LIMIT 1) AS completed_verdict,
+      (SELECT runs.verdict FROM review_runs AS runs WHERE runs.job_id = jobs.id AND runs.state = 'COMPLETED'
+        AND julianday(runs.started_at) >= julianday(jobs.requested_at)
+        ORDER BY runs.attempt DESC LIMIT 1) AS completed_verdict,
       (SELECT actions.action_key FROM action_reservations AS actions WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC, actions.id DESC LIMIT 1) AS completed_action_key,
       (SELECT json_extract(actions.detail_json, '$.code') FROM action_reservations AS actions WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC, actions.id DESC LIMIT 1) AS completed_publication_code,
       (SELECT actions.confirmed_at FROM action_reservations AS actions WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC, actions.id DESC LIMIT 1) AS completed_submitted_at,
@@ -2850,10 +2911,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     // Publication intents/actions and locally completed jobs remain card
     // authorities after request cleanup.  Their identity is still the PR key,
     // so this loop fills the no-request gap without creating a second card.
+    // A superseded completion is kept aside: it is the card again when the
+    // newer attempt has no card of its own (an automatic attempt whose review
+    // request was removed, a failed manual one on a merged pull request).
+    const supersededCards = new Map<string, DashboardCard>();
     for (const publication of publicationByKey.values()) {
       const key = keyOf(publication.repository_id, publication.pull_request_number);
       if (terminalPullRequestKeys.has(key)) continue;
       if (cards.has(key)) continue;
+      const superseded = publication.state === "COMPLETED" && completionSuperseded(key, publication.completed_at);
       const observedHead = observedHeads.get(key);
       if (observedHead !== undefined && !sameHead(observedHead, publication.head_sha)) continue;
       const publicationJob =
@@ -2865,7 +2931,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
         continue;
       if (publication.state === "COMPLETED")
-        cards.set(
+        (superseded ? supersededCards : cards).set(
           key,
           completedCard({
             repositoryId: publication.repository_id,
@@ -2921,7 +2987,9 @@ export class RepositoryWork extends RepositoryLifecycle {
             row.stale_reason === "new_request",
         );
         const remoteReview = completedReviews.some(
-          (review) => keyOf(review.repositoryId, review.pullRequestNumber) === key,
+          (review) =>
+            keyOf(review.repositoryId, review.pullRequestNumber) === key &&
+            !completionSuperseded(key, review.submittedAt),
         );
         if (
           (invalidation === undefined || Date.parse(job.requested_at) > Date.parse(invalidation.observed_at)) &&
@@ -2934,8 +3002,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     for (const review of completedReviews) {
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
       if (terminalPullRequestKeys.has(key)) continue;
-      if (!cards.has(key)) cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }));
+      const target = completionSuperseded(key, review.submittedAt) ? supersededCards : cards;
+      if (!target.has(key)) target.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }));
     }
+    const supersededCardKeys = new Set<string>();
+    for (const [key, card] of supersededCards)
+      if (!cards.has(key)) {
+        cards.set(key, card);
+        supersededCardKeys.add(key);
+      }
     for (const ci of currentCi) {
       const key = keyOf(ci.repository_id, ci.pull_request_number);
       if (cards.has(key) || ci.running !== 1 || !requestByKey.has(key)) continue;
@@ -2961,6 +3036,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (review.tag === MERGED_WITHOUT_FIX_TAG) continue;
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
       if (shownStopKeys.has(key)) continue;
+      if (!supersededCardKeys.has(key) && completionSuperseded(key, review.submittedAt)) continue;
       const current = cards.get(key);
       if (current === undefined) continue;
       const request = requestByKey.get(key);

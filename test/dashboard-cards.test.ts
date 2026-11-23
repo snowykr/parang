@@ -2394,19 +2394,21 @@ test("matching remote resolved evidence upgrades a local provisional completion 
       { kind: "COMPLETED", completionSource: "LOCAL_PROVISIONAL" },
     ]);
 
+    // GitHub lists the review this job posted, submitted after the job was requested.
+    const submittedAt = new Date(Date.now() + 60_000).toISOString();
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 32,
       headSha: sha,
       status: "RESOLVED",
       reviewState: "APPROVED",
-      submittedAt: "2026-08-22T00:32:00.000Z",
+      submittedAt,
     });
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 32)).toMatchObject([
       {
         kind: "COMPLETED",
         completionSource: "REMOTE_VERIFIED",
-        submittedAt: "2026-08-22T00:32:00.000Z",
+        submittedAt,
         reviewState: "APPROVED",
         headSha: sha,
       },
@@ -3008,6 +3010,55 @@ test.each([
   }
 });
 
+test("a changes-requested review whose manual re-run failed keeps its merged-without-fix card after the merge", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    const submittedAt = new Date(Date.now() - 60_000).toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 57,
+      headSha: sha,
+      status: "RESOLVED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt,
+    });
+    // The operator runs the head again later; that run fails.
+    const snapshot = repositories.recordCiSnapshot(repository.id, 57, sha, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      57,
+      sha,
+      { ...identity, requestEpoch: new Date().toISOString() },
+      snapshot,
+      true,
+      0,
+      "manual",
+    );
+    if (!job) throw new Error("expected manual job");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected manual claim");
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "transient failure");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 57)).toMatchObject([
+      { kind: "INACTIVE", tag: "FAILED", jobId: claimed.id },
+    ]);
+    // The pull request merges without a fix.
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 57,
+      headSha: sha,
+      status: "MERGED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt,
+    });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 57)).toMatchObject([
+      { kind: "COMPLETED", tag: "MERGED WITHOUT FIX" },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
 test("dismissing merged-without-fix evidence does not resurrect the old manual failure", () => {
   const { database, repositories } = fixture(false);
   try {
@@ -3063,7 +3114,10 @@ test("manual summary rejection remains an inactive retryable card", () => {
         phase: "controller",
       },
     );
-    expect(repositories.manualReviewCanRetry(repository.id, 38, sha)).toBeFalse();
+    // A manual request of the head starts a new review, like every other failed one.
+    expect(repositories.manualReviewRequestDisposition(repository.id, 38, sha, identity.baseSha)).toEqual({
+      outcome: "admit",
+    });
     const failed = cards(repositories).filter((card) => card.pullRequestNumber === 38);
     expect(failed).toMatchObject([{ kind: "INACTIVE", tag: "FAILED", reason: "controller_summary_rejected" }]);
     // The operator's Retry is offered for every failed review, whatever its code.

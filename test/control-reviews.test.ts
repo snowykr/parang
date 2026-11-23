@@ -324,30 +324,25 @@ test("manual readmission projects only the current evidence epoch without changi
     expect(reader.get(old.id)?.latestAttempt).toEqual({ number: 1, state: "FAILED", verdict: null });
     const description = createDescriptionObservationV1({ title: "Publication", body: "Review publication fence" });
     const fingerprint = sha256Hex(canonicalizeJson({ headSha, status: "PASSED", running: false }));
-    const admitted = repositories.admitReviewIngress(
-      "manual",
-      "fresh-projection",
-      "fresh-projection-payload",
-      () =>
-        repositories.enqueueReviewForPassedHead(
-          "fenced-102",
-          102,
-          headSha,
-          {
-            baseSha,
-            reviewConfigId,
-            policyDigest,
-            requestEpoch: "2026-10-14T00:00:00.000Z",
-            ciFingerprint: fingerprint,
-            observedDescriptionDigest: description.observedDescriptionDigest,
-            projectionDigest: description.projection.projectionDigest,
-          },
-          undefined,
-          true,
-          0,
-          "manual",
-        ),
-      () => repositories.manualReviewCanRetry("fenced-102", 102, headSha),
+    const admitted = repositories.admitReviewIngress("manual", "fresh-projection", "fresh-projection-payload", () =>
+      repositories.enqueueReviewForPassedHead(
+        "fenced-102",
+        102,
+        headSha,
+        {
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestEpoch: "2026-10-14T00:00:00.000Z",
+          ciFingerprint: fingerprint,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+        undefined,
+        true,
+        0,
+        "manual",
+      ),
     );
     expect(admitted).toMatchObject({ id: old.id, state: "QUEUED", requestAuthority: "manual" });
     expect(admitted?.evidenceEpoch).not.toBe(oldEpoch);

@@ -34,11 +34,23 @@ export interface ExactHeadReviewRequest {
 }
 
 export interface ReviewIntentResolver {
-  resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | undefined>;
+  /** `"closed"` when the pull request is closed or merged; `undefined` when no exact head could be resolved. */
+  resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | "closed" | undefined>;
 }
 
-/** Must durably enqueue before returning; this is called inside the ingress transaction. */
-export type ReviewIntentQueue = (intent: ExactHeadReviewRequest) => void;
+/**
+ * What a queue did with a resolved request. `accepted` admitted it (`jobId`
+ * names the review); `live` means a queued or running review of the pull
+ * request answers a manual request instead; `publication_unresolved` refused
+ * it because a review POST of that head is unresolved.
+ */
+export type ReviewQueueResult =
+  | { readonly outcome: "accepted"; readonly jobId?: string }
+  | { readonly outcome: "live"; readonly jobId: string; readonly state: "QUEUED" | "RUNNING" }
+  | { readonly outcome: "publication_unresolved" };
+
+/** Must durably enqueue before returning; this is called inside the ingress transaction. Throwing rolls back. */
+export type ReviewIntentQueue = (intent: ExactHeadReviewRequest) => ReviewQueueResult;
 
 /** A chat command is deliberately parsed before it reaches any controller surface. */
 export type ChatCommand =

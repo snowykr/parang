@@ -1,7 +1,7 @@
 import { isGitHubRepositoryName, isGitHubRepositoryOwner } from "../github-user/types.js";
 import type { VerifiedGitHubWebhook } from "../github-user/webhooks.js";
 import type { Repositories } from "../storage/repositories.js";
-import type { ReviewIngressDispatcher } from "./dispatch.js";
+import type { ReviewIngressDispatcher, ReviewIngressOutcome } from "./dispatch.js";
 import type { ReviewRequestIntent, ReviewRequestSource } from "./types.js";
 
 type ObjectValue = Readonly<Record<string, unknown>>;
@@ -230,7 +230,7 @@ export async function dispatchGitHubWebhookReview(
   dispatcher: ReviewIngressDispatcher,
   webhook: VerifiedGitHubWebhook,
   targets: GitHubRepositoryTargetInput,
-): Promise<"accepted" | "duplicate" | "stale" | "ignored"> {
+): Promise<ReviewIngressOutcome | "ignored"> {
   const intent = githubWebhookReviewIntent(webhook, targets);
   return intent === undefined ? "ignored" : dispatcher.dispatch(intent);
 }
