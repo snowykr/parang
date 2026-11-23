@@ -45,6 +45,11 @@ function fixture(requirePassedCi = true): { database: ParangDatabase; repositori
 function cards(repositories: Repositories): readonly DashboardCard[] {
   return repositories.dashboardStatus().cards ?? [];
 }
+/** The operator stop that a retry of the job would release, if there is one. */
+function stopTokenOf(repositories: Repositories, jobId: string): string | undefined {
+  const disposition = repositories.operatorRetryDisposition(jobId);
+  return disposition.outcome === "retryable" ? disposition.stopToken : undefined;
+}
 function completion(code: string): ReviewCompletion {
   return { kind: "ci_running", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
 }
@@ -1959,9 +1964,13 @@ test("a rollout-requeued stopped job remains unclaimable until its captured stop
         "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?)",
       )
       .run("newer-unrelated-history", repository.id, 102, head("f"), baseSha, reviewConfigId, new Date().toISOString());
-    const stopped = repositories.getOperatorStoppedReview(claimed.id);
-    expect(stopped).toMatchObject({ jobId: claimed.id, repositoryId: repository.id, pullRequestNumber: 102 });
-    expect(stopped?.stopToken).toBeTruthy();
+    expect(repositories.operatorRetryDisposition(claimed.id)).toMatchObject({
+      outcome: "retryable",
+      jobId: claimed.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 102,
+      stopToken: expect.any(String),
+    });
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 102)).toMatchObject([
       { kind: "INACTIVE", tag: "STOPPED", retryable: true },
@@ -1979,7 +1988,7 @@ test("failed explicit stop admission rolls back release and nested evidence writ
     const claimed = repositories.claimNextReviewJob();
     if (!queued || !claimed?.claimToken) throw new Error("expected a claimed review");
     repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard");
-    const stopped = repositories.getOperatorStoppedReview(claimed.id);
+    const stopped = stopTokenOf(repositories, claimed.id);
     if (!stopped) throw new Error("expected an operator stop");
     const snapshotsBefore = database.sqlite
       .query<{ count: number }, [string, number]>(
@@ -1987,12 +1996,12 @@ test("failed explicit stop admission rolls back release and nested evidence writ
       )
       .get(repository.id, 103)?.count;
     expect(
-      repositories.retryOperatorStoppedReview(claimed.id, stopped.stopToken, () => {
+      repositories.retryOperatorReview(claimed.id, stopped, () => {
         repositories.recordCiSnapshot(repository.id, 103, sha, "PASSED");
         return null;
       }),
     ).toBe("blocked_stale");
-    expect(repositories.getOperatorStoppedReview(claimed.id)?.stopToken).toBe(stopped.stopToken);
+    expect(stopTokenOf(repositories, claimed.id)).toBe(stopped);
     expect(
       database.sqlite
         .query<{ count: number }, [string, number]>(
@@ -2026,23 +2035,27 @@ test("retry acknowledges every older same-PR stop without consuming a later stop
     expect(repositories.cancelDashboardJob(secondId, "cancelled_by_dashboard").outcome).toBe("cancelled");
     // Existing deployments only retained job/run cancellation evidence.
     database.sqlite.query("DELETE FROM audit_log WHERE event_type = 'review.operator_stopped'").run();
-    const latest = repositories.getOperatorStoppedReview(secondId);
+    const latest = stopTokenOf(repositories, secondId);
     if (!latest) throw new Error("expected the latest same-PR stop");
 
     expect(
-      repositories.retryOperatorStoppedReview(secondId, latest.stopToken, () =>
+      repositories.retryOperatorReview(secondId, latest, () =>
         repositories.enqueueReviewForPassedHead(repository.id, 104, secondHead, identity, undefined, true, 0, "manual"),
       ),
     ).toBe("requeued");
-    expect(repositories.getOperatorStoppedReview(first.id)).toBeUndefined();
-    expect(repositories.getOperatorStoppedReview(secondId)).toBeUndefined();
+    expect(stopTokenOf(repositories, first.id)).toBeUndefined();
+    expect(stopTokenOf(repositories, secondId)).toBeUndefined();
 
     const secondClaim = repositories.claimNextReviewJob();
     if (!secondClaim) throw new Error("expected the retried second review claim");
     expect(repositories.cancelDashboardJob(secondId, "cancelled_by_chat").outcome).toBe("cancelled");
-    const later = repositories.getOperatorStoppedReview(secondId);
-    expect(later).toMatchObject({ jobId: secondId, pullRequestNumber: 104 });
-    expect(later?.stopToken).not.toBe(latest.stopToken);
+    expect(repositories.operatorRetryDisposition(secondId)).toMatchObject({
+      outcome: "retryable",
+      jobId: secondId,
+      pullRequestNumber: 104,
+      stopToken: expect.any(String),
+    });
+    expect(stopTokenOf(repositories, secondId)).not.toBe(latest);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -2401,43 +2414,6 @@ test("partial live-job invariant reconciles a second evidence identity", () => {
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(first!.id),
     ).toEqual({ state: "CANCELLED" });
-  } finally {
-    database.close();
-  }
-});
-
-test("terminal-to-live retry blocked by another live job records a typed constraint audit", () => {
-  const { database, repositories } = fixture(false);
-  try {
-    const sha = head("a");
-    const terminal = repositories.recordCiAndEnqueue(repository.id, 17, sha, "PASSED", undefined, {
-      ...identity,
-      baseSha: head("d"),
-    });
-    expect(terminal).not.toBeNull();
-    const failed = repositories.claimNextReviewJob();
-    expect(failed?.id).toBe(terminal?.id);
-    repositories.failReviewJob(failed!.id, failed!.claimToken!, "retryable worker failure");
-    const live = repositories.recordCiAndEnqueue(repository.id, 17, sha, "PASSED", undefined, {
-      ...identity,
-      baseSha: head("e"),
-    });
-    expect(live).not.toBeNull();
-    const snapshot = database.sqlite
-      .query<{ id: string }, [string, number, string]>(
-        "SELECT id FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? ORDER BY rowid DESC LIMIT 1",
-      )
-      .get(repository.id, 17, sha);
-    expect(snapshot).not.toBeNull();
-    const blocked = repositories.retryFailedReviewJob(failed!.id, snapshot!.id, 0, head("d"));
-    expect(blocked).toBe("blocked_stale");
-    expect(
-      database.sqlite
-        .query<{ event_type: string; detail_json: string }, [string]>(
-          "SELECT event_type, detail_json FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? ORDER BY rowid DESC LIMIT 1",
-        )
-        .get(`${repository.id}:17`),
-    ).toMatchObject({ event_type: "review.live_constraint" });
   } finally {
     database.close();
   }
@@ -3460,7 +3436,8 @@ test("manual summary rejection remains an inactive retryable card", () => {
     expect(repositories.manualReviewCanRetry(repository.id, 38, sha)).toBeFalse();
     const failed = cards(repositories).filter((card) => card.pullRequestNumber === 38);
     expect(failed).toMatchObject([{ kind: "INACTIVE", tag: "FAILED", reason: "controller_summary_rejected" }]);
-    expect(failed[0]).not.toHaveProperty("retryable");
+    // The operator's Retry is offered for every failed review, whatever its code.
+    expect(failed[0]).toMatchObject({ retryable: true });
   } finally {
     database.close();
   }
@@ -4113,7 +4090,7 @@ test("dashboard renderer consumes the typed card projection", async () => {
   );
   expect(renderer).toContain("svg.setAttribute('aria-hidden','true')");
   expect(renderer).toContain("item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')");
-  expect(renderer).toContain("item.kind==='INACTIVE'&&item.jobId&&item.retryable===true");
+  expect(renderer).toContain("if(item.jobId&&item.retryable===true)");
   expect(renderer).toContain("item.kind==='COMPLETED'&&item.mergedWithoutFix");
   expect(renderer.indexOf("topActions.append(stop)")).toBeLessThan(renderer.indexOf("topActions.append(retry)"));
   expect(renderer.indexOf("topActions.append(retry)")).toBeLessThan(renderer.indexOf("topActions.append(dismiss)"));

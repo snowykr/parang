@@ -35,14 +35,12 @@ import type {
   LaneReviewDocument,
   LaneSemanticConclusionV1,
   NormalizedReviewDocument,
-  OperatorStoppedReview,
-  OperatorStoppedReviewRetryOutcome,
+  OperatorRetryDisposition,
   PendingCiObservation,
   PublicationIntentState,
   PullRequestSummaryDocument,
   RawFindingV1,
   RawFindingWireV1,
-  RetryableFailedJob,
   RetryReviewOutcome,
   ReviewAgentTreeAdmissionV2,
   ReviewAgentTreeStateV2,
@@ -133,7 +131,6 @@ import {
   encodePullRequestSummaryDocument,
   encodeReviewFailureReceipt,
   engineBindingV1Digest,
-  isRetryableReviewFailure,
   LEGACY_PUBLICATION_STALE_ERROR,
   laneReviewDocumentDigest,
   MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES,
@@ -148,6 +145,7 @@ import {
   normalizedReviewDocumentDigest,
   publicationDescriptionIdentityIsCurrent,
   pullRequestSummaryDocumentDigest,
+  REVIEW_DEADLINE_MAX_ATTEMPTS,
   REVIEW_NORMALIZED_DOCUMENT_MAX_BYTES,
   REVIEW_SESSION_BINDING_ROLES,
   REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
@@ -217,7 +215,6 @@ type DashboardJobRow = {
   completion_code: string | null;
   retry_not_before: string | null;
   publication_state: PublicationIntentState | null;
-  publication_fenced: number;
 };
 type DashboardReviewExecutionRow = {
   job_id: string;
@@ -2124,91 +2121,148 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
   }
 
-  /** Returns a safe server-side identity for one still-stopped dashboard job. */
-  getOperatorStoppedReview(jobId: string): OperatorStoppedReview | undefined {
-    if (typeof jobId !== "string" || jobId.length === 0) return undefined;
-    const stop = this.activeOperatorStopForJob(jobId);
-    if (stop === undefined) return undefined;
-    const row = this.database.sqlite
+  /**
+   * Whether a manual admission for the pull request would meet a review POST
+   * that is fenced or being reconciled, or a settled one whose owner is live.
+   */
+  private manualAdmissionPublicationFenced(repositoryId: string, pullRequestNumber: number): boolean {
+    return (
+      this.database.sqlite
+        .query<{ id: string }, [string, number]>(`SELECT actions.id FROM action_reservations actions
+          LEFT JOIN review_jobs owner ON owner.id = actions.owner_job_id
+          WHERE actions.repository_id = ? AND actions.pull_request_number = ? AND (
+            actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+            OR (actions.state IN ('CONFIRMED','ABSENT') AND actions.owner_job_epoch IS owner.evidence_epoch
+              AND owner.state IN ('QUEUED','RUNNING'))
+          ) LIMIT 1`)
+        .get(repositoryId, pullRequestNumber) != null
+    );
+  }
+
+  /**
+   * The one definition of "the operator may retry this review now". A job id
+   * names its pull request; the newest attempt of that pull request decides.
+   * Retryable is every review that is neither live nor published: failed,
+   * cancelled, stopped, or deferred and not yet claimable. The only refusals
+   * are a live review, a published one, and an unresolved review POST.
+   */
+  operatorRetryDisposition(
+    jobId: string,
+    activeStops: readonly ActiveOperatorStop[] = this.activeOperatorStops(),
+  ): OperatorRetryDisposition {
+    if (typeof jobId !== "string" || jobId.length === 0) return { outcome: "not_found" };
+    const job = this.database.sqlite
       .query<
         {
-          id: string;
           repository_id: string;
           pull_request_number: number;
           owner: string;
           name: string;
           github_host: string | null;
-          state: JobState;
+          enabled: number;
         },
         [string]
       >(
-        `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, repositories.owner,
-          repositories.name, repositories.github_host, jobs.state
+        `SELECT jobs.repository_id, jobs.pull_request_number, repositories.owner, repositories.name,
+          repositories.github_host, repositories.enabled
          FROM review_jobs AS jobs
          JOIN repositories ON repositories.id = jobs.repository_id
          WHERE jobs.id = ?`,
       )
       .get(jobId);
-    if (
-      row === null ||
-      row === undefined ||
-      (row.state !== "CANCELLED" && row.state !== "QUEUED") ||
-      row.repository_id !== stop.repositoryId ||
-      row.pull_request_number !== stop.pullRequestNumber
-    )
-      return undefined;
+    if (job === null || job === undefined) return { outcome: "not_found" };
+    const stop = activeStops.find(
+      (candidate) =>
+        candidate.repositoryId === job.repository_id && candidate.pullRequestNumber === job.pull_request_number,
+    );
+    // A stop closes queued rows before any claim, so only a running review is
+    // live under it. Otherwise a queued review is live once it is claimable.
+    const live = this.database.sqlite
+      .query<{ id: string }, [string, number, number, string]>(
+        `SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?
+          AND (state = 'RUNNING'
+            OR (? = 0 AND state = 'QUEUED' AND (retry_not_before IS NULL OR retry_not_before <= ?)))
+         LIMIT 1`,
+      )
+      .get(job.repository_id, job.pull_request_number, stop === undefined ? 0 : 1, now());
+    if (live !== null && live !== undefined) return { outcome: "terminal" };
+    // Published: the newest attempt completed, or the pull request's current
+    // formal review answers it - the same exact-head evidence that keeps a
+    // queued job from being claimed.
+    const attempt = this.database.sqlite
+      .query<{ state: JobState; answered: number }, [string, number]>(
+        `SELECT attempt.state, EXISTS (
+            SELECT 1 FROM completed_review_snapshots AS completed
+            WHERE completed.repository_id = attempt.repository_id
+              AND completed.pull_request_number = attempt.pull_request_number
+              AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
+                WHERE current.repository_id = completed.repository_id
+                  AND current.pull_request_number = completed.pull_request_number)
+              AND lower(completed.head_sha) = lower(attempt.head_sha)
+              AND completed.status = 'RESOLVED'
+              AND (completed.review_state IN ('APPROVED','CHANGES_REQUESTED')
+                OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
+              AND (completed.request_epoch = attempt.request_epoch
+                OR (completed.request_epoch IS NULL
+                  AND julianday(COALESCE(attempt.request_epoch, attempt.requested_at)) <= julianday(completed.submitted_at)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM review_requests AS newer_request
+                    WHERE newer_request.repository_id = attempt.repository_id
+                      AND newer_request.pull_request_number = attempt.pull_request_number
+                      AND lower(newer_request.head_sha) = lower(attempt.head_sha)
+                      AND COALESCE(julianday(newer_request.request_epoch), julianday(newer_request.requested_at), julianday(newer_request.observed_at))
+                        > julianday(completed.submitted_at)
+                  )))
+          ) AS answered
+         FROM review_jobs AS attempt
+         WHERE attempt.repository_id = ? AND attempt.pull_request_number = ?
+         ORDER BY attempt.requested_at DESC, attempt.rowid DESC LIMIT 1`,
+      )
+      .get(job.repository_id, job.pull_request_number);
+    if (attempt === null || attempt === undefined) return { outcome: "not_found" };
+    if (attempt.state === "COMPLETED" || attempt.answered === 1) return { outcome: "blocked_publication_committed" };
+    if (this.manualAdmissionPublicationFenced(job.repository_id, job.pull_request_number))
+      return { outcome: "blocked_publication_unresolved" };
+    if (job.enabled !== 1) return { outcome: "blocked_stale" };
     return {
-      jobId: row.id,
-      repositoryId: row.repository_id,
-      pullRequestNumber: row.pull_request_number,
-      pullRequestUrl: `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
-      stopToken: stop.stopToken,
+      outcome: "retryable",
+      jobId,
+      repositoryId: job.repository_id,
+      pullRequestNumber: job.pull_request_number,
+      pullRequestUrl: `https://${job.github_host ?? "github.com"}/${job.owner}/${job.name}/pull/${job.pull_request_number}`,
+      ...(stop === undefined ? {} : { stopToken: stop.stopToken }),
     };
   }
 
   /**
-   * Atomically releases one captured operator stop and admits the caller's
-   * freshly GitHub-validated manual request.  The callback runs inside this
-   * transaction, so its nested storage writes roll back when it does not
-   * return the stopped repository/PR in QUEUED state.
+   * Atomically retries one review for the operator: re-evaluates the retry
+   * disposition, releases the captured operator stop when there is one, and
+   * admits the caller's freshly GitHub-validated manual request. The callback
+   * runs inside this transaction, so its nested storage writes roll back when
+   * it does not return the same repository/PR in QUEUED state.
    */
-  retryOperatorStoppedReview(
+  retryOperatorReview(
     jobId: string,
-    stopToken: string,
+    stopToken: string | undefined,
     enqueue: () => ReviewJob | null,
-  ): OperatorStoppedReviewRetryOutcome {
-    if (typeof jobId !== "string" || jobId.length === 0 || typeof stopToken !== "string" || stopToken.length === 0)
-      return "blocked_stale";
-    const rollback = Symbol("operator_stop_retry_rollback");
+  ): RetryReviewOutcome {
+    const rollback = Symbol("operator_retry_rollback");
     try {
       return this.database.transaction(() => {
-        const stop = this.activeOperatorStopForJob(jobId);
-        if (stop === undefined || stop.stopToken !== stopToken) return "blocked_stale";
-        const stoppedJob = this.database.sqlite
-          .query<
-            {
-              repository_id: string;
-              pull_request_number: number;
-              state: JobState;
-            },
-            [string]
-          >("SELECT repository_id, pull_request_number, state FROM review_jobs WHERE id = ?")
-          .get(jobId);
-        if (
-          stoppedJob === null ||
-          stoppedJob === undefined ||
-          (stoppedJob.state !== "CANCELLED" && stoppedJob.state !== "QUEUED") ||
-          stoppedJob.repository_id !== stop.repositoryId ||
-          stoppedJob.pull_request_number !== stop.pullRequestNumber
-        )
-          return "terminal";
+        const stops = this.activeOperatorStops();
+        const disposition = this.operatorRetryDisposition(jobId, stops);
+        if (disposition.outcome !== "retryable") return disposition.outcome;
+        // A stop recorded or released since the caller looked is a newer
+        // operator decision; this retry no longer speaks for it.
+        if (disposition.stopToken !== stopToken) return "blocked_stale";
+        const stop = stops.find((candidate) => candidate.stopToken === stopToken);
 
         // The release event is intentionally written before the callback. The
         // enclosing transaction makes it visible to the callback's nested
         // enqueue transaction, and rolls it back with all callback writes on
         // any admission mismatch.
-        this.appendOperatorStopRelease(stop, now());
-        // A policy-readmission placeholder can be stopped before it is sealed.
+        if (stop !== undefined) this.appendOperatorStopRelease(stop, now());
+        // A policy-readmission placeholder can end before it is sealed.
         // Only this explicit transaction may reopen it for fresh admission;
         // it must gain evidence below or the entire transition rolls back.
         this.database.sqlite
@@ -2220,8 +2274,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (
           queued === null ||
           queued.state !== "QUEUED" ||
-          queued.repositoryId !== stop.repositoryId ||
-          queued.pullRequestNumber !== stop.pullRequestNumber
+          queued.repositoryId !== disposition.repositoryId ||
+          queued.pullRequestNumber !== disposition.pullRequestNumber
         )
           throw rollback;
         const persisted = this.database.sqlite
@@ -2235,8 +2289,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           persisted === undefined ||
           persisted.state !== "QUEUED" ||
           !persisted.evidence_epoch ||
-          persisted.repository_id !== stop.repositoryId ||
-          persisted.pull_request_number !== stop.pullRequestNumber
+          persisted.repository_id !== disposition.repositoryId ||
+          persisted.pull_request_number !== disposition.pullRequestNumber
         )
           throw rollback;
         return "requeued";
@@ -2326,22 +2380,27 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /**
+   * Whether a repeated manual request for the head reopens its newest attempt
+   * instead of being a duplicate: the attempt failed or was cancelled, under
+   * either authority, and no review POST of it landed or is unresolved. A
+   * POST proven ABSENT is a non-publication, not a fence.
+   */
   manualReviewCanRetry(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
     if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return false;
     const job = this.database.sqlite
       .query<
         {
           state: JobState;
-          request_authority: "assignment" | "manual";
           completion_code: string | null;
           publication_fenced: number;
         },
         [string, number, string]
       >(
-        `SELECT state, request_authority, completion_code,
+        `SELECT state, completion_code,
           EXISTS (SELECT 1 FROM action_reservations actions
             WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch
-              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')) AS publication_fenced
         FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
         ORDER BY requested_at DESC LIMIT 1`,
       )
@@ -2349,7 +2408,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return (
       job === null ||
       job === undefined ||
-      ((job.state === "FAILED" || (job.state === "CANCELLED" && job.request_authority === "manual")) &&
+      ((job.state === "FAILED" || job.state === "CANCELLED") &&
         job.publication_fenced === 0 &&
         job.completion_code !== "controller_summary_rejected")
     );
@@ -3272,6 +3331,11 @@ export class RepositoryWork extends RepositoryLifecycle {
           job?.request_authority === "manual" ? manualBypass : ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest),
       };
     };
+    // The card's Retry button and the retry itself share one definition.
+    const retryableJob = (jobId: string, state: JobState): boolean =>
+      state !== "RUNNING" &&
+      state !== "COMPLETED" &&
+      this.operatorRetryDisposition(jobId, activeStops).outcome === "retryable";
     const actionFields = (
       job: DashboardCardJobRow,
       allowCancellation = true,
@@ -3300,9 +3364,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         priority: job.priority,
         cancellable: cancellation !== undefined,
         ...(cancellation === undefined ? {} : { cancellation }),
-        ...(job.state === "FAILED" && isRetryableReviewFailure(job.error ?? undefined, job.completion_code ?? undefined)
-          ? { retryable: true }
-          : {}),
+        ...(retryableJob(job.id, job.state) ? { retryable: true } : {}),
       };
     };
     const runningCard = (job: DashboardCardJobRow, requestedAt?: string): DashboardCard => ({
@@ -3404,7 +3466,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
       ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
       ...actionFields(job),
-      ...(operatorStopped ? { retryable: true } : {}),
       ...(job.error === null ? {} : { error: job.error }),
       ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
     });
@@ -3733,6 +3794,31 @@ export class RepositoryWork extends RepositoryLifecycle {
       const currentJob = currentJobs.length === 1 ? currentJobs[0] : undefined;
       const currentDescription = currentJob === undefined ? undefined : currentDescriptionFor(currentJob);
       const requestedAt = request.requested_at ?? undefined;
+      // An operator retry is a manual attempt at the request's exact head under
+      // its own, later request epoch. While it is queued, or once it ended
+      // without publishing, that attempt - not "awaiting admission" - is the
+      // state of the pull request.
+      const retryAttempt =
+        currentJob !== undefined || request.request_epoch === null
+          ? undefined
+          : exactJobs
+              .filter(
+                (job) =>
+                  job.request_authority === "manual" &&
+                  (job.state === "QUEUED" || job.state === "FAILED" || job.state === "CANCELLED") &&
+                  job.request_epoch !== null &&
+                  Date.parse(job.request_epoch) >= Date.parse(request.request_epoch!),
+              )
+              .sort((left, right) => right.requested_at.localeCompare(left.requested_at))[0];
+      if (retryAttempt !== undefined) {
+        cards.set(
+          key,
+          retryAttempt.state === "QUEUED"
+            ? queuedCard(retryAttempt, ci, requestedAt)
+            : inactiveCard(retryAttempt, requestedAt),
+        );
+        continue;
+      }
       const matchingPublications =
         currentJob === undefined
           ? []
@@ -4103,8 +4189,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         DashboardJobRow,
         []
       >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
-      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state,
-      EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('RUNNING', 'QUEUED')
       ORDER BY CASE review_jobs.state WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END, review_jobs.priority DESC, review_jobs.requested_at, review_jobs.rowid, review_jobs.id
@@ -4122,8 +4207,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         GROUP BY repository_id, pull_request_number
       )
       SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
-      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state,
-      EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('FAILED', 'CANCELLED')
       AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'description_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
@@ -4151,6 +4235,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`)
       .all(LEGACY_PUBLICATION_STALE_ERROR);
+    const jobListStops = this.activeOperatorStops();
     const mapDashboardJob = (row: DashboardJobRow, cancellable: boolean) => ({
       id: row.id,
       repositoryId: row.repository_id,
@@ -4168,9 +4253,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.retry_not_before === null ? {} : { retryNotBefore: row.retry_not_before }),
       ...(row.publication_state === null ? {} : { publicationState: row.publication_state }),
       cancellable,
-      ...(row.state === "FAILED" &&
-      row.publication_fenced === 0 &&
-      isRetryableReviewFailure(row.error ?? undefined, row.completion_code ?? undefined)
+      ...(row.state !== "RUNNING" &&
+      row.state !== "COMPLETED" &&
+      this.operatorRetryDisposition(row.id, jobListStops).outcome === "retryable"
         ? { retryable: true }
         : {}),
     });
@@ -4180,8 +4265,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         DashboardJobRow,
         [string]
       >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
-      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state,
-      EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       JOIN review_requests ON review_requests.repository_id = review_jobs.repository_id AND review_requests.pull_request_number = review_jobs.pull_request_number AND review_requests.head_sha = review_jobs.head_sha
       WHERE review_requests.cleared_at IS NULL AND review_jobs.state IN ('FAILED', 'CANCELLED')
@@ -4368,159 +4452,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       queueDepth: this.queuedReviewDepth(),
       concurrency: { target, active },
     };
-  }
-
-  /** Read-only authority for the dashboard retry control. */
-  private retryableFailedJobFromRow(row: {
-    id: string;
-    repository_id: string;
-    pull_request_number: number;
-    head_sha: string;
-    base_sha: string;
-    review_config_id: string;
-    priority: number;
-    error: string | null;
-    completion_code: string | null;
-    evidence_epoch?: string | null;
-    request_epoch?: string | null;
-    ci_fingerprint?: string | null;
-    policy_digest?: string | null;
-    observed_description_digest?: string | null;
-    projection_digest?: string | null;
-    publication_fenced: number;
-  }): RetryableFailedJob {
-    return {
-      id: row.id,
-      repositoryId: row.repository_id,
-      pullRequestNumber: row.pull_request_number,
-      headSha: row.head_sha,
-      baseSha: row.base_sha,
-      reviewConfigId: row.review_config_id,
-      priority: row.priority,
-      ...(row.error === null ? {} : { error: row.error }),
-      ...(row.completion_code === null ? {} : { completionCode: row.completion_code }),
-      ...(row.evidence_epoch === null || row.evidence_epoch === undefined ? {} : { evidenceEpoch: row.evidence_epoch }),
-      ...(row.request_epoch === null || row.request_epoch === undefined ? {} : { requestEpoch: row.request_epoch }),
-      ...(row.ci_fingerprint === null || row.ci_fingerprint === undefined ? {} : { ciFingerprint: row.ci_fingerprint }),
-      ...(row.policy_digest === null || row.policy_digest === undefined ? {} : { policyDigest: row.policy_digest }),
-      ...(row.observed_description_digest === null || row.observed_description_digest === undefined
-        ? {}
-        : { observedDescriptionDigest: row.observed_description_digest.toLowerCase() }),
-      ...(row.projection_digest === null || row.projection_digest === undefined
-        ? {}
-        : { projectionDigest: row.projection_digest.toLowerCase() }),
-      publicationFenced: row.publication_fenced === 1,
-    };
-  }
-
-  getRetryableFailedJob(jobId: string): RetryableFailedJob | undefined {
-    const row = this.database.sqlite
-      .query<
-        {
-          id: string;
-          repository_id: string;
-          pull_request_number: number;
-          head_sha: string;
-          base_sha: string;
-          review_config_id: string;
-          priority: number;
-          error: string | null;
-          completion_code: string | null;
-          evidence_epoch: string | null;
-          request_epoch: string | null;
-          ci_fingerprint: string | null;
-          policy_digest: string | null;
-          observed_description_digest: string | null;
-          projection_digest: string | null;
-          publication_fenced: number;
-        },
-        [string]
-      >(`SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.priority, jobs.error, jobs.completion_code, jobs.evidence_epoch, jobs.request_epoch, jobs.ci_fingerprint, jobs.policy_digest, jobs.observed_description_digest, jobs.projection_digest,
-      EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
-      FROM review_jobs jobs WHERE jobs.id = ? AND jobs.state = 'FAILED'`)
-      .get(jobId);
-    if (row === null || row === undefined) return undefined;
-    return this.retryableFailedJobFromRow(row);
-  }
-
-  /** Requeues only a currently failed, uncommitted job; claims remain queue-owned. */
-  retryFailedReviewJob(jobId: string, ciSnapshotId: string, priority: number, baseSha?: string): RetryReviewOutcome {
-    if (!Number.isSafeInteger(priority) || priority < -100 || priority > 100)
-      throw new TypeError("review priority must be an integer between -100 and 100");
-    return this.database.transaction(() => {
-      const current = this.database.sqlite
-        .query<
-          {
-            repository_id: string;
-            pull_request_number: number;
-            state: JobState;
-            evidence_epoch: string | null;
-            completion_code: string | null;
-            observed_description_digest: string | null;
-            projection_digest: string | null;
-          },
-          [string]
-        >(
-          "SELECT repository_id, pull_request_number, state, evidence_epoch, completion_code, observed_description_digest, projection_digest FROM review_jobs WHERE id = ?",
-        )
-        .get(jobId);
-      if (current === null || current === undefined) return "not_found";
-      if (current.state !== "FAILED") return "terminal";
-      const fenced = this.database.sqlite
-        .query<{ id: string }, [string, string | null]>(
-          "SELECT id FROM action_reservations WHERE owner_job_id = ? AND owner_job_epoch IS ? AND state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT') LIMIT 1",
-        )
-        .get(jobId, current.evidence_epoch);
-      if (fenced !== null) return "blocked_publication_committed";
-      if (
-        !descriptionIdentityIsCurrent({
-          observedDescriptionDigest: current.observed_description_digest,
-          projectionDigest: current.projection_digest,
-        })
-      )
-        return "blocked_stale";
-      if (
-        [
-          "request_not_active",
-          "head_changed",
-          "base_changed",
-          "description_changed",
-          "review_config_changed",
-          "controller_policy_changed",
-          "ci_running",
-          "ci_not_authorized",
-          "controller_lanes_exhausted",
-          "snapshot_capacity_exceeded",
-          "publication_ambiguous",
-          "publication_duplicate_active",
-          "self_review_unpublishable",
-          "claim_cancelled",
-          "operator_stopped",
-        ].includes(current.completion_code ?? "")
-      )
-        return "blocked_stale";
-      const conflicting = this.database.sqlite
-        .query<{ id: string }, [string, number, string]>(
-          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND id != ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
-        )
-        .get(current.repository_id, current.pull_request_number, jobId);
-      if (conflicting !== null && conflicting !== undefined) {
-        this.auditLiveConstraintOutcome(
-          current.repository_id,
-          current.pull_request_number,
-          "retry_blocked_live_job",
-          jobId,
-          conflicting.id,
-        );
-        return "blocked_stale";
-      }
-      const requestedAt = this.nextQueueRequestedAt(jobId);
-      const result = this.database.sqlite
-        .query(`UPDATE review_jobs SET state = 'QUEUED', priority = ?, requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ?, base_sha = COALESCE(?, base_sha) WHERE id = ? AND state = 'FAILED'
-        AND NOT EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))`)
-        .run(priority, requestedAt, ciSnapshotId, baseSha ?? null, jobId);
-      return result.changes === 1 ? "requeued" : "terminal";
-    });
   }
 
   /** Changes only queued work; an active claim remains governed by its lease. */
@@ -6057,18 +5988,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         ciFingerprint: fingerprint,
         ...descriptionIdentity,
       });
-      if (effectiveAuthority === "manual") {
-        const unsafePublication = this.database.sqlite
-          .query<{ id: string }, [string, number]>(`SELECT actions.id FROM action_reservations actions
-            LEFT JOIN review_jobs owner ON owner.id = actions.owner_job_id
-            WHERE actions.repository_id = ? AND actions.pull_request_number = ? AND (
-              actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
-              OR (actions.state IN ('CONFIRMED','ABSENT') AND actions.owner_job_epoch IS owner.evidence_epoch
-                AND owner.state IN ('QUEUED','RUNNING'))
-            ) LIMIT 1`)
-          .get(repositoryId, pullRequestNumber);
-        if (unsafePublication != null) return null;
-      }
+      if (effectiveAuthority === "manual" && this.manualAdmissionPublicationFenced(repositoryId, pullRequestNumber))
+        return null;
       if (
         existing !== null &&
         existing.state === "RUNNING" &&
@@ -6153,14 +6074,38 @@ export class RepositoryWork extends RepositoryLifecycle {
       // authorizes one fresh evaluation. A worker-shutdown interruption is not
       // a result: the startup replay skips it after a quick restart, and this
       // observation is then what runs the review of the still-open request.
+      //
+      // A failed or cancelled operator retry owns it too. Its row carries the
+      // retry's own request epoch, so it differs from this observation by that
+      // epoch alone; when the retry is not older than the request observed
+      // here, the request has had its answer and only the operator, or a newer
+      // request, runs the review again.
+      const endedRetryRequestEpoch =
+        existing !== null &&
+        existing !== undefined &&
+        effectiveAuthority !== "manual" &&
+        (existing.state === "FAILED" || existing.state === "CANCELLED") &&
+        existing.request_authority === "manual" &&
+        existing.request_epoch !== null &&
+        existing.request_epoch !== undefined &&
+        requestEpoch !== undefined &&
+        Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)
+          ? existing.request_epoch
+          : undefined;
       const ownsEvidenceEpoch =
         existing !== null &&
         existing !== undefined &&
-        (existing.evidence_epoch === epoch.digest ||
-          (fingerprint !== baseFingerprint &&
-            existing.evidence_epoch === evidenceEpoch({ ...epoch, ciFingerprint: baseFingerprint }).digest &&
-            !this.reviewJobWasInterruptedByWorkerShutdown(existing.id) &&
-            this.reviewJobRanAfterLatestCiRevocation(repository, existing)));
+        [
+          epoch,
+          ...(endedRetryRequestEpoch === undefined ? [] : [{ ...epoch, requestEpoch: endedRetryRequestEpoch }]),
+        ].some(
+          (candidate) =>
+            existing.evidence_epoch === evidenceEpoch(candidate).digest ||
+            (fingerprint !== baseFingerprint &&
+              existing.evidence_epoch === evidenceEpoch({ ...candidate, ciFingerprint: baseFingerprint }).digest &&
+              !this.reviewJobWasInterruptedByWorkerShutdown(existing.id) &&
+              this.reviewJobRanAfterLatestCiRevocation(repository, existing)),
+        );
       if (existing !== null && existing !== undefined && ownsEvidenceEpoch) {
         // Equivalent CI rediscovery advances the queued job's authorization
         // pointer without advancing its evidence epoch. Otherwise the claim
@@ -6745,10 +6690,31 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /** Defers only the current claimed execution; CI admission remains durable. */
+  /**
+   * Defers only the current claimed execution; CI admission remains durable.
+   * A review that exceeds its deadline is bounded: once its evidence epoch has
+   * had REVIEW_DEADLINE_MAX_ATTEMPTS runs that exceeded the deadline it fails,
+   * visibly, instead. Other deferrals of the epoch are not deadline attempts.
+   */
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
     return this.database.transaction(() => {
+      if (completion.code === "review_session_stale" && this.hasLiveReviewClaim(jobId, claimToken)) {
+        const attempts =
+          this.database.sqlite
+            .query<{ count: number }, [string, string]>(
+              `SELECT COUNT(*) AS count FROM review_runs AS runs
+               JOIN review_runs AS current ON current.id = ? AND current.job_id = runs.job_id
+               WHERE runs.job_id = ? AND runs.evidence_epoch IS current.evidence_epoch
+                 AND (runs.outcome_code = 'review_session_stale' OR runs.id = current.id)`,
+            )
+            .get(claimToken, jobId)?.count ?? 0;
+        if (attempts >= REVIEW_DEADLINE_MAX_ATTEMPTS) {
+          const { retryNotBefore: _deferral, ...terminal } = completion;
+          this.failReviewJob(jobId, claimToken, completion.code, completion.detail, { ...terminal, retry: "none" });
+          return false;
+        }
+      }
       const timestamp = now();
       const detail = canonicalizeJson(boundedOutcomeDetail(completion.detail));
       const intent = this.database.sqlite

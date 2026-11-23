@@ -1214,7 +1214,8 @@ test.each(
             ...identity(),
             reviewConfigId: repository.reviewConfigId,
           },
-          "2026-08-25T00:00:00.000Z",
+          // The reviewer is requested after the failed manual attempt; an older request would not re-admit it.
+          new Date(Date.now() + 30_000).toISOString(),
         );
       const claimed = repositories.claimNextReviewJob();
       if (!claimed?.claimToken) throw new Error("expected review claim");
@@ -1254,7 +1255,8 @@ test.each(
         ...(change === "actor" ? { actor: "another-operator" } : {}),
         ...(change === "url" ? { pullRequestUrl: `${intent.pullRequestUrl}/` } : {}),
       };
-      if (terminalState !== "FAILED" && !(terminalState === "CANCELLED" && authority === "manual")) {
+      // A failed or cancelled attempt is reopened by a repeated manual request under either authority.
+      if (terminalState !== "FAILED" && terminalState !== "CANCELLED") {
         const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
         expect(await ingress.reviews.dispatch(rerequest)).toBe(change === "none" ? "duplicate" : "stale");
         expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([originalReceipt]);
@@ -1329,7 +1331,8 @@ test.each(
           ...identity(),
           reviewConfigId: repository.reviewConfigId,
         },
-        "2026-08-25T00:00:00.000Z",
+        // The reviewer is requested after the failed manual attempt; an older request would not re-admit it.
+        new Date(Date.now() + 30_000).toISOString(),
       );
     if (state === "RUNNING") expect(repositories.claimNextReviewJob()?.state).toBe("RUNNING");
     const receipt = database.sqlite.query("SELECT * FROM review_ingress").get();
@@ -1404,7 +1407,8 @@ test.each(
           ...identity,
           reviewConfigId: repository.reviewConfigId,
         },
-        "2026-08-25T00:00:00.000Z",
+        // The reviewer is requested after the failed manual attempt; an older request would not re-admit it.
+        new Date(Date.now() + 30_000).toISOString(),
       );
     const old = owner.claimNextReviewJob();
     if (!old?.claimToken || !old.evidenceEpoch) throw new Error("expected original review owner");
@@ -1484,7 +1488,8 @@ test.each(
     }
     await Promise.all(ready.map((gate) => gate.promise));
     release[winner]!.resolve();
-    const retryable = boundary === "RESERVED" && (terminal === "FAILED" || authority === "manual");
+    // A POST that never left (RESERVED) or was proven ABSENT is no publication; anything else stays fenced.
+    const retryable = boundary === "RESERVED" || boundary === "ABSENT";
     expect(await pending[winner]).toBe(retryable ? "accepted" : "stale");
     const committed = snapshot();
     release[1 - winner]!.resolve();

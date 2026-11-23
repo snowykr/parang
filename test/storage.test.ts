@@ -12,7 +12,6 @@ import { DeliverySecurityError, Repositories } from "../src/storage/repositories
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import {
   descriptionIdentityIsCurrent,
-  isRetryableReviewFailure,
   type LaneArtifactV2,
   makeDescriptionSnapshotKey,
   type PublicationIntentV2Identity,
@@ -1288,7 +1287,7 @@ test("controller generation reservation and ownership evidence are durable and a
   }
 });
 
-test("failed dashboard projection is scoped by resolved and newer evidence without retry", () => {
+test("failed dashboard projection offers the operator retry and is scoped by resolved and newer evidence", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1306,7 +1305,7 @@ test("failed dashboard projection is scoped by resolved and newer evidence witho
     if (!claimed?.claimToken) throw new Error("review job was not claimed");
     repositories.failReviewJob(claimed.id, claimed.claimToken, "transient lane failure");
     expect(repositories.dashboardStatus().jobs).toMatchObject([{ id: claimed.id }]);
-    expect(repositories.dashboardStatus().jobs[0]).not.toHaveProperty("retryable");
+    expect(repositories.dashboardStatus().jobs[0]).toMatchObject({ retryable: true });
     repositories.recordCompletedReviewSnapshot({
       repositoryId: configured.id,
       pullRequestNumber: 7,
@@ -2706,7 +2705,6 @@ test("legacy unsealed live, retry, and pre-publication state is quarantined duri
     ).toEqual({ count: 0 });
     expect(repositories.claimPublicationReconciliationWork(10)).toEqual([]);
     expect(repositories.claimNextReviewJob()).toBeNull();
-    expect(repositories.retryFailedReviewJob("legacy-retry-unsealed", "missing-ci", 0)).toBe("blocked_stale");
     migrated.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -3155,9 +3153,6 @@ test("lane-context migration does not authorize generic failures created after m
         )
         .get("post-migration-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE),
     ).toEqual({ count: 0 });
-    expect(
-      isRetryableReviewFailure("lane context contains a non-JSON value", "controller_lanes_exhausted"),
-    ).toBeFalse();
   } finally {
     database.close();
   }
@@ -5651,7 +5646,11 @@ test("dashboard queued cancellation requires a complete current queue target and
     expect(cancelled.jobs).toMatchObject([{ id: job.id, state: "CANCELLED", claim_token: null }]);
     expect(cancelled.runs).toEqual(before.runs);
     expect(cancelled.audit).toHaveLength(before.audit.length + 1);
-    expect(repositories.getOperatorStoppedReview(job.id)).toMatchObject({ jobId: job.id });
+    expect(repositories.operatorRetryDisposition(job.id)).toMatchObject({
+      outcome: "retryable",
+      jobId: job.id,
+      stopToken: expect.any(String),
+    });
     expect(
       repositories.dashboardStatus().cards.find((candidate) => candidate.jobId === job.id)?.cancellation,
     ).toBeUndefined();
@@ -6513,7 +6512,20 @@ for (const retry of ["execution", "operator"] as const) {
       } else {
         repositories.failReviewJob(running.id, running.claimToken, "transient lane failure");
         const snapshotId = repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
-        expect(repositories.retryFailedReviewJob(running.id, snapshotId, 100)).toBe("requeued");
+        expect(
+          repositories.retryOperatorReview(running.id, undefined, () =>
+            repositories.enqueueReviewForPassedHead(
+              repository.id,
+              7,
+              "a".repeat(40),
+              { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+              snapshotId,
+              true,
+              100,
+              "manual",
+            ),
+          ),
+        ).toBe("requeued");
       }
       const queued = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id);
       expect(queued).toMatchObject({ state: "QUEUED", claim_token: null, started_at: null });

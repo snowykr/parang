@@ -1,0 +1,1117 @@
+// Operator retry through the real control and worker runtimes, the dashboard handler and the CLI.
+// The GitHub gateway and the model session are the only fakes.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import {
+  createDashboardControls,
+  createProductionPassedReviewDispatcher,
+  createReviewIngress,
+} from "../src/cli/daemon/run.js";
+import { runCli } from "../src/cli/main.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { createControlService } from "../src/control/service.js";
+import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { createDashboardHandler } from "../src/http/dashboard.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
+import { runOneReview } from "../src/workers/scheduler.js";
+
+let workspaceRoot: string;
+beforeAll(async () => {
+  workspaceRoot = await mkdtemp(join(tmpdir(), "parang-operator-retry-"));
+});
+afterAll(async () => {
+  await rm(workspaceRoot, { recursive: true, force: true });
+});
+
+const HEAD_A = "a".repeat(40);
+const BASE = "b".repeat(40);
+const PR_URL = "https://github.com/acme/widget/pull/7";
+const EPOCH_1 = "2026-09-03T00:00:00.000Z";
+const UNKNOWN_JOB = "00000000-0000-4000-8000-000000000000";
+const T = 60_000;
+
+interface Check {
+  name: string;
+  state: string;
+  bucket: string;
+  link: null;
+  workflow: null;
+  running: boolean;
+}
+const PASSED: Check[] = [{ name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false }];
+const FAILED_CI: Check[] = [
+  { name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
+];
+
+const repository = {
+  id: "repo-1",
+  provider: "github" as const,
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+  reviewConfigId: "c".repeat(64),
+  policyDigest: gjcReviewPolicyDigest(),
+  requirePassedCi: true,
+};
+
+function analysisOutput(headSha: string): string {
+  return JSON.stringify({
+    schemaVersion: 1,
+    headSha,
+    baseSha: BASE,
+    verdict: "APPROVED",
+    summary: "No blocking findings.",
+    findings: [],
+    verification: ["Inspected immutable source."],
+    limitations: [],
+    axes: Object.fromEntries(
+      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
+    ),
+  });
+}
+
+/** What GitHub currently says about pull request 7. */
+interface Live {
+  headSha: string;
+  requested: boolean;
+  requestedAt: string;
+  body: string;
+  state: "OPEN" | "CLOSED";
+  isDraft: boolean;
+  checks: Check[];
+  failPost: boolean;
+  remoteReviews: unknown[];
+  reviews: PullRequestReview[];
+}
+
+interface JobView {
+  id: string;
+  head_sha: string;
+  state: string;
+  completion_code: string | null;
+  retry_not_before: string | null;
+  request_authority: string;
+  runs: number;
+}
+
+interface CardView {
+  kind?: string;
+  lane?: string;
+  tag?: string;
+  reason?: string;
+  jobId?: string;
+  retryable?: boolean;
+  cancellation?: { kind: string; attempt?: number; queuedAt?: string; afterAttempt?: number };
+}
+
+interface World {
+  readonly database: ParangDatabase;
+  readonly repositories: Repositories;
+  readonly live: Live;
+  readonly session: { mode: "ok" | "throw" | "hang"; hook?: (() => Promise<void> | void) | undefined };
+  readonly counts: { launches: number };
+  readonly posts: string[];
+  control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
+  worker: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
+  handler: ReturnType<typeof createDashboardHandler>;
+  service: ReturnType<typeof createControlService>;
+  rebuild(): Promise<void>;
+  observeRequest(requestedAt?: string): void;
+  http(path: string, body?: unknown): Promise<{ status: number; body: Record<string, unknown> }>;
+  cli(argv: readonly string[]): Promise<{ exit: number; out: unknown; err: unknown }>;
+  /** One worker poll: claims and executes at most one review. */
+  work(): Promise<{ ran: boolean; threw?: string }>;
+  /** One turn of the daemon CI poller. */
+  poll(): Promise<void>;
+  /** One full control-plane pass: reconciliation, completed reviews, request discovery, pending CI refresh. */
+  controlPass(): Promise<void>;
+  jobs(): JobView[];
+  job(jobId: string): JobView | undefined;
+  /** The dashboard card of pull request 7, as served by GET /dashboard/api/status. */
+  card(): Promise<CardView | undefined>;
+  actions(): string[];
+  close(): void;
+}
+
+/** The client's rule for drawing the Retry button (src/http/dashboard.ts). */
+const offersRetry = (card: CardView | undefined): boolean =>
+  card !== undefined && typeof card.jobId === "string" && card.retryable === true;
+
+async function makeWorld(options: { requested?: boolean; timeoutMs?: number } = {}): Promise<World> {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const live: Live = {
+    headSha: HEAD_A,
+    requested: options.requested ?? true,
+    requestedAt: EPOCH_1,
+    body: "Review body",
+    state: "OPEN",
+    isDraft: false,
+    checks: [...PASSED],
+    failPost: false,
+    remoteReviews: [],
+    reviews: [],
+  };
+  const counts = { launches: 0 };
+  const posts: string[] = [];
+  const session: World["session"] = { mode: "ok" };
+  const livePullRequest = () => ({
+    number: 7,
+    headRefOid: live.headSha,
+    baseRefOid: BASE,
+    baseRefName: "main",
+    title: "Review fixture",
+    body: live.body,
+    authorLogin: "contributor",
+    requestedReviewers: live.requested ? ["reviewer"] : [],
+    state: live.state,
+    isDraft: live.isDraft,
+    mergeable: "MERGEABLE" as const,
+  });
+  const gateway = {
+    verifyUser: async (expectedLogin?: string) => {
+      if (expectedLogin !== undefined && expectedLogin.toLowerCase() !== "reviewer")
+        throw new Error("Authenticated GitHub login does not match configured login");
+      return { login: "reviewer", id: "101" };
+    },
+    getPullRequest: async () => livePullRequest(),
+    getCoherentPullRequestObservation: async () => {
+      const pullRequest = livePullRequest();
+      return {
+        pullRequest,
+        checks: [...live.checks],
+        description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+      };
+    },
+    listReviewRequestedPullRequests: async () =>
+      live.requested && live.state === "OPEN"
+        ? [{ number: 7, headSha: live.headSha, baseSha: BASE, requestedReviewers: ["reviewer"] }]
+        : [],
+    getPullRequestReviewRequests: async () =>
+      live.requested ? [{ login: "reviewer", requestedAt: live.requestedAt }] : [],
+    getPullRequestReviews: async () => [...live.reviews],
+    getPullRequestCommitShas: async () => [live.headSha],
+    run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+      if (!args.includes("POST")) return { exitCode: 0, stdout: JSON.stringify([live.remoteReviews]), stderr: "" };
+      const payload = JSON.parse(String(stdin)) as { event: string; commit_id: string; body: string };
+      posts.push(payload.event);
+      if (live.failPost) throw new Error("connection lost after POST");
+      const state =
+        payload.event === "COMMENT"
+          ? "COMMENTED"
+          : payload.event === "REQUEST_CHANGES"
+            ? "CHANGES_REQUESTED"
+            : "APPROVED";
+      const submittedAt = new Date().toISOString();
+      // GitHub lists the submitted review and consumes the reviewer's request.
+      live.requested = false;
+      live.reviews.push({
+        id: 123 + posts.length,
+        state,
+        commitId: payload.commit_id,
+        login: "reviewer",
+        submittedAt,
+        body: payload.body,
+      });
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          id: 123 + posts.length,
+          commit_id: payload.commit_id,
+          state,
+          submitted_at: submittedAt,
+        }),
+        stderr: "",
+      };
+    },
+  } as unknown as GhGateway;
+  repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+
+  const jobs = (): JobView[] =>
+    database.sqlite
+      .query<JobView, []>(
+        `SELECT id, head_sha, state, completion_code, retry_not_before, request_authority,
+          (SELECT COUNT(*) FROM review_runs WHERE job_id = review_jobs.id) AS runs
+         FROM review_jobs ORDER BY rowid`,
+      )
+      .all();
+  const w = {
+    database,
+    repositories,
+    live,
+    session,
+    counts,
+    posts,
+    jobs,
+    job: (jobId: string) => jobs().find((job) => job.id === jobId),
+    actions: () =>
+      database.sqlite
+        .query<{ state: string }, []>("SELECT state FROM action_reservations ORDER BY rowid")
+        .all()
+        .map((action) => action.state),
+    close: () => database.close(),
+  } as World;
+
+  w.rebuild = async () => {
+    const config = { providers: { github: {} }, repositories: [repository] };
+    w.control = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    w.worker = await createProductionReviewWorkerRuntime({
+      config,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        ...(options.timeoutMs === undefined
+          ? {}
+          : { reviewSessionTimeoutMs: options.timeoutMs, remoteObservationIntervalMs: 20 }),
+        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-retry", cleanup: async () => {} }),
+        runReviewSession: async (input) => {
+          counts.launches += 1;
+          const hook = session.hook;
+          session.hook = undefined;
+          if (hook !== undefined) await hook();
+          if (session.mode === "throw") throw new Error("model backend exploded");
+          if (session.mode === "hang")
+            await new Promise<never>((_, reject) => {
+              const signal = input.signal;
+              if (signal === undefined) return;
+              if (signal.aborted) reject(signal.reason);
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            });
+          return { stdout: analysisOutput(input.headSha), stderr: "" };
+        },
+      },
+    });
+    const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
+    const controls = createDashboardControls(
+      repositories,
+      w.control,
+      3,
+      api,
+      createReviewIngress(repositories, w.control, gjcReviewPolicyDigest()),
+    );
+    w.handler = createDashboardHandler({ controls });
+    w.service = createControlService(controls, api, createControlReviewReader(database));
+  };
+  await w.rebuild();
+
+  w.observeRequest = (requestedAt = live.requestedAt) =>
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: live.headSha,
+      source: "poll",
+      requestedAt,
+    });
+  w.http = async (path, body) => {
+    const response = await w.handler(
+      new Request(
+        `http://localhost${path}`,
+        body === undefined
+          ? {}
+          : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
+      ),
+    );
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+  w.cli = async (argv) => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const exit = await runCli([...argv, "--json"], {
+      control: w.service,
+      io: { writeStdout: (value) => stdout.push(value), writeStderr: (value) => stderr.push(value) },
+    });
+    const parse = (chunks: string[]): unknown => (chunks.length === 0 ? undefined : JSON.parse(chunks.join("")));
+    return { exit, out: parse(stdout), err: parse(stderr) };
+  };
+  w.work = async () => {
+    try {
+      return { ran: await runOneReview(repositories, (job) => w.worker.executeReview(job)) };
+    } catch (error) {
+      return { ran: true, threw: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  // Mirrors refreshPendingCi -> applyCiObservation in src/cli/daemon/lifecycle.ts (see pollPendingCiOnce in
+  // test/production-review-session.test.ts).
+  w.poll = async () => {
+    const dispatchPassedReview = createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest());
+    for (const pending of repositories.listPendingCiObservations(4, true)) {
+      const observation = await w.control.refreshCi(
+        repository,
+        pending.pullRequestNumber,
+        pending.headSha,
+        pending.requestAuthority === "manual",
+      );
+      if (!observation) continue;
+      const projected = repositories
+        .listOpenReviewRequests(pending.repositoryId)
+        .find(
+          (request) =>
+            request.pullRequestNumber === pending.pullRequestNumber &&
+            request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
+        );
+      const admissionEpoch = pending.reviewRequestAt ?? projected?.requestEpoch ?? projected?.requestedAt;
+      const effective: CiObservation =
+        observation.reviewRequestAt !== undefined || admissionEpoch === undefined
+          ? observation
+          : { ...observation, reviewRequestAt: admissionEpoch };
+      if (effective.status === "PASSED" && !effective.running) await dispatchPassedReview(effective);
+      else processCiObservation(repositories, effective);
+    }
+  };
+  w.controlPass = async () => {
+    const stop = startDaemonLifecycle(
+      repositories,
+      { ...w.control, diagnose: () => {}, reconciliationIntervalMs: 600_000 },
+      createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
+    );
+    await stop.startupReady;
+    await stop();
+  };
+  w.card = async () => {
+    const status = await w.http("/dashboard/api/status");
+    return (status.body.cards as (CardView & { pullRequestNumber?: number })[]).find(
+      (card) => card.pullRequestNumber === 7,
+    );
+  };
+  return w;
+}
+
+type History = "passed-only" | "pending-then-passed";
+interface Built {
+  w: World;
+  jobId: string;
+}
+
+/** An assigned review of required CI, admitted as the daemon admits it (refreshCi -> processCiObservation). */
+async function assigned(history: History = "passed-only", options: { timeoutMs?: number } = {}): Promise<Built> {
+  const w = await makeWorld(options);
+  w.live.checks = history === "pending-then-passed" ? [] : [...PASSED];
+  w.observeRequest();
+  if (history === "pending-then-passed") {
+    const unproven = await w.control.refreshCi(repository, 7, HEAD_A);
+    expect(unproven).toMatchObject({ status: "PENDING" });
+    expect(processCiObservation(w.repositories, unproven!).job).toBeNull();
+    w.live.checks = [...PASSED];
+  }
+  const observation = await w.control.refreshCi(repository, 7, HEAD_A);
+  const admitted = processCiObservation(w.repositories, observation!);
+  if (admitted.job === null) throw new Error("assigned exact head did not admit");
+  return { w, jobId: admitted.job.id };
+}
+
+async function failedRuntime(history: History = "passed-only"): Promise<Built> {
+  const built = await assigned(history);
+  built.w.session.mode = "throw";
+  expect(await built.w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+  expect(built.w.job(built.jobId)).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
+  return built;
+}
+
+/** A manual review of an unrequested pull request, submitted from the dashboard. */
+async function manualSubmitted(): Promise<Built> {
+  const w = await makeWorld({ requested: false });
+  expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({ status: 202 });
+  const job = w.jobs()[0];
+  if (job === undefined) throw new Error("manual submission did not admit");
+  expect(job).toMatchObject({ state: "QUEUED", request_authority: "manual" });
+  return { w, jobId: job.id };
+}
+
+/** The review POST is lost; reconciliation then proves it never landed. */
+async function publicationAbsent(build: () => Promise<Built>): Promise<Built> {
+  const built = await build();
+  const { w } = built;
+  w.live.failPost = true;
+  expect(await w.work()).toEqual({ ran: true });
+  expect(w.job(built.jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous" });
+  w.live.failPost = false;
+  for (let pass = 0; pass < 4 && w.job(built.jobId)?.completion_code !== "publication_absent"; pass += 1) {
+    // The reconciliation quiescence window elapses (same clock fake as elapseReconciliationQuiescence).
+    w.database.sqlite.exec(
+      "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
+    );
+    await w.controlPass();
+  }
+  expect(w.job(built.jobId)).toMatchObject({ state: "FAILED", completion_code: "publication_absent" });
+  expect(w.actions()).toEqual(["ABSENT"]);
+  return built;
+}
+
+async function stoppedFromDashboard(history: History = "passed-only"): Promise<Built> {
+  const built = await assigned(history);
+  const { w, jobId } = built;
+  w.session.hook = async () => {
+    const attempt = (await w.card())?.cancellation?.attempt;
+    expect(await w.http("/dashboard/api/cancel", { jobId, attempt })).toMatchObject({ status: 200 });
+  };
+  expect(await w.work()).toEqual({ ran: true });
+  expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "cancelled_by_dashboard" });
+  return built;
+}
+
+/** The moment the 60 second deferral has elapsed. */
+const elapseDeferral = (w: World): void => {
+  w.database.sqlite.exec(
+    "UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z' WHERE state = 'QUEUED' AND retry_not_before IS NOT NULL",
+  );
+};
+
+const retryable: Record<string, { build: () => Promise<Built>; state: string; code: string; event: string }> = {
+  "runtime_failure after CI that passed directly": {
+    build: () => failedRuntime("passed-only"),
+    state: "FAILED",
+    code: "runtime_failure",
+    event: "APPROVE",
+  },
+  "runtime_failure after CI that was pending before it passed": {
+    build: () => failedRuntime("pending-then-passed"),
+    state: "FAILED",
+    code: "runtime_failure",
+    event: "APPROVE",
+  },
+  "a deadline expiry still waiting out its deferral": {
+    build: async () => {
+      const built = await assigned("passed-only", { timeoutMs: 300 });
+      built.w.session.mode = "hang";
+      expect(await built.w.work()).toEqual({ ran: true });
+      expect(Date.parse(built.w.job(built.jobId)?.retry_not_before ?? "")).toBeGreaterThan(Date.now() + 30_000);
+      return built;
+    },
+    state: "QUEUED",
+    code: "review_session_stale",
+    event: "APPROVE",
+  },
+  controller_policy_changed: {
+    build: async () => {
+      const built = await assigned();
+      const { w } = built;
+      // The durable policy digest moves while the worker is mid-analysis, and is this build's digest again afterwards.
+      const reseed = (digest: string) =>
+        w.repositories.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId, true, digest);
+      w.session.hook = () => {
+        reseed("e".repeat(64));
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      reseed(gjcReviewPolicyDigest());
+      return built;
+    },
+    state: "CANCELLED",
+    code: "controller_policy_changed",
+    event: "APPROVE",
+  },
+  "claim_cancelled by a worker shutdown the startup replay skipped": {
+    build: async () => {
+      const built = await assigned("passed-only");
+      const { w } = built;
+      w.session.hook = async () => {
+        await w.worker.stopReviewRuntime?.();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      await w.rebuild();
+      expect(w.repositories.requeueWorkerShutdownReviews()).toBe(0);
+      return built;
+    },
+    state: "CANCELLED",
+    code: "claim_cancelled",
+    event: "APPROVE",
+  },
+  publication_absent: {
+    build: () => publicationAbsent(() => assigned()),
+    state: "FAILED",
+    code: "publication_absent",
+    event: "APPROVE",
+  },
+  "request_not_active after a draft flip": {
+    build: async () => {
+      const built = await assigned();
+      built.w.session.hook = () => {
+        built.w.live.isDraft = true;
+      };
+      expect(await built.w.work()).toEqual({ ran: true });
+      built.w.live.isDraft = false;
+      return built;
+    },
+    state: "CANCELLED",
+    code: "request_not_active",
+    event: "APPROVE",
+  },
+  "operator_stopped without a stop event": {
+    build: async () => {
+      const built = await assigned();
+      const { w } = built;
+      // The repository is removed and added back; no dashboard or chat stop was recorded.
+      expect(w.repositories.removeRepository(repository.id)).toBeTrue();
+      w.repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+      await w.rebuild();
+      return built;
+    },
+    state: "CANCELLED",
+    code: "operator_stopped",
+    event: "APPROVE",
+  },
+  "a failed manual review": {
+    build: async () => {
+      const built = await manualSubmitted();
+      built.w.session.mode = "throw";
+      expect(await built.w.work()).toMatchObject({ ran: true, threw: "model backend exploded" });
+      return built;
+    },
+    state: "FAILED",
+    code: "runtime_failure",
+    event: "COMMENT",
+  },
+};
+
+for (const [name, scenario] of Object.entries(retryable))
+  for (const via of ["dashboard", "cli"] as const)
+    test(
+      `${via} retry runs at once: ${name}`,
+      async () => {
+        const { w, jobId } = await scenario.build();
+        try {
+          expect(w.job(jobId)).toMatchObject({ state: scenario.state, completion_code: scenario.code });
+          expect(w.jobs()).toHaveLength(1);
+          const card = await w.card();
+          expect(card).toMatchObject({ jobId, retryable: true });
+          expect(offersRetry(card)).toBeTrue();
+          // The model backend is healthy again.
+          w.session.mode = "ok";
+          const launches = w.counts.launches;
+          const posts = w.posts.length;
+
+          if (via === "dashboard")
+            expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+              status: 202,
+              body: { status: "requeued", jobId },
+            });
+          else
+            expect(await w.cli(["review", "retry", jobId])).toEqual({
+              exit: 0,
+              out: { ok: true, data: { outcome: "requeued" } },
+              err: undefined,
+            });
+          expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED", retry_not_before: null }]);
+
+          expect(await w.work()).toEqual({ ran: true });
+          expect(w.counts.launches - launches).toBe(1);
+          expect(w.posts.slice(posts)).toEqual([scenario.event]);
+          expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+
+          // Nothing runs it again, and a published review is not retried.
+          await w.controlPass();
+          expect(w.repositories.requeueWorkerShutdownReviews()).toBe(0);
+          expect(await w.work()).toEqual({ ran: false });
+          expect(offersRetry(await w.card())).toBeFalse();
+          expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+            status: 409,
+            body: { error: "blocked_publication_committed" },
+          });
+          expect(await w.work()).toEqual({ ran: false });
+          expect(w.counts.launches - launches).toBe(1);
+          expect(w.posts.slice(posts)).toHaveLength(1);
+        } finally {
+          w.close();
+        }
+      },
+      T,
+    );
+
+test(
+  "a retry of a closed pull request is refused and the closed pull request leaves the dashboard",
+  async () => {
+    const { w, jobId } = await failedRuntime();
+    try {
+      w.live.state = "CLOSED";
+      w.session.mode = "ok";
+      // Before the control plane sees the closure the card still offers Retry; the retry checks GitHub and refuses.
+      expect(offersRetry(await w.card())).toBeTrue();
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 409,
+        body: { error: "blocked_closed" },
+      });
+      await w.controlPass();
+      expect(await w.card()).toBeUndefined();
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 409,
+        body: { error: "blocked_closed" },
+      });
+      expect(await w.cli(["review", "retry", jobId])).toMatchObject({
+        exit: 4,
+        err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("closed") } },
+      });
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a retry is refused while the review POST of the pull request is unresolved",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.live.failPost = true;
+      expect(await w.work()).toEqual({ ran: true });
+      w.live.failPost = false;
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous" });
+      expect(w.actions()).toEqual(["AMBIGUOUS"]);
+      expect(offersRetry(await w.card())).toBeFalse();
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 409,
+        body: { error: "blocked_publication_unresolved" },
+      });
+      expect(await w.cli(["review", "retry", jobId])).toMatchObject({
+        exit: 4,
+        err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("unresolved") } },
+      });
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toHaveLength(1);
+      expect(w.actions()).toEqual(["AMBIGUOUS"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a retry is refused once the reviewer's own review has answered the request of the failed attempt",
+  async () => {
+    const { w, jobId } = await failedRuntime();
+    try {
+      // The reviewer submits the review by hand on GitHub, which consumes the request; discovery records it.
+      w.live.requested = false;
+      w.live.reviews.push({
+        id: 900,
+        state: "APPROVED",
+        commitId: HEAD_A,
+        login: "reviewer",
+        submittedAt: new Date().toISOString(),
+        body: "Reviewed by hand.",
+      });
+      await w.controlPass();
+      expect(offersRetry(await w.card())).toBeFalse();
+      w.session.mode = "ok";
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 409,
+        body: { error: "blocked_publication_committed" },
+      });
+      expect(await w.work()).toEqual({ ran: false });
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual([]);
+      expect(w.counts.launches).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const press of ["concurrently", "one after the other"] as const)
+  test(
+    `retry pressed twice ${press} queues one job, runs it once and publishes one review`,
+    async () => {
+      const { w, jobId } = await failedRuntime();
+      try {
+        w.session.mode = "ok";
+        const retry = () => w.http("/dashboard/api/retry", { jobId });
+        const responses =
+          press === "concurrently" ? await Promise.all([retry(), retry()]) : [await retry(), await retry()];
+        expect(responses.map((response) => response.status).sort()).toEqual([202, 409]);
+        expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED" }]);
+        expect(w.repositories.queuedReviewDepth()).toBe(1);
+        expect(await w.work()).toEqual({ ran: true });
+        expect(await w.work()).toEqual({ ran: false });
+        expect(w.counts.launches).toBe(2);
+        expect(w.posts).toEqual(["APPROVE"]);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+for (const build of [failedRuntime, stoppedFromDashboard] as const)
+  test(
+    `a retry does not wait for required CI that is no longer passed (${build.name})`,
+    async () => {
+      const { w, jobId } = await build();
+      try {
+        // CI went red after the attempt; the retried attempt is the operator's explicit request.
+        w.live.checks = [...FAILED_CI];
+        w.session.mode = "ok";
+        expect(offersRetry(await w.card())).toBeTrue();
+        expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+          status: 202,
+          body: { status: "requeued", jobId },
+        });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a manual re-request is accepted for a manual review whose POST was proven absent",
+  async () => {
+    const { w, jobId } = await publicationAbsent(manualSubmitted);
+    try {
+      expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+        status: 202,
+        body: { status: "accepted" },
+      });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "manual" });
+      expect(await w.work()).toEqual({ ran: true });
+      // The lost POST and exactly one landed review.
+      expect(w.posts).toEqual(["COMMENT", "COMMENT"]);
+      expect(w.live.reviews).toHaveLength(1);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual re-request is accepted after an earlier one when the latest attempt was cancelled as an assignment job",
+  async () => {
+    const { w, jobId } = await failedRuntime();
+    try {
+      // An earlier manual request for this head leaves its ingress receipt behind; its run fails too.
+      expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({ status: 202 });
+      expect(await w.work()).toMatchObject({ ran: true, threw: "model backend exploded" });
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", request_authority: "manual" });
+      // The reviewer is requested again, so the head is an assignment job once more ...
+      w.live.requestedAt = new Date(Date.now() + 1_000).toISOString();
+      w.observeRequest();
+      await w.poll();
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "assignment" });
+      // ... and a worker deploy interrupts that attempt.
+      w.session.mode = "ok";
+      w.session.hook = async () => {
+        await w.worker.stopReviewRuntime?.();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      await w.rebuild();
+      expect(w.repositories.requeueWorkerShutdownReviews()).toBe(0);
+      expect(w.job(jobId)).toMatchObject({
+        state: "CANCELLED",
+        completion_code: "claim_cancelled",
+        request_authority: "assignment",
+      });
+
+      expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+        status: 202,
+        body: { status: "accepted" },
+      });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "manual" });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a refused retry is an error on the CLI and an unknown job is not found on both surfaces",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      // A queued, claimable review is live: there is nothing to retry.
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({ status: 409, body: { error: "terminal" } });
+      const refused = await w.cli(["review", "retry", jobId]);
+      expect(refused).toMatchObject({
+        exit: 4,
+        out: undefined,
+        err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("queued or running") } },
+      });
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED", request_authority: "assignment" }]);
+
+      expect(await w.http("/dashboard/api/retry", { jobId: UNKNOWN_JOB })).toEqual({
+        status: 404,
+        body: { error: "not_found" },
+      });
+      expect(await w.cli(["review", "retry", UNKNOWN_JOB])).toMatchObject({
+        exit: 3,
+        err: { ok: false, error: { code: "NOT_FOUND" } },
+      });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const history of ["passed-only", "pending-then-passed"] as const)
+  test(
+    `the review deadline fails visibly after three attempts and is then retryable (${history})`,
+    async () => {
+      const { w, jobId } = await assigned(history, { timeoutMs: 300 });
+      try {
+        w.session.mode = "hang";
+        for (const attempt of [1, 2]) {
+          expect(await w.work()).toEqual({ ran: true });
+          expect(w.job(jobId)).toMatchObject({
+            state: "QUEUED",
+            completion_code: "review_session_stale",
+            runs: attempt,
+          });
+          // The control loop keeps polling the unchanged passed head while the deferral runs out.
+          await w.controlPass();
+          elapseDeferral(w);
+          await w.controlPass();
+        }
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(jobId)).toMatchObject({
+          state: "FAILED",
+          completion_code: "review_session_stale",
+          retry_not_before: null,
+          runs: 3,
+        });
+        expect(w.counts.launches).toBe(3);
+        const card = await w.card();
+        expect(card).toMatchObject({ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", jobId, retryable: true });
+        expect(
+          w.database.sqlite
+            .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.runtime_failure'")
+            .get(),
+        ).toEqual({ count: 1 });
+
+        // The failure is terminal: neither the worker nor the control loop runs it a fourth time.
+        for (let pass = 0; pass < 3; pass += 1) {
+          await w.controlPass();
+          elapseDeferral(w);
+          expect(await w.work()).toEqual({ ran: false });
+        }
+        expect(w.counts.launches).toBe(3);
+
+        // The operator's retry runs at once and gets its own three attempts.
+        w.session.mode = "ok";
+        expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+          status: 202,
+          body: { status: "requeued", jobId },
+        });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication", runs: 4 });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+for (const history of ["passed-only", "pending-then-passed"] as const)
+  for (const build of [failedRuntime, stoppedFromDashboard] as const)
+    test(
+      `a retried run that fails again stays failed with a Retry button and is not run automatically (${build.name}, ${history})`,
+      async () => {
+        const { w, jobId } = await build(history);
+        try {
+          const launches = w.counts.launches;
+          expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+          w.session.mode = "throw";
+          w.session.hook = undefined;
+          expect(await w.work()).toMatchObject({ ran: true, threw: "model backend exploded" });
+          const failedAgain = {
+            id: jobId,
+            state: "FAILED",
+            completion_code: "runtime_failure",
+            request_authority: "manual",
+          };
+          expect(w.jobs()).toMatchObject([failedAgain]);
+          expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "FAILED", jobId, retryable: true });
+
+          // The control loop keeps polling the unchanged passed head of the still-open request.
+          for (let pass = 0; pass < 4; pass += 1) {
+            await w.controlPass();
+            expect(await w.work()).toEqual({ ran: false });
+            expect(w.jobs()).toMatchObject([failedAgain]);
+          }
+          expect(w.counts.launches - launches).toBe(1);
+          expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "FAILED", jobId, retryable: true });
+
+          // The operator can retry it again, immediately.
+          w.session.mode = "ok";
+          expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+          expect(await w.work()).toEqual({ ran: true });
+          expect(w.posts).toEqual(["APPROVE"]);
+        } finally {
+          w.close();
+        }
+      },
+      T,
+    );
+
+test(
+  "a queued retry of a requested pull request is its card, with Stop and Retry",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { timeoutMs: 300 });
+    try {
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+      // The retried attempt exceeds its deadline and waits out its deferral.
+      w.session.mode = "hang";
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, state: "QUEUED", completion_code: "review_session_stale", request_authority: "manual" },
+      ]);
+      const card = await w.card();
+      expect(card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "RATE LIMITED",
+        jobId,
+        cancellation: { kind: "queued" },
+        retryable: true,
+      });
+      expect(offersRetry(card)).toBeTrue();
+
+      // Retry runs it at once.
+      w.session.mode = "ok";
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 202,
+        body: { status: "requeued", jobId },
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "Stop on a queued retry of a requested pull request stops it",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { timeoutMs: 300 });
+    try {
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+      w.session.mode = "hang";
+      expect(await w.work()).toEqual({ ran: true });
+      const cancellation = (await w.card())?.cancellation;
+      expect(cancellation).toMatchObject({ kind: "queued" });
+      expect(
+        await w.http("/dashboard/api/cancel-queued", {
+          jobId,
+          queuedAt: cancellation?.queuedAt,
+          afterAttempt: cancellation?.afterAttempt,
+        }),
+      ).toMatchObject({ status: 200 });
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED" });
+      expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "STOPPED", jobId, retryable: true });
+      elapseDeferral(w);
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const history of ["passed-only", "pending-then-passed"] as const)
+  test(
+    `a cancelled retry stays cancelled with a Retry button and is not run automatically (${history})`,
+    async () => {
+      const { w, jobId } = await failedRuntime(history);
+      try {
+        expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+        w.session.mode = "ok";
+        w.session.hook = () => {
+          w.worker.abortReviewJob?.(jobId, "review claim revoked");
+        };
+        expect(await w.work()).toEqual({ ran: true });
+        const cancelled = {
+          id: jobId,
+          state: "CANCELLED",
+          completion_code: "claim_cancelled",
+          request_authority: "manual",
+        };
+        expect(w.jobs()).toMatchObject([cancelled]);
+        expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "CANCELLED", jobId, retryable: true });
+        const launches = w.counts.launches;
+
+        // The control loop keeps polling the unchanged passed head of the still-open request.
+        for (let pass = 0; pass < 4; pass += 1) {
+          await w.controlPass();
+          expect(await w.work()).toEqual({ ran: false });
+          expect(w.jobs()).toMatchObject([cancelled]);
+        }
+        expect(w.counts.launches).toBe(launches);
+        expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "CANCELLED", jobId, retryable: true });
+
+        expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a reviewer request made after a failed retry is still admitted once",
+  async () => {
+    const { w, jobId } = await failedRuntime("pending-then-passed");
+    try {
+      expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+      expect(await w.work()).toMatchObject({ ran: true, threw: "model backend exploded" });
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+
+      // The reviewer is requested again on GitHub: a new request, later than the failed retry.
+      w.live.requestedAt = new Date(Date.now() + 1_000).toISOString();
+      w.observeRequest();
+      w.session.mode = "ok";
+      await w.controlPass();
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "assignment" });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.counts.launches).toBe(3);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

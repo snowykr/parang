@@ -553,7 +553,7 @@ function renderTypedCard(item){
     const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));
     topActions.append(stop);
   }
-  if(item.kind==='INACTIVE'&&item.jobId&&item.retryable===true){
+  if(item.jobId&&item.retryable===true){
     const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{
       try{
         await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));

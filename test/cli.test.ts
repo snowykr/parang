@@ -2044,7 +2044,7 @@ test("optional manual CLI retains needs-human check evidence without treating th
   }
 });
 
-test("strict manual CLI rejects failed checks carrying needs-human names or flags", async () => {
+test("manual admission is not held for required CI, and needs-human names or flags never turn a failed check into a pass", async () => {
   const passed: PullRequestCheck = {
     name: "Lint",
     state: "SUCCESS",
@@ -2064,9 +2064,14 @@ test("strict manual CLI rejects failed checks carrying needs-human names or flag
     };
     const fixture = productionCliRequestFixture([passed, failed], true);
     try {
-      expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "stale" });
-      expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
-      expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+      // The operator's explicit request is admitted under manual authority; the observed CI stays FAILED.
+      expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+      expect(fixture.database.sqlite.query("SELECT state, request_authority FROM review_jobs").all()).toEqual([
+        { state: "QUEUED", request_authority: "manual" },
+      ]);
+      expect(fixture.database.sqlite.query("SELECT status, running FROM ci_snapshots").all()).toEqual([
+        { status: "FAILED", running: 0 },
+      ]);
     } finally {
       fixture.database.close();
     }
@@ -2079,7 +2084,7 @@ test("strict manual CLI rejects failed checks carrying needs-human names or flag
   }
 });
 
-test("REST needs-human annotation cannot exempt a failed GitHub Actions check from manual admission", async () => {
+test("REST needs-human annotation does not turn a failed GitHub Actions check into passed CI for a manual request", async () => {
   const headSha = "a".repeat(40);
   const baseSha = "b".repeat(40);
   const checks = await getPullRequestRestChecks(
@@ -2137,8 +2142,12 @@ test("REST needs-human annotation cannot exempt a failed GitHub Actions check fr
   expect(checks.find((check) => check.name === "Tests")).toMatchObject({ bucket: "fail", needsHuman: true });
   const fixture = productionCliRequestFixture(checks, true);
   try {
-    expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "stale" });
-    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    // Manual admission does not wait for required CI; the annotated failure is still recorded as FAILED.
+    expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+    expect(fixture.database.sqlite.query("SELECT state, request_authority FROM review_jobs").all()).toEqual([
+      { state: "QUEUED", request_authority: "manual" },
+    ]);
+    expect(fixture.database.sqlite.query("SELECT status FROM ci_snapshots").all()).toEqual([{ status: "FAILED" }]);
   } finally {
     fixture.database.close();
   }

@@ -496,15 +496,27 @@ test("review cancellation requires exactly one durable identity and maps stale o
   );
 });
 
-test("retry preserves blocked outcomes rather than reporting an accepted retry", async () => {
-  const { service } = fixture({
-    status: status([job()]),
-    controls: { retry: async () => "blocked_publication_committed" as const },
-  });
-  expect(await service.execute("review.retry", { jobId: "job-7" })).toEqual({
-    outcome: "blocked_publication_committed",
-  });
+test("a refused retry is a CONFLICT that names its reason, never a successful result", async () => {
+  for (const outcome of [
+    "terminal",
+    "blocked_publication_committed",
+    "blocked_publication_unresolved",
+    "blocked_closed",
+    "blocked_stale",
+  ] as const) {
+    const { service } = fixture({ status: status([job()]), controls: { retry: async () => outcome } });
+    const refused = await service.execute("review.retry", { jobId: "job-7" }).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(refused).toBeInstanceOf(ControlError);
+    expect(refused).toMatchObject({ code: "CONFLICT", message: expect.stringContaining(outcome) });
+  }
+  const { service } = fixture({ status: status([job()]), controls: { retry: async () => "requeued" as const } });
+  expect(await service.execute("review.retry", { jobId: "job-7" })).toEqual({ outcome: "requeued" });
   await expectControlError("review.retry", { jobId: "absent" }, "NOT_FOUND", service);
+  const unknown = fixture({ status: status([job()]), controls: { retry: async () => "not_found" as const } });
+  await expectControlError("review.retry", { jobId: "job-7" }, "NOT_FOUND", unknown.service);
 });
 
 test("repository operations validate before delegation and report removal as disabled", async () => {
