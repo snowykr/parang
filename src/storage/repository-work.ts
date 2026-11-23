@@ -5320,7 +5320,10 @@ export class RepositoryWork extends RepositoryLifecycle {
 
     return this.database.transaction((): CiObservationAdmissionOutcome => {
       const repository = this.getEnabledRepository(input.repositoryId);
-      if (!repository) {
+      // A closed or draft pull request (CANCELLED) still ends the queued and
+      // running reviews of a repository that is switched off or removed;
+      // anything else is only recorded for it.
+      if (!repository && input.status !== "CANCELLED") {
         this.recordCiSnapshot(
           input.repositoryId,
           input.pullRequestNumber,
@@ -5336,13 +5339,14 @@ export class RepositoryWork extends RepositoryLifecycle {
 
       const sourcePolicy = input.observationPolicy ?? identity;
       const policyContradiction =
-        (repository.reviewConfigId !== undefined &&
+        repository !== undefined &&
+        ((repository.reviewConfigId !== undefined &&
           ((identity?.reviewConfigId !== undefined && identity.reviewConfigId !== repository.reviewConfigId) ||
             (sourcePolicy?.reviewConfigId !== undefined &&
               sourcePolicy.reviewConfigId !== repository.reviewConfigId))) ||
-        (repository.policyDigest !== undefined &&
-          ((identity?.policyDigest !== undefined && identity.policyDigest !== repository.policyDigest) ||
-            (sourcePolicy?.policyDigest !== undefined && sourcePolicy.policyDigest !== repository.policyDigest)));
+          (repository.policyDigest !== undefined &&
+            ((identity?.policyDigest !== undefined && identity.policyDigest !== repository.policyDigest) ||
+              (sourcePolicy?.policyDigest !== undefined && sourcePolicy.policyDigest !== repository.policyDigest))));
       if (policyContradiction) {
         this.recordCiSnapshot(
           input.repositoryId,
@@ -5408,7 +5412,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           },
         ];
       });
-      return { policy: "current", job, cancelledClaims };
+      return { policy: repository === undefined ? "unavailable" : "current", job, cancelledClaims };
     });
   }
 
@@ -5451,7 +5455,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         observationPolicy ?? identity,
       );
       const repository = this.getEnabledRepository(repositoryId);
-      if (!repository) return null;
+      if (!repository) {
+        // Nothing is admitted for a repository that is switched off or removed,
+        // but a closed or draft pull request still ends its live reviews.
+        if (status === "CANCELLED")
+          this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
+        return null;
+      }
       // Keep source provenance as captured; only an explicit contradiction with known current policy fences mutation.
       const sourcePolicy = observationPolicy ?? identity;
       if (

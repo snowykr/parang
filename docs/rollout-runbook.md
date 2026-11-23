@@ -689,7 +689,9 @@ polling, completed-review discovery, latest-head admission, webhooks, chat) read
 them; claim, worker, publication preflight and fence, retry and reconciliation do
 not. `repo update <id> --enabled false` and `repo remove` therefore stop only
 future automatic admission: queued and running reviews continue (use the review's
-Stop), manual reviews still work, and neither changes the review identity. `repo
+Stop), manual reviews still work, and neither changes the review identity. A
+closed pull request still ends its queued and running reviews as
+`request_not_active`, as it does for a repository that is on. `repo
 remove` keeps history and requests known webhook cleanup; webhook intent can
 remain pending until the normal reconciliation loop succeeds. `repo add` (or the
 dashboard add form) lists a removed repository again with the same id, settings,
