@@ -679,10 +679,19 @@ distinguished without a remote access check, which this operation never performs
 `parang runtime concurrency get` / `set <0..32>` controls simultaneous PRs durably;
 zero pauses starts, and lowering the limit drains existing reviews without aborts.
 
-TOML seeds missing repositories; durable policy edits survive restart. Provider
-and bundled review-policy identity are still reconciled against durable policies
-to revoke stale queued work. `repo remove` disables rather than deletes history;
-webhook intent can remain pending until the normal reconciliation loop succeeds.
+TOML seeds missing repositories and lists again a repository that is not in the
+list; durable policy edits survive restart. Provider and bundled review-policy
+identity are still reconciled against durable policies to revoke stale queued
+work. A repository row records two facts: listed (shown by `repo list` and the
+dashboard) and `enabled` (automatic reviews on). Only admission paths read
+them; claim, worker, publication preflight and fence, retry and reconciliation do
+not. `repo update <id> --enabled false` and `repo remove` therefore stop only
+future automatic admission: queued and running reviews continue (use the review's
+Stop) and neither changes the review identity. `repo
+remove` keeps history and requests known webhook cleanup; webhook intent can
+remain pending until the normal reconciliation loop succeeds. `repo add` (or the
+dashboard add form) lists a removed repository again with the same id, settings,
+identity and history.
 
 Overview's **Updated** row has a right-aligned **Newest first / Oldest first**
 toggle. Each status column is sorted independently by the card's recorded
@@ -747,8 +756,9 @@ for the pull request is unresolved (`blocked_publication_unresolved`), or when
 the pull request is closed or merged (`blocked_closed`); the dashboard answers
 409 with that code and the CLI exits 4 (`CONFLICT`) with the reason. The same
 409 / `CONFLICT` with `blocked_stale` means the pull request's current state did
-not admit an attempt, for example because the repository is disabled or a stop
-was recorded or released while the retry was in flight. When GitHub cannot be
+not admit an attempt, for example because a stop was recorded or released while
+the retry was in flight. Whether the repository is listed or has automatic reviews
+on does not matter to a retry. When GitHub cannot be
 read the dashboard answers 502 `retry_validation_failed` and the CLI fails;
 nothing is queued and a stop stays in place. An unknown job is 404 /
 `NOT_FOUND`. A retried run that fails again stays failed with the

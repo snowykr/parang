@@ -8,6 +8,7 @@ export interface PolicyRepositoryIdentityV1 {
   readonly owner: string;
   readonly name: string;
   readonly defaultBranch: string;
+  /** Listing and the automatic-review toggle are intentionally excluded from review identity. */
   readonly enabled?: boolean;
   /** Transport acceleration is intentionally excluded from review identity. */
   readonly useWebhook?: boolean;
@@ -37,7 +38,9 @@ export function policyReviewConfigId(
         owner: repository.owner,
         name: repository.name,
         defaultBranch: repository.defaultBranch,
-        enabled: repository.enabled !== false,
+        // Constant so that toggling automatic reviews never rotates the identity
+        // and existing identities (all computed with enabled = true) stay stable.
+        enabled: true,
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],
         commentOnSelfReview: repository.commentOnSelfReview !== false,

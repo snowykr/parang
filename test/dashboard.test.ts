@@ -2522,7 +2522,7 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
   }
 });
 
-test("dashboard readding disabled repositories uses daemon policy wiring without resurrecting stale work", async () => {
+test("dashboard re-adding a removed repository relists the same row and keeps its queued work", async () => {
   const externalId = "Yeachan-Heo/Gajae-Code";
   const defaultId = `github-${createHash("sha256").update(externalId.toLowerCase()).digest("hex")}`;
   const legacyId = `github-${createHash("sha256").update(externalId).digest("hex")}`;
@@ -2553,7 +2553,7 @@ test("dashboard readding disabled repositories uses daemon policy wiring without
         undefined,
         reviewJobIdentity("b".repeat(40), reviewConfigId),
       );
-      if (!stale) throw new Error("expected queued work before disabling repository");
+      if (!stale) throw new Error("expected queued work before removing the repository");
       const api = createProductionRepositoryCliApi({
         config: { providers: {}, repositories: [] },
         repositories,
@@ -2572,7 +2572,7 @@ test("dashboard readding disabled repositories uses daemon policy wiring without
         }),
       );
       expect(removed.status).toBe(200);
-      expect(repositories.listRepositories()).toMatchObject([{ id, enabled: false }]);
+      expect(repositories.listRepositories()).toMatchObject([{ id, listed: false, enabled: false, reviewConfigId }]);
 
       const request = (urlExternalId: string) =>
         new Request("http://localhost/dashboard/api/repositories", {
@@ -2586,19 +2586,9 @@ test("dashboard readding disabled repositories uses daemon policy wiring without
             commentOnSelfReview: false,
           }),
         });
-      const withoutUpdateApi = { ...api };
-      delete withoutUpdateApi.update;
-      const withoutUpdate = handler(
-        createDashboardControls(repositories, runtime, 3, withoutUpdateApi, createReviewIngress(repositories, runtime)),
-      );
-      const before = database.sqlite.query("SELECT * FROM repositories").all();
-      const unavailable = await withoutUpdate(request(externalId));
-      expect(unavailable.status).toBe(503);
-      expect(await unavailable.json()).toEqual({ error: "repository_policy_adapter_unavailable" });
-      expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
       for (const urlExternalId of [externalId.toLowerCase(), externalId]) {
         const disabled = repositories.listRepositories()[0]!;
-        expect(disabled.reviewConfigId).not.toBe(reviewConfigId);
+        expect(disabled.reviewConfigId).toBe(reviewConfigId);
         const added = await dashboard(request(urlExternalId));
         expect(added.status).toBe(201);
         expect(await added.json()).toEqual({ status: "added", id });
@@ -2611,6 +2601,7 @@ test("dashboard readding disabled repositories uses daemon policy wiring without
             name: "Gajae-Code",
             defaultBranch: "main",
             enabled: true,
+            listed: true,
             requirePassedCi: true,
             requiredCiChecks: ["security"],
             ciSource: "graphql_status_check_rollup",
@@ -2619,9 +2610,9 @@ test("dashboard readding disabled repositories uses daemon policy wiring without
             reviewConfigId,
           },
         ]);
-        expect(repositories.claimNextReviewJob()).toBeNull();
+        // Neither Remove nor re-adding cancels work that was already queued.
         expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(stale.id)).toEqual({
-          state: "CANCELLED",
+          state: "QUEUED",
         });
         await api.remove(id);
       }

@@ -406,7 +406,7 @@ async function executeOperation(
     case "repo.remove": {
       if (!exactKeys(input, ["id"]) || !validRepositoryId(input.id)) usage("id is invalid");
       if (!(await lifecycle.remove(input.id))) notFound(`Repository ${input.id} was not found`);
-      return { status: "disabled", id: input.id };
+      return { status: "removed", id: input.id };
     }
     case "runtime.concurrency.get": {
       if (!exactKeys(input, [])) usage("runtime.concurrency.get does not accept arguments");

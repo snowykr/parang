@@ -562,7 +562,10 @@ export interface RepositoryInput {
   readonly owner: string;
   readonly name: string;
   readonly defaultBranch: string;
+  /** Automatic reviews on; only automatic admission paths read it. */
   readonly enabled?: boolean;
+  /** Shown in the repository list (default true); manual reviews of unlisted rows still run. */
+  readonly listed?: boolean;
   readonly useWebhook?: boolean;
   readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
   readonly requirePassedCi?: boolean;

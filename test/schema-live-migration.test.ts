@@ -24,6 +24,64 @@ const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
 
+test("v93 lists every existing repository, keeps its automatic-review switch and frees publication from it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v93-listed-migration-"));
+  const path = join(root, "parang.sqlite");
+  const trigger = (database: Database | ParangDatabase["sqlite"]) =>
+    database
+      .query<{ sql: string }, []>(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'review_publication_intents_v86_native_authority'",
+      )
+      .get()?.sql;
+  let triggerBefore: string | undefined;
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    try {
+      legacy.exec(
+        "BEGIN IMMEDIATE; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+      );
+      for (const migration of migrations.filter((candidate) => candidate.version <= 92)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+      }
+      for (const [id, enabled] of [
+        ["v93-on", 1],
+        ["v93-off", 0],
+      ] as const)
+        legacy
+          .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled,
+            review_config_id, github_host, created_at, updated_at)
+            VALUES (?, 'github', ?, 'acme', ?, 'main', ?, ?, 'github.com', ?, ?)`)
+          .run(id, `acme/${id}`, id, enabled, reviewConfigId, timestamp, timestamp);
+      triggerBefore = trigger(legacy);
+      legacy.exec("COMMIT");
+    } finally {
+      legacy.close();
+    }
+    expect(triggerBefore).toContain("AND repo.enabled = 1 AND (repo.review_config_id IS NULL");
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(migrated.sqlite.query("SELECT id, enabled, listed FROM repositories ORDER BY id").all()).toEqual([
+        { id: "v93-off", enabled: 0, listed: 1 },
+        { id: "v93-on", enabled: 1, listed: 1 },
+      ]);
+      // The trigger is recreated byte-for-byte except for the dropped repository condition.
+      expect(trigger(migrated.sqlite)).toBe(triggerBefore!.replace("AND repo.enabled = 1 AND ", "AND "));
+      const repositories = new Repositories(migrated);
+      expect(repositories.listEnabledRepositories().map((repository) => repository.id)).toEqual(["v93-on"]);
+      expect(repositories.getRepository("v93-off")).toMatchObject({ listed: true, enabled: false });
+      expect(() => migrated.sqlite.exec("UPDATE repositories SET listed = 2 WHERE id = 'v93-on'")).toThrow();
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("v92 preserves every v91 publisher shape and fence without backfilling account IDs", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-v92-publisher-migration-"));
   const path = join(root, "parang.sqlite");

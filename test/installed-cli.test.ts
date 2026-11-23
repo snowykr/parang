@@ -258,7 +258,7 @@ test("isolated user-prefix executable supports every command outside the checkou
     expect(repositories.getDashboardConcurrency()).toBe(2);
     await json(["repo", "update", "widget", "--enabled", "true"]);
     await json(["repo", "remove", "widget"]);
-    expect((await json(["repo", "show", "widget"])).enabled).toBe(false);
+    expect((await json(["repo", "list"])).map((repository: { id: string }) => repository.id)).not.toContain("widget");
     const generated = await json(["repo", "add", "acme/other"]);
     const generatedId = "github-5095472c32f2ed39ae001d6394b357bc07cb86ba30ccaf14ab8a03505f31406e";
     expect(generated.repository.id).toBe(generatedId);

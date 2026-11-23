@@ -339,11 +339,7 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     repositories: {
       list: () => repositoryLifecycle.list(),
       status: (id?: string) => ({ repositories: repositories.repositoryStatus(id) }),
-      add: async (input: RepositoryConfig) => {
-        const parsed = parseRepository(input);
-        await repositoryLifecycle.add(parsed);
-        return undefined;
-      },
+      add: async (input: RepositoryConfig) => await repositoryLifecycle.add(parseRepository(input)),
       ...(repositoryLifecycle.update === undefined
         ? {}
         : { update: repositoryLifecycle.update.bind(repositoryLifecycle) }),

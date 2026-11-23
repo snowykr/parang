@@ -1836,6 +1836,7 @@ test("repository CI policy persists and permits a failing exact head without rev
       {
         ...repository,
         enabled: true,
+        listed: true,
         useWebhook: false,
         ciSource: "rest_check_runs",
         webhookState: "disabled",
@@ -3177,7 +3178,7 @@ test("repository identity conflicts preserve the original row and its foreign-ke
   }
 });
 
-test("repository seed conflicts fail while same-id seeds remain idempotent and preserve tombstones", () => {
+test("repository seed conflicts fail while same-id seeds remain idempotent and relist removed rows", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -3191,8 +3192,10 @@ test("repository seed conflicts fail while same-id seeds remain idempotent and p
 
     expect(() => repositories.seedRepository({ ...repository, id: "repo-2" })).toThrow(RepositoryIdentityConflictError);
     repositories.removeRepository(repository.id);
-    repositories.seedRepository(repository);
     expect(repositories.listEnabledRepositories()).toEqual([]);
+    // A TOML entry for a row that is not in the list lists it again, keeping the row's other fields.
+    repositories.seedRepository({ ...repository, owner: "changed" });
+    expect(repositories.listEnabledRepositories()).toMatchObject([{ ...repository, owner: "updated", listed: true }]);
   } finally {
     database.close();
   }

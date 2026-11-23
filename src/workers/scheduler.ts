@@ -36,17 +36,6 @@ export async function runOneReview(
   if (!job) return false;
   if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
   if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
-  if (!repositories.getEnabledRepository(job.repositoryId)) {
-    const detail = { phase: "operator", code: "operator_stopped", reason: "Repository disabled" } as const;
-    repositories.failReviewJob(job.id, job.claimToken, "operator_stopped", detail, {
-      kind: "operator_stopped",
-      code: "operator_stopped",
-      detail,
-      retry: "none",
-      phase: "operator",
-    });
-    return true;
-  }
   try {
     const result = await execute(job);
     if (repositories.hasLiveReviewClaim(job.id, job.claimToken)) {

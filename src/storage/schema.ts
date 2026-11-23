@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 92;
+export const SCHEMA_VERSION = 93;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -3207,6 +3207,33 @@ CREATE TRIGGER legacy_publication_publishers_v2_no_replace BEFORE INSERT ON lega
 WHEN EXISTS (SELECT 1 FROM legacy_publication_publishers_v2 p WHERE p.request_receipt_id = NEW.request_receipt_id
   OR p.intent_id = NEW.intent_id OR p.action_id = NEW.action_id)
 BEGIN SELECT RAISE(ABORT, 'publisher ID audit is append-only'); END;
+`,
+  },
+  {
+    version: 93,
+    sql: `
+-- A repository row now records two independent facts: listed (shown in the
+-- repository list) and enabled (automatic reviews on). Existing rows stay
+-- listed with their current enabled value. Review work no longer depends on
+-- either, so native publication authority stops requiring enabled = 1.
+ALTER TABLE repositories ADD COLUMN listed INTEGER NOT NULL DEFAULT 1 CHECK (listed IN (0, 1));
+DROP TRIGGER review_publication_intents_v86_native_authority;
+CREATE TRIGGER review_publication_intents_v86_native_authority BEFORE INSERT ON review_publication_intents
+WHEN NEW.channel = 'review' AND NEW.source_tree_id IS NULL AND (
+  NEW.state <> 'PENDING' OR NOT EXISTS (
+    SELECT 1 FROM review_jobs job JOIN repositories repo ON repo.id = job.repository_id
+    JOIN review_runs run ON run.id = job.claim_token AND run.job_id = job.id AND run.evidence_epoch = job.evidence_epoch
+    WHERE job.state = 'RUNNING' AND job.claim_token IS NOT NULL AND julianday(job.lease_expires_at) > julianday('now')
+      AND job.repository_id = NEW.repository_id AND job.pull_request_number = NEW.pull_request_number
+      AND job.head_sha = NEW.head_sha AND job.base_sha = NEW.base_sha AND job.evidence_epoch = NEW.evidence_epoch
+      AND job.request_epoch IS NEW.request_epoch AND job.ci_fingerprint IS NEW.ci_fingerprint
+      AND job.review_config_id = NEW.review_config_id AND job.policy_digest = NEW.policy_digest
+      AND job.observed_description_digest = NEW.observed_description_digest AND job.projection_digest = NEW.projection_digest
+      AND NEW.description_snapshot_key = NEW.repository_id || ':' || NEW.pull_request_number || ':' || NEW.head_sha || ':' || NEW.base_sha || ':' || NEW.observed_description_digest
+      AND (repo.review_config_id IS NULL OR repo.review_config_id = NEW.review_config_id)
+      AND (repo.policy_digest IS NULL OR repo.policy_digest = NEW.policy_digest)
+  ))
+BEGIN SELECT RAISE(ABORT, 'native publication requires exact live job authority'); END;
 `,
   },
 ];

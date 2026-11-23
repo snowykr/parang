@@ -229,7 +229,7 @@ test("top-level and nested help expose the command contract without dependencies
     "Exit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.",
   );
   expect(await runCli(["repo", "remove", "--help"], { io: output.io })).toBe(0);
-  expect(output.stdout.at(-1)).toContain("soft-disable");
+  expect(output.stdout.at(-1)).toContain("Remove a repository from the list.");
   expect(accessed).toBeFalse();
   expect(output.stderr).toEqual([]);
 });
@@ -1673,7 +1673,7 @@ test("repo add accepts canonical managed owners and rejects traversal before con
   }
 });
 
-test("remote lifecycle preserves durable policy across CLI instances and rejects conflicting re-adds", async () => {
+test("remote lifecycle preserves durable policy across CLI instances and re-adds a removed repository as it was", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1715,16 +1715,27 @@ test("remote lifecycle preserves durable policy across CLI instances and rejects
     expect(await run(["repo", "remove", "widget"])).toBe(0);
     const disabled = repositories.listRepositories()[0]!;
     expect(disabled).toMatchObject({
+      listed: false,
       enabled: false,
       requirePassedCi: false,
       commentOnSelfReview: false,
       requiredCiChecks: ["Build", "Lint"],
     });
+    // Not in the list: repo update does not see it.
+    expect(await run(["repo", "update", "widget", "--enabled", "true"])).toBe(3);
+    expect(jsonError(output).error.code).toBe("NOT_FOUND");
 
+    // repo add lists the same row again with its saved policy.
+    expect(await run(["repo", "add", "acme/widget", "--id", "widget"])).toBe(0);
+    expect(JSON.parse(output.stdout.at(-1)!).data).toMatchObject({ outcome: "added", repository: { id: "widget" } });
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      listed: true,
+      enabled: true,
+      reviewConfigId: disabled.reviewConfigId,
+    });
     const before = database.sqlite.query("SELECT * FROM repositories").all();
     expect(await run(["repo", "add", "acme/widget", "--id", "widget"])).toBe(4);
-    expect(jsonError(output).error.code).toBe("CONFLICT");
-    expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+    expect(jsonError(output, 1).error.code).toBe("CONFLICT");
     await expect(
       api.add({ ...policyRepository(disabled), enabled: true, requirePassedCi: true }),
     ).rejects.toMatchObject({ code: "CONFLICT" });
@@ -1748,7 +1759,7 @@ test("remote lifecycle preserves durable policy across CLI instances and rejects
         requiredCiChecks: ["Build", "Lint"],
       },
     ]);
-    expect(gatewayCalls).toHaveLength(2);
+    expect(gatewayCalls).toHaveLength(3);
   } finally {
     database.close();
   }
