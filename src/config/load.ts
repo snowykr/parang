@@ -4,7 +4,6 @@ import type {
   ChatIngressConfig,
   CiSource,
   ConfigProvider,
-  NotificationConfig,
   ParangConfig,
   ProviderConfig,
   RepositoryConfig,
@@ -12,14 +11,6 @@ import type {
 
 const PROVIDERS: ReadonlySet<string> = new Set(["github"]);
 const CI_SOURCES: ReadonlySet<string> = new Set(["rest_check_runs", "graphql_status_check_rollup"]);
-const SECRET_KEYS = new Set([
-  "token",
-  "discordWebhookUrl",
-  "slackWebhookUrl",
-  "telegramBotToken",
-  "signingSecret",
-  "publicKey",
-]);
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -76,6 +67,12 @@ export function githubApiHost(value: string): string {
   return url.host === "api.github.com" ? "github.com" : url.host;
 }
 
+/** The configured GitHub host, normalised; undefined when the file names none (github.com). */
+export function configuredGitHubHost(config: ParangConfig): string | undefined {
+  const apiUrl = config.providers.github?.apiUrl;
+  return apiUrl === undefined ? undefined : githubApiHost(apiUrl);
+}
+
 export function githubRepositoryId(externalId: string): string {
   return `github-${sha256Hex(externalId.toLowerCase())}`;
 }
@@ -97,8 +94,9 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
   return apiUrl === undefined ? {} : { apiUrl };
 }
 
-export function parseRepository(value: unknown, index = 0): RepositoryConfig {
-  const path = `repositories[${index}]`;
+/** Validates one repository's settings (dashboard add and `repo update`). */
+export function parseRepository(value: unknown): RepositoryConfig {
+  const path = "repository";
   if (!isRecord(value)) format(path, "must be an object");
   noUnknownKeys(
     value,
@@ -163,33 +161,6 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   };
 }
 
-function parseNotifications(value: unknown): NotificationConfig {
-  if (!isRecord(value)) format("notifications", "must be an object");
-  noUnknownKeys(value, ["discordWebhookUrl", "slackWebhookUrl", "telegramBotToken", "telegramChatId"], "notifications");
-  const discordWebhookUrl = optionalStringAt(value, "discordWebhookUrl", "notifications");
-  const slackWebhookUrl = optionalStringAt(value, "slackWebhookUrl", "notifications");
-  const telegramBotToken = optionalStringAt(value, "telegramBotToken", "notifications");
-  const telegramChatId = optionalStringAt(value, "telegramChatId", "notifications");
-  if ((telegramBotToken === undefined) !== (telegramChatId === undefined))
-    format("notifications", "telegramBotToken and telegramChatId must be supplied together");
-  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined && telegramBotToken === undefined)
-    format("notifications", "must configure at least one notification target");
-  if (telegramBotToken !== undefined && telegramChatId !== undefined) {
-    return {
-      ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }),
-      ...(slackWebhookUrl === undefined ? {} : { slackWebhookUrl }),
-      telegramBotToken,
-      telegramChatId,
-    };
-  }
-  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined)
-    format("notifications", "must configure at least one notification target");
-  return {
-    ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }),
-    ...(slackWebhookUrl === undefined ? {} : { slackWebhookUrl }),
-  };
-}
-
 function parseGjc(value: unknown): { readonly preset: string } {
   if (value === undefined) return { preset: resolveGjcPreset(undefined) };
   if (!isRecord(value)) format("gjc", "must be an object");
@@ -227,52 +198,42 @@ function parseIngress(value: unknown): ChatIngressConfig {
   };
 }
 
+/** Keys older files carry that the database now owns. They are reported, never read or validated. */
+const DATABASE_KEYS: Readonly<Record<string, string>> = {
+  repositories: "[[repositories]]",
+  maxConcurrentReviews: "maxConcurrentReviews",
+};
+
 export function parseConfig(value: unknown): ParangConfig {
   if (!isRecord(value)) format("config", "must be an object");
-  noUnknownKeys(
-    value,
-    ["providers", "repositories", "maxConcurrentReviews", "notifications", "gjc", "ingress"],
-    "config",
-  );
+  noUnknownKeys(value, ["providers", "notifications", "gjc", "ingress", ...Object.keys(DATABASE_KEYS)], "config");
+  const ignored = Object.keys(DATABASE_KEYS)
+    .filter((key) => value[key] !== undefined)
+    .map((key) => DATABASE_KEYS[key]!);
+  const warnings: string[] = [];
+  if (ignored.length > 0)
+    warnings.push(
+      `${ignored.join(" and ")} in the config file ${ignored.length === 1 ? "is" : "are"} ignored: ` +
+        'repositories are managed with "parang repo ..." or the dashboard, and review concurrency on the dashboard; both are saved in the database',
+    );
+  if (value.notifications !== undefined)
+    warnings.push(
+      "[notifications] in the config file is ignored: set PARANG_DISCORD_WEBHOOK_URL, PARANG_SLACK_WEBHOOK_URL, " +
+        "or PARANG_TELEGRAM_BOT_TOKEN with PARANG_TELEGRAM_CHAT_ID in parang.env",
+    );
   if (!isRecord(value.providers)) format("providers", "must be an object");
   const providers: Partial<Record<ConfigProvider, ProviderConfig>> = {};
   for (const [name, provider] of Object.entries(value.providers)) {
     if (!isConfigProvider(name)) format(`providers.${name}`, "is not supported");
     providers[name] = parseProvider(provider, `providers.${name}`);
   }
-  if (!Array.isArray(value.repositories)) format("repositories", "must be an array");
-  const repositories = value.repositories.map(parseRepository);
-  const ids = new Set<string>();
-  const identities = new Set<string>();
-  for (const repository of repositories) {
-    if (ids.has(repository.id)) format("repositories", `contains duplicate id ${repository.id}`);
-    ids.add(repository.id);
-    const identity = `${repository.provider}:${repository.externalId}`;
-    if (identities.has(identity)) format("repositories", `contains duplicate provider/externalId ${identity}`);
-    identities.add(identity);
-    if (!providers[repository.provider])
-      format(`repositories.${repository.id}.provider`, "has no matching provider configuration");
-  }
-  const notifications = value.notifications === undefined ? undefined : parseNotifications(value.notifications);
-  const maxConcurrentReviews = value.maxConcurrentReviews;
-  if (
-    maxConcurrentReviews !== undefined &&
-    (typeof maxConcurrentReviews !== "number" ||
-      !Number.isSafeInteger(maxConcurrentReviews) ||
-      maxConcurrentReviews < 0)
-  ) {
-    format("maxConcurrentReviews", "must be a non-negative safe integer");
-  }
-  const validMaxConcurrentReviews = maxConcurrentReviews as number | undefined;
   const gjc = parseGjc(value.gjc);
   const ingress = value.ingress === undefined ? undefined : parseIngress(value.ingress);
   return {
     providers,
-    repositories,
-    ...(validMaxConcurrentReviews === undefined ? {} : { maxConcurrentReviews: validMaxConcurrentReviews }),
     gjc,
-    ...(notifications === undefined ? {} : { notifications }),
     ...(ingress === undefined ? {} : { ingress }),
+    ...(warnings.length === 0 ? {} : { warnings }),
   };
 }
 
@@ -377,12 +338,4 @@ function parseTomlScalar(value: string, line: number): string | boolean | number
     }
   }
   format(`line ${line}`, "must be a quoted string, boolean, or string array");
-}
-
-export function redactConfig(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(redactConfig);
-  if (!isRecord(value)) return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, SECRET_KEYS.has(key) ? "[REDACTED]" : redactConfig(item)]),
-  );
 }

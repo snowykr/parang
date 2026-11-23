@@ -268,26 +268,20 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 test.each([
-  ["file limit below the default", 1, undefined, undefined, 1],
-  ["file limit above the default", 5, undefined, undefined, 5],
-  ["injected lower limit", 5, 1, undefined, 1],
-  ["injected higher limit", 1, 5, undefined, 5],
-  ["durable dashboard override", 1, 2, 4, 4],
-  ["file zero pause", 0, undefined, undefined, 0],
-  ["injected zero pause", 5, 0, undefined, 0],
-  ["durable zero overrides positive limits", 5, 2, 0, 0],
-  ["durable positive overrides zero fallbacks", 0, 0, 2, 2],
-  ["injected positive overrides file zero", 0, 2, undefined, 2],
+  ["no saved target: three, whatever the file says", 1, undefined, 3],
+  ["a saved target", 1, 4, 4],
+  ["a saved zero pause", 5, 0, 0],
+  ["a file value above 32 (ignored)", 40, undefined, 3],
 ] as const)(
   "worker entrypoint honors %s",
-  async (_label, fileMax, injectedMax, dashboardMax, expected) => {
+  async (_label, fileMax, dashboardMax, expected) => {
     const f = fixture();
     let child: ReturnType<typeof Bun.spawn> | undefined;
     try {
       const jobs = Array.from({ length: 7 }, (_, index) => enqueue(f.control, index + 1));
       if (dashboardMax !== undefined) f.control.setDashboardConcurrencyTarget(dashboardMax);
       const configPath = join(f.directory, "config.toml");
-      await writeFile(configPath, `maxConcurrentReviews = ${fileMax}\nrepositories = []\n[providers.github]\n`);
+      await writeFile(configPath, `maxConcurrentReviews = ${fileMax}\n[providers.github]\n`);
       const fixturePath = join(f.directory, "worker.ts");
       const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
       await writeFile(
@@ -298,7 +292,6 @@ const started = Promise.withResolvers();
 const held = Promise.withResolvers();
 const starts = [];
 const runtime = {
-  ${injectedMax === undefined ? "" : `maxConcurrentReviews: ${injectedMax},`}
   reviewPollIntervalMs: 20,
   executeReview: async (job) => {
     starts.push(job.id);
@@ -420,7 +413,8 @@ test.each([
       ]),
     );
     const configPath = join(f.directory, "config.toml");
-    await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+    f.control.setDashboardConcurrencyTarget(0);
+    await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "recovery-worker.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
     await writeFile(
@@ -428,7 +422,6 @@ test.each([
       `
 import { runReviewWorker } from ${JSON.stringify(workerEntry)};
 const running = runReviewWorker(process.env.CONFIG, {
-  maxConcurrentReviews: 0,
   executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
   isWorktreeReclaimable: () => false,
 });
@@ -546,7 +539,8 @@ test.each([
     chmodSync(inaccessibleMarker, 0);
 
     const configPath = join(f.directory, "config.toml");
-    await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+    f.control.setDashboardConcurrencyTarget(0);
+    await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "startup-cleanup-failure.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
     await writeFile(
@@ -554,7 +548,6 @@ test.each([
       `
 import { runReviewWorker } from ${JSON.stringify(workerEntry)};
 const running = runReviewWorker(process.env.CONFIG, {
-  maxConcurrentReviews: 0,
   executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
   ${
     sink === "fallback"
@@ -657,14 +650,15 @@ test("worker startup preserves reaping custody when the workspace root is symlin
     symlinkSync(actualWorkspaceRoot, workspaceRoot);
     const custody = beginReapingCustody(f.control, workspaceRoot, "acme-widget-pr7-g1", 7, "d".repeat(64));
     const configPath = join(f.directory, "config.toml");
-    await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+    f.control.setDashboardConcurrencyTarget(0);
+    await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "symlink-root-worker.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
     await writeFile(
       fixturePath,
       `
 import { runReviewWorker } from ${JSON.stringify(workerEntry)};
-const running = runReviewWorker(process.env.CONFIG, { maxConcurrentReviews: 0, executeReview: async () => ({ verdict: "APPROVED", detail: {} }) });
+const running = runReviewWorker(process.env.CONFIG, { executeReview: async () => ({ verdict: "APPROVED", detail: {} }) });
 for (let attempt = 0; attempt < 200; attempt += 1) {
   try {
     if ((await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics")).ok) { process.kill(process.pid, "SIGTERM"); break; }
@@ -723,14 +717,15 @@ test("worker startup defers every custody state when the workspace root is absen
       "NEVER_MATERIALIZED",
     );
     const configPath = join(f.directory, "config.toml");
-    await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+    f.control.setDashboardConcurrencyTarget(0);
+    await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "absent-root-worker.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
     await writeFile(
       fixturePath,
       `
 import { runReviewWorker } from ${JSON.stringify(workerEntry)};
-const running = runReviewWorker(process.env.CONFIG, { maxConcurrentReviews: 0, executeReview: async () => ({ verdict: "APPROVED", detail: {} }) });
+const running = runReviewWorker(process.env.CONFIG, { executeReview: async () => ({ verdict: "APPROVED", detail: {} }) });
 for (let attempt = 0; attempt < 200; attempt += 1) {
   try {
     if ((await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics")).ok) { process.kill(process.pid, "SIGTERM"); break; }
@@ -843,7 +838,8 @@ setInterval(() => {}, 1_000);
     const configPath = join(f.directory, "config.toml");
     const readyPath = join(f.directory, "ready");
     const drainedPath = join(f.directory, "drained");
-    await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+    f.control.setDashboardConcurrencyTarget(0);
+    await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "live-cleanup-worker.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
     await writeFile(
@@ -855,7 +851,6 @@ const interval = globalThis.setInterval;
 // Accelerate only the existing 30-second worker cadence in this subprocess.
 globalThis.setInterval = ((callback, milliseconds, ...args) => interval(callback, milliseconds === 30_000 ? 25 : milliseconds, ...args));
 const running = runReviewWorker(process.env.CONFIG, {
-  maxConcurrentReviews: 0,
   executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
   isWorktreeReclaimable: () => existsSync(process.env.DRAINED),
 });
@@ -985,7 +980,8 @@ test.skipIf(process.getuid?.() === 0)(
       const drainedPath = join(f.directory, "drained");
       const secondScanPath = join(f.directory, "second-scan");
       const allowTicksPath = join(f.directory, "allow-ticks");
-      await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+      f.control.setDashboardConcurrencyTarget(0);
+      await writeFile(configPath, "[providers.github]\n");
       const fixturePath = join(f.directory, "live-cleanup-diagnostic-worker.ts");
       const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
       await writeFile(
@@ -1008,7 +1004,6 @@ const now = Date.now;
 // Make the next hourly stale scan due only after the persistent live failure is prepared.
 Date.now = () => now() + (existsSync(process.env.SECOND_SCAN) ? 4 : existsSync(process.env.DRAINED) ? 2 : 0) * 60 * 60_000;
 const running = runReviewWorker(process.env.CONFIG, {
-  maxConcurrentReviews: 0,
   leaseReconciliationIntervalMs: 60_000,
   executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
   isWorktreeReclaimable: (name) => existsSync(process.env.DRAINED) && ["acme-widget-pr7-g1", "acme-widget-pr8-g1", "acme-widget-pr9-g1", "acme-widget-pr10-g1"].includes(name),
@@ -1912,19 +1907,15 @@ test.each([
   }
 });
 
-test.each([
-  "configured",
-  "durable",
-] as const)("%s zero pauses eligible work across polls and resumes without restart", async (source) => {
+test("a saved zero pauses eligible work across polls and resumes without restart", async () => {
   const f = fixture();
   const queued = enqueue(f.control);
-  if (source === "durable") f.control.setDashboardConcurrencyTarget(0);
+  f.control.setDashboardConcurrencyTarget(0);
   const readTarget = spyOn(f.worker, "getDashboardConcurrencyTarget");
   const claim = spyOn(f.worker, "claimNextReviewJob");
   const starts: string[] = [];
   const execution = Promise.withResolvers<ReviewExecution>();
   const stop = startReviewWorkerLifecycle(f.worker, {
-    maxConcurrentReviews: source === "configured" ? 0 : 3,
     reviewPollIntervalMs: 2,
     executeReview: async (job) => {
       starts.push(job.id);
@@ -1939,7 +1930,7 @@ test.each([
     expect(f.control.dashboardStatus().jobs).toContainEqual(
       expect.objectContaining({ id: queued.id, state: "QUEUED" }),
     );
-    expect(f.control.getDashboardConcurrencyTarget()).toBe(source === "durable" ? 0 : undefined);
+    expect(f.control.getDashboardConcurrencyTarget()).toBe(0);
     expect(
       f.workerDb.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_runs").get()?.count,
     ).toBe(0);
@@ -1951,24 +1942,6 @@ test.each([
     await stop();
     claim.mockRestore();
     readTarget.mockRestore();
-    f.controlDb.close();
-    f.workerDb.close();
-    rmSync(f.directory, { recursive: true, force: true });
-  }
-});
-
-test("worker rejects invalid concurrency before starting timers", () => {
-  const f = fixture();
-  try {
-    for (const value of [-1, 0.5, 33, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
-      expect(() =>
-        startReviewWorkerLifecycle(f.worker, {
-          maxConcurrentReviews: value,
-          executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
-        }),
-      ).toThrow("maxConcurrentReviews must be an integer between 0 and 32");
-    }
-  } finally {
     f.controlDb.close();
     f.workerDb.close();
     rmSync(f.directory, { recursive: true, force: true });

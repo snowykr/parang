@@ -12,7 +12,7 @@ import {
 import {
   dispatchDaemonWebhook,
   interpretGitHubPullRequestEvent,
-  seedRepositoryPolicies,
+  reconcileRepositoryPolicies,
   startDaemonLifecycle as startControlPlaneLifecycle,
 } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
@@ -39,6 +39,7 @@ import {
   ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
+import { seedRepositories } from "./fixtures/repositories.js";
 
 // Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
 function startDaemonLifecycle(
@@ -231,26 +232,9 @@ test("control observations survive a separate SQLite writer and converge after r
 });
 
 test("daemon configuration rejects removed Pi selectors", () => {
-  expect(() => parseConfig({ providers: {}, repositories: [], pi_harness_profile: "pi-v1" })).toThrow(
+  expect(() => parseConfig({ providers: {}, pi_harness_profile: "pi-v1" })).toThrow(
     "config.pi_harness_profile: is not supported",
   );
-  expect(() =>
-    parseConfig({
-      providers: { github: {} },
-      repositories: [
-        {
-          id: repository.id,
-          provider: repository.provider,
-          externalId: repository.externalId,
-          owner: repository.owner,
-          name: repository.name,
-          defaultBranch: repository.defaultBranch,
-          enabled: repository.enabled,
-          piHarnessEnabled: false,
-        },
-      ],
-    }),
-  ).toThrow("repositories[0].piHarnessEnabled: is not supported");
 });
 
 test("daemon policy identity binds the controller execution contract", () => {
@@ -266,20 +250,20 @@ test("daemon policy identity binds the controller execution contract", () => {
       defaultBranch: repository.defaultBranch,
       enabled: repository.enabled,
     } as const;
-    const config: ParangConfig = {
-      providers: { github: { apiUrl: "https://api.github.com" } },
-      repositories: [configured],
-    };
-    seedRepositoryPolicies(config, repositories);
-    expect(repositories.listRepositories()[0]?.reviewConfigId).toBe(policyReviewConfigId(configured, config.providers));
-    expect(policyReviewConfigId(configured, config.providers)).not.toBe(policyReviewConfigId(configured, {}));
+    const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } } };
+    repositories.upsertRepository({ ...configured, githubHost: "github.com", reviewConfigId: "0".repeat(64) });
+    reconcileRepositoryPolicies(config, repositories);
+    expect(repositories.listRepositories()[0]?.reviewConfigId).toBe(policyReviewConfigId(configured, "github.com"));
+    expect(policyReviewConfigId(configured, "github.com")).not.toBe(
+      policyReviewConfigId(configured, "git.example.com"),
+    );
   } finally {
     database.close();
   }
 });
 
 test("daemon binds unbound legacy repositories to the configured host and keeps starting", () => {
-  for (const [providers, host, configuredLegacy] of [
+  for (const [providers, host, legacyEnabled] of [
     [{}, "github.com", true],
     [{}, "github.com", false],
     [{ github: { apiUrl: "https://git.example.com" } }, "git.example.com", true],
@@ -294,30 +278,25 @@ test("daemon binds unbound legacy repositories to the configured host and keeps 
         ...legacyPolicy,
         id: "legacy",
         externalId: "legacy",
-        enabled: configuredLegacy,
+        enabled: legacyEnabled,
       };
-      const added = { ...repository, id: "new", externalId: "new" };
       repositories.upsertRepository(existing);
       repositories.upsertRepository(legacy);
-      const config: ParangConfig = {
-        providers,
-        repositories: configuredLegacy ? [existing, added, legacy] : [existing, added],
-      };
+      const config: ParangConfig = { providers };
       expect(database.sqlite.query("SELECT github_host FROM repositories WHERE id = 'legacy'").get()).toEqual({
         github_host: null,
       });
 
-      seedRepositoryPolicies(config, repositories);
+      reconcileRepositoryPolicies(config, repositories);
 
       const stored = (id: string) => repositories.listRepositories().find((candidate) => candidate.id === id)!;
-      expect(stored(legacy.id)).toMatchObject({ enabled: configuredLegacy, githubHost: host });
-      expect(stored(legacy.id).reviewConfigId).toBe(policyReviewConfigId(stored(legacy.id), providers));
-      expect(stored(added.id)).toMatchObject({ githubHost: host });
+      expect(stored(legacy.id)).toMatchObject({ enabled: legacyEnabled, githubHost: host });
+      expect(stored(legacy.id).reviewConfigId).toBe(policyReviewConfigId(stored(legacy.id), host));
       expect(stored(existing.id)).toMatchObject({ githubHost: host });
 
       // The next start finds every repository bound and changes nothing.
       const bound = database.sqlite.query("SELECT * FROM repositories ORDER BY id").all();
-      seedRepositoryPolicies(config, repositories);
+      reconcileRepositoryPolicies(config, repositories);
       expect(database.sqlite.query("SELECT * FROM repositories ORDER BY id").all()).toEqual(bound);
 
       // The explicit command stays available; it has nothing left to bind here.
@@ -343,10 +322,10 @@ test("binding an unbound repository at daemon start cancels that repository's li
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const config: ParangConfig = { providers: {}, repositories: [] };
+    const config: ParangConfig = { providers: {} };
     const { githubHost: _githubHost, ...unbound } = repository;
     // The stored identity is already current, so only the host binding changes.
-    const reviewConfigId = policyReviewConfigId(unbound, config.providers);
+    const reviewConfigId = policyReviewConfigId(unbound, "github.com");
     const policyDigest = gjcReviewPolicyDigest();
     repositories.upsertRepository({ ...unbound, reviewConfigId, policyDigest });
     const enqueue = (pullRequestNumber: number, head: string) => {
@@ -368,7 +347,7 @@ test("binding an unbound repository at daemon start cancels that repository's li
       { pull_request_number: 8, state: "QUEUED", completion_code: null },
     ]);
 
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
 
     expect(repositories.listRepositories()[0]).toMatchObject({ githubHost: "github.com", reviewConfigId });
     expect(jobs()).toEqual([
@@ -380,14 +359,14 @@ test("binding an unbound repository at daemon start cancels that repository's li
   }
 });
 
-test("daemon rejects a known mismatched host before creating configured repositories", () => {
+test("daemon start rejects a repository bound to another host", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, githubHost: "git.example.com" });
     const before = database.sqlite.query("SELECT * FROM repositories").all();
-    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, id: "new" }] };
-    expect(() => seedRepositoryPolicies(config, repositories)).toThrow(
+    const config: ParangConfig = { providers: {} };
+    expect(() => reconcileRepositoryPolicies(config, repositories)).toThrow(
       "durably bound to GitHub host git.example.com; configured host is github.com",
     );
     expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
@@ -412,7 +391,6 @@ test("daemon startup reconciles a stale repository policy identity without chang
     };
     const config: ParangConfig = {
       providers: { github: { apiUrl: "https://api.github.com" } },
-      repositories: [configured],
     };
     repositories.upsertRepository({
       ...configured,
@@ -422,10 +400,10 @@ test("daemon startup reconciles a stale repository policy identity without chang
       webhookId: 42,
     });
 
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
 
     expect(repositories.listRepositories()[0]).toMatchObject({
-      reviewConfigId: policyReviewConfigId(configured, config.providers),
+      reviewConfigId: policyReviewConfigId(configured, "github.com"),
       commentOnSelfReview: false,
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
@@ -435,14 +413,14 @@ test("daemon startup reconciles a stale repository policy identity without chang
   }
 });
 
-test("normal policy seed projects current CI and repairs missing digest without relabeling old observations", () => {
+test("a start projects current CI and repairs a missing digest without relabeling old observations", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     const configured = { ...repository, requirePassedCi: true, requiredCiChecks: ["A"], useWebhook: false };
-    const config: ParangConfig = { providers: {}, repositories: [configured] };
+    const config: ParangConfig = { providers: {} };
     const digest = gjcReviewPolicyDigest();
-    seedRepositoryPolicies(config, repositories);
+    seedRepositories(repositories, [configured]);
     const seeded = repositories.getEnabledRepository(configured.id)!;
     if (seeded.reviewConfigId === undefined) throw new Error("seed did not populate review policy identity");
     expect(seeded).toMatchObject({ policyDigest: digest });
@@ -487,7 +465,7 @@ test("normal policy seed projects current CI and repairs missing digest without 
     database.sqlite
       .query("UPDATE repositories SET policy_digest = NULL, enabled = 0, use_webhook = 1 WHERE id = ?")
       .run(configured.id);
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
     expect(repositories.listRepositories()[0]).toMatchObject({
       enabled: false,
       useWebhook: true,
@@ -504,7 +482,7 @@ test("normal policy seed projects current CI and repairs missing digest without 
     database.sqlite.query("UPDATE repositories SET enabled = 1 WHERE id = ?").run(configured.id);
     expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "REQUESTED_AWAITING_CI", ciRunning: false }]);
     database.sqlite.query("UPDATE repositories SET policy_digest = ? WHERE id = ?").run(oldDigest, configured.id);
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
     expect(repositories.getEnabledRepository(configured.id)).toMatchObject({ policyDigest: digest });
     repositories.recordCiSnapshot(configured.id, 7, headSha, "FAILED", undefined, true, undefined, {
       reviewConfigId: seeded.reviewConfigId,
@@ -518,13 +496,12 @@ test("normal policy seed projects current CI and repairs missing digest without 
   }
 });
 
-test("empty policy seed repairs DB-only repositories without changing history or operational settings", () => {
+test("a start repairs repositories without changing history or operational settings", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     const config: ParangConfig = {
       providers: { github: { apiUrl: "https://api.github.com" } },
-      repositories: [],
     };
     const activeSettings = {
       ...repository,
@@ -548,8 +525,8 @@ test("empty policy seed repairs DB-only repositories without changing history or
       requiredCiChecks: ["Legacy"],
       commentOnSelfReview: true,
     };
-    const activeReviewConfigId = policyReviewConfigId(activeSettings, config.providers);
-    const disabledReviewConfigId = policyReviewConfigId(disabledSettings, config.providers);
+    const activeReviewConfigId = policyReviewConfigId(activeSettings, "github.com");
+    const disabledReviewConfigId = policyReviewConfigId(disabledSettings, "github.com");
     const digest = gjcReviewPolicyDigest();
     const oldDigest = "1".repeat(64);
     repositories.upsertRepository({
@@ -595,7 +572,7 @@ test("empty policy seed repairs DB-only repositories without changing history or
       .get(historicalSnapshotId);
     const historicalJobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(historicalJob.id);
 
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
 
     const repairedRepositories = repositories.listRepositories();
     expect(repairedRepositories.find(({ id }) => id === activeSettings.id)).toMatchObject({
@@ -626,7 +603,7 @@ test("empty policy seed repairs DB-only repositories without changing history or
     );
 
     const repositoryRowsBeforeRepeat = database.sqlite.query("SELECT * FROM repositories ORDER BY id").all();
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
     expect(database.sqlite.query("SELECT * FROM repositories ORDER BY id").all()).toEqual(repositoryRowsBeforeRepeat);
     expect(database.sqlite.query("SELECT * FROM ci_snapshots WHERE id = ?").get(historicalSnapshotId)).toEqual(
       historicalSnapshotBefore,
@@ -639,7 +616,7 @@ test("empty policy seed repairs DB-only repositories without changing history or
   }
 });
 
-test("empty policy seed applies DB-only review identity transitions with normal job cancellation", () => {
+test("a start applies review identity transitions with normal job cancellation", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -651,15 +628,10 @@ test("empty policy seed applies DB-only review identity transitions with normal 
       requirePassedCi: true,
       requiredCiChecks: ["Build"],
     };
-    const previousProviders: ParangConfig["providers"] = {
-      github: { apiUrl: "https://api.github.com" },
-    };
-    const config: ParangConfig = {
-      providers: { github: { apiUrl: "https://github.com" } },
-      repositories: [],
-    };
-    const previousReviewConfigId = policyReviewConfigId(settings, previousProviders);
-    const currentReviewConfigId = policyReviewConfigId(settings, config.providers);
+    const config: ParangConfig = { providers: {} };
+    // Stored under an older setting; the start recomputes it from the row.
+    const previousReviewConfigId = policyReviewConfigId({ ...settings, requiredCiChecks: ["Old"] }, "github.com");
+    const currentReviewConfigId = policyReviewConfigId(settings, "github.com");
     expect(currentReviewConfigId).not.toBe(previousReviewConfigId);
     const digest = gjcReviewPolicyDigest();
     repositories.upsertRepository({
@@ -681,7 +653,7 @@ test("empty policy seed applies DB-only review identity transitions with normal 
     });
     if (!previousJob) throw new Error("expected review job under the previous policy identity");
 
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
 
     expect(repositories.listRepositories().find(({ id }) => id === settings.id)).toMatchObject({
       reviewConfigId: currentReviewConfigId,
@@ -703,7 +675,7 @@ test("empty policy seed applies DB-only review identity transitions with normal 
   }
 });
 
-test("DB-only policy reseeding waits for an authenticated PASSED refresh before sealing replacement work", async () => {
+test("a start that rotates the identity waits for an authenticated PASSED refresh before sealing replacement work", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -713,10 +685,10 @@ test("DB-only policy reseeding waits for an authenticated PASSED refresh before 
       externalId: "acme/worker-policy-race",
       requirePassedCi: true,
     };
-    const config: ParangConfig = { providers: {}, repositories: [] };
-    const previousReviewConfigId = policyReviewConfigId(settings, config.providers);
+    const config: ParangConfig = { providers: {} };
+    const previousReviewConfigId = policyReviewConfigId(settings, "github.com");
     const currentSettings = { ...settings, requirePassedCi: false };
-    const currentReviewConfigId = policyReviewConfigId(currentSettings, config.providers);
+    const currentReviewConfigId = policyReviewConfigId(currentSettings, "github.com");
     expect(currentReviewConfigId).not.toBe(previousReviewConfigId);
     const policyDigest = gjcReviewPolicyDigest();
     const requestEpoch = "2026-08-25T00:00:00.000Z";
@@ -754,7 +726,7 @@ test("DB-only policy reseeding waits for an authenticated PASSED refresh before 
     });
 
     expect(repositories.setRequirePassedCi(settings.id, false)).toBe("updated");
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
 
     expect(repositories.getEnabledRepository(settings.id)).toMatchObject({
       requirePassedCi: false,
@@ -1086,7 +1058,6 @@ test.each([
     const controls = createDashboardControls(
       repositories,
       runtime,
-      3,
       { list: () => [], status: () => [], add: () => {}, remove: () => true },
       ingress,
     );
@@ -1988,7 +1959,7 @@ test("composed dashboard execution list uses actual runs and stops through job c
         queue: () => {},
       }),
     };
-    const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
+    const controls = createDashboardControls(repositories, runtime, repositoryLifecycle, ingress);
     const sessions = controls.sessions;
     if (sessions === undefined) throw new Error("dashboard session controls are missing");
 
@@ -2048,7 +2019,6 @@ test("composed dashboard queued cancellation cannot follow work into an executio
           aborts.push(id);
         },
       },
-      3,
       { list: () => [], status: () => [], add: () => {}, remove: () => true },
       {
         targets: durableGitHubTargets(repositories),
@@ -2114,7 +2084,6 @@ test("composed dashboard job cancellation preserves the repository store receive
           aborts.push(jobId);
         },
       },
-      3,
       { list: () => [], status: () => [], add: () => {}, remove: () => true },
       {
         targets: durableGitHubTargets(repositories),
@@ -2166,7 +2135,7 @@ test("dashboard retry without an operator retry adapter leaves failures terminal
         queue: () => {},
       }),
     };
-    const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
+    const controls = createDashboardControls(repositories, runtime, repositoryLifecycle, ingress);
     expect(await controls.retry!(claimed.id)).toBe("terminal");
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id),
@@ -2176,7 +2145,7 @@ test("dashboard retry without an operator retry adapter leaves failures terminal
   }
 });
 
-test("daemon runs at most three reviews concurrently and starts queued work as a worker frees", async () => {
+test("with no saved target the daemon runs at most three reviews concurrently and starts queued work as a worker frees", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -2204,7 +2173,6 @@ test("daemon runs at most three reviews concurrently and starts queued work as a
         await new Promise<void>((resolve) => releases.set(job.pullRequestNumber, resolve));
         return { verdict: "APPROVED", detail: {} };
       },
-      maxConcurrentReviews: 3,
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
     });
@@ -2737,7 +2705,6 @@ test("PR webhook CI policy rotation at the storage boundary does not abort a fre
 
     await dispatchDaemonWebhook(
       repositories,
-      { providers: {}, repositories: [captured] },
       {
         isReviewRequested: async () => true,
         refreshCi: async () => ({
@@ -2960,7 +2927,6 @@ test("edited webhook with an obsolete same-config digest records evidence withou
 
     await dispatchDaemonWebhook(
       repositories,
-      { providers: {}, repositories: [captured] },
       {
         isReviewRequested: async () => {
           if (++requestReads === 2) changePolicy();
@@ -3096,18 +3062,8 @@ test("edited webhook preserves missing source policy fields and cannot cancel cu
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
 
-    await dispatchDaemonWebhook(
-      repositories,
-      { providers: {}, repositories: [captured] },
-      runtime,
-      webhook("missing-source-policy"),
-    );
-    await dispatchDaemonWebhook(
-      repositories,
-      { providers: {}, repositories: [captured] },
-      runtime,
-      webhook("missing-config-old-digest"),
-    );
+    await dispatchDaemonWebhook(repositories, runtime, webhook("missing-source-policy"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("missing-config-old-digest"));
 
     expect(refreshCount).toBe(2);
     expect(aborts).toEqual([]);
@@ -3143,7 +3099,6 @@ test("webhook events are ignored for the default polling-only repository", async
     let refreshes = 0;
     await dispatchDaemonWebhook(
       repositories,
-      { providers: {}, repositories: [repository] },
       {
         refreshCi: async () => {
           refreshes += 1;
@@ -3172,10 +3127,6 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const refreshCalls: unknown[] = [];
-    const config: ParangConfig = {
-      providers: {},
-      repositories: [{ ...repository, reviewConfigId: "d".repeat(64), useWebhook: true }],
-    };
     const runtime = {
       refreshCi: async (...args: unknown[]) => {
         refreshCalls.push(args);
@@ -3205,8 +3156,8 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
       },
     };
 
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook, dispatchPassedReview(repositories));
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook, dispatchPassedReview(repositories));
+    await dispatchDaemonWebhook(repositories, runtime, webhook, dispatchPassedReview(repositories));
+    await dispatchDaemonWebhook(repositories, runtime, webhook, dispatchPassedReview(repositories));
 
     expect(refreshCalls).toHaveLength(1);
     expect(refreshCalls[0]).toMatchObject([
@@ -3265,7 +3216,6 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
     let refreshes = 0;
     await dispatchDaemonWebhook(
       repositories,
-      { providers: {}, repositories: [configured] },
       {
         isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-25T00:00:00.000Z" }),
         refreshCi: async () => {
@@ -3360,18 +3310,8 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     expect(githubWebhookReviewIntent(webhook("edited-changed"), durableGitHubTargets(repositories))).toBeUndefined();
-    await dispatchDaemonWebhook(
-      repositories,
-      { providers: {}, repositories: [configured] },
-      runtime,
-      webhook("edited-changed"),
-    );
-    await dispatchDaemonWebhook(
-      repositories,
-      { providers: {}, repositories: [configured] },
-      runtime,
-      webhook("edited-duplicate"),
-    );
+    await dispatchDaemonWebhook(repositories, runtime, webhook("edited-changed"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("edited-duplicate"));
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
       count: 1,
     });
@@ -3454,7 +3394,6 @@ test("edited lifecycle rejects assignment removal observed after the initial che
     };
     await dispatchDaemonWebhook(
       repositories,
-      { providers: {}, repositories: [configured] },
       {
         isReviewRequested: async () => {
           assignmentChecks += 1;
@@ -3512,7 +3451,6 @@ test("edited lifecycle does not queue an automatic draft when the authoritative 
     expect(githubWebhookReviewIntent(webhook, durableGitHubTargets(repositories))).toBeUndefined();
     await dispatchDaemonWebhook(
       repositories,
-      { providers: {}, repositories: [configured] },
       {
         isReviewRequested: async () => true,
         refreshCi: async () => undefined,
@@ -3557,18 +3495,8 @@ test("edited lifecycle remains ignored and idempotent when assignment is absent"
     expect(
       githubWebhookReviewIntent(webhook("edited-no-assignment"), durableGitHubTargets(repositories)),
     ).toBeUndefined();
-    await dispatchDaemonWebhook(
-      repositories,
-      { providers: {}, repositories: [configured] },
-      runtime,
-      webhook("edited-no-assignment"),
-    );
-    await dispatchDaemonWebhook(
-      repositories,
-      { providers: {}, repositories: [configured] },
-      runtime,
-      webhook("edited-no-assignment"),
-    );
+    await dispatchDaemonWebhook(repositories, runtime, webhook("edited-no-assignment"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("edited-no-assignment"));
     expect(refreshes).toBe(0);
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
       count: 0,
@@ -3584,7 +3512,6 @@ test("review-requested webhook persists a fallback card before CI evidence exist
     repositories.upsertRepository({ ...repository, useWebhook: true });
     await dispatchDaemonWebhook(
       repositories,
-      { providers: {}, repositories: [{ ...repository, useWebhook: true }] },
       {
         githubLogin: "reviewer",
         refreshCi: async () => undefined,
@@ -3633,7 +3560,6 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
     repositories.clearReviewRequest(repository.id, 7, "request consumed", headSha);
     await dispatchDaemonWebhook(
       repositories,
-      { providers: {}, repositories: [{ ...repository, useWebhook: true }] },
       {
         githubLogin: "reviewer",
         isReviewRequested: async () => false,
@@ -3988,7 +3914,6 @@ test("stale pull request webhooks preserve the current head's pending CI observa
 
     await dispatchDaemonWebhook(
       repositories,
-      { providers: {}, repositories: [{ ...repository, useWebhook: true }] },
       {
         refreshCi: async () => undefined,
         executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
@@ -4008,13 +3933,8 @@ test("stale pull request webhooks preserve the current head's pending CI observa
   }
 });
 test("pull-request webhook identifies an opted-in repository by GitHub full_name", () => {
-  const config: ParangConfig = {
-    providers: {},
-    repositories: [{ ...repository, externalId: "acme/widget", useWebhook: true }],
-  };
-
   expect(
-    interpretGitHubPullRequestEvent(config.repositories, {
+    interpretGitHubPullRequestEvent([{ ...repository, externalId: "acme/widget", useWebhook: true }], {
       deliveryId: "delivery-full-name",
       event: "pull_request",
       payload: {
@@ -4030,7 +3950,6 @@ test("webhook dispatch honors production repository add and removal lifecycle", 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const calls: string[] = [];
-    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const runtime = {
       refreshCi: async () => {
         calls.push("refresh");
@@ -4056,14 +3975,14 @@ test("webhook dispatch honors production repository add and removal lifecycle", 
         pull_request: { number: 7, head: { sha: headSha } },
       },
     });
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("added"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("added"));
     expect(
       database.sqlite
         .query<{ status: string }, [string]>("SELECT status FROM ci_snapshots WHERE repository_id = ?")
         .get(repository.id),
     ).toEqual({ status: "PASSED" });
     expect(repositories.removeRepository(repository.id)).toBeTrue();
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("removed"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("removed"));
 
     expect(calls).toEqual(["refresh"]);
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -4078,7 +3997,6 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     let attempts = 0;
-    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const runtime = {
       refreshCi: async () => {
         attempts += 1;
@@ -4101,10 +4019,8 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
       },
     };
 
-    await expect(dispatchDaemonWebhook(repositories, config, runtime, webhook)).rejects.toThrow(
-      "transient review failure",
-    );
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
+    await expect(dispatchDaemonWebhook(repositories, runtime, webhook)).rejects.toThrow("transient review failure");
+    await dispatchDaemonWebhook(repositories, runtime, webhook);
 
     expect(attempts).toBe(2);
   } finally {
@@ -4126,7 +4042,6 @@ test("PENDING webhook observation schedules no review until a PASSED observation
       requestEpoch: "2026-08-25T00:00:00.000Z",
     });
     const statuses: Array<"PENDING" | "PASSED"> = ["PENDING", "PASSED"];
-    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const runtime = {
       refreshCi: async () => ({
         repositoryId: repository.id,
@@ -4150,15 +4065,9 @@ test("PENDING webhook observation schedules no review until a PASSED observation
       },
     });
 
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("delivery-pending"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("delivery-pending"));
     expect(repositories.claimNextReviewJob()).toBeNull();
-    await dispatchDaemonWebhook(
-      repositories,
-      config,
-      runtime,
-      webhook("delivery-passed"),
-      dispatchPassedReview(repositories),
-    );
+    await dispatchDaemonWebhook(repositories, runtime, webhook("delivery-passed"), dispatchPassedReview(repositories));
     expect(repositories.claimNextReviewJob()).toMatchObject({
       repositoryId: repository.id,
       pullRequestNumber: 7,
@@ -4632,7 +4541,6 @@ test("#73: a re-request on a moved head supersedes old-head work that survived a
     const configured = { ...repository, externalId: "acme/widget", useWebhook: true, requirePassedCi: true };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
-    const config: ParangConfig = { providers: {}, repositories: [configured] };
     const oldHead = "1".repeat(40);
     const newHead = "2".repeat(40);
     const live = { headSha: oldHead, requested: true, newHeadCi: "PENDING" as "PENDING" | "FAILED" | "PASSED" };
@@ -4658,7 +4566,6 @@ test("#73: a re-request on a moved head supersedes old-head work that survived a
     const deliver = (action: string, observedHeadSha: string) =>
       dispatchDaemonWebhook(
         repositories,
-        config,
         runtime,
         {
           deliveryId: `moved-head-${++delivery}`,
@@ -5115,7 +5022,7 @@ test("discovery keeps every requested pull request beyond the 25th open", async 
     const viewed: number[] = [];
     const json = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
     const control = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "user-token" },
       runner: async ({ args }: { readonly args: readonly string[] }) => {
@@ -5194,7 +5101,7 @@ test("production refresh persists a closed exact head without querying checks", 
     repositories.upsertRepository(repository);
     let checkQueries = 0;
     const runtime = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "user-token",
@@ -5248,7 +5155,6 @@ test("a fresh daemon instance does not resurrect a repository removed from SQLit
     let refreshes = 0;
     await dispatchDaemonWebhook(
       freshDaemon,
-      { providers: {}, repositories: [repository] },
       {
         refreshCi: async () => {
           refreshes += 1;
@@ -5554,11 +5460,10 @@ test("lifecycle does not bypass normalized ingress for pull-request review reque
       },
     });
     complete();
-    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
-    await dispatchDaemonWebhook(repositories, config, runtime, review("approved", "submitted", "approved"));
-    await dispatchDaemonWebhook(repositories, config, runtime, review("approved", "submitted", "approved"));
+    await dispatchDaemonWebhook(repositories, runtime, review("approved", "submitted", "approved"));
+    await dispatchDaemonWebhook(repositories, runtime, review("approved", "submitted", "approved"));
     expect(repositories.claimNextReviewJob()).toBeNull();
-    await dispatchDaemonWebhook(repositories, config, runtime, review("dismissed", "dismissed", "dismissed"));
+    await dispatchDaemonWebhook(repositories, runtime, review("dismissed", "dismissed", "dismissed"));
     expect(repositories.claimNextReviewJob()).toBeNull();
     for (const event of [
       review("stale", "submitted", "approved", "c".repeat(40)),
@@ -5566,7 +5471,7 @@ test("lifecycle does not bypass normalized ingress for pull-request review reque
       review("irrelevant-state", "submitted", "commented"),
       { deliveryId: "malformed", event: "pull_request_review", payload: { action: "submitted" } },
     ])
-      await dispatchDaemonWebhook(repositories, config, runtime, event);
+      await dispatchDaemonWebhook(repositories, runtime, event);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -5606,15 +5511,14 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
         pull_request: { number: 7, head: { sha: headSha } },
       },
     };
-    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
-    const dispatch = dispatchDaemonWebhook(repositories, config, runtime, webhook);
+    const dispatch = dispatchDaemonWebhook(repositories, runtime, webhook);
     await refreshStarted;
     await Bun.sleep(20);
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
+    await dispatchDaemonWebhook(repositories, runtime, webhook);
     expect(refreshes).toBe(1);
     releaseRefresh();
     await dispatch;
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
+    await dispatchDaemonWebhook(repositories, runtime, webhook);
     expect(refreshes).toBe(1);
 
     const heartbeat = repositories.heartbeatWebhookDeliveryClaim.bind(repositories);
@@ -5626,7 +5530,6 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
     await expect(
       dispatchDaemonWebhook(
         repositories,
-        config,
         {
           ...runtime,
           refreshCi: async () => {
@@ -5638,7 +5541,7 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
       ),
     ).rejects.toThrow("claim is no longer current");
     repositories.heartbeatWebhookDeliveryClaim = heartbeat;
-    await dispatchDaemonWebhook(repositories, config, runtime, lost);
+    await dispatchDaemonWebhook(repositories, runtime, lost);
     expect(refreshes).toBe(2);
   } finally {
     database.close();

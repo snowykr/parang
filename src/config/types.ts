@@ -30,20 +30,13 @@ export interface RepositoryConfig {
 
   /** Stable identifier for the complete review policy/configuration generation. */
   readonly reviewConfigId?: string;
-  /** Current controller policy identity, computed by the application (not TOML). */
+  /** Current controller policy identity, computed by the application. */
   readonly policyDigest?: string;
 }
 
 /** CI admission is fail-closed for legacy durable records and omitted policy. */
 export function requiresPassedCi(repository: Readonly<{ requirePassedCi?: boolean }>): boolean {
   return repository.requirePassedCi !== false;
-}
-
-export interface NotificationConfig {
-  readonly discordWebhookUrl?: string;
-  readonly slackWebhookUrl?: string;
-  readonly telegramBotToken?: string;
-  readonly telegramChatId?: string;
 }
 
 export interface GjcConfig {
@@ -59,11 +52,9 @@ export interface ChatIngressConfig {
 
 export interface ParangConfig {
   readonly providers: Readonly<Partial<Record<ConfigProvider, ProviderConfig>>>;
-  readonly repositories: readonly RepositoryConfig[];
-  /** Worker concurrency fallback; defaults to three. Zero pauses new starts. A saved dashboard target takes precedence. */
-  readonly maxConcurrentReviews?: number;
-  readonly notifications?: NotificationConfig;
   /** Exactly one resolved global controller profile. */
   readonly gjc?: GjcConfig;
   readonly ingress?: ChatIngressConfig;
+  /** Keys in the file that are ignored because the database owns them; logged once at daemon start. */
+  readonly warnings?: readonly string[];
 }

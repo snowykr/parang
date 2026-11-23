@@ -3,7 +3,7 @@ import { appendFileSync, cpSync, mkdtempSync, rmSync, symlinkSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { seedRepositoryPolicies } from "../src/cli/main.js";
+import { reconcileRepositoryPolicies } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import type { ParangConfig } from "../src/config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
@@ -15,6 +15,7 @@ import {
 } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { seedRepositories } from "./fixtures/repositories.js";
 
 const repository = {
   id: "widget",
@@ -41,14 +42,14 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
         commentOnSelfReview: true,
         ciSource: "rest_check_runs",
       },
-      providers: {},
+      githubHost: "github.com",
       reviewPolicy: {
         policyBinding: binding,
         policyBindingDigest: gjcReviewPolicyDigest(),
       },
     } as unknown as JsonValue),
   );
-  expect(policyReviewConfigId(repository)).toBe(expected);
+  expect(policyReviewConfigId(repository, "github.com")).toBe(expected);
 });
 
 test("a deploy that only changes host source keeps queued and running reviews; a prompt change still cancels them", () => {
@@ -56,12 +57,12 @@ test("a deploy that only changes host source keeps queued and running reviews; a
   const scratch = mkdtempSync(join(tmpdir(), "parang-policy-identity-"));
   const copy = join(scratch, "build");
   const databasePath = join(scratch, "parang.sqlite");
-  const config: ParangConfig = { providers: {}, repositories: [repository] };
+  const config: ParangConfig = { providers: {} };
   try {
     const database = new ParangDatabase(databasePath);
     try {
       const repositories = new Repositories(database);
-      seedRepositoryPolicies(config, repositories);
+      seedRepositories(repositories, [repository]);
       const seeded = repositories.getEnabledRepository(repository.id)!;
       const description = createDescriptionObservationV1({ title: "Deploy", body: "Keep the queue" });
       const enqueue = (pullRequestNumber: number, headSha: string) => {
@@ -88,11 +89,11 @@ test("a deploy that only changes host source keeps queued and running reviews; a
     symlinkSync(join(root, "node_modules"), join(copy, "node_modules"), "dir");
     writeFileSync(
       join(copy, "restart.ts"),
-      `import { seedRepositoryPolicies } from "./src/cli/daemon/run.ts";
+      `import { reconcileRepositoryPolicies } from "./src/cli/daemon/run.ts";
 import { ParangDatabase } from "./src/storage/database.ts";
 import { Repositories } from "./src/storage/repositories.ts";
 const database = new ParangDatabase(process.argv[2]);
-seedRepositoryPolicies(JSON.parse(process.argv[3]), new Repositories(database));
+reconcileRepositoryPolicies(JSON.parse(process.argv[3]), new Repositories(database));
 console.log(JSON.stringify(database.sqlite.query("SELECT pull_request_number, state, completion_code FROM review_jobs ORDER BY pull_request_number").all()));
 database.close();
 `,
@@ -126,18 +127,15 @@ database.close();
   }
 }, 180_000);
 
-test("repository seeding keeps review identity stable across model preset changes", () => {
+test("a start keeps review identity stable across model preset changes", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const config = (preset: string): ParangConfig => ({
-      providers: {},
-      repositories: [repository],
-      gjc: { preset },
-    });
-    seedRepositoryPolicies(config("review-luna"), repositories);
+    const config = (preset: string): ParangConfig => ({ providers: {}, gjc: { preset } });
+    seedRepositories(repositories, [repository]);
+    reconcileRepositoryPolicies(config("review-luna"), repositories);
     const initialReviewConfigId = repositories.listRepositories()[0]?.reviewConfigId;
-    seedRepositoryPolicies(config("alternate"), repositories);
+    reconcileRepositoryPolicies(config("alternate"), repositories);
     expect(initialReviewConfigId).toBeDefined();
     expect(repositories.listRepositories()[0]?.reviewConfigId).toBe(initialReviewConfigId);
   } finally {
@@ -146,15 +144,25 @@ test("repository seeding keeps review identity stable across model preset change
 });
 
 test("policy identity rotates when passed-CI admission changes", () => {
-  expect(policyReviewConfigId(repository)).not.toBe(policyReviewConfigId({ ...repository, requirePassedCi: false }));
-  expect(policyReviewConfigId(repository)).not.toBe(
-    policyReviewConfigId({ ...repository, requiredCiChecks: ["required"] }),
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId({ ...repository, requirePassedCi: false }, "github.com"),
   );
-  expect(policyReviewConfigId(repository)).not.toBe(
-    policyReviewConfigId({ ...repository, commentOnSelfReview: false }),
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId({ ...repository, requiredCiChecks: ["required"] }, "github.com"),
   );
-  expect(policyReviewConfigId(repository)).not.toBe(
-    policyReviewConfigId({ ...repository, ciSource: "graphql_status_check_rollup" }),
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId({ ...repository, commentOnSelfReview: false }, "github.com"),
   );
-  expect(policyReviewConfigId(repository)).toBe(policyReviewConfigId({ ...repository, useWebhook: true }));
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId({ ...repository, ciSource: "graphql_status_check_rollup" }, "github.com"),
+  );
+  expect(policyReviewConfigId(repository, "github.com")).toBe(
+    policyReviewConfigId({ ...repository, useWebhook: true }, "github.com"),
+  );
+});
+
+test("policy identity binds the normalised GitHub host, not the apiUrl text", () => {
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
+    policyReviewConfigId(repository, "github.enterprise.example"),
+  );
 });

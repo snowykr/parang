@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
+import { reconcileRepositoryPolicies } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { githubRepositoryId } from "../src/config/load.js";
@@ -39,7 +39,7 @@ function makeGateway(
 function apiFor(
   repositories: Repositories,
   gateway: GhGateway = makeGateway(),
-  config: ParangConfig = { providers: {}, repositories: [] },
+  config: ParangConfig = { providers: {} },
 ) {
   return createProductionRepositoryCliApi({
     config,
@@ -158,7 +158,7 @@ test("policy updates preserve webhook metadata and rotate the durable review ide
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const initialIdentity = policyReviewConfigId({ ...baseRepository, useWebhook: true });
+    const initialIdentity = policyReviewConfigId({ ...baseRepository, useWebhook: true }, "github.com");
     repositories.upsertRepository({
       ...baseRepository,
       useWebhook: true,
@@ -199,7 +199,7 @@ test("policy updates preserve webhook metadata and rotate the durable review ide
           ciSource: "graphql_status_check_rollup",
           requiredCiChecks: ["Required CI"],
         },
-        {},
+        "github.com",
       ),
     );
     expect(stored.reviewConfigId).not.toBe(initialIdentity);
@@ -212,7 +212,10 @@ test("webhook enable failures are persisted and reported as pending", async () =
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...baseRepository, reviewConfigId: policyReviewConfigId(baseRepository) });
+    repositories.upsertRepository({
+      ...baseRepository,
+      reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
+    });
     const gateway = makeGateway(undefined, async () => {
       throw new Error("temporary GitHub failure");
     });
@@ -234,7 +237,10 @@ test("policy updates reject unknown and malformed fields without changing durabl
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...baseRepository, reviewConfigId: policyReviewConfigId(baseRepository) });
+    repositories.upsertRepository({
+      ...baseRepository,
+      reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
+    });
     const api = apiFor(repositories);
 
     await expect(api.update!("widget", { unknownPolicy: true } as never)).rejects.toMatchObject({
@@ -252,11 +258,11 @@ test("policy updates reject unknown and malformed fields without changing durabl
   }
 });
 
-test("seeding preserves durable repository mutations and rejects provider host rebinding", () => {
+test("a start keeps durable repository settings and rejects provider host rebinding", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const config: ParangConfig = { providers: {}, repositories: [baseRepository] };
+    const config: ParangConfig = { providers: {} };
     const mutated = {
       ...baseRepository,
       enabled: true,
@@ -268,7 +274,7 @@ test("seeding preserves durable repository mutations and rejects provider host r
     };
     repositories.upsertRepository({ ...mutated, githubHost: "github.com", reviewConfigId: "stale" });
 
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
     const first = repositories.listRepositories()[0]!;
     expect(first).toMatchObject({
       useWebhook: true,
@@ -277,13 +283,13 @@ test("seeding preserves durable repository mutations and rejects provider host r
       commentOnSelfReview: false,
       ciSource: "graphql_status_check_rollup",
     });
-    expect(first.reviewConfigId).toBe(policyReviewConfigId(first, config.providers));
+    expect(first.reviewConfigId).toBe(policyReviewConfigId(first, "github.com"));
 
     const providerConfig: ParangConfig = {
       ...config,
       providers: { github: { apiUrl: "https://github.enterprise.example" } },
     };
-    expect(() => seedRepositoryPolicies(providerConfig, repositories)).toThrow(
+    expect(() => reconcileRepositoryPolicies(providerConfig, repositories)).toThrow(
       /durably bound to GitHub host github\.com/,
     );
     expect(repositories.listRepositories()[0]).toMatchObject({
@@ -295,22 +301,21 @@ test("seeding preserves durable repository mutations and rejects provider host r
   }
 });
 
-test("seeding binds an unbound durable-only repository to the configured host", () => {
+test("a start binds an unbound durable-only repository to the configured host", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(baseRepository);
     const config: ParangConfig = {
       providers: { github: { apiUrl: "https://github.enterprise.example" } },
-      repositories: [],
     };
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
     expect(repositories.listRepositories()).toMatchObject([
       {
         id: baseRepository.id,
         enabled: true,
         githubHost: "github.enterprise.example",
-        reviewConfigId: policyReviewConfigId(baseRepository, config.providers),
+        reviewConfigId: policyReviewConfigId(baseRepository, "github.enterprise.example"),
       },
     ]);
   } finally {
@@ -318,31 +323,7 @@ test("seeding binds an unbound durable-only repository to the configured host", 
   }
 });
 
-test("seeding does not overwrite durable enabled state when the TOML bootstrap default changes", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const initiallyEnabled: ParangConfig = { providers: {}, repositories: [baseRepository] };
-    repositories.upsertRepository({
-      ...baseRepository,
-      githubHost: "github.com",
-      reviewConfigId: policyReviewConfigId(baseRepository),
-    });
-
-    seedRepositoryPolicies(
-      { ...initiallyEnabled, repositories: [{ ...baseRepository, enabled: false }] },
-      repositories,
-    );
-
-    const persisted = repositories.listRepositories()[0]!;
-    expect(persisted.enabled).toBe(true);
-    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted));
-  } finally {
-    database.close();
-  }
-});
-
-test("seeding revokes stale work without replaying sealed authority and permits fresh authenticated admission", async () => {
+test("a start revokes stale work without replaying sealed authority and permits fresh authenticated admission", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -374,10 +355,9 @@ test("seeding revokes stale work without replaying sealed authority and permits 
     if (staleJob === null) throw new Error("expected a queued CLI-only repository review");
     const changedConfig: ParangConfig = {
       providers: {},
-      repositories: [],
     };
 
-    seedRepositoryPolicies(changedConfig, repositories);
+    reconcileRepositoryPolicies(changedConfig, repositories);
 
     const persisted = repositories.listRepositories()[0]!;
     expect(persisted).toMatchObject({
@@ -387,7 +367,7 @@ test("seeding revokes stale work without replaying sealed authority and permits 
       commentOnSelfReview: false,
       useWebhook: true,
     });
-    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted, changedConfig.providers));
+    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted, "github.com"));
     expect(persisted.reviewConfigId).not.toBe("stale-cli-generation");
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(staleJob.id)
@@ -415,7 +395,10 @@ test("disabling through policy update uses repository removal semantics", async 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...baseRepository, reviewConfigId: policyReviewConfigId(baseRepository) });
+    repositories.upsertRepository({
+      ...baseRepository,
+      reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
+    });
     const api = apiFor(repositories);
 
     const result = await api.update!("widget", { enabled: false });
@@ -434,7 +417,7 @@ test("disabling is durable before webhook cleanup waits on GitHub", async () => 
     repositories.upsertRepository({
       ...baseRepository,
       useWebhook: true,
-      reviewConfigId: policyReviewConfigId({ ...baseRepository, useWebhook: true }),
+      reviewConfigId: policyReviewConfigId({ ...baseRepository, useWebhook: true }, "github.com"),
       webhookUrl: "https://parang.example/webhook",
       webhookId: 72,
       webhookState: "enabled",
@@ -470,7 +453,7 @@ test("queued disable wins over an in-flight webhook provision without restoring 
     const repositories = new Repositories(database);
     repositories.upsertRepository({
       ...baseRepository,
-      reviewConfigId: policyReviewConfigId(baseRepository),
+      reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
     });
     let beginProvision!: () => void;
     const provisionStarted = new Promise<void>((resolve) => {
@@ -713,7 +696,7 @@ test("policy A B A cancels queued jobs without replay and fresh authenticated re
   try {
     const repositories = new Repositories(database);
     const initial = { ...baseRepository, requirePassedCi: false, commentOnSelfReview: true };
-    const identityA = policyReviewConfigId(initial);
+    const identityA = policyReviewConfigId(initial, "github.com");
     repositories.upsertRepository({ ...initial, reviewConfigId: identityA, githubHost: "github.com" });
     const api = apiFor(repositories, reviewGateway());
     expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
@@ -732,7 +715,7 @@ test("policy A B A cancels queued jobs without replay and fresh authenticated re
     await api.update!(baseRepository.id, { commentOnSelfReview: true });
     const stored = repositories.listRepositories()[0]!;
     expect(stored.reviewConfigId).toBe(identityA);
-    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored));
+    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored, "github.com"));
     expect(jobs().every((job) => job.state === "CANCELLED")).toBe(true);
     expect(repositories.claimNextReviewJob()).toBeNull();
     // Explicit manual authority uses a millisecond request epoch; make this request materially newer.
@@ -753,7 +736,7 @@ for (const transition of ["disable", "enable", "ci"] as const) {
       const initial = { ...baseRepository, enabled, requirePassedCi: false, useWebhook: enabled };
       repositories.upsertRepository({
         ...initial,
-        reviewConfigId: policyReviewConfigId(initial),
+        reviewConfigId: policyReviewConfigId(initial, "github.com"),
         policyDigest: "e".repeat(64),
         githubHost: "github.example.com",
         webhookId: 72,
@@ -769,7 +752,7 @@ for (const transition of ["disable", "enable", "ci"] as const) {
             "a".repeat(40),
             {
               baseSha: "b".repeat(40),
-              reviewConfigId: policyReviewConfigId(initial),
+              reviewConfigId: policyReviewConfigId(initial, "github.com"),
             },
             snapshot,
             true,

@@ -125,14 +125,11 @@ The user-prefix installer copies the complete runtime sources/assets and install
 
 ### 2. Create the service configuration
 
-This example is for a **new instance**. If you already have a configuration file, update the relevant settings rather than overwriting it. Leave `repositories` empty: you will add your first repository through the dashboard.
+This example is for a **new instance**. If you already have a configuration file, update the relevant settings rather than overwriting it. You will add your first repository through the dashboard.
 
 ```bash
 install -d -m 700 "$HOME/.config/parang" "$HOME/.local/share/parang"
 cat > "$HOME/.config/parang/config.toml" <<'TOML'
-maxConcurrentReviews = 3
-repositories = []
-
 [providers.github]
 apiUrl = "https://api.github.com"
 TOML
@@ -140,9 +137,9 @@ TOML
 parang config validate "$HOME/.config/parang/config.toml"
 ```
 
-This setup needs no chat or webhook secrets. Repositories added through the dashboard use polling by default. See the [example configuration](config/parang.example.toml) for advanced settings and file-based repository bootstrap. Add its Slack or Discord sections only when you intend to use those integrations.
+This setup needs no chat or webhook secrets. Repositories added through the dashboard use polling by default. See the [example configuration](config/parang.example.toml) for advanced settings. Add its Slack or Discord sections only when you intend to use those integrations.
 
-Dashboard repository settings are stored durably in the database; you do not need to copy them into TOML. File-based repository entries supply initial registration defaults, but durable management state takes precedence after registration.
+Repositories, their settings and review concurrency are saved in the database and managed only through the dashboard or `parang repo ...`; `config.toml` holds process wiring (`providers.github.apiUrl`, `gjc.preset`, chat ingress allowlists). `[[repositories]]` or `maxConcurrentReviews` left in an older file are ignored with a warning. Notification targets go in `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with `PARANG_TELEGRAM_CHAT_ID`), not in a `[notifications]` table.
 
 ### 3. Set up credentials and the environment
 
@@ -216,13 +213,13 @@ The address above is local to the Parang host. For remote access, use an authent
 
 No CLI review command is needed for this workflow. Eligible GitHub review requests are also picked up automatically, but only for repositories in the list with **Automatic reviews** on.
 
-**Repository list:** each listed repository has an **Automatic reviews** switch and a **Remove** button. Switching automatic reviews off keeps the repository and its other settings in the list, stops new automatic reviews and turns its webhook off; switching them back on does not turn the webhook back on (use `repo update <id> --use-webhook true`). **Remove** takes it out of the list. Neither cancels reviews that are already queued or running (use the review's Stop for that; closing the pull request still ends them), and manual reviews keep working. Adding a removed repository again through **Add repository** or `repo add` lists the same repository again with its id, settings and history.
+**Repository list:** each listed repository has an **Automatic reviews** switch, **Require passed CI**, **Webhook**, **Self-review COMMENT**, **CI source** and **Required checks** (one name per line) controls, and a **Remove** button. Changing Require passed CI, self-review COMMENT, CI source or required checks stops reviews queued or running under the previous settings, as `repo update` does. Switching automatic reviews off keeps the repository and its other settings in the list, stops new automatic reviews and turns its webhook off; switching them back on does not turn the webhook back on (use the **Webhook** control or `repo update <id> --use-webhook true`). **Remove** takes it out of the list. Neither cancels reviews that are already queued or running (use the review's Stop for that; closing the pull request still ends them), and manual reviews keep working. Adding a removed repository again through **Add repository** or `repo add` lists the same repository again with its id, settings and history.
 
 **Stop safety:** both tabs stop only the displayed running attempt. Overview cancels a queued request only while its queue identity is unchanged; if it starts or retries before confirmation, the request is rejected rather than stopping newer work. Refresh and confirm the current card after a conflict.
 
 **Pause new reviews:** set the concurrency target to **0** in Overview. Eligible PRs stay queued, including manual requests and Retry; already-claimed reviews finish normally. Set it back to **1–32** to resume through the worker's regular polling, without restarting. Discovery, CI observation, webhooks, and the dashboard stay active.
 
-The saved dashboard target survives restarts and overrides `maxConcurrentReviews` in the config file (default **3**). A config value of **0** pauses startup only when no dashboard target is saved; it does not overwrite that saved target. Editing the file is not a live concurrency update—use the dashboard for a running worker.
+The saved dashboard target survives restarts; with none saved, the worker runs up to **3** reviews at once. The config file has no concurrency setting.
 
 > **This starts real work:** adding a repository with automatic reviews on may allow the running worker to pick up existing eligible requests. **Queue review** is a real manual request, not a preview, and dashboard manual admission can bypass CI and draft admission gates. Head and policy validation, along with operator Stops, remain in force.
 
@@ -269,7 +266,7 @@ Use the `cancellation` identity returned by `review show`: running work requires
 
 Review reads query durable jobs, including completed work, rather than the dashboard's bounded active-card feed. `review list --limit 200 --offset 0` pages newest requests first (maximum limit 500); filters apply before pagination. `review show <job-id>` is independent of page boundaries. For a literal id beginning with a dash, put options first and use `--`, for example `parang repo show --json -- -widget`.
 
-Repository policy edits are durable in SQLite. TOML seeds missing repositories; restarting does not overwrite saved policy edits. Ordinary remote control commands do not open or seed SQLite. The explicit offline recovery commands `repo bind-host`, `repo recovery-list`, and `repo attest-publication` instead open the configured local database without seeding repository policy; follow the operator recovery procedure before using them. **Every remote CLI connection requires authenticated HTTPS, including loopback**: a different local UID can occupy an unprivileged HTTP port while the daemon is stopped and capture a bearer token. Plaintext HTTP is rejected before transmitting credentials. Direct TLS transport ignores inherited proxies, verifies the certificate chain and hostname, and has no insecure bypass. `--endpoint <URL>` overrides `PARANG_CONTROL_URL`. Dashboard Basic credentials and trusted-tailnet mode do not authenticate `/control/v1`.
+Repository policy edits are durable in SQLite, and restarting never changes them. Ordinary remote control commands do not open SQLite. The explicit offline recovery commands `repo bind-host`, `repo recovery-list`, and `repo attest-publication` instead open the configured local database; follow the operator recovery procedure before using them. **Every remote CLI connection requires authenticated HTTPS, including loopback**: a different local UID can occupy an unprivileged HTTP port while the daemon is stopped and capture a bearer token. Plaintext HTTP is rejected before transmitting credentials. Direct TLS transport ignores inherited proxies, verifies the certificate chain and hostname, and has no insecure bypass. `--endpoint <URL>` overrides `PARANG_CONTROL_URL`. Dashboard Basic credentials and trusted-tailnet mode do not authenticate `/control/v1`.
 
 Offline recovery requires `PARANG_DATABASE_PATH`; `PARANG_CONFIG_PATH` selects the configuration file and defaults to `/etc/parang/config.toml`. Opening the database can create or migrate its schema. Host binding and publisher attestation write audited durable evidence; use them only under the documented operator procedure.
 

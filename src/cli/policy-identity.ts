@@ -18,16 +18,12 @@ export interface PolicyRepositoryIdentityV1 {
   readonly commentOnSelfReview?: boolean;
 }
 
-export interface PolicyProviderIdentityV1 {
-  readonly github?: Readonly<{ readonly apiUrl?: string }>;
-}
-
-/** Computes the durable identity from repository configuration and the single-turn review policy. */
-export function policyReviewConfigId(
-  repository: PolicyRepositoryIdentityV1,
-  providers: PolicyProviderIdentityV1 = {},
-): string {
-  const providerConfig = providers.github === undefined ? {} : { github: providers.github };
+/**
+ * Computes the durable identity from repository settings, the normalised GitHub
+ * host (`github.com` for api.github.com, however the file spells it) and the
+ * single-turn review policy.
+ */
+export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, githubHost: string): string {
   const policyBinding = gjcReviewPolicyBinding();
   return sha256Hex(
     canonicalizeJson({
@@ -39,15 +35,13 @@ export function policyReviewConfigId(
         name: repository.name,
         defaultBranch: repository.defaultBranch,
         // Constant so that toggling automatic reviews never rotates the identity.
-        // Identities of enabled rows stay as they were; a row that was disabled
-        // before this was constant gets a new identity once, at its first seed.
         enabled: true,
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],
         commentOnSelfReview: repository.commentOnSelfReview !== false,
         ciSource: repository.ciSource ?? "rest_check_runs",
       },
-      providers: providerConfig,
+      githubHost,
       reviewPolicy: {
         policyBinding,
         policyBindingDigest: gjcReviewPolicyDigest(),

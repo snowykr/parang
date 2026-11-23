@@ -1,4 +1,4 @@
-import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
+import { type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { sha256Hex } from "../../contracts/canonical.js";
 import type { PullRequestIntentProjectionV1 } from "../../github-user/pr-intent.js";
 import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
@@ -48,8 +48,6 @@ export interface DaemonRuntime {
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly reconciliationIntervalMs?: number;
   readonly reviewPollIntervalMs?: number;
-  /** Concurrency fallback; defaults to three. Zero pauses new starts without cancelling existing reviews. */
-  readonly maxConcurrentReviews?: number;
   /** Overrides the periodic review claim heartbeat interval for worker embedding and tests (at most 10s). */
   readonly reviewHeartbeatIntervalMs?: number;
   readonly webhookClaimLeaseMs?: number;
@@ -923,7 +921,6 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
 
 export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>(
   repositories: Repositories,
-  _config: ParangConfig,
   runtime: Runtime,
   webhook: VerifiedGitHubWebhook,
   dispatchPassedReview?: (observation: CiObservation) => Promise<void>,

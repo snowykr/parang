@@ -1,4 +1,4 @@
-import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
+import { ConfigError, configuredGitHubHost, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { createControlService } from "../../control/service.js";
 import { GhApiError, isGhNotFound } from "../../github-user/gh-gateway-repository.js";
@@ -32,6 +32,7 @@ import {
   SlackTransport,
   TelegramTransport,
 } from "../../notifications/outbox.js";
+import { StructuredLogger } from "../../observability/logger.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
 import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../../runtime/production.js";
@@ -41,7 +42,6 @@ import { Repositories } from "../../storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import {
-  configuredGitHubHost,
   createProductionRepositoryCliApiFromEnvironment,
   policyRepository,
   type RepositoryCliApi,
@@ -69,6 +69,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     }
   }
   const config = await loadConfigFile(configPath);
+  for (const warning of config.warnings ?? []) new StructuredLogger().warn(warning);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
   const webhookSecret = process.env.PARANG_GITHUB_WEBHOOK_SECRET;
   const port = portFromEnvironment("PARANG_HTTP_PORT", 8787);
@@ -81,7 +82,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
   let databaseClosed = false;
   try {
     const repositories = new Repositories(database);
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
     const createdRuntime =
       runtime ??
       (await createProductionControlRuntime({
@@ -91,70 +92,56 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         metrics,
       }));
     if (shutdown.signal.aborted) return;
-    const repositoryDashboard = repositories as unknown as DashboardRepositoryApi;
-    const durableConcurrency = repositoryDashboard.getDashboardConcurrency?.();
-    const initialConcurrency = durableConcurrency ?? config.maxConcurrentReviews ?? 3;
-    const runtimeWithConcurrency = createdRuntime as DaemonRuntimeWithConcurrency;
-    const daemonRuntime = {
-      ...createdRuntime,
-      metrics,
-      reconciliationIntervalMs,
-      maxConcurrentReviews: initialConcurrency,
-      ...(runtimeWithConcurrency.setConcurrencyTarget === undefined
-        ? {}
-        : { setConcurrencyTarget: runtimeWithConcurrency.setConcurrencyTarget }),
-    };
+    const daemonRuntime = { ...createdRuntime, metrics, reconciliationIntervalMs };
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
-    await provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
+    await provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
     if (shutdown.signal.aborted) return;
-    const webhookConvergenceTimer = setInterval(() => {
-      void provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch(
-        (error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }),
-      );
-    }, pollIntervalMs);
-    const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
-    const dispatcher = createOutboxDispatcher(repositories, config);
-    const stopWorkers = dispatcher === undefined ? async () => {} : startOutboxWorker(dispatcher, diagnose);
-    const reviewPolicyDigest = gjcReviewPolicyDigest();
-    const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
-    const stopLifecycle = startDaemonLifecycle(
-      repositories,
-      daemonRuntime,
-      createProductionPassedReviewDispatcher(repositories, reviewPolicyDigest),
-    );
-    const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
-    const dashboardUser = process.env.PARANG_DASHBOARD_USER;
-    const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
-    const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
-    const controls = createDashboardControls(
-      repositories,
-      daemonRuntime,
-      initialConcurrency,
-      repositoryLifecycle,
-      ingress,
-    );
-    const control =
-      controlToken === undefined
-        ? undefined
-        : createControlHandler({
-            token: controlToken,
-            service: createControlService(controls, repositoryLifecycle, createControlReviewReader(database)),
-            diagnose: (component, error) => daemonRuntime.diagnose?.({ component, error }),
-          });
-    const dashboard =
-      trustedTailnetDashboard ||
-      (dashboardUser !== undefined &&
-        dashboardPassword !== undefined &&
-        dashboardUser.length > 0 &&
-        dashboardPassword.length > 0)
-        ? createDashboardHandler({
-            ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
-            repositoryHost: configuredGitHubHost(config) ?? "github.com",
-            controls,
-          })
-        : undefined;
+    // Everything started below is stopped in the finally, also when a later start step throws.
+    let webhookConvergenceTimer: ReturnType<typeof setInterval> | undefined;
+    let stopWorkers = async (): Promise<void> => {};
+    let stopLifecycle = async (): Promise<void> => {};
     let server: ReturnType<typeof startWebhookServer> | undefined;
     try {
+      webhookConvergenceTimer = setInterval(() => {
+        void provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch(
+          (error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }),
+        );
+      }, pollIntervalMs);
+      const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
+      const dispatcher = createOutboxDispatcher(repositories, config);
+      if (dispatcher !== undefined) stopWorkers = startOutboxWorker(dispatcher, diagnose);
+      const reviewPolicyDigest = gjcReviewPolicyDigest();
+      const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
+      stopLifecycle = startDaemonLifecycle(
+        repositories,
+        daemonRuntime,
+        createProductionPassedReviewDispatcher(repositories, reviewPolicyDigest),
+      );
+      const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
+      const dashboardUser = process.env.PARANG_DASHBOARD_USER;
+      const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
+      const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
+      const controls = createDashboardControls(repositories, daemonRuntime, repositoryLifecycle, ingress);
+      const control =
+        controlToken === undefined
+          ? undefined
+          : createControlHandler({
+              token: controlToken,
+              service: createControlService(controls, repositoryLifecycle, createControlReviewReader(database)),
+              diagnose: (component, error) => daemonRuntime.diagnose?.({ component, error }),
+            });
+      const dashboard =
+        trustedTailnetDashboard ||
+        (dashboardUser !== undefined &&
+          dashboardPassword !== undefined &&
+          dashboardUser.length > 0 &&
+          dashboardPassword.length > 0)
+          ? createDashboardHandler({
+              ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
+              repositoryHost: configuredGitHubHost(config) ?? "github.com",
+              controls,
+            })
+          : undefined;
       server = startWebhookServer({
         port,
         ...(tls === undefined ? {} : { tls }),
@@ -163,8 +150,8 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
           ? {}
           : {
               secret: webhookSecret,
-              dispatch: async (webhook: Parameters<typeof dispatchDaemonWebhook>[3]) => {
-                await dispatchDaemonWebhook(repositories, config, daemonRuntime, webhook);
+              dispatch: async (webhook: Parameters<typeof dispatchDaemonWebhook>[2]) => {
+                await dispatchDaemonWebhook(repositories, daemonRuntime, webhook);
                 await dispatchGitHubWebhookReview(ingress.reviews, webhook, ingress.targets);
               },
             }),
@@ -193,27 +180,9 @@ interface ReviewIngress {
   readonly targets: GitHubRepositoryTargets;
 }
 
-interface DaemonRuntimeWithConcurrency extends ControlPlaneRuntime {
-  readonly getConcurrencyTarget?: () => number;
-  readonly setConcurrencyTarget?: (target: number) => number;
-}
-
 interface DashboardRepositoryApi {
-  readonly dashboardStatus?: () => DashboardStatus;
-  readonly dashboardConcurrency?: (defaultConcurrency?: number) => {
-    readonly limit: number;
-    readonly active: number;
-    readonly queued?: number;
-  };
-  readonly getDashboardConcurrency?: () => number | undefined;
-  readonly setDashboardConcurrency?: (target: number) => {
-    readonly limit: number;
-    readonly active: number;
-    readonly queued?: number;
-  };
   readonly setReviewPriority?: (jobId: string, priority: number) => unknown;
   readonly setReviewJobPriority?: (jobId: string, priority: number) => unknown;
-  readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
   readonly setUseWebhook?: (
     repositoryId: string,
     useWebhook: boolean,
@@ -234,42 +203,12 @@ interface DashboardRepositoryApi {
 export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
   repositories: Repositories,
   runtime: Runtime,
-  defaultConcurrency: number,
   repositoryLifecycle: RepositoryCliApi,
   ingress: ReviewIngress,
 ): DashboardControl {
   const store = repositories as unknown as DashboardRepositoryApi;
-  const worker = runtime as DaemonRuntimeWithConcurrency;
-  const readConcurrency = (): { target: number; active: number; queued: number } => {
-    const persisted = store.dashboardConcurrency?.();
-    const target =
-      store.getDashboardConcurrency?.() ??
-      worker.getConcurrencyTarget?.() ??
-      worker.maxConcurrentReviews ??
-      persisted?.limit ??
-      3;
-    return { target, active: persisted?.active ?? 0, queued: persisted?.queued ?? 0 };
-  };
-  const status = (): DashboardStatus => {
-    const projection = store.dashboardStatus?.() ?? {
-      cards: [],
-      jobs: [],
-      waitingForCi: [],
-      completedReviews: [],
-      requested: [],
-      queueDepth: 0,
-      concurrency: { target: defaultConcurrency, active: 0 },
-    };
-    const target =
-      store.getDashboardConcurrency?.() ??
-      worker.getConcurrencyTarget?.() ??
-      worker.maxConcurrentReviews ??
-      projection.concurrency.target;
-    return {
-      ...projection,
-      concurrency: { target, active: projection.concurrency.active },
-    };
-  };
+  // The saved dashboard target, or three when none has been saved.
+  const status = (): DashboardStatus => repositories.dashboardStatus();
   const setPriority = (jobId: string, priority: number): "updated" | "not_found" | "conflict" => {
     const result =
       store.setReviewJobPriority !== undefined
@@ -315,15 +254,10 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissCompletedCard(repositoryId, pullRequestNumber, headSha),
     dismissStopped: (jobId, stopToken) => store.dismissStoppedCard(jobId, stopToken),
-    concurrency: () => {
-      const current = readConcurrency();
-      return { target: current.target, active: current.active };
-    },
+    concurrency: () => repositories.dashboardStatus().concurrency,
     setConcurrency: (value: number) => {
-      const persisted = store.setDashboardConcurrency?.(value);
-      const target = persisted?.limit ?? value;
-      worker.setConcurrencyTarget?.(target);
-      return { target, active: persisted?.active ?? readConcurrency().active };
+      repositories.setDashboardConcurrencyTarget(value);
+      return repositories.dashboardStatus().concurrency;
     },
     submitReview: async (pullRequestUrl: string) => {
       // A manual review needs no listing and no automatic-review toggle: any
@@ -362,16 +296,6 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
         ? {}
         : { update: repositoryLifecycle.update.bind(repositoryLifecycle) }),
       remove: (id: string) => repositoryLifecycle.remove(id),
-      setRequirePassedCi: async (repositoryId: string, requirePassedCi: boolean) => {
-        if (repositoryLifecycle.update !== undefined) {
-          if (!(await repositoryLifecycle.list()).some((repository) => repository.id === repositoryId))
-            return "not_found";
-          await repositoryLifecycle.update(repositoryId, { requirePassedCi });
-          return "updated";
-        }
-        const result = store.setRequirePassedCi?.(repositoryId, requirePassedCi);
-        return result ?? "not_found";
-      },
       ...(repositoryLifecycle.setUseWebhook === undefined
         ? {}
         : {
@@ -762,7 +686,11 @@ function jsonInteractionType(body: string): number | undefined {
   }
 }
 
-export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
+/**
+ * Recomputes each repository row's review identity at start. Rows keep their own
+ * settings; nothing is read from or created by the config file.
+ */
+export function reconcileRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config) ?? "github.com";
   const policyDigest = gjcReviewPolicyDigest();
   for (const repository of repositories.listRepositories()) {
@@ -771,19 +699,10 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
         `Repository ${repository.id} is durably bound to GitHub host ${repository.githubHost}; configured host is ${githubHost}`,
       );
   }
-  for (const repository of config.repositories) {
-    const reviewConfigId = policyReviewConfigId(repository, config.providers);
-    repositories.seedRepository({
-      ...repository,
-      reviewConfigId,
-      policyDigest,
-      githubHost,
-    });
-  }
   for (const repository of repositories.listRepositories()) {
     repositories.reconcileRepositoryPolicy(
       repository.id,
-      policyReviewConfigId(repository, config.providers),
+      policyReviewConfigId(repository, githubHost),
       repository.commentOnSelfReview,
       policyDigest,
       githubHost,
@@ -791,8 +710,7 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
   }
 }
 
-export async function provisionSeededRepositories(
-  _config: ParangConfig,
+export async function provisionRepositoryWebhooks(
   repositories: Repositories,
   lifecycle: RepositoryCliApi,
   rateLimitGate?: RateLimitGate,
@@ -830,24 +748,25 @@ export async function provisionSeededRepositories(
   }
 }
 
+/** Notification targets come from parang.env; an empty value counts as unset. */
 function createOutboxDispatcher(repositories: Repositories, config: ParangConfig): OutboxDispatcher | undefined {
-  const notifications = config.notifications;
-  if (notifications === undefined && config.ingress === undefined) return undefined;
+  const setting = (name: string): string | undefined => process.env[name] || undefined;
+  const discordWebhookUrl = setting("PARANG_DISCORD_WEBHOOK_URL");
+  const slackWebhookUrl = setting("PARANG_SLACK_WEBHOOK_URL");
+  const telegramBotToken = setting("PARANG_TELEGRAM_BOT_TOKEN");
+  const telegramChatId = setting("PARANG_TELEGRAM_CHAT_ID");
+  const telegram = telegramBotToken !== undefined && telegramChatId !== undefined;
+  const notifies = discordWebhookUrl !== undefined || slackWebhookUrl !== undefined || telegram;
+  if (!notifies && config.ingress === undefined) return undefined;
   const slackReplyToken = config.ingress?.slack === undefined ? "" : requiredEnvironment("PARANG_SLACK_BOT_TOKEN");
+  // Command replies are always provider-native callback deliveries, never notification webhooks.
   const transports: NotificationTransport[] = [
     new DiscordInteractionReplyTransport(),
     new SlackReplyTransport(slackReplyToken),
   ];
-  if (notifications === undefined) return new OutboxDispatcher(repositories, transports);
-  // Command replies are always provider-native callback deliveries, never
-  // notifications webhooks.
-  transports.push(new DiscordInteractionReplyTransport(), new SlackReplyTransport(slackReplyToken));
-  if (notifications.discordWebhookUrl !== undefined)
-    transports.push(new DiscordTransport(notifications.discordWebhookUrl));
-  if (notifications.slackWebhookUrl !== undefined) transports.push(new SlackTransport(notifications.slackWebhookUrl));
-  if (notifications.telegramBotToken !== undefined && notifications.telegramChatId !== undefined) {
-    transports.push(new TelegramTransport(notifications.telegramBotToken, notifications.telegramChatId));
-  }
+  if (discordWebhookUrl !== undefined) transports.push(new DiscordTransport(discordWebhookUrl));
+  if (slackWebhookUrl !== undefined) transports.push(new SlackTransport(slackWebhookUrl));
+  if (telegram) transports.push(new TelegramTransport(telegramBotToken, telegramChatId));
   return new OutboxDispatcher(repositories, transports);
 }
 

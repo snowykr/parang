@@ -270,20 +270,23 @@ export class RepositoryLifecycle {
         );
     });
   }
-  /**
-   * Seeds TOML policy without overriding lifecycle changes already durable in SQLite:
-   * an existing row, listed or not, is left exactly as it is (a removal stays removed).
-   */
-  seedRepository(input: RepositoryInput): boolean {
+  /** Creates an operator-requested repository only when its identity is unused. */
+  createRepository(input: RepositoryInput): boolean {
     return this.database.transaction(() => {
-      this.assertRepositoryIdentity(input);
-      const policyDigest = input.policyDigest ?? null;
+      const conflict = this.listRepositories().some(
+        (repository) =>
+          repository.id === input.id ||
+          (repository.provider === input.provider &&
+            repository.externalId.toLowerCase() === input.externalId.toLowerCase()),
+      );
+      if (conflict) return false;
       const timestamp = now();
+      // A row inserted by another process since the check above is left as it is.
       return (
         this.database.sqlite
           .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at, listed)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(provider, external_id) DO NOTHING`)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(provider, external_id) DO NOTHING`)
           .run(
             input.id,
             input.provider,
@@ -298,7 +301,7 @@ export class RepositoryLifecycle {
             ciChecks(input.requiredCiChecks),
             bool(input.commentOnSelfReview),
             input.reviewConfigId ?? null,
-            policyDigest,
+            input.policyDigest ?? null,
             input.githubHost ?? null,
             input.webhookUrl ?? null,
             input.webhookId ?? null,
@@ -312,19 +315,6 @@ export class RepositoryLifecycle {
             input.listed === false ? 0 : 1,
           ).changes === 1
       );
-    });
-  }
-  /** Creates an operator-requested repository only when its identity is unused. */
-  createRepository(input: RepositoryInput): boolean {
-    return this.database.transaction(() => {
-      const conflict = this.listRepositories().some(
-        (repository) =>
-          repository.id === input.id ||
-          (repository.provider === input.provider &&
-            repository.externalId.toLowerCase() === input.externalId.toLowerCase()),
-      );
-      if (conflict) return false;
-      return this.seedRepository(input);
     });
   }
   /** Applies policy fields, intent, job revocation, and identity rotation atomically. */

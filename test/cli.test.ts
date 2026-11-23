@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { portFromEnvironment, requiredEnvironment } from "../src/cli/daemon/process.js";
-import { runDaemon, seedRepositoryPolicies } from "../src/cli/daemon/run.js";
+import { reconcileRepositoryPolicies, runDaemon } from "../src/cli/daemon/run.js";
 import { type CliDependencies, type CliIo, runCli } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import {
@@ -41,6 +41,7 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { seedRepositories } from "./fixtures/repositories.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
@@ -155,7 +156,7 @@ test("one parser accepts globals around command paths and consumes short help fl
   expect(
     await runCli(["config", "validate", "test.toml"], {
       ...dependencies,
-      loadConfig: async () => ({ repositories: [] }),
+      loadConfig: async () => ({}),
     }),
   ).toBe(0);
   expect(endpoints).toHaveLength(before);
@@ -197,7 +198,7 @@ test("top-level and nested help expose the command contract without dependencies
     io: output.io,
     loadConfig: async () => {
       accessed = true;
-      return { repositories: [] };
+      return {};
     },
     startDaemon: async () => {
       accessed = true;
@@ -418,20 +419,6 @@ test("local daemon, worker, and config validation remain independent from contro
   const output = fakeIo();
   const started: string[] = [];
   let loadedPath: string | undefined;
-  const configuredRepository: RepositoryConfig = {
-    id: "widget",
-    provider: "github",
-    externalId: "acme/widget",
-    owner: "acme",
-    name: "widget",
-    defaultBranch: "main",
-    enabled: true,
-    useWebhook: false,
-    ciSource: "rest_check_runs",
-    requirePassedCi: true,
-    requiredCiChecks: [],
-    commentOnSelfReview: true,
-  };
   const dependencies: CliDependencies = {
     io: output.io,
     startDaemon: async (path) => {
@@ -442,7 +429,7 @@ test("local daemon, worker, and config validation remain independent from contro
     },
     loadConfig: async (path) => {
       loadedPath = path;
-      return { repositories: [configuredRepository, { ...configuredRepository, id: "other" }] };
+      return {};
     },
   };
   expect(await runCli(["daemon"], dependencies)).toBe(0);
@@ -453,7 +440,7 @@ test("local daemon, worker, and config validation remain independent from contro
   ]);
   expect(await runCli(["config", "validate", "custom.toml"], dependencies)).toBe(0);
   expect(loadedPath).toBe("custom.toml");
-  expect(JSON.parse(output.stdout[0]!)).toEqual({ valid: true, repositories: 2 });
+  expect(JSON.parse(output.stdout[0]!)).toEqual({ valid: true, warnings: [] });
   expect(await runCli(["review-worker", "extra"], dependencies)).toBe(2);
   expect(started).toHaveLength(2);
 
@@ -595,7 +582,6 @@ test("production CLI binds only the exact configured canonical host without GitH
       };
       const config: ParangConfig = {
         providers: apiUrl === undefined ? {} : { github: { apiUrl } },
-        repositories: [repository],
       };
       const api = createProductionRepositoryCliApiFromEnvironment(
         config,
@@ -653,7 +639,6 @@ test("bin offline binding and remote lifecycle commands never seed local policy"
       configPath,
       JSON.stringify({
         providers: { github: { apiUrl: `https://${hostBinding.toHost}` } },
-        repositories: [{ ...repository, id: "configured-only", externalId: "acme/other", name: "other" }],
       }),
     );
     const invoke = async (args: string[]) => {
@@ -842,7 +827,7 @@ test("offline recovery surfaces real storage refusals", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const api = createRepositoryHostBindingCliApi({ providers: {}, repositories: [] }, repositories);
+    const api = createRepositoryHostBindingCliApi({ providers: {} }, repositories);
     for (const [args, expected] of [
       [bindHostArguments("github.com"), "Legacy host binding repository does not exist"],
       [attestPublicationArguments(), "Publisher ID attestation requires an exact unresolved fenced publication"],
@@ -873,20 +858,17 @@ test("local configuration diagnostics expose only known fields and fixed reasons
   for (const json of [false, true]) {
     for (const [load, expected] of [
       [
-        () => parseConfig({ providers: {}, repositories: [{ provider: "github", enabled: "bad" }] }),
-        "repositories[0].enabled: must be a boolean; defaults are not applied",
+        () => parseConfig({ providers: { github: { apiUrl: "" } } }),
+        "providers.github.apiUrl: must be a non-empty string",
       ],
       [
         () =>
           loadConfigText(
-            '{"providers":{"github":{"apiUrl":"https://hooks.slack.com/services/T000/B000/opaqueValue"}},"repositories":[]}',
+            '{"providers":{"github":{"apiUrl":"https://hooks.slack.com/services/T000/B000/opaqueValue"}}}',
           ),
         "github.apiUrl: must be an HTTPS origin",
       ],
-      [
-        () => parseConfig({ providers: {}, repositories: [], unlabelledOpaqueCredential: true }),
-        "Local configuration is invalid",
-      ],
+      [() => parseConfig({ providers: {}, unlabelledOpaqueCredential: true }), "Local configuration is invalid"],
       [() => loadConfigText("repositories = bad"), "line 1: must be a quoted string, boolean, or string array"],
       [() => loadConfigText("not a valid assignment"), "line 1: must be a table or scalar assignment"],
       [() => loadConfigText("opaqueValue = 1\nopaqueValue = 2"), "line 2: duplicate configuration key"],
@@ -938,7 +920,7 @@ test("local environment and host binding errors retain safe operator guidance", 
     delete process.env.PARANG_DATABASE_PATH;
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const config: ParangConfig = { providers: {}, repositories: [] };
+    const config: ParangConfig = { providers: {} };
     for (const json of [false, true]) {
       for (const [start, expected, exit] of [
         [() => requiredEnvironment("PARANG_DATABASE_PATH"), "PARANG_DATABASE_PATH must be set", 2],
@@ -985,7 +967,7 @@ test("local environment and host binding errors retain safe operator guidance", 
       await runCli(["daemon"], {
         io: unbound.io,
         startDaemon: async () => {
-          seedRepositoryPolicies(config, repositories);
+          reconcileRepositoryPolicies(config, repositories);
         },
       }),
     ).toBe(0);
@@ -1000,7 +982,7 @@ test("local environment and host binding errors retain safe operator guidance", 
         await runCli(["daemon", ...(json ? ["--json"] : [])], {
           io: output.io,
           startDaemon: async () => {
-            seedRepositoryPolicies(config, repositories);
+            reconcileRepositoryPolicies(config, repositories);
           },
         }),
       ).toBe(1);
@@ -1171,7 +1153,6 @@ test("storage-only publisher adapter requires the exact configured canonical hos
     const api = createRepositoryHostBindingCliApi(
       {
         providers: apiUrl === undefined ? {} : { github: { apiUrl } },
-        repositories: [],
       },
       {
         attestLegacyPublicationPublisherV2(input: LegacyPublicationPublisherAttestationRequestV2) {
@@ -1217,7 +1198,7 @@ test("CLI passes exact v1 evidence references and fence spelling to the v2 stora
     prePostReceiptId: "runtime/pre-post-receipt",
   };
   const requests: LegacyPublicationPublisherAttestationRequestV2[] = [];
-  const api = createRepositoryHostBindingCliApi({ providers: {}, repositories: [] }, {
+  const api = createRepositoryHostBindingCliApi({ providers: {} }, {
     listLegacyPublicationPublisherAttestationCandidatesV2: () => [],
     attestLegacyPublicationPublisherV2(request: LegacyPublicationPublisherAttestationRequestV2) {
       requests.push(request);
@@ -1408,7 +1389,6 @@ test("bin Enterprise host binding and recovery are tokenless, pre-seed and prese
       configPath,
       JSON.stringify({
         providers: { github: { apiUrl: `https://${hostBinding.toHost}` } },
-        repositories: [{ ...repository, id: "configured-only" }],
       }),
     );
     const invoke = async (args: string[]) => {
@@ -1522,9 +1502,9 @@ test("bin Enterprise host binding and recovery are tokenless, pre-seed and prese
 function productionCliRequestFixture(checks: readonly PullRequestCheck[], requirePassedCi = false) {
   const database = new ParangDatabase(":memory:");
   const configuredRepository: RepositoryConfig = { ...repository, requirePassedCi };
-  const config: ParangConfig = { providers: {}, repositories: [configuredRepository] };
+  const config: ParangConfig = { providers: {} };
   const repositories = new Repositories(database);
-  seedRepositoryPolicies(config, repositories);
+  seedRepositories(repositories, [configuredRepository]);
   const headSha = "a".repeat(40);
   const baseSha = "b".repeat(40);
   const gateway = {
@@ -1562,7 +1542,7 @@ test("legacy add rejects a concurrently created repository while preserving disa
   try {
     const repositories = new Repositories(database);
     const other = new Repositories(otherDatabase);
-    const config: ParangConfig = { providers: {}, repositories: [] };
+    const config: ParangConfig = { providers: {} };
     const gateway = {} as GhGateway;
     const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
     const create = repositories.createRepository.bind(repositories);
@@ -1603,7 +1583,7 @@ test("repo add help and onboarding agree on the generated canonical slug id", as
       }),
     } as unknown as GhGateway;
     const api = createProductionRepositoryCliApi({
-      config: { providers: {}, repositories: [] },
+      config: { providers: {} },
       repositories,
       gateway,
       webhookUrl: "",
@@ -1639,7 +1619,7 @@ test("repo add accepts canonical managed owners and rejects traversal before con
       },
     } as unknown as GhGateway;
     const api = createProductionRepositoryCliApi({
-      config: { providers: {}, repositories: [] },
+      config: { providers: {} },
       repositories,
       gateway,
       webhookUrl: "",
@@ -1688,7 +1668,7 @@ test("remote lifecycle preserves durable policy across CLI instances and re-adds
         };
       },
     } as unknown as GhGateway;
-    const config: ParangConfig = { providers: {}, repositories: [] };
+    const config: ParangConfig = { providers: {} };
     const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
     const control = createControlService({} as DashboardControl, api, {} as ControlReviewReader);
     const output = fakeIo();
@@ -1698,7 +1678,7 @@ test("remote lifecycle preserves durable policy across CLI instances and re-adds
     expect(JSON.parse(output.stdout.at(-1)!).data).toMatchObject({ outcome: "added", repository: { id: "widget" } });
     const added = repositories.getEnabledRepository("widget")!;
     expect(added.policyDigest).toBe(gjcReviewPolicyDigest());
-    expect(added.reviewConfigId).toBe(policyReviewConfigId(added, config.providers));
+    expect(added.reviewConfigId).toBe(policyReviewConfigId(added, "github.com"));
     expect(
       await run([
         "repo",
@@ -1772,7 +1752,7 @@ test("concurrent onboarding rejects a stale same-id and same-slug request", asyn
   try {
     const repositories = new Repositories(database);
     const other = new Repositories(otherDatabase);
-    const config: ParangConfig = { providers: {}, repositories: [] };
+    const config: ParangConfig = { providers: {} };
     const gateway = {
       run: async () => ({
         exitCode: 0,
@@ -1805,7 +1785,7 @@ test("concurrent onboarding rejects a stale same-id and same-slug request", asyn
     expect(other.listRepositories()).toHaveLength(1);
     expect(other.listRepositories()[0]).toMatchObject({ id: "widget", externalId: "acme/widget", enabled: true });
 
-    other.seedRepository({ ...repository, enabled: false });
+    expect(other.createRepository({ ...repository, enabled: false })).toBe(false);
     expect(other.listRepositories()[0]!.enabled).toBe(true);
     expect(other.createRepository({ ...repository, id: "another", externalId: "ACME/WIDGET" })).toBe(false);
     expect(other.createRepository({ ...repository, externalId: "acme/another" })).toBe(false);
@@ -1823,8 +1803,8 @@ test("repository policy patches merge with the authoritative row after interleav
   try {
     const repositories = new Repositories(database);
     const other = new Repositories(otherDatabase);
-    const config: ParangConfig = { providers: {}, repositories: [repository] };
-    seedRepositoryPolicies(config, repositories);
+    const config: ParangConfig = { providers: {} };
+    seedRepositories(repositories, [repository]);
     const api = createProductionRepositoryCliApi({
       config,
       repositories,
@@ -1864,7 +1844,7 @@ test("repository policy patches merge with the authoritative row after interleav
       webhookLastError: "retry",
       webhookAttempts: 3,
     });
-    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored, config.providers));
+    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored, "github.com"));
     expect(updated.repository.enabled).toBe(false);
     await expect(api.update!(repository.id, { useWebhook: true })).rejects.toMatchObject({ code: "USAGE" });
     expect(other.listRepositories().find((item) => item.id === repository.id)).toEqual(stored);
@@ -1873,7 +1853,7 @@ test("repository policy patches merge with the authoritative row after interleav
     const afterEnable = other.listRepositories().find((item) => item.id === repository.id)!;
     expect(enabled.repository.enabled).toBe(true);
     expect(afterEnable).toMatchObject({ enabled: true, requirePassedCi: false, webhookId: 123 });
-    expect(afterEnable.reviewConfigId).toBe(policyReviewConfigId(afterEnable, config.providers));
+    expect(afterEnable.reviewConfigId).toBe(policyReviewConfigId(afterEnable, "github.com"));
 
     repositories.applyRepositoryPolicy = (id, prepare) => {
       expect(repositories.listRepositories().find((item) => item.id === id)!.useWebhook).toBe(false);
@@ -1891,7 +1871,7 @@ test("repository policy patches merge with the authoritative row after interleav
       webhookState: "enabled",
       ciSource: "graphql_status_check_rollup",
     });
-    expect(active.reviewConfigId).toBe(policyReviewConfigId(active, config.providers));
+    expect(active.reviewConfigId).toBe(policyReviewConfigId(active, "github.com"));
   } finally {
     otherDatabase.close();
     database.close();
@@ -2209,7 +2189,7 @@ test("production lifecycle adapter uses GitHub USER runner and durable webhook s
         };
       return { exitCode: 0, stdout: "", stderr: "" };
     };
-    const config: ParangConfig = { providers: {}, repositories: [] };
+    const config: ParangConfig = { providers: {} };
     const repositories = new Repositories(database);
     const api = createProductionRepositoryCliApiFromEnvironment(
       config,

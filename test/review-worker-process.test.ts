@@ -49,7 +49,7 @@ test("separate entrypoints isolate signals and exact claims, and reject a second
   const repositories = new Repositories(database);
   try {
     const configPath = join(directory, "config.toml");
-    await writeFile(configPath, 'repositories = []\n[providers.github]\napiUrl = "https://api.github.com"\n');
+    await writeFile(configPath, '[providers.github]\napiUrl = "https://api.github.com"\n');
     const repository = {
       id: "process-repo",
       provider: "github" as const,
@@ -60,7 +60,7 @@ test("separate entrypoints isolate signals and exact claims, and reject a second
       enabled: true,
       useWebhook: false,
     };
-    const reviewConfigId = policyReviewConfigId(repository, { github: { apiUrl: "https://api.github.com" } });
+    const reviewConfigId = policyReviewConfigId(repository, "github.com");
     const policyDigest = gjcReviewPolicyDigest();
     repositories.upsertRepository({ ...repository, githubHost: "github.com", reviewConfigId, policyDigest });
     const description = createDescriptionObservationV1({ title: "Process fixture", body: "Exact claim isolation" });
@@ -248,7 +248,7 @@ test("a real SIGTERM after a review started drains the worker without the SDK ex
   const agentRoot = join(directory, "agent");
   try {
     const configPath = join(directory, "config.toml");
-    await writeFile(configPath, 'repositories = []\n[providers.github]\napiUrl = "https://api.github.com"\n');
+    await writeFile(configPath, '[providers.github]\napiUrl = "https://api.github.com"\n');
     const repository = {
       id: "signal-repo",
       provider: "github" as const,
@@ -259,7 +259,7 @@ test("a real SIGTERM after a review started drains the worker without the SDK ex
       enabled: true,
       useWebhook: false,
     };
-    const reviewConfigId = policyReviewConfigId(repository, { github: { apiUrl: "https://api.github.com" } });
+    const reviewConfigId = policyReviewConfigId(repository, "github.com");
     const policyDigest = gjcReviewPolicyDigest();
     repositories.upsertRepository({ ...repository, githubHost: "github.com", reviewConfigId, policyDigest });
     const description = createDescriptionObservationV1({ title: "Signal fixture", body: "Real SIGTERM drain" });

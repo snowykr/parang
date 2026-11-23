@@ -183,7 +183,6 @@ test("real CLI reports stale for changed manual evidence without admitting anoth
   const controls = createDashboardControls(
     repositories,
     runtime,
-    3,
     lifecycle,
     createReviewIngress(repositories, runtime),
   );

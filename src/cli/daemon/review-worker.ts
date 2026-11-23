@@ -2,7 +2,7 @@ import type { RateLimitGate } from "../../github-user/rate-limit.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
-import { MAX_DASHBOARD_CONCURRENCY } from "../../storage/repository-work.js";
+import { DEFAULT_DASHBOARD_CONCURRENCY } from "../../storage/repository-work.js";
 import { reconcileExpiredLeases } from "../../workers/reconciler.js";
 import { type ReviewExecution, runOneReview } from "../../workers/scheduler.js";
 import type { DaemonDiagnostic, DaemonLifecycleStop } from "./lifecycle.js";
@@ -15,8 +15,6 @@ export interface ReviewWorkerRuntime {
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly metrics?: ControlPlaneMetrics;
   readonly rateLimitGate?: RateLimitGate;
-  /** Fallback when no dashboard target is saved. Zero pauses new starts; existing reviews drain. */
-  readonly maxConcurrentReviews?: number;
   readonly reviewPollIntervalMs?: number;
   readonly reviewHeartbeatIntervalMs?: number;
   readonly leaseReconciliationIntervalMs?: number;
@@ -27,13 +25,6 @@ export function startReviewWorkerLifecycle(
   repositories: Repositories,
   runtime: ReviewWorkerRuntime,
 ): DaemonLifecycleStop {
-  const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
-  if (
-    !Number.isSafeInteger(configuredMaxConcurrentReviews) ||
-    configuredMaxConcurrentReviews < 0 ||
-    configuredMaxConcurrentReviews > MAX_DASHBOARD_CONCURRENCY
-  )
-    throw new TypeError(`maxConcurrentReviews must be an integer between 0 and ${MAX_DASHBOARD_CONCURRENCY}`);
   const heartbeatIntervalMs = runtime.reviewHeartbeatIntervalMs ?? 10_000;
   if (!Number.isSafeInteger(heartbeatIntervalMs) || heartbeatIntervalMs < 1 || heartbeatIntervalMs > 10_000)
     throw new TypeError("reviewHeartbeatIntervalMs must be an integer between 1 and 10000");
@@ -55,22 +46,16 @@ export function startReviewWorkerLifecycle(
       () => inFlight.delete(work),
     );
   };
-  // Read the durable target every turn: lowering it drains, never aborts.
+  // Read the saved dashboard target every turn (the default when none is saved; zero
+  // pauses new starts): lowering it drains, never aborts.
   const concurrencyTarget = (): number => {
     if (stopped) return 0;
-    let durable: number | undefined;
     try {
-      durable = repositories.getDashboardConcurrencyTarget();
+      return repositories.getDashboardConcurrencyTarget() ?? DEFAULT_DASHBOARD_CONCURRENCY;
     } catch (error) {
       diagnose("review-worker", error);
       return 0;
     }
-    return durable !== undefined &&
-      Number.isSafeInteger(durable) &&
-      durable >= 0 &&
-      durable <= MAX_DASHBOARD_CONCURRENCY
-      ? durable
-      : configuredMaxConcurrentReviews;
   };
   let pumping = false;
   const review = (): void => {

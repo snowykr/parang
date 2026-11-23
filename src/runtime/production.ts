@@ -4,9 +4,8 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ControlPlaneRuntime } from "../cli/daemon/lifecycle.js";
 import type { ReviewWorkerRuntime } from "../cli/daemon/review-worker.js";
-import { policyReviewConfigId } from "../cli/policy-identity.js";
 import { resolveGjcPreset } from "../config/gjc-preset.js";
-import { loadConfigFile } from "../config/load.js";
+import { configuredGitHubHost, loadConfigFile } from "../config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import {
@@ -55,7 +54,6 @@ import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
   ciStatus,
-  githubHost,
   isNeedsHuman,
   isReviewGeneratedCheck,
   isSupervisedCommandRunner,
@@ -293,7 +291,7 @@ async function createProductionRoleRuntime(
 ): Promise<ControlPlaneRuntime | ReviewWorkerRuntime> {
   const environment = options.environment ?? process.env;
   const policyDigest = gjcReviewPolicyDigest();
-  const host = githubHost(options.config.providers.github?.apiUrl);
+  const host = configuredGitHubHost(options.config);
   const credential: GitHubUserCredential = {
     kind: "github_user",
     token: required(environment, "PARANG_GITHUB_USER_TOKEN"),
@@ -914,7 +912,7 @@ async function createProductionRoleRuntime(
       };
       if (!repository || repository.reviewConfigId !== job.reviewConfigId)
         return detailFailure("review_config_changed", "Review configuration is no longer current.", "stale_policy");
-      const executionHost = githubHost(executionConfig.providers.github?.apiUrl) ?? "github.com";
+      const executionHost = configuredGitHubHost(executionConfig) ?? "github.com";
       const gatewayHost = host ?? "github.com";
       if (repository.githubHost !== executionHost || repository.githubHost !== gatewayHost)
         return detailFailure(
@@ -1498,7 +1496,7 @@ async function createProductionRoleRuntime(
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
             const liveRepository = options.repositories.getRepository(repository.id);
-            const liveHost = githubHost(liveConfig.providers.github?.apiUrl) ?? "github.com";
+            const liveHost = configuredGitHubHost(liveConfig) ?? "github.com";
             const reject = (code: NonNullable<typeof disposition>): undefined => {
               disposition = code;
               return undefined;
@@ -1508,15 +1506,11 @@ async function createProductionRoleRuntime(
               !liveRepository ||
               liveHost !== identityHost ||
               liveRepository.githubHost !== liveHost ||
-              liveRepository.reviewConfigId !== job.reviewConfigId ||
-              policyReviewConfigId(liveRepository, liveConfig.providers) !==
-                policyReviewConfigId(repository, options.config.providers)
+              liveRepository.reviewConfigId !== job.reviewConfigId
             )
               return reject("review_config_changed");
             if (gjcReviewPolicyDigest() !== job.policyDigest || liveRepository.policyDigest !== job.policyDigest)
               return reject("controller_policy_changed");
-            const finalConfig =
-              options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
             // No further asynchronous work before the fence: assignment and
             // head come from the same, latest authenticated PR view. The review
             // stays the analysis of the head it claimed: a description edit or a
@@ -1539,12 +1533,7 @@ async function createProductionRoleRuntime(
             if (target.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase())
               return reject("request_not_active");
             const finalRepository = options.repositories.getRepository(repository.id);
-            if (
-              !finalRepository ||
-              finalRepository.reviewConfigId !== job.reviewConfigId ||
-              policyReviewConfigId(finalRepository, finalConfig.providers) !==
-                policyReviewConfigId(repository, options.config.providers)
-            )
+            if (!finalRepository || finalRepository.reviewConfigId !== job.reviewConfigId)
               return reject("review_config_changed");
             if (finalRepository.policyDigest !== job.policyDigest || gjcReviewPolicyDigest() !== job.policyDigest)
               return reject("controller_policy_changed");

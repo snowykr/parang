@@ -2248,23 +2248,20 @@ test("repository identity conflicts preserve the original row and its foreign-ke
   }
 });
 
-test("repository seed conflicts fail while same-id seeds remain idempotent and preserve tombstones", () => {
+test("repository creation leaves an existing row, listed or not, exactly as it is", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.seedRepository(repository);
-    repositories.seedRepository({ ...repository, owner: "changed" });
+    expect(repositories.createRepository(repository)).toBe(true);
+    expect(repositories.createRepository({ ...repository, owner: "changed" })).toBe(false);
     expect(repositories.listRepositories()).toMatchObject([repository]);
-    repositories.upsertRepository({ ...repository, owner: "updated" });
-    expect(repositories.listRepositories()).toMatchObject([{ ...repository, owner: "updated" }]);
-    repositories.seedRepository({ ...repository, owner: "changed" });
-    expect(repositories.listRepositories()).toMatchObject([{ ...repository, owner: "updated" }]);
+    expect(repositories.createRepository({ ...repository, id: "repo-2" })).toBe(false);
+    expect(repositories.listRepositories()).toMatchObject([repository]);
 
-    expect(() => repositories.seedRepository({ ...repository, id: "repo-2" })).toThrow(RepositoryIdentityConflictError);
     repositories.removeRepository(repository.id);
     const removed = database.sqlite.query("SELECT * FROM repositories").get();
-    // A reseed leaves the removed row exactly as it is: not listed, automatic reviews off.
-    expect(repositories.seedRepository(repository)).toBe(false);
+    // Creating it again leaves the removed row exactly as it is: not listed, automatic reviews off.
+    expect(repositories.createRepository(repository)).toBe(false);
     expect(database.sqlite.query("SELECT * FROM repositories").get()).toEqual(removed);
     expect(repositories.listEnabledRepositories()).toEqual([]);
     expect(repositories.listRepositories()).toMatchObject([{ id: repository.id, listed: false, enabled: false }]);
@@ -3953,9 +3950,9 @@ test("a positive empty-poll probe does not bypass the atomic claim recheck", () 
 test("a seven-slot worker pump stops after its first empty claim", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
+  repositories.setDashboardConcurrencyTarget(7);
   const claim = spyOn(repositories, "claimNextReviewJob");
   const stop = startReviewWorkerLifecycle(repositories, {
-    maxConcurrentReviews: 7,
     reviewPollIntervalMs: 60_000,
     executeReview: async () => {
       throw new Error("empty worker must not execute a review");
@@ -5452,22 +5449,27 @@ test("dashboard request projection reports observed terminal CI as awaiting admi
   }
 });
 
+/** The dashboard's view of concurrency: the saved target (or the default), active and queued reviews. */
+function concurrency(repositories: Repositories) {
+  const status = repositories.dashboardStatus();
+  return { limit: status.concurrency.target, active: status.concurrency.active, queued: status.queueDepth };
+}
+function saveConcurrency(repositories: Repositories, target: number) {
+  repositories.setDashboardConcurrencyTarget(target);
+  return concurrency(repositories);
+}
+
 test("dashboard concurrency accepts zero without seeding defaults or changing its upper bounds", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    expect(repositories.dashboardStatus(0).concurrency).toEqual({ target: 0, active: 0 });
-    expect(repositories.dashboardConcurrency(0)).toEqual({ limit: 0, active: 0, queued: 0 });
-    expect(repositories.dashboardStatus(Number.MAX_SAFE_INTEGER).concurrency.target).toBe(Number.MAX_SAFE_INTEGER);
+    expect(concurrency(repositories)).toEqual({ limit: 3, active: 0, queued: 0 });
     expect(repositories.getDashboardConcurrencyTarget()).toBeUndefined();
     expect(database.sqlite.query("SELECT * FROM dashboard_settings").all()).toEqual([]);
 
     expect(repositories.setDashboardConcurrencyTarget(0)).toBe(0);
     expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
-    expect(repositories.dashboardConcurrencyTarget()).toBe(0);
-    expect(repositories.getDashboardConcurrency()).toBe(0);
-    expect(repositories.dashboardStatus(32).concurrency.target).toBe(0);
-    expect(repositories.setDashboardConcurrency(0)).toEqual({ limit: 0, active: 0, queued: 0 });
+    expect(saveConcurrency(repositories, 0)).toEqual({ limit: 0, active: 0, queued: 0 });
     for (const invalid of [
       -1,
       0.5,
@@ -5479,17 +5481,11 @@ test("dashboard concurrency accepts zero without seeding defaults or changing it
       expect(() => repositories.setDashboardConcurrencyTarget(invalid)).toThrow(
         "dashboard concurrency target must be an integer between 0 and 32",
       );
-      expect(() => repositories.setDashboardConcurrency(invalid)).toThrow(TypeError);
-      expect(() => repositories.dashboardStatus(invalid)).toThrow(
-        "default dashboard concurrency must be a nonnegative safe integer",
-      );
-      expect(() => repositories.dashboardConcurrency(invalid)).toThrow(TypeError);
     }
     expect(() => repositories.setDashboardConcurrencyTarget(33)).toThrow(TypeError);
-    expect(() => repositories.setDashboardConcurrency(33)).toThrow(TypeError);
     expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
-    expect(repositories.setDashboardConcurrency(32).limit).toBe(32);
-    expect(repositories.setDashboardConcurrency(1).limit).toBe(1);
+    expect(saveConcurrency(repositories, 32).limit).toBe(32);
+    expect(saveConcurrency(repositories, 1).limit).toBe(1);
   } finally {
     database.close();
   }
@@ -5503,7 +5499,7 @@ test("a fresh database retains a durable zero target and its timestamp after reo
     let setting: unknown;
     try {
       const repositories = new Repositories(database);
-      expect(repositories.setDashboardConcurrency(0)).toEqual({ limit: 0, active: 0, queued: 0 });
+      expect(saveConcurrency(repositories, 0)).toEqual({ limit: 0, active: 0, queued: 0 });
       setting = database.sqlite.query("SELECT * FROM dashboard_settings").get();
     } finally {
       database.close();
@@ -5512,8 +5508,7 @@ test("a fresh database retains a durable zero target and its timestamp after reo
     try {
       const repositories = new Repositories(reopened);
       expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
-      expect(repositories.dashboardConcurrency(3)).toEqual({ limit: 0, active: 0, queued: 0 });
-      expect(repositories.dashboardStatus(32).concurrency).toEqual({ target: 0, active: 0 });
+      expect(concurrency(repositories)).toEqual({ limit: 0, active: 0, queued: 0 });
       expect(reopened.sqlite.query("SELECT * FROM dashboard_settings").get()).toEqual(setting);
     } finally {
       reopened.close();
@@ -5549,7 +5544,7 @@ for (const authority of ["assignment", "manual"] as const) {
       expect(repositories.claimNextReviewJob()).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(queued);
       expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual([]);
-      expect(repositories.dashboardConcurrency()).toEqual({ limit: 0, active: 0, queued: 1 });
+      expect(concurrency(repositories)).toEqual({ limit: 0, active: 0, queued: 1 });
 
       repositories.setDashboardConcurrencyTarget(1);
       const claimed = repositories.claimNextReviewJob();
@@ -5652,7 +5647,7 @@ test("two connections order pause before new claims and drain claims committed b
         const execSpy = spyOn(workerDatabase.sqlite, "exec").mockImplementation((sql) => {
           if (sql === "BEGIN IMMEDIATE") {
             // Commit the operator's pause after the candidate read but before claim authority is acquired.
-            expect(operator.setDashboardConcurrency(0)).toEqual({ limit: 0, active: 0, queued: 2 });
+            expect(saveConcurrency(operator, 0)).toEqual({ limit: 0, active: 0, queued: 2 });
             pauseWrites += 1;
           }
           return exec(sql);
@@ -5675,8 +5670,8 @@ test("two connections order pause before new claims and drain claims committed b
         const queued = workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(second.id);
         const runs = workerDatabase.sqlite.query("SELECT * FROM review_runs").all();
 
-        expect(operator.setDashboardConcurrency(0)).toEqual({ limit: 0, active: 1, queued: 1 });
-        expect(worker.dashboardConcurrency(3)).toEqual({ limit: 0, active: 1, queued: 1 });
+        expect(saveConcurrency(operator, 0)).toEqual({ limit: 0, active: 1, queued: 1 });
+        expect(concurrency(worker)).toEqual({ limit: 0, active: 1, queued: 1 });
         expect(workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id)).toEqual(
           committed,
         );
@@ -5685,7 +5680,7 @@ test("two connections order pause before new claims and drain claims committed b
         expect(worker.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
         expect(worker.heartbeatReviewJob(running.id, running.claimToken)).toBe("renewed");
         worker.completeReviewJob(running.id, running.claimToken, "APPROVED", { reason: "existing review drained" });
-        expect(operator.dashboardConcurrency()).toEqual({ limit: 0, active: 0, queued: 1 });
+        expect(concurrency(operator)).toEqual({ limit: 0, active: 0, queued: 1 });
         expect(worker.claimNextReviewJob()).toBeNull();
         expect(workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(second.id)).toEqual(queued);
         expect(workerDatabase.sqlite.query("SELECT id, state FROM review_runs").all()).toEqual([

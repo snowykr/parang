@@ -203,7 +203,7 @@ test("review admission preserves the effective-review guard despite epoch diverg
       readonly user: { readonly login: string };
     }[] = [];
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",

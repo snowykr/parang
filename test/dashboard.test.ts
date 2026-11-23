@@ -300,11 +300,11 @@ test("dashboard zero concurrency write responds successfully and survives a fres
   try {
     const repositories = new Repositories(database);
     const controls: Partial<DashboardControl> = {
-      status: () => repositories.dashboardStatus(3),
-      concurrency: () => repositories.dashboardStatus(3).concurrency,
+      status: () => repositories.dashboardStatus(),
+      concurrency: () => repositories.dashboardStatus().concurrency,
       setConcurrency: (value) => {
-        const result = repositories.setDashboardConcurrency(value);
-        return { target: result.limit, active: result.active };
+        repositories.setDashboardConcurrencyTarget(value);
+        return repositories.dashboardStatus().concurrency;
       },
     };
     const response = await handler(controls)(
@@ -2277,7 +2277,12 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain(".status-dot{display:none}");
   expect(page).not.toContain(".brand-mark");
   expect(page).toContain("card-top-actions");
-  expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
+  expect(page).not.toContain("/dashboard/api/repositories/require-passed-ci");
+  expect(page).toContain("/dashboard/api/repositories/settings");
+  expect(page).toContain("self.dataset.commentOnSelfReview='true'");
+  expect(page).toContain("ci.dataset.ciSource='true'");
+  expect(page).toContain("checks.dataset.requiredCiChecks='true'");
+  expect(page.match(/Saved in the database; config\.toml is not used for these settings\./g)).toHaveLength(2);
   expect(page).not.toContain(
     "Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.",
   );
@@ -2464,9 +2469,9 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
       commentOnSelfReview: true,
       useWebhook: true,
     };
-    repositories.seedRepository({
+    repositories.createRepository({
       ...repository,
-      reviewConfigId: policyReviewConfigId(repository),
+      reviewConfigId: policyReviewConfigId(repository, "github.com"),
       githubHost: "github.com",
     });
     const gateway = {
@@ -2483,7 +2488,7 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
       getPullRequestGraphQlChecks: async () => [{ name: "unrelated", state: "SUCCESS", bucket: "pass" }],
     } as unknown as GhGateway;
     const api = createProductionRepositoryCliApi({
-      config: { providers: {}, repositories: [] },
+      config: { providers: {} },
       repositories,
       gateway,
       webhookUrl: "",
@@ -2521,7 +2526,7 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
     expect(
       repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PENDING", undefined, {
         baseSha: "b".repeat(40),
-        reviewConfigId: policyReviewConfigId(repository),
+        reviewConfigId: policyReviewConfigId(repository, "github.com"),
       }),
     ).toBeNull();
     expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
@@ -2551,8 +2556,8 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
         ciSource: "graphql_status_check_rollup",
         commentOnSelfReview: true,
       };
-      const reviewConfigId = policyReviewConfigId(repository);
-      repositories.seedRepository({ ...repository, reviewConfigId, githubHost: "github.com" });
+      const reviewConfigId = policyReviewConfigId(repository, "github.com");
+      repositories.createRepository({ ...repository, reviewConfigId, githubHost: "github.com" });
       const stale = repositories.recordCiAndEnqueue(
         id,
         7,
@@ -2563,7 +2568,7 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
       );
       if (!stale) throw new Error("expected queued work before removing the repository");
       const api = createProductionRepositoryCliApi({
-        config: { providers: {}, repositories: [] },
+        config: { providers: {} },
         repositories,
         gateway: {} as GhGateway,
         webhookUrl: "",
@@ -2571,7 +2576,7 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
       });
       const runtime = { refreshCi: async () => undefined };
       const dashboard = handler(
-        createDashboardControls(repositories, runtime, 3, api, createReviewIngress(repositories, runtime)),
+        createDashboardControls(repositories, runtime, api, createReviewIngress(repositories, runtime)),
       );
       const removed = await dashboard(
         new Request(`http://localhost/dashboard/api/repositories/${encodeURIComponent(id)}`, {
@@ -2634,7 +2639,7 @@ test("dashboard repository creation never reports a derived ID for a conflicting
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.seedRepository({
+    repositories.createRepository({
       id: "legacy-widget",
       provider: "github",
       externalId: "acme/widget",
@@ -2833,31 +2838,63 @@ test("dashboard repository form submits only the URL creation contract", async (
   expect(refreshes).toBe(1);
 });
 
-test("dashboard require-passed-ci route validates and persists repository policy", async () => {
-  const calls: Array<{ repositoryId: string; requirePassedCi: boolean }> = [];
+test("dashboard settings route saves require passed CI and reports whether reviews were stopped", async () => {
+  const repository = {
+    id: "repo",
+    provider: "github" as const,
+    externalId: "acme/repo",
+    owner: "acme",
+    name: "repo",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: true,
+    reviewConfigId: "a".repeat(64),
+  };
+  const calls: unknown[] = [];
+  let nextReviewConfigId = "b".repeat(64);
   const dashboard = handler({
     repositories: {
-      list: () => [],
+      list: () => [repository],
       status: () => [],
       add: () => undefined,
       remove: () => false,
-      setRequirePassedCi: (repositoryId, requirePassedCi) => {
-        calls.push({ repositoryId, requirePassedCi });
-        return "updated";
+      update: async (id, patch) => {
+        calls.push({ id, patch });
+        return { repository: { ...repository, ...patch, reviewConfigId: nextReviewConfigId }, outcome: "updated" };
       },
     },
   });
   const request = (body: unknown) =>
-    new Request("http://localhost/dashboard/api/repositories/require-passed-ci", {
+    new Request("http://localhost/dashboard/api/repositories/settings", {
       method: "POST",
       headers: { authorization: auth, "content-type": "application/json" },
       body: JSON.stringify(body),
     });
   const response = await dashboard(request({ repositoryId: "repo", requirePassedCi: false }));
   expect(response.status).toBe(200);
-  expect(await response.json()).toEqual({ status: "updated", repositoryId: "repo", requirePassedCi: false });
-  expect(calls).toEqual([{ repositoryId: "repo", requirePassedCi: false }]);
+  expect(await response.json()).toEqual({
+    status: "updated",
+    repositoryId: "repo",
+    requirePassedCi: false,
+    reviewsStopped: true,
+  });
+  nextReviewConfigId = repository.reviewConfigId;
+  expect(await (await dashboard(request({ repositoryId: "repo", requirePassedCi: true }))).json()).toMatchObject({
+    reviewsStopped: false,
+  });
+  expect(calls).toEqual([
+    { id: "repo", patch: { requirePassedCi: false } },
+    { id: "repo", patch: { requirePassedCi: true } },
+  ]);
   expect((await dashboard(request({ repositoryId: "repo", requirePassedCi: false, extra: true }))).status).toBe(400);
+  const removed = await dashboard(
+    new Request("http://localhost/dashboard/api/repositories/require-passed-ci", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({ repositoryId: "repo", requirePassedCi: false }),
+    }),
+  );
+  expect(removed.status).toBe(404);
 });
 
 test("dashboard webhook toggle is strict, same-origin, and reports convergence", async () => {
