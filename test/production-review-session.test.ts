@@ -1090,9 +1090,9 @@ for (const scenario of [
         return originalFence(input);
       });
       let analyzed = false;
+      let coherentReads = 0;
       let posts = 0;
       let identities = 0;
-      let coherentReads = 0;
       let cleaned = false;
       let postedArgs: readonly string[] = [];
       let postedPayload: Record<string, unknown> | undefined;
@@ -1114,6 +1114,7 @@ for (const scenario of [
         ...(analyzed && scenario === "head_drift" ? { headRefOid: "d".repeat(40) } : {}),
         ...(analyzed && scenario === "base_drift" ? { baseRefOid: "d".repeat(40) } : {}),
         ...(analyzed && scenario === "description_drift" ? { body: "Changed description" } : {}),
+        ...(coherentReads > 0 && scenario === "description_edit_at_start" ? { body: "Edited description" } : {}),
         ...(analyzed && scenario === "mode_drift" ? { requestedReviewers: [] } : {}),
         ...(analyzed && scenario === "author_drift" ? { authorLogin: "other" } : {}),
       });
@@ -1196,6 +1197,8 @@ for (const scenario of [
           runReviewSession: async (input) => {
             expect(input).toMatchObject({ headSha, baseSha });
             expect(JSON.parse(input.readonlyContext).pullRequest.headRefOid).toBe(headSha);
+            // The re-read description, not the one admitted, is what the review analyses.
+            if (scenario === "description_edit_at_start") expect(input.readonlyContext).toContain("Edited description");
             expect(input.environment?.PARANG_GITHUB_USER_TOKEN).toBeUndefined();
             expect(input.environment?.GH_TOKEN).toBeUndefined();
             expect(input.diagnostics?.executionPath).toStartWith(join(fixtureWorkspaceRoot, ".review-diagnostics"));
