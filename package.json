@@ -33,6 +33,6 @@
     "@gajae-code/ai": "0.20.0",
     "@gajae-code/coding-agent": "0.20.0",
     "@gajae-code/utils": "0.20.0",
-    "undici": "7.30.0"
+    "undici": "7.30.1"
   }
 }
