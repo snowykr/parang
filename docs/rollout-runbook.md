@@ -782,7 +782,9 @@ queued or running (`terminal`), when it was already published for that head and
 request (`blocked_publication_committed`), while a review POST for the head it
 would review is unresolved (`blocked_publication_unresolved`), or when the pull
 request is closed or merged (`blocked_closed`); the dashboard answers 409 with
-that code and the CLI exits 4 (`CONFLICT`) with the reason. The same 409 /
+that code and the CLI exits 4 (`CONFLICT`) with the reason. While a pull request
+is closed, its failed or cancelled manual review has no card; after reopening,
+run it again with `parang review retry <job-id>` or a new review request. The same 409 /
 `CONFLICT` with `blocked_stale` means the pull request's current state did not
 admit an attempt, for example because a stop was recorded or released while the
 retry was in flight. A manual review request (dashboard **Queue review**,
