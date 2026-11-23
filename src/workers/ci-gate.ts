@@ -45,6 +45,8 @@ export interface CiObservation {
   readonly projectionDigest?: string;
   readonly intentProjection?: PullRequestIntentProjectionV1;
   readonly failedChecks?: readonly CiCheckFailure[];
+  /** With status CANCELLED: GitHub reports the pull request closed without merge. */
+  readonly pullRequestClosed?: true;
 }
 
 /** Retains captured evidence without asserting that it belongs to current policy. */
@@ -180,6 +182,9 @@ export function processCiObservation(
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
     observationPolicy: observation,
     ...(descriptionSnapshot === undefined ? {} : { descriptionSnapshot }),
+    ...(observation.status === "CANCELLED" && observation.pullRequestClosed === true
+      ? { pullRequestClosed: true }
+      : {}),
   });
   return { job: result.job, cancelledClaims: result.cancelledClaims };
 }

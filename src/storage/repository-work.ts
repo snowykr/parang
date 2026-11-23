@@ -292,6 +292,16 @@ const newestAttemptRowid = (repositoryId: string, pullRequestNumber: string): st
     WHERE newest.repository_id = ${repositoryId} AND newest.pull_request_number = ${pullRequestNumber}
     ORDER BY ${newestAttemptFirst("newest")} LIMIT 1)`;
 /**
+ * Whether a closed or merged observation of a pull request (the completed
+ * review snapshot `snapshot`) still holds for the dashboard: not once the
+ * pull request's newest attempt was requested after it, as when the operator
+ * runs the review again after a reopen.
+ */
+const terminalObservationHolds = (snapshot: string): string =>
+  `NOT EXISTS (SELECT 1 FROM review_jobs AS attempt
+    WHERE attempt.rowid = ${newestAttemptRowid(`${snapshot}.repository_id`, `${snapshot}.pull_request_number`)}
+      AND julianday(attempt.requested_at) > julianday(${snapshot}.observed_at))`;
+/**
  * The manual review whose card is in the Inactive lane with Retry, as SQL over
  * `jobs`: the newest attempt of its pull request, failed or cancelled other
  * than above. The dashboard leaves it out while its pull request is closed or
@@ -360,6 +370,8 @@ export interface CiObservationAdmissionInput {
   /** Original captured source metadata; absent values remain absent in CI evidence. */
   readonly observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string };
   readonly descriptionSnapshot?: ReviewDescriptionSnapshotInput;
+  /** With status CANCELLED: GitHub reports the pull request closed without merge. */
+  readonly pullRequestClosed?: boolean;
 }
 
 export interface CiCancelledReviewClaim {
@@ -1238,7 +1250,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch
               AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')) AS publication_fenced
         FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
-        ORDER BY requested_at DESC LIMIT 1`,
+        ORDER BY ${newestAttemptFirst("review_jobs")} LIMIT 1`,
       )
       .get(repositoryId, pullRequestNumber, headSha);
     return (
@@ -1912,10 +1924,13 @@ export class RepositoryWork extends RepositoryLifecycle {
           status: string;
           stale_reason: string | null;
           observed_at: string;
+          terminal_holds: number;
         },
         []
       >(
-        `SELECT repository_id, pull_request_number, head_sha, status, stale_reason, observed_at FROM completed_review_snapshots
+        `SELECT repository_id, pull_request_number, head_sha, status, stale_reason, observed_at,
+          ${terminalObservationHolds("snapshots")} AS terminal_holds
+         FROM completed_review_snapshots AS snapshots
          WHERE rowid IN (SELECT MAX(rowid) FROM completed_review_snapshots GROUP BY repository_id, pull_request_number)`,
       )
       .all();
@@ -1926,9 +1941,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       currentSnapshots
         .filter(
           (row) =>
-            row.status === "MERGED" ||
-            (row.status === "STALE" &&
-              ["closed", "merged", "merged_with_fix", "dismissed"].includes(row.stale_reason ?? "")),
+            row.terminal_holds === 1 &&
+            (row.status === "MERGED" ||
+              (row.status === "STALE" &&
+                ["closed", "merged", "merged_with_fix", "dismissed"].includes(row.stale_reason ?? ""))),
         )
         .map((row) => `${row.repository_id}:${row.pull_request_number}`),
     );
@@ -3285,6 +3301,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       JOIN completed_review_snapshots AS current ON current.rowid = current_completed_snapshots.rowid
       WHERE current.status = 'STALE'
       AND current.stale_reason IN ('closed', 'merged', 'merged_with_fix')
+      AND ${terminalObservationHolds("current")}
       `)
         .all()
         .map((row) => `${row.repository_id}:${row.pull_request_number}:${row.head_sha.toLowerCase()}`),
@@ -3863,8 +3880,9 @@ export class RepositoryWork extends RepositoryLifecycle {
   /**
    * Historical terminal jobs are candidate seeds only; they never render
    * directly. A manual review with an Inactive card is one, so the closure of
-   * its pull request is observed and hides the card. A pull request whose
-   * newest observation is terminal is no candidate.
+   * its pull request is observed and hides the card. A job is no candidate
+   * while its pull request's newest observation is terminal and was made
+   * after the job was requested.
    */
   listTerminalReviewCandidates(
     repositoryId: string,
@@ -3881,6 +3899,7 @@ export class RepositoryWork extends RepositoryLifecycle {
            WHERE terminal.repository_id = jobs.repository_id
              AND terminal.pull_request_number = jobs.pull_request_number
              AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed')))
+             AND julianday(terminal.observed_at) >= julianday(jobs.requested_at)
              AND NOT EXISTS (
                SELECT 1 FROM completed_review_snapshots AS newer
                WHERE newer.repository_id = terminal.repository_id
@@ -4210,6 +4229,15 @@ export class RepositoryWork extends RepositoryLifecycle {
         .all(input.repositoryId, input.pullRequestNumber, input.headSha);
 
       if (input.descriptionSnapshot) this.insertOrGetReviewDescriptionSnapshot(input.descriptionSnapshot);
+      const liveBeforeClosure =
+        input.status === "CANCELLED" && input.pullRequestClosed === true
+          ? this.database.sqlite
+              .query<{ id: string }, [string, number, string]>(
+                "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND state IN ('QUEUED', 'RUNNING')",
+              )
+              .all(input.repositoryId, input.pullRequestNumber, input.headSha)
+              .map((live) => live.id)
+          : [];
       const job = this.recordCiAndEnqueue(
         input.repositoryId,
         input.pullRequestNumber,
@@ -4223,6 +4251,24 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.authorizationFingerprint,
         input.observationPolicy,
       );
+      // A review the closure ended records the closure at once, whether or
+      // not completed-review discovery searches this repository: its card
+      // leaves the dashboard while Retry would be refused as closed.
+      if (
+        liveBeforeClosure.length > 0 &&
+        this.database.sqlite
+          .query<{ id: string }, [string]>(
+            "SELECT id FROM review_jobs WHERE id IN (SELECT value FROM json_each(?)) AND state = 'CANCELLED' LIMIT 1",
+          )
+          .get(JSON.stringify(liveBeforeClosure)) !== null
+      )
+        this.recordCompletedReviewSnapshot({
+          repositoryId: input.repositoryId,
+          pullRequestNumber: input.pullRequestNumber,
+          headSha: input.headSha,
+          status: "STALE",
+          staleReason: "closed",
+        });
       const cancelledClaims = priorClaims.flatMap((claim): CiCancelledReviewClaim[] => {
         const run = this.database.sqlite
           .query<{ state: string }, [string, string, string, string | null, string | null]>(

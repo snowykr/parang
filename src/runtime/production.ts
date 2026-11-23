@@ -726,6 +726,7 @@ async function createProductionRoleRuntime(
             pullRequestNumber: entry.pullRequestNumber,
             headSha: entry.headSha,
             status: "CANCELLED",
+            ...(observed.state === "CLOSED" ? { pullRequestClosed: true } : {}),
           });
           continue;
         }
@@ -798,7 +799,13 @@ async function createProductionRoleRuntime(
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pr.authorLogin);
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (pr.state === "CLOSED" || pr.state === "MERGED")
-        return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber,
+          headSha,
+          status: "CANCELLED",
+          ...(pr.state === "CLOSED" ? { pullRequestClosed: true } : {}),
+        };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
       const coherent = await observeCoherentPullRequest(readGateway, repository, pullRequestNumber, headSha);
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
@@ -806,7 +813,13 @@ async function createProductionRoleRuntime(
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (observed.state === "CLOSED" || observed.state === "MERGED")
-        return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber,
+          headSha,
+          status: "CANCELLED",
+          ...(observed.state === "CLOSED" ? { pullRequestClosed: true } : {}),
+        };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
       options.metrics?.api("refresh_ci", "success");
       const description = coherent.description;
