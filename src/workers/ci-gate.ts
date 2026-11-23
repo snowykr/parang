@@ -7,6 +7,7 @@ import {
   type ReviewIdentity,
   type ReviewJob,
 } from "../storage/repositories.js";
+import type { CompletedReviewObservation } from "../storage/repository-types.js";
 import type { CiCancelledReviewClaim } from "../storage/repository-work.js";
 
 export interface CiCheckFailure {
@@ -45,8 +46,8 @@ export interface CiObservation {
   readonly projectionDigest?: string;
   readonly intentProjection?: PullRequestIntentProjectionV1;
   readonly failedChecks?: readonly CiCheckFailure[];
-  /** With status CANCELLED: GitHub reports the pull request closed without merge. */
-  readonly pullRequestClosed?: true;
+  /** With status CANCELLED: what completed-review discovery records for the closed or merged pull request. */
+  readonly endedPullRequest?: CompletedReviewObservation;
 }
 
 /** Retains captured evidence without asserting that it belongs to current policy. */
@@ -182,8 +183,8 @@ export function processCiObservation(
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
     observationPolicy: observation,
     ...(descriptionSnapshot === undefined ? {} : { descriptionSnapshot }),
-    ...(observation.status === "CANCELLED" && observation.pullRequestClosed === true
-      ? { pullRequestClosed: true }
+    ...(observation.status === "CANCELLED" && observation.endedPullRequest !== undefined
+      ? { endedPullRequest: observation.endedPullRequest }
       : {}),
   });
   return { job: result.job, cancelledClaims: result.cancelledClaims };
