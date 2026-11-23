@@ -3,8 +3,8 @@
 # Notification targets are set in parang.env (PARANG_DISCORD_WEBHOOK_URL and friends).
 # Repositories, their settings and review concurrency live in the database: manage
 # them with `parang repo ...` or the dashboard. This file does not hold them.
-# The runtime processes queued pull requests automatically after exact-head CI passes.
-# Formal reviews are published only after exact-head CI passes.
+# Automatic reviews wait while exact-head CI is running and, in a repository that
+# requires passed CI, until it passes; manual requests and retries do not wait.
 # Omit [gjc] to use the service default preset ("review-luna"). Set gjc.preset
 # only to an exact profile name already present in the service-owned GJC agent
 # directory. Each review execution rereads this file and captures the preset;
