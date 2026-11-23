@@ -41,7 +41,7 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
         commentOnSelfReview: true,
         ciSource: "rest_check_runs",
       },
-      providers: {},
+      githubHost: "github.com",
       reviewPolicy: {
         policyBinding: binding,
         policyBindingDigest: gjcReviewPolicyDigest(),
@@ -157,4 +157,9 @@ test("policy identity rotates when passed-CI admission changes", () => {
     policyReviewConfigId({ ...repository, ciSource: "graphql_status_check_rollup" }),
   );
   expect(policyReviewConfigId(repository)).toBe(policyReviewConfigId({ ...repository, useWebhook: true }));
+});
+
+test("policy identity binds the normalised GitHub host, not the apiUrl text", () => {
+  expect(policyReviewConfigId(repository)).toBe(policyReviewConfigId(repository, "github.com"));
+  expect(policyReviewConfigId(repository)).not.toBe(policyReviewConfigId(repository, "github.enterprise.example"));
 });

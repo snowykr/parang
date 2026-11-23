@@ -181,7 +181,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const githubHost = configuredGitHubHost(options.config) ?? "github.com";
   const policy = (repository: RepositoryInput | RepositoryConfig): RepositoryConfig => ({
     ...policyRepository(repository),
-    reviewConfigId: policyReviewConfigId(repository, options.config.providers),
+    reviewConfigId: policyReviewConfigId(repository, githubHost),
     policyDigest: gjcReviewPolicyDigest(),
   });
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
@@ -515,7 +515,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       ...parsed,
       enabled: false,
       listed: false,
-      reviewConfigId: policyReviewConfigId(parsed, options.config.providers),
+      reviewConfigId: policyReviewConfigId(parsed, githubHost),
       policyDigest: gjcReviewPolicyDigest(),
       githubHost,
     });
@@ -543,7 +543,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       }
       const normalized = {
         ...parsed,
-        reviewConfigId: policyReviewConfigId(parsed, options.config.providers),
+        reviewConfigId: policyReviewConfigId(parsed, githubHost),
         policyDigest: gjcReviewPolicyDigest(),
         githubHost,
       };
@@ -582,7 +582,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             throw new ControlError("USAGE", "a repository with automatic reviews off cannot have webhooks enabled");
           return {
             input: { ...current, ...parsed },
-            nextReviewConfigId: policyReviewConfigId(parsed, options.config.providers),
+            nextReviewConfigId: policyReviewConfigId(parsed, githubHost),
             webhookIntent,
           };
         })

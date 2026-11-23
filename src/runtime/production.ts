@@ -4,7 +4,6 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ControlPlaneRuntime } from "../cli/daemon/lifecycle.js";
 import type { ReviewWorkerRuntime } from "../cli/daemon/review-worker.js";
-import { policyReviewConfigId } from "../cli/policy-identity.js";
 import { resolveGjcPreset } from "../config/gjc-preset.js";
 import { loadConfigFile } from "../config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../config/types.js";
@@ -1503,9 +1502,7 @@ async function createProductionRoleRuntime(
               !liveRepository ||
               liveHost !== identityHost ||
               liveRepository.githubHost !== liveHost ||
-              liveRepository.reviewConfigId !== job.reviewConfigId ||
-              policyReviewConfigId(liveRepository, liveConfig.providers) !==
-                policyReviewConfigId(repository, options.config.providers)
+              liveRepository.reviewConfigId !== job.reviewConfigId
             )
               return reject("review_config_changed");
             if (gjcReviewPolicyDigest() !== job.policyDigest || liveRepository.policyDigest !== job.policyDigest)
@@ -1527,8 +1524,6 @@ async function createProductionRoleRuntime(
               )
             )
               return reject("request_not_active");
-            const finalConfig =
-              options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
             // No further asynchronous work before the fence: assignment and
             // head come from the same, latest authenticated PR view.
             const target = posting ? await gateway.getPullRequest(reviewRef) : current;
@@ -1539,12 +1534,7 @@ async function createProductionRoleRuntime(
             if (target.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase())
               return reject("request_not_active");
             const finalRepository = options.repositories.getRepository(repository.id);
-            if (
-              !finalRepository ||
-              finalRepository.reviewConfigId !== job.reviewConfigId ||
-              policyReviewConfigId(finalRepository, finalConfig.providers) !==
-                policyReviewConfigId(repository, options.config.providers)
-            )
+            if (!finalRepository || finalRepository.reviewConfigId !== job.reviewConfigId)
               return reject("review_config_changed");
             if (finalRepository.policyDigest !== job.policyDigest || gjcReviewPolicyDigest() !== job.policyDigest)
               return reject("controller_policy_changed");

@@ -1,0 +1,165 @@
+// The database is the only authority for what the dashboard and CLI can change.
+// These tests start the real control-plane entrypoint (runDaemon) in a child
+// process with a fake review runtime, against a file-backed database.
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+
+const controlEntry = new URL("../src/cli/daemon/run.ts", import.meta.url).href;
+
+let directory: string;
+let configPath: string;
+let databasePath: string;
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), "parang-settings-authority-"));
+  configPath = join(directory, "config.toml");
+  databasePath = join(directory, "state.sqlite");
+  await writeFile(
+    join(directory, "daemon.ts"),
+    `
+import { runDaemon } from ${JSON.stringify(controlEntry)};
+const runtime = {
+  refreshCi: async () => undefined,
+  executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+  diagnose: (diagnostic) => console.error(String(diagnostic.error)),
+};
+try {
+  await runDaemon(process.env.CONFIG, runtime);
+} catch (error) { console.error(String(error)); process.exitCode = 1; }
+`,
+  );
+});
+afterEach(async () => {
+  await rm(directory, { recursive: true, force: true });
+});
+
+function availablePort(): number {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = server.port!;
+  server.stop(true);
+  return port;
+}
+
+interface RunningDaemon {
+  readonly http: (path: string, body?: unknown) => Promise<{ status: number; body: unknown }>;
+  /** Stops the daemon and returns its stderr. */
+  readonly stop: () => Promise<string>;
+}
+
+/** Starts the control plane and resolves once its HTTP listener answers; rejects with stderr if it exits. */
+async function startDaemon(environment: Readonly<Record<string, string>> = {}): Promise<RunningDaemon> {
+  const port = availablePort();
+  const child = Bun.spawn([process.execPath, join(directory, "daemon.ts")], {
+    env: {
+      ...process.env,
+      CONFIG: configPath,
+      PARANG_DATABASE_PATH: databasePath,
+      PARANG_GITHUB_USER_TOKEN: "fixture-token",
+      PARANG_GITHUB_USER_LOGIN: "fixture",
+      PARANG_HTTP_HOST: "127.0.0.1",
+      PARANG_HTTP_PORT: String(port),
+      PARANG_POLL_INTERVAL_MS: "30000",
+      PARANG_GITHUB_WEBHOOK_SECRET: "",
+      PARANG_DASHBOARD_TRUST_TAILNET: "true",
+      ...environment,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const stderr = new Response(child.stderr).text();
+  void new Response(child.stdout).text();
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    if (child.exitCode !== null) throw new Error(`daemon exited ${child.exitCode}: ${await stderr}`);
+    try {
+      if ((await fetch(`http://127.0.0.1:${port}/metrics`, { signal: AbortSignal.timeout(500) })).ok) break;
+    } catch {
+      // Not listening yet.
+    }
+    if (Date.now() > deadline) {
+      child.kill("SIGKILL");
+      throw new Error(`daemon did not start: ${await stderr}`);
+    }
+    await Bun.sleep(20);
+  }
+  return {
+    http: async (path, body) => {
+      const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+      });
+      return { status: response.status, body: await response.json() };
+    },
+    stop: async () => {
+      child.kill("SIGTERM");
+      expect(await child.exited).toBe(0);
+      return await stderr;
+    },
+  };
+}
+
+function withRepositories<T>(use: (repositories: Repositories, database: ParangDatabase) => T): T {
+  const database = new ParangDatabase(databasePath);
+  try {
+    return use(new Repositories(database), database);
+  } finally {
+    database.close();
+  }
+}
+
+const widget = {
+  id: "widget",
+  provider: "github" as const,
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+};
+
+test("writing the same GitHub host differently keeps every review identity and the queue", async () => {
+  await writeFile(configPath, "repositories = []\n[providers.github]\n");
+  withRepositories((repositories) =>
+    repositories.createRepository({
+      ...widget,
+      githubHost: "github.com",
+      reviewConfigId: "0".repeat(64),
+      policyDigest: gjcReviewPolicyDigest(),
+    }),
+  );
+  // The first start computes the current identity for the row.
+  await (await startDaemon()).stop();
+  const reviewConfigId = withRepositories((repositories) => repositories.getRepository("widget")?.reviewConfigId);
+  expect(reviewConfigId).toMatch(/^[0-9a-f]{64}$/);
+  const queued = withRepositories((repositories) => {
+    const description = createDescriptionObservationV1({ title: "Fixture", body: "Same host" });
+    const job = repositories.recordCiAndEnqueue("widget", 7, "a".repeat(40), "PASSED", undefined, {
+      baseSha: "b".repeat(40),
+      reviewConfigId: reviewConfigId!,
+      policyDigest: gjcReviewPolicyDigest(),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!job) throw new Error("expected a queued review");
+    return job;
+  });
+
+  for (const apiUrl of ['"https://api.github.com"', '"https://api.github.com/"']) {
+    await writeFile(configPath, `repositories = []\n[providers.github]\napiUrl = ${apiUrl}\n`);
+    await (await startDaemon()).stop();
+    withRepositories((repositories, database) => {
+      expect(repositories.getRepository("widget")?.reviewConfigId).toBe(reviewConfigId);
+      const job = database.sqlite
+        .query<{ review_config_id: string; completion_code: string | null }, [string]>(
+          "SELECT review_config_id, completion_code FROM review_jobs WHERE id = ?",
+        )
+        .get(queued.id);
+      expect(job).toEqual({ review_config_id: reviewConfigId!, completion_code: null });
+    });
+  }
+}, 60_000);

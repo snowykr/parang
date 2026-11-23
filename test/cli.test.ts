@@ -1698,7 +1698,7 @@ test("remote lifecycle preserves durable policy across CLI instances and re-adds
     expect(JSON.parse(output.stdout.at(-1)!).data).toMatchObject({ outcome: "added", repository: { id: "widget" } });
     const added = repositories.getEnabledRepository("widget")!;
     expect(added.policyDigest).toBe(gjcReviewPolicyDigest());
-    expect(added.reviewConfigId).toBe(policyReviewConfigId(added, config.providers));
+    expect(added.reviewConfigId).toBe(policyReviewConfigId(added));
     expect(
       await run([
         "repo",
@@ -1864,7 +1864,7 @@ test("repository policy patches merge with the authoritative row after interleav
       webhookLastError: "retry",
       webhookAttempts: 3,
     });
-    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored, config.providers));
+    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored));
     expect(updated.repository.enabled).toBe(false);
     await expect(api.update!(repository.id, { useWebhook: true })).rejects.toMatchObject({ code: "USAGE" });
     expect(other.listRepositories().find((item) => item.id === repository.id)).toEqual(stored);
@@ -1873,7 +1873,7 @@ test("repository policy patches merge with the authoritative row after interleav
     const afterEnable = other.listRepositories().find((item) => item.id === repository.id)!;
     expect(enabled.repository.enabled).toBe(true);
     expect(afterEnable).toMatchObject({ enabled: true, requirePassedCi: false, webhookId: 123 });
-    expect(afterEnable.reviewConfigId).toBe(policyReviewConfigId(afterEnable, config.providers));
+    expect(afterEnable.reviewConfigId).toBe(policyReviewConfigId(afterEnable));
 
     repositories.applyRepositoryPolicy = (id, prepare) => {
       expect(repositories.listRepositories().find((item) => item.id === id)!.useWebhook).toBe(false);
@@ -1891,7 +1891,7 @@ test("repository policy patches merge with the authoritative row after interleav
       webhookState: "enabled",
       ciSource: "graphql_status_check_rollup",
     });
-    expect(active.reviewConfigId).toBe(policyReviewConfigId(active, config.providers));
+    expect(active.reviewConfigId).toBe(policyReviewConfigId(active));
   } finally {
     otherDatabase.close();
     database.close();

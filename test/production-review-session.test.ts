@@ -4324,6 +4324,70 @@ test("production keeps queued admission identity stable across a preset-only edi
   }
 });
 
+test("production publishes a review when the file names the same GitHub host differently during analysis", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-production-same-host-"));
+  const configPath = join(root, "config.json");
+  const database = new ParangDatabase(":memory:");
+  const configText = (apiUrl?: string) =>
+    JSON.stringify({ providers: { github: apiUrl === undefined ? {} : { apiUrl } }, repositories: [] });
+  try {
+    await writeFile(configPath, configText());
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const requestedAt = "2026-09-05T08:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt,
+    });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getPullRequestChecks: async () => checks,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
+      listReviewRequestedPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+      getPullRequestReviews: async () => [],
+    } as unknown as GhGateway);
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [] },
+      configPath,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        runReviewSession: async () => {
+          // Edited while the model runs: the same host, spelled out with a trailing slash.
+          await writeFile(configPath, configText("https://api.github.com/"));
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} }, repositories: [] },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    const observation = await control.refreshCi(repository, 7, headSha);
+    processCiObservation(repositories, { ...observation!, reviewRequestAt: requestedAt });
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("production rejects exact-head drift after long-running analysis", async () => {
   const database = new ParangDatabase(":memory:");
   try {

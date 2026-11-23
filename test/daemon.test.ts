@@ -271,8 +271,8 @@ test("daemon policy identity binds the controller execution contract", () => {
       repositories: [configured],
     };
     seedRepositoryPolicies(config, repositories);
-    expect(repositories.listRepositories()[0]?.reviewConfigId).toBe(policyReviewConfigId(configured, config.providers));
-    expect(policyReviewConfigId(configured, config.providers)).not.toBe(policyReviewConfigId(configured, {}));
+    expect(repositories.listRepositories()[0]?.reviewConfigId).toBe(policyReviewConfigId(configured));
+    expect(policyReviewConfigId(configured)).not.toBe(policyReviewConfigId(configured, "git.example.com"));
   } finally {
     database.close();
   }
@@ -311,7 +311,7 @@ test("daemon binds unbound legacy repositories to the configured host and keeps 
 
       const stored = (id: string) => repositories.listRepositories().find((candidate) => candidate.id === id)!;
       expect(stored(legacy.id)).toMatchObject({ enabled: configuredLegacy, githubHost: host });
-      expect(stored(legacy.id).reviewConfigId).toBe(policyReviewConfigId(stored(legacy.id), providers));
+      expect(stored(legacy.id).reviewConfigId).toBe(policyReviewConfigId(stored(legacy.id), host));
       expect(stored(added.id)).toMatchObject({ githubHost: host });
       expect(stored(existing.id)).toMatchObject({ githubHost: host });
 
@@ -346,7 +346,7 @@ test("binding an unbound repository at daemon start cancels that repository's li
     const config: ParangConfig = { providers: {}, repositories: [] };
     const { githubHost: _githubHost, ...unbound } = repository;
     // The stored identity is already current, so only the host binding changes.
-    const reviewConfigId = policyReviewConfigId(unbound, config.providers);
+    const reviewConfigId = policyReviewConfigId(unbound);
     const policyDigest = gjcReviewPolicyDigest();
     repositories.upsertRepository({ ...unbound, reviewConfigId, policyDigest });
     const enqueue = (pullRequestNumber: number, head: string) => {
@@ -425,7 +425,7 @@ test("daemon startup reconciles a stale repository policy identity without chang
     seedRepositoryPolicies(config, repositories);
 
     expect(repositories.listRepositories()[0]).toMatchObject({
-      reviewConfigId: policyReviewConfigId(configured, config.providers),
+      reviewConfigId: policyReviewConfigId(configured),
       commentOnSelfReview: false,
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
@@ -548,8 +548,8 @@ test("empty policy seed repairs DB-only repositories without changing history or
       requiredCiChecks: ["Legacy"],
       commentOnSelfReview: true,
     };
-    const activeReviewConfigId = policyReviewConfigId(activeSettings, config.providers);
-    const disabledReviewConfigId = policyReviewConfigId(disabledSettings, config.providers);
+    const activeReviewConfigId = policyReviewConfigId(activeSettings);
+    const disabledReviewConfigId = policyReviewConfigId(disabledSettings);
     const digest = gjcReviewPolicyDigest();
     const oldDigest = "1".repeat(64);
     repositories.upsertRepository({
@@ -651,15 +651,10 @@ test("empty policy seed applies DB-only review identity transitions with normal 
       requirePassedCi: true,
       requiredCiChecks: ["Build"],
     };
-    const previousProviders: ParangConfig["providers"] = {
-      github: { apiUrl: "https://api.github.com" },
-    };
-    const config: ParangConfig = {
-      providers: { github: { apiUrl: "https://github.com" } },
-      repositories: [],
-    };
-    const previousReviewConfigId = policyReviewConfigId(settings, previousProviders);
-    const currentReviewConfigId = policyReviewConfigId(settings, config.providers);
+    const config: ParangConfig = { providers: {}, repositories: [] };
+    // Stored under an older setting; the start recomputes it from the row.
+    const previousReviewConfigId = policyReviewConfigId({ ...settings, requiredCiChecks: ["Old"] });
+    const currentReviewConfigId = policyReviewConfigId(settings);
     expect(currentReviewConfigId).not.toBe(previousReviewConfigId);
     const digest = gjcReviewPolicyDigest();
     repositories.upsertRepository({
@@ -714,9 +709,9 @@ test("DB-only policy reseeding waits for an authenticated PASSED refresh before 
       requirePassedCi: true,
     };
     const config: ParangConfig = { providers: {}, repositories: [] };
-    const previousReviewConfigId = policyReviewConfigId(settings, config.providers);
+    const previousReviewConfigId = policyReviewConfigId(settings);
     const currentSettings = { ...settings, requirePassedCi: false };
-    const currentReviewConfigId = policyReviewConfigId(currentSettings, config.providers);
+    const currentReviewConfigId = policyReviewConfigId(currentSettings);
     expect(currentReviewConfigId).not.toBe(previousReviewConfigId);
     const policyDigest = gjcReviewPolicyDigest();
     const requestEpoch = "2026-08-25T00:00:00.000Z";

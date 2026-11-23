@@ -57,7 +57,7 @@ const listedBase = {
 /** config.toml lists acme/widget; the daemon seeds it at every start. */
 const config: ParangConfig = { providers: { github: {} }, repositories: [listedBase] };
 // The seeded identity, exactly as seedRepositoryPolicies computes it.
-const listed = { ...listedBase, reviewConfigId: policyReviewConfigId(listedBase, config.providers) };
+const listed = { ...listedBase, reviewConfigId: policyReviewConfigId(listedBase) };
 const ONE_OFF = "other/tool";
 const ONE_OFF_ID = githubRepositoryId(ONE_OFF);
 const url = (slug: string, number: number) => `https://github.com/${slug}/pull/${number}`;
@@ -349,7 +349,7 @@ test("a manual review of an unregistered repository records it once, unlisted, a
       useWebhook: false,
       githubHost: "github.com",
     });
-    expect(row.reviewConfigId).toBe(policyReviewConfigId({ ...row, enabled: true }, config.providers));
+    expect(row.reviewConfigId).toBe(policyReviewConfigId({ ...row, enabled: true }));
     // A repeated request returns the existing outcome and creates no second row.
     const again = await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url(ONE_OFF, 7) } });
     expect(again.status).toBe(200);

@@ -766,7 +766,7 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       );
   }
   for (const repository of config.repositories) {
-    const reviewConfigId = policyReviewConfigId(repository, config.providers);
+    const reviewConfigId = policyReviewConfigId(repository, githubHost);
     repositories.seedRepository({
       ...repository,
       reviewConfigId,
@@ -777,7 +777,7 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
   for (const repository of repositories.listRepositories()) {
     repositories.reconcileRepositoryPolicy(
       repository.id,
-      policyReviewConfigId(repository, config.providers),
+      policyReviewConfigId(repository, githubHost),
       repository.commentOnSelfReview,
       policyDigest,
       githubHost,

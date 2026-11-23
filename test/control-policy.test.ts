@@ -199,7 +199,7 @@ test("policy updates preserve webhook metadata and rotate the durable review ide
           ciSource: "graphql_status_check_rollup",
           requiredCiChecks: ["Required CI"],
         },
-        {},
+        "github.com",
       ),
     );
     expect(stored.reviewConfigId).not.toBe(initialIdentity);
@@ -277,7 +277,7 @@ test("seeding preserves durable repository mutations and rejects provider host r
       commentOnSelfReview: false,
       ciSource: "graphql_status_check_rollup",
     });
-    expect(first.reviewConfigId).toBe(policyReviewConfigId(first, config.providers));
+    expect(first.reviewConfigId).toBe(policyReviewConfigId(first));
 
     const providerConfig: ParangConfig = {
       ...config,
@@ -310,7 +310,7 @@ test("seeding binds an unbound durable-only repository to the configured host", 
         id: baseRepository.id,
         enabled: true,
         githubHost: "github.enterprise.example",
-        reviewConfigId: policyReviewConfigId(baseRepository, config.providers),
+        reviewConfigId: policyReviewConfigId(baseRepository, "github.enterprise.example"),
       },
     ]);
   } finally {
@@ -387,7 +387,7 @@ test("seeding revokes stale work without replaying sealed authority and permits 
       commentOnSelfReview: false,
       useWebhook: true,
     });
-    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted, changedConfig.providers));
+    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted));
     expect(persisted.reviewConfigId).not.toBe("stale-cli-generation");
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(staleJob.id)
