@@ -40,6 +40,7 @@ import {
 } from "../storage/repository-types.js";
 import { type CiObservation, processCiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
+import { REVIEW_WORKER_SHUTDOWN } from "../workers/scheduler.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import {
   controllerWorktreeMarker,
@@ -1857,7 +1858,7 @@ async function createProductionRoleRuntime(
       isWorktreeReclaimable: (name: string) => !activeWorktreeNames.has(name),
       async stopReviewRuntime(): Promise<void> {
         for (const aborter of activeJobAborters.values())
-          aborter.abort(new DOMException("review worker shutdown", "AbortError"));
+          aborter.abort(new DOMException(REVIEW_WORKER_SHUTDOWN, "AbortError"));
       },
       abortReviewJob(jobId, reason): void {
         activeJobAborters.get(jobId)?.abort(new DOMException(reason, "AbortError"));

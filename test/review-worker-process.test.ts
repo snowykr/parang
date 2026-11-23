@@ -391,8 +391,8 @@ try {
         "SELECT state, claim_token, error FROM review_jobs WHERE id = ?",
       )
       .get(job.id);
-    // A shutdown cancels the running review; it is never left claimed or running.
-    expect(row).toEqual({ state: "CANCELLED", claim_token: null, error: "claim_cancelled" });
+    // A shutdown puts the running review back in the queue; it is never left claimed or running.
+    expect(row).toEqual({ state: "QUEUED", claim_token: null, error: null });
     // Provider-view custody is released with the review, not abandoned on disk.
     expect((await readdir(agentRoot)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
   } finally {

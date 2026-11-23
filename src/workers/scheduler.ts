@@ -13,6 +13,9 @@ export interface ReviewExecution {
   readonly completion?: ReviewCompletion;
 }
 
+/** The abort reason of a review that a worker shutdown interrupted. */
+export const REVIEW_WORKER_SHUTDOWN = "review worker shutdown";
+
 function isCancellation(error: unknown): boolean {
   return error instanceof DOMException
     ? error.name === "AbortError"
@@ -69,6 +72,17 @@ export async function runOneReview(
     if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
     const message = error instanceof Error ? error.message : String(error);
     if (isCancellation(error)) {
+      // An interrupted review is not a result: the same job goes back to the
+      // queue for the next worker, unless its review POST is already fenced.
+      if (
+        message === REVIEW_WORKER_SHUTDOWN &&
+        repositories.requeueInterruptedReviewJob(job.id, job.claimToken, {
+          phase: "operator",
+          code: "claim_cancelled",
+          reason: message,
+        })
+      )
+        return true;
       const code =
         message.toLowerCase().includes("dashboard") || message.toLowerCase().includes("operator")
           ? "operator_stopped"

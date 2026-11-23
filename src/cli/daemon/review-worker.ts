@@ -160,7 +160,6 @@ export function startReviewWorkerLifecycle(
   const startupReady = Promise.resolve().then(() => {
     if (stopped) return;
     reconcileLeases("startup");
-    repositories.requeueWorkerShutdownReviews();
     ready = true;
   });
   track(startupReady);

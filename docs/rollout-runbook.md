@@ -82,6 +82,16 @@ stop, both system and user units instead apply a 90-second stop budget with
 `KillMode=control-group`; forced termination at that boundary must not be treated
 as successful drain or permission to delete an unproven workspace.
 
+A review that a worker shutdown interrupts is not a result. Unless its review
+POST was already fenced (that case is left to publication reconciliation), the
+job goes back to `QUEUED` at once, as the same row, and the next worker start
+claims and runs it, automatic and manual reviews alike, whatever the CI history.
+The interrupted run is recorded as `CANCELLED` `claim_cancelled` with reason
+`review worker shutdown`, and no attempt bound counts it. This happens while the
+worker drains within the stop budget; a review whose worker is killed at that
+boundary (or crashes) is left `RUNNING` until lease recovery fails it as
+`runtime_recovery`, and then needs Retry.
+
 ### Retained review diagnostics
 
 Before materializing a new analysis checkout, the worker creates private host-owned
