@@ -411,7 +411,21 @@ export function createProductionPassedReviewDispatcher(
 ): (observation: CiObservation) => Promise<void> {
   return async (observation) => {
     const repository = repositories.getEnabledRepository(observation.repositoryId);
-    if (!repository) return;
+    if (!repository) {
+      // A repository that is off or removed admits nothing; the CI evidence of
+      // its already admitted heads is still recorded so those reviews can run.
+      repositories.recordCiSnapshot(
+        observation.repositoryId,
+        observation.pullRequestNumber,
+        observation.headSha,
+        observation.status,
+        observation.sourceUrl,
+        observation.running === true,
+        observation.ciFingerprint,
+        observation,
+      );
+      return;
+    }
     if (observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) {
       if (observation.baseSha === undefined || observation.reviewConfigId === undefined)
         repositories.recordCiSnapshot(

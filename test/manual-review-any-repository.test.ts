@@ -627,3 +627,63 @@ test("a repository removed on the dashboard stays removed after a restart reseed
     w.database.close();
   }
 });
+
+test("a review deferred while CI runs is claimed once CI passes after its repository is switched off", async () => {
+  const w = await makeWorld();
+  try {
+    const jobId = await w.automatic(7, "1".repeat(40));
+    // Another requested head of the same repository, not admitted yet.
+    w.pull("acme/widget", 9, "9".repeat(40), true);
+    w.repositories.upsertReviewRequest({
+      repositoryId: listed.id,
+      pullRequestNumber: 9,
+      headSha: "9".repeat(40),
+      source: "poll",
+      requestedAt: EPOCH,
+    });
+    expect(
+      (await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } }))
+        .status,
+    ).toBe(200);
+
+    // CI runs again on the admitted head: the worker defers the review.
+    w.pulls.get("acme/widget#7")!.checks = [
+      { name: "CI", state: "pending", bucket: "pending", link: null, workflow: null, running: true },
+    ];
+    expect(await w.work()).toBe(true);
+    expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED", completion_code: "ci_running" }]);
+    w.database.sqlite.exec("UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z'");
+    await w.controlPass();
+    expect(await w.work()).toBe(false);
+
+    // CI passes: the pending-CI refresh still observes the admitted head, and the review publishes once.
+    w.pulls.get("acme/widget#7")!.checks = [...PASSED];
+    await w.controlPass();
+    expect(await w.work()).toBe(true);
+    expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED" }]);
+    expect(w.posts).toEqual([{ slug: "acme/widget", number: 7, event: "APPROVE" }]);
+    // Nothing else of the switched-off repository was admitted.
+    await w.controlPass();
+    expect(w.jobs()).toHaveLength(1);
+    expect(await w.work()).toBe(false);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("failed CI still ends an admitted review of a switched-off repository", async () => {
+  const w = await makeWorld();
+  try {
+    const jobId = await w.automatic(7, "1".repeat(40));
+    await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } });
+    w.pulls.get("acme/widget#7")!.checks = [
+      { name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
+    ];
+    await w.controlPass();
+    expect(await w.work()).toBe(true);
+    expect(w.jobs()).toMatchObject([{ id: jobId, state: "CANCELLED", completion_code: "ci_not_authorized" }]);
+    expect(w.posts).toEqual([]);
+  } finally {
+    w.database.close();
+  }
+});
