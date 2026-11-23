@@ -303,8 +303,11 @@ const controlCommands: readonly OperationalCommand[] = [
     kind: "control",
     path: ["review", "retry"],
     usage: "review retry <job-id>",
-    summary: "Explicitly request a retry for a review job.",
-    details: ["Retries are explicit; jobs are not retried automatically."],
+    summary: "Retry a review that failed, was cancelled or stopped, or is waiting out a deferral.",
+    details: [
+      "Queues a fresh attempt at the pull request's current head; the worker claims it at once. Returns {outcome: requeued}.",
+      "Fails with CONFLICT, queuing nothing, when the review is queued or running, already published, has an unresolved review POST, or the pull request is closed.",
+    ],
     operation: "review.retry",
     positionals: [positional("job-id", "Review job id")],
     options: noOptions,

@@ -36,6 +36,7 @@ const HEAD_A = "a".repeat(40);
 const BASE = "b".repeat(40);
 const PR_URL = "https://github.com/acme/widget/pull/7";
 const EPOCH_1 = "2026-09-03T00:00:00.000Z";
+const UNKNOWN_JOB = "00000000-0000-4000-8000-000000000000";
 const T = 60_000;
 
 interface Check {
@@ -642,6 +643,10 @@ test(
         status: 409,
         body: { error: "blocked_closed" },
       });
+      expect(await w.cli(["review", "retry", jobId])).toMatchObject({
+        exit: 4,
+        err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("closed") } },
+      });
       expect(await w.work()).toEqual({ ran: false });
       expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
     } finally {
@@ -665,6 +670,10 @@ test(
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
         body: { error: "blocked_publication_unresolved" },
+      });
+      expect(await w.cli(["review", "retry", jobId])).toMatchObject({
+        exit: 4,
+        err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("unresolved") } },
       });
       expect(await w.work()).toEqual({ ran: false });
       expect(w.posts).toHaveLength(1);
@@ -815,6 +824,36 @@ test(
       expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "manual" });
       expect(await w.work()).toEqual({ ran: true });
       expect(w.posts).toEqual(["APPROVE"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a refused retry is an error on the CLI and an unknown job is not found on both surfaces",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      // A queued, claimable review is live: there is nothing to retry.
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({ status: 409, body: { error: "terminal" } });
+      const refused = await w.cli(["review", "retry", jobId]);
+      expect(refused).toMatchObject({
+        exit: 4,
+        out: undefined,
+        err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("queued or running") } },
+      });
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED", request_authority: "assignment" }]);
+
+      expect(await w.http("/dashboard/api/retry", { jobId: UNKNOWN_JOB })).toEqual({
+        status: 404,
+        body: { error: "not_found" },
+      });
+      expect(await w.cli(["review", "retry", UNKNOWN_JOB])).toMatchObject({
+        exit: 3,
+        err: { ok: false, error: { code: "NOT_FOUND" } },
+      });
     } finally {
       w.close();
     }
