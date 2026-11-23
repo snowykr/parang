@@ -46,7 +46,7 @@ Stopping only the worker leaves the web UI and GitHub monitoring running. New
 requests remain queued, so independent manual review outside Parang is possible
 while the worker is down; the control plane still observes formal review results.
 Starting the worker claims eligible queued work again. Stopping the worker aborts
-its current GJC processes and does not create PR-wide operator-stop records or
+its current GJC processes and does not create operator-stop records or
 automatically retry failed executions. Existing explicit Stop/Retry state is
 preserved. Restarting the control plane must not revoke healthy worker leases.
 Durable dashboard cancellations reach worker children on the next claim heartbeat
@@ -731,16 +731,20 @@ The saved target, including **0**, survives process restarts. A config-only zero
 gates the worker but does not create a dashboard settings row; changing the file
 does not live-reload concurrency or override a saved positive dashboard target.
 
-An explicit dashboard/chat stop keeps the PR in **Inactive** until the operator
-uses **Retry** or **Hide stopped card**. Hiding only removes the card from the
+An explicit dashboard/chat stop applies to the head that was stopped: that head
+stays in **Inactive** and is not run again until the operator uses **Retry** or
+**Hide stopped card**. A new head of the same pull request (a new commit or a
+force-push) is reviewed by the usual automatic path, and the card then follows
+that head; a later Stop or Retry on the pull request supersedes the earlier stop. Hiding only removes the card from the
 dashboard; it preserves the stop, request history, and published reviews. The
 dismissal survives restarts and applies to that stop, not a later stop after an
 explicit retry. `POST /dashboard/api/dismiss-stopped` requires the displayed
 card's `jobId` and `stopToken`; a stale stop identity is rejected with HTTP 409.
 A hidden job can still be explicitly retried through
-`POST /dashboard/api/retry` with its `jobId`. Polling, CI changes, new commits, policy
-refreshes, and daemon restarts do not clear the stop. Prior completed-review
-evidence is retained but does not hide the stopped card. Retry observes the
+`POST /dashboard/api/retry` with its `jobId`. Polling, CI changes, policy
+refreshes, and daemon restarts do not clear the stop or run the stopped head.
+Prior completed-review evidence for the stopped head is retained but does not
+hide the stopped card. Retry observes the
 current GitHub head, description and repository policy, then atomically releases
 that stop and queues a new manual attempt. Failed validation leaves the stop
 intact; repeated clicks cannot admit duplicate attempts.

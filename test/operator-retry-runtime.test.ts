@@ -1528,3 +1528,71 @@ test(
   },
   T,
 );
+
+// A dashboard Stop applies to the head that was stopped. That head is not run again until Retry; a new head
+// of the same pull request is reviewed by the usual automatic path.
+const HEAD_H2 = "e".repeat(40);
+
+test(
+  "a stopped head is not run again by polling or a restart, and Retry on its card runs it at once",
+  async () => {
+    const { w, jobId } = await stoppedFromDashboard();
+    try {
+      const launches = w.counts.launches;
+      expect(await w.card()).toMatchObject({ tag: "STOPPED", jobId, retryable: true });
+      for (let pass = 0; pass < 3; pass += 1) {
+        await w.poll();
+        await w.controlPass();
+        expect(await w.work()).toEqual({ ran: false });
+      }
+      // A daemon restart: new control and worker runtimes over the same database.
+      await w.rebuild();
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.counts.launches).toBe(launches);
+      expect(w.posts).toEqual([]);
+      expect(await w.card()).toMatchObject({ tag: "STOPPED", jobId, retryable: true });
+
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 202,
+        body: { status: "requeued", jobId },
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.counts.launches - launches).toBe(1);
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ head_sha: HEAD_A, state: "COMPLETED" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "after a Stop, a push with the review request still open is admitted and reviewed once; the stopped head is not",
+  async () => {
+    const { w, jobId } = await stoppedFromDashboard();
+    try {
+      const launches = w.counts.launches;
+      expect(await w.card()).toMatchObject({ tag: "STOPPED", jobId });
+      w.live.headSha = HEAD_H2;
+      w.observeRequest();
+      await w.controlPass();
+      expect(await w.card()).toMatchObject({ headSha: HEAD_H2 });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.counts.launches - launches).toBe(1);
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, head_sha: HEAD_A, state: "CANCELLED", completion_code: "cancelled_by_dashboard" },
+        { head_sha: HEAD_H2, state: "COMPLETED", completion_code: "completed_publication" },
+      ]);
+      // Neither polling nor a restart runs either head again.
+      await w.rebuild();
+      await expectSettled(w, ["APPROVE"], launches + 1);
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "cancelled_by_dashboard" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

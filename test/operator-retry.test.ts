@@ -204,11 +204,12 @@ test("hiding a stopped card persists without releasing Stop or changing review h
     } finally {
       reopened.close();
     }
-    f.setHead("c".repeat(40));
+    // A manual request for the stopped head is still refused (a new head would be admitted: Stop holds one head).
     expect(await f.api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "stale" });
     expect(f.repositories.dashboardStatus().cards).toEqual([]);
     expect(f.repositories.claimNextReviewJob()).toBeNull();
     expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeDefined();
+    f.setHead("c".repeat(40));
     expect((await f.retry()).status).toBe(202);
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", headSha: "c".repeat(40) }]);
     expect(f.repositories.dismissStoppedCard(f.claimed.id, stop.stopToken)).toBe("conflict");

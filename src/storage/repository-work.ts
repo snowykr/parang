@@ -1947,9 +1947,10 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
-   * Operator stop/release events and durable cancellation records establish
-   * PR-scoped authority independently of the current job's admission epoch.
-   * A release remains an acknowledgment even after the job is rewritten.
+   * Operator stop/release events and durable cancellation records, newest per
+   * pull request. A stop holds only the head it stopped (`headSha`); a later
+   * stop or Retry on the same pull request supersedes it. A release remains
+   * an acknowledgment even after the job is rewritten.
    */
   private activeOperatorStops(): readonly ActiveOperatorStop[] {
     const rows = this.database.sqlite
@@ -2037,12 +2038,17 @@ export class RepositoryWork extends RepositoryLifecycle {
       }));
   }
 
-  private activeOperatorStopForPullRequest(
+  /** The operator stop holding this exact head, if any. Other heads of the pull request are not stopped. */
+  private activeOperatorStopForHead(
     repositoryId: string,
     pullRequestNumber: number,
+    headSha: string,
   ): ActiveOperatorStop | undefined {
     return this.activeOperatorStops().find(
-      (stop) => stop.repositoryId === repositoryId && stop.pullRequestNumber === pullRequestNumber,
+      (stop) =>
+        stop.repositoryId === repositoryId &&
+        stop.pullRequestNumber === pullRequestNumber &&
+        stop.headSha.toLowerCase() === headSha.toLowerCase(),
     );
   }
 
@@ -2050,7 +2056,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.activeOperatorStops().find((stop) => stop.jobId === jobId);
   }
 
-  /** Hiding a stopped card never releases its PR-scoped execution stop. */
+  /** Hiding a stopped card never releases its execution stop. */
   dismissStoppedCard(jobId: string, stopToken: string): "dismissed" | "not_found" | "conflict" {
     return this.database.transaction(() => {
       const job = this.database.sqlite
@@ -2199,20 +2205,24 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       .get(jobId);
     if (job === null || job === undefined) return { outcome: "not_found" };
+    // A retry from any card of the pull request releases its stop (at most
+    // one is active per pull request), since it admits the current head.
     const stop = activeStops.find(
       (candidate) =>
         candidate.repositoryId === job.repository_id && candidate.pullRequestNumber === job.pull_request_number,
     );
-    // A stop closes queued rows before any claim, so only a running review is
-    // live under it. Otherwise a queued review is live once it is claimable.
+    // A stop closes queued rows of its head before any claim, so a queued row
+    // of the stopped head is not live. Any other queued review is live once
+    // it is claimable.
     const live = this.database.sqlite
-      .query<{ id: string }, [string, number, number, string]>(
+      .query<{ id: string }, [string, number, string, string]>(
         `SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?
           AND (state = 'RUNNING'
-            OR (? = 0 AND state = 'QUEUED' AND (retry_not_before IS NULL OR retry_not_before <= ?)))
+            OR (state = 'QUEUED' AND lower(head_sha) IS NOT lower(?)
+              AND (retry_not_before IS NULL OR retry_not_before <= ?)))
          LIMIT 1`,
       )
-      .get(job.repository_id, job.pull_request_number, stop === undefined ? 0 : 1, now());
+      .get(job.repository_id, job.pull_request_number, stop?.headSha ?? "", now());
     if (live !== null && live !== undefined) return { outcome: "terminal" };
     // Published: the newest attempt completed, or the pull request's current
     // formal review answers it - the same exact-head evidence that keeps a
@@ -2414,7 +2424,7 @@ export class RepositoryWork extends RepositoryLifecycle {
    * POST proven ABSENT is a non-publication, not a fence.
    */
   manualReviewCanRetry(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
-    if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return false;
+    if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return false;
     const job = this.database.sqlite
       .query<
         {
@@ -2478,7 +2488,8 @@ export class RepositoryWork extends RepositoryLifecycle {
              SET state = 'CANCELLED', finished_at = COALESCE(finished_at, ?),
                error = ?, completion_code = ?, heartbeat_at = NULL,
                lease_expires_at = NULL, claim_token = NULL
-             WHERE repository_id = ? AND pull_request_number = ? AND state = 'QUEUED'
+             WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+               AND state = 'QUEUED'
                AND NOT EXISTS (
                  SELECT 1 FROM action_reservations AS actions
                  WHERE actions.owner_job_id = review_jobs.id
@@ -2486,7 +2497,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                    AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
                )`,
           )
-          .run(timestamp, stop.reason, "operator_stopped", stop.repositoryId, stop.pullRequestNumber);
+          .run(timestamp, stop.reason, "operator_stopped", stop.repositoryId, stop.pullRequestNumber, stop.headSha);
       }
       return true;
     });
@@ -2561,12 +2572,18 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
   queuedReviewDepth(): number {
     const row = this.database.sqlite
-      .query<{ repository_id: string; pull_request_number: number }, []>(
-        "SELECT repository_id, pull_request_number FROM review_jobs WHERE state = 'QUEUED'",
+      .query<{ repository_id: string; pull_request_number: number; head_sha: string }, []>(
+        "SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE state = 'QUEUED'",
       )
       .all();
-    const stopped = new Set(this.activeOperatorStops().map((stop) => `${stop.repositoryId}:${stop.pullRequestNumber}`));
-    return row.filter((job) => !stopped.has(`${job.repository_id}:${job.pull_request_number}`)).length;
+    const stopped = new Set(
+      this.activeOperatorStops().map(
+        (stop) => `${stop.repositoryId}:${stop.pullRequestNumber}:${stop.headSha.toLowerCase()}`,
+      ),
+    );
+    return row.filter(
+      (job) => !stopped.has(`${job.repository_id}:${job.pull_request_number}:${job.head_sha.toLowerCase()}`),
+    ).length;
   }
 
   /** Returns the operator-selected concurrency target, or undefined when unset. */
@@ -2960,7 +2977,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       LIMIT ?`)
       .all(repositoryId, boundedLimit);
     return rows
-      .filter((row) => this.activeOperatorStopForPullRequest(row.repository_id, row.pull_request_number) === undefined)
+      .filter(
+        (row) => this.activeOperatorStopForHead(row.repository_id, row.pull_request_number, row.head_sha) === undefined,
+      )
       .map((row) => ({
         repositoryId: row.repository_id,
         pullRequestNumber: row.pull_request_number,
@@ -3756,15 +3775,32 @@ export class RepositoryWork extends RepositoryLifecycle {
       };
     };
 
-    // Operator stop is PR-scoped and outranks every later open-PR head, CI,
-    // policy, publication, or remote-completion observation until explicit
-    // retry. A closed or merged PR is terminal and has no actionable retry.
+    // An operator stop holds the head it stopped and outranks CI, policy,
+    // publication, or remote-completion observations of that head until
+    // explicit retry. Once the pull request has moved on (a request, or a
+    // newer queued, running or completed review, for another head) the card
+    // follows the new head. A closed or merged PR is terminal and has no
+    // actionable retry.
+    const shownStopKeys = new Set<string>();
     for (const stop of activeStops) {
       const key = keyOf(stop.repositoryId, stop.pullRequestNumber);
       if (terminalPullRequestKeys.has(key)) continue;
       const job = jobs.find((candidate) => candidate.id === stop.jobId);
       if (job === undefined) continue;
       const request = requestByKey.get(key);
+      if (request !== undefined && !sameHead(request.head_sha, job.head_sha)) continue;
+      if (
+        jobs.some(
+          (candidate) =>
+            candidate.repository_id === job.repository_id &&
+            candidate.pull_request_number === job.pull_request_number &&
+            !sameHead(candidate.head_sha, job.head_sha) &&
+            (candidate.state === "QUEUED" || candidate.state === "RUNNING" || candidate.state === "COMPLETED") &&
+            candidate.requested_at > job.requested_at,
+        )
+      )
+        continue;
+      shownStopKeys.add(key);
       const requestedAt =
         request !== undefined && sameHead(request.head_sha, job.head_sha)
           ? (request.requested_at ?? undefined)
@@ -4077,7 +4113,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     for (const review of completedReviews) {
       if (review.tag === MERGED_WITHOUT_FIX_TAG) continue;
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
-      if (activeStops.some((stop) => keyOf(stop.repositoryId, stop.pullRequestNumber) === key)) continue;
+      if (shownStopKeys.has(key)) continue;
       const current = cards.get(key);
       if (current === undefined) continue;
       const request = requestByKey.get(key);
@@ -4768,7 +4804,10 @@ export class RepositoryWork extends RepositoryLifecycle {
         // only an older manual request with no newer assignment is answered.
         // Keep this correlation identical to the claim-time guard below.
         // Preserve attempt history; a running job belongs to its monitor.
-        if (this.activeOperatorStopForPullRequest(snapshot.repositoryId, snapshot.pullRequestNumber) === undefined)
+        if (
+          this.activeOperatorStopForHead(snapshot.repositoryId, snapshot.pullRequestNumber, answeredHeadSha) ===
+          undefined
+        )
           this.database.sqlite
             .query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?,
           completion_code = CASE WHEN EXISTS (
@@ -5087,7 +5126,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (!request) return { outcome: "not_admitted" };
       const durableRequestEpoch = request.request_epoch ?? request.requested_at ?? request.observed_at;
       if (durableRequestEpoch !== input.requestEpoch) return { outcome: "not_admitted" };
-      if (this.activeOperatorStopForPullRequest(input.repositoryId, input.pullRequestNumber) !== undefined)
+      if (this.activeOperatorStopForHead(input.repositoryId, input.pullRequestNumber, input.headSha) !== undefined)
         return { outcome: "not_admitted" };
 
       const snapshotId = this.recordCiSnapshot(
@@ -5421,9 +5460,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       ) {
         return null;
       }
-      // CI rediscovery is evidence only while an operator stop is active. It
-      // must not recreate automatic or ordinary manual work for this PR.
-      if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return null;
+      // CI of a stopped head is evidence only: it must not recreate automatic
+      // or ordinary manual work for that head. Other heads are admitted as usual.
+      if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return null;
       const existingRequest = this.database.sqlite
         .query<{ request_authority: "assignment" | "manual"; request_epoch: string | null }, [string, number, string]>(
           "SELECT request_authority, request_epoch FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state IN ('QUEUED','RUNNING') ORDER BY requested_at DESC LIMIT 1",
@@ -5544,7 +5583,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     ORDER BY authorities.review_request_at IS NULL, current.rowid LIMIT ?`)
       .all(pollableOnly ? 1 : 0, Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT));
     return rows
-      .filter((row) => this.activeOperatorStopForPullRequest(row.repository_id, row.pull_request_number) === undefined)
+      .filter(
+        (row) => this.activeOperatorStopForHead(row.repository_id, row.pull_request_number, row.head_sha) === undefined,
+      )
       .map((row) => ({
         repositoryId: row.repository_id,
         pullRequestNumber: row.pull_request_number,
@@ -5649,7 +5690,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => {
       const repository = this.getEnabledRepository(repositoryId);
       if (!repository) return null;
-      if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return null;
+      if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return null;
       const request = this.database.sqlite
         .query<{ cleared_at: string | null }, [string, number, string]>(
           "SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
@@ -5866,7 +5907,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       // itself (manual requests included) only needs the durable row.
       const repository = this.getRepository(repositoryId);
       if (!repository) return null;
-      if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return null;
+      if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return null;
       const effectiveAuthority = requestAuthority;
       const existing = this.database.sqlite
         .query<JobRow, [string, number, string, string, string]>(
@@ -6238,8 +6279,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (candidate === null) return null;
     return this.database.transaction(() => {
       // Policy reseeding and delayed CI writers may have inserted a fresh
-      // queued row after an operator stop. Close those rows before the claim
-      // query can allocate a lease; the stop remains scoped to the PR.
+      // queued row for a stopped head. Close those rows before the claim
+      // query can allocate a lease; other heads of the PR are not stopped.
       const timestamp = now();
       for (const stop of this.activeOperatorStops()) {
         this.database.sqlite
@@ -6248,7 +6289,8 @@ export class RepositoryWork extends RepositoryLifecycle {
              SET state = 'CANCELLED', finished_at = COALESCE(finished_at, ?),
                error = ?, completion_code = ?, heartbeat_at = NULL,
                lease_expires_at = NULL, claim_token = NULL
-             WHERE repository_id = ? AND pull_request_number = ? AND state = 'QUEUED'
+             WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+               AND state = 'QUEUED'
                AND NOT EXISTS (
                  SELECT 1 FROM action_reservations AS actions
                  WHERE actions.owner_job_id = review_jobs.id
@@ -6256,7 +6298,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                    AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
                )`,
           )
-          .run(timestamp, stop.reason, "operator_stopped", stop.repositoryId, stop.pullRequestNumber);
+          .run(timestamp, stop.reason, "operator_stopped", stop.repositoryId, stop.pullRequestNumber, stop.headSha);
       }
       // Legacy rows may still be readable after migration, but they must not
       // reach a controller. Terminalize them in this transaction before any

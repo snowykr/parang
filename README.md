@@ -301,7 +301,7 @@ The TLS files are optional for a polling/dashboard-only HTTP daemon or when a tr
 ### Four things to remember
 
 **1. Stop and Hide are different.**\
-Stop is durable PR-scoped state that blocks automatic execution. Restarts, new commits, and CI changes do not release it. Hide only removes the card; the stop and review history remain intact. Only an explicit Retry validates fresh evidence and releases the Stop. Retry is also offered on the card of every failed or cancelled review, and it runs at once without waiting for required CI.
+Stop is durable state for the head that was stopped: that head is not run again until Retry, and restarts, polling and CI changes do not release it. A new head of the same pull request (a new commit or force-push) is reviewed as usual. Hide only removes the card; the stop and review history remain intact. Only an explicit Retry validates fresh evidence and releases the Stop. Retry is also offered on the card of every failed or cancelled review, and it runs at once without waiting for required CI.
 
 **2. Changing the model preset does not require a worker restart.**\
 The worker rereads `gjc.preset` when an execution starts. Queued jobs use the new value; running jobs keep the value captured at launch. Replace the configuration file atomically. This behavior is limited to the preset, not a hot reload of the entire configuration.

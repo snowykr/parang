@@ -282,7 +282,7 @@ Offline recovery requires `PARANG_DATABASE_PATH`; `PARANG_CONFIG_PATH` selects t
 ### 기억할 네 가지
 
 **1. Stop과 Hide는 다릅니다.**\
-Stop은 해당 PR의 자동 실행을 막는 durable 상태입니다. 재시작·새 커밋·CI 변경으로 풀리지 않습니다. Hide는 카드만 치우며, 중단 상태와 리뷰 이력은 보존합니다. 명시적 Retry만 새 증거를 확인하고 Stop을 해제합니다. Retry는 실패하거나 취소된 리뷰의 카드에도 표시되며, 필수 CI를 기다리지 않고 바로 실행됩니다.
+Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 Retry 전까지 다시 실행되지 않으며, 재시작·폴링·CI 변경으로 풀리지 않습니다. 같은 PR에 새 커밋이나 force-push로 새 head가 생기면 평소처럼 리뷰합니다. Hide는 카드만 치우며, 중단 상태와 리뷰 이력은 보존합니다. 명시적 Retry만 새 증거를 확인하고 Stop을 해제합니다. Retry는 실패하거나 취소된 리뷰의 카드에도 표시되며, 필수 CI를 기다리지 않고 바로 실행됩니다.
 
 **2. 모델 설정 변경에 worker 재시작은 필요 없습니다.**\
 `gjc.preset`은 실행 시작 때 다시 읽습니다. 대기 작업은 새 값을, 이미 실행 중인 작업은 시작 당시 값을 사용합니다. 설정 파일은 원자적으로 교체하세요. 이 동작은 프리셋에 한정되며, 다른 설정 전체를 hot-reload하는 것은 아닙니다.
