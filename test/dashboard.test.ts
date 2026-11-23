@@ -2277,7 +2277,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain(".status-dot{display:none}");
   expect(page).not.toContain(".brand-mark");
   expect(page).toContain("card-top-actions");
-  expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
+  expect(page).not.toContain("/dashboard/api/repositories/require-passed-ci");
   expect(page).toContain("/dashboard/api/repositories/settings");
   expect(page).toContain("self.dataset.commentOnSelfReview='true'");
   expect(page).toContain("ci.dataset.ciSource='true'");
@@ -2838,31 +2838,63 @@ test("dashboard repository form submits only the URL creation contract", async (
   expect(refreshes).toBe(1);
 });
 
-test("dashboard require-passed-ci route validates and persists repository policy", async () => {
-  const calls: Array<{ repositoryId: string; requirePassedCi: boolean }> = [];
+test("dashboard settings route saves require passed CI and reports whether reviews were stopped", async () => {
+  const repository = {
+    id: "repo",
+    provider: "github" as const,
+    externalId: "acme/repo",
+    owner: "acme",
+    name: "repo",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: true,
+    reviewConfigId: "a".repeat(64),
+  };
+  const calls: unknown[] = [];
+  let nextReviewConfigId = "b".repeat(64);
   const dashboard = handler({
     repositories: {
-      list: () => [],
+      list: () => [repository],
       status: () => [],
       add: () => undefined,
       remove: () => false,
-      setRequirePassedCi: (repositoryId, requirePassedCi) => {
-        calls.push({ repositoryId, requirePassedCi });
-        return "updated";
+      update: async (id, patch) => {
+        calls.push({ id, patch });
+        return { repository: { ...repository, ...patch, reviewConfigId: nextReviewConfigId }, outcome: "updated" };
       },
     },
   });
   const request = (body: unknown) =>
-    new Request("http://localhost/dashboard/api/repositories/require-passed-ci", {
+    new Request("http://localhost/dashboard/api/repositories/settings", {
       method: "POST",
       headers: { authorization: auth, "content-type": "application/json" },
       body: JSON.stringify(body),
     });
   const response = await dashboard(request({ repositoryId: "repo", requirePassedCi: false }));
   expect(response.status).toBe(200);
-  expect(await response.json()).toEqual({ status: "updated", repositoryId: "repo", requirePassedCi: false });
-  expect(calls).toEqual([{ repositoryId: "repo", requirePassedCi: false }]);
+  expect(await response.json()).toEqual({
+    status: "updated",
+    repositoryId: "repo",
+    requirePassedCi: false,
+    reviewsStopped: true,
+  });
+  nextReviewConfigId = repository.reviewConfigId;
+  expect(await (await dashboard(request({ repositoryId: "repo", requirePassedCi: true }))).json()).toMatchObject({
+    reviewsStopped: false,
+  });
+  expect(calls).toEqual([
+    { id: "repo", patch: { requirePassedCi: false } },
+    { id: "repo", patch: { requirePassedCi: true } },
+  ]);
   expect((await dashboard(request({ repositoryId: "repo", requirePassedCi: false, extra: true }))).status).toBe(400);
+  const removed = await dashboard(
+    new Request("http://localhost/dashboard/api/repositories/require-passed-ci", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({ repositoryId: "repo", requirePassedCi: false }),
+    }),
+  );
+  expect(removed.status).toBe(404);
 });
 
 test("dashboard webhook toggle is strict, same-origin, and reports convergence", async () => {
