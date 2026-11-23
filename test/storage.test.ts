@@ -12,7 +12,6 @@ import { DeliverySecurityError, Repositories } from "../src/storage/repositories
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import {
   descriptionIdentityIsCurrent,
-  isRetryableReviewFailure,
   type LaneArtifactV2,
   makeDescriptionSnapshotKey,
   type PublicationIntentV2Identity,
@@ -1288,7 +1287,7 @@ test("controller generation reservation and ownership evidence are durable and a
   }
 });
 
-test("failed dashboard projection is scoped by resolved and newer evidence without retry", () => {
+test("failed dashboard projection offers the operator retry and is scoped by resolved and newer evidence", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1306,7 +1305,7 @@ test("failed dashboard projection is scoped by resolved and newer evidence witho
     if (!claimed?.claimToken) throw new Error("review job was not claimed");
     repositories.failReviewJob(claimed.id, claimed.claimToken, "transient lane failure");
     expect(repositories.dashboardStatus().jobs).toMatchObject([{ id: claimed.id }]);
-    expect(repositories.dashboardStatus().jobs[0]).not.toHaveProperty("retryable");
+    expect(repositories.dashboardStatus().jobs[0]).toMatchObject({ retryable: true });
     repositories.recordCompletedReviewSnapshot({
       repositoryId: configured.id,
       pullRequestNumber: 7,
@@ -3155,9 +3154,6 @@ test("lane-context migration does not authorize generic failures created after m
         )
         .get("post-migration-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE),
     ).toEqual({ count: 0 });
-    expect(
-      isRetryableReviewFailure("lane context contains a non-JSON value", "controller_lanes_exhausted"),
-    ).toBeFalse();
   } finally {
     database.close();
   }

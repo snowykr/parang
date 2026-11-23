@@ -905,8 +905,14 @@ export type DismissCompletedCardOutcome = "dismissed" | "not_found" | "conflict"
 export type RetryReviewOutcome =
   | "requeued"
   | "not_found"
+  /** The review is queued or running: there is nothing to retry. */
   | "terminal"
+  /** The review was already published for that head and request. */
   | "blocked_publication_committed"
+  /** A review POST for the pull request is still being reconciled. */
+  | "blocked_publication_unresolved"
+  /** The pull request is closed or merged. */
+  | "blocked_closed"
   | "blocked_cancelled"
   | "blocked_stale"
   | "ci_blocked";
@@ -930,10 +936,6 @@ export interface RetryableFailedJob {
   readonly publicationFenced: boolean;
 }
 
-/** Review jobs are single-attempt; failures are terminal. */
-export function isRetryableReviewFailure(_error: string | undefined, _completionCode?: string): boolean {
-  return false;
-}
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -992,7 +994,22 @@ export interface OperatorStoppedReview {
   readonly stopToken: string;
 }
 
-export type OperatorStoppedReviewRetryOutcome = "requeued" | "terminal" | "blocked_stale";
+/**
+ * The one definition of "the operator may retry this review now", from durable
+ * state alone. The dashboard card draws its Retry button from it and the retry
+ * itself re-evaluates it inside its transaction. `stopToken` is present when
+ * the retry also releases an operator stop.
+ */
+export type OperatorRetryDisposition =
+  | {
+      readonly outcome: "retryable";
+      readonly jobId: string;
+      readonly repositoryId: string;
+      readonly pullRequestNumber: number;
+      readonly pullRequestUrl: string;
+      readonly stopToken?: string;
+    }
+  | { readonly outcome: Exclude<RetryReviewOutcome, "requeued"> };
 
 export interface OutboxMessage {
   readonly id: string;

@@ -1987,7 +1987,7 @@ test("failed explicit stop admission rolls back release and nested evidence writ
       )
       .get(repository.id, 103)?.count;
     expect(
-      repositories.retryOperatorStoppedReview(claimed.id, stopped.stopToken, () => {
+      repositories.retryOperatorReview(claimed.id, stopped.stopToken, () => {
         repositories.recordCiSnapshot(repository.id, 103, sha, "PASSED");
         return null;
       }),
@@ -2030,7 +2030,7 @@ test("retry acknowledges every older same-PR stop without consuming a later stop
     if (!latest) throw new Error("expected the latest same-PR stop");
 
     expect(
-      repositories.retryOperatorStoppedReview(secondId, latest.stopToken, () =>
+      repositories.retryOperatorReview(secondId, latest.stopToken, () =>
         repositories.enqueueReviewForPassedHead(repository.id, 104, secondHead, identity, undefined, true, 0, "manual"),
       ),
     ).toBe("requeued");
@@ -3460,7 +3460,8 @@ test("manual summary rejection remains an inactive retryable card", () => {
     expect(repositories.manualReviewCanRetry(repository.id, 38, sha)).toBeFalse();
     const failed = cards(repositories).filter((card) => card.pullRequestNumber === 38);
     expect(failed).toMatchObject([{ kind: "INACTIVE", tag: "FAILED", reason: "controller_summary_rejected" }]);
-    expect(failed[0]).not.toHaveProperty("retryable");
+    // The operator's Retry is offered for every failed review, whatever its code.
+    expect(failed[0]).toMatchObject({ retryable: true });
   } finally {
     database.close();
   }
@@ -4113,7 +4114,7 @@ test("dashboard renderer consumes the typed card projection", async () => {
   );
   expect(renderer).toContain("svg.setAttribute('aria-hidden','true')");
   expect(renderer).toContain("item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')");
-  expect(renderer).toContain("item.kind==='INACTIVE'&&item.jobId&&item.retryable===true");
+  expect(renderer).toContain("if(item.jobId&&item.retryable===true)");
   expect(renderer).toContain("item.kind==='COMPLETED'&&item.mergedWithoutFix");
   expect(renderer.indexOf("topActions.append(stop)")).toBeLessThan(renderer.indexOf("topActions.append(retry)"));
   expect(renderer.indexOf("topActions.append(retry)")).toBeLessThan(renderer.indexOf("topActions.append(dismiss)"));

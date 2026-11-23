@@ -182,10 +182,11 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   };
   const requestReview = async (
     pullRequestUrl: string,
-    stopped?: { readonly jobId: string; readonly stopToken: string },
-  ): Promise<{ review: string; retryOutcome?: RetryReviewOutcome }> => {
+    retry?: { readonly jobId: string; readonly stopToken?: string },
+  ): Promise<{ review: string; retryOutcome?: RetryReviewOutcome; closed?: true }> => {
     let resolvedCiFingerprint: string | undefined;
     let retryOutcome: RetryReviewOutcome | undefined;
+    let closed = false;
     let queued = false;
     const manualRequestEpoch = new Date().toISOString();
     const policyDigest = gjcReviewPolicyDigest();
@@ -205,7 +206,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           if (!repository || repository.reviewConfigId !== request.presetId) return undefined;
           const pr = { owner: repository.owner, repo: repository.name, number: request.pullRequestNumber };
           const initial = await options.gateway.getPullRequest(pr);
-          if (initial.state !== "OPEN") return undefined;
+          if (initial.state !== "OPEN") {
+            closed = true;
+            return undefined;
+          }
           if (
             repository.ciSource === "graphql_status_check_rollup" &&
             options.gateway.getPullRequestGraphQlChecks === undefined
@@ -244,7 +248,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
               : await options.gateway.getCoherentPullRequestObservation(pr, initial.headRefOid, observeChecks);
           const pullRequest = coherent.pullRequest;
           const checks = coherent.checks;
-          if (pullRequest.state !== "OPEN") return undefined;
+          if (pullRequest.state !== "OPEN") {
+            closed = true;
+            return undefined;
+          }
           if (requiresPassedCi(repository) && !ciProofPassed(repository, checks)) return undefined;
           const status = ciStatus(repository, checks);
           const observation = {
@@ -320,11 +327,11 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             0,
             "manual",
           );
-        if (stopped === undefined) {
+        if (retry === undefined) {
           const job = enqueue();
           queued = job?.state === "QUEUED" || job?.state === "RUNNING";
         } else {
-          retryOutcome = options.repositories.retryOperatorStoppedReview(stopped.jobId, stopped.stopToken, enqueue);
+          retryOutcome = options.repositories.retryOperatorReview(retry.jobId, retry.stopToken, enqueue);
           queued = retryOutcome === "requeued";
         }
       },
@@ -333,13 +340,19 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     return {
       review: review === "accepted" && !queued ? "stale" : review,
       ...(retryOutcome === undefined ? {} : { retryOutcome }),
+      ...(closed ? { closed } : {}),
     };
   };
+  /**
+   * Retries a review that is neither live nor published by the same fresh
+   * admission a manual request gets: the current head is observed on GitHub
+   * and queued as a new manual-authority attempt.
+   */
   const retryReview = async (jobId: string): Promise<RetryReviewOutcome> => {
-    const stopped = options.repositories.getOperatorStoppedReview(jobId);
-    if (stopped === undefined) return "terminal";
-    const result = await requestReview(stopped.pullRequestUrl, stopped);
-    return result.retryOutcome ?? "blocked_stale";
+    const review = options.repositories.operatorRetryDisposition(jobId);
+    if (review.outcome !== "retryable") return review.outcome;
+    const result = await requestReview(review.pullRequestUrl, review);
+    return result.retryOutcome ?? (result.closed ? "blocked_closed" : "blocked_stale");
   };
   const webhookOperations = new Map<string, Promise<unknown>>();
   const enqueueWebhookOperation = <T>(repositoryId: string, operation: () => Promise<T>): Promise<T> => {
