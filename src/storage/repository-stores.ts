@@ -307,12 +307,17 @@ export class Repositories extends RepositoryWork {
           )
         )
           throw new Error("Legacy host binding policy reconciliation failed");
-        // Fenced owners cannot be cancelled. Roll back the host and all cancellations
-        // rather than leave any old-host execution authority alive after the upgrade.
+        // Reconciliation queues live reviews again for the bound host, but fenced owners
+        // cannot be superseded. Roll back the host and every change rather than leave
+        // any old-host execution authority alive after the upgrade.
         if (
           this.database.sqlite
-            .query<{ id: string }, [string]>(`SELECT id FROM review_jobs
-        WHERE repository_id = ? AND state IN ('QUEUED','RUNNING') LIMIT 1`)
+            .query<{ id: string }, [string]>(`SELECT jobs.id FROM review_jobs AS jobs
+        WHERE jobs.repository_id = ? AND jobs.state IN ('QUEUED','RUNNING') AND EXISTS (
+          SELECT 1 FROM action_reservations AS actions
+          WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch
+            AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
+        ) LIMIT 1`)
             .get(input.repositoryId)
         )
           throw new Error("Legacy host binding cannot safely stop existing review work");

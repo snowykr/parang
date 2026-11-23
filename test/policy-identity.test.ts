@@ -52,7 +52,7 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
   expect(policyReviewConfigId(repository, "github.com")).toBe(expected);
 });
 
-test("a deploy that only changes host source keeps queued and running reviews; a prompt change still cancels them", () => {
+test("a deploy that only changes host source keeps queued and running reviews; a prompt change queues them again", () => {
   const root = fileURLToPath(new URL("..", import.meta.url));
   const scratch = mkdtempSync(join(tmpdir(), "parang-policy-identity-"));
   const copy = join(scratch, "build");
@@ -94,7 +94,7 @@ import { ParangDatabase } from "./src/storage/database.ts";
 import { Repositories } from "./src/storage/repositories.ts";
 const database = new ParangDatabase(process.argv[2]);
 reconcileRepositoryPolicies(JSON.parse(process.argv[3]), new Repositories(database));
-console.log(JSON.stringify(database.sqlite.query("SELECT pull_request_number, state, completion_code FROM review_jobs ORDER BY pull_request_number").all()));
+console.log(JSON.stringify(database.sqlite.query("SELECT pull_request_number, state, completion_code FROM review_jobs ORDER BY pull_request_number, rowid").all()));
 database.close();
 `,
     );
@@ -119,8 +119,10 @@ database.close();
 
     appendFileSync(join(copy, "src/runtime/gjc-review-prompt.txt"), "\nChanged review instruction.\n");
     expect(restartControlPlane()).toEqual([
-      { pull_request_number: 7, state: "CANCELLED", completion_code: "review_config_changed" },
-      { pull_request_number: 8, state: "CANCELLED", completion_code: "review_config_changed" },
+      { pull_request_number: 7, state: "CANCELLED", completion_code: "superseded_evidence_epoch" },
+      { pull_request_number: 7, state: "QUEUED", completion_code: null },
+      { pull_request_number: 8, state: "CANCELLED", completion_code: "superseded_evidence_epoch" },
+      { pull_request_number: 8, state: "QUEUED", completion_code: null },
     ]);
   } finally {
     rmSync(scratch, { recursive: true, force: true });

@@ -318,7 +318,7 @@ test("daemon binds unbound legacy repositories to the configured host and keeps 
   }
 });
 
-test("binding an unbound repository at daemon start cancels that repository's live reviews", () => {
+test("binding an unbound repository at daemon start queues that repository's live reviews again", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -336,7 +336,8 @@ test("binding an unbound repository at daemon start cancels that repository's li
       if (!job) throw new Error("expected an admitted review job");
     };
     enqueue(7, headSha);
-    if (!repositories.claimNextReviewJob()) throw new Error("expected a running review job");
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected a running review job");
     enqueue(8, "d".repeat(40));
     const jobs = () =>
       database.sqlite
@@ -349,11 +350,16 @@ test("binding an unbound repository at daemon start cancels that repository's li
 
     reconcileRepositoryPolicies(config, repositories);
 
+    // The identity is unchanged, so each review is queued again in its own row; the running one's claim is revoked.
     expect(repositories.listRepositories()[0]).toMatchObject({ githubHost: "github.com", reviewConfigId });
     expect(jobs()).toEqual([
-      { pull_request_number: 7, state: "CANCELLED", completion_code: "review_config_changed" },
-      { pull_request_number: 8, state: "CANCELLED", completion_code: "review_config_changed" },
+      { pull_request_number: 7, state: "QUEUED", completion_code: null },
+      { pull_request_number: 8, state: "QUEUED", completion_code: null },
     ]);
+    expect(repositories.heartbeatReviewJob(running.id, running.claimToken)).toBe("revoked");
+    expect(
+      database.sqlite.query("SELECT state, outcome_code FROM review_runs WHERE job_id = ?").all(running.id),
+    ).toEqual([{ state: "CANCELLED", outcome_code: "superseded_evidence_epoch" }]);
   } finally {
     database.close();
   }
@@ -616,7 +622,7 @@ test("a start repairs repositories without changing history or operational setti
   }
 });
 
-test("a start applies review identity transitions with normal job cancellation", () => {
+test("a start applies review identity transitions by queueing work again under the new identity", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -642,7 +648,7 @@ test("a start applies review identity transitions with normal job cancellation",
     repositories.upsertReviewRequest({ repositoryId: settings.id, pullRequestNumber: 7, headSha, source: "poll" });
     const description = createDescriptionObservationV1({
       title: "DB-only identity transition",
-      body: "Cancel work authorized by previous policy identity",
+      body: "Queue work authorized by previous policy identity again",
     });
     const previousJob = repositories.recordCiAndEnqueue(settings.id, 7, headSha, "PASSED", undefined, {
       baseSha,
@@ -667,15 +673,20 @@ test("a start applies review identity transitions with normal job cancellation",
       database.sqlite.query("SELECT state, error, completion_code FROM review_jobs WHERE id = ?").get(previousJob.id),
     ).toEqual({
       state: "CANCELLED",
-      error: "review_config_changed",
-      completion_code: "review_config_changed",
+      error: "superseded_evidence_epoch",
+      completion_code: "superseded_evidence_epoch",
     });
+    expect(
+      database.sqlite
+        .query("SELECT pull_request_number, head_sha, state FROM review_jobs WHERE review_config_id = ?")
+        .all(currentReviewConfigId),
+    ).toEqual([{ pull_request_number: 7, head_sha: headSha, state: "QUEUED" }]);
   } finally {
     database.close();
   }
 });
 
-test("a start that rotates the identity waits for an authenticated PASSED refresh before sealing replacement work", async () => {
+test("a start that rotates the identity queues the review again, claimable only after a PASSED refresh under the new identity", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -736,10 +747,10 @@ test("a start that rotates the identity waits for an authenticated PASSED refres
       database.sqlite.query("SELECT state, error, completion_code FROM review_jobs WHERE id = ?").get(previousJob.id),
     ).toEqual({
       state: "CANCELLED",
-      error: "review_config_changed",
-      completion_code: "review_config_changed",
+      error: "superseded_evidence_epoch",
+      completion_code: "superseded_evidence_epoch",
     });
-    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 2 });
     expect(repositories.claimNextReviewJob()).toBeNull();
 
     await createProductionPassedReviewDispatcher(
@@ -5138,6 +5149,13 @@ test("production refresh persists a closed exact head without querying checks", 
       pullRequestNumber: 7,
       headSha,
       status: "CANCELLED",
+      endedPullRequest: {
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "STALE",
+        staleReason: "closed",
+      },
     });
     expect(checkQueries).toBe(0);
   } finally {

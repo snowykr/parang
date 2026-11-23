@@ -517,9 +517,10 @@ containing `/` are percent-encoded in dashboard API paths.
 
 A durable repository that has no GitHub host binding (a database written before
 host binding existed) is bound to the configured GitHub host by the first daemon
-start, which then keeps running. That binding cancels the repository's queued and
-running reviews as `review_config_changed`; a job that owns an unresolved
-publication fence is left as it is. To bind explicitly with an operator receipt
+start, which then keeps running. That binding puts the repository's queued and
+running reviews back in the queue, as any review identity change does; a review
+that admission no longer accepts is cancelled as `review_config_changed`, and a
+job that owns an unresolved publication fence is left as it is. To bind explicitly with an operator receipt
 before starting the daemon, use the offline command:
 `parang repo bind-host --id ID --provider github --external-id OWNER/REPO
 --host HOST --operator NAME --reason REASON --receipt-id RECEIPT`. `HOST` must
@@ -573,8 +574,9 @@ exact-fence operator attestation above.
 
 저장소 호스트 바인딩이 없는 기존 데이터베이스는 데몬이 처음 시작할 때 해당
 저장소를 설정된 GitHub 호스트에 바인딩하고 계속 실행합니다. 이때 그 저장소의
-대기 중이거나 실행 중인 리뷰는 `review_config_changed`로 취소되며, 미해결 게시
-펜스를 소유한 작업은 그대로 둡니다. 데몬을 시작하기 전에 운영자 기록과 함께
+대기 중이거나 실행 중인 리뷰는 다른 리뷰 식별자 변경과 마찬가지로 다시 대기열에
+들어갑니다. 승인 조건을 더 이상 만족하지 않는 리뷰는 `review_config_changed`로
+취소되며, 미해결 게시 펜스를 소유한 작업은 그대로 둡니다. 데몬을 시작하기 전에 운영자 기록과 함께
 명시적으로 바인딩하려면 `parang repo bind-host`를 실행합니다.
 지정한 `HOST`는 설정된 GitHub API 호스트와 정확히 같아야 합니다. 이 명령은
 GitHub에 접속하거나 리뷰를 게시하지 않으며, 이미 바인딩된 저장소는 변경하지
@@ -691,7 +693,9 @@ zero pauses starts, and lowering the limit drains existing reviews without abort
 The daemon never creates or changes repositories from `config.toml`; a removal
 and every policy edit survive restart. At start it recomputes each row's review
 identity (repository settings, normalised GitHub host and bundled review policy)
-and cancels queued and running work bound to an older identity. Writing the same host
+and puts queued and running work bound to an older identity back in the queue
+under the current one, as a settings change does; work that admission no longer
+accepts is cancelled. Writing the same host
 differently in `apiUrl` (omitted, `https://api.github.com`, a trailing slash)
 does not change any identity. A repository row records two facts: listed (shown by `repo list` and the
 dashboard) and `enabled` (automatic reviews on). Only automatic paths (open-PR
@@ -773,7 +777,9 @@ queued or running (`terminal`), when it was already published for that head and
 request (`blocked_publication_committed`), while a review POST for the head it
 would review is unresolved (`blocked_publication_unresolved`), or when the pull
 request is closed or merged (`blocked_closed`); the dashboard answers 409 with
-that code and the CLI exits 4 (`CONFLICT`) with the reason. The same 409 /
+that code and the CLI exits 4 (`CONFLICT`) with the reason. While a pull request
+is closed, its failed or cancelled manual review has no card; after reopening,
+run it again with `parang review retry <job-id>` or a new review request. The same 409 /
 `CONFLICT` with `blocked_stale` means the pull request's current state did not
 admit an attempt, for example because a stop was recorded or released while the
 retry was in flight. A manual review request (dashboard **Queue review**,
@@ -807,14 +813,17 @@ What the upgrade does to existing state:
   at a time, and the previous release refuses any database above 82. The way back
   is a copy of the database taken before any new binary opened it. That includes
   the offline `parang repo ...` commands, which migrate on open.
-- **Queued and running reviews are cancelled, not resumed.** The review identity
+- **Queued and running reviews are queued again under the new identity.** The review identity
   includes the review policy binding, which changes with this release, and the
   identity is now computed from the normalised GitHub host instead of the
   provider configuration. Every review identity therefore changes once, and the
-  first control-plane start cancels every `QUEUED` and `RUNNING` job as
-  `review_config_changed`. This happens once; later restarts keep the identities. A pull request that still has a GitHub review request
-  is admitted again when it is next discovered. A manual review is not: request
-  it again.
+  first control-plane start puts every `QUEUED` and `RUNNING` job back in the
+  queue under the new identity, manual reviews included. A job that admission
+  no longer accepts is cancelled as `review_config_changed`; a pull request that
+  still has a GitHub review request is admitted again when it is next
+  discovered, and a cancelled manual review can be retried with `parang review
+  retry`. This happens once;
+  later restarts keep the identities.
 - **Checkouts on disk at upgrade time are not reclaimed** by the new cleanup.
 - **Reviews published by the previous release are not read by the local
   "already reviewed" guards.** A head is reviewed again only if GitHub still lists
@@ -825,9 +834,9 @@ Before stopping anything, on the running deployment:
 1. Repositories without a durable GitHub host stop the new control plane after it
    has already migrated the database. List them:
    `SELECT id, external_id FROM repositories WHERE github_host IS NULL;`
-   Each needs `parang repo bind-host` in step 6. `bind-host` cancels that
-   repository's live jobs.
-2. List manual reviews that will have to be requested again:
+   Each needs `parang repo bind-host` in step 6. `bind-host` puts that
+   repository's live jobs back in the queue.
+2. List manual reviews, to check after the start that each is queued again:
    `SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE request_authority = 'manual' AND state IN ('QUEUED', 'RUNNING');`
 3. Check the provider credential. The review no longer reads the provider
    directory; the host auth broker serves stored credentials only. A key that

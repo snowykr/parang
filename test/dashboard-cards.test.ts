@@ -2862,7 +2862,13 @@ test.each([
         status: "STALE",
         staleReason: disposition === "new_head" ? "not_resolved" : disposition,
       });
-      expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
+      // A newer head keeps the failure and its Retry, which reviews that head; so does a dismissed review. Only a
+      // closed or merged pull request, or a newer request, hides it.
+      expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject(
+        disposition === "new_head" || disposition === "stale_head" || disposition === "dismissed"
+          ? [{ kind: "INACTIVE", headSha: sha }]
+          : [],
+      );
     }
   } finally {
     database.close();
@@ -2904,7 +2910,7 @@ test.each([
   }
 });
 
-test("manual failure waits for head evidence to agree when completed-review polling lags CI", () => {
+test("manual failure is shown whichever head completed-review polling last observed", () => {
   const { database, repositories } = fixture(false);
   try {
     const currentHead = head("e");
@@ -2916,7 +2922,9 @@ test("manual failure waits for head evidence to agree when completed-review poll
       status: "STALE",
       staleReason: "stale_head",
     });
-    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([
+      { kind: "INACTIVE", jobId: failed.id, headSha: currentHead },
+    ]);
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 55,

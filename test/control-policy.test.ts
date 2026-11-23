@@ -323,7 +323,7 @@ test("a start binds an unbound durable-only repository to the configured host", 
   }
 });
 
-test("a start revokes stale work without replaying sealed authority and permits fresh authenticated admission", async () => {
+test("a start queues stale work again under the current identity and permits fresh authenticated admission", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -373,16 +373,20 @@ test("a start revokes stale work without replaying sealed authority and permits 
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(staleJob.id)
         ?.state,
     ).toBe("CANCELLED");
-    expect(
-      database.sqlite
-        .query<{ review_config_id: string }, [string]>(
-          "SELECT review_config_id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED','RUNNING')",
-        )
-        .all(baseRepository.id),
-    ).toEqual([]);
+    // The manual review is queued again under the current identity.
+    const requeued = database.sqlite
+      .query<{ id: string; review_config_id: string; request_authority: string }, [string]>(
+        "SELECT id, review_config_id, request_authority FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED','RUNNING')",
+      )
+      .all(baseRepository.id);
+    expect(requeued).toEqual([
+      { id: expect.any(String), review_config_id: persisted.reviewConfigId!, request_authority: "manual" },
+    ]);
+    // A later manual request is answered by that queued review.
     const api = apiFor(repositories, reviewGateway(), changedConfig);
     expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
     expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: requeued[0]!.id,
       reviewConfigId: persisted.reviewConfigId,
       requestAuthority: "manual",
     });
@@ -691,7 +695,7 @@ test("add preflight completion cannot replay ON after newer OFF", async () => {
   }
 });
 
-test("policy A B A cancels queued jobs without replay and fresh authenticated requests re-admit", async () => {
+test("policy A B A queues the manual review again under each identity, back on its first row under A", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -708,20 +712,26 @@ test("policy A B A cancels queued jobs without replay and fresh authenticated re
         .all();
     const original = jobs()[0]!;
     await api.update!(baseRepository.id, { commentOnSelfReview: false });
-    const identityB = repositories.listRepositories()[0]!.reviewConfigId;
-    expect(jobs()).toEqual([{ ...original, state: "CANCELLED" }]);
-    expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
-    expect(jobs().find((job) => job.review_config_id === identityB)?.state).toBe("QUEUED");
+    const identityB = repositories.listRepositories()[0]!.reviewConfigId!;
+    const [, underB] = jobs();
+    expect(jobs()).toEqual([
+      { ...original, state: "CANCELLED" },
+      { id: expect.any(String), state: "QUEUED", review_config_id: identityB },
+    ]);
     await api.update!(baseRepository.id, { commentOnSelfReview: true });
     const stored = repositories.listRepositories()[0]!;
     expect(stored.reviewConfigId).toBe(identityA);
     expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored, "github.com"));
-    expect(jobs().every((job) => job.state === "CANCELLED")).toBe(true);
-    expect(repositories.claimNextReviewJob()).toBeNull();
-    // Explicit manual authority uses a millisecond request epoch; make this request materially newer.
-    await new Promise<void>((resolve) => setTimeout(resolve, 2));
-    expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
-    expect(repositories.claimNextReviewJob()).toMatchObject({ reviewConfigId: identityA, requestAuthority: "manual" });
+    // Back under A, the review is its first row again.
+    expect(jobs()).toEqual([
+      { ...original, state: "QUEUED" },
+      { ...underB!, state: "CANCELLED" },
+    ]);
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: original.id,
+      reviewConfigId: identityA,
+      requestAuthority: "manual",
+    });
   } finally {
     database.close();
   }
