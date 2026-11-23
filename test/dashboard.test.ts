@@ -303,8 +303,8 @@ test("dashboard zero concurrency write responds successfully and survives a fres
       status: () => repositories.dashboardStatus(3),
       concurrency: () => repositories.dashboardStatus(3).concurrency,
       setConcurrency: (value) => {
-        const result = repositories.setDashboardConcurrency(value);
-        return { target: result.limit, active: result.active };
+        repositories.setDashboardConcurrencyTarget(value);
+        return repositories.dashboardStatus(3).concurrency;
       },
     };
     const response = await handler(controls)(

@@ -30,7 +30,7 @@ export interface RepositoryConfig {
 
   /** Stable identifier for the complete review policy/configuration generation. */
   readonly reviewConfigId?: string;
-  /** Current controller policy identity, computed by the application (not TOML). */
+  /** Current controller policy identity, computed by the application. */
   readonly policyDigest?: string;
 }
 

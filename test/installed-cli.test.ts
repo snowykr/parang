@@ -254,7 +254,7 @@ test("isolated user-prefix executable supports every command outside the checkou
       requirePassedCi: false,
       useWebhook: false,
     });
-    expect(repositories.getDashboardConcurrency()).toBe(2);
+    expect(repositories.getDashboardConcurrencyTarget()).toBe(2);
     await json(["repo", "update", "widget", "--enabled", "true"]);
     await json(["repo", "remove", "widget"]);
     expect((await json(["repo", "list"])).map((repository: { id: string }) => repository.id)).not.toContain("widget");

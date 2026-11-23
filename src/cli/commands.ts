@@ -478,7 +478,7 @@ const storageCommands: readonly LocalCommand[] = Object.entries(storageOptions).
       : name === "recovery-list"
         ? "List legacy publication recovery candidates."
         : "Attest an exact legacy publication fence.",
-  details: ["Uses local storage and configuration without policy seeding or GitHub access."],
+  details: ["Uses local storage and configuration without GitHub access."],
   positionals: noPositionals,
   options: names.map((key) => option(key, key, (raw) => raw)),
   writesOutput: true,

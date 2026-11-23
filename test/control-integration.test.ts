@@ -363,9 +363,9 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
     expect(aborts).toEqual([job.id]);
     expect(repositories.hasLiveReviewClaim(first.id, first.claimToken)).toBe(false);
     expect((await call("runtime.concurrency.set", { value: 0 })).status).toBe(200);
-    expect(new Repositories(database).getDashboardConcurrency()).toBe(0);
+    expect(new Repositories(database).getDashboardConcurrencyTarget()).toBe(0);
     expect((await call("runtime.concurrency.set", { value: 33 })).status).toBe(400);
-    expect(repositories.getDashboardConcurrency()).toBe(0);
+    expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
     expect((await call("runtime.concurrency.set", { value: 1 })).status).toBe(200);
 
     const staleJobs: { id: string; code: "review_config_changed" | "controller_policy_changed" }[] = [];

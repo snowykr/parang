@@ -1250,7 +1250,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /** Prevent policy reseeding from leaving a replacement row claimable. */
+  /** Prevent a review identity change from leaving a replacement row claimable. */
   reconcileRepositoryPolicy(
     id: string,
     reviewConfigId: string | null,
@@ -1395,15 +1395,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     return row?.max_concurrent_reviews;
   }
 
-  /** Alias used by lifecycle integrations that treat the setting as a live target. */
-  dashboardConcurrencyTarget(): number | undefined {
-    return this.getDashboardConcurrencyTarget();
-  }
-
-  getDashboardConcurrency(): number | undefined {
-    return this.getDashboardConcurrencyTarget();
-  }
-
   setDashboardConcurrencyTarget(target: number): number {
     if (!Number.isSafeInteger(target) || target < 0 || target > MAX_DASHBOARD_CONCURRENCY)
       throw new TypeError(`dashboard concurrency target must be an integer between 0 and ${MAX_DASHBOARD_CONCURRENCY}`);
@@ -1414,15 +1405,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       ON CONFLICT(id) DO UPDATE SET max_concurrent_reviews = excluded.max_concurrent_reviews, updated_at = excluded.updated_at`)
       .run(target, timestamp);
     return target;
-  }
-
-  dashboardConcurrency(defaultConcurrency = 3): {
-    readonly limit: number;
-    readonly active: number;
-    readonly queued: number;
-  } {
-    const status = this.dashboardStatus(defaultConcurrency);
-    return { limit: status.concurrency.target, active: status.concurrency.active, queued: status.queueDepth };
   }
 
   /** Records discovery health without touching any GitHub-derived snapshot. */
@@ -1788,15 +1770,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         source: row.source,
         observedAt: row.observed_at,
       }));
-  }
-
-  setDashboardConcurrency(target: number): {
-    readonly limit: number;
-    readonly active: number;
-    readonly queued: number;
-  } {
-    this.setDashboardConcurrencyTarget(target);
-    return this.dashboardConcurrency(target);
   }
 
   /**
