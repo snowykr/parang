@@ -1,4 +1,5 @@
-// Operator retry through the real control and worker runtimes, the dashboard handler and the CLI.
+// Operator retry, and the requeue of a review a worker shutdown interrupted, through the real control and
+// worker runtimes, the dashboard handler and the CLI.
 // The GitHub gateway and the model session are the only fakes.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -91,6 +92,8 @@ interface Live {
   isDraft: boolean;
   checks: Check[];
   failPost: boolean;
+  /** Runs once, while the next review POST is in flight (its action is fenced). */
+  onPost?: (() => Promise<void> | void) | undefined;
   remoteReviews: unknown[];
   reviews: PullRequestReview[];
 }
@@ -206,6 +209,9 @@ async function makeWorld(options: { requested?: boolean; timeoutMs?: number } = 
       if (!args.includes("POST")) return { exitCode: 0, stdout: JSON.stringify([live.remoteReviews]), stderr: "" };
       const payload = JSON.parse(String(stdin)) as { event: string; commit_id: string; body: string };
       posts.push(payload.event);
+      const onPost = live.onPost;
+      live.onPost = undefined;
+      if (onPost !== undefined) await onPost();
       if (live.failPost) throw new Error("connection lost after POST");
       const state =
         payload.event === "COMMENT"
@@ -520,16 +526,14 @@ const retryable: Record<string, { build: () => Promise<Built>; state: string; co
     code: "controller_policy_changed",
     event: "APPROVE",
   },
-  "claim_cancelled by a worker shutdown the startup replay skipped": {
+  "claim_cancelled by a revoked claim": {
     build: async () => {
       const built = await assigned("passed-only");
       const { w } = built;
-      w.session.hook = async () => {
-        await w.worker.stopReviewRuntime?.();
+      w.session.hook = () => {
+        w.worker.abortReviewJob?.(built.jobId, "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
-      await w.rebuild();
-      expect(w.repositories.requeueWorkerShutdownReviews()).toBe(0);
       return built;
     },
     state: "CANCELLED",
@@ -620,7 +624,6 @@ for (const [name, scenario] of Object.entries(retryable))
 
           // Nothing runs it again, and a published review is not retried.
           await w.controlPass();
-          expect(w.repositories.requeueWorkerShutdownReviews()).toBe(0);
           expect(await w.work()).toEqual({ ran: false });
           expect(offersRetry(await w.card())).toBeFalse();
           expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
@@ -816,14 +819,12 @@ test(
       w.observeRequest();
       await w.poll();
       expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "assignment" });
-      // ... and a worker deploy interrupts that attempt.
+      // ... and that attempt is cancelled: its claim is revoked mid-run.
       w.session.mode = "ok";
-      w.session.hook = async () => {
-        await w.worker.stopReviewRuntime?.();
+      w.session.hook = () => {
+        w.worker.abortReviewJob?.(jobId, "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
-      await w.rebuild();
-      expect(w.repositories.requeueWorkerShutdownReviews()).toBe(0);
       expect(w.job(jobId)).toMatchObject({
         state: "CANCELLED",
         completion_code: "claim_cancelled",
@@ -1115,3 +1116,250 @@ test(
   },
   T,
 );
+
+// A worker shutdown (a deploy, `systemctl stop`) interrupts the running review. The job goes back to the
+// queue at once, as the same row, and the next worker start runs it. The interrupted run stays in the
+// history as cancelled and is not an attempt.
+
+/** The review runs of a job, oldest first. */
+const runsOf = (w: World, jobId: string) =>
+  w.database.sqlite
+    .query<{ attempt: number; state: string; outcome_code: string | null }, [string]>(
+      "SELECT attempt, state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt",
+    )
+    .all(jobId);
+const SHUTDOWN_RUN = { state: "CANCELLED", outcome_code: "claim_cancelled" } as const;
+
+/** The worker is stopped while it analyses the next claimed review; `beforeStop` runs first. */
+const stopWorkerDuringAnalysis = (w: World, beforeStop: () => void = () => {}): void => {
+  w.session.hook = async () => {
+    beforeStop();
+    await w.worker.stopReviewRuntime?.();
+  };
+};
+
+for (const history of ["passed-only", "pending-then-passed"] as const)
+  test(
+    `a worker shutdown requeues the running review of required CI (${history}); the next worker publishes it once`,
+    async () => {
+      const { w, jobId } = await assigned(history);
+      try {
+        stopWorkerDuringAnalysis(w);
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.jobs()).toEqual([
+          {
+            id: jobId,
+            head_sha: HEAD_A,
+            state: "QUEUED",
+            completion_code: null,
+            retry_not_before: null,
+            request_authority: "assignment",
+            runs: 1,
+          },
+        ]);
+        expect(runsOf(w, jobId)).toEqual([{ attempt: 1, ...SHUTDOWN_RUN }]);
+        expect((await w.card()) as unknown).toMatchObject({ kind: "QUEUED", gate: { kind: "NONE", tag: "QUEUED" } });
+        expect(
+          w.database.sqlite
+            .query("SELECT json_extract(detail_json, '$.reason') AS reason FROM review_runs WHERE job_id = ?")
+            .all(jobId),
+        ).toEqual([{ reason: "review worker shutdown" }]);
+        expect(w.posts).toEqual([]);
+
+        // The worker starts again; no discovery, CI poll or operator action happens in between.
+        await w.rebuild();
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.counts.launches).toBe(2);
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED", completion_code: "completed_publication" }]);
+
+        await w.controlPass();
+        expect(await w.work()).toEqual({ ran: false });
+        expect(w.posts).toEqual(["APPROVE"]);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a worker shutdown requeues a running manual review; the next worker publishes it once",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      stopWorkerDuringAnalysis(w);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, state: "QUEUED", completion_code: null, request_authority: "manual", runs: 1 },
+      ]);
+      expect(runsOf(w, jobId)).toEqual([{ attempt: 1, ...SHUTDOWN_RUN }]);
+
+      await w.rebuild();
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["COMMENT"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      expect(await w.work()).toEqual({ ran: false });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a worker shutdown during a fenced review POST does not requeue the job; reconciliation settles it without a second POST",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      const claimToken = () =>
+        w.database.sqlite
+          .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id = ?")
+          .get(jobId)!.claim_token;
+      let whileFenced: unknown;
+      // The POST is fenced and in flight when the deploy lands; its response is then lost.
+      w.live.failPost = true;
+      w.live.onPost = async () => {
+        whileFenced = {
+          actions: w.actions(),
+          requeued: w.repositories.requeueInterruptedReviewJob(jobId, claimToken(), {
+            phase: "operator",
+            code: "claim_cancelled",
+            reason: "review worker shutdown",
+          }),
+          job: w.job(jobId)?.state,
+        };
+        await w.worker.stopReviewRuntime?.();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      expect(whileFenced).toEqual({ actions: ["POST_FENCED"], requeued: false, job: "RUNNING" });
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous" });
+
+      await w.rebuild();
+      expect(await w.work()).toEqual({ ran: false });
+      w.live.failPost = false;
+      for (let pass = 0; pass < 4 && w.job(jobId)?.completion_code !== "publication_absent"; pass += 1) {
+        w.database.sqlite.exec(
+          "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
+        );
+        await w.controlPass();
+      }
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "publication_absent" });
+      expect(w.actions()).toEqual(["ABSENT"]);
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.counts.launches).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a worker shutdown that lands after a review POST was fenced cancels the job as before instead of requeueing it",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      // The POST outcome is lost, and the shutdown surfaces only after publication returned.
+      w.live.failPost = true;
+      const ran = await runOneReview(w.repositories, async (job) => {
+        await w.worker.executeReview(job);
+        throw new DOMException("review worker shutdown", "AbortError");
+      });
+      expect(ran).toBeTrue();
+      expect(w.actions()).toEqual(["AMBIGUOUS"]);
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "claim_cancelled", runs: 1 });
+      await w.rebuild();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual(["APPROVE"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a worker shutdown does not use up the deadline bound: the review still gets its third deadline attempt",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { timeoutMs: 300 });
+    try {
+      w.session.mode = "hang";
+      const deadlineRun = { state: "CANCELLED", outcome_code: "review_session_stale" };
+      // First deadline expiry, then a deploy interrupts the retried analysis.
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", completion_code: "review_session_stale" });
+      elapseDeferral(w);
+      stopWorkerDuringAnalysis(w);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", completion_code: null, retry_not_before: null });
+      await w.rebuild();
+      // The second expiry defers again: the interrupted run was not an attempt.
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", completion_code: "review_session_stale" });
+      elapseDeferral(w);
+      // Having hit the deadline twice, the review is interrupted again ...
+      stopWorkerDuringAnalysis(w);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", completion_code: null });
+      await w.rebuild();
+      // ... and still runs its third deadline attempt, which is the last.
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "review_session_stale" });
+      expect(runsOf(w, jobId)).toEqual([
+        { attempt: 1, ...deadlineRun },
+        { attempt: 2, ...SHUTDOWN_RUN },
+        { attempt: 3, ...deadlineRun },
+        { attempt: 4, ...SHUTDOWN_RUN },
+        { attempt: 5, state: "FAILED", outcome_code: "review_session_stale" },
+      ]);
+      expect(w.counts.launches).toBe(5);
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual([]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+// A queued review that is claimed after these changes ends with the same code, before any analysis.
+for (const [change, code] of [
+  ["the head moved", "head_changed"],
+  ["the pull request closed", "review_request_removed"],
+] as const)
+  test(
+    `a review requeued by a worker shutdown after ${change} is claimed and ends ${code} without posting`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        // GitHub changes during the analysis; the control plane has not observed it yet.
+        stopWorkerDuringAnalysis(w, () => {
+          if (change === "the head moved") w.live.headSha = "d".repeat(40);
+          else w.live.state = "CLOSED";
+        });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(jobId)).toMatchObject({ state: "QUEUED", runs: 1 });
+
+        await w.rebuild();
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: code, runs: 2 });
+        expect(w.counts.launches).toBe(1);
+        expect(w.posts).toEqual([]);
+        expect(w.actions()).toEqual([]);
+
+        // The control plane then observes GitHub: only a new head is reviewed, as its own job.
+        await w.controlPass();
+        expect(await w.work()).toEqual({ ran: change === "the head moved" });
+        expect(w.jobs()).toMatchObject([
+          { id: jobId, head_sha: HEAD_A, state: "CANCELLED", completion_code: code },
+          ...(change === "the head moved" ? [{ head_sha: "d".repeat(40), state: "COMPLETED" }] : []),
+        ]);
+        expect(w.posts).toEqual(change === "the head moved" ? ["APPROVE"] : []);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );

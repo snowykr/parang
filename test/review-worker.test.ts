@@ -1569,11 +1569,8 @@ test("failed and generic claim cancellations remain terminal across worker resta
   }
 });
 
-test("worker shutdown replays the same active request automatically as attempt two", async () => {
+test("worker shutdown requeues the running review at once; the next worker start runs it as attempt two", async () => {
   const f = fixture();
-  const policyA = { reviewConfigId: repository.reviewConfigId, policyDigest: "d".repeat(64) };
-  const policyB = { reviewConfigId: repository.reviewConfigId, policyDigest: "e".repeat(64) };
-  f.control.upsertRepository({ ...repository, ...policyB });
   f.control.upsertReviewRequest({
     repositoryId: repository.id,
     pullRequestNumber: 5338,
@@ -1581,20 +1578,7 @@ test("worker shutdown replays the same active request automatically as attempt t
     requestedAt: "2026-09-01T00:00:00.000Z",
     source: "poll",
   });
-  const queued = f.control.recordCiAndEnqueue(
-    repository.id,
-    5338,
-    "a".repeat(40),
-    "PASSED",
-    undefined,
-    { ...identity, ...policyB },
-    false,
-    false,
-    0,
-    undefined,
-    policyB,
-  );
-  if (!queued) throw new Error("expected queued current-policy job");
+  const queued = enqueue(f.control, 5338);
   const started = Promise.withResolvers<ReviewJob>();
   const execution = Promise.withResolvers<ReviewExecution>();
   let stop = startReviewWorkerLifecycle(f.worker, {
@@ -1614,29 +1598,12 @@ test("worker shutdown replays the same active request automatically as attempt t
       outcome_kind: "claim_cancelled",
       outcome_code: "claim_cancelled",
     });
+    // The same row is queued again, with nothing that defers or blocks its next claim.
     expect(
       f.controlDb.sqlite
-        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM ci_snapshots WHERE policy_digest = ?")
-        .get(policyB.policyDigest)?.count,
-    ).toBe(1);
-    f.control.recordCiSnapshot(repository.id, 5338, first.headSha, "PENDING", undefined, true, undefined, policyA);
-    f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
-    const finishedAt = f.controlDb.sqlite
-      .query<{ finished_at: string }, [string]>("SELECT finished_at FROM review_jobs WHERE id = ?")
-      .get(queued.id)!.finished_at;
-    const discoveryTime = f.controlDb.sqlite.query(
-      "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
-    );
-    // Equal wall-clock milliseconds cannot prove discovery followed cancellation.
-    discoveryTime.run(finishedAt, repository.id);
-    expect(f.control.requeueWorkerShutdownReviews()).toBe(0);
-    discoveryTime.run(new Date(Date.parse(finishedAt) + 1).toISOString(), repository.id);
-    expect(f.control.requeueWorkerShutdownReviews()).toBe(1);
-    expect(
-      f.controlDb.sqlite
-        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM ci_snapshots WHERE policy_digest = ?")
-        .get(policyB.policyDigest)?.count,
-    ).toBe(1);
+        .query("SELECT state, claim_token, error, completion_code, retry_not_before FROM review_jobs WHERE id = ?")
+        .get(queued.id),
+    ).toEqual({ state: "QUEUED", claim_token: null, error: null, completion_code: null, retry_not_before: null });
     const restarted = Promise.withResolvers<ReviewJob>();
     stop = startReviewWorkerLifecycle(f.worker, {
       executeReview: async (job) => {
@@ -1662,7 +1629,9 @@ test("worker shutdown replays the same active request automatically as attempt t
     expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(first.claimToken!)).toEqual(
       cancelledRun,
     );
-    expect(f.control.requeueWorkerShutdownReviews()).toBe(0);
+    expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+      state: "COMPLETED",
+    });
   } finally {
     execution.resolve({ verdict: "APPROVED", detail: {} });
     await stop();
@@ -1671,259 +1640,6 @@ test("worker shutdown replays the same active request automatically as attempt t
     rmSync(f.directory, { recursive: true, force: true });
   }
 });
-
-test.each([
-  "missing request",
-  "request moved to another head",
-  "changed head",
-  "running CI",
-  "failed CI",
-  "disabled repository",
-  "generic cancellation",
-  "malformed detail",
-  "different outcome",
-  "newer run",
-  "changed CI fingerprint",
-  "revoked CI fingerprint",
-  "missing CI fingerprint",
-  "queued sibling",
-  "running sibling",
-])("shutdown replay refuses %s without changing history", (blocker) => {
-  const f = fixture();
-  try {
-    f.control.upsertReviewRequest({
-      repositoryId: repository.id,
-      pullRequestNumber: 5338,
-      headSha: "a".repeat(40),
-      requestedAt: "2026-09-01T00:00:00.000Z",
-      source: "poll",
-    });
-    const job = enqueue(f.control, 5338);
-    const claimed = f.control.claimNextReviewJob()!;
-    const detail = { phase: "operator", code: "claim_cancelled", reason: "review worker shutdown" } as const;
-    f.control.cancelReviewJob(job.id, claimed.claimToken!, "claim_cancelled", detail, {
-      kind: "claim_cancelled",
-      code: "claim_cancelled",
-      detail,
-      retry: "none",
-      phase: "operator",
-    });
-    switch (blocker) {
-      case "missing request":
-        f.controlDb.sqlite.query("DELETE FROM review_requests").run();
-        break;
-      case "request moved to another head":
-        f.control.upsertReviewRequest({
-          repositoryId: repository.id,
-          pullRequestNumber: 5338,
-          headSha: "d".repeat(40),
-          requestedAt: "2026-09-02T00:00:00.000Z",
-          source: "poll",
-        });
-        break;
-      case "changed head":
-        f.control.recordCiSnapshot(repository.id, 5338, "d".repeat(40), "PASSED");
-        break;
-      case "running CI":
-        f.control.recordCiSnapshot(repository.id, 5338, job.headSha, "PASSED", undefined, true);
-        break;
-      case "failed CI":
-        f.control.recordCiSnapshot(repository.id, 5338, job.headSha, "FAILED");
-        break;
-      case "changed CI fingerprint":
-        f.control.recordCiSnapshot(repository.id, 5338, job.headSha, "PASSED", undefined, false, "e".repeat(64));
-        break;
-      case "revoked CI fingerprint":
-        f.controlDb.sqlite
-          .query("UPDATE review_jobs SET ci_fingerprint = ? WHERE id = ?")
-          .run(`revoked:${job.ciFingerprint}`, job.id);
-        break;
-      case "missing CI fingerprint":
-        f.controlDb.sqlite.query("UPDATE ci_snapshots SET authorization_fingerprint = NULL").run();
-        break;
-      case "disabled repository":
-        f.control.upsertRepository({ ...repository, enabled: false });
-        break;
-      case "queued sibling":
-      case "running sibling": {
-        const sibling = enqueue(f.control, 5339);
-        if (blocker === "running sibling") expect(f.control.claimNextReviewJob()?.id).toBe(sibling.id);
-        f.controlDb.sqlite
-          .query("UPDATE review_jobs SET pull_request_number = 5338, head_sha = ? WHERE id = ?")
-          .run("d".repeat(40), sibling.id);
-        break;
-      }
-      case "generic cancellation":
-        f.controlDb.sqlite
-          .query("UPDATE review_runs SET detail_json = ?")
-          .run(JSON.stringify({ reason: "review claim revoked" }));
-        break;
-      case "malformed detail":
-        f.controlDb.sqlite.query("UPDATE review_runs SET detail_json = 'not json'").run();
-        break;
-      case "different outcome":
-        f.controlDb.sqlite.query("UPDATE review_runs SET outcome_code = 'operator_stopped'").run();
-        break;
-      case "newer run":
-        f.controlDb.sqlite
-          .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at, outcome_kind, outcome_code, detail_json)
-          VALUES ('newer-run', ?, 2, 'CANCELLED', ?, 'claim_cancelled', 'claim_cancelled', ?)`)
-          .run(job.id, "2026-09-02T00:00:00.000Z", JSON.stringify({ reason: "review claim revoked" }));
-        break;
-    }
-    const before = f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
-    const runs = f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ? ORDER BY attempt").all(job.id);
-    // Completed-review discovery has run since the shutdown, so only the blocker refuses.
-    f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
-    f.controlDb.sqlite
-      .query(
-        "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
-      )
-      .run(new Date(Date.parse((before as { finished_at: string }).finished_at) + 1).toISOString(), repository.id);
-    expect(f.worker.requeueWorkerShutdownReviews()).toBe(0);
-    expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(before);
-    expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ? ORDER BY attempt").all(job.id)).toEqual(
-      runs,
-    );
-  } finally {
-    f.controlDb.close();
-    f.workerDb.close();
-    rmSync(f.directory, { recursive: true, force: true });
-  }
-});
-
-// An admitted exact-head attempt outlives its request projection (#73): a
-// withdrawal or a same-head re-request after admission is not a reason to
-// drop work that a worker shutdown merely interrupted.
-test.each([
-  "cleared request",
-  "new request epoch",
-] as const)("shutdown replay keeps an admitted attempt across a same-head %s", (change) => {
-  const f = fixture();
-  try {
-    const request = {
-      repositoryId: repository.id,
-      pullRequestNumber: 5338,
-      headSha: "a".repeat(40),
-      requestedAt: "2026-09-01T00:00:00.000Z",
-      source: "poll" as const,
-    };
-    f.control.upsertReviewRequest(request);
-    const job = enqueue(f.control, 5338);
-    const claimed = f.control.claimNextReviewJob()!;
-    expect(claimed.requestEpoch).toBe(request.requestedAt);
-    if (change === "cleared request")
-      f.control.clearReviewRequest(repository.id, 5338, "Review request is no longer active", request.headSha);
-    else f.control.upsertReviewRequest({ ...request, requestedAt: "2026-09-02T00:00:00.000Z" });
-    // Neither projection change revokes the running claim.
-    expect(f.control.hasLiveReviewClaim(job.id, claimed.claimToken!)).toBeTrue();
-    const detail = { phase: "operator", code: "claim_cancelled", reason: "review worker shutdown" } as const;
-    f.control.cancelReviewJob(job.id, claimed.claimToken!, "claim_cancelled", detail, {
-      kind: "claim_cancelled",
-      code: "claim_cancelled",
-      detail,
-      retry: "none",
-      phase: "operator",
-    });
-    const finishedAt = f.controlDb.sqlite
-      .query<{ finished_at: string }, [string]>("SELECT finished_at FROM review_jobs WHERE id = ?")
-      .get(job.id)!.finished_at;
-    f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
-    f.controlDb.sqlite
-      .query(
-        "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
-      )
-      .run(new Date(Date.parse(finishedAt) + 1).toISOString(), repository.id);
-
-    expect(f.worker.requeueWorkerShutdownReviews()).toBe(1);
-    const replayed = f.worker.claimNextReviewJob();
-    expect(replayed).toMatchObject({
-      id: job.id,
-      state: "RUNNING",
-      headSha: claimed.headSha,
-      evidenceEpoch: claimed.evidenceEpoch,
-      requestEpoch: claimed.requestEpoch,
-    });
-    expect(f.controlDb.sqlite.query("SELECT attempt FROM review_runs WHERE id = ?").get(replayed!.claimToken!)).toEqual(
-      { attempt: 2 },
-    );
-    expect(f.worker.requeueWorkerShutdownReviews()).toBe(0);
-  } finally {
-    f.controlDb.close();
-    f.workerDb.close();
-    rmSync(f.directory, { recursive: true, force: true });
-  }
-});
-
-// With required CI, an exact head is normally seen PENDING or FAILED before it
-// passes. Admission then binds the passed fingerprint to that revocation while
-// the claim seals the raw one, so a job row can hold either form of the same
-// CI authorization.
-for (const priorCi of ["PENDING", "FAILED"] as const)
-  for (const rediscovered of ["the same", "a changed"] as const)
-    test(`shutdown replay keeps a withdrawn attempt after ${priorCi} CI passed and ${rediscovered} CI authorization was rediscovered during the run`, () => {
-      const f = fixture();
-      try {
-        const request = {
-          repositoryId: repository.id,
-          pullRequestNumber: 5338,
-          headSha: "a".repeat(40),
-          requestedAt: "2026-09-01T00:00:00.000Z",
-          source: "poll" as const,
-        };
-        f.control.upsertReviewRequest(request);
-        expect(
-          f.control.recordCiAndEnqueue(repository.id, 5338, request.headSha, priorCi, undefined, identity),
-        ).toBeNull();
-        const job = enqueue(f.control, 5338);
-        const claimed = f.control.claimNextReviewJob()!;
-        expect(claimed).toMatchObject({ id: job.id, state: "RUNNING" });
-        // An ordinary CI poll observes the passed head again during the run.
-        const liveFingerprint = rediscovered === "the same" ? undefined : "e".repeat(64);
-        const observe = (ciFingerprint: string | undefined) =>
-          f.control.recordCiAndEnqueue(repository.id, 5338, request.headSha, "PASSED", undefined, {
-            ...identity,
-            ...(ciFingerprint === undefined ? {} : { ciFingerprint }),
-          });
-        expect(observe(liveFingerprint)).toMatchObject({ id: job.id, state: "RUNNING" });
-        f.control.clearReviewRequest(repository.id, 5338, "Review request is no longer active", request.headSha);
-        expect(f.control.hasLiveReviewClaim(job.id, claimed.claimToken!)).toBeTrue();
-        const detail = { phase: "operator", code: "claim_cancelled", reason: "review worker shutdown" } as const;
-        f.control.cancelReviewJob(job.id, claimed.claimToken!, "claim_cancelled", detail, {
-          kind: "claim_cancelled",
-          code: "claim_cancelled",
-          detail,
-          retry: "none",
-          phase: "operator",
-        });
-        const finishedAt = f.controlDb.sqlite
-          .query<{ finished_at: string }, [string]>("SELECT finished_at FROM review_jobs WHERE id = ?")
-          .get(job.id)!.finished_at;
-        f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
-        f.controlDb.sqlite
-          .query(
-            "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
-          )
-          .run(new Date(Date.parse(finishedAt) + 1).toISOString(), repository.id);
-
-        // A genuinely different CI authorization is not the interrupted one.
-        f.control.recordCiSnapshot(repository.id, 5338, request.headSha, "PASSED", undefined, false, "f".repeat(64));
-        expect(f.worker.requeueWorkerShutdownReviews()).toBe(0);
-        // The authorization the attempt last held is current again.
-        f.control.recordCiSnapshot(repository.id, 5338, request.headSha, "PASSED", undefined, false, liveFingerprint);
-        expect(f.worker.requeueWorkerShutdownReviews()).toBe(1);
-        expect(f.worker.claimNextReviewJob()).toMatchObject({
-          id: job.id,
-          state: "RUNNING",
-          requestEpoch: claimed.requestEpoch,
-        });
-        expect(f.worker.requeueWorkerShutdownReviews()).toBe(0);
-      } finally {
-        f.controlDb.close();
-        f.workerDb.close();
-        rmSync(f.directory, { recursive: true, force: true });
-      }
-    });
 
 // A terminal result owns its evidence epoch: the daemon CI poller keeps
 // observing an open request's passed head, and an identical observation must
@@ -2148,57 +1864,6 @@ for (const priorCi of [undefined, "PENDING"] as const)
         t.close();
       }
     });
-
-test("formal review published while a shutdown candidate exists prevents worker restart replay", async () => {
-  const f = fixture();
-  const request = {
-    repositoryId: repository.id,
-    pullRequestNumber: 5338,
-    headSha: "a".repeat(40),
-    requestedAt: "2026-09-01T00:00:00.000Z",
-    source: "poll" as const,
-  };
-  f.control.upsertReviewRequest(request);
-  const queued = enqueue(f.control, 5338);
-  const claimed = f.control.claimNextReviewJob()!;
-  const detail = { phase: "operator", code: "claim_cancelled", reason: "review worker shutdown" } as const;
-  f.control.cancelReviewJob(claimed.id, claimed.claimToken!, "claim_cancelled", detail, {
-    kind: "claim_cancelled",
-    code: "claim_cancelled",
-    detail,
-    retry: "none",
-    phase: "operator",
-  });
-  // Keep the request/job projection active to exercise the independent formal-review guard.
-  f.controlDb.sqlite
-    .query(`INSERT INTO completed_review_snapshots
-    (id, repository_id, pull_request_number, head_sha, status, review_state, submitted_at, observed_at)
-    VALUES ('shutdown-formal-review', ?, 5338, ?, 'RESOLVED', 'APPROVED', ?, ?)`)
-    .run(repository.id, request.headSha, "2026-09-02T00:00:00.000Z", "2026-09-02T00:00:00.000Z");
-  let executions = 0;
-  const stop = startReviewWorkerLifecycle(f.worker, {
-    executeReview: async () => {
-      executions += 1;
-      return { verdict: "APPROVED", detail: {} };
-    },
-  });
-  try {
-    await stop.startupReady;
-    await stop();
-    expect(executions).toBe(0);
-    expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
-      state: "CANCELLED",
-    });
-    expect(f.controlDb.sqlite.query("SELECT attempt FROM review_runs WHERE job_id = ?").all(queued.id)).toEqual([
-      { attempt: 1 },
-    ]);
-  } finally {
-    await stop();
-    f.controlDb.close();
-    f.workerDb.close();
-    rmSync(f.directory, { recursive: true, force: true });
-  }
-});
 
 test.each([
   0, 1,

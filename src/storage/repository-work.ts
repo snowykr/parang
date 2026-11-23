@@ -1927,21 +1927,6 @@ export const confirmedReviewAnswersProjectedRequestSql = `EXISTS (
     END
 )`;
 
-/**
- * Recognises, for a correlated `review_jobs AS jobs` row, an attempt that a
- * worker shutdown interrupted: the job is cancelled as `claim_cancelled` and
- * its latest run records that reason. An interruption is not a result.
- */
-const workerShutdownInterruptedReviewSql = `jobs.state = 'CANCELLED' AND jobs.completion_code = 'claim_cancelled'
-          AND EXISTS (SELECT 1 FROM review_runs AS runs
-            WHERE runs.id = (
-              SELECT latest.id FROM review_runs AS latest WHERE latest.job_id = jobs.id
-              ORDER BY latest.attempt DESC LIMIT 1
-            )
-            AND runs.state = 'CANCELLED' AND runs.outcome_kind = 'claim_cancelled'
-            AND runs.outcome_code = 'claim_cancelled'
-            AND CASE WHEN json_valid(runs.detail_json) THEN json_extract(runs.detail_json, '$.reason') END = 'review worker shutdown')`;
-
 export class RepositoryWork extends RepositoryLifecycle {
   /** Queue incarnation identity, not a wall-clock event or admission epoch. */
   private nextQueueRequestedAt(jobId: string): string {
@@ -5754,16 +5739,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       .get(repositoryId, pullRequestNumber, headSha);
   }
 
-  /** Whether the job's latest attempt is the worker-shutdown interruption the startup replay looks for. */
-  private reviewJobWasInterruptedByWorkerShutdown(jobId: string): boolean {
-    const interrupted = this.database.sqlite
-      .query<{ id: string }, [string]>(
-        `SELECT jobs.id FROM review_jobs AS jobs WHERE jobs.id = ? AND ${workerShutdownInterruptedReviewSql}`,
-      )
-      .get(jobId);
-    return interrupted !== null && interrupted !== undefined;
-  }
-
   /** Whether the CI snapshot a job last ran under is newer than the head's latest CI revocation. */
   private reviewJobRanAfterLatestCiRevocation(
     repository: Readonly<{ requirePassedCi?: boolean }>,
@@ -6071,9 +6046,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       // CI revocation. The claimed row therefore owns this evidence as well
       // when its raw epoch matches and it ran after that revocation; a
       // revocation newer than its snapshot is the pass→revoke→pass cycle that
-      // authorizes one fresh evaluation. A worker-shutdown interruption is not
-      // a result: the startup replay skips it after a quick restart, and this
-      // observation is then what runs the review of the still-open request.
+      // authorizes one fresh evaluation.
       //
       // A failed or cancelled operator retry owns it too. Its row carries the
       // retry's own request epoch, so it differs from this observation by that
@@ -6103,7 +6076,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             existing.evidence_epoch === evidenceEpoch(candidate).digest ||
             (fingerprint !== baseFingerprint &&
               existing.evidence_epoch === evidenceEpoch({ ...candidate, ciFingerprint: baseFingerprint }).digest &&
-              !this.reviewJobWasInterruptedByWorkerShutdown(existing.id) &&
               this.reviewJobRanAfterLatestCiRevocation(repository, existing)),
         );
       if (existing !== null && existing !== undefined && ownsEvidenceEpoch) {
@@ -6551,108 +6523,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /**
-   * Replays only a proven worker shutdown, without manufacturing new admission evidence.
-   * The interrupted automatic attempt was already admitted for this exact head, so its
-   * request projection only has to still name that head: a later clear or same-head
-   * epoch change is projection evidence the final publication boundary revalidates live.
-   */
-  requeueWorkerShutdownReviews(): number {
-    return this.database.transaction(() => {
-      const candidates = this.database.sqlite
-        .query<
-          {
-            id: string;
-            repository_id: string;
-            pull_request_number: number;
-            head_sha: string;
-            request_epoch: string;
-            ci_fingerprint: string | null;
-            evidence_epoch: string | null;
-            review_config_id: string;
-            policy_digest: string | null;
-          },
-          []
-        >(`SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.request_epoch, jobs.ci_fingerprint, jobs.evidence_epoch, jobs.review_config_id, jobs.policy_digest
-        FROM review_jobs AS jobs
-        JOIN review_requests AS requests ON requests.repository_id = jobs.repository_id
-          AND requests.pull_request_number = jobs.pull_request_number
-          AND requests.head_sha = jobs.head_sha
-        JOIN discovery_health AS completed_reviews ON completed_reviews.repository_id = jobs.repository_id
-          AND completed_reviews.component = 'completed_reviews'
-          AND completed_reviews.last_success_at > jobs.finished_at
-        WHERE ${workerShutdownInterruptedReviewSql}
-          AND jobs.request_epoch IS NOT NULL
-          AND (jobs.request_authority IS NULL OR jobs.request_authority != 'manual')
-          AND NOT EXISTS (SELECT 1 FROM action_reservations AS actions
-            WHERE actions.owner_job_id = jobs.id)
-          AND NOT EXISTS (SELECT 1 FROM review_tree_job_owners_v1 AS owners
-            WHERE owners.job_id = jobs.id)
-        ORDER BY jobs.requested_at, jobs.id`)
-        .all();
-      let requeued = 0;
-      for (const job of candidates) {
-        const repository = this.getEnabledRepository(job.repository_id);
-        if (!repository || this.activeOperatorStopForPullRequest(job.repository_id, job.pull_request_number)) continue;
-        if (
-          (repository.reviewConfigId !== undefined && job.review_config_id !== repository.reviewConfigId) ||
-          (repository.policyDigest !== undefined &&
-            job.policy_digest !== null &&
-            job.policy_digest !== repository.policyDigest)
-        )
-          continue;
-        const current = this.database.sqlite
-          .query<
-            { head_sha: string; status: CiStatus; running: number; authorization_fingerprint: string | null },
-            [string, number]
-          >(
-            `SELECT current.head_sha, current.status, current.running, current.authorization_fingerprint
-            FROM ci_snapshots AS current JOIN repositories ON repositories.id = current.repository_id
-            WHERE current.repository_id = ? AND current.pull_request_number = ?
-              AND current.rowid = (
-                SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
-                WHERE latest.repository_id = current.repository_id
-                  AND latest.pull_request_number = current.pull_request_number
-                  AND (repositories.review_config_id IS NULL OR latest.review_config_id IS NULL OR latest.review_config_id = repositories.review_config_id)
-                  AND (repositories.policy_digest IS NULL OR latest.policy_digest IS NULL OR latest.policy_digest = repositories.policy_digest)
-              )`,
-          )
-          .get(job.repository_id, job.pull_request_number);
-        if (
-          !current ||
-          current.head_sha.toLowerCase() !== job.head_sha.toLowerCase() ||
-          // The interrupted row holds the raw claim-time fingerprint or, after
-          // a CI rediscovery during the run, its revocation-bound form.
-          (job.ci_fingerprint !== null &&
-            job.ci_fingerprint !== current.authorization_fingerprint &&
-            (current.authorization_fingerprint === null ||
-              job.ci_fingerprint !==
-                this.revocationBoundCiFingerprint(
-                  repository,
-                  job.repository_id,
-                  job.pull_request_number,
-                  job.head_sha,
-                  current.authorization_fingerprint,
-                ))) ||
-          !ciAllowsReview(requiresPassedCi(repository), current.status, current.running === 1, "assignment") ||
-          this.hasEffectiveFormalReview(job.repository_id, job.pull_request_number, job.head_sha, job.request_epoch)
-        )
-          continue;
-        requeued += this.database.sqlite
-          .query(`UPDATE review_jobs SET state = 'QUEUED', requested_at = ?, started_at = NULL,
-            finished_at = NULL, error = NULL, completion_code = NULL, retry_not_before = NULL,
-            heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
-          WHERE id = ? AND state = 'CANCELLED'
-            AND NOT EXISTS (SELECT 1 FROM review_jobs AS other
-              WHERE other.repository_id = review_jobs.repository_id
-                AND other.pull_request_number = review_jobs.pull_request_number
-                AND other.id <> review_jobs.id AND other.state IN ('QUEUED','RUNNING'))`)
-          .run(this.nextQueueRequestedAt(job.id), job.id).changes;
-      }
-      return requeued;
-    });
-  }
-
   cancelReviewJob(
     jobId: string,
     claimToken: string,
@@ -6694,7 +6564,8 @@ export class RepositoryWork extends RepositoryLifecycle {
    * Defers only the current claimed execution; CI admission remains durable.
    * A review that exceeds its deadline is bounded: once its evidence epoch has
    * had REVIEW_DEADLINE_MAX_ATTEMPTS runs that exceeded the deadline it fails,
-   * visibly, instead. Other deferrals of the epoch are not deadline attempts.
+   * visibly, instead. Other runs of the epoch, such as other deferrals or one a
+   * worker shutdown interrupted, are not deadline attempts.
    */
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
@@ -6749,26 +6620,20 @@ export class RepositoryWork extends RepositoryLifecycle {
         new Date(
           Date.now() + Math.min(15 * 60_000, 1_000 * 2 ** Math.max(0, (intent?.retry_count ?? 1) - 1)),
         ).toISOString();
-      const updated = this.database.sqlite
-        .query(
-          "UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, finished_at = NULL, error = ?, completion_code = ?, retry_not_before = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
-        )
-        .run(terminalError(completion.code), completion.code, effectiveNotBefore, jobId, claimToken, timestamp);
-      if (updated.changes !== 1) return false;
-      this.database.sqlite
-        .query(
-          "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, detail_json = ?, error = ?, outcome_kind = ?, outcome_code = ?, phase = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
-        )
-        .run(
-          timestamp,
-          detail,
-          terminalError(completion.code),
-          completion.kind,
-          completion.code,
-          completion.phase,
-          claimToken,
+      if (
+        !this.requeueClaimedReviewJob(
           jobId,
-        );
+          claimToken,
+          timestamp,
+          {
+            error: terminalError(completion.code),
+            completionCode: completion.code,
+            retryNotBefore: effectiveNotBefore,
+          },
+          { detail, kind: completion.kind, code: completion.code, phase: completion.phase },
+        )
+      )
+        return false;
       this.database.sqlite
         .query(
           "INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key) SELECT ?, repository_id, 'review.deferred', id, ?, ?, ? FROM review_jobs WHERE id = ? ON CONFLICT DO NOTHING",
@@ -6783,6 +6648,68 @@ export class RepositoryWork extends RepositoryLifecycle {
       return true;
     });
   }
+  /**
+   * Puts a review that a worker shutdown interrupted back in the queue as the
+   * same job, for the next worker to claim. The interrupted run is recorded as
+   * cancelled; it is not an attempt. A job that already fenced a review POST
+   * for its epoch is not requeued: publication reconciliation settles it.
+   */
+  requeueInterruptedReviewJob(jobId: string, claimToken: string, detail: JsonValue): boolean {
+    return this.database.transaction(() => {
+      if (this.hasFencedReviewPost(jobId)) return false;
+      return this.requeueClaimedReviewJob(
+        jobId,
+        claimToken,
+        now(),
+        { error: null, completionCode: null, retryNotBefore: null },
+        {
+          detail: canonicalizeJson(boundedOutcomeDetail(detail)),
+          kind: "claim_cancelled",
+          code: "claim_cancelled",
+          phase: "operator",
+        },
+      );
+    });
+  }
+
+  /** Returns a live claim to the queue and records its run as cancelled. */
+  private requeueClaimedReviewJob(
+    jobId: string,
+    claimToken: string,
+    timestamp: string,
+    job: {
+      readonly error: string | null;
+      readonly completionCode: string | null;
+      readonly retryNotBefore: string | null;
+    },
+    run: { readonly detail: string; readonly kind: string; readonly code: string; readonly phase: string },
+  ): boolean {
+    const updated = this.database.sqlite
+      .query(
+        "UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, finished_at = NULL, error = ?, completion_code = ?, retry_not_before = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
+      )
+      .run(job.error, job.completionCode, job.retryNotBefore, jobId, claimToken, timestamp);
+    if (updated.changes !== 1) return false;
+    this.database.sqlite
+      .query(
+        "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, detail_json = ?, error = ?, outcome_kind = ?, outcome_code = ?, phase = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
+      )
+      .run(timestamp, run.detail, terminalError(run.code), run.kind, run.code, run.phase, claimToken, jobId);
+    return true;
+  }
+
+  /** Whether the job fenced a review POST for its current evidence epoch. */
+  private hasFencedReviewPost(jobId: string): boolean {
+    return (
+      this.database.sqlite
+        .query<{ id: string }, [string]>(`SELECT actions.id
+        FROM action_reservations AS actions JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
+        WHERE actions.owner_job_id = ? AND actions.owner_job_epoch = jobs.evidence_epoch
+          AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')`)
+        .get(jobId) !== null
+    );
+  }
+
   /** Requeues a failed execution while attempts remain; otherwise records terminal failure. */
   retryReviewJob(
     jobId: string,
@@ -6859,14 +6786,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       // Job ownership is advisory; only an exact owner epoch on a fenced v2
       // action can prevent this same execution from being retried.
-      const committed =
-        this.database.sqlite
-          .query<{ id: string }, [string]>(`SELECT actions.id
-        FROM action_reservations AS actions JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
-        WHERE actions.owner_job_id = ? AND actions.owner_job_epoch = jobs.evidence_epoch
-          AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')`)
-          .get(jobId) !== null;
-      if (committed) {
+      if (this.hasFencedReviewPost(jobId)) {
         const updated = this.database.sqlite
           .query(
             "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
@@ -8470,7 +8390,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       .query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'review_owner_confirmation_required',
       completion_code = 'review_owner_confirmation_required', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
       WHERE state = 'RUNNING'
-        AND (SELECT COUNT(*) FROM review_runs run WHERE run.job_id = review_jobs.id) >= 10
+        AND (SELECT COUNT(*) FROM review_runs run WHERE run.job_id = review_jobs.id
+          AND run.outcome_kind IS NOT 'claim_cancelled') >= 10
         AND EXISTS (
         SELECT 1 FROM review_tree_job_owners_v1 owner
         WHERE owner.tree_id = ? AND owner.job_id = review_jobs.id
@@ -8484,7 +8405,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       retry_not_before = ?, heartbeat_at = NULL,
       lease_expires_at = NULL, claim_token = NULL
       WHERE state = 'RUNNING'
-        AND (SELECT COUNT(*) FROM review_runs run WHERE run.job_id = review_jobs.id) < 10
+        AND (SELECT COUNT(*) FROM review_runs run WHERE run.job_id = review_jobs.id
+          AND run.outcome_kind IS NOT 'claim_cancelled') < 10
         AND EXISTS (
         SELECT 1 FROM review_tree_job_owners_v1 owner
         WHERE owner.tree_id = ? AND owner.job_id = review_jobs.id
