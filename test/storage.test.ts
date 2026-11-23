@@ -3178,7 +3178,7 @@ test("repository identity conflicts preserve the original row and its foreign-ke
   }
 });
 
-test("repository seed conflicts fail while same-id seeds remain idempotent and relist removed rows", () => {
+test("repository seed conflicts fail while same-id seeds remain idempotent and preserve tombstones", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -3192,10 +3192,12 @@ test("repository seed conflicts fail while same-id seeds remain idempotent and r
 
     expect(() => repositories.seedRepository({ ...repository, id: "repo-2" })).toThrow(RepositoryIdentityConflictError);
     repositories.removeRepository(repository.id);
+    const removed = database.sqlite.query("SELECT * FROM repositories").get();
+    // A reseed leaves the removed row exactly as it is: not listed, automatic reviews off.
+    expect(repositories.seedRepository(repository)).toBe(false);
+    expect(database.sqlite.query("SELECT * FROM repositories").get()).toEqual(removed);
     expect(repositories.listEnabledRepositories()).toEqual([]);
-    // A TOML entry for a row that is not in the list lists it again, keeping the row's other fields.
-    repositories.seedRepository({ ...repository, owner: "changed" });
-    expect(repositories.listEnabledRepositories()).toMatchObject([{ ...repository, owner: "updated", listed: true }]);
+    expect(repositories.listRepositories()).toMatchObject([{ id: repository.id, listed: false, enabled: false }]);
   } finally {
     database.close();
   }

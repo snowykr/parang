@@ -679,8 +679,9 @@ distinguished without a remote access check, which this operation never performs
 `parang runtime concurrency get` / `set <0..32>` controls simultaneous PRs durably;
 zero pauses starts, and lowering the limit drains existing reviews without aborts.
 
-TOML seeds missing repositories and lists again a repository that is not in the
-list; durable policy edits survive restart. Provider and bundled review-policy
+TOML seeds missing repositories only: an existing row, including a removed one,
+is left as it is, so a removal survives restart. Durable policy edits survive
+restart. Provider and bundled review-policy
 identity are still reconciled against durable policies to revoke stale queued
 work. A repository row records two facts: listed (shown by `repo list` and the
 dashboard) and `enabled` (automatic reviews on). Only automatic paths (open-PR

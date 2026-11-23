@@ -271,8 +271,8 @@ export class RepositoryLifecycle {
     });
   }
   /**
-   * Seeds TOML policy without overriding lifecycle changes already durable in SQLite.
-   * A TOML entry for a row that is not in the repository list lists it again.
+   * Seeds TOML policy without overriding lifecycle changes already durable in SQLite:
+   * an existing row, listed or not, is left exactly as it is (a removal stays removed).
    */
   seedRepository(input: RepositoryInput): boolean {
     return this.database.transaction(() => {
@@ -283,8 +283,7 @@ export class RepositoryLifecycle {
         this.database.sqlite
           .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at, listed)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(provider, external_id) DO UPDATE SET listed = 1, enabled = excluded.enabled, updated_at = excluded.updated_at
-        WHERE repositories.listed = 0 AND excluded.listed = 1`)
+        ON CONFLICT(provider, external_id) DO NOTHING`)
           .run(
             input.id,
             input.provider,

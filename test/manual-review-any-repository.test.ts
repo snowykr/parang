@@ -10,6 +10,7 @@ import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
   createReviewIngress,
+  seedRepositoryPolicies,
 } from "../src/cli/daemon/run.js";
 import { runCli } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
@@ -43,7 +44,6 @@ const BASE = "b".repeat(40);
 const EPOCH = "2026-11-01T00:00:00.000Z";
 const PASSED = [{ name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false }];
 
-const config: ParangConfig = { providers: { github: {} }, repositories: [] };
 const listedBase = {
   id: "repo-1",
   provider: "github" as const,
@@ -54,6 +54,8 @@ const listedBase = {
   enabled: true,
   requirePassedCi: true,
 };
+/** config.toml lists acme/widget; the daemon seeds it at every start. */
+const config: ParangConfig = { providers: { github: {} }, repositories: [listedBase] };
 // The seeded identity, exactly as seedRepositoryPolicies computes it.
 const listed = { ...listedBase, reviewConfigId: policyReviewConfigId(listedBase, config.providers) };
 const ONE_OFF = "other/tool";
@@ -81,6 +83,7 @@ interface Live {
   requested: boolean;
   authorLogin: string;
   reviews: PullRequestReview[];
+  checks: typeof PASSED;
 }
 interface Post {
   slug: string;
@@ -100,13 +103,19 @@ interface JobView {
 async function makeWorld() {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
-  repositories.upsertRepository({ ...listed, policyDigest: gjcReviewPolicyDigest(), githubHost: "github.com" });
+  seedRepositoryPolicies(config, repositories);
   /** GitHub's pull requests, keyed by lowercase `owner/name#number`; only these repositories exist. */
   const pulls = new Map<string, Live>();
   const existing = new Set(["acme/widget", ONE_OFF]);
   const key = (owner: string, repo: string, number: number) => `${owner}/${repo}#${number}`.toLowerCase();
   const pull = (slug: string, number: number, headSha: string, requested: boolean) =>
-    pulls.set(`${slug}#${number}`.toLowerCase(), { headSha, requested, authorLogin: "contributor", reviews: [] });
+    pulls.set(`${slug}#${number}`.toLowerCase(), {
+      headSha,
+      requested,
+      authorLogin: "contributor",
+      reviews: [],
+      checks: [...PASSED],
+    });
   const notFound = () => new GhApiError(1, "gh: Not Found (HTTP 404)");
   const live = (pr: PullRequestRef): Live => {
     const found = pulls.get(key(pr.owner, pr.repo, pr.number));
@@ -139,7 +148,7 @@ async function makeWorld() {
       const pullRequest = view(pr);
       return {
         pullRequest,
-        checks: [...PASSED],
+        checks: [...live(pr).checks],
         description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
       };
     },
@@ -282,6 +291,8 @@ async function makeWorld() {
     cli,
     jobs,
     rows,
+    /** What a daemon start does to the database: seed config.toml's repositories. */
+    restart: () => seedRepositoryPolicies(config, repositories),
     /** One worker poll: claims and executes at most one review. */
     work: async () => runOneReview(repositories, (job) => worker.executeReview(job)),
     /** One full control-plane pass: reconciliation, completed-review and open-PR discovery, pending CI. */
@@ -583,6 +594,34 @@ test("a review queued before its repository's automatic reviews were switched of
     w.database.sqlite.query("UPDATE repositories SET enabled = 0 WHERE id = ?").run(listed.id);
     expect(await w.work()).toBe(true);
     expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED" }]);
+    expect(w.posts).toEqual([{ slug: "acme/widget", number: 7, event: "APPROVE" }]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a repository removed on the dashboard stays removed after a restart reseeds config.toml", async () => {
+  const w = await makeWorld();
+  try {
+    expect(listedIds((await w.http("/dashboard/api/repositories")).body)).toEqual([listed.id]);
+    expect((await w.http(`/dashboard/api/repositories/${listed.id}`, { method: "DELETE" })).status).toBe(200);
+    const removed = w.rows();
+    w.restart();
+    expect(w.rows()).toEqual(removed);
+    expect(w.rows()).toMatchObject([{ id: listed.id, listed: 0, enabled: 0 }]);
+    expect((await w.http("/dashboard/api/repositories")).body).toEqual([]);
+    expect((await w.cli(["repo", "list"])).out?.data).toEqual([]);
+    // No automatic discovery for a requested pull request...
+    w.pull("acme/widget", 7, "1".repeat(40), true);
+    w.listedRequests.length = 0;
+    await w.controlPass();
+    expect(w.listedRequests).not.toContain("acme/widget");
+    expect(w.jobs()).toEqual([]);
+    // ...but a manual review still works and publishes.
+    expect((await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url("acme/widget", 7) } })).status).toBe(
+      202,
+    );
+    expect(await w.work()).toBe(true);
     expect(w.posts).toEqual([{ slug: "acme/widget", number: 7, event: "APPROVE" }]);
   } finally {
     w.database.close();
