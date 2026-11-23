@@ -5099,6 +5099,96 @@ test("malformed startup discovery fails closed", async () => {
     database.close();
   }
 });
+test("discovery keeps every requested pull request beyond the 25th open", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const heads = Array.from({ length: 30 }, (_, index) => (index + 1).toString(16).padStart(40, "0"));
+    const numbers = heads.map((_, index) => index + 1);
+    // Every request is already recorded, as a webhook or an earlier pass would have left it.
+    for (const pullRequestNumber of numbers)
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha: heads[pullRequestNumber - 1]!,
+        source: "poll",
+      });
+    const viewed: number[] = [];
+    const json = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "user-token" },
+      runner: async ({ args }: { readonly args: readonly string[] }) => {
+        const endpoint = args[1] ?? "";
+        if (endpoint === "user") return json({ id: 123, login: "reviewer" });
+        if (endpoint.startsWith("repos/acme/widget/pulls?state=open"))
+          return json(
+            numbers.map((number) => ({
+              number,
+              head: { sha: heads[number - 1] },
+              base: { sha: baseSha },
+              requested_reviewers: [{ login: "reviewer" }],
+            })),
+          );
+        if (endpoint.endsWith("/reviews?per_page=100")) return json([[]]);
+        if (endpoint.endsWith("/timeline?per_page=100"))
+          return json([
+            [
+              {
+                event: "review_requested",
+                requested_reviewer: { login: "reviewer" },
+                created_at: "2026-09-01T00:00:00Z",
+              },
+            ],
+          ]);
+        if (args[0] === "pr" && endpoint === "view") {
+          const number = Number(args[2]);
+          viewed.push(number);
+          return json({
+            number,
+            headRefOid: heads[number - 1],
+            baseRefOid: baseSha,
+            baseRefName: "main",
+            title: "Requested",
+            body: "",
+            author: { login: "contributor" },
+            reviewRequests: [{ __typename: "User", login: "reviewer" }],
+            state: "OPEN",
+            isDraft: false,
+            mergeable: "MERGEABLE",
+          });
+        }
+        throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      },
+    });
+    const stop = startControlPlaneLifecycle(repositories, {
+      discoverOpenPullRequests: control.discoverOpenPullRequests!,
+      refreshCi: async (_repository, pullRequestNumber, head) => ({
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha: head,
+        status: "PENDING" as const,
+      }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    await stop();
+
+    expect(
+      repositories
+        .listOpenReviewRequests(repository.id)
+        .map((request) => request.pullRequestNumber)
+        .sort((left, right) => left - right),
+    ).toEqual(numbers);
+    expect(viewed.sort((left, right) => left - right)).toEqual(numbers);
+  } finally {
+    database.close();
+  }
+});
 test("production refresh persists a closed exact head without querying checks", async () => {
   const database = new ParangDatabase(":memory:");
   try {
