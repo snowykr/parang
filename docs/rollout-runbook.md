@@ -665,7 +665,8 @@ retries, transport request-id deduplication, or wait/watch commands.
 If the latest request and CI observations share a timestamp but disagree on
 the head, `review status` reports `ambiguous_head` with null `observedHead.sha`
 and `currentJob` rather than guessing their order. Historic jobs without a bound
-GitHub host have a null `pullRequestUrl` until the host is explicitly bound.
+GitHub host have a null `pullRequestUrl` until their repository is bound, which
+the next daemon start does.
 
 For a user-local executable, run `bun run install:local --prefix "$HOME/.local"`
 from a dependency-installed checkout, then put `$HOME/.local/bin` and Bun on PATH.
@@ -765,7 +766,7 @@ intact; repeated clicks cannot admit duplicate attempts.
 **Retry** is not limited to stopped reviews. The card of every review that is
 neither live nor published offers it: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
-cancelled one (`claim_cancelled`, `request_not_active`,
+cancelled one (`claim_cancelled`, `request_not_active`, `review_config_changed`,
 `controller_policy_changed`), and a queued one still waiting out a deferral. The button and `parang review retry
 <job-id>` do the same thing: observe the pull request on GitHub and queue a
 fresh manual-authority attempt at its current head, which the worker claims at
@@ -795,13 +796,16 @@ three attempts, and then fails visibly.
 
 ## Upgrading a schema-82 deployment
 
-This is the procedure for moving a deployment of the previous release (schema
-82, engine launched as the `gjc` CLI) to this one (schema 93, sandboxed SDK
-review process). The statements about migration, cancelled work, the missing
-host, the schema check, start order and checkouts were measured against a
-file-backed database written by the previous release's own storage code. The two
-queries in steps 2 and 3 were checked against the schema definitions only, and
-the last bullet below is reasoning from the code, not a measurement.
+This moves a deployment of the previous release (schema 82, engine launched as
+the `gjc` CLI) to this one (schema 93, sandboxed SDK review process). Measured
+against a file-backed database written by the previous release's own storage
+code, when this section was first written (then schema 92): the forward-only
+migration, the previous release's schema check, the start order and the
+checkouts. Migration 93 is covered by its own migration test. The config-file
+warnings were measured by loading a file shaped like the production one with
+this release's config loader, not on the production host. Everything else here,
+including the requeue at the first start and the queries, is reasoning from the
+code and from tests that use current-schema databases, not a measurement.
 
 What the upgrade does to existing state:
 
@@ -809,17 +813,31 @@ What the upgrade does to existing state:
   at a time, and the previous release refuses any database above 82. The way back
   is a copy of the database taken before any new binary opened it. That includes
   the offline `parang repo ...` commands, which migrate on open.
-- **Queued and running reviews are queued again under the new identity.** The review identity
-  includes the review policy binding, which changes with this release, and the
-  identity is now computed from the normalised GitHub host instead of the
-  provider configuration. Every review identity therefore changes once, and the
-  first control-plane start puts every `QUEUED` and `RUNNING` job back in the
-  queue under the new identity, manual reviews included. A job that admission
-  no longer accepts is cancelled as `review_config_changed`; a pull request that
-  still has a GitHub review request is admitted again when it is next
-  discovered, and a cancelled manual review can be retried with `parang review
-  retry`. This happens once;
-  later restarts keep the identities.
+- **Queued reviews are queued again under the new identity.** The review
+  identity is now the repository settings, the normalised GitHub host and the
+  bundled review policy, so every identity changes once. The first
+  control-plane start moves each `QUEUED` and `RUNNING` job back to the queue
+  under the new identity, as a new row with the same request authority (a manual
+  review stays manual), head, base and priority; the old row ends `CANCELLED`
+  `superseded_evidence_epoch`. A job that admission refuses is cancelled as
+  `review_config_changed` and can be retried. Later restarts keep the identities.
+- **A review the previous worker was running when it stopped is not resumed.**
+  That worker records it `CANCELLED` `claim_cancelled` and replayed it at its own
+  next start; this release does not. Use Retry on its card or
+  `parang review retry <job-id>`. Only a job left `RUNNING` (a worker that was
+  killed or crashed) reaches the requeue above.
+- **Repositories and concurrency come from the database only.** `[[repositories]]`
+  and `maxConcurrentReviews` in `config.toml` are ignored; the control plane logs
+  a warning naming them at each start. The repositories are the database rows
+  (`parang repo list --json`) and concurrency is the saved dashboard target, or 3
+  when none is saved. The previous release already preferred a saved target over
+  the file value, so a deployment with a saved target (4 on the production host)
+  keeps it. A `[notifications]` table is ignored with a warning too; notification
+  targets are `PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`,
+  `PARANG_TELEGRAM_BOT_TOKEN` and `PARANG_TELEGRAM_CHAT_ID` in `parang.env`.
+- **Every requested pull request is discovered.** The previous release took only
+  the first 25 per repository on each pass, so the first discovery can admit
+  more automatic reviews at once than before.
 - **Checkouts on disk at upgrade time are not reclaimed** by the new cleanup.
 - **Reviews published by the previous release are not read by the local
   "already reviewed" guards.** A head is reviewed again only if GitHub still lists
@@ -827,13 +845,19 @@ What the upgrade does to existing state:
 
 Before stopping anything, on the running deployment:
 
-1. Repositories without a durable GitHub host stop the new control plane after it
-   has already migrated the database. List them:
-   `SELECT id, external_id FROM repositories WHERE github_host IS NULL;`
-   Each needs `parang repo bind-host` in step 6. `bind-host` cancels that
-   repository's live jobs.
-2. List manual reviews, to check after the start that each is queued again:
-   `SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE request_authority = 'manual' AND state IN ('QUEUED', 'RUNNING');`
+1. Check the stored GitHub hosts:
+   `SELECT id, external_id, github_host FROM repositories;`
+   Each host must be the one `providers.github.apiUrl` normalises to (`github.com`
+   for `https://api.github.com` or no `apiUrl`); any other host makes the new
+   control plane exit at start, after it has migrated the database. A `NULL` host
+   needs no step: the first start binds it to the configured host, but cancels
+   that repository's queued and running reviews as `review_config_changed`
+   instead of queuing them again.
+2. List live reviews, to check them after the start:
+   `SELECT repository_id, pull_request_number, head_sha, request_authority, state FROM review_jobs WHERE state IN ('QUEUED', 'RUNNING');`
+   A `QUEUED` row should reappear queued for the same repository, pull request
+   and head (a new job id). A `RUNNING` row is cancelled when the worker stops
+   in step 6 and needs Retry. Note the saved concurrency on the dashboard too.
 3. Check the provider credential. The review no longer reads the provider
    directory; the host auth broker serves stored credentials only. A key that
    exists only as a variable in `<PARANG_GJC_AGENT_DIR>/.env`, a literal `apiKey`,
@@ -848,27 +872,33 @@ Before stopping anything, on the running deployment:
    `setpriv --no-new-privs bwrap --unshare-user --cap-drop ALL --die-with-parent --ro-bind / / -- /usr/bin/true`
    succeeds. On the system units, also run the `systemd-run` probe under
    "Service setup".
+5. If `config.toml` has a `[notifications]` table, copy its targets into
+   `parang.env` under the variable names above.
 
 Then:
 
-5. Stop the review worker, then the control plane. Do not restart one role on the
+6. Stop the review worker, then the control plane. Do not restart one role on the
    new code while the other still runs the old code: a running process has no
-   schema check, and jobs admitted across that window are cancelled or left
-   unclaimable until a new head, a new request or a manual retry.
-6. Copy the database file together with its `-wal` and `-shm` files, and the
-   provider directory. Update the checkout, run
-   `bun install --frozen-lockfile --ignore-scripts`, and run `parang repo
-   bind-host` for each repository from step 1.
-7. Start the control plane and wait until it stays up, then start the review
+   schema check, and jobs admitted across that window can be stranded until a
+   new head, a new request or a manual retry.
+7. Copy the database file together with its `-wal` and `-shm` files, the provider
+   directory and `config.toml`. Update the checkout, run
+   `bun install --frozen-lockfile --ignore-scripts`, and run
+   `parang config validate <config.toml>`: it succeeds, listing the ignored keys
+   as warnings. Remove those keys from the file once the upgrade is accepted.
+8. Start the control plane and wait until it stays up, then start the review
    worker. Starting both at once makes one of them fail its first start while the
-   other migrates; `Restart=on-failure` recovers it, but the order avoids it.
-8. Request one manual review and let it publish before raising concurrency.
-   Abort and investigate if either unit restarts, the worker journal shows
-   `production review worker failed`, or that review ends `FAILED`. A failure of
-   the review process keeps only an exit code and a stderr size and digest in the
-   job; the worker journal also logs `GJC review session failed` with the same
-   digest and up to the last 4,000 characters of its stderr (stdout when stderr
-   is empty), credential-redacted, in `outputTail`. Read that line, then check the
+   other migrates; `Restart=on-failure` recovers it, but the order avoids it. To
+   run the first review alone, set concurrency to 1 on the dashboard (or
+   `parang runtime concurrency set 1`) before starting the worker.
+9. Let one review publish (request one manually if none is queued), then set
+   concurrency back to the value noted in step 2. Abort and investigate if
+   either unit restarts, the worker journal shows
+   `production review worker failed`, or that review ends `FAILED`. A failure of the review process keeps
+   only an exit code and a stderr size and digest in the job; the worker journal
+   also logs `GJC review session failed` with the same digest and up to the last
+   4,000 characters of its stderr (stdout when stderr is empty),
+   credential-redacted, in `outputTail`. Read that line, then check the
    credential and sandbox prerequisites above.
 
 ## Recovery and rollback
@@ -894,9 +924,9 @@ POST is not refused for it. Required CI gates the claim only: a queued automatic
 review stays queued until the head's CI passes again. An edit to a queued review
 is admitted into that queued review. A manual request for a head whose review is
 already running is answered by that review. A new head, a closed pull request
-(or, for an automatic review, a draft), a base change or a policy change still
-stops the running review. If a posted review turns out wrong, the operator
-presses Retry.
+(or, for an automatic review, a draft) or a base change still stops the running
+review; a policy change stops it and queues it again under the new policy. If a
+posted review turns out wrong, the operator presses Retry.
 Immediately before fencing the POST, a fresh authenticated PR
 read verifies that the head still matches and selects the publication mode.
 A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
