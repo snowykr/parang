@@ -1591,8 +1591,9 @@ async function createProductionRoleRuntime(
               return reject("review_config_changed");
             if (gjcReviewPolicyDigest() !== job.policyDigest || liveRepository.policyDigest !== job.policyDigest)
               return reject("controller_policy_changed");
-            // No further asynchronous work before the fence: assignment and
-            // head come from the same, latest authenticated PR view. The review
+            // Assignment and head come from the same, latest authenticated PR
+            // view; only the account's own review history is read after it,
+            // and only to choose the event of a review not requested. The review
             // stays the analysis of the head it claimed: a description edit or a
             // CI change on that head since the claim does not refuse it.
             const target = await gateway.getPullRequest(reviewRef);
@@ -1624,13 +1625,23 @@ async function createProductionRoleRuntime(
             if (currentSelf && finalRepository.commentOnSelfReview === false)
               return reject("self_review_unpublishable");
             reviewAborter.signal.throwIfAborted();
-            return {
-              commentReason: currentSelf
-                ? "self_authored"
-                : target.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login)
-                  ? undefined
-                  : "not_requested",
-            };
+            if (currentSelf) return { commentReason: "self_authored" };
+            if (target.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login))
+              return { commentReason: undefined };
+            // GitHub keeps the account's own CHANGES_REQUESTED until a later
+            // APPROVED or CHANGES_REQUESTED from it; a COMMENT never clears it.
+            // While that block stands, a review that was not requested is
+            // formal too, so its verdict replaces the block.
+            const ownBlock =
+              newestReviewOccurrence(
+                (await gateway.getPullRequestReviews!(reviewRef)).filter(
+                  (review) =>
+                    review.login.toLowerCase() === login &&
+                    (review.state === "APPROVED" || review.state === "CHANGES_REQUESTED"),
+                ),
+              )?.state === "CHANGES_REQUESTED";
+            reviewAborter.signal.throwIfAborted();
+            return { commentReason: ownBlock ? undefined : "not_requested" };
           };
           const preflight = () => untilAborted(reviewAborter.signal, readPreflight);
           const outcome = await publishReview(verdict, {
