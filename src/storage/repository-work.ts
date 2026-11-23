@@ -20,7 +20,6 @@ import type {
   DismissMergedReviewOutcome,
   JobState,
   OperatorRetryDisposition,
-  OperatorStoppedReview,
   PendingCiObservation,
   PublicationIntentState,
   RetryReviewOutcome,
@@ -84,7 +83,6 @@ type DashboardJobRow = {
   completion_code: string | null;
   retry_not_before: string | null;
   publication_state: PublicationIntentState | null;
-  publication_fenced: number;
 };
 type DashboardReviewExecutionRow = {
   job_id: string;
@@ -350,7 +348,6 @@ function terminalError(error: string): string {
 }
 function completionCodeForReason(reason: string): string {
   if (/review request|request .*active|request .*removed/i.test(reason)) return "request_not_active";
-  if (/ci .*running|checks? .*running/i.test(reason)) return "ci_running";
   if (/dashboard|chat/i.test(reason)) return reason;
   if (/operator|shutdown|stop/i.test(reason)) return "operator_stopped";
   return terminalError(reason);
@@ -449,7 +446,6 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["request_not_active", "Review request is no longer active."],
   ["review_request_removed", "Pull request closed, merged, or no longer requests this review."],
   ["pull_request_closed", "Pull request was closed or merged."],
-  ["ci_running", "Review deferred while CI is running."],
   ["ci_not_authorized", "CI no longer authorizes this review."],
   ["self_review_unpublishable", "Self-review comments are disabled for this repository."],
   ["owner_confirmation_required", "Review requires owner confirmation."],
@@ -906,48 +902,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         timestamp,
         `review.operator_stop_release:${stop.stopToken}`,
       );
-  }
-
-  /** Returns a safe server-side identity for one still-stopped dashboard job. */
-  getOperatorStoppedReview(jobId: string): OperatorStoppedReview | undefined {
-    if (typeof jobId !== "string" || jobId.length === 0) return undefined;
-    const stop = this.activeOperatorStopForJob(jobId);
-    if (stop === undefined) return undefined;
-    const row = this.database.sqlite
-      .query<
-        {
-          id: string;
-          repository_id: string;
-          pull_request_number: number;
-          owner: string;
-          name: string;
-          github_host: string | null;
-          state: JobState;
-        },
-        [string]
-      >(
-        `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, repositories.owner,
-          repositories.name, repositories.github_host, jobs.state
-         FROM review_jobs AS jobs
-         JOIN repositories ON repositories.id = jobs.repository_id
-         WHERE jobs.id = ?`,
-      )
-      .get(jobId);
-    if (
-      row === null ||
-      row === undefined ||
-      (row.state !== "CANCELLED" && row.state !== "QUEUED") ||
-      row.repository_id !== stop.repositoryId ||
-      row.pull_request_number !== stop.pullRequestNumber
-    )
-      return undefined;
-    return {
-      jobId: row.id,
-      repositoryId: row.repository_id,
-      pullRequestNumber: row.pull_request_number,
-      pullRequestUrl: `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
-      stopToken: stop.stopToken,
-    };
   }
 
   /**
@@ -2228,8 +2182,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     ): DashboardCard => {
       const gate: DashboardQueuedCard["gate"] =
         job.request_authority !== "manual" &&
-        ((ci !== undefined && sameHead(ci.head_sha, job.head_sha) && (ci.running === 1 || ci.status === "PENDING")) ||
-          job.completion_code === "ci_running")
+        ci !== undefined &&
+        sameHead(ci.head_sha, job.head_sha) &&
+        (ci.running === 1 || ci.status === "PENDING")
           ? {
               kind: "CI_RUNNING",
               tag: "CI RUNNING",
@@ -2407,27 +2362,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         };
       if (publication.state === "DEFERRED") {
         const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
-        const waitingForCi = job?.completion_code === "ci_running";
-        if (waitingForCi) {
-          const ciObservation = currentCiObservationForJob(job, ci);
-          const gate: DashboardQueuedCard["gate"] = {
-            kind: "CI_RUNNING",
-            tag: "CI RUNNING",
-            copy: "Waiting for CI checks to finish.",
-            ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }),
-          };
-          return {
-            kind: "QUEUED",
-            lane: "Queued",
-            gate,
-            ...(ciObservation === undefined ? {} : { ciObservation }),
-            tag: gate.tag,
-            copy: gate.copy,
-            ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }),
-            ...identity,
-            ...ciChangedAt(ciObservation),
-          };
-        }
         return {
           kind: "PUBLICATION_RETRYING",
           lane: "In progress",
@@ -2649,22 +2583,28 @@ export class RepositoryWork extends RepositoryLifecycle {
       const currentDescription = currentJob === undefined ? undefined : currentDescriptionFor(currentJob);
       const requestedAt = request.requested_at ?? undefined;
       // An operator retry is a manual attempt at the request's exact head under
-      // its own, later request epoch. When it ended without publishing, that
-      // ending - not "awaiting admission" - is the state of the pull request.
-      const endedRetry =
+      // its own, later request epoch. While it is queued, or once it ended
+      // without publishing, that attempt - not "awaiting admission" - is the
+      // state of the pull request.
+      const retryAttempt =
         currentJob !== undefined || request.request_epoch === null
           ? undefined
           : exactJobs
               .filter(
                 (job) =>
                   job.request_authority === "manual" &&
-                  (job.state === "FAILED" || job.state === "CANCELLED") &&
+                  (job.state === "QUEUED" || job.state === "FAILED" || job.state === "CANCELLED") &&
                   job.request_epoch !== null &&
                   Date.parse(job.request_epoch) >= Date.parse(request.request_epoch!),
               )
               .sort((left, right) => right.requested_at.localeCompare(left.requested_at))[0];
-      if (endedRetry !== undefined) {
-        cards.set(key, inactiveCard(endedRetry, requestedAt));
+      if (retryAttempt !== undefined) {
+        cards.set(
+          key,
+          retryAttempt.state === "QUEUED"
+            ? queuedCard(retryAttempt, ci, requestedAt)
+            : inactiveCard(retryAttempt, requestedAt),
+        );
         continue;
       }
       const matchingPublications =
@@ -3037,8 +2977,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         DashboardJobRow,
         []
       >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
-      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state,
-      EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('RUNNING', 'QUEUED')
       ORDER BY CASE review_jobs.state WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END, review_jobs.priority DESC, review_jobs.requested_at, review_jobs.rowid, review_jobs.id
@@ -3056,8 +2995,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         GROUP BY repository_id, pull_request_number
       )
       SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
-      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state,
-      EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('FAILED', 'CANCELLED')
       AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'description_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
@@ -3115,8 +3053,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         DashboardJobRow,
         [string]
       >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
-      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state,
-      EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+      (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       JOIN review_requests ON review_requests.repository_id = review_jobs.repository_id AND review_requests.pull_request_number = review_jobs.pull_request_number AND review_requests.head_sha = review_jobs.head_sha
       WHERE review_requests.cleared_at IS NULL AND review_jobs.state IN ('FAILED', 'CANCELLED')
@@ -4292,12 +4229,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(repositoryId, pullRequestNumber, headSha);
       // CANCELLED is the closed or draft pull request, which stops its reviews.
-      if (status === "CANCELLED" && !activeRequest) {
+      if (
+        status === "CANCELLED" &&
+        (!activeRequest || !ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority))
+      ) {
         this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
-        return null;
-      }
-      if (status === "CANCELLED" && !ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority)) {
-        this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "ci_not_authorized");
         return null;
       }
       // Running, pending or failed CI cancels nothing. A queued review waits for
@@ -4375,7 +4311,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     FROM authorities JOIN ci_snapshots AS current ON current.repository_id = authorities.repository_id
       AND current.pull_request_number = authorities.pull_request_number AND current.head_sha = authorities.head_sha
       JOIN latest_ci_by_head AS latest ON latest.rowid = current.rowid
+      JOIN repositories ON repositories.id = current.repository_id
     WHERE current.status IN ('PENDING','FAILED','PASSED')
+      -- A switched-off or removed repository keeps refreshing CI only for a head
+      -- with a queued or running review; its other rows would hold the window.
+      AND ((repositories.enabled = 1 AND repositories.listed = 1) OR EXISTS (
+        SELECT 1 FROM review_jobs AS live WHERE live.repository_id = current.repository_id
+          AND live.pull_request_number = current.pull_request_number AND lower(live.head_sha) = lower(current.head_sha)
+          AND live.state IN ('QUEUED','RUNNING')
+      ))
       AND (? = 0 OR authorities.review_request_at IS NOT NULL OR EXISTS (
         SELECT 1 FROM review_jobs AS admitted WHERE admitted.repository_id = current.repository_id
           AND admitted.pull_request_number = current.pull_request_number AND lower(admitted.head_sha) = lower(current.head_sha)
@@ -4915,16 +4859,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       // revocation newer than its snapshot is the pass→revoke→pass cycle that
       // authorizes one fresh evaluation.
       //
-      // A failed operator retry owns it too. Its row carries the retry's own
-      // request epoch, so it differs from this observation by that epoch
-      // alone; when the retry is not older than the request observed here,
-      // the request has had its answer and only the operator, or a newer
+      // A failed or cancelled operator retry owns it too. Its row carries the
+      // retry's own request epoch, so it differs from this observation by that
+      // epoch alone; when the retry is not older than the request observed
+      // here, the request has had its answer and only the operator, or a newer
       // request, runs the review again.
-      const failedRetryRequestEpoch =
+      const endedRetryRequestEpoch =
         existing !== null &&
         existing !== undefined &&
         effectiveAuthority !== "manual" &&
-        existing.state === "FAILED" &&
+        (existing.state === "FAILED" || existing.state === "CANCELLED") &&
         existing.request_authority === "manual" &&
         existing.request_epoch !== null &&
         existing.request_epoch !== undefined &&
@@ -4937,7 +4881,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         existing !== undefined &&
         [
           epoch,
-          ...(failedRetryRequestEpoch === undefined ? [] : [{ ...epoch, requestEpoch: failedRetryRequestEpoch }]),
+          ...(endedRetryRequestEpoch === undefined ? [] : [{ ...epoch, requestEpoch: endedRetryRequestEpoch }]),
         ].some(
           (candidate) =>
             existing.evidence_epoch === evidenceEpoch(candidate).digest ||
@@ -4952,7 +4896,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (existing.state === "QUEUED") {
           this.database.sqlite
             .query(
-              "UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = NULL, error = CASE WHEN completion_code = 'ci_running' THEN NULL ELSE error END, completion_code = CASE WHEN completion_code = 'ci_running' THEN NULL ELSE completion_code END WHERE id = ? AND state = 'QUEUED'",
+              "UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = NULL WHERE id = ? AND state = 'QUEUED'",
             )
             .run(snapshotId ?? current.id, fingerprint, existing.id);
         }
@@ -5220,10 +5164,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND NOT (unresolved.owner_job_id IS review_jobs.id
               AND unresolved.owner_job_epoch IS review_jobs.evidence_epoch)
         )
-        AND (review_jobs.completion_code IS NULL
-          OR review_jobs.completion_code <> 'ci_running'
-          OR (latest_ci.rowid > COALESCE(
-            (SELECT prior.rowid FROM ci_snapshots AS prior WHERE prior.id = review_jobs.ci_snapshot_id), -1)))
         AND (review_jobs.request_authority = 'manual' OR (
           NOT EXISTS (
             SELECT 1 FROM review_requests AS active_request
@@ -5409,8 +5349,9 @@ export class RepositoryWork extends RepositoryLifecycle {
   /**
    * Defers only the current claimed execution; CI admission remains durable.
    * A review that exceeds its deadline is bounded: once its evidence epoch has
-   * had REVIEW_DEADLINE_MAX_ATTEMPTS attempts it fails, visibly, instead. A
-   * cancelled run, such as one a worker shutdown interrupted, is not an attempt.
+   * had REVIEW_DEADLINE_MAX_ATTEMPTS runs that exceeded the deadline it fails,
+   * visibly, instead. Other runs of the epoch, such as other deferrals or one a
+   * worker shutdown interrupted, are not deadline attempts.
    */
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
@@ -5422,7 +5363,7 @@ export class RepositoryWork extends RepositoryLifecycle {
               `SELECT COUNT(*) AS count FROM review_runs AS runs
                JOIN review_runs AS current ON current.id = ? AND current.job_id = runs.job_id
                WHERE runs.job_id = ? AND runs.evidence_epoch IS current.evidence_epoch
-                 AND runs.outcome_kind IS NOT 'claim_cancelled'`,
+                 AND (runs.outcome_code = 'review_session_stale' OR runs.id = current.id)`,
             )
             .get(claimToken, jobId)?.count ?? 0;
         if (attempts >= REVIEW_DEADLINE_MAX_ATTEMPTS) {

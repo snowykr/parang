@@ -90,7 +90,6 @@ const safeCompletionCodes = new Set([
   "cancelled_by_chat",
   "cancelled_by_dashboard",
   "ci_not_authorized",
-  "ci_running",
   "claim_cancelled",
   "completed_publication",
   "controller_lanes_exhausted",

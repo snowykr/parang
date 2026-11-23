@@ -45,10 +45,7 @@ export interface RepositoryHostBindingCliApi {
 
 export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
   /** Void adapters support new repositories only; production returns the durable policy. */
-  add(
-    repository: RepositoryConfig,
-    suppliedPolicy?: RepositoryPolicyPatch,
-  ): Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
+  add(repository: RepositoryConfig): Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
   addFromSlug?(
     slug: string,
     id?: string,
@@ -200,13 +197,15 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     let queued = false;
     const manualRequestEpoch = new Date().toISOString();
     const policyDigest = gjcReviewPolicyDigest();
-    const targets = options.repositories.listRepositories().map((repository) => ({
-      id: repository.id,
-      externalId: repository.externalId,
-      reviewConfigId: repository.reviewConfigId ?? "",
-      githubHost: repository.githubHost ?? "",
-      enabled: repository.githubHost === githubHost,
-    }));
+    const targets = options.repositories
+      .listRepositories()
+      .filter((repository) => repository.githubHost === githubHost)
+      .map((repository) => ({
+        id: repository.id,
+        externalId: repository.externalId,
+        reviewConfigId: repository.reviewConfigId ?? "",
+        githubHost,
+      }));
     const intent = manualGitHubReviewIntent(pullRequestUrl, "cli", targets, undefined, randomUUID());
     const dispatcher = new ReviewIngressDispatcher({
       repositories: options.repositories,
