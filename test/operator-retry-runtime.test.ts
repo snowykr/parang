@@ -131,7 +131,8 @@ interface World {
   readonly configured: typeof repository;
   readonly live: Live;
   readonly session: { mode: "ok" | "throw" | "hang"; hook?: (() => Promise<void> | void) | undefined };
-  readonly counts: { launches: number };
+  /** Review sessions launched, and GitHub reads of pull request 7. */
+  readonly counts: { launches: number; pullRequestReads: number };
   readonly posts: string[];
   control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
   worker: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
@@ -177,7 +178,7 @@ async function makeWorld(
     remoteReviews: [],
     reviews: [],
   };
-  const counts = { launches: 0 };
+  const counts = { launches: 0, pullRequestReads: 0 };
   const posts: string[] = [];
   const session: World["session"] = { mode: "ok" };
   const livePullRequest = () => ({
@@ -207,8 +208,12 @@ async function makeWorld(
       }
       return { login: "reviewer", id: "101" };
     },
-    getPullRequest: async () => livePullRequest(),
+    getPullRequest: async () => {
+      counts.pullRequestReads += 1;
+      return livePullRequest();
+    },
     getCoherentPullRequestObservation: async () => {
+      counts.pullRequestReads += 1;
       const pullRequest = livePullRequest();
       return {
         pullRequest,
@@ -1992,62 +1997,71 @@ test(
 );
 
 // A manual review that ends cancelled by an ordinary pull request event is shown in the Inactive lane with Retry,
-// like a failed one. Both leave the dashboard while their pull request is closed, when Retry is refused, and come
-// back with Retry when it is reopened.
+// like a failed one. Both leave the dashboard once the control plane observes their pull request closed, when Retry
+// is refused, and the closed pull request is not read again for them. After it is reopened, the operator runs the
+// review again with `review retry` or a new request for the pull request.
 
 for (const [ending, tag, code] of [
   ["cancelled because its pull request closed", "CANCELLED", "request_not_active"],
   ["failed before its pull request closed", "FAILED", "runtime_failure"],
 ] as const)
-  test(
-    `a manual review ${ending} leaves the dashboard while the pull request is closed; reopened, Retry publishes it once`,
-    async () => {
-      const { w, jobId } = await manualSubmitted();
-      try {
-        if (tag === "FAILED") {
-          w.session.mode = "throw";
-          expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
-          w.session.mode = "ok";
-          expect(offersRetry(await w.card())).toBeTrue();
-        }
-        w.live.state = "CLOSED";
-        await w.controlPass();
-        expect(w.job(jobId)).toMatchObject({ state: tag, completion_code: code });
-        if (tag === "CANCELLED") {
-          // The pass that cancels the review observes the closure on its next turn, as for a review that failed
-          // before the control plane saw the closure.
-          expect(offersRetry(await w.card())).toBeTrue();
+  for (const again of ["review retry", "a new request"] as const)
+    test(
+      `a manual review ${ending} leaves the dashboard while the pull request is closed; reopened, ${again} publishes it once`,
+      async () => {
+        const { w, jobId } = await manualSubmitted();
+        try {
+          if (tag === "FAILED") {
+            w.session.mode = "throw";
+            expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+            w.session.mode = "ok";
+            expect(offersRetry(await w.card())).toBeTrue();
+          }
+          w.live.state = "CLOSED";
           await w.controlPass();
-        }
-        expect(await w.card()).toBeUndefined();
-        expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
-          status: 409,
-          body: { error: "blocked_closed" },
-        });
-        expect(await w.work()).toEqual({ ran: false });
+          expect(w.job(jobId)).toMatchObject({ state: tag, completion_code: code });
+          if (tag === "CANCELLED") {
+            // The pass that cancels the review observes the closure on its next turn, as for a review that failed
+            // before the control plane saw the closure.
+            expect(offersRetry(await w.card())).toBeTrue();
+            await w.controlPass();
+          }
+          expect(await w.card()).toBeUndefined();
+          expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+            status: 409,
+            body: { error: "blocked_closed" },
+          });
+          expect(await w.work()).toEqual({ ran: false });
+          // Later passes do not read the closed pull request for its ended review.
+          const reads = w.counts.pullRequestReads;
+          await w.controlPass();
+          await w.controlPass();
+          expect(w.counts.pullRequestReads).toBe(reads);
 
-        w.live.state = "OPEN";
-        await w.controlPass();
-        const card = await w.card();
-        expect(card).toMatchObject({ kind: "INACTIVE", lane: "Inactive", tag, jobId, headSha: HEAD_A });
-        expect(offersRetry(card)).toBeTrue();
-        expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
-          status: 202,
-          body: { status: "requeued", jobId },
-        });
-        expect(await w.work()).toEqual({ ran: true });
-        expect(w.posts).toEqual(["COMMENT"]);
-        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
-        await w.controlPass();
-        expect(await w.work()).toEqual({ ran: false });
-        expect(w.posts).toEqual(["COMMENT"]);
-        expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
-      } finally {
-        w.close();
-      }
-    },
-    T,
-  );
+          w.live.state = "OPEN";
+          if (again === "review retry")
+            expect(await w.cli(["review", "retry", jobId])).toEqual({
+              exit: 0,
+              out: { ok: true, data: { outcome: "requeued" } },
+              err: undefined,
+            });
+          else
+            expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+              status: 202,
+              body: { status: "accepted" },
+            });
+          expect(await w.work()).toEqual({ ran: true });
+          expect(w.posts).toEqual(["COMMENT"]);
+          await w.controlPass();
+          expect(await w.work()).toEqual({ ran: false });
+          expect(w.posts).toEqual(["COMMENT"]);
+          expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
+        } finally {
+          w.close();
+        }
+      },
+      T,
+    );
 
 for (const tag of ["CANCELLED", "FAILED"] as const)
   test(

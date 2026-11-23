@@ -295,7 +295,7 @@ const newestAttemptRowid = (repositoryId: string, pullRequestNumber: string): st
  * The manual review whose card is in the Inactive lane with Retry, as SQL over
  * `jobs`: the newest attempt of its pull request, failed or cancelled other
  * than above. The dashboard leaves it out while its pull request is closed or
- * merged, so completed-review discovery observes its pull request.
+ * merged, so completed-review discovery observes its pull request until then.
  */
 const manualReviewWithInactiveCard = (jobs: string): string =>
   `(${jobs}.request_authority = 'manual'
@@ -3862,9 +3862,9 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
   /**
    * Historical terminal jobs are candidate seeds only; they never render
-   * directly. A pull request whose newest observation is terminal is no
-   * candidate, except a closed one whose manual review has an Inactive card:
-   * it can be reopened, and its card returns then.
+   * directly. A manual review with an Inactive card is one, so the closure of
+   * its pull request is observed and hides the card. A pull request whose
+   * newest observation is terminal is no candidate.
    */
   listTerminalReviewCandidates(
     repositoryId: string,
@@ -3881,7 +3881,6 @@ export class RepositoryWork extends RepositoryLifecycle {
            WHERE terminal.repository_id = jobs.repository_id
              AND terminal.pull_request_number = jobs.pull_request_number
              AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed')))
-             AND NOT (terminal.stale_reason IS 'closed' AND ${manualReviewWithInactiveCard("jobs")})
              AND NOT EXISTS (
                SELECT 1 FROM completed_review_snapshots AS newer
                WHERE newer.repository_id = terminal.repository_id
