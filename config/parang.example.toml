@@ -1,6 +1,6 @@
 # Copy this file to a protected local path. GitHub USER credentials are read from
 # PARANG_GITHUB_USER_TOKEN, not this file.
-# Notifications are disabled by default: omit the [notifications] table.
+# Notification targets are set in parang.env (PARANG_DISCORD_WEBHOOK_URL and friends).
 # Repositories, their settings and review concurrency live in the database: manage
 # them with `parang repo ...` or the dashboard. This file does not hold them.
 # The runtime processes queued pull requests automatically after exact-head CI passes.

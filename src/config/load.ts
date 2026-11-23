@@ -4,7 +4,6 @@ import type {
   ChatIngressConfig,
   CiSource,
   ConfigProvider,
-  NotificationConfig,
   ParangConfig,
   ProviderConfig,
   RepositoryConfig,
@@ -12,14 +11,6 @@ import type {
 
 const PROVIDERS: ReadonlySet<string> = new Set(["github"]);
 const CI_SOURCES: ReadonlySet<string> = new Set(["rest_check_runs", "graphql_status_check_rollup"]);
-const SECRET_KEYS = new Set([
-  "token",
-  "discordWebhookUrl",
-  "slackWebhookUrl",
-  "telegramBotToken",
-  "signingSecret",
-  "publicKey",
-]);
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -164,33 +155,6 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   };
 }
 
-function parseNotifications(value: unknown): NotificationConfig {
-  if (!isRecord(value)) format("notifications", "must be an object");
-  noUnknownKeys(value, ["discordWebhookUrl", "slackWebhookUrl", "telegramBotToken", "telegramChatId"], "notifications");
-  const discordWebhookUrl = optionalStringAt(value, "discordWebhookUrl", "notifications");
-  const slackWebhookUrl = optionalStringAt(value, "slackWebhookUrl", "notifications");
-  const telegramBotToken = optionalStringAt(value, "telegramBotToken", "notifications");
-  const telegramChatId = optionalStringAt(value, "telegramChatId", "notifications");
-  if ((telegramBotToken === undefined) !== (telegramChatId === undefined))
-    format("notifications", "telegramBotToken and telegramChatId must be supplied together");
-  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined && telegramBotToken === undefined)
-    format("notifications", "must configure at least one notification target");
-  if (telegramBotToken !== undefined && telegramChatId !== undefined) {
-    return {
-      ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }),
-      ...(slackWebhookUrl === undefined ? {} : { slackWebhookUrl }),
-      telegramBotToken,
-      telegramChatId,
-    };
-  }
-  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined)
-    format("notifications", "must configure at least one notification target");
-  return {
-    ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }),
-    ...(slackWebhookUrl === undefined ? {} : { slackWebhookUrl }),
-  };
-}
-
 function parseGjc(value: unknown): { readonly preset: string } {
   if (value === undefined) return { preset: resolveGjcPreset(undefined) };
   if (!isRecord(value)) format("gjc", "must be an object");
@@ -240,26 +204,28 @@ export function parseConfig(value: unknown): ParangConfig {
   const ignored = Object.keys(DATABASE_KEYS)
     .filter((key) => value[key] !== undefined)
     .map((key) => DATABASE_KEYS[key]!);
-  const warnings =
-    ignored.length === 0
-      ? []
-      : [
-          `${ignored.join(" and ")} in the config file ${ignored.length === 1 ? "is" : "are"} ignored: ` +
-            'repositories are managed with "parang repo ..." or the dashboard, and review concurrency on the dashboard; both are saved in the database',
-        ];
+  const warnings: string[] = [];
+  if (ignored.length > 0)
+    warnings.push(
+      `${ignored.join(" and ")} in the config file ${ignored.length === 1 ? "is" : "are"} ignored: ` +
+        'repositories are managed with "parang repo ..." or the dashboard, and review concurrency on the dashboard; both are saved in the database',
+    );
+  if (value.notifications !== undefined)
+    warnings.push(
+      "[notifications] in the config file is ignored: set PARANG_DISCORD_WEBHOOK_URL, PARANG_SLACK_WEBHOOK_URL, " +
+        "or PARANG_TELEGRAM_BOT_TOKEN with PARANG_TELEGRAM_CHAT_ID in parang.env",
+    );
   if (!isRecord(value.providers)) format("providers", "must be an object");
   const providers: Partial<Record<ConfigProvider, ProviderConfig>> = {};
   for (const [name, provider] of Object.entries(value.providers)) {
     if (!isConfigProvider(name)) format(`providers.${name}`, "is not supported");
     providers[name] = parseProvider(provider, `providers.${name}`);
   }
-  const notifications = value.notifications === undefined ? undefined : parseNotifications(value.notifications);
   const gjc = parseGjc(value.gjc);
   const ingress = value.ingress === undefined ? undefined : parseIngress(value.ingress);
   return {
     providers,
     gjc,
-    ...(notifications === undefined ? {} : { notifications }),
     ...(ingress === undefined ? {} : { ingress }),
     ...(warnings.length === 0 ? {} : { warnings }),
   };
@@ -366,12 +332,4 @@ function parseTomlScalar(value: string, line: number): string | boolean | number
     }
   }
   format(`line ${line}`, "must be a quoted string, boolean, or string array");
-}
-
-export function redactConfig(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(redactConfig);
-  if (!isRecord(value)) return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, SECRET_KEYS.has(key) ? "[REDACTED]" : redactConfig(item)]),
-  );
 }

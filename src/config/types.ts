@@ -39,13 +39,6 @@ export function requiresPassedCi(repository: Readonly<{ requirePassedCi?: boolea
   return repository.requirePassedCi !== false;
 }
 
-export interface NotificationConfig {
-  readonly discordWebhookUrl?: string;
-  readonly slackWebhookUrl?: string;
-  readonly telegramBotToken?: string;
-  readonly telegramChatId?: string;
-}
-
 export interface GjcConfig {
   /** Resolved global SDK model profile; omission resolves to review-luna. */
   readonly preset: string;
@@ -59,7 +52,6 @@ export interface ChatIngressConfig {
 
 export interface ParangConfig {
   readonly providers: Readonly<Partial<Record<ConfigProvider, ProviderConfig>>>;
-  readonly notifications?: NotificationConfig;
   /** Exactly one resolved global controller profile. */
   readonly gjc?: GjcConfig;
   readonly ingress?: ChatIngressConfig;

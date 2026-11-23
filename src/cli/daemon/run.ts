@@ -750,24 +750,27 @@ export async function provisionRepositoryWebhooks(
   }
 }
 
+/** Notification targets come from parang.env; an empty value counts as unset. */
 function createOutboxDispatcher(repositories: Repositories, config: ParangConfig): OutboxDispatcher | undefined {
-  const notifications = config.notifications;
-  if (notifications === undefined && config.ingress === undefined) return undefined;
+  const setting = (name: string): string | undefined => process.env[name] || undefined;
+  const discordWebhookUrl = setting("PARANG_DISCORD_WEBHOOK_URL");
+  const slackWebhookUrl = setting("PARANG_SLACK_WEBHOOK_URL");
+  const telegramBotToken = setting("PARANG_TELEGRAM_BOT_TOKEN");
+  const telegramChatId = setting("PARANG_TELEGRAM_CHAT_ID");
+  if ((telegramBotToken === undefined) !== (telegramChatId === undefined))
+    throw new ConfigError("PARANG_TELEGRAM_BOT_TOKEN and PARANG_TELEGRAM_CHAT_ID must be set together");
+  const notifies = discordWebhookUrl !== undefined || slackWebhookUrl !== undefined || telegramBotToken !== undefined;
+  if (!notifies && config.ingress === undefined) return undefined;
   const slackReplyToken = config.ingress?.slack === undefined ? "" : requiredEnvironment("PARANG_SLACK_BOT_TOKEN");
+  // Command replies are always provider-native callback deliveries, never notification webhooks.
   const transports: NotificationTransport[] = [
     new DiscordInteractionReplyTransport(),
     new SlackReplyTransport(slackReplyToken),
   ];
-  if (notifications === undefined) return new OutboxDispatcher(repositories, transports);
-  // Command replies are always provider-native callback deliveries, never
-  // notifications webhooks.
-  transports.push(new DiscordInteractionReplyTransport(), new SlackReplyTransport(slackReplyToken));
-  if (notifications.discordWebhookUrl !== undefined)
-    transports.push(new DiscordTransport(notifications.discordWebhookUrl));
-  if (notifications.slackWebhookUrl !== undefined) transports.push(new SlackTransport(notifications.slackWebhookUrl));
-  if (notifications.telegramBotToken !== undefined && notifications.telegramChatId !== undefined) {
-    transports.push(new TelegramTransport(notifications.telegramBotToken, notifications.telegramChatId));
-  }
+  if (discordWebhookUrl !== undefined) transports.push(new DiscordTransport(discordWebhookUrl));
+  if (slackWebhookUrl !== undefined) transports.push(new SlackTransport(slackWebhookUrl));
+  if (telegramBotToken !== undefined && telegramChatId !== undefined)
+    transports.push(new TelegramTransport(telegramBotToken, telegramChatId));
   return new OutboxDispatcher(repositories, transports);
 }
 

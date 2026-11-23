@@ -43,6 +43,14 @@ test("[[repositories]] and maxConcurrentReviews are ignored with one warning and
   expect(parseConfig({ providers: {} }).warnings).toBeUndefined();
 });
 
+test("[notifications] in the file is ignored with a warning that names the environment variables", () => {
+  const config = parseConfig({ providers: {}, notifications: { telegramBotToken: "only-half" } });
+  expect(config).not.toHaveProperty("notifications");
+  expect(config.warnings).toEqual([
+    "[notifications] in the config file is ignored: set PARANG_DISCORD_WEBHOOK_URL, PARANG_SLACK_WEBHOOK_URL, or PARANG_TELEGRAM_BOT_TOKEN with PARANG_TELEGRAM_CHAT_ID in parang.env",
+  ]);
+});
+
 test("configuration accepts GitHub as the only provider", () => {
   const config = parseConfig({ providers: { github: { apiUrl: "https://api.github.com" } } });
   expect(config.providers.github).toEqual({ apiUrl: "https://api.github.com" });

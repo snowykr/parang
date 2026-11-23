@@ -250,3 +250,31 @@ enabled = true
   ]);
   await second.stop();
 }, 60_000);
+
+test("notification targets come from the environment; [notifications] in the file is ignored with a warning", async () => {
+  const received: string[] = [];
+  const receiver = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) => {
+      received.push(new URL(request.url).pathname);
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    const base = `http://127.0.0.1:${receiver.port}`;
+    await writeFile(configPath, `[providers.github]\n\n[notifications]\ndiscordWebhookUrl = "${base}/from-file"\n`);
+    withRepositories((repositories) => repositories.enqueueOutbox("review.failed", { pullRequestNumber: 7 }));
+    const daemon = await startDaemon({ PARANG_DISCORD_WEBHOOK_URL: `${base}/from-environment` });
+    const deadline = Date.now() + 10_000;
+    while (received.length === 0 && Date.now() < deadline) await Bun.sleep(20);
+    const stderr = await daemon.stop();
+    expect(received).toEqual(["/from-environment"]);
+    const messages = warnings(stderr);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain("[notifications]");
+    expect(messages[0]).toContain("PARANG_DISCORD_WEBHOOK_URL");
+  } finally {
+    receiver.stop(true);
+  }
+}, 60_000);

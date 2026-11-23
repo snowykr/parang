@@ -623,6 +623,7 @@ const safeConfigMessages = new Set([
   "PARANG_DISCORD_PUBLIC_KEY must be set",
   "PARANG_SLACK_SIGNING_SECRET must be set",
   "PARANG_SLACK_BOT_TOKEN must be set",
+  "PARANG_TELEGRAM_BOT_TOKEN and PARANG_TELEGRAM_CHAT_ID must be set together",
   "PARANG_TLS_CERT_FILE and PARANG_TLS_KEY_FILE must be configured together",
   "Unable to read daemon TLS certificate/key files",
   "PARANG_HTTP_PORT must be an integer between 1 and 65535",
@@ -636,12 +637,10 @@ const configReasons = new Set([
   "must be a non-empty string",
   "must be an absolute HTTPS origin",
   "must be an HTTPS origin",
-  "telegramBotToken and telegramChatId must be supplied together",
-  "must configure at least one notification target",
   "must configure at least one provider",
 ]);
 const safeConfigPath =
-  /^(?:config|providers|providers\.github(?:\.apiUrl)?|github\.apiUrl|notifications(?:\.(?:discordWebhookUrl|slackWebhookUrl|telegramBotToken|telegramChatId))?|gjc(?:\.preset)?|ingress(?:\.(?:discord|slack)(?:\.(?:guildId|workspaceId|channelId|actorId))?)?)$/;
+  /^(?:config|providers|providers\.github(?:\.apiUrl)?|github\.apiUrl|gjc(?:\.preset)?|ingress(?:\.(?:discord|slack)(?:\.(?:guildId|workspaceId|channelId|actorId))?)?)$/;
 const safeTomlReasons = new Set([
   "array table conflicts with a non-array",
   "table conflicts with a scalar or array",
