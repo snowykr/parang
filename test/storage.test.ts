@@ -126,76 +126,39 @@ test.each(["github", "slack", "discord"])("%s ingress retains immutable delivery
   try {
     const repositories = new Repositories(database);
     let admissions = 0;
-    let reopenChecks = 0;
     const admit = () => ++admissions;
-    const reopen = () => {
-      reopenChecks++;
-      return true;
-    };
-    expect(repositories.admitReviewIngress(source, "event-1", "payload-1", admit, reopen)).toBe(1);
+    expect(repositories.admitReviewIngress(source, "event-1", "payload-1", admit)).toBe(1);
     const receipt = database.sqlite.query("SELECT * FROM review_ingress").get();
-    expect(repositories.admitReviewIngress(source, "event-1", "payload-1", admit, reopen)).toBeUndefined();
-    expect(() => repositories.admitReviewIngress(source, "event-1", "payload-2", admit, reopen)).toThrow(
+    expect(repositories.admitReviewIngress(source, "event-1", "payload-1", admit)).toBeUndefined();
+    expect(() => repositories.admitReviewIngress(source, "event-1", "payload-2", admit)).toThrow(
       ReviewIngressPayloadConflictError,
     );
     expect(admissions).toBe(1);
-    expect(reopenChecks).toBe(0);
     expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receipt]);
   } finally {
     database.close();
   }
 });
 
-test("manual receipt replacement requires eligibility and rolls back when readmission refuses", () => {
+test("a manual receipt records the latest request and never refuses one; a refused admission rolls it back", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     let admissions = 0;
     expect(repositories.admitReviewIngress("manual", "target-head", "payload-1", () => ++admissions)).toBe(1);
     const receipt = database.sqlite.query<{ id: string }, []>("SELECT * FROM review_ingress").get();
-    for (const eligible of [undefined, () => false]) {
-      expect(() =>
-        repositories.admitReviewIngress("manual", "target-head", "payload-2", () => ++admissions, eligible),
-      ).toThrow(ReviewIngressPayloadConflictError);
-      expect(
-        repositories.admitReviewIngress("manual", "target-head", "payload-1", () => ++admissions, eligible),
-      ).toBeUndefined();
-      expect(admissions).toBe(1);
-      expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receipt]);
-    }
+    // The same and a changed payload are both admitted again: a manual key names a target, not a delivery.
+    expect(repositories.admitReviewIngress("manual", "target-head", "payload-1", () => ++admissions)).toBe(2);
     const refusal = new Error("admission refused");
     expect(() =>
-      repositories.admitReviewIngress(
-        "manual",
-        "target-head",
-        "payload-2",
-        () => true,
-        () => {
-          throw refusal;
-        },
-      ),
+      repositories.admitReviewIngress("manual", "target-head", "payload-2", () => {
+        throw refusal;
+      }),
     ).toThrow(refusal);
-    expect(() =>
-      repositories.admitReviewIngress(
-        "manual",
-        "target-head",
-        "payload-2",
-        () => {
-          throw refusal;
-        },
-        () => true,
-      ),
-    ).toThrow(refusal);
-    expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receipt]);
-    expect(
-      repositories.admitReviewIngress(
-        "manual",
-        "target-head",
-        "payload-2",
-        () => ++admissions,
-        () => true,
-      ),
-    ).toBe(2);
+    expect(database.sqlite.query("SELECT payload_hash FROM review_ingress").get()).toEqual({
+      payload_hash: "payload-1",
+    });
+    expect(repositories.admitReviewIngress("manual", "target-head", "payload-2", () => ++admissions)).toBe(3);
     expect(database.sqlite.query("SELECT payload_hash FROM review_ingress").get()).toEqual({
       payload_hash: "payload-2",
     });
@@ -205,7 +168,7 @@ test("manual receipt replacement requires eligibility and rolls back when readmi
   }
 });
 
-test("manual replacement holds the writer lock and rechecks competing eligibility after commit", async () => {
+test("a manual admission holds the writer lock; a competing request then finds the admitted review live", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-manual-ingress-contention-"));
   const path = join(root, "shared.sqlite");
   const database = new ParangDatabase(path);
@@ -238,25 +201,24 @@ test("manual replacement holds the writer lock and rechecks competing eligibilit
           "-e",
           `import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
          import { Repositories } from ${JSON.stringify(new URL("../src/storage/repositories.ts", import.meta.url).href)};
-         import { ReviewIngressPayloadConflictError } from ${JSON.stringify(new URL("../src/storage/repository-types.ts", import.meta.url).href)};
          const database = new ParangDatabase(process.env.PARANG_TEST_DATABASE_PATH);
          database.sqlite.exec("PRAGMA busy_timeout = 0");
          const repositories = new Repositories(database);
          const receipt = database.sqlite.query("SELECT payload_hash FROM review_ingress").get().payload_hash;
-         const eligible = () => repositories.manualReviewCanRetry("repo-1", 7, "a".repeat(40));
-         const preflight = eligible();
+         const disposition = () => repositories.manualReviewRequestDisposition("repo-1", 7, "a".repeat(40)).outcome;
+         const preflight = disposition();
          let admissions = 0;
          let checks = 0;
          let outcome;
          try {
-           const result = repositories.admitReviewIngress("manual", "target-head", "competitor", () => ++admissions, () => {
+           outcome = repositories.admitReviewIngress("manual", "target-head", "competitor", () => {
              checks++;
-             return eligible();
+             const decided = disposition();
+             if (decided === "admit") admissions++;
+             return decided;
            });
-           outcome = result === undefined ? "duplicate" : "accepted";
          } catch (error) {
-           if (error instanceof ReviewIngressPayloadConflictError) outcome = "conflict";
-           else if (/^SQLITE_(BUSY|LOCKED)/.test(error.code ?? "") || /database is (locked|busy)/i.test(error.message)) outcome = "busy";
+           if (/^SQLITE_(BUSY|LOCKED)/.test(error.code ?? "") || /database is (locked|busy)/i.test(error.message)) outcome = "busy";
            else throw error;
          }
          console.log(JSON.stringify({ receipt, preflight, checks, admissions, outcome }));
@@ -274,24 +236,17 @@ test("manual replacement holds the writer lock and rechecks competing eligibilit
       expect(child.exitCode).toBe(0);
       return JSON.parse(child.stdout.toString());
     };
-    const retried = repositories.admitReviewIngress(
-      "manual",
-      "target-head",
-      "winner",
-      () => {
-        // The competing process sees the old terminal snapshot, but cannot enter
-        // the eligibility callback or replace the receipt while this transaction owns it.
-        expect(database.sqlite.inTransaction).toBeTrue();
-        expect(compete()).toEqual({ receipt: "original", preflight: true, checks: 0, admissions: 0, outcome: "busy" });
-        return queue("2026-08-02T00:00:00.000Z");
-      },
-      () => repositories.manualReviewCanRetry(repository.id, 7, headSha),
-    );
+    const retried = repositories.admitReviewIngress("manual", "target-head", "winner", () => {
+      // The competing process sees the old terminal snapshot, but cannot decide
+      // or replace the receipt while this transaction owns it.
+      expect(database.sqlite.inTransaction).toBeTrue();
+      expect(compete()).toEqual({ receipt: "original", preflight: "admit", checks: 0, admissions: 0, outcome: "busy" });
+      return queue("2026-08-02T00:00:00.000Z");
+    });
     expect(retried).toMatchObject({ id: old.id, state: "QUEUED" });
-    const receipts = database.sqlite.query("SELECT * FROM review_ingress").all();
     const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
-    expect(compete()).toEqual({ receipt: "winner", preflight: false, checks: 1, admissions: 0, outcome: "conflict" });
-    expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual(receipts);
+    // After the commit the competitor decides under the lock and finds the admitted review live.
+    expect(compete()).toEqual({ receipt: "winner", preflight: "live", checks: 1, admissions: 0, outcome: "live" });
     expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
     const next = repositories.claimNextReviewJob();
     expect(next).toMatchObject({ id: old.id, state: "RUNNING" });

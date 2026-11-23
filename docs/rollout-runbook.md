@@ -751,8 +751,9 @@ The saved target, including **0**, survives process restarts. `maxConcurrentRevi
 in `config.toml` is ignored (the daemon logs a warning).
 
 An explicit dashboard/chat stop applies to the head that was stopped: that head
-stays in **Inactive** and is not run again until the operator uses **Retry**;
-**Hide stopped card** only removes the card. A new head of the same pull request
+stays in **Inactive** and is not run again until the operator uses **Retry** or
+requests a review of the pull request again (a manual request releases the stop
+as Retry does); **Hide stopped card** only removes the card. A new head of the same pull request
 (a new commit or a force-push) is reviewed by the usual automatic path, and the
 card then follows that head; a later Stop or Retry on the pull request
 supersedes the earlier stop. Hiding only removes the card from the dashboard; it
@@ -787,11 +788,25 @@ is closed, its failed or cancelled manual review has no card; after reopening,
 run it again with `parang review retry <job-id>` or a new review request. The same 409 /
 `CONFLICT` with `blocked_stale` means the pull request's current state did not
 admit an attempt, for example because a stop was recorded or released while the
-retry was in flight. A manual review request (dashboard **Queue review**,
-`parang review request`, or a retry) is refused only while a review POST of the
+retry was in flight. A retry is refused only while a review POST of the
 same head is unresolved (`POST_FENCED`, `AMBIGUOUS` or `RECONCILING`), since
 only then could a second review be posted; an unresolved POST on an older head
-of the pull request does not refuse a manual review of the current head. Whether
+of the pull request does not refuse a manual review of the current head.
+
+A manual review request (dashboard **Queue review**, `parang review request`,
+or chat) is an explicit operator action and always starts a new review, even of
+a head whose review was already published and whether or not its base or
+description changed, unless a review of that pull request is already queued or
+running. Then it queues nothing and answers with that review: dashboard 200
+`{status: "live", jobId, jobState, message}`, CLI exit 0 with `outcome: "live"`
+and `jobId`. Two clicks in a row therefore queue one review. A new review is
+dashboard 202 `{status: "accepted", jobId, message}`, CLI exit 0 with
+`outcome: "accepted"`; it also releases the pull request's operator stop, as
+Retry does. Only two reasons refuse a request, queuing nothing: the pull request
+is closed or merged (`closed`), or a review POST of the requested head is
+unresolved (`publication_unresolved`), as for a retry. A pull request that
+changed while it was being read is `stale`. Each refusal is dashboard 409 with
+`{status, code, error}` and CLI exit 4 (`CONFLICT`) with the same message. Whether
 the repository is listed or has automatic reviews on does not matter to a retry.
 When GitHub cannot be read the dashboard answers 502 `retry_validation_failed`
 and the CLI fails; nothing is queued and a stop stays in place. An unknown job
@@ -930,8 +945,8 @@ analysis of one exact head: an edit, a re-run or newly reported check, or CI
 turning pending or red while it runs neither cancels nor re-analyses it, and its
 POST is not refused for it. Required CI gates the claim only: a queued automatic
 review stays queued until the head's CI passes again. An edit to a queued review
-is admitted into that queued review. A manual request for a head whose review is
-already running is answered by that review. A new head, a closed pull request
+is admitted into that queued review. A manual request while a review of the pull
+request is queued or running is answered by that review. A new head, a closed pull request
 (or, for an automatic review, a draft) or a base change still stops the running
 review; a policy change stops it and queues it again under the new policy. If a
 posted review turns out wrong, the operator presses Retry.

@@ -204,7 +204,7 @@ parang review-worker
 
    **Automatic reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
 
-2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 설정된 GitHub 계정이 읽을 수 있는 설정 호스트의 PR이면 저장소가 목록에 있든 없든, 자동 리뷰가 켜져 있든 꺼져 있든 리뷰합니다. 추가하지 않은 저장소는 목록에 넣지 않은 채 한 번만 기록되고, 리뷰는 평소처럼 PR 카드로 보입니다. 마지막 확인 시점에 계정이 리뷰어로 요청되어 있으면 정식 리뷰를, 아니면 `COMMENT` 리뷰를 게시합니다. 없거나 접근할 수 없는 PR은 그렇게 알려 줍니다.
+2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 설정된 GitHub 계정이 읽을 수 있는 설정 호스트의 PR이면 저장소가 목록에 있든 없든, 자동 리뷰가 켜져 있든 꺼져 있든 리뷰합니다. 추가하지 않은 저장소는 목록에 넣지 않은 채 한 번만 기록되고, 리뷰는 평소처럼 PR 카드로 보입니다. 마지막 확인 시점에 계정이 리뷰어로 요청되어 있으면 정식 리뷰를, 아니면 `COMMENT` 리뷰를 게시합니다. 요청할 때마다 새 리뷰를 시작합니다. 이미 리뷰한 head여도, base나 설명이 그대로여도 마찬가지입니다. 다만 그 PR의 리뷰가 이미 대기·실행 중이면 두 번째 리뷰를 넣지 않고 그 리뷰의 job을 알려 줍니다. 요청은 Retry처럼 그 PR의 Stop도 풉니다. PR이 닫혔거나 병합된 경우, 현재 head의 리뷰 POST 결과가 아직 확정되지 않은 경우(두 번 게시될 수 있으므로)에만 아무것도 넣지 않고 이유를 알려 줍니다. 없거나 접근할 수 없는 PR은 그렇게 알려 줍니다.
 3. **Overview**에서 **Queued**, **In progress**, **Completed**, **Inactive** 카드를 확인합니다. 카드 상태에 따라 중단·재시도, 대기 작업 우선순위 조정, 완료·중단 카드 숨기기를 사용할 수 있습니다. 동시 실행 목표값도 여기서 조정합니다.
 
 **카드 정렬:** **Updated** 줄 오른쪽 버튼으로 상태별 열 안의 **Newest first**(최신순, 기본값)와 **Oldest first**(오래된순)를 전환합니다. 화면 갱신 시각이 아닌 기록된 카드 활동 시각을 기준으로 정렬합니다. 자동 갱신과 탭 전환 중에는 선택을 유지하며 페이지를 다시 열면 최신순으로 시작합니다. 기록된 시각이 없는 카드는 항상 마지막에 표시합니다. 화면 순서만 바꾸며 워커 우선순위나 실행 순서는 변경하지 않습니다.
@@ -258,7 +258,7 @@ If the latest request and CI observations share a timestamp but disagree on the 
 
 게시 필드는 작업의 현재 evidence epoch만 나타냅니다. 작업을 더 새로운 요청에 재사용하면 이전 게시 기록은 보존되지만 CLI 리뷰 조회에는 표시되지 않습니다.
 
-CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. `stale`은 리뷰가 접수되지 않았다는 뜻이며, 기존 접수 기록이 달라 안전하게 다시 열 수 없는 경우도 포함합니다. 요청자나 URL만 달라도 기존 기록과 일치하는지 증명하지 못할 수 있습니다. base나 설명이 바뀌어도 자동으로 다시 대기열에 넣지 않습니다. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
+CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. `review request`는 `{outcome, jobId, message, jobs}`를 반환합니다. `accepted`는 새 리뷰를 대기열에 넣었다는 뜻이고(이미 리뷰했거나 실패·취소·중단된 head도 마찬가지), `live`는 그 PR에서 이미 대기·실행 중인 리뷰 `jobId`가 요청에 답하므로 아무것도 넣지 않았다는 뜻입니다. PR이 닫혔거나 병합된 경우(`closed`), 현재 head의 리뷰 POST 결과가 아직 확정되지 않은 경우(`publication_unresolved`), 읽는 동안 PR이 바뀐 경우(`stale`)에는 아무것도 넣지 않고 이유를 담은 메시지와 함께 `CONFLICT`(종료 코드 4)로 끝납니다. base나 설명이 바뀌어도 자동으로 다시 대기열에 넣지 않으니 리뷰를 다시 요청하세요. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
 
 취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry <job-id>`는 실패·취소·중단되었거나 지연 대기 중인 리뷰를 PR의 현재 head에서 새 시도로 대기열에 넣고, 워커가 곧바로 가져갑니다. 리뷰가 이미 대기·실행 중이거나 게시된 경우, 리뷰 POST 결과가 아직 확정되지 않은 경우, PR이 닫힌 경우에는 아무것도 넣지 않고 `CONFLICT`(종료 코드 4)로 끝납니다. `repo update <id> --enabled false|true`는 자동 리뷰를 끄고 켭니다. `repo remove`는 저장소를 목록에서 빼고 알려진 webhook 정리를 요청합니다. 대기·실행 중인 리뷰는 계속되고 수동 리뷰도 되며 이력은 남고, `repo add`로 다시 목록에 넣을 수 있습니다. `repo list`는 목록에 있는 저장소만 보여 줍니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
 
@@ -268,7 +268,7 @@ Repository policy edits survive restart unchanged. Ordinary remote control comma
 
 Offline recovery requires `PARANG_DATABASE_PATH`; `PARANG_CONFIG_PATH` selects the configuration file and defaults to `/etc/parang/config.toml`. Opening the database can create or migrate its schema. Host binding and publisher attestation write audited durable evidence; use them only under the documented operator procedure.
 
-`--json`은 stdout에 `{ok:true,data}`, 오류 시 stderr에 `{ok:false,error:{code,message,diagnosticId?}}`를 반환합니다. 데몬이 실패를 로그로 남길 수 있을 때는 요청별 임의 `diagnosticId`가 추가되며, 이 값은 데몬 진단 로그 줄의 `[diagnostic …]`과 일치합니다. 텍스트 모드는 같은 접미사를 덧붙이고, 로그가 남지 않은 실패에는 이 필드가 없습니다. 종료 코드는 성공 `0`, 사용법 `2`, 미발견 `3`, 충돌 `4`, 연결·인증 불가 `5`, 예상 밖 오류 `1`입니다. RPC가 성공해도 `data`의 도메인 결과가 blocked/stale/pending일 수 있으므로 확인하세요. 자격증명은 명령 인자가 아닌 환경변수로 전달합니다. MCP, wait/watch, 통신 요청 중복 제거, Unix socket은 구현 범위에 포함하지 않습니다.
+`--json`은 stdout에 `{ok:true,data}`, 오류 시 stderr에 `{ok:false,error:{code,message,diagnosticId?}}`를 반환합니다. 데몬이 실패를 로그로 남길 수 있을 때는 요청별 임의 `diagnosticId`가 추가되며, 이 값은 데몬 진단 로그 줄의 `[diagnostic …]`과 일치합니다. 텍스트 모드는 같은 접미사를 덧붙이고, 로그가 남지 않은 실패에는 이 필드가 없습니다. 종료 코드는 성공 `0`, 사용법 `2`, 미발견 `3`, 충돌 `4`, 연결·인증 불가 `5`, 예상 밖 오류 `1`입니다. RPC가 성공해도 `data`의 도메인 결과가 `live`나 `pending`일 수 있으므로 확인하세요. 자격증명은 명령 인자가 아닌 환경변수로 전달합니다. MCP, wait/watch, 통신 요청 중복 제거, Unix socket은 구현 범위에 포함하지 않습니다.
 
 </details>
 

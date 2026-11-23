@@ -207,8 +207,9 @@ const controlCommands: readonly OperationalCommand[] = [
     details: [
       "Example: parang review request https://github.com/owner/repo/pull/123",
       "Works for any pull request the configured GitHub account can read on the configured host, whether or not the repository is listed or has automatic reviews on; an unknown repository is recorded once without being listed.",
-      "Returns {outcome, jobs}; outcome is accepted, duplicate, or stale. accepted means admitted, not completed.",
-      "stale means no review was admitted, including when an earlier receipt cannot safely be matched or reopened.",
+      "Every request starts a new review, even of a head that was already reviewed, unless a review of the pull request is queued or running.",
+      "Returns {outcome, jobId, message, jobs}: accepted queued a new review (admitted, not completed); live means the queued or running review jobId already answers the request and nothing new was queued.",
+      "Fails with CONFLICT, queuing nothing, when the pull request is closed or merged (closed), a review POST for its current head is unresolved (publication_unresolved), or it changed while being read (stale).",
       "Inspect returned jobs with review show. Deferred webhook outcomes may remain queued; mutations are not retried automatically.",
     ],
     operation: "review.request",
@@ -842,7 +843,7 @@ function renderTopLevelHelp(): string {
     .map((command) => `  ${command.usage.padEnd(92)} ${command.summary}`)
     .join(
       "\n",
-    )}\n\nGlobal options:\n  --json       Wrap command results in {ok:true,data} / {ok:false,error}. ok:true means the operation returned; inspect data.outcome/status for domain results such as stale, duplicate, or pending.\n  --help, -h   Show help for a command or command group.\n  --endpoint <url>  Override PARANG_CONTROL_URL for this invocation.\n\nControl connection:\n  PARANG_CONTROL_TOKEN  Required bearer token for control operations.\n  PARANG_CONTROL_URL   Optional HTTPS base URL; default https://localhost:8787. HTTP is rejected, including loopback.\n  PARANG_CONTROL_CA_FILE  Optional PEM CA file for a private daemon certificate. Server identity and hostname are always verified.\n  PARANG_TLS_CERT_FILE / PARANG_TLS_KEY_FILE  Configure both on the daemon for native HTTPS, or use an authenticated HTTPS reverse proxy.\n\nMutations are not automatically retried; inspect outcomes before repeating a command.\nExit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.\n\nRun parang help <command> for full command options and behavior.\n`;
+    )}\n\nGlobal options:\n  --json       Wrap command results in {ok:true,data} / {ok:false,error}. ok:true means the operation returned; inspect data.outcome/status for domain results such as live or pending.\n  --help, -h   Show help for a command or command group.\n  --endpoint <url>  Override PARANG_CONTROL_URL for this invocation.\n\nControl connection:\n  PARANG_CONTROL_TOKEN  Required bearer token for control operations.\n  PARANG_CONTROL_URL   Optional HTTPS base URL; default https://localhost:8787. HTTP is rejected, including loopback.\n  PARANG_CONTROL_CA_FILE  Optional PEM CA file for a private daemon certificate. Server identity and hostname are always verified.\n  PARANG_TLS_CERT_FILE / PARANG_TLS_KEY_FILE  Configure both on the daemon for native HTTPS, or use an authenticated HTTPS reverse proxy.\n\nMutations are not automatically retried; inspect outcomes before repeating a command.\nExit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.\n\nRun parang help <command> for full command options and behavior.\n`;
 }
 
 function renderCommandHelp(command: CommandDefinition): string {

@@ -23,7 +23,7 @@ import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 
-import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
+import { ReviewIngressDispatcher, type ReviewIngressOutcome } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
@@ -959,9 +959,10 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
     expect(Number.isFinite(Date.parse(admitted.request_epoch))).toBeTrue();
     expect(admitted.evidence_epoch).not.toBe(oldJob!.evidenceEpoch);
     expect(admitted.ci_fingerprint).toBe("f".repeat(64));
+    // The queued review answers repeated requests.
     expect(await Promise.all([ingress.reviews.dispatch(intent), ingress.reviews.dispatch(intent)])).toEqual([
-      "duplicate",
-      "duplicate",
+      "live",
+      "live",
     ]);
     expect(
       database.sqlite.query<{ request_epoch: string }, []>("SELECT request_epoch FROM review_jobs").get()
@@ -1009,14 +1010,13 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
     expect(retried.request_epoch).not.toBe(admitted.request_epoch);
     expect(retried.ci_fingerprint).toBe(admitted.ci_fingerprint);
     expect(repositories.cancelDashboardJob(admitted.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+    // A manual request after a Stop releases it, as Retry does, and queues a new review.
     const afterStop = { ...intent, dedupeKey: `${intent.dedupeKey}:after-stop` };
-    expect(await ingress.reviews.dispatch(afterStop)).toBe("stale");
-    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe(
-      "CANCELLED",
-    );
+    expect(await ingress.reviews.dispatch(afterStop)).toBe("accepted");
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("QUEUED");
     expect(
       database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_ingress").get()?.count,
-    ).toBe(1);
+    ).toBe(2);
   } finally {
     database.close();
   }
@@ -1104,7 +1104,7 @@ test.each([
         description = createDescriptionObservationV1({ title: `Retry ${cycle}`, body: `Updated body ${cycle}` });
       const retryUrl = payload === "changed" && cycle % 2 === 0 ? `${url}/` : url;
       const submissions = await Promise.all([controls.submitReview!(retryUrl), controls.submitReview!(retryUrl)]);
-      expect(submissions.map(({ status }) => status)).toEqual(["accepted", "duplicate"]);
+      expect(submissions.map(({ status }) => status)).toEqual(["accepted", "live"]);
       const receipts = receipt();
       expect(receipts).toHaveLength(1);
       expect(receipts[0]?.id).toBe(originalReceipt.id);
@@ -1157,7 +1157,7 @@ test.each(
       ] as const
     ).map((terminalState) => [authority, terminalState] as const),
   ),
-)("terminal %s %s same-head manual rerequest respects eligibility with fresh payload", async (authority, terminalState) => {
+)("terminal %s %s same-head manual rerequest starts a new review with fresh payload", async (authority, terminalState) => {
   for (const change of ["none", "actor", "url", "base", "description"] as const) {
     const database = new ParangDatabase(":memory:");
     try {
@@ -1235,18 +1235,11 @@ test.each(
         ...(change === "actor" ? { actor: "another-operator" } : {}),
         ...(change === "url" ? { pullRequestUrl: `${intent.pullRequestUrl}/` } : {}),
       };
-      // A failed or cancelled attempt is reopened by a repeated manual request under either authority.
-      if (terminalState !== "FAILED" && terminalState !== "CANCELLED") {
-        const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
-        expect(await ingress.reviews.dispatch(rerequest)).toBe(change === "none" ? "duplicate" : "stale");
-        expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([originalReceipt]);
-        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
-        expect(repositories.claimNextReviewJob()).toBeNull();
-        continue;
-      }
+      // Whatever became of the attempt (published, failed, cancelled or stopped), a repeated manual request starts
+      // a new review under either authority; the second of two requests in a row finds it live.
       expect(await Promise.all([ingress.reviews.dispatch(rerequest), ingress.reviews.dispatch(rerequest)])).toEqual([
         "accepted",
-        "duplicate",
+        "live",
       ]);
       const receipts = database.sqlite
         .query<{ id: string; payload_hash: string }, []>("SELECT * FROM review_ingress")
@@ -1279,7 +1272,7 @@ test.each(
   (["manual", "assignment"] as const).flatMap((authority) =>
     (["QUEUED", "RUNNING"] as const).map((state) => [authority, state] as const),
   ),
-)("active %s %s same-head manual requests refuse changed payload without rewriting receipt or job", async (authority, state) => {
+)("active %s %s same-head manual requests are answered by the live review without rewriting receipt or job", async (authority, state) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1315,16 +1308,24 @@ test.each(
         new Date(Date.now() + 30_000).toISOString(),
       );
     if (state === "RUNNING") expect(repositories.claimNextReviewJob()?.state).toBe("RUNNING");
+    else if (authority === "assignment") {
+      // A queued automatic review of the head is taken over by the manual request, as the same row.
+      const automatic = database.sqlite.query<{ id: string }, []>("SELECT id FROM review_jobs").get();
+      expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
+      expect(database.sqlite.query("SELECT id, state, request_authority FROM review_jobs").all()).toEqual([
+        { id: automatic?.id, state: "QUEUED", request_authority: "manual" },
+      ]);
+    }
     const receipt = database.sqlite.query("SELECT * FROM review_ingress").get();
     const job = database.sqlite.query("SELECT * FROM review_jobs").get();
-    expect(await ingress.reviews.dispatch(intent)).toBe("duplicate");
-    expect(await ingress.reviews.dispatch({ ...intent, actor: "another-operator" })).toBe("stale");
-    expect(await ingress.reviews.dispatch({ ...intent, pullRequestUrl: `${intent.pullRequestUrl}/` })).toBe("stale");
+    expect(await ingress.reviews.dispatch(intent)).toBe("live");
+    expect(await ingress.reviews.dispatch({ ...intent, actor: "another-operator" })).toBe("live");
+    expect(await ingress.reviews.dispatch({ ...intent, pullRequestUrl: `${intent.pullRequestUrl}/` })).toBe("live");
     description = createDescriptionObservationV1({ title: "Changed", body: "Changed body" });
     const changed = { ...intent, actor: "another-operator", pullRequestUrl: `${intent.pullRequestUrl}/` };
     expect(await Promise.all([ingress.reviews.dispatch(changed), ingress.reviews.dispatch(changed)])).toEqual([
-      "stale",
-      "stale",
+      "live",
+      "live",
     ]);
     expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receipt]);
     expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual([job]);
@@ -1341,13 +1342,13 @@ test.each(
       ),
     ),
   ),
-)("two connections serialize conflicting terminal manual payloads: %s %s %s winner %s", async (boundary, authority, terminal, winner) => {
+)("two connections serialize terminal manual requests: %s %s %s winner %s", async (boundary, authority, terminal, winner) => {
   const directory = mkdtempSync(join(tmpdir(), "parang-manual-publication-race-"));
   const path = join(directory, "shared.sqlite");
   const databases = [new ParangDatabase(path), new ParangDatabase(path)];
   const ready = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
-  let pending: Promise<"accepted" | "duplicate" | "stale">[] = [];
+  let pending: Promise<ReviewIngressOutcome>[] = [];
   try {
     const stores = databases.map((database) => new Repositories(database));
     const owner = stores[0]!;
@@ -1468,12 +1469,13 @@ test.each(
     }
     await Promise.all(ready.map((gate) => gate.promise));
     release[winner]!.resolve();
-    // A POST that never left (RESERVED) or was proven ABSENT is no publication; anything else stays fenced.
-    const retryable = boundary === "RESERVED" || boundary === "ABSENT";
-    expect(await pending[winner]).toBe(retryable ? "accepted" : "stale");
+    // Only an unresolved POST (POST_FENCED, AMBIGUOUS, RECONCILING) refuses a new review; a POST that never left
+    // (RESERVED), was proven ABSENT or was CONFIRMED (a second review of the head is intended) does not.
+    const retryable = boundary === "RESERVED" || boundary === "ABSENT" || boundary === "CONFIRMED";
+    expect(await pending[winner]).toBe(retryable ? "accepted" : "publication_unresolved");
     const committed = snapshot();
     release[1 - winner]!.resolve();
-    expect(await pending[1 - winner]).toBe("stale");
+    expect(await pending[1 - winner]).toBe(retryable ? "live" : "publication_unresolved");
     expect(snapshot()).toEqual(committed);
     if (retryable) {
       const expectedHash = canonicalJsonSha256({
@@ -1680,7 +1682,7 @@ test.each(
     }
     if (boundary === "unfenced") {
       expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
-      expect(await ingress.reviews.dispatch(intent)).toBe("duplicate");
+      expect(await ingress.reviews.dispatch(intent)).toBe("live");
       expect(
         database.sqlite.query("SELECT state, request_authority FROM review_jobs WHERE id = ?").get(job.id),
       ).toEqual({
@@ -1738,7 +1740,7 @@ test.each(
         .get(job.id);
       expect(successor).toMatchObject({ state: "QUEUED", request_authority: "manual" });
       expect(successor?.evidence_epoch).not.toBe(job.evidenceEpoch);
-      expect(await ingress.reviews.dispatch(intent)).toBe("duplicate");
+      expect(await ingress.reviews.dispatch(intent)).toBe("live");
       return;
     }
     const enqueue = repositories.enqueueReviewForPassedHead.bind(repositories);
@@ -1747,12 +1749,17 @@ test.each(
       returnedJob = enqueue(...args);
       return returnedJob;
     });
+    // The running owner answers the request; a POST of the head that is unresolved refuses it.
+    const answer =
+      boundary === "running" || boundary === "base-existing" || boundary === "base-absent"
+        ? "live"
+        : "publication_unresolved";
     try {
-      expect(await ingress.reviews.dispatch(intent)).toBe("stale");
+      expect(await ingress.reviews.dispatch(intent)).toBe(answer);
       expect(returnedJob).toBeNull();
       expect(snapshot()).toEqual(before);
       description = createDescriptionObservationV1({ title: "Changed", body: "Changed body" });
-      expect(await ingress.reviews.dispatch(intent)).toBe("stale");
+      expect(await ingress.reviews.dispatch(intent)).toBe(answer);
       expect(returnedJob).toBeNull();
     } finally {
       spy.mockRestore();
@@ -1817,7 +1824,7 @@ test("manual admission rolls back dedupe when enqueue refuses or returns termina
       ).toBe(0);
       repositories.enqueueReviewForPassedHead = enqueue;
       expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
-      expect(await ingress.reviews.dispatch(intent)).toBe("duplicate");
+      expect(await ingress.reviews.dispatch(intent)).toBe("live");
       const job = repositories.claimNextReviewJob();
       if (!job?.claimToken) throw new Error("expected retry fixture claim");
       expect(repositories.cancelReviewJobById(job.id, "description_changed")).toBe("cancelled");
@@ -1834,7 +1841,7 @@ test("manual admission rolls back dedupe when enqueue refuses or returns termina
       expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBeforeRetry);
       repositories.enqueueReviewForPassedHead = enqueue;
       expect(await ingress.reviews.dispatch(changedPayload)).toBe("accepted");
-      expect(await ingress.reviews.dispatch(changedPayload)).toBe("duplicate");
+      expect(await ingress.reviews.dispatch(changedPayload)).toBe("live");
     } finally {
       database.close();
     }
@@ -1967,7 +1974,7 @@ test("composed dashboard execution list uses actual runs and stops through job c
       reviews: new ReviewIngressDispatcher({
         repositories,
         resolver: { resolve: async () => undefined },
-        queue: () => {},
+        queue: () => ({ outcome: "accepted" }),
       }),
     };
     const controls = createDashboardControls(repositories, runtime, repositoryLifecycle, ingress);
@@ -2036,7 +2043,7 @@ test("composed dashboard queued cancellation cannot follow work into an executio
         reviews: new ReviewIngressDispatcher({
           repositories,
           resolver: { resolve: async () => undefined },
-          queue: () => {},
+          queue: () => ({ outcome: "accepted" }),
         }),
       },
     );
@@ -2101,7 +2108,7 @@ test("composed dashboard job cancellation preserves the repository store receive
         reviews: new ReviewIngressDispatcher({
           repositories,
           resolver: { resolve: async () => undefined },
-          queue: () => {},
+          queue: () => ({ outcome: "accepted" }),
         }),
       },
     );
@@ -2143,7 +2150,7 @@ test("dashboard retry without an operator retry adapter leaves failures terminal
       reviews: new ReviewIngressDispatcher({
         repositories,
         resolver: { resolve: async () => undefined },
-        queue: () => {},
+        queue: () => ({ outcome: "accepted" }),
       }),
     };
     const controls = createDashboardControls(repositories, runtime, repositoryLifecycle, ingress);

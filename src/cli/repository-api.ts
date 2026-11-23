@@ -349,6 +349,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           );
           queued = retryOutcome === "requeued";
         }
+        return { outcome: "accepted" };
       },
     });
     const review = await dispatcher.dispatch(intent);

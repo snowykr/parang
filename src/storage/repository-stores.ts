@@ -1561,38 +1561,24 @@ export class Repositories extends RepositoryWork {
     });
   }
 
-  /** Atomically deduplicates ingress before admitting its durable controller work. */
-  admitReviewIngress<T>(
-    source: string,
-    dedupeKey: string,
-    payloadHash: string,
-    admit: () => T,
-    reopenTerminalDuplicate?: () => boolean,
-  ): T | undefined {
+  /**
+   * Atomically deduplicates ingress before admitting its durable controller
+   * work. A delivery (webhook, poll, chat event) is admitted once per key. A
+   * manual key names a pull request, not a delivery: every manual request is
+   * an explicit operator action, so its receipt only records the latest
+   * admitted request and never refuses one; the admission decides against
+   * live work.
+   */
+  admitReviewIngress<T>(source: string, dedupeKey: string, payloadHash: string, admit: () => T): T | undefined {
     return this.database.transaction(() => {
-      // A manual key identifies a target/head, not an immutable delivery. Its
-      // authenticated payload can change between explicit requests. Decide
-      // retry eligibility before applying delivery-style payload validation;
-      // Ineligible requests are duplicates only when the payload matches.
-      const manualReceipt =
-        source === "manual" &&
-        this.database.sqlite
-          .query<{ payload_hash: string }, [string, string]>(
-            "SELECT payload_hash FROM review_ingress WHERE source = ? AND dedupe_key = ?",
-          )
-          .get(source, dedupeKey);
-      if (manualReceipt) {
-        if (reopenTerminalDuplicate?.() !== true) {
-          if (manualReceipt.payload_hash !== payloadHash)
-            throw new ReviewIngressPayloadConflictError(source, dedupeKey);
-          return undefined;
-        }
+      if (source === "manual")
         this.database.sqlite
           .query(
-            "UPDATE review_ingress SET payload_hash = ?, session_id = NULL, received_at = ? WHERE source = ? AND dedupe_key = ?",
+            `INSERT INTO review_ingress (id, source, dedupe_key, payload_hash, session_id, received_at) VALUES (?, ?, ?, ?, NULL, ?)
+             ON CONFLICT(source, dedupe_key) DO UPDATE SET payload_hash = excluded.payload_hash, session_id = NULL, received_at = excluded.received_at`,
           )
-          .run(payloadHash, now(), source, dedupeKey);
-      } else if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) return undefined;
+          .run(randomUUID(), source, dedupeKey, payloadHash, now());
+      else if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) return undefined;
       return admit();
     });
   }

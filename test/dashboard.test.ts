@@ -2198,6 +2198,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
     }),
     submitReview: async () => ({
       status: "accepted",
+      message: "Review queued.",
       repositoryId: "repo",
       repositoryHost: "github.com",
       pullRequestNumber: 7,
@@ -3535,7 +3536,13 @@ test("dashboard classifies stored ingress payload conflicts locally without leak
       submitReview: () => {
         // Exercise the real storage exception rather than a message heuristic.
         repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload");
-        return { status: "accepted", repositoryId: "repo", repositoryHost: "github.com", pullRequestNumber: 7 };
+        return {
+          status: "accepted",
+          message: "Review queued.",
+          repositoryId: "repo",
+          repositoryHost: "github.com",
+          pullRequestNumber: 7,
+        };
       },
     });
     expect(() => repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload")).toThrow(

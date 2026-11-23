@@ -262,6 +262,11 @@ async function executeOperation(
       if (result.repositoryHost !== target.host)
         unavailable("Review admission returned a mismatched GitHub host identity");
       const outcome = result.status;
+      // A request that queued nothing for a known reason (closed or merged, an
+      // unresolved review POST of the head, or a pull request that could not
+      // be read consistently) is a CONFLICT that says which.
+      if (outcome !== "accepted" && outcome !== "live" && outcome !== "duplicate")
+        throw new ControlError("CONFLICT", `${result.message} (${outcome})`);
       // The repository may be unlisted (a one-off manual review); each returned
       // job is still checked against the requested pull request URL.
       const jobs = reviews
@@ -280,7 +285,12 @@ async function executeOperation(
             return false;
           }
         });
-      return { outcome, jobs };
+      return {
+        outcome,
+        ...(result.jobId === undefined ? {} : { jobId: result.jobId }),
+        message: result.message,
+        jobs,
+      };
     }
     case "review.list": {
       const allowed = ["repositoryId", "state", "limit", "offset"] as const;

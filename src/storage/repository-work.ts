@@ -975,6 +975,46 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
+   * The queued or running review of the pull request, if any: the review an
+   * operator's Retry or manual request is answered by. A stop closes queued
+   * rows of its head before any claim, so a queued row of the stopped head is
+   * not live. Any other queued review is live once it is claimable; one
+   * waiting out a deferral is not.
+   */
+  private liveReviewOfPullRequest(
+    repositoryId: string,
+    pullRequestNumber: number,
+    stop: ActiveOperatorStop | undefined,
+  ):
+    | {
+        readonly id: string;
+        readonly state: "QUEUED" | "RUNNING";
+        readonly head_sha: string;
+        readonly request_authority: "assignment" | "manual";
+      }
+    | undefined {
+    const live = this.database.sqlite
+      .query<
+        {
+          id: string;
+          state: "QUEUED" | "RUNNING";
+          head_sha: string;
+          request_authority: "assignment" | "manual";
+        },
+        [string, number, string, string]
+      >(
+        `SELECT id, state, head_sha, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?
+          AND (state = 'RUNNING'
+            OR (state = 'QUEUED' AND lower(head_sha) IS NOT lower(?)
+              AND (retry_not_before IS NULL OR retry_not_before <= ?)))
+         ORDER BY state = 'RUNNING' DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(repositoryId, pullRequestNumber, stop?.headSha ?? "", now());
+    return live === null || live === undefined ? undefined : live;
+  }
+
+  /**
    * The one definition of "the operator may retry this review now". A job id
    * names its pull request; the newest attempt of that pull request decides.
    * Retryable is every review that is neither live nor published: failed,
@@ -1018,19 +1058,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       (candidate) =>
         candidate.repositoryId === job.repository_id && candidate.pullRequestNumber === job.pull_request_number,
     );
-    // A stop closes queued rows of its head before any claim, so a queued row
-    // of the stopped head is not live. Any other queued review is live once
-    // it is claimable.
-    const live = this.database.sqlite
-      .query<{ id: string }, [string, number, string, string]>(
-        `SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ?
-          AND (state = 'RUNNING'
-            OR (state = 'QUEUED' AND lower(head_sha) IS NOT lower(?)
-              AND (retry_not_before IS NULL OR retry_not_before <= ?)))
-         LIMIT 1`,
-      )
-      .get(job.repository_id, job.pull_request_number, stop?.headSha ?? "", now());
-    if (live !== null && live !== undefined) return { outcome: "terminal" };
+    if (this.liveReviewOfPullRequest(job.repository_id, job.pull_request_number, stop) !== undefined)
+      return { outcome: "terminal" };
     // Published: the newest attempt completed, or the pull request's current
     // formal review answers it - the same exact-head evidence that keeps a
     // queued job from being claimed.
@@ -1229,37 +1258,41 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
-   * Whether a repeated manual request for the head reopens its newest attempt
-   * instead of being a duplicate: the attempt failed or was cancelled, under
-   * either authority, and no review POST of it landed or is unresolved. A
-   * POST proven ABSENT is a non-publication, not a fence.
+   * What an operator's manual request for the pull request at `headSha` does,
+   * decided inside the admission transaction. A queued or running review of
+   * the pull request answers it, except that a queued automatic review of
+   * the same head is taken over (as the same row, now under manual authority,
+   * so it no longer waits for required CI). Otherwise it starts a new review, whatever
+   * became of earlier ones (published, failed, cancelled), unless a review
+   * POST of that head is unresolved: only then could a second review be
+   * posted twice. Like Retry, an admitted request releases the pull request's
+   * operator stop; a caller whose admission then fails must roll back.
    */
-  manualReviewCanRetry(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
-    if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return false;
-    const job = this.database.sqlite
-      .query<
-        {
-          state: JobState;
-          completion_code: string | null;
-          publication_fenced: number;
-        },
-        [string, number, string]
-      >(
-        `SELECT state, completion_code,
-          EXISTS (SELECT 1 FROM action_reservations actions
-            WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch
-              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')) AS publication_fenced
-        FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
-        ORDER BY ${newestAttemptFirst("review_jobs")} LIMIT 1`,
-      )
-      .get(repositoryId, pullRequestNumber, headSha);
-    return (
-      job === null ||
-      job === undefined ||
-      ((job.state === "FAILED" || job.state === "CANCELLED") &&
-        job.publication_fenced === 0 &&
-        job.completion_code !== "controller_summary_rejected")
+  manualReviewRequestDisposition(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+  ):
+    | { readonly outcome: "live"; readonly jobId: string; readonly state: "QUEUED" | "RUNNING" }
+    | { readonly outcome: "publication_unresolved" }
+    | { readonly outcome: "admit" } {
+    const stop = this.activeOperatorStops().find(
+      (candidate) => candidate.repositoryId === repositoryId && candidate.pullRequestNumber === pullRequestNumber,
     );
+    const live = this.liveReviewOfPullRequest(repositoryId, pullRequestNumber, stop);
+    if (
+      live !== undefined &&
+      !(
+        live.state === "QUEUED" &&
+        live.request_authority !== "manual" &&
+        live.head_sha.toLowerCase() === headSha.toLowerCase()
+      )
+    )
+      return { outcome: "live", jobId: live.id, state: live.state };
+    if (this.manualAdmissionPublicationFenced(repositoryId, pullRequestNumber, headSha))
+      return { outcome: "publication_unresolved" };
+    if (stop !== undefined) this.appendOperatorStopRelease(stop, now());
+    return { outcome: "admit" };
   }
 
   /**

@@ -1914,10 +1914,10 @@ async function createProductionRoleRuntime(
         repo: repository.name,
         number: pullRequestNumber,
       });
-      if (initial.state !== "OPEN") return undefined;
+      if (initial.state !== "OPEN") return { closed: true } as const;
       const coherent = await observeCoherentPullRequest(gateway, repository, pullRequestNumber, initial.headRefOid);
       const pullRequest = coherent.pullRequest;
-      if (pullRequest.state !== "OPEN") return undefined;
+      if (pullRequest.state !== "OPEN") return { closed: true } as const;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pullRequest.authorLogin);
       options.repositories.insertOrGetReviewDescriptionSnapshot({
         repositoryId: repository.id,

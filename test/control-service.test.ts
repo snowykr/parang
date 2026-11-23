@@ -102,6 +102,7 @@ function fixture(
     setConcurrency: (value) => ({ target: value, active: 0 }),
     submitReview: async () => ({
       status: "accepted",
+      message: "Review queued.",
       repositoryId: repository.id,
       repositoryHost: "github.com",
       pullRequestNumber: 7,
@@ -182,6 +183,8 @@ test("status and manual review request return dashboard projections without clai
         submittedUrl = url;
         return {
           status: "accepted",
+          jobId: queued.id,
+          message: `Review queued (job ${queued.id}).`,
           repositoryId: repository.id,
           repositoryHost: "github.com",
           pullRequestNumber: 7,
@@ -193,22 +196,41 @@ test("status and manual review request return dashboard projections without clai
   expect(await service.execute("status", {})).toEqual(status([queued], [queuedCard()]));
   expect(await service.execute("review.request", { url: pullRequestUrl })).toEqual({
     outcome: "accepted",
+    jobId: queued.id,
+    message: `Review queued (job ${queued.id}).`,
     jobs: [{ ...queued, cancellation: { kind: "queued", queuedAt: queued.requestedAt, afterAttempt: 2 } }],
   });
   expect(submittedUrl).toBe(pullRequestUrl);
-  for (const outcome of ["duplicate", "stale"] as const) {
-    const alternate = fixture({
+  const answered = (status: "live" | "closed" | "publication_unresolved" | "stale", message: string) =>
+    fixture({
       controls: {
         submitReview: async () => ({
-          status: outcome,
+          status,
+          ...(status === "live" ? { jobId: "job-live", jobState: "RUNNING" as const } : {}),
+          message,
           repositoryId: repository.id,
           repositoryHost: "github.com",
           pullRequestNumber: 7,
         }),
       },
     }).service;
-    expect(await alternate.execute("review.request", { url: pullRequestUrl })).toEqual({ outcome, jobs: [] });
-  }
+  // A live review answers the request; it is not an error.
+  expect(
+    await answered("live", "A review of this pull request is already running (job job-live).").execute(
+      "review.request",
+      { url: pullRequestUrl },
+    ),
+  ).toEqual({
+    outcome: "live",
+    jobId: "job-live",
+    message: "A review of this pull request is already running (job job-live).",
+    jobs: [],
+  });
+  // A request that queued nothing for a known reason is a CONFLICT that names it.
+  for (const outcome of ["closed", "publication_unresolved", "stale"] as const)
+    await expect(
+      answered(outcome, `Nothing was queued because ${outcome}.`).execute("review.request", { url: pullRequestUrl }),
+    ).rejects.toMatchObject({ code: "CONFLICT", message: `Nothing was queued because ${outcome}. (${outcome})` });
   await expectControlError(
     "review.request",
     { url: "https://github.com/acme/widget/pull/7?token=secret" },
@@ -358,7 +380,10 @@ test("manual review response uses repository and pull-request identity, not raw 
     status: status([completed]),
     controls: {
       submitReview: async () => ({
-        status: "duplicate",
+        status: "live",
+        jobId: "job-done",
+        jobState: "RUNNING",
+        message: "A review of this pull request is already running (job job-done).",
         repositoryId: repository.id,
         repositoryHost: "github.com",
         pullRequestNumber: 7,
@@ -366,7 +391,9 @@ test("manual review response uses repository and pull-request identity, not raw 
     },
   });
   expect(await service.execute("review.request", { url: "https://GITHUB.com/ACME/WIDGET/pull/7/" })).toEqual({
-    outcome: "duplicate",
+    outcome: "live",
+    jobId: "job-done",
+    message: "A review of this pull request is already running (job job-done).",
     jobs: [{ ...completed, cancellation: null }],
   });
 });
@@ -384,7 +411,11 @@ test("manual review response excludes durable jobs whose output host differs fro
       get: () => undefined,
     },
   });
-  expect(await service.execute("review.request", { url: pullRequestUrl })).toEqual({ outcome: "accepted", jobs: [] });
+  expect(await service.execute("review.request", { url: pullRequestUrl })).toEqual({
+    outcome: "accepted",
+    message: "Review queued.",
+    jobs: [],
+  });
 });
 
 test("review list filters actual job states and show exposes cancellation identity only from a matching card", async () => {

@@ -150,7 +150,7 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
   }
 }, 30_000);
 
-test("real CLI reports stale for changed manual evidence without admitting another review", async () => {
+test("real CLI reports the live review for repeated and changed manual requests without admitting another", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   const repository = {
@@ -214,19 +214,20 @@ test("real CLI reports stale for changed manual evidence without admitting anoth
   };
   try {
     expect(await request(url)).toBe("accepted");
-    expect(await request(url)).toBe("duplicate");
+    // The queued review answers every further request, whatever changed.
+    expect(await request(url)).toBe("live");
     const snapshot = () => ({
       receipts: database.sqlite.query("SELECT * FROM review_ingress").all(),
       jobs: database.sqlite.query("SELECT * FROM review_jobs").all(),
       actions: database.sqlite.query("SELECT * FROM action_reservations").all(),
     });
     const before = snapshot();
-    expect(await request(`${url}/`)).toBe("stale");
+    expect(await request(`${url}/`)).toBe("live");
     baseSha = "e".repeat(40);
-    expect(await request(url)).toBe("stale");
+    expect(await request(url)).toBe("live");
     baseSha = "b".repeat(40);
     description = createDescriptionObservationV1({ title: "Changed", body: "Changed body" });
-    expect(await request(url)).toBe("stale");
+    expect(await request(url)).toBe("live");
     expect(snapshot()).toEqual(before);
   } finally {
     server.stop(true);

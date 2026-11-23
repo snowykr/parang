@@ -1627,31 +1627,26 @@ for (const settledState of ["CONFIRMED", "ABSENT"] as const) {
       expect(successor.jobId).toBe(owner.jobId);
       expect(successor.jobEpoch).not.toBe(owner.jobEpoch);
       repositories.failReviewJob(successor.jobId, successor.jobClaimToken, "successor failed before publication");
-      expect(repositories.manualReviewCanRetry(repository.id, 7, headSha)).toBeTrue();
-      const admitted = repositories.admitReviewIngress(
-        "manual",
-        "fresh-manual-retry",
-        "fresh-payload",
-        () =>
-          repositories.enqueueReviewForPassedHead(
-            repository.id,
-            7,
-            headSha,
-            {
-              baseSha,
-              reviewConfigId,
-              policyDigest,
-              requestEpoch: "2026-08-31T00:00:00.000Z",
-              ciFingerprint,
-              observedDescriptionDigest: description.observedDescriptionDigest,
-              projectionDigest: description.projection.projectionDigest,
-            },
-            undefined,
-            true,
-            0,
-            "manual",
-          ),
-        () => repositories.manualReviewCanRetry(repository.id, 7, headSha),
+      expect(repositories.manualReviewRequestDisposition(repository.id, 7, headSha)).toEqual({ outcome: "admit" });
+      const admitted = repositories.admitReviewIngress("manual", "fresh-manual-retry", "fresh-payload", () =>
+        repositories.enqueueReviewForPassedHead(
+          repository.id,
+          7,
+          headSha,
+          {
+            baseSha,
+            reviewConfigId,
+            policyDigest,
+            requestEpoch: "2026-08-31T00:00:00.000Z",
+            ciFingerprint,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+          },
+          undefined,
+          true,
+          0,
+          "manual",
+        ),
       );
       expect(admitted).toMatchObject({ id: owner.jobId, state: "QUEUED", requestAuthority: "manual" });
       expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
