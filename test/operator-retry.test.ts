@@ -159,7 +159,7 @@ test("failed or stale retry validation leaves the explicit stop intact", async (
   }
 });
 
-test("ordinary manual submission does not release an operator stop", async () => {
+test("requestReview without an operator release keeps an operator stop (dashboard and CLI requests release it before admission)", async () => {
   const f = await fixture();
   try {
     expect(await f.api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "stale" });
