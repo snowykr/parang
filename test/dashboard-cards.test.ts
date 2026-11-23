@@ -45,6 +45,10 @@ function fixture(requirePassedCi = true): { database: ParangDatabase; repositori
 function cards(repositories: Repositories): readonly DashboardCard[] {
   return repositories.dashboardStatus().cards ?? [];
 }
+/** The operator stop still recorded for the job, whatever a retry would do now. */
+function activeStopOf(repositories: Repositories, jobId: string): unknown {
+  return (repositories as unknown as { activeOperatorStopForJob(id: string): unknown }).activeOperatorStopForJob(jobId);
+}
 /** The operator stop that a retry of the job would release, if there is one. */
 function stopTokenOf(repositories: Repositories, jobId: string): string | undefined {
   const disposition = repositories.operatorRetryDisposition(jobId);
@@ -1502,7 +1506,7 @@ test("an operator stop holds the stopped head across CI, policy rows, and comple
       { lane: "Queued", headSha: newHead },
     ]);
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: admitted!.id, headSha: newHead });
-    expect(repositories.getOperatorStoppedReview(claimed.id)).toBeDefined();
+    expect(activeStopOf(repositories, claimed.id)).toBeDefined();
   } finally {
     database.close();
   }
@@ -1615,7 +1619,7 @@ test("a retry from another head's card of the pull request releases the stop and
           ),
       ),
     ).toBe("requeued");
-    expect(repositories.getOperatorStoppedReview(claimed.id)).toBeUndefined();
+    expect(activeStopOf(repositories, claimed.id)).toBeUndefined();
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: claimed.id, headSha: stoppedHead });
   } finally {
     database.close();
