@@ -8,11 +8,13 @@ import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import type { PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
 import type { CommandRequest } from "../src/github-user/types.js";
+import { StructuredLogger } from "../src/observability/logger.js";
 import { renderFormalReview } from "../src/review/renderer.js";
 import { BUN_UNTRUSTED_CWD_ARGS, REVIEW_PROCESS_START_DIRECTORY } from "../src/runtime/bun-untrusted-cwd.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "../src/runtime/gjc-review-policy.js";
 import {
   GJC_REVIEW_CRITIC,
+  GJC_REVIEW_FAILURE_TAIL_CHARS,
   GJC_REVIEW_PROMPT,
   GJC_REVIEW_PROMPT_DIGEST,
   GJC_REVIEW_PROTOCOL,
@@ -1038,15 +1040,98 @@ test("propagates unsuccessful GJC execution", async () => {
   });
 });
 
-test("SDK failure retains only stderr size and digest, never provider or tool prose", async () => {
+/** Runs a review whose process fails with the given output, returning the thrown error and journal entries. */
+async function failedSessionJournal(
+  cwd: string,
+  output: { readonly stdout: string; readonly stderr: string },
+): Promise<{ readonly error: Error; readonly entries: readonly Record<string, unknown>[] }> {
+  const lines: string[] = [];
+  const logger = new StructuredLogger({ write: (line) => lines.push(line) });
+  const error = await runGjcReviewSession({
+    ...sessionInput(cwd, async () => ({ exitCode: 1, ...output })),
+    logger,
+  }).catch((cause: unknown) => cause);
+  expect(error).toBeInstanceOf(Error);
+  return { error: error as Error, entries: lines.map((line) => JSON.parse(line) as Record<string, unknown>) };
+}
+
+test("SDK failure keeps a size-and-digest error and journals a bounded, redacted stderr tail", async () => {
   await withCheckout(async (cwd) => {
-    const error = await runGjcReviewSession(
-      sessionInput(cwd, async () => ({ exitCode: 1, stdout: "", stderr: "Bearer private-provider-token tool output" })),
-    ).catch((cause: unknown) => cause);
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toContain("stderrDigest");
-    expect((error as Error).message).not.toContain("private-provider-token");
-    expect((error as Error).message).not.toContain("tool output");
+    const awsKey = "AKIAQWERTYUIOPASDFGH";
+    const providerKey = `sk-ant-api03-${"Q".repeat(40)}`;
+    const stderr = [
+      "early tool prose ".repeat(400),
+      `\u001b[31mrequest headers: x-api-key=${providerKey} aws=${awsKey}\u001b[0m`,
+      "\tat ProviderClient.send (provider.ts:12:3)",
+      "Error: 401 authentication_error: invalid x-api-key",
+      "",
+    ].join("\n");
+    const { error, entries } = await failedSessionJournal(cwd, { stdout: "", stderr });
+
+    // The thrown message, and so the persisted job error, is unchanged in shape.
+    expect(error.message).toBe(
+      `GJC review session exited with code 1: ${JSON.stringify({ stderrBytes: Buffer.byteLength(stderr), stderrDigest: sha256Hex(stderr) })}`,
+    );
+    expect(error.message).not.toContain("authentication_error");
+
+    expect(entries).toHaveLength(1);
+    const entry = entries[0]!;
+    expect(entry.level).toBe("error");
+    expect(entry.message).toBe("GJC review session failed");
+    const fields = entry.fields as Record<string, unknown>;
+    expect(fields).toMatchObject({
+      exitCode: 1,
+      pullRequestUrl: "https://github.com/acme/widget/pull/7",
+      headSha: head,
+      stderrBytes: Buffer.byteLength(stderr),
+      stderrDigest: sha256Hex(stderr),
+      stream: "stderr",
+      outputTailTruncated: true,
+    });
+    const tail = fields.outputTail as string;
+    expect(tail.length).toBeLessThanOrEqual(GJC_REVIEW_FAILURE_TAIL_CHARS);
+    expect(tail.length).toBeGreaterThan(GJC_REVIEW_FAILURE_TAIL_CHARS - 100);
+    expect(tail).not.toMatch(/[\u0000-\u001F\u007F]/);
+    expect(tail.endsWith("Error: 401 authentication_error: invalid x-api-key")).toBeTrue();
+    expect(tail).toContain("at ProviderClient.send (provider.ts:12:3)");
+    // The renderer's redaction ran, not only the logger's generic value scrub.
+    expect(tail).toContain("[redacted provider key]");
+    expect(tail).toContain("[redacted AWS key]");
+    expect(tail).not.toContain("QQQQQQQQ");
+    expect(tail).not.toContain(awsKey);
+    expect(tail).not.toContain("[31m");
+  });
+});
+
+test("a failure tail is redacted before it is cut, so no key suffix survives the cut point", async () => {
+  await withCheckout(async (cwd) => {
+    const providerKey = `sk-proj-${"Z".repeat(30)}tailsuffix9`;
+    // Cut from the raw text, the last 4,000 characters would begin inside the key.
+    const stderr = `${providerKey} ${"y".repeat(GJC_REVIEW_FAILURE_TAIL_CHARS - 10)}`;
+    const { entries } = await failedSessionJournal(cwd, { stdout: "", stderr });
+    const tail = (entries[0]!.fields as Record<string, unknown>).outputTail as string;
+    expect(tail.length).toBe(GJC_REVIEW_FAILURE_TAIL_CHARS);
+    expect(tail).not.toContain("tailsuffix9");
+    expect(tail).not.toContain("ZZZZ");
+    expect(tail.startsWith("ider key] y")).toBeTrue();
+  });
+});
+
+test("a failure with empty stderr journals the stdout tail instead", async () => {
+  await withCheckout(async (cwd) => {
+    const { error, entries } = await failedSessionJournal(cwd, {
+      stdout: "bwrap: setting up uid map: Permission denied\n",
+      stderr: " \n",
+    });
+    expect(error.message).toMatch(
+      /^GJC review session exited with code 1: \{"stderrBytes":2,"stderrDigest":"[0-9a-f]{64}"\}$/,
+    );
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.fields).toMatchObject({
+      stream: "stdout",
+      outputTail: "bwrap: setting up uid map: Permission denied",
+      outputTailTruncated: false,
+    });
   });
 });
 

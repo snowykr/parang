@@ -6,6 +6,8 @@ import { parseFrontmatter } from "@gajae-code/utils/frontmatter";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { PullRequestReview } from "../github-user/gh-gateway.js";
 import { assertHeadSha, type CommandRunner } from "../github-user/types.js";
+import { StructuredLogger } from "../observability/logger.js";
+import { redactCredentialMaterial } from "../review/renderer.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
@@ -58,6 +60,8 @@ export interface GjcReviewSessionInput {
     ) => void;
   };
   readonly signal?: AbortSignal;
+  /** Receives the redacted output tail of a failed review process; defaults to the worker journal. */
+  readonly logger?: StructuredLogger;
 }
 export interface GjcReviewSessionResult {
   readonly stdout: string;
@@ -77,6 +81,26 @@ export function gjcReviewPolicyBinding() {
 export function gjcReviewPolicyDigest(): string {
   return sha256Hex(canonicalizeJson(gjcReviewPolicyBinding()));
 }
+/** Longest output tail, in UTF-16 code units, that a failed review writes to the worker journal. */
+export const GJC_REVIEW_FAILURE_TAIL_CHARS = 4_000;
+
+/**
+ * The last part of a failed review's output, for the operator's journal only:
+ * credential material is redacted over the whole output before the tail is cut,
+ * so a key straddling the cut point cannot survive as an unrecognizable suffix.
+ * ANSI sequences are dropped and every other control character, line breaks
+ * included, becomes a space, as the previous release's thrown message did.
+ */
+export function gjcReviewFailureTail(output: string): { readonly text: string; readonly truncated: boolean } {
+  const cleaned = redactCredentialMaterial(output)
+    .replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ")
+    .trim();
+  if (cleaned.length <= GJC_REVIEW_FAILURE_TAIL_CHARS) return { text: cleaned, truncated: false };
+  // Never start the tail with the second half of a surrogate pair.
+  return { text: cleaned.slice(-GJC_REVIEW_FAILURE_TAIL_CHARS).replace(/^[\uDC00-\uDFFF]/, ""), truncated: true };
+}
+
 function processEnvironment(source: Readonly<Record<string, string | undefined>>): Record<string, string | undefined> {
   return Object.fromEntries(
     ["PATH", "HOME", "LANG", "LC_ALL", "GJC_OPENAI_CODE_WEB_SEARCH_MODEL"]
@@ -183,8 +207,25 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (result.exitCode !== 0) {
+      const stderrBytes = Buffer.byteLength(result.stderr);
+      const stderrDigest = sha256Hex(result.stderr);
+      // The thrown message, and so the persisted job error, keeps only size and
+      // digest. The operator's journal gets the redacted tail, keyed by the same
+      // digest, so a credential, sandbox or configuration failure is diagnosable.
+      const stream = result.stderr.trim().length > 0 || result.stdout.trim().length === 0 ? "stderr" : "stdout";
+      const tail = gjcReviewFailureTail(stream === "stderr" ? result.stderr : result.stdout);
+      (input.logger ?? new StructuredLogger()).error("GJC review session failed", {
+        exitCode: result.exitCode,
+        pullRequestUrl: input.pullRequestUrl,
+        headSha: input.headSha,
+        stderrBytes,
+        stderrDigest,
+        stream,
+        outputTail: tail.text,
+        outputTailTruncated: tail.truncated,
+      });
       throw new Error(
-        `GJC review session exited with code ${result.exitCode}: ${JSON.stringify({ stderrBytes: Buffer.byteLength(result.stderr), stderrDigest: sha256Hex(result.stderr) })}`,
+        `GJC review session exited with code ${result.exitCode}: ${JSON.stringify({ stderrBytes, stderrDigest })}`,
       );
     }
     handoff?.assertRetained();
