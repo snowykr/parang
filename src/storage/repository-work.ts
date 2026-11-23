@@ -483,7 +483,6 @@ function terminalError(error: string): string {
 }
 function completionCodeForReason(reason: string): string {
   if (/review request|request .*active|request .*removed/i.test(reason)) return "request_not_active";
-  if (/ci .*running|checks? .*running/i.test(reason)) return "ci_running";
   if (/dashboard|chat/i.test(reason)) return reason;
   if (/operator|shutdown|stop/i.test(reason)) return "operator_stopped";
   return terminalError(reason);
@@ -582,7 +581,6 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["request_not_active", "Review request is no longer active."],
   ["review_request_removed", "Pull request closed, merged, or no longer requests this review."],
   ["pull_request_closed", "Pull request was closed or merged."],
-  ["ci_running", "Review deferred while CI is running."],
   ["ci_not_authorized", "CI no longer authorizes this review."],
   ["self_review_unpublishable", "Self-review comments are disabled for this repository."],
   ["owner_confirmation_required", "Review requires owner confirmation."],
@@ -3418,8 +3416,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     ): DashboardCard => {
       const gate: DashboardQueuedCard["gate"] =
         job.request_authority !== "manual" &&
-        ((ci !== undefined && sameHead(ci.head_sha, job.head_sha) && (ci.running === 1 || ci.status === "PENDING")) ||
-          job.completion_code === "ci_running")
+        ci !== undefined &&
+        sameHead(ci.head_sha, job.head_sha) &&
+        (ci.running === 1 || ci.status === "PENDING")
           ? {
               kind: "CI_RUNNING",
               tag: "CI RUNNING",
@@ -3597,27 +3596,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         };
       if (publication.state === "DEFERRED") {
         const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
-        const waitingForCi = job?.completion_code === "ci_running";
-        if (waitingForCi) {
-          const ciObservation = currentCiObservationForJob(job, ci);
-          const gate: DashboardQueuedCard["gate"] = {
-            kind: "CI_RUNNING",
-            tag: "CI RUNNING",
-            copy: "Waiting for CI checks to finish.",
-            ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }),
-          };
-          return {
-            kind: "QUEUED",
-            lane: "Queued",
-            gate,
-            ...(ciObservation === undefined ? {} : { ciObservation }),
-            tag: gate.tag,
-            copy: gate.copy,
-            ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }),
-            ...identity,
-            ...ciChangedAt(ciObservation),
-          };
-        }
         return {
           kind: "PUBLICATION_RETRYING",
           lane: "In progress",
@@ -5452,12 +5430,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(repositoryId, pullRequestNumber, headSha);
       // CANCELLED is the closed or draft pull request, which stops its reviews.
-      if (status === "CANCELLED" && !activeRequest) {
+      if (
+        status === "CANCELLED" &&
+        (!activeRequest || !ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority))
+      ) {
         this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
-        return null;
-      }
-      if (status === "CANCELLED" && !ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority)) {
-        this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "ci_not_authorized");
         return null;
       }
       // Running, pending or failed CI cancels nothing. A queued review waits for
@@ -6107,7 +6084,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (existing.state === "QUEUED") {
           this.database.sqlite
             .query(
-              "UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = NULL, error = CASE WHEN completion_code = 'ci_running' THEN NULL ELSE error END, completion_code = CASE WHEN completion_code = 'ci_running' THEN NULL ELSE completion_code END WHERE id = ? AND state = 'QUEUED'",
+              "UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = NULL WHERE id = ? AND state = 'QUEUED'",
             )
             .run(snapshotId ?? current.id, fingerprint, existing.id);
         }
@@ -6395,10 +6372,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND NOT (unresolved.owner_job_id IS review_jobs.id
               AND unresolved.owner_job_epoch IS review_jobs.evidence_epoch)
         )
-        AND (review_jobs.completion_code IS NULL
-          OR review_jobs.completion_code <> 'ci_running'
-          OR (latest_ci.rowid > COALESCE(
-            (SELECT prior.rowid FROM ci_snapshots AS prior WHERE prior.id = review_jobs.ci_snapshot_id), -1)))
         AND (review_jobs.request_authority = 'manual' OR (
           NOT EXISTS (
             SELECT 1 FROM review_requests AS active_request
