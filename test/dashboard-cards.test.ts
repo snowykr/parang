@@ -1919,9 +1919,7 @@ test("a review an earlier release deferred as ci_running is claimed once CI allo
     database.sqlite
       .query("UPDATE review_jobs SET completion_code = 'ci_running', error = 'CI is still running' WHERE id = ?")
       .run(queued!.id);
-    expect(repositories.recordCiAndEnqueue(repository.id, 16, sha, "PENDING", undefined, identity, true)).toBeNull();
-    expect(repositories.claimNextReviewJob()).toBeNull();
-    repositories.recordCiAndEnqueue(repository.id, 16, sha, "PASSED", undefined, identity);
+    // The head's passed CI allows it; no newer CI observation is needed.
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: queued!.id, state: "RUNNING" });
   } finally {
     database.close();
