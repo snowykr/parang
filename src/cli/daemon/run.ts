@@ -1,7 +1,7 @@
 import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { createControlService } from "../../control/service.js";
-import { isGhNotFound } from "../../github-user/gh-gateway-repository.js";
+import { GhApiError, isGhNotFound } from "../../github-user/gh-gateway-repository.js";
 import { classifyGhError, type RateLimitGate, rateLimitDeadline } from "../../github-user/rate-limit.js";
 import { createControlHandler, validateControlToken } from "../../http/control.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
@@ -344,7 +344,13 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
           pullRequestNumber: intent.pullRequestNumber,
         };
       } catch (error) {
-        if (isGhNotFound(error)) throw new GitHubPullRequestNotAccessibleError();
+        // `gh pr view` reports a missing pull request or repository as a GraphQL
+        // resolution error rather than a 404.
+        if (
+          isGhNotFound(error) ||
+          (error instanceof GhApiError && /Could not resolve to a (PullRequest|Repository)\b/.test(error.stderr))
+        )
+          throw new GitHubPullRequestNotAccessibleError();
         throw error;
       }
     },

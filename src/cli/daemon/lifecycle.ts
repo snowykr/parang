@@ -662,14 +662,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   };
   // Switching automatic reviews off or removing a repository leaves admitted work
   // alone: CI of a head with a queued or running review is still refreshed and
-  // recorded, so the claim decides on it as for a repository that is on.
+  // recorded, so the claim decides on it as for a repository that is on. The
+  // pending list already holds only such heads for those repositories.
   // Admission itself still requires the repository to be listed and on.
-  const pendingCiRepository = (pending: PendingCiObservation) =>
-    repositories.getEnabledRepository(pending.repositoryId) ??
-    (repositories.getActiveReviewJobForHead(pending.repositoryId, pending.pullRequestNumber, pending.headSha) ===
-    undefined
-      ? undefined
-      : repositories.getRepository(pending.repositoryId));
+  const pendingCiRepository = (pending: PendingCiObservation) => repositories.getRepository(pending.repositoryId);
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
     refreshingCi = true;

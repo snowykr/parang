@@ -5300,13 +5300,6 @@ test("dashboard review executions preserve safe failure and cancellation diagnos
         summary: "Pull request head changed after admission.",
         cancelled: true,
       },
-      {
-        error: secret,
-        code: "ci_running",
-        expected: "ci_running",
-        summary: "Review deferred while CI is running.",
-        cancelled: true,
-      },
       { error: secret, code: secret, expected: undefined, summary: "Review execution failed." },
       { error: secret, code: secret, expected: undefined, summary: "Review execution was cancelled.", cancelled: true },
       {
@@ -5651,7 +5644,11 @@ test("dashboard queued cancellation requires a complete current queue target and
     expect(cancelled.jobs).toMatchObject([{ id: job.id, state: "CANCELLED", claim_token: null }]);
     expect(cancelled.runs).toEqual(before.runs);
     expect(cancelled.audit).toHaveLength(before.audit.length + 1);
-    expect(repositories.getOperatorStoppedReview(job.id)).toMatchObject({ jobId: job.id });
+    expect(repositories.operatorRetryDisposition(job.id)).toMatchObject({
+      outcome: "retryable",
+      jobId: job.id,
+      stopToken: expect.any(String),
+    });
     expect(
       repositories.dashboardStatus().cards.find((candidate) => candidate.jobId === job.id)?.cancellation,
     ).toBeUndefined();
