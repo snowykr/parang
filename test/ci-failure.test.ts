@@ -1060,7 +1060,8 @@ test("FAILED and a later PASSED leave a claimed same-head review running without
   }
 });
 
-test("an operator stop blocks CI rediscovery for every later head until explicit retry", () => {
+// Was: the stop blocked every later head. Now it holds the stopped head only; a later head is admitted.
+test("an operator stop blocks CI rediscovery of the stopped head; a later head is admitted", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1083,6 +1084,9 @@ test("an operator stop blocks CI rediscovery for every later head until explicit
     const claimed = repositories.claimNextReviewJob();
     if (!claimed) throw new Error("expected a claimed review");
     repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard");
+    // CI rediscovery of the stopped head admits nothing.
+    expect(processCiObservation(repositories, original).job).toBeNull();
+    expect(repositories.claimNextReviewJob()).toBeNull();
 
     const newerHead = "c".repeat(40);
     const newer = sealedCiObservation(repositories, "PASSED", { headSha: newerHead });
@@ -1093,9 +1097,10 @@ test("an operator stop blocks CI rediscovery for every later head until explicit
       source: "poll",
       requestedAt: "2026-08-21T00:00:00Z",
     });
-    expect(processCiObservation(repositories, newer).job).toBeNull();
+    const admitted = processCiObservation(repositories, newer).job;
+    expect(admitted).toMatchObject({ headSha: newerHead, state: "QUEUED" });
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: admitted!.id, headSha: newerHead });
     expect(repositories.claimNextReviewJob()).toBeNull();
-    expect(repositories.listPendingCiObservations()).toHaveLength(0);
   } finally {
     database.close();
   }

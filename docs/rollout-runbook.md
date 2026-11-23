@@ -46,7 +46,7 @@ Stopping only the worker leaves the web UI and GitHub monitoring running. New
 requests remain queued, so independent manual review outside Parang is possible
 while the worker is down; the control plane still observes formal review results.
 Starting the worker claims eligible queued work again. Stopping the worker aborts
-its current GJC processes and does not create PR-wide operator-stop records or
+its current GJC processes and does not create operator-stop records or
 automatically retry failed executions. Existing explicit Stop/Retry state is
 preserved. Restarting the control plane must not revoke healthy worker leases.
 Durable dashboard cancellations reach worker children on the next claim heartbeat
@@ -690,7 +690,9 @@ polling, completed-review discovery, latest-head admission, webhooks, chat) read
 them; claim, worker, publication preflight and fence, retry and reconciliation do
 not. `repo update <id> --enabled false` and `repo remove` therefore stop only
 future automatic admission: queued and running reviews continue (use the review's
-Stop), manual reviews still work, and neither changes the review identity. `repo
+Stop), manual reviews still work, and neither changes the review identity. A
+closed pull request still ends its queued and running reviews as
+`request_not_active`, as it does for a repository that is on. `repo
 remove` keeps history and requests known webhook cleanup; webhook intent can
 remain pending until the normal reconciliation loop succeeds. `repo add` (or the
 dashboard add form) lists a removed repository again with the same id, settings,
@@ -732,16 +734,21 @@ The saved target, including **0**, survives process restarts. A config-only zero
 gates the worker but does not create a dashboard settings row; changing the file
 does not live-reload concurrency or override a saved positive dashboard target.
 
-An explicit dashboard/chat stop keeps the PR in **Inactive** until the operator
-uses **Retry** or **Hide stopped card**. Hiding only removes the card from the
-dashboard; it preserves the stop, request history, and published reviews. The
+An explicit dashboard/chat stop applies to the head that was stopped: that head
+stays in **Inactive** and is not run again until the operator uses **Retry**;
+**Hide stopped card** only removes the card. A new head of the same pull request
+(a new commit or a force-push) is reviewed by the usual automatic path, and the
+card then follows that head; a later Stop or Retry on the pull request
+supersedes the earlier stop. Hiding only removes the card from the dashboard; it
+preserves the stop, request history, and published reviews. The
 dismissal survives restarts and applies to that stop, not a later stop after an
 explicit retry. `POST /dashboard/api/dismiss-stopped` requires the displayed
 card's `jobId` and `stopToken`; a stale stop identity is rejected with HTTP 409.
 A hidden job can still be explicitly retried through
-`POST /dashboard/api/retry` with its `jobId`. Polling, CI changes, new commits, policy
-refreshes, and daemon restarts do not clear the stop. Prior completed-review
-evidence is retained but does not hide the stopped card. Retry observes the
+`POST /dashboard/api/retry` with its `jobId`. Polling, CI changes, policy
+refreshes, and daemon restarts do not clear the stop or run the stopped head.
+Prior completed-review evidence for the stopped head is retained but does not
+hide the stopped card. Retry observes the
 current GitHub head, description and repository policy, then atomically releases
 that stop and queues a new manual attempt. Failed validation leaves the stop
 intact; repeated clicks cannot admit duplicate attempts.
@@ -750,28 +757,32 @@ intact; repeated clicks cannot admit duplicate attempts.
 neither live nor published offers it: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
 cancelled one (`claim_cancelled`, `request_not_active`,
-`controller_policy_changed`), and a queued one still waiting out a deferral. The button and
-`parang review retry <job-id>` do the same thing: observe the pull request on
-GitHub and queue a fresh manual-authority attempt at its current head, which the
-worker claims at once. Required CI is recorded but not waited for, because the
-attempt is the operator's own request. A retry is refused, queuing nothing,
-when the review is queued or running (`terminal`), when it was already published
-for that head and request (`blocked_publication_committed`), while a review POST
-for the pull request is unresolved (`blocked_publication_unresolved`), or when
-the pull request is closed or merged (`blocked_closed`); the dashboard answers
-409 with that code and the CLI exits 4 (`CONFLICT`) with the reason. The same
-409 / `CONFLICT` with `blocked_stale` means the pull request's current state did
-not admit an attempt, for example because a stop was recorded or released while
-the retry was in flight. Whether the repository is listed or has automatic reviews
-on does not matter to a retry. When GitHub cannot be
-read the dashboard answers 502 `retry_validation_failed` and the CLI fails;
-nothing is queued and a stop stays in place. An unknown job is 404 /
-`NOT_FOUND`. A retried run that fails again stays failed with the
-Retry button; nothing runs it again until the operator retries it or the
-reviewer is requested anew. Apart from this explicit operator action, failed
-model executions are not retried automatically, with one bound exception: a
-review that exceeds its deadline is deferred and run again until its evidence
-has had three attempts, and then fails visibly.
+`controller_policy_changed`), and a queued one still waiting out a deferral. The button and `parang review retry
+<job-id>` do the same thing: observe the pull request on GitHub and queue a
+fresh manual-authority attempt at its current head, which the worker claims at
+once. Required CI is recorded but not waited for, because the attempt is the
+operator's own request. A retry is refused, queuing nothing, when the review is
+queued or running (`terminal`), when it was already published for that head and
+request (`blocked_publication_committed`), while a review POST for the head it
+would review is unresolved (`blocked_publication_unresolved`), or when the pull
+request is closed or merged (`blocked_closed`); the dashboard answers 409 with
+that code and the CLI exits 4 (`CONFLICT`) with the reason. The same 409 /
+`CONFLICT` with `blocked_stale` means the pull request's current state did not
+admit an attempt, for example because a stop was recorded or released while the
+retry was in flight. A manual review request (dashboard **Queue review**,
+`parang review request`, or a retry) is refused only while a review POST of the
+same head is unresolved (`POST_FENCED`, `AMBIGUOUS` or `RECONCILING`), since
+only then could a second review be posted; an unresolved POST on an older head
+of the pull request does not refuse a manual review of the current head. Whether
+the repository is listed or has automatic reviews on does not matter to a retry.
+When GitHub cannot be read the dashboard answers 502 `retry_validation_failed`
+and the CLI fails; nothing is queued and a stop stays in place. An unknown job
+is 404 / `NOT_FOUND`. A retried run that fails again stays failed with the Retry
+button; nothing runs it again until the operator retries it or the reviewer is
+requested anew. Apart from this explicit operator action, failed model
+executions are not retried automatically, with one bound exception: a review
+that exceeds its deadline is deferred and run again until its evidence has had
+three attempts, and then fails visibly.
 
 ## Upgrading a schema-82 deployment
 

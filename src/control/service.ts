@@ -107,7 +107,7 @@ function retryRefusal(jobId: string, outcome: Exclude<RetryReviewOutcome, "reque
     case "blocked_publication_committed":
       return `The review of job ${jobId} is already published for its head and request (blocked_publication_committed)`;
     case "blocked_publication_unresolved":
-      return `A review POST for the pull request of job ${jobId} is unresolved; retry after it is reconciled (blocked_publication_unresolved)`;
+      return `A review POST for the head job ${jobId} would review is unresolved; retry after it is reconciled (blocked_publication_unresolved)`;
     case "blocked_closed":
       return `The pull request of review job ${jobId} is closed or merged (blocked_closed)`;
     default:

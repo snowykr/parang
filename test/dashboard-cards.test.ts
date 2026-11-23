@@ -45,6 +45,10 @@ function fixture(requirePassedCi = true): { database: ParangDatabase; repositori
 function cards(repositories: Repositories): readonly DashboardCard[] {
   return repositories.dashboardStatus().cards ?? [];
 }
+/** The operator stop still recorded for the job, whatever a retry would do now. */
+function activeStopOf(repositories: Repositories, jobId: string): unknown {
+  return (repositories as unknown as { activeOperatorStopForJob(id: string): unknown }).activeOperatorStopForJob(jobId);
+}
 /** The operator stop that a retry of the job would release, if there is one. */
 function stopTokenOf(repositories: Repositories, jobId: string): string | undefined {
   const disposition = repositories.operatorRetryDisposition(jobId);
@@ -1447,7 +1451,8 @@ test("terminal cancellation resumes inactive projection after a live claim settl
   }
 });
 
-test("an operator stop remains PR-scoped across new-head CI, policy rows, and completion evidence", () => {
+// Was: the stop held every head of the PR. Now it holds the stopped head; a new head is admitted as usual.
+test("an operator stop holds the stopped head across CI, policy rows, and completion evidence; a new head is admitted", () => {
   const { database, repositories } = fixture(false);
   try {
     const stoppedHead = head("a");
@@ -1457,33 +1462,26 @@ test("an operator stop remains PR-scoped across new-head CI, policy rows, and co
     if (!queued || !claimed?.claimToken) throw new Error("expected a claimed review");
     expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
 
-    repositories.upsertReviewRequest({
-      repositoryId: repository.id,
-      pullRequestNumber: 101,
-      headSha: newHead,
-      source: "poll",
-    });
-    repositories.recordCiSnapshot(repository.id, 101, newHead, "PASSED");
-    expect(repositories.recordCiAndEnqueue(repository.id, 101, newHead, "PASSED", undefined, identity)).toBeNull();
-
-    // A policy reseed can leave a replacement row in older databases; claim
-    // admission must close it rather than letting it bypass the PR stop.
+    // CI rediscovery of the stopped head admits nothing.
+    expect(repositories.recordCiAndEnqueue(repository.id, 101, stoppedHead, "PASSED", undefined, identity)).toBeNull();
+    // A policy reseed can leave a replacement row for the stopped head in older
+    // databases; claim admission closes it rather than letting it bypass the stop.
     database.sqlite
       .query(
         "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?)",
       )
-      .run("policy-reseed-101", repository.id, 101, newHead, baseSha, "d".repeat(64), new Date().toISOString());
+      .run("policy-reseed-101", repository.id, 101, stoppedHead, baseSha, "d".repeat(64), new Date().toISOString());
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(
       database.sqlite
         .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?")
         .get("policy-reseed-101"),
     ).toEqual({ state: "CANCELLED" });
-
+    // Completion evidence of the stopped head does not settle it either.
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 101,
-      headSha: newHead,
+      headSha: stoppedHead,
       status: "RESOLVED",
       reviewState: "APPROVED",
       submittedAt: "2026-09-04T00:00:00.000Z",
@@ -1494,6 +1492,21 @@ test("an operator stop remains PR-scoped across new-head CI, policy rows, and co
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id),
     ).toEqual({ state: "CANCELLED" });
+
+    // A push with the review request open: the new head is admitted and claimed, and its card replaces the stop.
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 101,
+      headSha: newHead,
+      source: "poll",
+    });
+    const admitted = repositories.recordCiAndEnqueue(repository.id, 101, newHead, "PASSED", undefined, identity);
+    expect(admitted).toMatchObject({ headSha: newHead, state: "QUEUED" });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 101)).toMatchObject([
+      { lane: "Queued", headSha: newHead },
+    ]);
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: admitted!.id, headSha: newHead });
+    expect(activeStopOf(repositories, claimed.id)).toBeDefined();
   } finally {
     database.close();
   }
@@ -1551,7 +1564,7 @@ test("failed explicit stop admission rolls back release and nested evidence writ
       )
       .get(repository.id, 103)?.count;
     expect(
-      repositories.retryOperatorReview(claimed.id, stopped, () => {
+      repositories.retryOperatorReview(claimed.id, stopped, sha, () => {
         repositories.recordCiSnapshot(repository.id, 103, sha, "PASSED");
         return null;
       }),
@@ -1565,6 +1578,49 @@ test("failed explicit stop admission rolls back release and nested evidence writ
         .get(repository.id, 103)?.count,
     ).toBe(snapshotsBefore);
     expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("a retry from another head's card of the pull request releases the stop and admits the current head", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const stoppedHead = head("7");
+    const queued = repositories.recordCiAndEnqueue(repository.id, 105, stoppedHead, "PASSED", undefined, identity);
+    const claimed = repositories.claimNextReviewJob();
+    if (!queued || !claimed?.claimToken) throw new Error("expected a claimed review");
+    expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+    // A newer failed review of another head of the same pull request; GitHub's head is the stopped one again.
+    database.sqlite
+      .query(
+        "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?)",
+      )
+      .run("other-head-105", repository.id, 105, head("8"), baseSha, reviewConfigId, new Date().toISOString());
+    repositories.recordCiSnapshot(repository.id, 105, stoppedHead, "PASSED");
+    const disposition = repositories.operatorRetryDisposition("other-head-105");
+    expect(disposition).toMatchObject({ outcome: "retryable" });
+    expect(
+      repositories.retryOperatorReview(
+        "other-head-105",
+        disposition.outcome === "retryable" ? disposition.stopToken : undefined,
+        stoppedHead,
+        () =>
+          repositories.enqueueReviewForPassedHead(
+            repository.id,
+            105,
+            stoppedHead,
+            // A manual request carries its own fresh request epoch.
+            { ...identity, requestEpoch: new Date(Date.now() + 1_000).toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          ),
+      ),
+    ).toBe("requeued");
+    expect(activeStopOf(repositories, claimed.id)).toBeUndefined();
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: claimed.id, headSha: stoppedHead });
   } finally {
     database.close();
   }
@@ -1594,7 +1650,7 @@ test("retry acknowledges every older same-PR stop without consuming a later stop
     if (!latest) throw new Error("expected the latest same-PR stop");
 
     expect(
-      repositories.retryOperatorReview(secondId, latest, () =>
+      repositories.retryOperatorReview(secondId, latest, secondHead, () =>
         repositories.enqueueReviewForPassedHead(repository.id, 104, secondHead, identity, undefined, true, 0, "manual"),
       ),
     ).toBe("requeued");

@@ -84,6 +84,7 @@ interface Live {
   authorLogin: string;
   reviews: PullRequestReview[];
   checks: typeof PASSED;
+  state?: "OPEN" | "CLOSED";
 }
 interface Post {
   slug: string;
@@ -143,7 +144,7 @@ async function makeWorld() {
       body: "Review body",
       authorLogin: state.authorLogin,
       requestedReviewers: state.requested ? ["reviewer"] : [],
-      state: "OPEN" as const,
+      state: state.state ?? ("OPEN" as const),
       isDraft: false,
       mergeable: "MERGEABLE" as const,
     };
@@ -780,3 +781,66 @@ test("switched off while running: CI turning red does not stop the review; it pu
     w.database.close();
   }
 });
+
+// The pending-CI poll still refreshes a head with a queued review of a repository that is switched off or removed;
+// a closed pull request is a CANCELLED observation and ends that review as for a repository that is on.
+for (const off of ["switched off", "removed"] as const)
+  test(`${off}: a queued review of a pull request that is closed is cancelled and nothing is posted`, async () => {
+    const w = await makeWorld();
+    try {
+      expect(listed.requirePassedCi).toBe(true);
+      const jobId = await w.automatic(7, "1".repeat(40));
+      const response =
+        off === "switched off"
+          ? await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } })
+          : await w.http(`/dashboard/api/repositories/${listed.id}`, { method: "DELETE" });
+      expect(response.status).toBe(200);
+      // Another requested pull request of the same repository, not admitted.
+      w.pull("acme/widget", 9, "9".repeat(40), true);
+      w.repositories.upsertReviewRequest({
+        repositoryId: listed.id,
+        pullRequestNumber: 9,
+        headSha: "9".repeat(40),
+        source: "poll",
+        requestedAt: EPOCH,
+      });
+
+      w.pulls.get("acme/widget#7")!.state = "CLOSED";
+      await w.controlPass();
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "CANCELLED", completion_code: "request_not_active" }]);
+      expect(await w.work()).toBe(false);
+      await w.controlPass();
+      expect(await w.work()).toBe(false);
+      expect(w.jobs()).toHaveLength(1);
+      expect(w.posts).toEqual([]);
+    } finally {
+      w.database.close();
+    }
+  });
+
+for (const off of ["switched off", "removed"] as const)
+  test(`${off} while running: a review of a pull request that is closed is ended and nothing is posted`, async () => {
+    const w = await makeWorld();
+    try {
+      const jobId = await w.automatic(7, "1".repeat(40));
+      w.session.hook = async () => {
+        expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
+        const response =
+          off === "switched off"
+            ? await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } })
+            : await w.http(`/dashboard/api/repositories/${listed.id}`, { method: "DELETE" });
+        expect(response.status).toBe(200);
+        w.pulls.get("acme/widget#7")!.state = "CLOSED";
+        await w.controlPass();
+      };
+      expect(await w.work()).toBe(true);
+      expect(w.jobs()).toMatchObject([{ id: jobId, state: "CANCELLED", completion_code: "request_not_active" }]);
+      expect(w.posts).toEqual([]);
+      await w.controlPass();
+      expect(await w.work()).toBe(false);
+      expect(w.jobs()).toHaveLength(1);
+      expect(w.posts).toEqual([]);
+    } finally {
+      w.database.close();
+    }
+  });
