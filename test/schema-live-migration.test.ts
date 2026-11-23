@@ -9,7 +9,7 @@ import { canonicalizeJson } from "../src/contracts/canonical.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
-  type AcceptedReviewTreePublicationAuthorityV1,
+  PublicationIdentityConflictError,
   type PublicationIntentV2Identity,
   publicationActionKeyV2,
   publicationBodyDigestV2,
@@ -761,7 +761,9 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         publisherHost: "github.com",
         publisherAttestationReceiptId: "v2-mixed-case-publisher",
       });
-      const reusableIdentity: PublicationIntentV2Identity = {
+      // A migrated tree-sourced intent is never reused: the native path refuses
+      // its identity, and the intent cannot be reserved.
+      const treeSourcedIdentity: PublicationIntentV2Identity = {
         channel: "review",
         repositoryId,
         pullRequestNumber: 8,
@@ -776,87 +778,43 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         projectionDigest: "8".repeat(64),
         descriptionSnapshotKey: `${repositoryId}:8:${headSha}:${baseSha}:${"7".repeat(64)}`,
       };
-      const reusableMarker = publicationMarkerV2(reusableIdentity);
-      const reused = repositories.materializePublicationIntentV2({
-        ...reusableIdentity,
-        body: `new attempt body\n${reusableMarker}`,
-        publisherUserId: "12345",
-        publisherLogin: "Fresh_Owner[bot]",
-        publisherHost: "github.com",
-        sourceTreeId: "v92-independent-tree",
-        sourceSnapshotDigest: "2".repeat(64),
-        acceptedSynthesisDigest: "3".repeat(64),
-        sourceAuthority: {
-          schemaVersion: 1,
-          treeId: "v92-independent-tree",
-          engineBindingDigest: "4".repeat(64),
-          rawEvidenceDigest: "9".repeat(64),
-          receiptLedgerDigest: "a".repeat(64),
-          validatedFindingsDigest: "b".repeat(64),
-          acceptedAdjudicationDigest: "c".repeat(64),
-          finalEvidenceDigest: "d".repeat(64),
-          acceptedSynthesisDigest: "3".repeat(64),
-          verdict: "APPROVED",
-          finalFindings: [],
-          limitations: [],
-          coverage: { A1: "covered", A2: "covered", A3: "covered", A4: "covered", A5: "covered" },
-        } satisfies AcceptedReviewTreePublicationAuthorityV1,
-      });
-      expect(reused).toMatchObject({
-        intentId: "independent-intent",
-        actionId: "independent-action",
-        body: `legacy independent synthesis\n${reusableMarker}`,
-      });
-      expect(
+      const treeSourcedBody = `new attempt body\n${publicationMarkerV2(treeSourcedIdentity)}`;
+      const treeSourcedRow = () =>
         migrated.sqlite
-          .query(
-            "SELECT publisher_user_id, publisher_login, publisher_host FROM review_publication_intents WHERE id = 'independent-intent'",
-          )
-          .get(),
-      ).toEqual({ publisher_user_id: "12345", publisher_login: null, publisher_host: null });
-      expect(
-        migrated.sqlite
-          .query(
-            "SELECT publisher_login, publisher_host, reason, evidence FROM publication_pre_post_publishers_v1 WHERE intent_id = 'independent-intent'",
-          )
-          .get(),
-      ).toEqual({
-        publisher_login: "fresh_owner[bot]",
-        publisher_host: "github.com",
-        reason: "runtime_pre_post_binding",
-        evidence: "authenticated_publisher_exact_unfenced_intent",
-      });
-      const independentReservation = repositories.reservePublicationIntentV2(reused.intentId, reused.actionId, {
-        jobId: "v92-independent-owner",
-        jobEpoch: reusableIdentity.evidenceEpoch,
-        jobClaimToken: "v92-independent-claim",
-      });
-      if (!independentReservation) throw new Error("expected migrated independent retry reservation");
-      expect(
-        repositories.fencePublicationV2({
-          intentId: reused.intentId,
-          actionId: reused.actionId,
-          identityDigest: reused.identityDigest,
-          actionKey: publicationActionKeyV2(reusableIdentity),
-          bodyDigest: publicationBodyDigestV2(`legacy independent synthesis\n${reusableMarker}`),
-          publisherUserId: "12345",
-          publisherHost: "github.com",
-          claimToken: independentReservation.claimToken,
-          target: "formal_review",
-        }),
-      ).toBeTrue();
-      expect(
-        migrated.sqlite
-          .query(`SELECT i.body, i.publisher_user_id, a.state, a.publication_target
+          .query(`SELECT i.*, a.state AS action_state, a.owner_job_id, a.owner_claim_token
             FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
             WHERE i.id = 'independent-intent'`)
-          .get(),
-      ).toEqual({
-        body: `legacy independent synthesis\n${reusableMarker}`,
-        publisher_user_id: "12345",
-        state: "POST_FENCED",
-        publication_target: "formal_review",
-      });
+          .get();
+      const treeSourcedBefore = treeSourcedRow();
+      expect(() =>
+        repositories.materializePublicationIntentV2({
+          ...treeSourcedIdentity,
+          body: treeSourcedBody,
+          publisherUserId: "12345",
+          publisherLogin: "Fresh_Owner[bot]",
+          publisherHost: "github.com",
+          nativeAuthority: {
+            jobId: "v92-independent-owner",
+            jobClaimToken: "v92-independent-claim",
+            sourceSnapshotDigest: "2".repeat(64),
+            acceptedSynthesisDigest: "3".repeat(64),
+            bodyDigest: publicationBodyDigestV2(treeSourcedBody),
+          },
+        }),
+      ).toThrow(PublicationIdentityConflictError);
+      expect(
+        repositories.reservePublicationIntentV2("independent-intent", "independent-action", {
+          jobId: "v92-independent-owner",
+          jobEpoch: treeSourcedIdentity.evidenceEpoch,
+          jobClaimToken: "v92-independent-claim",
+        }),
+      ).toBeNull();
+      expect(treeSourcedRow()).toEqual(treeSourcedBefore);
+      expect(
+        migrated.sqlite
+          .query("SELECT * FROM publication_pre_post_publishers_v1 WHERE intent_id = 'independent-intent'")
+          .all(),
+      ).toEqual([]);
       const nativeIdentity: PublicationIntentV2Identity = {
         channel: "review",
         repositoryId,

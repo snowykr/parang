@@ -247,9 +247,6 @@ export class ControlPlaneMetrics {
       enabled ? 1 : 0,
     );
   }
-  nativeRepair(outcome: "launched" | "owner_confirmation" | "claim_lost"): void {
-    this.registry.counter("parang_native_tree_repairs_total", "Native tree repair dispatcher outcomes", { outcome });
-  }
   cleanup(outcome: "success" | "failure"): void {
     this.registry.counter("parang_cleanup_total", "Cleanup runs", { outcome });
   }

@@ -734,9 +734,8 @@ test("rate-limited startup refreshes stable publisher identity before publishing
   }
 });
 
-test("scheduler retries a safe-mode deferral with the original sealed native payload despite needs-human context drift", async () => {
+test("scheduler retries a pre-POST transient deferral with the original sealed native payload despite needs-human context drift", async () => {
   const database = new ParangDatabase(":memory:");
-  let custodyStatus: ReturnType<typeof spyOn> | undefined;
   try {
     const repositories = new Repositories(database);
     const job = admitNativeJob(repositories, repository, new Date().toISOString(), false);
@@ -747,10 +746,12 @@ test("scheduler retries a safe-mode deferral with the original sealed native pay
     const postedBodies: string[] = [];
     const claims: string[] = [];
     const epochs: (string | undefined)[] = [];
-    const initialCustody = repositories.nativeTreeCustodyStatusV2();
-    custodyStatus = spyOn(repositories, "nativeTreeCustodyStatusV2").mockImplementation(() => {
-      return { ...initialCustody, stranded: blocked ? 1 : 0 };
-    });
+    // The POST preflight runs after the payload is sealed and reserved; a
+    // transient GitHub failure there defers without fencing a POST.
+    const reserved = () =>
+      database.sqlite
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations WHERE state = 'RESERVED'")
+        .get()!.count > 0;
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
@@ -761,7 +762,10 @@ test("scheduler retries a safe-mode deferral with the original sealed native pay
       },
       seams: {
         gateway: nativeGateway({
-          verifyUser: async () => ({ login: "reviewer" }),
+          verifyUser: async () => {
+            if (blocked && reserved()) throw new Error("temporary reviewer observation failure");
+            return { login: "reviewer" };
+          },
           getPullRequest: async () => pullRequest,
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
@@ -836,14 +840,12 @@ test("scheduler retries a safe-mode deferral with the original sealed native pay
       state: "COMPLETED",
     });
   } finally {
-    custodyStatus?.mockRestore();
     database.close();
   }
 });
 
 test("scheduler retires superseded prefence native work without bypassing custody drain", async () => {
   const database = new ParangDatabase(":memory:");
-  let custodyStatus: ReturnType<typeof spyOn> | undefined;
   try {
     const repositories = new Repositories(database);
     const job = admitNativeJob(repositories, repository, "2026-09-03T00:00:00.000Z", false);
@@ -854,11 +856,6 @@ test("scheduler retires superseded prefence native work without bypassing custod
     let launches = 0;
     let publicationObservations = 0;
     const bodies: string[] = [];
-    const initial = repositories.nativeTreeCustodyStatusV2();
-    custodyStatus = spyOn(repositories, "nativeTreeCustodyStatusV2").mockImplementation(() => ({
-      ...initial,
-      stranded: blocked ? 1 : 0,
-    }));
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
@@ -970,7 +967,6 @@ test("scheduler retires superseded prefence native work without bypassing custod
       repositories.controllerWorktrees.claimTerminalCleanup(fixtureWorkspaceRoot, oldCustody!.checkoutName),
     ).toBeDefined();
   } finally {
-    custodyStatus?.mockRestore();
     database.close();
   }
 });

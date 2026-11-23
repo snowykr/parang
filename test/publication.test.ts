@@ -5,7 +5,11 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import { publishVerdict, reconcilePublishedVerdict } from "../src/github-user/publisher.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { makeDescriptionSnapshotKey, publicationMarkerV2 } from "../src/storage/repository-types.js";
+import {
+  makeDescriptionSnapshotKey,
+  publicationBodyDigestV2,
+  publicationMarkerV2,
+} from "../src/storage/repository-types.js";
 import { publishReview } from "../src/workers/publication.js";
 
 const headSha = "a".repeat(40);
@@ -904,7 +908,7 @@ test("case-insensitive authenticated publisher resumes an exact unfenced intent 
   }
 });
 
-test("native authority mismatch and owner confirmation reject before intent, action, or GitHub POST", async () => {
+test("missing or mismatched native authority rejects before intent, action, or GitHub POST", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -916,22 +920,31 @@ test("native authority mismatch and owner confirmation reject before intent, act
       if (args.includes("POST")) posts += 1;
       return { exitCode: 0, stdout: "{}", stderr: "" };
     });
-    const invalidNative = {
+    const review = {
       ...dependencies(repositories, job, body, api),
       channel: "review" as const,
-      sourceTreeId: "tree-a",
       sourceSnapshotDigest: "e".repeat(64),
       acceptedSynthesisDigest: "f".repeat(64),
-      sourceAuthority: {
-        schemaVersion: 1,
-        treeId: "tree-a",
-        sourceTreeId: "tree-b",
-        sourceSnapshotDigest: "e".repeat(64),
+    };
+    await expect(publishReview("APPROVED", review)).resolves.toMatchObject({
+      kind: "stale",
+      code: "publication_authority_mismatch",
+      detail: { code: "missing_source_authority" },
+    });
+    const mismatchedNative = {
+      ...review,
+      nativeAuthority: {
+        jobId: job.id,
+        jobClaimToken: job.claimToken!,
+        sourceSnapshotDigest: "d".repeat(64),
         acceptedSynthesisDigest: "f".repeat(64),
-        verdict: "OWNER_CONFIRMATION_REQUIRED",
+        bodyDigest: publicationBodyDigestV2(body),
       },
-    } as any;
-    await expect(publishReview("APPROVED", invalidNative)).resolves.toMatchObject({ kind: "stale" });
+    };
+    await expect(publishReview("APPROVED", mismatchedNative)).resolves.toMatchObject({
+      kind: "stale",
+      code: "publication_authority_mismatch",
+    });
     expect(posts).toBe(0);
     expect(
       database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_publication_intents").get()

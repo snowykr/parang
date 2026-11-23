@@ -9,7 +9,6 @@ import {
 import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.js";
 import type { HeadPullRequestRef, Verdict } from "../github-user/types.js";
 import {
-  type AcceptedReviewTreePublicationAuthorityV1,
   type PublicationDescriptionIdentityInput,
   PublicationIdentityConflictError,
   type PublicationIntentV2Identity,
@@ -55,11 +54,6 @@ export type PublicationOutcome =
       readonly detail?: JsonValue;
     };
 
-export type PublicationSourceAuthorityV1 = AcceptedReviewTreePublicationAuthorityV1 & {
-  readonly sourceTreeId: string;
-  readonly sourceSnapshotDigest: string;
-};
-
 class PublicationMutationDisabledError extends Error {}
 
 interface PublicationDependenciesBase {
@@ -101,9 +95,6 @@ export type PublicationDependencies = PublicationDependenciesBase &
   (
     | {
         readonly channel: "review";
-        /** Immutable host-derived authority for a native review publication. */
-        readonly sourceAuthority?: PublicationSourceAuthorityV1;
-        readonly sourceTreeId?: string;
         readonly sourceSnapshotDigest: string;
         readonly acceptedSynthesisDigest: string;
         readonly nativeAuthority?: {
@@ -116,8 +107,6 @@ export type PublicationDependencies = PublicationDependenciesBase &
       }
     | {
         readonly channel: "ci_failure";
-        readonly sourceAuthority?: never;
-        readonly sourceTreeId?: never;
         readonly sourceSnapshotDigest?: never;
         readonly acceptedSynthesisDigest?: never;
         readonly nativeAuthority?: never;
@@ -212,51 +201,22 @@ export async function publishReview(
     };
   }
   if (dependencies.channel === "review") {
-    const authority = dependencies.sourceAuthority;
     const native = dependencies.nativeAuthority;
-    if (native !== undefined) {
-      if (
-        authority !== undefined ||
-        dependencies.sourceTreeId !== undefined ||
-        native.jobId !== dependencies.jobId ||
-        native.jobClaimToken !== dependencies.jobClaimToken ||
-        native.sourceSnapshotDigest !== dependencies.sourceSnapshotDigest ||
-        native.acceptedSynthesisDigest !== dependencies.acceptedSynthesisDigest ||
-        native.bodyDigest !== publicationBodyDigestV2(dependencies.body)
-      )
-        return { kind: "stale", code: "publication_authority_mismatch" };
-    } else if (authority === undefined)
+    if (native === undefined)
       return {
         kind: "stale",
         code: "publication_authority_mismatch",
         detail: { phase: "publication", code: "missing_source_authority" },
       };
     if (
-      authority !== undefined &&
-      (String(verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
-        String(authority.verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
-        authority.verdict !== verdict ||
-        dependencies.sourceTreeId !== authority.sourceTreeId ||
-        authority.treeId !== authority.sourceTreeId ||
-        dependencies.sourceSnapshotDigest !== authority.sourceSnapshotDigest ||
-        dependencies.acceptedSynthesisDigest !== authority.acceptedSynthesisDigest)
-    ) {
-      return {
-        kind: "stale",
-        code: "publication_authority_mismatch",
-        detail: {
-          phase: "publication",
-          code: "publication_authority_mismatch",
-          reason: "Native publication authority is incomplete or does not match its source.",
-        },
-      };
-    }
-  } else if (
-    dependencies.sourceTreeId !== undefined ||
-    dependencies.sourceSnapshotDigest !== undefined ||
-    dependencies.acceptedSynthesisDigest !== undefined ||
-    dependencies.sourceAuthority !== undefined
-  ) {
+      native.jobId !== dependencies.jobId ||
+      native.jobClaimToken !== dependencies.jobClaimToken ||
+      native.sourceSnapshotDigest !== dependencies.sourceSnapshotDigest ||
+      native.acceptedSynthesisDigest !== dependencies.acceptedSynthesisDigest ||
+      native.bodyDigest !== publicationBodyDigestV2(dependencies.body)
+    )
+      return { kind: "stale", code: "publication_authority_mismatch" };
+  } else if (dependencies.sourceSnapshotDigest !== undefined || dependencies.acceptedSynthesisDigest !== undefined) {
     return {
       kind: "stale",
       code: "publication_authority_mismatch",
@@ -353,10 +313,8 @@ export async function publishReview(
       publisherHost,
       ...(dependencies.channel === "review"
         ? {
-            ...(dependencies.sourceTreeId === undefined ? {} : { sourceTreeId: dependencies.sourceTreeId }),
             sourceSnapshotDigest: dependencies.sourceSnapshotDigest,
             acceptedSynthesisDigest: dependencies.acceptedSynthesisDigest,
-            ...(dependencies.sourceAuthority === undefined ? {} : { sourceAuthority: dependencies.sourceAuthority }),
             ...(dependencies.nativeAuthority === undefined ? {} : { nativeAuthority: dependencies.nativeAuthority }),
           }
         : {}),

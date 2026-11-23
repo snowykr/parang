@@ -1609,8 +1609,7 @@ async function createProductionRoleRuntime(
               commentReason = current.commentReason;
               return commentReason === undefined ? "formal_review" : "pr_comment";
             },
-            mutationAllowed: () =>
-              !reviewAborter.signal.aborted && options.repositories.nativeTreeCustodyStatusV2().stranded === 0,
+            mutationAllowed: () => !reviewAborter.signal.aborted,
           });
           const outcomeCode = outcome.kind === "stale" ? (disposition ?? outcome.code) : outcome.code;
           if (outcome.kind === "stale" && disposition === "head_changed") await admitLatestHead();
