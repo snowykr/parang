@@ -737,7 +737,7 @@ test("switched off: pending CI of heads without a review does not starve a queue
       1, 2, 3, 4,
     ]);
     expect(
-      (await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } }))
+      (await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, enabled: false } }))
         .status,
     ).toBe(200);
     expect(w.repositories.listPendingCiObservations(4, true).map((pending) => pending.pullRequestNumber)).toEqual([7]);
@@ -828,7 +828,9 @@ for (const off of ["switched off", "removed"] as const)
         expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
         const response =
           off === "switched off"
-            ? await w.http("/dashboard/api/repositories/enabled", { body: { repositoryId: listed.id, enabled: false } })
+            ? await w.http("/dashboard/api/repositories/settings", {
+                body: { repositoryId: listed.id, enabled: false },
+              })
             : await w.http(`/dashboard/api/repositories/${listed.id}`, { method: "DELETE" });
         expect(response.status).toBe(200);
         w.pulls.get("acme/widget#7")!.state = "CLOSED";
