@@ -2603,26 +2603,9 @@ export class RepositoryWork extends RepositoryLifecycle {
             "SELECT MAX(request_epoch) AS request_epoch FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED', 'MERGED')",
           )
           .get(request.repositoryId, request.pullRequestNumber, request.headSha);
-        // Confirmation clears the projection its POST fence observed, which a
-        // same-head re-request during the run leaves later than the admitted
-        // epoch the job, intent, and snapshot keep. That fence-observed epoch
-        // is consumed too; only a strictly later request reopens the head.
-        const fenced = this.database.sqlite
-          .query<{ request_epoch: string | null }, [string, number, string]>(
-            `SELECT MAX(CASE WHEN json_valid(actions.detail_json) THEN
-               json_extract(actions.detail_json, '$.projectedRequestEpochAtFence') END) AS request_epoch
-           FROM action_reservations AS actions JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
-           WHERE intents.repository_id = ? AND intents.pull_request_number = ? AND lower(intents.head_sha) = lower(?)
-             AND intents.channel = 'review' AND actions.publication_target IN ('formal_review','pr_comment')
-             AND actions.state = 'CONFIRMED' AND intents.state = 'CONFIRMED'`,
-          )
-          .get(request.repositoryId, request.pullRequestNumber, request.headSha);
-        const durableRequestEpoch = [
-          local?.request_epoch,
-          intent?.request_epoch,
-          remote?.request_epoch,
-          fenced?.request_epoch,
-        ]
+        // A captured projection is coverage for an exact review identity,
+        // not a head-wide reason to reject a new positive observation.
+        const durableRequestEpoch = [local?.request_epoch, intent?.request_epoch, remote?.request_epoch]
           .filter((value): value is string => typeof value === "string")
           .sort()
           .at(-1);

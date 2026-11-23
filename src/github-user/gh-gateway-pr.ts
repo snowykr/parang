@@ -43,7 +43,6 @@ const CHECK_RUN_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
 const OPEN_PULL_REQUEST_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_ITEM_LIMIT = OPEN_PULL_REQUEST_PAGE_SIZE * OPEN_PULL_REQUEST_PAGE_LIMIT;
-const REVIEW_REQUEST_PROCESSING_LIMIT = 25;
 const REVIEW_AUTHORITY_HISTORY_LIMIT = 1_000;
 const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
@@ -447,7 +446,7 @@ export async function listReviewRequestedPullRequests(
     }
     pullRequests.set(current.number, current);
   }
-  return [...pullRequests.values()].slice(0, REVIEW_REQUEST_PROCESSING_LIMIT);
+  return [...pullRequests.values()];
 }
 
 /** Lists open pull requests already reviewed by the authenticated account. */

@@ -923,7 +923,7 @@ test("local config file read failure reports a safe category without disclosing 
   }
 });
 
-test("local environment and legacy host errors retain safe operator guidance", async () => {
+test("local environment and host binding errors retain safe operator guidance", async () => {
   const oldPort = process.env.PARANG_HTTP_PORT;
   const oldDatabase = process.env.PARANG_DATABASE_PATH;
   const oldCert = process.env.PARANG_TLS_CERT_FILE;
@@ -948,7 +948,6 @@ test("local environment and legacy host errors retain safe operator guidance", a
           2,
         ],
         [() => runDaemon("unused"), "PARANG_TLS_CERT_FILE and PARANG_TLS_KEY_FILE must be configured together", 2],
-        [() => seedRepositoryPolicies(config, repositories), "use repo bind-host", 1],
       ] as const) {
         const output = fakeIo();
         expect(
@@ -979,6 +978,19 @@ test("local environment and legacy host errors retain safe operator guidance", a
       expect(exit).toBe(2);
       expect(stderr).toContain("PARANG_DATABASE_PATH must be set");
     }
+    // A repository stored without a host is bound at start instead of stopping the daemon.
+    expect(database.sqlite.query("SELECT github_host FROM repositories").get()).toEqual({ github_host: null });
+    const unbound = fakeIo();
+    expect(
+      await runCli(["daemon"], {
+        io: unbound.io,
+        startDaemon: async () => {
+          seedRepositoryPolicies(config, repositories);
+        },
+      }),
+    ).toBe(0);
+    expect(unbound.stderr).toEqual([]);
+    expect(database.sqlite.query("SELECT github_host FROM repositories").get()).toEqual({ github_host: "github.com" });
     database.sqlite
       .query("UPDATE repositories SET github_host = ? WHERE id = ?")
       .run("private-host.example", repository.id);

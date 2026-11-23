@@ -1382,7 +1382,7 @@ test("review-request discovery queries the authenticated user's open requests an
   expect(request?.env.GH_TOKEN).toBe("test-token");
 });
 
-test("review-request discovery paginates past ineligible page-one items before applying its processing cap", async () => {
+test("review-request discovery paginates past ineligible page-one items", async () => {
   const calls: string[] = [];
   const pageOne = Array.from({ length: 100 }, (_, index) => ({
     number: index + 1,
@@ -1412,6 +1412,30 @@ test("review-request discovery paginates past ineligible page-one items before a
     "repos/acme/widget/pulls?state=open&per_page=100&page=1",
     "repos/acme/widget/pulls?state=open&per_page=100&page=2",
   ]);
+});
+
+test("review-request discovery returns every requested pull request beyond the 25th", async () => {
+  const requested = Array.from({ length: 30 }, (_, index) => ({
+    number: index + 1,
+    head: { sha: (index + 1).toString(16).padStart(40, "0") },
+    base: { sha: "b".repeat(40) },
+    requested_reviewers: [{ login: "reviewer" }],
+  }));
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify(requested),
+    stderr: "",
+  }));
+
+  const discovered = await gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" });
+
+  expect(discovered.map((pullRequest) => pullRequest.number)).toEqual(requested.map((pull) => pull.number));
+  expect(discovered[29]).toEqual({
+    number: 30,
+    headSha: requested[29]!.head.sha,
+    baseSha: "b".repeat(40),
+    requestedReviewers: ["reviewer"],
+  });
 });
 
 test("review-request discovery fails visibly when bounded REST pagination overflows", async () => {
