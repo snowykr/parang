@@ -5295,13 +5295,6 @@ test("dashboard review executions preserve safe failure and cancellation diagnos
         summary: "Pull request head changed after admission.",
         cancelled: true,
       },
-      {
-        error: secret,
-        code: "ci_running",
-        expected: "ci_running",
-        summary: "Review deferred while CI is running.",
-        cancelled: true,
-      },
       { error: secret, code: secret, expected: undefined, summary: "Review execution failed." },
       { error: secret, code: secret, expected: undefined, summary: "Review execution was cancelled.", cancelled: true },
       {

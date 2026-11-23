@@ -62,7 +62,7 @@ export async function runOneReview(
       } else if (result.completion.kind === "completed_publication") {
         if (result.verdict === undefined) throw new Error("Published review completion is missing its verdict");
         repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail, result.completion);
-      } else if (result.completion.kind === "ci_running" || result.completion.retry === "defer") {
+      } else if (result.completion.retry === "defer") {
         repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
       } else {
         repositories.cancelReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);

@@ -1641,7 +1641,7 @@ test("repository policy transition keeps live A visible until retirement and adm
   }
 });
 
-test("newer description keeps live A visible until fresh admission replaces it", () => {
+test("a newer description leaves the running review of description A in place", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1707,8 +1707,13 @@ test("newer description keeps live A visible until fresh admission replaces it",
       observedDescriptionDigest: descriptionB.observedDescriptionDigest,
       projectionDigest: descriptionB.projection.projectionDigest,
     });
-    expect(currentB?.observedDescriptionDigest).toBe(descriptionB.observedDescriptionDigest);
-    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", jobId: currentB!.id }]);
+    // The claimed review is the analysis of this head; the edit does not replace it.
+    expect(currentB).toMatchObject({
+      id: claimedA.id,
+      state: "RUNNING",
+      observedDescriptionDigest: descriptionA.observedDescriptionDigest,
+    });
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "RUNNING", jobId: claimedA.id }]);
   } finally {
     database.close();
   }

@@ -46,12 +46,9 @@ export type PublicationOutcome =
       readonly code:
         | "head_changed"
         | "base_changed"
-        | "description_changed"
         | "request_not_active"
         | "review_config_changed"
         | "controller_policy_changed"
-        | "ci_running"
-        | "ci_not_authorized"
         | "publication_marker_absent"
         | "publication_authority_mismatch"
         | "self_review_unpublishable";
@@ -178,10 +175,8 @@ function preflightStaleCode(
     return undefined;
   const message = error.message;
   if (/self-review issue comments cannot be bound/i.test(message)) return "self_review_unpublishable";
-  if (/description changed/i.test(message)) return "description_changed";
   if (/base(?:\s|$)/i.test(message)) return "base_changed";
   if (/request|no longer active|claim is no longer live/i.test(message)) return "request_not_active";
-  if (/CI authorization|CI .*current|ci .*changed|not authorized/i.test(message)) return "ci_not_authorized";
   if (/configuration changed/i.test(message)) return "review_config_changed";
   if (/policy changed/i.test(message)) return "controller_policy_changed";
   return /pull request changed|changed before|mutation target|\bclosed\b|\bdraft\b|\bhead(?:\s|$)/i.test(message)

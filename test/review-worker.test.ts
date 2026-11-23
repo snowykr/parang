@@ -1706,7 +1706,8 @@ async function pollCiOnce(repositories: Repositories, live: LiveCi): Promise<voi
 
 /**
  * A passed head, optionally seen unpassed first, whose one claimed review ends
- * terminally: by its own failure, or because CI is revoked while it runs.
+ * terminally by its own failure, optionally after CI was revoked while it ran
+ * (which does not cancel it).
  */
 async function polledTerminalReview(
   priorCi: "PENDING" | "FAILED" | undefined,
@@ -1749,14 +1750,7 @@ async function polledTerminalReview(
     state: terminal === "runtime_failure" ? "FAILED" : "CANCELLED",
     completion_code: terminal,
   };
-  expect({ executions, jobs: jobs() }).toEqual({
-    executions: 1,
-    jobs: [
-      revokedMidRun === undefined
-        ? ended
-        : { state: "CANCELLED", completion_code: revokedMidRun === "PENDING" ? "ci_running" : "ci_not_authorized" },
-    ],
-  });
+  expect({ executions, jobs: jobs() }).toEqual({ executions: 1, jobs: [ended] });
   /** Identical polls leave the terminal rows alone and give the worker nothing to run. */
   const expectIdenticalPollsAdmitNothing = async (live: LiveCi, expected: { executions: number; jobs: unknown }) => {
     for (let poll = 0; poll < 4; poll += 1) {
@@ -1816,8 +1810,9 @@ for (const priorCi of [undefined, "PENDING"] as const)
 
 for (const priorCi of [undefined, "PENDING"] as const)
   for (const revocation of ["FAILED", "PENDING"] as const)
-    test(`a ${revocation} CI revocation that cancels a running review authorizes exactly one fresh evaluation when the identical CI passes again (${priorCi ?? "no unpassed"} CI first)`, async () => {
-      // The usual order: the revocation itself revokes the claim mid-run.
+    test(`a ${revocation} CI revocation while a review runs does not cancel it; after it fails, the identical passing CI authorizes exactly one fresh evaluation (${priorCi ?? "no unpassed"} CI first)`, async () => {
+      // The revocation lands mid-run and leaves the claim alone; the review
+      // then fails on its own, and ran before the revocation.
       const t = await polledTerminalReview(priorCi, "runtime_failure", revocation);
       try {
         await pollCiOnce(t.f.control, passedLive);

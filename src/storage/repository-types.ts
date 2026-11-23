@@ -62,7 +62,6 @@ export type ReviewCompletionKind =
   | "stale_base"
   | "stale_request"
   | "stale_policy"
-  | "ci_running"
   | "review_request_removed"
   | "runtime_failure"
   | "retryable_lane_runtime_failure"
@@ -135,8 +134,6 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
     (!staleCodes.has(outcome.code) || outcome.retry !== "none")
   )
     throw new TypeError("stale review outcome has an invalid code or retry direction");
-  if (outcome.kind === "ci_running" && (outcome.code !== "ci_running" || outcome.retry !== "defer"))
-    throw new TypeError("CI-running outcome must defer with ci_running code");
   if (outcome.kind === "publication_reconciliation" && outcome.code !== "publication_ambiguous")
     throw new TypeError("publication reconciliation requires publication_ambiguous code");
   if (outcome.kind === "publication_duplicate" && outcome.code !== "publication_duplicate_active")

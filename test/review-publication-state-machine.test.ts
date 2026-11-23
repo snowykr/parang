@@ -91,7 +91,20 @@ function nativePublication(repositories: Repositories) {
   return nativePublicationFor(job, descriptionSnapshotKey);
 }
 
-function advanceNativeEpoch(repositories: Repositories) {
+function advanceNativeEpoch(
+  repositories: Repositories,
+  running?: { readonly jobId: string; readonly jobClaimToken: string },
+) {
+  // A claimed review keeps its epoch whatever the CI or request does. A worker
+  // shutdown returns it to the queue, where newer authority is admitted into it.
+  if (running !== undefined)
+    expect(
+      repositories.requeueInterruptedReviewJob(running.jobId, running.jobClaimToken, {
+        phase: "operator",
+        code: "claim_cancelled",
+        reason: "review worker shutdown",
+      }),
+    ).toBeTrue();
   const nextRequest = "2026-08-30T00:00:00.000Z";
   repositories.upsertReviewRequest({
     repositoryId: repository.id,
@@ -106,8 +119,7 @@ function advanceNativeEpoch(repositories: Repositories) {
     reviewConfigId,
     policyDigest,
     requestEpoch: nextRequest,
-    // Request churn alone keeps the live claim. Supersede it with genuinely
-    // different CI authority while retaining the same head and description.
+    // A newer request and different CI authority, same head and description.
     ciFingerprint: changedCiFingerprint,
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
@@ -188,7 +200,7 @@ for (const state of ["PENDING", "DEFERRED", "RESERVED"] as const) {
         ).toBeTrue();
       }
       expect(repositories.retireSupersededNativePublicationsV2(owner)).toBe(0);
-      const next = advanceNativeEpoch(repositories);
+      const next = advanceNativeEpoch(repositories, owner);
       expect(next.jobEpoch).not.toBe(owner.jobEpoch);
       for (const invalid of [
         { ...next, jobId: "foreign-owner" },
@@ -592,8 +604,10 @@ for (const priorCi of ["PENDING", "FAILED"] as const) {
           observedDescriptionDigest: description.observedDescriptionDigest,
           projectionDigest: description.projection.projectionDigest,
         });
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        expect(rediscover(ciFingerprint)).toMatchObject({
+      // A genuinely different CI authorization keeps the claimed attempt too:
+      // it is the analysis of this head, and its row stays as claimed.
+      for (const fingerprint of [ciFingerprint, ciFingerprint, changedCiFingerprint]) {
+        expect(rediscover(fingerprint)).toMatchObject({
           id: job.id,
           state: "RUNNING",
           requestEpoch,
@@ -602,15 +616,6 @@ for (const priorCi of ["PENDING", "FAILED"] as const) {
         expect(repositories.hasLiveReviewClaim(job.id, job.claimToken!)).toBeTrue();
         expect(jobRow()).toEqual({ state: "RUNNING", request_epoch: requestEpoch, evidence_epoch: job.evidenceEpoch });
       }
-      // A genuinely different CI authorization is still a different epoch:
-      // it supersedes the attempt under the newer request.
-      expect(rediscover(changedCiFingerprint)).toMatchObject({
-        id: job.id,
-        state: "QUEUED",
-        requestEpoch: newerRequest,
-      });
-      expect(repositories.hasLiveReviewClaim(job.id, job.claimToken!)).toBeFalse();
-      expect(jobRow()).toMatchObject({ state: "QUEUED", request_epoch: newerRequest });
     } finally {
       database.close();
     }
@@ -1942,7 +1947,7 @@ test("durable native provenance rejects malformed digests, foreign authority, an
     expect(ciReservation).not.toBeNull();
     const treeBefore = database.sqlite.query("SELECT * FROM action_reservations WHERE id = 'tree-action'").get();
     const ciBefore = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(ci.actionId);
-    const next = advanceNativeEpoch(repositories);
+    const next = advanceNativeEpoch(repositories, owner);
     expect(repositories.retireSupersededNativePublicationsV2(next)).toBe(1);
     expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = 'tree-action'").get()).toEqual(
       treeBefore,
@@ -2810,16 +2815,23 @@ test("a current digest change blocks an older reserved job and intent despite co
   }
 });
 
-test("current-policy failure, compatible wrong-head, and unknown CI observations remain owned fence barriers", () => {
+test("a compatible wrong-head CI observation is an owned fence barrier; a later failed or running CI of the same head is not", () => {
   const scenarios: readonly {
     readonly headSha: string;
     readonly status: "FAILED" | "PASSED" | "PENDING";
     readonly running: boolean;
     readonly sourcePolicy?: { readonly reviewConfigId: string; readonly policyDigest: string };
+    readonly fences: boolean;
   }[] = [
-    { headSha, status: "FAILED", running: false, sourcePolicy: { reviewConfigId, policyDigest } },
-    { headSha: "f".repeat(40), status: "PASSED", running: false, sourcePolicy: { reviewConfigId, policyDigest } },
-    { headSha, status: "PENDING", running: true },
+    { headSha, status: "FAILED", running: false, sourcePolicy: { reviewConfigId, policyDigest }, fences: true },
+    {
+      headSha: "f".repeat(40),
+      status: "PASSED",
+      running: false,
+      sourcePolicy: { reviewConfigId, policyDigest },
+      fences: false,
+    },
+    { headSha, status: "PENDING", running: true, fences: true },
   ];
   for (const scenario of scenarios) {
     const database = new ParangDatabase(":memory:");
@@ -2882,7 +2894,7 @@ test("current-policy failure, compatible wrong-head, and unknown CI observations
           publisherUserId: identity.publisherUserId,
           publisherHost: identity.publisherHost,
         }),
-      ).toBeFalse();
+      ).toBe(scenario.fences);
     } finally {
       database.close();
     }

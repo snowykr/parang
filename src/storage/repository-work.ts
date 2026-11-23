@@ -481,7 +481,6 @@ function terminalError(error: string): string {
 }
 function completionCodeForReason(reason: string): string {
   if (/review request|request .*active|request .*removed/i.test(reason)) return "request_not_active";
-  if (/ci .*running|checks? .*running/i.test(reason)) return "ci_running";
   if (/dashboard|chat/i.test(reason)) return reason;
   if (/operator|shutdown|stop/i.test(reason)) return "operator_stopped";
   return terminalError(reason);
@@ -580,7 +579,6 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["request_not_active", "Review request is no longer active."],
   ["review_request_removed", "Pull request closed, merged, or no longer requests this review."],
   ["pull_request_closed", "Pull request was closed or merged."],
-  ["ci_running", "Review deferred while CI is running."],
   ["ci_not_authorized", "CI no longer authorizes this review."],
   ["self_review_unpublishable", "Self-review comments are disabled for this repository."],
   ["owner_confirmation_required", "Review requires owner confirmation."],
@@ -3376,8 +3374,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     ): DashboardCard => {
       const gate: DashboardQueuedCard["gate"] =
         job.request_authority !== "manual" &&
-        ((ci !== undefined && sameHead(ci.head_sha, job.head_sha) && (ci.running === 1 || ci.status === "PENDING")) ||
-          job.completion_code === "ci_running")
+        ci !== undefined &&
+        sameHead(ci.head_sha, job.head_sha) &&
+        (ci.running === 1 || ci.status === "PENDING")
           ? {
               kind: "CI_RUNNING",
               tag: "CI RUNNING",
@@ -3555,27 +3554,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         };
       if (publication.state === "DEFERRED") {
         const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
-        const waitingForCi = job?.completion_code === "ci_running";
-        if (waitingForCi) {
-          const ciObservation = currentCiObservationForJob(job, ci);
-          const gate: DashboardQueuedCard["gate"] = {
-            kind: "CI_RUNNING",
-            tag: "CI RUNNING",
-            copy: "Waiting for CI checks to finish.",
-            ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }),
-          };
-          return {
-            kind: "QUEUED",
-            lane: "Queued",
-            gate,
-            ...(ciObservation === undefined ? {} : { ciObservation }),
-            tag: gate.tag,
-            copy: gate.copy,
-            ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }),
-            ...identity,
-            ...ciChangedAt(ciObservation),
-          };
-        }
         return {
           kind: "PUBLICATION_RETRYING",
           lane: "In progress",
@@ -5077,8 +5055,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC, rowid DESC LIMIT 1",
         )
         .get(input.repositoryId, input.pullRequestNumber, input.headSha);
-      if (current?.request_authority === "manual" && (current.state === "QUEUED" || current.state === "RUNNING"))
-        return { outcome: "not_admitted" };
+      if (current?.request_authority === "manual" && current.state === "QUEUED") return { outcome: "not_admitted" };
+      // A claimed review is the analysis of this exact head and is published as
+      // it is: the edit neither cancels nor re-analyses it.
+      const claimed = this.database.sqlite
+        .query<{ id: string }, [string, number, string]>(
+          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND state = 'RUNNING' LIMIT 1",
+        )
+        .get(input.repositoryId, input.pullRequestNumber, input.headSha);
+      if (claimed !== null && claimed !== undefined) return { outcome: "not_admitted" };
       const identityMatches =
         current !== null &&
         current !== undefined &&
@@ -5400,26 +5385,23 @@ export class RepositoryWork extends RepositoryLifecycle {
         existingRequest === null
       )
         return null;
-      if (running) {
-        if (existingAuthority !== "manual") {
-          this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "ci_running");
-          return null;
-        }
-      }
       const activeRequest = this.database.sqlite
         .query<{ head_sha: string }, [string, number, string]>(
           "SELECT head_sha FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
         )
         .get(repositoryId, pullRequestNumber, headSha);
-      if (status === "CANCELLED" && !activeRequest) {
+      // CANCELLED is the closed or draft pull request, which stops its reviews.
+      if (
+        status === "CANCELLED" &&
+        (!activeRequest || !ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority))
+      ) {
         this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
         return null;
       }
-      if (!ciAllowsReview(requiresPassedCi(repository), status, false, existingAuthority)) {
-        const code = status === "PENDING" ? "ci_running" : "ci_not_authorized";
-        this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, code);
-        return null;
-      }
+      // Running, pending or failed CI cancels nothing. A queued review waits for
+      // the claim, which takes it only once CI allows it; a claimed review keeps
+      // the analysis of the head it claimed.
+      if (!ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority)) return null;
       if (!identity) {
         throw new TypeError("current base SHA and review policy identity are required");
       }
@@ -5965,16 +5947,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       });
       if (effectiveAuthority === "manual" && this.manualAdmissionPublicationFenced(repositoryId, pullRequestNumber))
         return null;
-      if (
-        existing !== null &&
-        existing.state === "RUNNING" &&
-        this.database.sqlite
-          .query<{ id: string }, [string, string | null]>(
-            "SELECT id FROM action_reservations WHERE owner_job_id = ? AND owner_job_epoch IS ? AND state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT') LIMIT 1",
-          )
-          .get(existing.id, existing.evidence_epoch ?? null) !== null
-      )
+      // A claimed review of this exact head, base and policy is the analysis of
+      // that head. A description edit, a CI change or a manual request for the
+      // same head meanwhile neither cancels nor re-admits it: the request is
+      // answered by the review already running. Its row stays as claimed, so
+      // the publication fence still matches the identity it publishes under.
+      if (existing !== null && existing !== undefined && existing.state === "RUNNING") {
+        this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
         return mapJob(existing);
+      }
       if (effectiveAuthority !== "manual") {
         const covered = this.database.sqlite
           .query<{ covered: number }, [string, number, string, string, string, string, string | null, string | null]>(
@@ -6011,29 +5992,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)))
       )
         return mapJob(existing);
-      if (
-        existing !== null &&
-        existing.state === "RUNNING" &&
-        descriptionIdentityMatches &&
-        (existing.request_epoch ?? null) === (epoch.requestEpoch ?? null)
-      ) {
-        this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
-        // The claim sealed the raw fingerprint into the identity its worker
-        // publishes under. Rediscovery of that same authorization must not
-        // swap in the revocation-bound form: the exact-owner publication
-        // checks compare the row with the sealed identity.
-        const runningFingerprint = existing.ci_fingerprint === baseFingerprint ? baseFingerprint : fingerprint;
-        this.database.sqlite
-          .query("UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ? WHERE id = ? AND state = 'RUNNING'")
-          .run(current.id, runningFingerprint, existing.id);
-        return { ...mapJob(existing), ciFingerprint: runningFingerprint };
-      }
-      if (existing !== null && existing.state === "RUNNING" && existing.evidence_epoch === epoch.digest) {
-        this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
-        return mapJob(existing);
-      }
-      if (existing !== null && existing.state === "RUNNING")
-        this.cancelLiveReviewJob(existing.id, "head_changed", "head_changed");
       this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing?.id);
       // A terminal controller/publication result owns its evidence epoch. A
       // repeated webhook/poll/CI row may not re-admit it, even when callers
@@ -6085,7 +6043,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (existing.state === "QUEUED") {
           this.database.sqlite
             .query(
-              "UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = NULL, error = CASE WHEN completion_code = 'ci_running' THEN NULL ELSE error END, completion_code = CASE WHEN completion_code = 'ci_running' THEN NULL ELSE completion_code END WHERE id = ? AND state = 'QUEUED'",
+              "UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = NULL WHERE id = ? AND state = 'QUEUED'",
             )
             .run(snapshotId ?? current.id, fingerprint, existing.id);
         }
@@ -6374,10 +6332,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND NOT (unresolved.owner_job_id IS review_jobs.id
               AND unresolved.owner_job_epoch IS review_jobs.evidence_epoch)
         )
-        AND (review_jobs.completion_code IS NULL
-          OR review_jobs.completion_code <> 'ci_running'
-          OR (latest_ci.rowid > COALESCE(
-            (SELECT prior.rowid FROM ci_snapshots AS prior WHERE prior.id = review_jobs.ci_snapshot_id), -1)))
         AND (review_jobs.request_authority = 'manual' OR (
           NOT EXISTS (
             SELECT 1 FROM review_requests AS active_request

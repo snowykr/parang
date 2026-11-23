@@ -3217,14 +3217,6 @@ export class Repositories extends RepositoryWork {
                 AND descriptions.observed_description_digest = intents.observed_description_digest
                 AND descriptions.projection_digest = intents.projection_digest
                 AND intents.description_snapshot_key = intents.repository_id || ':' || intents.pull_request_number || ':' || intents.head_sha || ':' || intents.base_sha || ':' || intents.observed_description_digest
-                AND NOT EXISTS (
-                  SELECT 1 FROM review_description_snapshots AS newer_descriptions
-                  WHERE newer_descriptions.repository_id = descriptions.repository_id
-                    AND newer_descriptions.pull_request_number = descriptions.pull_request_number
-                    AND newer_descriptions.head_sha = descriptions.head_sha
-                    AND (newer_descriptions.observed_at > descriptions.observed_at
-                      OR (newer_descriptions.observed_at = descriptions.observed_at AND newer_descriptions.rowid > descriptions.rowid))
-                )
             )
             AND (
               (action_reservations.owner_job_id IS NULL AND intents.channel = 'ci_failure' AND intents.ci_fingerprint IS NOT NULL
@@ -3287,12 +3279,14 @@ export class Repositories extends RepositoryWork {
                     )
                   ))
                   AND (jobs.request_authority = 'manual' OR (
+                    -- A claimed review is the analysis of its exact head: the
+                    -- claim admitted its CI, so a later CI change of that head
+                    -- does not refuse its POST. The latest CI observation must
+                    -- still be of that head, not of a newer one.
                     EXISTS (
                       SELECT 1 FROM ci_snapshots AS ci
                       WHERE ci.repository_id = intents.repository_id AND ci.pull_request_number = intents.pull_request_number
-                        AND ci.head_sha = intents.head_sha AND ci.running = 0
-                        AND (repositories.require_passed_ci = 0 OR ci.status = 'PASSED')
-                        AND (intents.ci_fingerprint IS NULL OR ci.authorization_fingerprint = intents.ci_fingerprint)
+                        AND ci.head_sha = intents.head_sha
                         AND (repositories.review_config_id IS NULL OR ci.review_config_id IS NULL OR ci.review_config_id = repositories.review_config_id)
                         AND (repositories.policy_digest IS NULL OR ci.policy_digest IS NULL OR ci.policy_digest = repositories.policy_digest)
                         AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer

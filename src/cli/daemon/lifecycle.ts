@@ -656,7 +656,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           effective,
         );
     } else cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
-    for (const claim of cancelledClaims) runtime.abortReviewJob?.(claim.jobId, "CI is no longer valid for this head");
+    for (const claim of cancelledClaims)
+      runtime.abortReviewJob?.(claim.jobId, "Pull request observation cancelled this review");
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
@@ -1112,15 +1113,6 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     { outcome: "not_admitted", reason: "request_not_active" },
                   );
                 } else {
-                  const runningAutomatic = repositories
-                    .listActiveReviewJobs(repository.id)
-                    .filter(
-                      (job) =>
-                        job.pullRequestNumber === pending.pullRequestNumber &&
-                        job.state === "RUNNING" &&
-                        job.requestAuthority !== "manual",
-                    )
-                    .map((job) => job.id);
                   const outcome = repositories.reconcileAutomaticDescriptionEdit({
                     repositoryId: refreshed.repositoryId,
                     pullRequestNumber: refreshed.pullRequestNumber,
@@ -1138,8 +1130,6 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     projectionDigest: refreshed.projectionDigest ?? "",
                     ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
                   });
-                  if (outcome.outcome !== "unchanged" && outcome.outcome !== "stale")
-                    for (const jobId of runningAutomatic) runtime.abortReviewJob?.(jobId, "PR description changed");
                   repositories.appendAudit(
                     refreshed.repositoryId,
                     "review.description_edit_admission",
@@ -1204,7 +1194,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     );
                 } else cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
                 for (const claim of cancelledClaims)
-                  runtime.abortReviewJob?.(claim.jobId, "CI is no longer valid for this head");
+                  runtime.abortReviewJob?.(claim.jobId, "Pull request observation cancelled this review");
                 repositories.appendAudit(
                   effective.repositoryId,
                   "ci.refreshed",
@@ -1346,7 +1336,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     } else {
                       const result = processCiObservation(repositories, effective);
                       for (const claim of result.cancelledClaims)
-                        runtime.abortReviewJob?.(claim.jobId, "CI is no longer valid for this head");
+                        runtime.abortReviewJob?.(claim.jobId, "Pull request observation cancelled this review");
                     }
                   })
                   .catch((error) => {
