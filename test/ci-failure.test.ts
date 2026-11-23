@@ -989,10 +989,9 @@ test("a repeated same-head CI failure updates status without publishing a review
         pull_request: { number: 7, head: { sha: headSha } },
       },
     });
-    const config = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
 
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("failed-1"));
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("failed-2"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("failed-1"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("failed-2"));
     expect(
       database.sqlite
         .query<{ status: string }, []>("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")
@@ -1000,27 +999,21 @@ test("a repeated same-head CI failure updates status without publishing a review
     ).toEqual({ status: "FAILED" });
     expect(repositories.claimNextReviewJob()).toBeNull();
 
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("passed"), dispatchPassedReview(repositories));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("passed"), dispatchPassedReview(repositories));
     expect(
       database.sqlite
         .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE repository_id = ?")
         .get(repository.id)?.state,
     ).toBe("QUEUED");
     expect(cleared).toBe(0);
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("failed-3"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("failed-3"));
     expect(
       database.sqlite
         .query<{ status: string }, []>("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")
         .get(),
     ).toEqual({ status: "FAILED" });
     expect(repositories.claimNextReviewJob()).toBeNull();
-    await dispatchDaemonWebhook(
-      repositories,
-      config,
-      runtime,
-      webhook("passed-again"),
-      dispatchPassedReview(repositories),
-    );
+    await dispatchDaemonWebhook(repositories, runtime, webhook("passed-again"), dispatchPassedReview(repositories));
     expect(repositories.claimNextReviewJob()).toMatchObject({
       repositoryId: repository.id,
       pullRequestNumber: 7,
@@ -1112,7 +1105,6 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     let publications = 0;
-    const config = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const observations: Array<CiObservation | undefined> = [
       sealedCiObservation(repositories, "PENDING", { reviewRequestAt: "2026-08-20T00:00:00Z" }),
       undefined,
@@ -1137,8 +1129,8 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
       },
     });
 
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("pending"));
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("stale"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("pending"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("stale"));
     expect(publications).toBe(0);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
@@ -1170,12 +1162,7 @@ test("cancelled CI observations are recorded without attempting to queue a revie
       },
     };
 
-    await dispatchDaemonWebhook(
-      repositories,
-      { providers: {}, repositories: [{ ...repository, useWebhook: true }] },
-      runtime,
-      webhook,
-    );
+    await dispatchDaemonWebhook(repositories, runtime, webhook);
     expect(
       database.sqlite
         .query<{ status: string }, []>("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")

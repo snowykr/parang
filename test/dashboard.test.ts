@@ -2480,7 +2480,7 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
       getPullRequestGraphQlChecks: async () => [{ name: "unrelated", state: "SUCCESS", bucket: "pass" }],
     } as unknown as GhGateway;
     const api = createProductionRepositoryCliApi({
-      config: { providers: {}, repositories: [] },
+      config: { providers: {} },
       repositories,
       gateway,
       webhookUrl: "",
@@ -2560,7 +2560,7 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
       );
       if (!stale) throw new Error("expected queued work before removing the repository");
       const api = createProductionRepositoryCliApi({
-        config: { providers: {}, repositories: [] },
+        config: { providers: {} },
         repositories,
         gateway: {} as GhGateway,
         webhookUrl: "",
@@ -2568,7 +2568,7 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
       });
       const runtime = { refreshCi: async () => undefined };
       const dashboard = handler(
-        createDashboardControls(repositories, runtime, 3, api, createReviewIngress(repositories, runtime)),
+        createDashboardControls(repositories, runtime, api, createReviewIngress(repositories, runtime)),
       );
       const removed = await dashboard(
         new Request(`http://localhost/dashboard/api/repositories/${encodeURIComponent(id)}`, {

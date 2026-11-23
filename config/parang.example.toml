@@ -1,8 +1,8 @@
 # Copy this file to a protected local path. GitHub USER credentials are read from
-# PARANG_GITHUB_USER_TOKEN, not this bootstrap policy file.
+# PARANG_GITHUB_USER_TOKEN, not this file.
 # Notifications are disabled by default: omit the [notifications] table.
-# Repository entries are first-run bootstrap defaults; durable CLI lifecycle state
-# wins after seeding.
+# Repositories, their settings and review concurrency live in the database: manage
+# them with `parang repo ...` or the dashboard. This file does not hold them.
 # The runtime processes queued pull requests automatically after exact-head CI passes.
 # Formal reviews are published only after exact-head CI passes.
 # Omit [gjc] to use the service default preset ("review-luna"). Set gjc.preset
@@ -20,62 +20,12 @@
 # The verified GitHub login is cached (never the token) in this database. If
 # startup lands inside a GitHub rate-limit window, that cache allows the HTTP
 # dashboard and durable queue to remain available while reconciliation waits.
-# Maximum pull-request reviews executing at once. Each review runs its five
-# analysis lanes in parallel. Set this for the host's available CPU and memory.
-# Worker range: 0..32. Zero pauses new starts without cancelling running reviews.
-# Queued/manual/retried requests wait; discovery and CI observation stay active.
-# A saved dashboard target overrides this fallback and survives restarts.
-# Use the dashboard to pause/resume a live worker; file edits require restart.
-maxConcurrentReviews = 3
 [providers.github]
 apiUrl = "https://api.github.com"
 
 # Optional override. Do not copy this table merely to retain the default.
 # [gjc]
 # preset = "your-service-profile"
-
-# Add one [[repositories]] table for every repository Parang should reconcile.
-# REST polling is the source of truth. Webhooks are optional per-repository
-# acceleration; polling continues when delivery or provisioning is unavailable.
-# externalId is the GitHub webhook repository.full_name, exactly owner/name (not the numeric repository id).
-[[repositories]]
-id = "example-owner-example-repository"
-provider = "github"
-externalId = "example-owner/example-repository"
-owner = "example-owner"
-name = "example-repository"
-defaultBranch = "main"
-enabled = true
-# Default true. Set false to review an exact open non-draft PR before checks pass.
-requirePassedCi = true
-# Exact names of checks that must appear once and pass. Empty requires at least
-# one observed non-needs-human check and requires every such check to pass.
-requiredCiChecks = []
-# Default true. Self-authored PRs use a commit-bound GitHub COMMENT review instead
-# of APPROVE/REQUEST_CHANGES. Set false to disable self-review publication.
-commentOnSelfReview = true
-# Default false. Set true only when PARANG_GITHUB_WEBHOOK_URL and
-# PARANG_GITHUB_WEBHOOK_SECRET are configured. Existing durable records remain
-# polling-only until explicitly opted in.
-useWebhook = false
-# Default REST check-runs (Parang's truth; GitHub UI rollups can differ while
-# pagination is bounded). GraphQL status rollups are an explicit exception.
-ciSource = "rest_check_runs"
-
-# Disabled repositories remain configured but are not polled.
-[[repositories]]
-id = "example-owner-review-only"
-provider = "github"
-externalId = "example-owner/review-only"
-owner = "example-owner"
-name = "review-only"
-defaultBranch = "main"
-enabled = false
-requirePassedCi = true
-requiredCiChecks = []
-commentOnSelfReview = true
-useWebhook = false
-ciSource = "rest_check_runs"
 
 # Chat ingress is optional and accepts only `review <PR URL>`, `status [id]`,
 # and `cancel <id>`. The daemon exposes fixed signed endpoints

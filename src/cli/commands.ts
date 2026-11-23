@@ -1,5 +1,4 @@
 import { ConfigError, loadConfigFile } from "../config/load.js";
-import type { RepositoryConfig } from "../config/types.js";
 import {
   ControlError,
   type ControlErrorCode,
@@ -21,7 +20,7 @@ export interface CliDependencies {
   readonly control?: ControlService;
   readonly createControl?: (endpoint?: string) => ControlService;
   readonly repositories?: RepositoryHostBindingCliApi;
-  readonly loadConfig?: (path: string) => Promise<{ readonly repositories: readonly RepositoryConfig[] }>;
+  readonly loadConfig?: (path: string) => Promise<{ readonly warnings?: readonly string[] }>;
   readonly startDaemon?: (configPath: string) => Promise<void>;
   readonly startReviewWorker?: (configPath: string) => Promise<void>;
   readonly io?: CliIo;
@@ -529,7 +528,7 @@ const localCommands: readonly LocalCommand[] = [
     writesOutput: true,
     run: async ({ positionals }, dependencies) => {
       const config = await (dependencies.loadConfig ?? loadConfigFile)(positionals[0] as string);
-      return { valid: true, repositories: config.repositories.length };
+      return { valid: true, warnings: config.warnings ?? [] };
     },
   },
 ];
@@ -634,15 +633,7 @@ const safeConfigMessages = new Set([
 ]);
 const configReasons = new Set([
   "must be an object",
-  "must be an array",
   "must be a non-empty string",
-  "must be a boolean",
-  "must be a boolean; defaults are not applied",
-  "must be a supported provider",
-  "must be rest_check_runs or graphql_status_check_rollup",
-  "must be an array of unique non-empty exact check names",
-  "must equal the GitHub repository full_name owner/name",
-  "must be a non-negative safe integer",
   "must be an absolute HTTPS origin",
   "must be an HTTPS origin",
   "telegramBotToken and telegramChatId must be supplied together",
@@ -650,7 +641,7 @@ const configReasons = new Set([
   "must configure at least one provider",
 ]);
 const safeConfigPath =
-  /^(?:config|providers|providers\.github(?:\.apiUrl)?|github\.apiUrl|repositories(?:\[\d{1,9}\](?:\.(?:id|provider|externalId|owner|name|defaultBranch|enabled|useWebhook|ciSource|requirePassedCi|requiredCiChecks|commentOnSelfReview))?)?|maxConcurrentReviews|notifications(?:\.(?:discordWebhookUrl|slackWebhookUrl|telegramBotToken|telegramChatId))?|gjc(?:\.preset)?|ingress(?:\.(?:discord|slack)(?:\.(?:guildId|workspaceId|channelId|actorId))?)?)$/;
+  /^(?:config|providers|providers\.github(?:\.apiUrl)?|github\.apiUrl|notifications(?:\.(?:discordWebhookUrl|slackWebhookUrl|telegramBotToken|telegramChatId))?|gjc(?:\.preset)?|ingress(?:\.(?:discord|slack)(?:\.(?:guildId|workspaceId|channelId|actorId))?)?)$/;
 const safeTomlReasons = new Set([
   "array table conflicts with a non-array",
   "table conflicts with a scalar or array",

@@ -10,7 +10,7 @@ import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
   createReviewIngress,
-  seedRepositoryPolicies,
+  reconcileRepositoryPolicies,
 } from "../src/cli/daemon/run.js";
 import { runCli } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
@@ -31,6 +31,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { seedRepositories } from "./fixtures/repositories.js";
 
 let workspaceRoot: string;
 beforeAll(async () => {
@@ -54,9 +55,9 @@ const listedBase = {
   enabled: true,
   requirePassedCi: true,
 };
-/** config.toml lists acme/widget; the daemon seeds it at every start. */
-const config: ParangConfig = { providers: { github: {} }, repositories: [listedBase] };
-// The seeded identity, exactly as seedRepositoryPolicies computes it.
+/** acme/widget is in the repository list (added once, as `parang repo add` would). */
+const config: ParangConfig = { providers: { github: {} } };
+// Its review identity, as the daemon computes it at start.
 const listed = { ...listedBase, reviewConfigId: policyReviewConfigId(listedBase) };
 const ONE_OFF = "other/tool";
 const ONE_OFF_ID = githubRepositoryId(ONE_OFF);
@@ -104,7 +105,7 @@ interface JobView {
 async function makeWorld() {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
-  seedRepositoryPolicies(config, repositories);
+  seedRepositories(repositories, [listedBase]);
   /** GitHub's pull requests, keyed by lowercase `owner/name#number`; only these repositories exist. */
   const pulls = new Map<string, Live>();
   const existing = new Set(["acme/widget", ONE_OFF]);
@@ -239,7 +240,6 @@ async function makeWorld() {
   const controls = createDashboardControls(
     repositories,
     control,
-    3,
     api,
     createReviewIngress(repositories, control, gjcReviewPolicyDigest()),
   );
@@ -292,8 +292,8 @@ async function makeWorld() {
     cli,
     jobs,
     rows,
-    /** What a daemon start does to the database: seed config.toml's repositories. */
-    restart: () => seedRepositoryPolicies(config, repositories),
+    /** What a daemon start does to the database: recompute each row's review identity. */
+    restart: () => reconcileRepositoryPolicies(config, repositories),
     /** One worker poll: claims and executes at most one review. */
     work: async () => runOneReview(repositories, (job) => worker.executeReview(job)),
     /** One full control-plane pass: reconciliation, completed-review and open-PR discovery, pending CI. */
@@ -601,7 +601,7 @@ test("a review queued before its repository's automatic reviews were switched of
   }
 });
 
-test("a repository removed on the dashboard stays removed after a restart reseeds config.toml", async () => {
+test("a repository removed on the dashboard stays removed after a restart", async () => {
   const w = await makeWorld();
   try {
     expect(listedIds((await w.http("/dashboard/api/repositories")).body)).toEqual([listed.id]);

@@ -97,6 +97,7 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
   return apiUrl === undefined ? {} : { apiUrl };
 }
 
+/** Validates one repository's settings (dashboard add and `repo update`). */
 export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   const path = `repositories[${index}]`;
   if (!isRecord(value)) format(path, "must be an object");
@@ -227,52 +228,40 @@ function parseIngress(value: unknown): ChatIngressConfig {
   };
 }
 
+/** Keys older files carry that the database now owns. They are reported, never read or validated. */
+const DATABASE_KEYS: Readonly<Record<string, string>> = {
+  repositories: "[[repositories]]",
+  maxConcurrentReviews: "maxConcurrentReviews",
+};
+
 export function parseConfig(value: unknown): ParangConfig {
   if (!isRecord(value)) format("config", "must be an object");
-  noUnknownKeys(
-    value,
-    ["providers", "repositories", "maxConcurrentReviews", "notifications", "gjc", "ingress"],
-    "config",
-  );
+  noUnknownKeys(value, ["providers", "notifications", "gjc", "ingress", ...Object.keys(DATABASE_KEYS)], "config");
+  const ignored = Object.keys(DATABASE_KEYS)
+    .filter((key) => value[key] !== undefined)
+    .map((key) => DATABASE_KEYS[key]!);
+  const warnings =
+    ignored.length === 0
+      ? []
+      : [
+          `${ignored.join(" and ")} in the config file ${ignored.length === 1 ? "is" : "are"} ignored: ` +
+            'repositories are managed with "parang repo ..." or the dashboard, and review concurrency on the dashboard; both are saved in the database',
+        ];
   if (!isRecord(value.providers)) format("providers", "must be an object");
   const providers: Partial<Record<ConfigProvider, ProviderConfig>> = {};
   for (const [name, provider] of Object.entries(value.providers)) {
     if (!isConfigProvider(name)) format(`providers.${name}`, "is not supported");
     providers[name] = parseProvider(provider, `providers.${name}`);
   }
-  if (!Array.isArray(value.repositories)) format("repositories", "must be an array");
-  const repositories = value.repositories.map(parseRepository);
-  const ids = new Set<string>();
-  const identities = new Set<string>();
-  for (const repository of repositories) {
-    if (ids.has(repository.id)) format("repositories", `contains duplicate id ${repository.id}`);
-    ids.add(repository.id);
-    const identity = `${repository.provider}:${repository.externalId}`;
-    if (identities.has(identity)) format("repositories", `contains duplicate provider/externalId ${identity}`);
-    identities.add(identity);
-    if (!providers[repository.provider])
-      format(`repositories.${repository.id}.provider`, "has no matching provider configuration");
-  }
   const notifications = value.notifications === undefined ? undefined : parseNotifications(value.notifications);
-  const maxConcurrentReviews = value.maxConcurrentReviews;
-  if (
-    maxConcurrentReviews !== undefined &&
-    (typeof maxConcurrentReviews !== "number" ||
-      !Number.isSafeInteger(maxConcurrentReviews) ||
-      maxConcurrentReviews < 0)
-  ) {
-    format("maxConcurrentReviews", "must be a non-negative safe integer");
-  }
-  const validMaxConcurrentReviews = maxConcurrentReviews as number | undefined;
   const gjc = parseGjc(value.gjc);
   const ingress = value.ingress === undefined ? undefined : parseIngress(value.ingress);
   return {
     providers,
-    repositories,
-    ...(validMaxConcurrentReviews === undefined ? {} : { maxConcurrentReviews: validMaxConcurrentReviews }),
     gjc,
     ...(notifications === undefined ? {} : { notifications }),
     ...(ingress === undefined ? {} : { ingress }),
+    ...(warnings.length === 0 ? {} : { warnings }),
   };
 }
 

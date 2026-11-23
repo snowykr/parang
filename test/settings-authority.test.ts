@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runCli } from "../src/cli/main.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -112,6 +113,14 @@ function withRepositories<T>(use: (repositories: Repositories, database: ParangD
   }
 }
 
+const warnings = (stderr: string): string[] =>
+  stderr
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line) as { level: string; message: string })
+    .filter((entry) => entry.level === "warn")
+    .map((entry) => entry.message);
+
 const widget = {
   id: "widget",
   provider: "github" as const,
@@ -123,7 +132,7 @@ const widget = {
 };
 
 test("writing the same GitHub host differently keeps every review identity and the queue", async () => {
-  await writeFile(configPath, "repositories = []\n[providers.github]\n");
+  await writeFile(configPath, "[providers.github]\n");
   withRepositories((repositories) =>
     repositories.createRepository({
       ...widget,
@@ -150,7 +159,7 @@ test("writing the same GitHub host differently keeps every review identity and t
   });
 
   for (const apiUrl of ['"https://api.github.com"', '"https://api.github.com/"']) {
-    await writeFile(configPath, `repositories = []\n[providers.github]\napiUrl = ${apiUrl}\n`);
+    await writeFile(configPath, `[providers.github]\napiUrl = ${apiUrl}\n`);
     await (await startDaemon()).stop();
     withRepositories((repositories, database) => {
       expect(repositories.getRepository("widget")?.reviewConfigId).toBe(reviewConfigId);
@@ -162,4 +171,82 @@ test("writing the same GitHub host differently keeps every review identity and t
       expect(job).toEqual({ review_config_id: reviewConfigId!, completion_code: null });
     });
   }
+}, 60_000);
+
+test("[[repositories]] and maxConcurrentReviews in the file are ignored with one warning", async () => {
+  await writeFile(
+    configPath,
+    `maxConcurrentReviews = 40
+[providers.github]
+
+[[repositories]]
+id = "from-file"
+provider = "github"
+externalId = "acme/from-file"
+owner = "acme"
+name = "from-file"
+defaultBranch = "main"
+enabled = true
+`,
+  );
+  const first = await startDaemon();
+  expect((await first.http("/dashboard/api/concurrency")).body).toMatchObject({ target: 3 });
+  const stderr = await first.stop();
+  const messages = warnings(stderr);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toContain("[[repositories]]");
+  expect(messages[0]).toContain("maxConcurrentReviews");
+  expect(messages[0]).toContain("parang repo");
+  expect(withRepositories((repositories) => repositories.listRepositories())).toEqual([]);
+
+  withRepositories((repositories) => repositories.setDashboardConcurrencyTarget(5));
+  const second = await startDaemon();
+  expect((await second.http("/dashboard/api/concurrency")).body).toMatchObject({ target: 5 });
+  await second.stop();
+
+  const output: string[] = [];
+  const errors: string[] = [];
+  expect(
+    await runCli(["config", "validate", configPath, "--json"], {
+      io: { writeStdout: (value) => output.push(value), writeStderr: (value) => errors.push(value) },
+    }),
+  ).toBe(0);
+  expect(errors).toEqual([]);
+  const validated = JSON.parse(output.join("")) as { ok: boolean; data: { valid: boolean; warnings: string[] } };
+  expect(validated.ok).toBeTrue();
+  expect(validated.data.warnings).toEqual(messages);
+}, 60_000);
+
+test("a dashboard-added repository also listed in the file under another id does not stop the daemon", async () => {
+  await writeFile(configPath, "[providers.github]\n");
+  const first = await startDaemon();
+  const added = await first.http("/dashboard/api/repositories", {
+    repositoryUrl: "https://github.com/acme/widget",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: true,
+    commentOnSelfReview: true,
+  });
+  expect(added.status).toBe(201);
+  await first.stop();
+
+  await writeFile(
+    configPath,
+    `[providers.github]
+
+[[repositories]]
+id = "widget"
+provider = "github"
+externalId = "acme/widget"
+owner = "acme"
+name = "widget"
+defaultBranch = "main"
+enabled = true
+`,
+  );
+  const second = await startDaemon();
+  expect(((await second.http("/dashboard/api/repositories")).body as { id: string }[]).map((row) => row.id)).toEqual([
+    (added.body as { id: string }).id,
+  ]);
+  await second.stop();
 }, 60_000);

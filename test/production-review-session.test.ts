@@ -217,7 +217,7 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
         getPullRequestReviews: async () => [],
       } as unknown as GhGateway);
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "github-token",
@@ -328,7 +328,7 @@ test("a delayed POST response preserves a newer same-head request for discovery 
       },
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
@@ -350,7 +350,7 @@ test("a delayed POST response preserves a newer same-head request for discovery 
     recordRequest();
     expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: newerRequest }]);
     const control = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
       seams: { gateway },
@@ -407,7 +407,7 @@ test.each([
       ],
     } as unknown as GhGateway);
     const control = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
       seams: { gateway },
@@ -688,7 +688,7 @@ test("rate-limited startup refreshes stable publisher identity before publishing
     let verifyCalls = 0;
     let posts = 0;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "secret",
@@ -753,7 +753,7 @@ test("scheduler retries a pre-POST transient deferral with the original sealed n
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations WHERE state = 'RESERVED'")
         .get()!.count > 0;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "secret",
@@ -857,7 +857,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
     let publicationObservations = 0;
     const bodies: string[] = [];
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "secret",
@@ -972,8 +972,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
 });
 
 function executionConfigText(preset: string): string {
-  const { reviewConfigId: _reviewConfigId, policyDigest: _policyDigest, ...savedRepository } = repository;
-  return JSON.stringify({ providers: { github: {} }, repositories: [savedRepository], gjc: { preset } });
+  return JSON.stringify({ providers: { github: {} }, gjc: { preset } });
 }
 
 function submittedReview(id: number): PullRequestReview {
@@ -1042,7 +1041,7 @@ for (const scenario of [
       let durableRepository: RepositoryInput = configured;
       if (scenario === "registered_only") {
         const onboarding = createProductionRepositoryCliApi({
-          config: { providers: { github: {} }, repositories: [] },
+          config: { providers: { github: {} } },
           repositories,
           gateway: {
             run: async () => ({
@@ -1062,7 +1061,7 @@ for (const scenario of [
       if (scenario === "durable_policy_update") {
         repositories.upsertRepository({ ...configured, githubHost: "github.com" });
         const administration = createProductionRepositoryCliApi({
-          config: { providers: { github: {} }, repositories: [configured] },
+          config: { providers: { github: {} } },
           repositories,
           gateway: {} as GhGateway,
           webhookUrl: "",
@@ -1151,10 +1150,7 @@ for (const scenario of [
         },
       } as unknown as GhGateway);
       const runtime = await createProductionReviewWorkerRuntime({
-        config: {
-          providers: { github: {} },
-          repositories: scenario === "registered_only" ? [] : [configured],
-        },
+        config: { providers: { github: {} } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "secret",
@@ -1513,7 +1509,7 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
       let cleaned = false;
       let posts = 0;
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
@@ -1605,7 +1601,7 @@ for (const scenario of ["deadline", "shutdown"] as const) {
         releaseStall = resolveStall;
       });
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
@@ -1781,7 +1777,7 @@ test("an abort between the two preflights skips the sealed-target reads and stil
     let posts = 0;
     let cleaned = false;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
@@ -1856,7 +1852,7 @@ test("a deadline that lands inside the sealed-target preflight releases the rese
     let posts = 0;
     let cleaned = false;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
@@ -2004,7 +2000,7 @@ process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
       });
     };
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner,
       environment: {
@@ -2296,7 +2292,7 @@ test.each([
       };
     };
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner: createSupervisedCommandRunner(release.fd, prepare),
       executionDatabasePath: databasePath,
@@ -2421,7 +2417,7 @@ test("a deadline inside the post-analysis confirmation read terminates its super
     };
     let cleaned = false;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner: createSupervisedCommandRunner(release.fd, prepare),
       environment: {
@@ -2537,7 +2533,7 @@ test("the post-deadline closure probe starts live and through the review gateway
       };
     };
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner: createSupervisedCommandRunner(release.fd, prepare),
       environment: {
@@ -2636,7 +2632,7 @@ test("a 403 on the post-deadline closure probe blocks the session startup gate",
       };
     };
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner: createSupervisedCommandRunner(release.fd, prepare),
       environment: {
@@ -2721,7 +2717,7 @@ for (const scenario of ["budget", "shutdown"] as const) {
         };
       };
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         runner: createSupervisedCommandRunner(release.fd, prepare),
         environment: {
@@ -2856,7 +2852,7 @@ test("an abort inside admission CI binds every review read and terminates its su
       });
     };
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner,
       environment: {
@@ -3001,7 +2997,7 @@ test("shutdown drains the stalled identity-recovery read, releases the child and
     // Real gateway over the real supervised runner: the 403 on the startup
     // identity probe is the only input that leaves the viewer id unresolved.
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner: createSupervisedCommandRunner(release.fd, prepare),
       environment: {
@@ -3133,7 +3129,7 @@ test("an aborted review's stalled remote-state read no longer holds the worker s
       return Promise.resolve({ exitCode: 0, stdout: response, stderr: "" });
     };
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner,
       environment: {
@@ -3220,7 +3216,7 @@ test.each([
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
@@ -3269,7 +3265,7 @@ test.each([
       throw new Error("generic runner must not execute");
     };
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       executionDatabasePath: join(root, "database.sqlite"),
       ...(mode === "generic" ? { runner: generic } : {}),
@@ -3355,7 +3351,7 @@ async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" |
       return { ...request, args };
     });
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       repositories,
       runner,
       executionDatabasePath: databasePath,
@@ -3619,7 +3615,7 @@ test.each([
       return { ...request, args };
     });
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner,
       executionDatabasePath: databasePath,
@@ -3732,7 +3728,7 @@ test("worker protects preparation and pending cleanup from the workspace janitor
       releaseCleanup = resolve;
     });
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
@@ -3789,7 +3785,7 @@ test.each([
     const job = reviewJob(description);
     const name = `acme-widget-pr7-a${job.claimToken}`;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
       seams: {
@@ -3846,7 +3842,7 @@ test("each native review receives a fresh 60-minute deadline and drains after ex
     let signal: AbortSignal | undefined;
     let cleaned = false;
     runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
@@ -3937,7 +3933,7 @@ test.each([
     let reviewSignal: AbortSignal | undefined;
     let timeoutRecheckRead = false;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
@@ -4023,7 +4019,7 @@ test("production rejects malformed analysis without reflecting model stdout into
     const job = admitNativeJob(repositories);
     let posts = 0;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
@@ -4079,7 +4075,7 @@ test("production reloads the execution preset for each review", async () => {
     } as unknown as GhGateway);
     const registry = new PrometheusMetrics();
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       configPath,
       repositories,
       environment: {
@@ -4146,7 +4142,7 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
       getPullRequestReviews: async () => reviews,
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       configPath,
       repositories,
       environment: {
@@ -4216,7 +4212,7 @@ test("production rejects malformed or unreadable execution config without stale 
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       configPath,
       repositories,
       environment: {
@@ -4279,7 +4275,7 @@ test("production keeps queued admission identity stable across a preset-only edi
       getPullRequestReviews: async () => reviews,
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       configPath,
       repositories,
       environment: {
@@ -4299,7 +4295,7 @@ test("production keeps queued admission identity stable across a preset-only edi
       },
     });
     const control = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
       seams: { gateway },
@@ -4329,7 +4325,7 @@ test("production publishes a review when the file names the same GitHub host dif
   const configPath = join(root, "config.json");
   const database = new ParangDatabase(":memory:");
   const configText = (apiUrl?: string) =>
-    JSON.stringify({ providers: { github: apiUrl === undefined ? {} : { apiUrl } }, repositories: [] });
+    JSON.stringify({ providers: { github: apiUrl === undefined ? {} : { apiUrl } } });
   try {
     await writeFile(configPath, configText());
     const repositories = new Repositories(database);
@@ -4354,7 +4350,7 @@ test("production publishes a review when the file names the same GitHub host dif
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [] },
+      config: { providers: { github: {} } },
       configPath,
       repositories,
       environment: {
@@ -4373,7 +4369,7 @@ test("production publishes a review when the file names the same GitHub host dif
       },
     });
     const control = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [] },
+      config: { providers: { github: {} } },
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
       seams: { gateway },
@@ -4420,7 +4416,7 @@ test("production rejects exact-head drift after long-running analysis", async ()
       },
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
@@ -4456,7 +4452,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as cons
       let posts = 0;
       const advancedHead = "f".repeat(40);
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
@@ -4713,7 +4709,7 @@ for (const scenario of ["verified", "bom", "missing_bytes", "quote_mismatch", "r
       let posts = 0;
       let reads = 0;
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
@@ -4832,7 +4828,7 @@ test("review worker rejects durable host drift before reading pull requests or c
       },
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
@@ -4869,11 +4865,9 @@ test("review worker rejects a reloaded provider-host change before GitHub reads"
   try {
     const repositories = new Repositories(database);
     const job = admitNativeJob(repositories, { ...repository, githubHost: "github.com" });
-    const { reviewConfigId: _reviewConfigId, policyDigest: _policyDigest, ...savedRepository } = repository;
     const configText = (apiUrl?: string) =>
       JSON.stringify({
         providers: { github: apiUrl === undefined ? {} : { apiUrl } },
-        repositories: [savedRepository],
         gjc: { preset: "review-luna" },
       });
     await writeFile(configPath, configText());
@@ -4896,7 +4890,7 @@ test("review worker rejects a reloaded provider-host change before GitHub reads"
       },
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       configPath,
       repositories,
       environment: {
@@ -4939,7 +4933,7 @@ test("production isolates a drifting PR from the remaining CI refresh batch", as
       },
     } as unknown as GhGateway);
     const runtime = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
@@ -5024,7 +5018,7 @@ for (const running of [false, true]) {
           },
         } as unknown as GhGateway);
         const runtime = await createProductionReviewWorkerRuntime({
-          config: { providers: { github: {} }, repositories: [configured] },
+          config: { providers: { github: {} } },
           repositories,
           environment: {
             PARANG_GITHUB_USER_TOKEN: "github-token",
@@ -5044,7 +5038,7 @@ for (const running of [false, true]) {
           },
         });
         const control = await createProductionControlRuntime({
-          config: { providers: { github: {} }, repositories: [configured] },
+          config: { providers: { github: {} } },
           repositories,
           environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
           seams: { gateway },
@@ -5138,7 +5132,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         getPullRequestReviews: async () => [],
       } as unknown as GhGateway);
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository], gjc: { preset } },
+        config: { providers: { github: {} }, gjc: { preset } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "github-token",
@@ -5156,7 +5150,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         },
       });
       const control = await createProductionControlRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
         seams: { gateway },
@@ -5308,7 +5302,7 @@ test("an abort inside the final PR read terminates its supervised child and star
       };
     };
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner: createSupervisedCommandRunner(release.fd, prepare),
       environment: {
@@ -5417,7 +5411,7 @@ test("a 403 through the review-path gateway blocks the worker startup gate", asy
       throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
     };
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner,
       environment: {
@@ -5482,7 +5476,6 @@ async function headFirstReviewHarness(
   onSession: (session: {
     readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
   }) => void | Promise<void> = () => {},
-  configured: typeof repository = repository,
 ): Promise<{
   readonly runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
   readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
@@ -5547,13 +5540,13 @@ async function headFirstReviewHarness(
     },
   } as unknown as GhGateway);
   const control = await createProductionControlRuntime({
-    config: { providers: { github: {} }, repositories: [configured] },
+    config: { providers: { github: {} } },
     repositories,
     environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
     seams: { gateway },
   });
   const runtime = await createProductionReviewWorkerRuntime({
-    config: { providers: { github: {} }, repositories: [configured] },
+    config: { providers: { github: {} } },
     repositories,
     environment: {
       PARANG_GITHUB_USER_TOKEN: "github-token",
@@ -5703,29 +5696,24 @@ test.each([
     const sealedEpoch = "2026-09-03T00:00:00.000Z";
     const liveEpoch = rediscovered === "the admitted request" ? sealedEpoch : "2026-09-03T00:05:00.000Z";
     const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch, checks: [] };
-    const harness = await headFirstReviewHarness(
-      repositories,
-      authority,
-      async ({ control }) => {
-        // The control loop observes the same passed head again mid-run, with
-        // or without a `/re-review` having re-added the request meanwhile.
-        if (liveEpoch !== sealedEpoch) {
-          authority.requestedAt = liveEpoch;
-          repositories.upsertReviewRequest({
-            repositoryId: repository.id,
-            pullRequestNumber: 7,
-            headSha,
-            source: "poll",
-            requestedAt: liveEpoch,
-          });
-        }
-        const observation = await control.refreshCi(configured, 7, headSha);
-        expect(observation).toMatchObject({ headSha, status: "PASSED" });
-        processCiObservation(repositories, observation!);
-        processCiObservation(repositories, observation!);
-      },
-      configured,
-    );
+    const harness = await headFirstReviewHarness(repositories, authority, async ({ control }) => {
+      // The control loop observes the same passed head again mid-run, with
+      // or without a `/re-review` having re-added the request meanwhile.
+      if (liveEpoch !== sealedEpoch) {
+        authority.requestedAt = liveEpoch;
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestedAt: liveEpoch,
+        });
+      }
+      const observation = await control.refreshCi(configured, 7, headSha);
+      expect(observation).toMatchObject({ headSha, status: "PASSED" });
+      processCiObservation(repositories, observation!);
+      processCiObservation(repositories, observation!);
+    });
     repositories.upsertRepository({ ...configured, githubHost: "github.com" });
     repositories.upsertReviewRequest({
       repositoryId: repository.id,
@@ -6177,7 +6165,6 @@ test.each([
     const production = createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest());
     await dispatchDaemonWebhook(
       repositories,
-      { providers: { github: {} }, repositories: [configured] },
       { ...harness.control, webhookDebounceMs: 1, diagnose: ({ error }) => dispatched.reject(error) },
       {
         deliveryId: "check-suite-completed",
@@ -6360,18 +6347,13 @@ test.each([
       checks: history === "passed only" ? passed : [],
     };
     let stopWorker: (() => Promise<void>) | undefined;
-    const harness = await headFirstReviewHarness(
-      repositories,
-      authority,
-      async () => {
-        if (stopWorker === undefined) return;
-        const stop = stopWorker;
-        stopWorker = undefined;
-        // A worker deploy lands while the analysis is still running.
-        await stop();
-      },
-      configured,
-    );
+    const harness = await headFirstReviewHarness(repositories, authority, async () => {
+      if (stopWorker === undefined) return;
+      const stop = stopWorker;
+      stopWorker = undefined;
+      // A worker deploy lands while the analysis is still running.
+      await stop();
+    });
     stopWorker = harness.runtime.stopReviewRuntime;
     repositories.upsertRepository({ ...configured, githubHost: "github.com" });
     repositories.upsertReviewRequest({
@@ -6465,7 +6447,7 @@ async function unresolvedPostHarness(repositories: Repositories, requestedAt: st
     },
   } as unknown as GhGateway);
   const options = {
-    config: { providers: { github: {} }, repositories: [repository] },
+    config: { providers: { github: {} } },
     repositories,
     environment: {
       PARANG_GITHUB_USER_TOKEN: "github-token",

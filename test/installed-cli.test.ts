@@ -116,7 +116,7 @@ test("isolated user-prefix executable supports every command outside the checkou
   };
   const makeServer = () => {
     const lifecycle = createProductionRepositoryCliApi({
-      config: { providers: {}, repositories: [] },
+      config: { providers: {} },
       repositories,
       gateway,
       webhookUrl: "https://example.test/webhook",
@@ -125,7 +125,6 @@ test("isolated user-prefix executable supports every command outside the checkou
     const controls = createDashboardControls(
       repositories,
       observationRuntime,
-      3,
       lifecycle,
       createReviewIngress(repositories, observationRuntime, gjcReviewPolicyDigest()),
     );

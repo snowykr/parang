@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
+import { reconcileRepositoryPolicies } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { githubRepositoryId } from "../src/config/load.js";
@@ -39,7 +39,7 @@ function makeGateway(
 function apiFor(
   repositories: Repositories,
   gateway: GhGateway = makeGateway(),
-  config: ParangConfig = { providers: {}, repositories: [] },
+  config: ParangConfig = { providers: {} },
 ) {
   return createProductionRepositoryCliApi({
     config,
@@ -252,11 +252,11 @@ test("policy updates reject unknown and malformed fields without changing durabl
   }
 });
 
-test("seeding preserves durable repository mutations and rejects provider host rebinding", () => {
+test("a start keeps durable repository settings and rejects provider host rebinding", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const config: ParangConfig = { providers: {}, repositories: [baseRepository] };
+    const config: ParangConfig = { providers: {} };
     const mutated = {
       ...baseRepository,
       enabled: true,
@@ -268,7 +268,7 @@ test("seeding preserves durable repository mutations and rejects provider host r
     };
     repositories.upsertRepository({ ...mutated, githubHost: "github.com", reviewConfigId: "stale" });
 
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
     const first = repositories.listRepositories()[0]!;
     expect(first).toMatchObject({
       useWebhook: true,
@@ -283,7 +283,7 @@ test("seeding preserves durable repository mutations and rejects provider host r
       ...config,
       providers: { github: { apiUrl: "https://github.enterprise.example" } },
     };
-    expect(() => seedRepositoryPolicies(providerConfig, repositories)).toThrow(
+    expect(() => reconcileRepositoryPolicies(providerConfig, repositories)).toThrow(
       /durably bound to GitHub host github\.com/,
     );
     expect(repositories.listRepositories()[0]).toMatchObject({
@@ -295,16 +295,15 @@ test("seeding preserves durable repository mutations and rejects provider host r
   }
 });
 
-test("seeding binds an unbound durable-only repository to the configured host", () => {
+test("a start binds an unbound durable-only repository to the configured host", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(baseRepository);
     const config: ParangConfig = {
       providers: { github: { apiUrl: "https://github.enterprise.example" } },
-      repositories: [],
     };
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
     expect(repositories.listRepositories()).toMatchObject([
       {
         id: baseRepository.id,
@@ -318,31 +317,7 @@ test("seeding binds an unbound durable-only repository to the configured host", 
   }
 });
 
-test("seeding does not overwrite durable enabled state when the TOML bootstrap default changes", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const initiallyEnabled: ParangConfig = { providers: {}, repositories: [baseRepository] };
-    repositories.upsertRepository({
-      ...baseRepository,
-      githubHost: "github.com",
-      reviewConfigId: policyReviewConfigId(baseRepository),
-    });
-
-    seedRepositoryPolicies(
-      { ...initiallyEnabled, repositories: [{ ...baseRepository, enabled: false }] },
-      repositories,
-    );
-
-    const persisted = repositories.listRepositories()[0]!;
-    expect(persisted.enabled).toBe(true);
-    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted));
-  } finally {
-    database.close();
-  }
-});
-
-test("seeding revokes stale work without replaying sealed authority and permits fresh authenticated admission", async () => {
+test("a start revokes stale work without replaying sealed authority and permits fresh authenticated admission", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -374,10 +349,9 @@ test("seeding revokes stale work without replaying sealed authority and permits 
     if (staleJob === null) throw new Error("expected a queued CLI-only repository review");
     const changedConfig: ParangConfig = {
       providers: {},
-      repositories: [],
     };
 
-    seedRepositoryPolicies(changedConfig, repositories);
+    reconcileRepositoryPolicies(changedConfig, repositories);
 
     const persisted = repositories.listRepositories()[0]!;
     expect(persisted).toMatchObject({

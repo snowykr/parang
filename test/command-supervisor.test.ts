@@ -112,7 +112,8 @@ async function fixture() {
   if (!custody.markMaterialized(identity)) throw new Error("expected materialized custody");
   const executionId = custody.beginExecution(identity);
   const configPath = join(root, "config.toml");
-  await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+  repositories.setDashboardConcurrencyTarget(0);
+  await writeFile(configPath, "[providers.github]\n");
   const retention = { required: false };
   return {
     root,
@@ -179,7 +180,7 @@ async function replacement(f: Awaited<ReturnType<typeof fixture>>) {
     `
 import { runReviewWorker } from ${JSON.stringify(new URL("../src/cli/review-worker.ts", import.meta.url).href)};
 const running = runReviewWorker(process.env.CONFIG, {
-  maxConcurrentReviews: 0, executeReview: async () => { throw new Error('paused replacement must not execute'); },
+  executeReview: async () => { throw new Error('paused replacement must not execute'); },
   isWorktreeReclaimable: () => true,
 });
 // The cleanup is before the metrics listener; a reachable listener proves startup replay completed.

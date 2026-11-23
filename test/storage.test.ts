@@ -3953,9 +3953,9 @@ test("a positive empty-poll probe does not bypass the atomic claim recheck", () 
 test("a seven-slot worker pump stops after its first empty claim", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
+  repositories.setDashboardConcurrencyTarget(7);
   const claim = spyOn(repositories, "claimNextReviewJob");
   const stop = startReviewWorkerLifecycle(repositories, {
-    maxConcurrentReviews: 7,
     reviewPollIntervalMs: 60_000,
     executeReview: async () => {
       throw new Error("empty worker must not execute a review");

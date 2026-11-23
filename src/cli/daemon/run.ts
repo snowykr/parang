@@ -32,6 +32,7 @@ import {
   SlackTransport,
   TelegramTransport,
 } from "../../notifications/outbox.js";
+import { StructuredLogger } from "../../observability/logger.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
 import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../../runtime/production.js";
@@ -69,6 +70,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     }
   }
   const config = await loadConfigFile(configPath);
+  for (const warning of config.warnings ?? []) new StructuredLogger().warn(warning);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
   const webhookSecret = process.env.PARANG_GITHUB_WEBHOOK_SECRET;
   const port = portFromEnvironment("PARANG_HTTP_PORT", 8787);
@@ -81,7 +83,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
   let databaseClosed = false;
   try {
     const repositories = new Repositories(database);
-    seedRepositoryPolicies(config, repositories);
+    reconcileRepositoryPolicies(config, repositories);
     const createdRuntime =
       runtime ??
       (await createProductionControlRuntime({
@@ -91,25 +93,13 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         metrics,
       }));
     if (shutdown.signal.aborted) return;
-    const repositoryDashboard = repositories as unknown as DashboardRepositoryApi;
-    const durableConcurrency = repositoryDashboard.getDashboardConcurrency?.();
-    const initialConcurrency = durableConcurrency ?? config.maxConcurrentReviews ?? 3;
-    const runtimeWithConcurrency = createdRuntime as DaemonRuntimeWithConcurrency;
-    const daemonRuntime = {
-      ...createdRuntime,
-      metrics,
-      reconciliationIntervalMs,
-      maxConcurrentReviews: initialConcurrency,
-      ...(runtimeWithConcurrency.setConcurrencyTarget === undefined
-        ? {}
-        : { setConcurrencyTarget: runtimeWithConcurrency.setConcurrencyTarget }),
-    };
+    const daemonRuntime = { ...createdRuntime, metrics, reconciliationIntervalMs };
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
-    await provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
+    await provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
     if (shutdown.signal.aborted) return;
     const webhookConvergenceTimer = setInterval(() => {
-      void provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch(
-        (error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }),
+      void provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch((error) =>
+        daemonRuntime.diagnose?.({ component: "reconciliation", error }),
       );
     }, pollIntervalMs);
     const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
@@ -126,13 +116,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     const dashboardUser = process.env.PARANG_DASHBOARD_USER;
     const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
     const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
-    const controls = createDashboardControls(
-      repositories,
-      daemonRuntime,
-      initialConcurrency,
-      repositoryLifecycle,
-      ingress,
-    );
+    const controls = createDashboardControls(repositories, daemonRuntime, repositoryLifecycle, ingress);
     const control =
       controlToken === undefined
         ? undefined
@@ -163,8 +147,8 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
           ? {}
           : {
               secret: webhookSecret,
-              dispatch: async (webhook: Parameters<typeof dispatchDaemonWebhook>[3]) => {
-                await dispatchDaemonWebhook(repositories, config, daemonRuntime, webhook);
+              dispatch: async (webhook: Parameters<typeof dispatchDaemonWebhook>[2]) => {
+                await dispatchDaemonWebhook(repositories, daemonRuntime, webhook);
                 await dispatchGitHubWebhookReview(ingress.reviews, webhook, ingress.targets);
               },
             }),
@@ -193,24 +177,7 @@ interface ReviewIngress {
   readonly targets: GitHubRepositoryTargets;
 }
 
-interface DaemonRuntimeWithConcurrency extends ControlPlaneRuntime {
-  readonly getConcurrencyTarget?: () => number;
-  readonly setConcurrencyTarget?: (target: number) => number;
-}
-
 interface DashboardRepositoryApi {
-  readonly dashboardStatus?: () => DashboardStatus;
-  readonly dashboardConcurrency?: (defaultConcurrency?: number) => {
-    readonly limit: number;
-    readonly active: number;
-    readonly queued?: number;
-  };
-  readonly getDashboardConcurrency?: () => number | undefined;
-  readonly setDashboardConcurrency?: (target: number) => {
-    readonly limit: number;
-    readonly active: number;
-    readonly queued?: number;
-  };
   readonly setReviewPriority?: (jobId: string, priority: number) => unknown;
   readonly setReviewJobPriority?: (jobId: string, priority: number) => unknown;
   readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
@@ -234,42 +201,12 @@ interface DashboardRepositoryApi {
 export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
   repositories: Repositories,
   runtime: Runtime,
-  defaultConcurrency: number,
   repositoryLifecycle: RepositoryCliApi,
   ingress: ReviewIngress,
 ): DashboardControl {
   const store = repositories as unknown as DashboardRepositoryApi;
-  const worker = runtime as DaemonRuntimeWithConcurrency;
-  const readConcurrency = (): { target: number; active: number; queued: number } => {
-    const persisted = store.dashboardConcurrency?.();
-    const target =
-      store.getDashboardConcurrency?.() ??
-      worker.getConcurrencyTarget?.() ??
-      worker.maxConcurrentReviews ??
-      persisted?.limit ??
-      3;
-    return { target, active: persisted?.active ?? 0, queued: persisted?.queued ?? 0 };
-  };
-  const status = (): DashboardStatus => {
-    const projection = store.dashboardStatus?.() ?? {
-      cards: [],
-      jobs: [],
-      waitingForCi: [],
-      completedReviews: [],
-      requested: [],
-      queueDepth: 0,
-      concurrency: { target: defaultConcurrency, active: 0 },
-    };
-    const target =
-      store.getDashboardConcurrency?.() ??
-      worker.getConcurrencyTarget?.() ??
-      worker.maxConcurrentReviews ??
-      projection.concurrency.target;
-    return {
-      ...projection,
-      concurrency: { target, active: projection.concurrency.active },
-    };
-  };
+  // The saved dashboard target, or three when none has been saved.
+  const status = (): DashboardStatus => repositories.dashboardStatus();
   const setPriority = (jobId: string, priority: number): "updated" | "not_found" | "conflict" => {
     const result =
       store.setReviewJobPriority !== undefined
@@ -315,15 +252,10 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissCompletedCard(repositoryId, pullRequestNumber, headSha),
     dismissStopped: (jobId, stopToken) => store.dismissStoppedCard(jobId, stopToken),
-    concurrency: () => {
-      const current = readConcurrency();
-      return { target: current.target, active: current.active };
-    },
+    concurrency: () => repositories.dashboardStatus().concurrency,
     setConcurrency: (value: number) => {
-      const persisted = store.setDashboardConcurrency?.(value);
-      const target = persisted?.limit ?? value;
-      worker.setConcurrencyTarget?.(target);
-      return { target, active: persisted?.active ?? readConcurrency().active };
+      repositories.setDashboardConcurrencyTarget(value);
+      return repositories.dashboardStatus().concurrency;
     },
     submitReview: async (pullRequestUrl: string) => {
       // A manual review needs no listing and no automatic-review toggle: any
@@ -756,7 +688,11 @@ function jsonInteractionType(body: string): number | undefined {
   }
 }
 
-export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
+/**
+ * Recomputes each repository row's review identity at start. Rows keep their own
+ * settings; nothing is read from or created by the config file.
+ */
+export function reconcileRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config) ?? "github.com";
   const policyDigest = gjcReviewPolicyDigest();
   for (const repository of repositories.listRepositories()) {
@@ -764,15 +700,6 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       throw new Error(
         `Repository ${repository.id} is durably bound to GitHub host ${repository.githubHost}; configured host is ${githubHost}`,
       );
-  }
-  for (const repository of config.repositories) {
-    const reviewConfigId = policyReviewConfigId(repository, githubHost);
-    repositories.seedRepository({
-      ...repository,
-      reviewConfigId,
-      policyDigest,
-      githubHost,
-    });
   }
   for (const repository of repositories.listRepositories()) {
     repositories.reconcileRepositoryPolicy(
@@ -785,8 +712,7 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
   }
 }
 
-export async function provisionSeededRepositories(
-  _config: ParangConfig,
+export async function provisionRepositoryWebhooks(
   repositories: Repositories,
   lifecycle: RepositoryCliApi,
   rateLimitGate?: RateLimitGate,

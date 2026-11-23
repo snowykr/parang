@@ -2,12 +2,13 @@ import { expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDashboardControls, seedRepositoryPolicies } from "../src/cli/daemon/run.js";
+import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { seedRepositories } from "./fixtures/repositories.js";
 
 async function fixture(
   databasePath = ":memory:",
@@ -25,8 +26,8 @@ async function fixture(
     enabled: true,
     requirePassedCi: false,
   };
-  const config = { providers: {}, repositories: [repository] };
-  seedRepositoryPolicies(config, repositories);
+  const config = { providers: {} };
+  seedRepositories(repositories, [repository]);
   let head = "a".repeat(40);
   let open = true;
   let failure = false;
@@ -73,9 +74,8 @@ async function fixture(
         throw new Error("This test must not execute a model");
       },
     },
-    3,
     api,
-    {} as Parameters<typeof createDashboardControls>[4],
+    {} as Parameters<typeof createDashboardControls>[3],
   );
   const handler = createDashboardHandler({ controls });
   const retry = () =>

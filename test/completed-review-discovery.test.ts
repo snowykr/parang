@@ -18,7 +18,7 @@ const repository = {
   requirePassedCi: false,
   reviewConfigId: "c".repeat(64),
 };
-const config = { providers: { github: {} }, repositories: [repository] };
+const config = { providers: { github: {} } };
 const reviewAt = "2026-08-20T00:01:00.000Z";
 const requestAt = "2026-08-19T00:01:00.000Z";
 
@@ -136,7 +136,7 @@ test.each([
                 : body,
     };
     const runtime = await createProductionControlRuntime({
-      config: { ...config, repositories: [configured] },
+      config: { ...config },
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "token" },
       seams: { gateway: gatewayFor(new Map([[1, pr]]), new Map([[1, [published]]])) },

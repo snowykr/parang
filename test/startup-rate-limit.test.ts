@@ -24,7 +24,7 @@ const repository = {
   requirePassedCi: false,
   reviewConfigId: "a".repeat(64),
 };
-const config = { providers: { github: {} }, repositories: [repository] };
+const config = { providers: { github: {} } };
 
 function gatewayThatRateLimits(gate: RateLimitGate): GhGateway {
   return {
@@ -178,7 +178,7 @@ test("managed identity startup feeds exact assignment discovery and dashboard au
     };
     const runtime = await createProductionControlRuntime({
       ...runtimeOptions(repositories, gateway),
-      config: { ...config, repositories: [managedRepository] },
+      config: { ...config },
     });
     expect(runtime.githubLogin).toBe("mona-cat_octo");
     expect(repositories.getGitHubIdentity("github.com")).toBe("mona-cat_octo");
@@ -214,7 +214,7 @@ test("managed identity startup feeds exact assignment discovery and dashboard au
     expect(calls.filter((args) => args[0] === "pr")).toHaveLength(4);
     const restarted = await createProductionControlRuntime({
       ...runtimeOptions(repositories, gatewayThatRateLimits(new RateLimitGate())),
-      config: { ...config, repositories: [managedRepository] },
+      config: { ...config },
     });
     expect(restarted.githubLogin).toBe("mona-cat_octo");
     expect(restarted.rateLimitGate?.isBlocked()).toBeTrue();
@@ -327,7 +327,7 @@ test("a 403 at the startup identity probe blocks the gate through the real gatew
     repositories.recordGitHubIdentity("github.com", "reviewer");
     const calls: string[] = [];
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner: async (request) => {
         calls.push(request.args.join(" "));
@@ -361,7 +361,7 @@ test("a 403 on a review-path read blocks the gate and pauses the worker pump", a
     repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     let sessionStarted = false;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       runner: async (request) => {
         if (request.command !== "gh") throw new Error(`unexpected command ${request.command}`);

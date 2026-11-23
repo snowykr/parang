@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test";
-import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
-import { type DaemonRuntime, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
+import { provisionRepositoryWebhooks } from "../src/cli/daemon/run.js";
+import { type DaemonRuntime, startDaemonLifecycle } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import {
   makeDescriptionSnapshotKey,
   type PublicationIntentV2Identity,
@@ -110,11 +109,10 @@ test("fresh enabled TOML repositories default to polling without webhook provisi
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const config = { providers: {}, repositories: [{ ...repository, enabled: true }] };
     repositories.seedRepository(repository);
     const provisioned: string[] = [];
 
-    await provisionSeededRepositories(config, repositories, {
+    await provisionRepositoryWebhooks(repositories, {
       add: async (candidate) => {
         provisioned.push(candidate.id);
       },
@@ -150,7 +148,7 @@ test("rate-limited startup opt-in webhook provisioning does not stop the daemon"
       webhookSecret: "fixture-secret",
     });
     const rateLimit = new RateLimitGate();
-    await expect(provisionSeededRepositories(config, repositories, lifecycle, rateLimit)).resolves.toBeUndefined();
+    await expect(provisionRepositoryWebhooks(repositories, lifecycle, rateLimit)).resolves.toBeUndefined();
     expect(attempted).toBe(1);
     expect(rateLimit.isBlocked()).toBeTrue();
     expect(repositories.listRepositories()[0]).toMatchObject({
@@ -162,27 +160,6 @@ test("rate-limited startup opt-in webhook provisioning does not stop the daemon"
     database.close();
   }
 });
-test("startup repository seeding surfaces conflicting local repository identities", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-
-    expect(() =>
-      seedRepositoryPolicies(
-        {
-          providers: {},
-          repositories: [{ ...repository, id: "repo-2", enabled: true }],
-        },
-        repositories,
-      ),
-    ).toThrow(RepositoryIdentityConflictError);
-    expect(repositories.listRepositories()).toMatchObject([repository]);
-  } finally {
-    database.close();
-  }
-});
-
 test("a reconciliation cycle never reauthors an intent captured before an earlier repository awaited GitHub", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -227,7 +204,7 @@ test("a reconciliation cycle never reauthors an intent captured before an earlie
       webhookUrl: "https://parang.example/webhook",
       webhookSecret: "fixture-secret",
     });
-    const reconciling = provisionSeededRepositories(config, repositories, lifecycle);
+    const reconciling = provisionRepositoryWebhooks(repositories, lifecycle);
     await began;
     await lifecycle.update!("b", { useWebhook: false });
     release();

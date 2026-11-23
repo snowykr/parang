@@ -155,11 +155,7 @@ async function expectControlError(
 
 test("repo show exposes safe durable webhook reconciliation status", async () => {
   const base = fixture();
-  const runtime = {
-    repositories: [
-      { id: repository.id, enabled: true, useWebhook: true, webhookState: "enabling", pendingCi: 0, queuedReviews: 0 },
-    ],
-  };
+  const runtime = {};
   const { service } = fixture({
     controls: {
       repositories: {
@@ -611,7 +607,7 @@ test("control onboarding persists managed-owner repositories using canonical gat
       },
     } as unknown as GhGateway;
     const lifecycle = createProductionRepositoryCliApi({
-      config: { providers: { github: { apiUrl: "https://api.github.com" } }, repositories: [] },
+      config: { providers: { github: { apiUrl: "https://api.github.com" } } },
       repositories,
       gateway,
       webhookUrl: "https://parang.example/webhook",

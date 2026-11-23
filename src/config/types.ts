@@ -59,11 +59,10 @@ export interface ChatIngressConfig {
 
 export interface ParangConfig {
   readonly providers: Readonly<Partial<Record<ConfigProvider, ProviderConfig>>>;
-  readonly repositories: readonly RepositoryConfig[];
-  /** Worker concurrency fallback; defaults to three. Zero pauses new starts. A saved dashboard target takes precedence. */
-  readonly maxConcurrentReviews?: number;
   readonly notifications?: NotificationConfig;
   /** Exactly one resolved global controller profile. */
   readonly gjc?: GjcConfig;
   readonly ingress?: ChatIngressConfig;
+  /** Keys in the file that are ignored because the database owns them; logged once at daemon start. */
+  readonly warnings?: readonly string[];
 }

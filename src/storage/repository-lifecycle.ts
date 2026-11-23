@@ -270,10 +270,7 @@ export class RepositoryLifecycle {
         );
     });
   }
-  /**
-   * Seeds TOML policy without overriding lifecycle changes already durable in SQLite:
-   * an existing row, listed or not, is left exactly as it is (a removal stays removed).
-   */
+  /** Inserts a repository row; an existing row, listed or not, is left exactly as it is. */
   seedRepository(input: RepositoryInput): boolean {
     return this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
