@@ -1171,7 +1171,8 @@ test.each(
             ...identity(),
             reviewConfigId: repository.reviewConfigId,
           },
-          "2026-08-25T00:00:00.000Z",
+          // The reviewer is requested after the failed manual attempt; an older request would not re-admit it.
+          new Date(Date.now() + 30_000).toISOString(),
         );
       const claimed = repositories.claimNextReviewJob();
       if (!claimed?.claimToken) throw new Error("expected review claim");
@@ -1287,7 +1288,8 @@ test.each(
           ...identity(),
           reviewConfigId: repository.reviewConfigId,
         },
-        "2026-08-25T00:00:00.000Z",
+        // The reviewer is requested after the failed manual attempt; an older request would not re-admit it.
+        new Date(Date.now() + 30_000).toISOString(),
       );
     if (state === "RUNNING") expect(repositories.claimNextReviewJob()?.state).toBe("RUNNING");
     const receipt = database.sqlite.query("SELECT * FROM review_ingress").get();
@@ -1362,7 +1364,8 @@ test.each(
           ...identity,
           reviewConfigId: repository.reviewConfigId,
         },
-        "2026-08-25T00:00:00.000Z",
+        // The reviewer is requested after the failed manual attempt; an older request would not re-admit it.
+        new Date(Date.now() + 30_000).toISOString(),
       );
     const old = owner.claimNextReviewJob();
     if (!old?.claimToken || !old.evidenceEpoch) throw new Error("expected original review owner");

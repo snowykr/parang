@@ -3856,6 +3856,25 @@ export class RepositoryWork extends RepositoryLifecycle {
       const currentJob = currentJobs.length === 1 ? currentJobs[0] : undefined;
       const currentDescription = currentJob === undefined ? undefined : currentDescriptionFor(currentJob);
       const requestedAt = request.requested_at ?? undefined;
+      // An operator retry is a manual attempt at the request's exact head under
+      // its own, later request epoch. When it ended without publishing, that
+      // ending - not "awaiting admission" - is the state of the pull request.
+      const endedRetry =
+        currentJob !== undefined || request.request_epoch === null
+          ? undefined
+          : exactJobs
+              .filter(
+                (job) =>
+                  job.request_authority === "manual" &&
+                  (job.state === "FAILED" || job.state === "CANCELLED") &&
+                  job.request_epoch !== null &&
+                  Date.parse(job.request_epoch) >= Date.parse(request.request_epoch!),
+              )
+              .sort((left, right) => right.requested_at.localeCompare(left.requested_at))[0];
+      if (endedRetry !== undefined) {
+        cards.set(key, inactiveCard(endedRetry, requestedAt));
+        continue;
+      }
       const matchingPublications =
         currentJob === undefined
           ? []
@@ -6267,14 +6286,38 @@ export class RepositoryWork extends RepositoryLifecycle {
       // authorizes one fresh evaluation. A worker-shutdown interruption is not
       // a result: the startup replay skips it after a quick restart, and this
       // observation is then what runs the review of the still-open request.
+      //
+      // A failed operator retry owns it too. Its row carries the retry's own
+      // request epoch, so it differs from this observation by that epoch
+      // alone; when the retry is not older than the request observed here,
+      // the request has had its answer and only the operator, or a newer
+      // request, runs the review again.
+      const failedRetryRequestEpoch =
+        existing !== null &&
+        existing !== undefined &&
+        effectiveAuthority !== "manual" &&
+        existing.state === "FAILED" &&
+        existing.request_authority === "manual" &&
+        existing.request_epoch !== null &&
+        existing.request_epoch !== undefined &&
+        requestEpoch !== undefined &&
+        Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)
+          ? existing.request_epoch
+          : undefined;
       const ownsEvidenceEpoch =
         existing !== null &&
         existing !== undefined &&
-        (existing.evidence_epoch === epoch.digest ||
-          (fingerprint !== baseFingerprint &&
-            existing.evidence_epoch === evidenceEpoch({ ...epoch, ciFingerprint: baseFingerprint }).digest &&
-            !this.reviewJobWasInterruptedByWorkerShutdown(existing.id) &&
-            this.reviewJobRanAfterLatestCiRevocation(repository, existing)));
+        [
+          epoch,
+          ...(failedRetryRequestEpoch === undefined ? [] : [{ ...epoch, requestEpoch: failedRetryRequestEpoch }]),
+        ].some(
+          (candidate) =>
+            existing.evidence_epoch === evidenceEpoch(candidate).digest ||
+            (fingerprint !== baseFingerprint &&
+              existing.evidence_epoch === evidenceEpoch({ ...candidate, ciFingerprint: baseFingerprint }).digest &&
+              !this.reviewJobWasInterruptedByWorkerShutdown(existing.id) &&
+              this.reviewJobRanAfterLatestCiRevocation(repository, existing)),
+        );
       if (existing !== null && existing !== undefined && ownsEvidenceEpoch) {
         // Equivalent CI rediscovery advances the queued job's authorization
         // pointer without advancing its evidence epoch. Otherwise the claim

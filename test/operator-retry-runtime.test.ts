@@ -926,3 +926,73 @@ for (const history of ["passed-only", "pending-then-passed"] as const)
     },
     T,
   );
+
+for (const history of ["passed-only", "pending-then-passed"] as const)
+  for (const build of [failedRuntime, stoppedFromDashboard] as const)
+    test(
+      `a retried run that fails again stays failed with a Retry button and is not run automatically (${build.name}, ${history})`,
+      async () => {
+        const { w, jobId } = await build(history);
+        try {
+          const launches = w.counts.launches;
+          expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+          w.session.mode = "throw";
+          w.session.hook = undefined;
+          expect(await w.work()).toMatchObject({ ran: true, threw: "model backend exploded" });
+          const failedAgain = {
+            id: jobId,
+            state: "FAILED",
+            completion_code: "runtime_failure",
+            request_authority: "manual",
+          };
+          expect(w.jobs()).toMatchObject([failedAgain]);
+          expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "FAILED", jobId, retryable: true });
+
+          // The control loop keeps polling the unchanged passed head of the still-open request.
+          for (let pass = 0; pass < 4; pass += 1) {
+            await w.controlPass();
+            expect(await w.work()).toEqual({ ran: false });
+            expect(w.jobs()).toMatchObject([failedAgain]);
+          }
+          expect(w.counts.launches - launches).toBe(1);
+          expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "FAILED", jobId, retryable: true });
+
+          // The operator can retry it again, immediately.
+          w.session.mode = "ok";
+          expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+          expect(await w.work()).toEqual({ ran: true });
+          expect(w.posts).toEqual(["APPROVE"]);
+        } finally {
+          w.close();
+        }
+      },
+      T,
+    );
+
+test(
+  "a reviewer request made after a failed retry is still admitted once",
+  async () => {
+    const { w, jobId } = await failedRuntime("pending-then-passed");
+    try {
+      expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+      expect(await w.work()).toMatchObject({ ran: true, threw: "model backend exploded" });
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+
+      // The reviewer is requested again on GitHub: a new request, later than the failed retry.
+      w.live.requestedAt = new Date(Date.now() + 1_000).toISOString();
+      w.observeRequest();
+      w.session.mode = "ok";
+      await w.controlPass();
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "assignment" });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+      await w.controlPass();
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.counts.launches).toBe(3);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
