@@ -5149,6 +5149,7 @@ test("production refresh persists a closed exact head without querying checks", 
       pullRequestNumber: 7,
       headSha,
       status: "CANCELLED",
+      pullRequestClosed: true,
     });
     expect(checkQueries).toBe(0);
   } finally {
