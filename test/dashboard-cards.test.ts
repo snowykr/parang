@@ -2406,43 +2406,6 @@ test("partial live-job invariant reconciles a second evidence identity", () => {
   }
 });
 
-test("terminal-to-live retry blocked by another live job records a typed constraint audit", () => {
-  const { database, repositories } = fixture(false);
-  try {
-    const sha = head("a");
-    const terminal = repositories.recordCiAndEnqueue(repository.id, 17, sha, "PASSED", undefined, {
-      ...identity,
-      baseSha: head("d"),
-    });
-    expect(terminal).not.toBeNull();
-    const failed = repositories.claimNextReviewJob();
-    expect(failed?.id).toBe(terminal?.id);
-    repositories.failReviewJob(failed!.id, failed!.claimToken!, "retryable worker failure");
-    const live = repositories.recordCiAndEnqueue(repository.id, 17, sha, "PASSED", undefined, {
-      ...identity,
-      baseSha: head("e"),
-    });
-    expect(live).not.toBeNull();
-    const snapshot = database.sqlite
-      .query<{ id: string }, [string, number, string]>(
-        "SELECT id FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? ORDER BY rowid DESC LIMIT 1",
-      )
-      .get(repository.id, 17, sha);
-    expect(snapshot).not.toBeNull();
-    const blocked = repositories.retryFailedReviewJob(failed!.id, snapshot!.id, 0, head("d"));
-    expect(blocked).toBe("blocked_stale");
-    expect(
-      database.sqlite
-        .query<{ event_type: string; detail_json: string }, [string]>(
-          "SELECT event_type, detail_json FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? ORDER BY rowid DESC LIMIT 1",
-        )
-        .get(`${repository.id}:17`),
-    ).toMatchObject({ event_type: "review.live_constraint" });
-  } finally {
-    database.close();
-  }
-});
-
 test("superseded running jobs revoke their run and controller session linkage", () => {
   const { database, repositories } = fixture(false);
   try {

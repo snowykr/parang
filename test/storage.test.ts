@@ -2705,7 +2705,6 @@ test("legacy unsealed live, retry, and pre-publication state is quarantined duri
     ).toEqual({ count: 0 });
     expect(repositories.claimPublicationReconciliationWork(10)).toEqual([]);
     expect(repositories.claimNextReviewJob()).toBeNull();
-    expect(repositories.retryFailedReviewJob("legacy-retry-unsealed", "missing-ci", 0)).toBe("blocked_stale");
     migrated.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -6509,7 +6508,20 @@ for (const retry of ["execution", "operator"] as const) {
       } else {
         repositories.failReviewJob(running.id, running.claimToken, "transient lane failure");
         const snapshotId = repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
-        expect(repositories.retryFailedReviewJob(running.id, snapshotId, 100)).toBe("requeued");
+        expect(
+          repositories.retryOperatorReview(running.id, undefined, () =>
+            repositories.enqueueReviewForPassedHead(
+              repository.id,
+              7,
+              "a".repeat(40),
+              { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+              snapshotId,
+              true,
+              100,
+              "manual",
+            ),
+          ),
+        ).toBe("requeued");
       }
       const queued = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id);
       expect(queued).toMatchObject({ state: "QUEUED", claim_token: null, started_at: null });

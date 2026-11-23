@@ -913,28 +913,8 @@ export type RetryReviewOutcome =
   | "blocked_publication_unresolved"
   /** The pull request is closed or merged. */
   | "blocked_closed"
-  | "blocked_cancelled"
-  | "blocked_stale"
-  | "ci_blocked";
-
-export interface RetryableFailedJob {
-  readonly id: string;
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly baseSha: string;
-  readonly reviewConfigId: string;
-  readonly priority: number;
-  readonly error?: string;
-  readonly completionCode?: string;
-  readonly evidenceEpoch?: string;
-  readonly requestEpoch?: string;
-  readonly ciFingerprint?: string;
-  readonly policyDigest?: string;
-  readonly observedDescriptionDigest?: string;
-  readonly projectionDigest?: string;
-  readonly publicationFenced: boolean;
-}
+  /** The pull request's current state did not admit a new attempt. */
+  | "blocked_stale";
 
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
