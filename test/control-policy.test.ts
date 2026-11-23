@@ -374,16 +374,19 @@ test("a start queues stale work again under the current identity and permits fre
         ?.state,
     ).toBe("CANCELLED");
     // The manual review is queued again under the current identity.
-    expect(
-      database.sqlite
-        .query<{ review_config_id: string; request_authority: string }, [string]>(
-          "SELECT review_config_id, request_authority FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED','RUNNING')",
-        )
-        .all(baseRepository.id),
-    ).toEqual([{ review_config_id: persisted.reviewConfigId!, request_authority: "manual" }]);
+    const requeued = database.sqlite
+      .query<{ id: string; review_config_id: string; request_authority: string }, [string]>(
+        "SELECT id, review_config_id, request_authority FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED','RUNNING')",
+      )
+      .all(baseRepository.id);
+    expect(requeued).toEqual([
+      { id: expect.any(String), review_config_id: persisted.reviewConfigId!, request_authority: "manual" },
+    ]);
+    // A later manual request is answered by that queued review.
     const api = apiFor(repositories, reviewGateway(), changedConfig);
-    await api.requestReview!("https://github.com/acme/widget/pull/7");
+    expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
     expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: requeued[0]!.id,
       reviewConfigId: persisted.reviewConfigId,
       requestAuthority: "manual",
     });

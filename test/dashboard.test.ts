@@ -2851,7 +2851,8 @@ test("dashboard settings route saves require passed CI and reports whether revie
     reviewConfigId: "a".repeat(64),
   };
   const calls: unknown[] = [];
-  let nextReviewConfigId = "b".repeat(64);
+  // The adapter reports whether a live review was queued again; a changed identity alone does not say so.
+  let reviewsRequeued = true;
   const dashboard = handler({
     repositories: {
       list: () => [repository],
@@ -2860,7 +2861,11 @@ test("dashboard settings route saves require passed CI and reports whether revie
       remove: () => false,
       update: async (id, patch) => {
         calls.push({ id, patch });
-        return { repository: { ...repository, ...patch, reviewConfigId: nextReviewConfigId }, outcome: "updated" };
+        return {
+          repository: { ...repository, ...patch, reviewConfigId: "b".repeat(64) },
+          outcome: "updated",
+          reviewsRequeued,
+        };
       },
     },
   });
@@ -2878,7 +2883,7 @@ test("dashboard settings route saves require passed CI and reports whether revie
     requirePassedCi: false,
     reviewsRequeued: true,
   });
-  nextReviewConfigId = repository.reviewConfigId;
+  reviewsRequeued = false;
   expect(await (await dashboard(request({ repositoryId: "repo", requirePassedCi: true }))).json()).toMatchObject({
     reviewsRequeued: false,
   });

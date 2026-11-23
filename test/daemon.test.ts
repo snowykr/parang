@@ -318,7 +318,7 @@ test("daemon binds unbound legacy repositories to the configured host and keeps 
   }
 });
 
-test("binding an unbound repository at daemon start cancels that repository's live reviews", () => {
+test("binding an unbound repository at daemon start queues that repository's live reviews again", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -336,7 +336,8 @@ test("binding an unbound repository at daemon start cancels that repository's li
       if (!job) throw new Error("expected an admitted review job");
     };
     enqueue(7, headSha);
-    if (!repositories.claimNextReviewJob()) throw new Error("expected a running review job");
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected a running review job");
     enqueue(8, "d".repeat(40));
     const jobs = () =>
       database.sqlite
@@ -349,11 +350,16 @@ test("binding an unbound repository at daemon start cancels that repository's li
 
     reconcileRepositoryPolicies(config, repositories);
 
+    // The identity is unchanged, so each review is queued again in its own row; the running one's claim is revoked.
     expect(repositories.listRepositories()[0]).toMatchObject({ githubHost: "github.com", reviewConfigId });
     expect(jobs()).toEqual([
-      { pull_request_number: 7, state: "CANCELLED", completion_code: "review_config_changed" },
-      { pull_request_number: 8, state: "CANCELLED", completion_code: "review_config_changed" },
+      { pull_request_number: 7, state: "QUEUED", completion_code: null },
+      { pull_request_number: 8, state: "QUEUED", completion_code: null },
     ]);
+    expect(repositories.heartbeatReviewJob(running.id, running.claimToken)).toBe("revoked");
+    expect(
+      database.sqlite.query("SELECT state, outcome_code FROM review_runs WHERE job_id = ?").all(running.id),
+    ).toEqual([{ state: "CANCELLED", outcome_code: "superseded_evidence_epoch" }]);
   } finally {
     database.close();
   }
