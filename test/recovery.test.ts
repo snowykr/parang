@@ -549,5 +549,9 @@ test("systemd keeps process hardening for the review worker", async () => {
   expect(worker).not.toMatch(/^ReadWritePaths=/m);
   expect(worker).toContain("NoNewPrivileges=yes");
   expect(worker).toContain("SystemCallFilter=@system-service");
-  expect(worker).toContain("SystemCallFilter=clone clone3 unshare mount umount2");
+  // bubblewrap needs pivot_root, which @system-service does not include.
+  expect(worker).toMatch(/^SystemCallFilter=clone clone3 unshare mount umount2 pivot_root$/m);
+  // bun:ffi (the native command supervisor) cannot load without the JIT.
+  for (const unit of [worker, await Bun.file("systemd/parang.service").text()])
+    expect(unit).not.toMatch(/^MemoryDenyWriteExecute=/m);
 });
