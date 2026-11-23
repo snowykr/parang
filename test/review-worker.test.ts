@@ -268,6 +268,79 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 test.each([
+  ["unset", undefined, 0, "60"],
+  ["45", "45", 0, "45"],
+  ["0", "0", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791"],
+  ["abc", "abc", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791"],
+  ["35792", "35792", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791"],
+] as const)(
+  "review-worker start reads PARANG_REVIEW_DEADLINE_MINUTES: %s",
+  async (_label, minutes, exitCode, expected) => {
+    const f = fixture();
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      const configPath = join(f.directory, "config.toml");
+      await writeFile(configPath, "[providers.github]\n");
+      const fixturePath = join(f.directory, "worker.ts");
+      const production = new URL("../src/runtime/production.ts", import.meta.url).pathname;
+      await writeFile(
+        fixturePath,
+        `
+import { mock } from "bun:test";
+const production = await import(${JSON.stringify(production)});
+mock.module(${JSON.stringify(production)}, () => ({
+  ...production,
+  // Records what the worker passes to the production runtime, then stops it before any review.
+  createProductionReviewWorkerRuntime: async (options) => {
+    console.log(String(options.reviewDeadlineMinutes));
+    process.kill(process.pid, "SIGTERM");
+    await Bun.sleep(50);
+    return { executeReview: async () => ({ verdict: "APPROVED", detail: {} }), isWorktreeReclaimable: () => false };
+  },
+}));
+await import(${JSON.stringify(new URL("../src/cli/bin.ts", import.meta.url).pathname)});
+`,
+      );
+      const portProbe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const port = portProbe.port!;
+      portProbe.stop(true);
+      const environment: Record<string, string | undefined> = {
+        ...process.env,
+        PARANG_CONFIG_PATH: configPath,
+        PARANG_DATABASE_PATH: f.path,
+        PARANG_WORKSPACE_ROOT: join(f.directory, "workspaces"),
+        PARANG_WORKER_METRICS_PORT: String(port),
+      };
+      delete environment.PARANG_REVIEW_DEADLINE_MINUTES;
+      if (minutes !== undefined) environment.PARANG_REVIEW_DEADLINE_MINUTES = minutes;
+      const worker = Bun.spawn([process.execPath, fixturePath, "review-worker"], {
+        env: environment,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      child = worker;
+      const stdout = new Response(worker.stdout).text();
+      const stderr = new Response(worker.stderr).text();
+      expect(await barrier(worker.exited, 10_000)).toBe(exitCode);
+      if (exitCode === 0) {
+        expect((await stdout).trim()).toBe(expected);
+        expect(await stderr).toBe("");
+      } else {
+        expect(await stdout).toBe("");
+        expect(await stderr).toContain(expected);
+      }
+    } finally {
+      if (child?.exitCode === null) child.kill("SIGKILL");
+      await child?.exited;
+      f.controlDb.close();
+      f.workerDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  },
+  15_000,
+);
+
+test.each([
   ["no saved target: three, whatever the file says", 1, undefined, 3],
   ["a saved target", 1, 4, 4],
   ["a saved zero pause", 5, 0, 0],

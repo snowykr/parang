@@ -8,12 +8,17 @@ import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from ".
 import { sweepStaleReviewProviderViews } from "../runtime/gjc-review-provider-view.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
 import { disableProcessDumpable } from "../runtime/process-hardening.js";
-import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
+import {
+  createProductionReviewWorkerRuntime,
+  DEFAULT_REVIEW_DEADLINE_MINUTES,
+  MAX_REVIEW_DEADLINE_MINUTES,
+} from "../runtime/production.js";
 import { createSupervisedCommandRunner } from "../runtime/production-command.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
 import { cleanupLiveControllerWorktrees, cleanupStaleArtifacts, cleanupStaleWorkspaces } from "../workers/cleanup.js";
 import {
+  boundedPositiveIntegerFromEnvironment,
   nonNegativeIntegerFromEnvironment,
   portFromEnvironment,
   registerProcessShutdown,
@@ -74,6 +79,11 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     const workspaceRoot = resolve(requiredEnvironment("PARANG_WORKSPACE_ROOT"));
     const maxAgeMs = nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000);
     const port = portFromEnvironment("PARANG_WORKER_METRICS_PORT", 8788);
+    const reviewDeadlineMinutes = boundedPositiveIntegerFromEnvironment(
+      "PARANG_REVIEW_DEADLINE_MINUTES",
+      DEFAULT_REVIEW_DEADLINE_MINUTES,
+      MAX_REVIEW_DEADLINE_MINUTES,
+    );
     if (shutdown.signal.aborted) return;
     // A crashed review can leave its private provider view behind. This worker is
     // the only owner of those directories, so each start removes abandoned ones.
@@ -192,6 +202,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         metrics,
         runner: createSupervisedCommandRunner(releaseLock.fd),
         executionDatabasePath: databasePath,
+        reviewDeadlineMinutes,
       }));
     if (shutdown.signal.aborted) return;
     const workerRuntime = { ...createdRuntime, metrics };

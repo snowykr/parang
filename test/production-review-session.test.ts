@@ -3928,6 +3928,74 @@ test("each native review receives a fresh 60-minute deadline and drains after ex
   }
 });
 
+test("a configured review deadline sets the session timer and names its minutes", async () => {
+  const database = new ParangDatabase(":memory:");
+  const originalSetTimeout = globalThis.setTimeout;
+  const deadlines: { milliseconds: number; expire: () => void }[] = [];
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 30 * 60_000) {
+      deadlines.push({ milliseconds, expire: () => callback(...args) });
+      return originalSetTimeout(() => {}, 0);
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let launched!: () => void;
+    const launch = new Promise<void>((resolve) => {
+      launched = resolve;
+    });
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      reviewDeadlineMinutes: 45,
+      seams: {
+        remoteObservationIntervalMs: 1_000,
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+        } as unknown as GhGateway),
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          launched();
+          await new Promise<void>((_resolve, reject) =>
+            signal!.addEventListener("abort", () => reject(signal!.reason), { once: true }),
+          );
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    const execution = runtime.executeReview(reviewJob(description));
+    await Promise.race([launch, execution]);
+    expect(deadlines.map((deadline) => deadline.milliseconds)).toEqual([45 * 60_000]);
+    deadlines[0]!.expire();
+    const result = await execution;
+    expect(result.completion).toMatchObject({
+      code: "review_session_stale",
+      retry: "defer",
+      detail: { reason: "Review session exceeded its 45 minute deadline." },
+    });
+  } finally {
+    await runtime?.stopReviewRuntime?.();
+    timer.mockRestore();
+    database.close();
+  }
+});
+
 test.each([
   "timeout",
   "submitted_at_timeout",

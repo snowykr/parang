@@ -67,6 +67,11 @@ export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.
 /** Active analysis sessions observe PR closure, never remote publication success. */
 export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 60_000;
 
+/** Wall-clock deadline of one review session (`PARANG_REVIEW_DEADLINE_MINUTES`). */
+export const DEFAULT_REVIEW_DEADLINE_MINUTES = 60;
+/** The largest whole-minute delay a 32-bit setTimeout accepts; a longer one fires at once. */
+export const MAX_REVIEW_DEADLINE_MINUTES = Math.floor((2 ** 31 - 1) / 60_000);
+
 /**
  * Hard budget for the one closure observation that runs after a review deadline.
  * The review signal is already aborted there, so this probe carries its own
@@ -186,6 +191,8 @@ export interface ProductionRuntimeOptions {
   readonly executionDatabasePath?: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly metrics?: ControlPlaneMetrics;
+  /** Review worker only: wall-clock deadline of each review session, in minutes. */
+  readonly reviewDeadlineMinutes?: number;
   /** Hermetic integration seams; production uses the concrete defaults. */
   readonly seams?: Readonly<{
     readonly gateway?: GhGateway;
@@ -290,6 +297,7 @@ async function createProductionRoleRuntime(
   role: "control" | "review-worker",
 ): Promise<ControlPlaneRuntime | ReviewWorkerRuntime> {
   const environment = options.environment ?? process.env;
+  const reviewDeadlineMinutes = options.reviewDeadlineMinutes ?? DEFAULT_REVIEW_DEADLINE_MINUTES;
   const policyDigest = gjcReviewPolicyDigest();
   const host = configuredGitHubHost(options.config);
   const credential: GitHubUserCredential = {
@@ -1349,7 +1357,7 @@ async function createProductionRoleRuntime(
               reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError"));
               resolveTimeout({ kind: "timeout" });
             },
-            options.seams?.reviewSessionTimeoutMs ?? 60 * 60_000,
+            options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000,
           );
         });
         try {
@@ -1457,7 +1465,7 @@ async function createProductionRoleRuntime(
               const detail = {
                 phase: "controller",
                 code: "review_session_stale",
-                reason: "Review session exceeded its 60 minute deadline.",
+                reason: `Review session exceeded its ${reviewDeadlineMinutes} minute deadline.`,
                 preset,
               } as const;
               return {

@@ -21,14 +21,18 @@ export function boundedIntervalFromEnvironment(name: string, defaultValue: numbe
   return value;
 }
 
-export function portFromEnvironment(name: string, defaultValue: number): number {
+export function boundedPositiveIntegerFromEnvironment(name: string, defaultValue: number, maximum: number): number {
   const value = process.env[name];
   if (value === undefined) return defaultValue;
-  if (!/^[1-9][0-9]*$/.test(value)) throw new ConfigError(`${name} must be an integer between 1 and 65535`);
-  const port = Number(value);
-  if (!Number.isSafeInteger(port) || port > 65_535)
-    throw new ConfigError(`${name} must be an integer between 1 and 65535`);
-  return port;
+  const message = `${name} must be an integer between 1 and ${maximum}`;
+  if (!/^[1-9][0-9]*$/.test(value)) throw new ConfigError(message);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed > maximum) throw new ConfigError(message);
+  return parsed;
+}
+
+export function portFromEnvironment(name: string, defaultValue: number): number {
+  return boundedPositiveIntegerFromEnvironment(name, defaultValue, 65_535);
 }
 
 export function registerProcessShutdown(): { signal: AbortSignal; wait: Promise<void>; dispose(): void } {

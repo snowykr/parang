@@ -541,7 +541,7 @@ function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcom
           outcomeCode: "gjc_no_review_submitted",
           summary: DASHBOARD_EXECUTION_DIAGNOSES.get("gjc_no_review_submitted")!,
         };
-      if (/^(?:Command timed out|Review session exceeded its 30 minute deadline\.)(?::|$)/.test(message))
+      if (/^(?:Command timed out|Review session exceeded its [1-9][0-9]{0,4} minute deadline\.)(?::|$)/.test(message))
         return { outcomeCode: "timeout", summary: DASHBOARD_EXECUTION_DIAGNOSES.get("timeout")! };
       if (/rate[- ]limit(?: exceeded| gate is open)|secondary rate limit|too many requests/i.test(message))
         return { outcomeCode: "rate_limited", summary: DASHBOARD_EXECUTION_DIAGNOSES.get("rate_limited")! };

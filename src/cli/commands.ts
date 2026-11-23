@@ -630,6 +630,7 @@ const safeConfigMessages = new Set([
   "PARANG_POLL_INTERVAL_MS must be a non-negative integer",
   "PARANG_POLL_INTERVAL_MS must be at least 30000 milliseconds",
   "PARANG_CLEANUP_MAX_AGE_MS must be a non-negative integer",
+  "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791",
 ]);
 const configReasons = new Set([
   "must be an object",

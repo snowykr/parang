@@ -488,6 +488,7 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_CLEANUP_MAX_AGE_MS",
     "PARANG_GJC_AGENT_DIR",
     "PARANG_WORKER_METRICS_PORT",
+    "PARANG_REVIEW_DEADLINE_MINUTES",
     "PARANG_GITHUB_WEBHOOK_URL",
     "PARANG_GITHUB_WEBHOOK_SECRET",
     "PARANG_GITHUB_USER_TOKEN",
