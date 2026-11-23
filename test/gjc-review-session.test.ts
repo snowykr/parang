@@ -20,7 +20,6 @@ import {
   gjcReviewPolicyBinding,
   gjcReviewPolicyDigest,
   isCommentReviewCompletion,
-  REVIEW_POLICY_SOURCE_FILES,
   runGjcReviewSession,
 } from "../src/runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../src/runtime/production-command.js";
@@ -82,14 +81,11 @@ test("binds analysis instructions, critic and protocol into canonical policy", (
   const policy = { critic: GJC_REVIEW_CRITIC, analysis: GJC_REVIEW_PROMPT, protocol: GJC_REVIEW_PROTOCOL };
   expect(GJC_REVIEW_PROMPT_DIGEST).toBe(sha256Hex(canonicalizeJson(policy)));
   expect(GJC_REVIEW_PROMPT_DIGEST).not.toBe(sha256Hex(GJC_REVIEW_PROMPT));
-  expect(gjcReviewPolicyBinding()).toEqual(
-    expect.objectContaining({
-      protocol: GJC_REVIEW_PROTOCOL,
-      promptDigest: GJC_REVIEW_PROMPT_DIGEST,
-      executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
-      hostSourceDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
-    }),
-  );
+  expect(gjcReviewPolicyBinding()).toEqual({
+    protocol: GJC_REVIEW_PROTOCOL,
+    promptDigest: GJC_REVIEW_PROMPT_DIGEST,
+    executionPolicy: GJC_REVIEW_EXECUTION_POLICY,
+  });
   expect(gjcReviewPolicyDigest()).toBe(sha256Hex(canonicalizeJson(gjcReviewPolicyBinding())));
   for (const field of ["critic", "analysis", "protocol"] as const) {
     expect(sha256Hex(canonicalizeJson({ ...policy, [field]: `${policy[field]}changed` }))).not.toBe(
@@ -1507,22 +1503,4 @@ test.each([
     expect(await readFile(path, "utf8")).toBe("untrusted checkout-owned content");
     expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBeFalse();
   });
-});
-
-test("the policy identity covers every review boundary source file", async () => {
-  const runtime = new URL("../src/runtime/", import.meta.url);
-  const modules = (await readdir(runtime)).filter((name) => name.endsWith(".ts")).sort();
-  const listed = new Set(
-    REVIEW_POLICY_SOURCE_FILES.filter((path) => path.startsWith("./")).map((path) => path.slice(2)),
-  );
-  // A new runtime module that participates in the boundary must be digested, so
-  // a stale policy identity cannot be produced silently.
-  expect(modules.filter((name) => !listed.has(name))).toEqual([]);
-  expect(
-    REVIEW_POLICY_SOURCE_FILES.filter((path) => path.startsWith("./")).filter(
-      (path) => !modules.includes(path.slice(2)),
-    ),
-  ).toEqual([]);
-  // Prompt/critic text is bound separately by GJC_REVIEW_PROMPT_DIGEST.
-  expect(REVIEW_POLICY_SOURCE_FILES.some((path) => path.endsWith(".txt"))).toBeFalse();
 });

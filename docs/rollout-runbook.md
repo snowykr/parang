@@ -802,9 +802,12 @@ their contents are not reachable by model-invocable filesystem tools. OAuth refr
 and credential mutation run on the worker's host auth authority, so no credential,
 refreshed or otherwise, is written to any path inside the sandbox. That authority is
 its own host process; the worker holds only its loopback endpoint and bearer token,
-and a worker signal drain therefore never depends on SDK signal handlers. Control and worker must use identical source
-artifacts; their policy identity includes the renderer, validation, execution policy
-and publication implementation. Ordinary
+and a worker signal drain therefore never depends on SDK signal handlers. Control and worker must agree on the review
+protocol, the prompt and critic text, and the execution policy: these form their
+policy identity, and a worker whose identity differs stops the jobs it claims as
+`controller_policy_changed`. Host implementation source is not part of that
+identity, so a deploy that leaves the protocol, prompt and policy unchanged keeps
+queued and running reviews. Ordinary
 discussion comments do not complete jobs, and disabling self-review comments does
 not disable requests for other authors.
 
