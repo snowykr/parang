@@ -5639,7 +5639,11 @@ test("dashboard queued cancellation requires a complete current queue target and
     expect(cancelled.jobs).toMatchObject([{ id: job.id, state: "CANCELLED", claim_token: null }]);
     expect(cancelled.runs).toEqual(before.runs);
     expect(cancelled.audit).toHaveLength(before.audit.length + 1);
-    expect(repositories.getOperatorStoppedReview(job.id)).toMatchObject({ jobId: job.id });
+    expect(repositories.operatorRetryDisposition(job.id)).toMatchObject({
+      outcome: "retryable",
+      jobId: job.id,
+      stopToken: expect.any(String),
+    });
     expect(
       repositories.dashboardStatus().cards.find((candidate) => candidate.jobId === job.id)?.cancellation,
     ).toBeUndefined();
