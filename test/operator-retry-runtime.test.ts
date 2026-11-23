@@ -47,6 +47,9 @@ interface Check {
   running: boolean;
 }
 const PASSED: Check[] = [{ name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false }];
+const FAILED_CI: Check[] = [
+  { name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
+];
 
 const repository = {
   id: "repo-1",
@@ -454,6 +457,18 @@ async function publicationAbsent(build: () => Promise<Built>): Promise<Built> {
   return built;
 }
 
+async function stoppedFromDashboard(history: History = "passed-only"): Promise<Built> {
+  const built = await assigned(history);
+  const { w, jobId } = built;
+  w.session.hook = async () => {
+    const attempt = (await w.card())?.cancellation?.attempt;
+    expect(await w.http("/dashboard/api/cancel", { jobId, attempt })).toMatchObject({ status: 200 });
+  };
+  expect(await w.work()).toEqual({ ran: true });
+  expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "cancelled_by_dashboard" });
+  return built;
+}
+
 const retryable: Record<string, { build: () => Promise<Built>; state: string; code: string; event: string }> = {
   "runtime_failure after CI that passed directly": {
     build: () => failedRuntime("passed-only"),
@@ -712,6 +727,30 @@ for (const press of ["concurrently", "one after the other"] as const)
         expect(await w.work()).toEqual({ ran: false });
         expect(w.counts.launches).toBe(2);
         expect(w.posts).toEqual(["APPROVE"]);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+for (const build of [failedRuntime, stoppedFromDashboard] as const)
+  test(
+    `a retry does not wait for required CI that is no longer passed (${build.name})`,
+    async () => {
+      const { w, jobId } = await build();
+      try {
+        // CI went red after the attempt; the retried attempt is the operator's explicit request.
+        w.live.checks = [...FAILED_CI];
+        w.session.mode = "ok";
+        expect(offersRetry(await w.card())).toBeTrue();
+        expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+          status: 202,
+          body: { status: "requeued", jobId },
+        });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
       } finally {
         w.close();
       }

@@ -2505,7 +2505,17 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
       "already configured",
     );
     expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
-    expect(await api.requestReview!("https://github.com/Acme/Widget/pull/7")).not.toMatchObject({ review: "accepted" });
+    // The stored policy still requires the absent "security" check: automatic admission stays closed.
+    expect(repositories.getEnabledRepository(repository.id)).toMatchObject({
+      requirePassedCi: true,
+      requiredCiChecks: ["security"],
+    });
+    expect(
+      repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PENDING", undefined, {
+        baseSha: "b".repeat(40),
+        reviewConfigId: policyReviewConfigId(repository),
+      }),
+    ).toBeNull();
     expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
   } finally {
     database.close();

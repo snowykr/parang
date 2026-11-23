@@ -16,7 +16,7 @@ import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
 import { manualGitHubReviewIntent, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../runtime/production.js";
-import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
+import { ciAuthorizationFingerprint, ciStatus } from "../runtime/production-command.js";
 import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import type {
   LegacyPublicationPublisherAttestationCandidateV2,
@@ -252,7 +252,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             closed = true;
             return undefined;
           }
-          if (requiresPassedCi(repository) && !ciProofPassed(repository, checks)) return undefined;
+          // Required CI is not consulted: this is the operator's explicit,
+          // manual-authority request, which the claim does not hold for CI.
           const status = ciStatus(repository, checks);
           const observation = {
             repositoryId: repository.id,
