@@ -88,7 +88,7 @@ interface Live {
   requested: boolean;
   requestedAt: string;
   body: string;
-  state: "OPEN" | "CLOSED";
+  state: "OPEN" | "CLOSED" | "MERGED";
   isDraft: boolean;
   checks: Check[];
   failPost: boolean;
@@ -2160,6 +2160,51 @@ for (const repositoryState of ["automatic reviews off", "removed"] as const)
       },
       T,
     );
+
+// With Require passed CI off the control plane does not end a review of a closed pull request; the worker does when
+// it claims it, and records the closure or merge as discovery would.
+for (const ending of ["CLOSED", "MERGED"] as const)
+  test(
+    `a manual review of a repository with automatic reviews and required CI off, ${ending.toLowerCase()} before it is claimed, leaves the dashboard${ending === "CLOSED" ? "; reopened, review retry publishes it once" : " and is never posted"}`,
+    async () => {
+      const w = await makeWorld({ requested: false, requirePassedCi: false });
+      try {
+        expect(
+          await w.http("/dashboard/api/repositories/settings", { repositoryId: repository.id, enabled: false }),
+        ).toMatchObject({ status: 200 });
+        expect(await w.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({ status: 202 });
+        const [job] = w.jobs();
+        expect(job).toMatchObject({ state: "QUEUED", request_authority: "manual" });
+
+        w.live.state = ending;
+        await w.controlPass();
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(job!.id)).toMatchObject({ state: "CANCELLED" });
+        expect(w.counts.launches).toBe(0);
+        await w.controlPass();
+        expect(await w.card()).toBeUndefined();
+        expect(await w.http("/dashboard/api/retry", { jobId: job!.id })).toEqual({
+          status: 409,
+          body: { error: "blocked_closed" },
+        });
+        expect(await w.work()).toEqual({ ran: false });
+        expect(w.posts).toEqual([]);
+
+        if (ending === "CLOSED") {
+          w.live.state = "OPEN";
+          await runAgain(w, job!.id, "review retry");
+          expect(await w.work()).toEqual({ ran: true });
+          expect(w.posts).toEqual(["COMMENT"]);
+          await w.controlPass();
+          expect(await w.work()).toEqual({ ran: false });
+          expect(w.posts).toEqual(["COMMENT"]);
+        }
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
 
 for (const tag of ["CANCELLED", "FAILED"] as const)
   test(
