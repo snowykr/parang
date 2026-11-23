@@ -33,7 +33,8 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
+# MemoryDenyWriteExecute is intentionally absent: the runtime's native command
+# supervisor uses bun:ffi, which needs the JIT ("bun:ffi requires the JIT").
 CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
