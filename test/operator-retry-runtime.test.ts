@@ -2937,3 +2937,38 @@ test(
   },
   T,
 );
+
+// A newer attempt that has no card of its own (an automatic one whose review request was removed) does not hide
+// the published review: the completion it superseded stays the card.
+for (const phase of ["queued", "failed"] as const)
+  test(
+    `an assigned review is published, re-requested and the request removed while the new attempt is ${phase}: the published review keeps its card`,
+    async () => {
+      const { w, jobId } = await assignedPublished();
+      try {
+        await w.controlPass();
+        expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
+        // The author requests the review again on the same head: a new automatic attempt is admitted.
+        w.live.requested = true;
+        w.live.requestedAt = new Date(Date.now() + 1_000).toISOString();
+        w.observeRequest();
+        await w.controlPass();
+        expect(w.job(jobId)).toMatchObject({ state: "QUEUED", request_authority: "assignment" });
+        expect(await w.card()).toMatchObject({ kind: "QUEUED", jobId });
+        if (phase === "failed") {
+          w.session.mode = "throw";
+          expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+          expect(w.job(jobId)).toMatchObject({ state: "FAILED" });
+        }
+        // The author removes the request again.
+        w.live.requested = false;
+        for (let pass = 0; pass < 2; pass += 1) {
+          await w.controlPass();
+          expect(await w.card()).toMatchObject({ kind: "COMPLETED" });
+        }
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );

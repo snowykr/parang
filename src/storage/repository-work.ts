@@ -2911,11 +2911,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     // Publication intents/actions and locally completed jobs remain card
     // authorities after request cleanup.  Their identity is still the PR key,
     // so this loop fills the no-request gap without creating a second card.
+    // A superseded completion is kept aside: it is the card again when the
+    // newer attempt has no card of its own (an automatic attempt whose review
+    // request was removed, a failed manual one on a merged pull request).
+    const supersededCards = new Map<string, DashboardCard>();
     for (const publication of publicationByKey.values()) {
       const key = keyOf(publication.repository_id, publication.pull_request_number);
       if (terminalPullRequestKeys.has(key)) continue;
       if (cards.has(key)) continue;
-      if (publication.state === "COMPLETED" && completionSuperseded(key, publication.completed_at)) continue;
+      const superseded = publication.state === "COMPLETED" && completionSuperseded(key, publication.completed_at);
       const observedHead = observedHeads.get(key);
       if (observedHead !== undefined && !sameHead(observedHead, publication.head_sha)) continue;
       const publicationJob =
@@ -2927,7 +2931,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
         continue;
       if (publication.state === "COMPLETED")
-        cards.set(
+        (superseded ? supersededCards : cards).set(
           key,
           completedCard({
             repositoryId: publication.repository_id,
@@ -2997,9 +3001,16 @@ export class RepositoryWork extends RepositoryLifecycle {
     }
     for (const review of completedReviews) {
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
-      if (terminalPullRequestKeys.has(key) || completionSuperseded(key, review.submittedAt)) continue;
-      if (!cards.has(key)) cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }));
+      if (terminalPullRequestKeys.has(key)) continue;
+      const target = completionSuperseded(key, review.submittedAt) ? supersededCards : cards;
+      if (!target.has(key)) target.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }));
     }
+    const supersededCardKeys = new Set<string>();
+    for (const [key, card] of supersededCards)
+      if (!cards.has(key)) {
+        cards.set(key, card);
+        supersededCardKeys.add(key);
+      }
     for (const ci of currentCi) {
       const key = keyOf(ci.repository_id, ci.pull_request_number);
       if (cards.has(key) || ci.running !== 1 || !requestByKey.has(key)) continue;
@@ -3024,7 +3035,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     for (const review of completedReviews) {
       if (review.tag === MERGED_WITHOUT_FIX_TAG) continue;
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
-      if (shownStopKeys.has(key) || completionSuperseded(key, review.submittedAt)) continue;
+      if (shownStopKeys.has(key)) continue;
+      if (!supersededCardKeys.has(key) && completionSuperseded(key, review.submittedAt)) continue;
       const current = cards.get(key);
       if (current === undefined) continue;
       const request = requestByKey.get(key);
