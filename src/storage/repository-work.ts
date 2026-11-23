@@ -4291,7 +4291,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT head_sha FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
         )
         .get(repositoryId, pullRequestNumber, headSha);
-      // CANCELLED is the closed pull request, which stops its reviews.
+      // CANCELLED is the closed or draft pull request, which stops its reviews.
       if (status === "CANCELLED" && !activeRequest) {
         this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
         return null;

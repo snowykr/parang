@@ -1703,6 +1703,7 @@ test(
       // The pull request moves on and nobody requests the reviewer; the operator queues the new head by hand.
       w.live.headSha = HEAD_H2;
       w.live.requested = false;
+      // The next pass clears head A's review request; until then its request card would own the pull request.
       await w.controlPass();
       expect(w.jobs()).toHaveLength(1);
       expect(await w.card()).toMatchObject({ kind: "INACTIVE", tag: "STOPPED", jobId, headSha: HEAD_A });
