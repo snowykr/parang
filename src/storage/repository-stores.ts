@@ -1938,7 +1938,7 @@ export class Repositories extends RepositoryWork {
         JOIN review_runs old ON old.id = a.owner_claim_token AND old.job_id = j.id
           AND old.evidence_epoch = a.owner_job_epoch
         WHERE j.id = ? AND j.evidence_epoch = ? AND j.claim_token = ?
-          AND j.state = 'RUNNING' AND j.lease_expires_at > ? AND r.enabled = 1
+          AND j.state = 'RUNNING' AND j.lease_expires_at > ?
           AND (r.review_config_id IS NULL OR r.review_config_id = j.review_config_id)
           AND (r.policy_digest IS NULL OR r.policy_digest = j.policy_digest)
           AND old.state IN ('FAILED','CANCELLED','COMPLETED') AND old.id <> j.claim_token
@@ -2013,7 +2013,7 @@ export class Repositories extends RepositoryWork {
         AND j.evidence_epoch = ? AND j.request_epoch IS ? AND j.ci_fingerprint IS ?
         AND j.review_config_id = ? AND j.policy_digest = ?
         AND j.observed_description_digest = ? AND j.projection_digest = ? AND i.description_snapshot_key = ?
-        AND r.enabled = 1 AND (r.review_config_id IS NULL OR r.review_config_id = j.review_config_id)
+        AND (r.review_config_id IS NULL OR r.review_config_id = j.review_config_id)
         AND (r.policy_digest IS NULL OR r.policy_digest = j.policy_digest)
         AND i.identity_version = 2 AND i.channel = 'review' AND i.source_tree_id IS NULL
         AND i.state IN ('PENDING','DEFERRED','RELEASED') AND a.state IN ('PENDING','DEFERRED','RELEASED')
@@ -2150,7 +2150,6 @@ export class Repositories extends RepositoryWork {
             AND jobs.evidence_epoch = ? AND jobs.request_epoch IS ? AND jobs.ci_fingerprint IS ?
             AND jobs.review_config_id = ? AND jobs.policy_digest = ?
             AND jobs.observed_description_digest = ? AND jobs.projection_digest = ?
-            AND repositories.enabled = 1
             AND (repositories.review_config_id IS NULL OR repositories.review_config_id = jobs.review_config_id)
             AND (repositories.policy_digest IS NULL OR repositories.policy_digest = jobs.policy_digest)`)
           .get(
@@ -3194,7 +3193,7 @@ export class Repositories extends RepositoryWork {
                   AND b.action_key = intents.action_key AND b.body_digest = intents.body_digest AND b.marker = intents.marker
                   AND b.publisher_host = repositories.github_host)))
             AND repositories.provider = 'github'
-            AND intents.state = 'ACTIVE' AND repositories.enabled = 1
+            AND intents.state = 'ACTIVE'
             AND (intents.channel <> 'review' OR NOT EXISTS (
               -- A same-head review POST that is already fenced or being
               -- reconciled owns the review channel until it settles.

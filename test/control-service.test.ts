@@ -519,7 +519,7 @@ test("a refused retry is a CONFLICT that names its reason, never a successful re
   await expectControlError("review.retry", { jobId: "job-7" }, "NOT_FOUND", unknown.service);
 });
 
-test("repository operations validate before delegation and report removal as disabled", async () => {
+test("repository operations validate before delegation and report removal as removed", async () => {
   const calls: string[] = [];
   const { service } = fixture({
     lifecycle: {
@@ -560,7 +560,7 @@ test("repository operations validate before delegation and report removal as dis
     outcome: "pending",
   });
   expect(await service.execute("repo.remove", { id: repository.id })).toEqual({
-    status: "disabled",
+    status: "removed",
     id: repository.id,
   });
   expect(calls).toEqual([

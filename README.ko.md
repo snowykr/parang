@@ -205,16 +205,18 @@ parang review-worker
 
 1. **Settings → Add repository**를 열고 정식 공개 GitHub 저장소 URL 하나를 입력합니다. 예: `https://github.com/Yeachan-Heo/gajae-code`. 대시보드가 URL에서 로컬 ID, External ID, Owner, 저장소 이름을 도출합니다. **Default branch**의 기본값은 `main`이며, 저장소의 기본 브랜치가 다르면 변경할 수 있습니다.
 
-   **Enable pull request reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
+   **Automatic reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
 
-2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 추가한 enabled 저장소에 속한 PR이어야 합니다.
+2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 설정된 GitHub 계정이 읽을 수 있는 설정 호스트의 PR이면 저장소가 목록에 있든 없든, 자동 리뷰가 켜져 있든 꺼져 있든 리뷰합니다. 추가하지 않은 저장소는 목록에 넣지 않은 채 한 번만 기록되고, 리뷰는 평소처럼 PR 카드로 보입니다. 마지막 확인 시점에 계정이 리뷰어로 요청되어 있으면 정식 리뷰를, 아니면 `COMMENT` 리뷰를 게시합니다. 없거나 접근할 수 없는 PR은 그렇게 알려 줍니다.
 3. **Overview**에서 **Queued**, **In progress**, **Completed**, **Inactive** 카드를 확인합니다. 카드 상태에 따라 중단·재시도, 대기 작업 우선순위 조정, 완료·중단 카드 숨기기를 사용할 수 있습니다. 동시 실행 목표값도 여기서 조정합니다.
 
 **카드 정렬:** **Updated** 줄 오른쪽 버튼으로 상태별 열 안의 **Newest first**(최신순, 기본값)와 **Oldest first**(오래된순)를 전환합니다. 화면 갱신 시각이 아닌 기록된 카드 활동 시각을 기준으로 정렬합니다. 자동 갱신과 탭 전환 중에는 선택을 유지하며 페이지를 다시 열면 최신순으로 시작합니다. 기록된 시각이 없는 카드는 항상 마지막에 표시합니다. 화면 순서만 바꾸며 워커 우선순위나 실행 순서는 변경하지 않습니다.
 
 **Reviews → Review executions**는 이전 controller session ID 대신 실제 워커 실행 이력을 최대 200개 표시하며, 실행 중인 작업이 먼저 나옵니다. 탭이 보이는 동안 5초마다 갱신되고, 각 행에서 해당 시도의 상태·안전하게 분류된 실패 사유·워커 시작 및 종료 시각(브라우저 현지 시간대)과 GitHub에서 확인된 리뷰 링크를 볼 수 있습니다. **Comment review**는 승인이 아니며, 검증된 결과가 없는 **Completed**도 게시 성공을 뜻하지 않습니다. 재시도 이력은 별도 행으로 유지합니다. 에이전트·lane별 세부 진행률과 원본 로그는 이 목록에 제공하지 않습니다. **Stop**은 표시된 실행 시도에만 적용되며, 대기 요청은 Overview에서 확인합니다.
 
-이 흐름에서는 CLI 리뷰 명령이 필요하지 않습니다. enabled 저장소에 들어오는 유효한 GitHub 리뷰 요청도 자동으로 관찰·처리합니다.
+이 흐름에서는 CLI 리뷰 명령이 필요하지 않습니다. 목록에 있고 **Automatic reviews**가 켜진 저장소에 들어오는 유효한 GitHub 리뷰 요청은 자동으로 관찰·처리합니다.
+
+**저장소 목록:** 목록의 저장소마다 **Automatic reviews** 스위치와 **Remove** 버튼이 있습니다. 자동 리뷰를 끄면 저장소와 나머지 설정은 목록에 그대로 두고 새 자동 리뷰를 멈추며 webhook도 끕니다. 자동 리뷰를 다시 켜도 webhook은 다시 켜지지 않으니 `repo update <id> --use-webhook true`로 켭니다. **Remove**는 저장소를 목록에서 뺍니다. 어느 쪽도 이미 대기·실행 중인 리뷰를 취소하지 않으며(취소는 리뷰별 Stop으로 합니다), 수동 리뷰도 계속 됩니다. 뺀 저장소를 **Add repository**나 `repo add`로 다시 추가하면 같은 id·설정·이력을 가진 저장소가 목록에 돌아옵니다.
 
 **Stop 보호:** 두 탭 모두 화면에 표시된 실행 시도만 중단합니다. Overview의 대기 요청 취소는 해당 대기 상태가 그대로인 경우에만 적용되며, 확인 전에 실행이 시작되거나 재시도되면 새 작업을 중단하는 대신 거부합니다. 충돌 시 새로고침 후 현재 카드를 확인하세요.
 
@@ -222,7 +224,7 @@ parang review-worker
 
 대시보드에 저장한 목표값은 재시작 후에도 유지되며 설정 파일의 `maxConcurrentReviews`(기본값 **3**)보다 우선합니다. 설정 파일의 **0**은 저장된 대시보드 목표값이 없을 때만 시작 시 일시정지하며, 저장값을 덮어쓰지 않습니다. 파일 수정은 동시성에 실시간 반영되지 않으므로 실행 중인 워커는 대시보드에서 제어합니다.
 
-> **실제 동작 주의:** enabled 저장소를 추가하면 실행 중인 worker가 기존의 유효한 리뷰 요청을 처리할 수 있습니다. **Queue review**는 미리보기가 아니라 실제 수동 요청이며, 대시보드 수동 접수는 CI·draft 접수 제한을 우회할 수 있습니다. head·정책 검증과 운영자 Stop은 유지됩니다.
+> **실제 동작 주의:** 자동 리뷰가 켜진 저장소를 추가하면 실행 중인 worker가 기존의 유효한 리뷰 요청을 처리할 수 있습니다. **Queue review**는 미리보기가 아니라 실제 수동 요청이며, 대시보드 수동 접수는 CI·draft 접수 제한을 우회할 수 있습니다. head·정책 검증과 운영자 Stop은 유지됩니다.
 
 <details>
 <summary><strong>선택 사항: 스크립트·터미널용 CLI</strong></summary>
@@ -261,7 +263,7 @@ If the latest request and CI observations share a timestamp but disagree on the 
 
 CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. `stale`은 리뷰가 접수되지 않았다는 뜻이며, 기존 접수 기록이 달라 안전하게 다시 열 수 없는 경우도 포함합니다. 요청자나 URL만 달라도 기존 기록과 일치하는지 증명하지 못할 수 있습니다. base나 설명이 바뀌어도 자동으로 다시 대기열에 넣지 않습니다. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
 
-취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry <job-id>`는 실패·취소·중단되었거나 지연 대기 중인 리뷰를 PR의 현재 head에서 새 시도로 대기열에 넣고, 워커가 곧바로 가져갑니다. 리뷰가 이미 대기·실행 중이거나 게시된 경우, 리뷰 POST 결과가 아직 확정되지 않은 경우, PR이 닫힌 경우에는 아무것도 넣지 않고 `CONFLICT`(종료 코드 4)로 끝납니다. `repo remove`는 저장소 비활성화와 알려진 webhook 정리를 요청하며 이력을 삭제하지 않습니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
+취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry <job-id>`는 실패·취소·중단되었거나 지연 대기 중인 리뷰를 PR의 현재 head에서 새 시도로 대기열에 넣고, 워커가 곧바로 가져갑니다. 리뷰가 이미 대기·실행 중이거나 게시된 경우, 리뷰 POST 결과가 아직 확정되지 않은 경우, PR이 닫힌 경우에는 아무것도 넣지 않고 `CONFLICT`(종료 코드 4)로 끝납니다. `repo update <id> --enabled false|true`는 자동 리뷰를 끄고 켭니다. `repo remove`는 저장소를 목록에서 빼고 알려진 webhook 정리를 요청합니다. 대기·실행 중인 리뷰는 계속되고 수동 리뷰도 되며 이력은 남고, `repo add`로 다시 목록에 넣을 수 있습니다. `repo list`는 목록에 있는 저장소만 보여 줍니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
 

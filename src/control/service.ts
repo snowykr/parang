@@ -1,7 +1,12 @@
 import type { RepositoryCliApi } from "../cli/repository-api.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { DashboardControl, DashboardStatus } from "../http/dashboard.js";
-import { GitHubReviewTargetError, parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
+import {
+  GitHubPullRequestNotAccessibleError,
+  GitHubReviewTargetError,
+  parseGitHubPullRequestUrl,
+  parseGitHubRepositorySlug,
+} from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
 import type { JobState, RetryReviewOutcome } from "../storage/repository-types.js";
 import {
@@ -243,8 +248,10 @@ async function executeOperation(
       try {
         result = await controls.submitReview(input.url);
       } catch (error) {
+        if (error instanceof GitHubPullRequestNotAccessibleError)
+          usage("pull request not found or not accessible with the configured GitHub account");
         if (error instanceof GitHubReviewTargetError)
-          usage("url must identify a pull request in an enabled repository");
+          usage("url must identify a pull request on the configured GitHub host");
         // Submission errors can contain private upstream content that generic diagnostics cannot safely redact,
         // so keep the original error as the cause and let the HTTP layer log only its identity and location.
         if (error instanceof TypeError) throw new Error("Review submission failed", { cause: error });
@@ -255,32 +262,24 @@ async function executeOperation(
       if (result.repositoryHost !== target.host)
         unavailable("Review admission returned a mismatched GitHub host identity");
       const outcome = result.status;
-      const repository = (await repositories(lifecycle)).find((candidate) => candidate.id === result.repositoryId);
-      if (
-        repository !== undefined &&
-        (repository.provider !== "github" ||
-          repository.enabled === false ||
-          repository.owner.toLowerCase() !== target.owner.toLowerCase() ||
-          repository.name.toLowerCase() !== target.name.toLowerCase())
-      )
-        unavailable("Review admission repository is no longer enabled for the requested GitHub host");
-      const jobs =
-        repository === undefined
-          ? []
-          : reviews.list({ repositoryId: repository.id, pullRequestNumber: target.pullRequestNumber }).filter((job) => {
-              if (job.pullRequestUrl === null) return false;
-              try {
-                const returnedTarget = parseGitHubPullRequestUrl(job.pullRequestUrl);
-                return (
-                  returnedTarget.host.toLowerCase() === target.host.toLowerCase() &&
-                  returnedTarget.owner.toLowerCase() === target.owner.toLowerCase() &&
-                  returnedTarget.name.toLowerCase() === target.name.toLowerCase() &&
-                  returnedTarget.pullRequestNumber === target.pullRequestNumber
-                );
-              } catch {
-                return false;
-              }
-            });
+      // The repository may be unlisted (a one-off manual review); each returned
+      // job is still checked against the requested pull request URL.
+      const jobs = reviews
+        .list({ repositoryId: result.repositoryId, pullRequestNumber: target.pullRequestNumber })
+        .filter((job) => {
+          if (job.pullRequestUrl === null) return false;
+          try {
+            const returnedTarget = parseGitHubPullRequestUrl(job.pullRequestUrl);
+            return (
+              returnedTarget.host.toLowerCase() === target.host.toLowerCase() &&
+              returnedTarget.owner.toLowerCase() === target.owner.toLowerCase() &&
+              returnedTarget.name.toLowerCase() === target.name.toLowerCase() &&
+              returnedTarget.pullRequestNumber === target.pullRequestNumber
+            );
+          } catch {
+            return false;
+          }
+        });
       return { outcome, jobs };
     }
     case "review.list": {
@@ -406,7 +405,7 @@ async function executeOperation(
     case "repo.remove": {
       if (!exactKeys(input, ["id"]) || !validRepositoryId(input.id)) usage("id is invalid");
       if (!(await lifecycle.remove(input.id))) notFound(`Repository ${input.id} was not found`);
-      return { status: "disabled", id: input.id };
+      return { status: "removed", id: input.id };
     }
     case "runtime.concurrency.get": {
       if (!exactKeys(input, [])) usage("runtime.concurrency.get does not accept arguments");

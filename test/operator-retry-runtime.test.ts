@@ -572,10 +572,12 @@ const retryable: Record<string, { build: () => Promise<Built>; state: string; co
     build: async () => {
       const built = await assigned();
       const { w } = built;
-      // The repository is removed and added back; no dashboard or chat stop was recorded.
-      expect(w.repositories.removeRepository(repository.id)).toBeTrue();
-      w.repositories.upsertRepository({ ...repository, githubHost: "github.com" });
-      await w.rebuild();
+      // As a repository removal before removal stopped cancelling reviews left it; no dashboard or chat
+      // stop was recorded.
+      const stopped = w.repositories as unknown as {
+        cancelLiveReviewJob(jobId: string, reason: string, completionCode: string): boolean;
+      };
+      expect(stopped.cancelLiveReviewJob(built.jobId, "operator_stopped", "operator_stopped")).toBeTrue();
       return built;
     },
     state: "CANCELLED",

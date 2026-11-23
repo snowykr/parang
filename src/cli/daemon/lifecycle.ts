@@ -660,6 +660,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       runtime.abortReviewJob?.(claim.jobId, "Pull request observation cancelled this review");
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
+  // Switching automatic reviews off or removing a repository leaves admitted work
+  // alone: CI of a head with a queued or running review is still refreshed and
+  // recorded, so the claim decides on it as for a repository that is on. The
+  // pending list already holds only such heads for those repositories.
+  // Admission itself still requires the repository to be listed and on.
+  const pendingCiRepository = (pending: PendingCiObservation) => repositories.getRepository(pending.repositoryId);
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
     refreshingCi = true;
@@ -670,7 +676,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           { readonly repository: RepositoryConfig; readonly pending: PendingCiObservation }[]
         >();
         for (const pending of repositories.listPendingCiObservations(4, true)) {
-          const repository = repositories.getEnabledRepository(pending.repositoryId);
+          const repository = pendingCiRepository(pending);
           if (!repository) continue;
           if (
             refreshedExactHeads.has(
@@ -727,7 +733,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       }
       for (const pending of repositories.listPendingCiObservations(4, true)) {
         if (stopped) break;
-        const repository = repositories.getEnabledRepository(pending.repositoryId);
+        const repository = pendingCiRepository(pending);
         if (!repository) continue;
         const refreshKey = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
         if (refreshedExactHeads.has(refreshKey)) continue;

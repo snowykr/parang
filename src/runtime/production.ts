@@ -897,7 +897,7 @@ async function createProductionRoleRuntime(
       const executionConfig =
         options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
       const preset = resolveGjcPreset(executionConfig.gjc?.preset);
-      const repository = options.repositories.getEnabledRepository(job.repositoryId);
+      const repository = options.repositories.getRepository(job.repositoryId);
       const detailFailure = (code: string, reason: string, kind: ReviewCompletion["kind"]) => {
         return {
           verdict: "OWNER_CONFIRMATION_REQUIRED" as const,
@@ -1497,7 +1497,7 @@ async function createProductionRoleRuntime(
             const authenticated = await gateway.verifyUser(credential.login);
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
-            const liveRepository = options.repositories.getEnabledRepository(repository.id);
+            const liveRepository = options.repositories.getRepository(repository.id);
             const liveHost = githubHost(liveConfig.providers.github?.apiUrl) ?? "github.com";
             const reject = (code: NonNullable<typeof disposition>): undefined => {
               disposition = code;
@@ -1538,7 +1538,7 @@ async function createProductionRoleRuntime(
               return reject("request_not_active");
             if (target.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase())
               return reject("request_not_active");
-            const finalRepository = options.repositories.getEnabledRepository(repository.id);
+            const finalRepository = options.repositories.getRepository(repository.id);
             if (
               !finalRepository ||
               finalRepository.reviewConfigId !== job.reviewConfigId ||
@@ -1838,7 +1838,7 @@ async function createProductionRoleRuntime(
       let failure: unknown;
       for (const work of options.repositories.claimPublicationReconciliationWork(20)) {
         const expectedHost = host ?? "github.com";
-        const repository = options.repositories.getEnabledRepository(work.repositoryId);
+        const repository = options.repositories.getRepository(work.repositoryId);
         if (repository === undefined) {
           options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
           continue;

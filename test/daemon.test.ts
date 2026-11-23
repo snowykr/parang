@@ -494,10 +494,8 @@ test("normal policy seed projects current CI and repairs missing digest without 
       policyDigest: digest,
     });
     expect(jobBefore).toMatchObject({ state: "QUEUED" });
-    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toMatchObject({
-      state: "CANCELLED",
-      completion_code: "review_config_changed",
-    });
+    // Turning automatic reviews off is not part of the review identity: the queued job stays.
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(jobBefore);
     expect(
       database.sqlite
         .query<{ policy_digest: string }, [string]>("SELECT policy_digest FROM ci_snapshots WHERE id = ?")
@@ -864,7 +862,7 @@ test("daemon ingress target provider follows repository add, remove, and disable
       },
     };
 
-    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
+    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("does not identify a repository");
     expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
 
     repositories.upsertRepository(targetRepository);
@@ -878,11 +876,11 @@ test("daemon ingress target provider follows repository add, remove, and disable
     });
 
     expect(repositories.removeRepository(targetRepository.id)).toBeTrue();
-    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
+    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("does not identify a repository");
     expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
 
     repositories.upsertRepository({ ...targetRepository, enabled: false });
-    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
+    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("does not identify a repository");
     expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
   } finally {
     database.close();

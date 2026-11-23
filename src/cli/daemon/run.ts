@@ -1,6 +1,7 @@
 import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { createControlService } from "../../control/service.js";
+import { GhApiError, isGhNotFound } from "../../github-user/gh-gateway-repository.js";
 import { classifyGhError, type RateLimitGate, rateLimitDeadline } from "../../github-user/rate-limit.js";
 import { createControlHandler, validateControlToken } from "../../http/control.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
@@ -14,9 +15,11 @@ import {
 import {
   dispatchGitHubWebhookReview,
   durableGitHubTargets,
+  GitHubPullRequestNotAccessibleError,
   type GitHubRepositoryTargets,
   GitHubReviewTargetError,
   manualGitHubReviewIntent,
+  parseGitHubPullRequestUrl,
 } from "../../ingress/github.js";
 import { verifySlackEvent, verifySlackUrlChallenge } from "../../ingress/slack.js";
 import type { ExactHeadReviewRequest, ReviewIntentResolver, ReviewRequestIntent } from "../../ingress/types.js";
@@ -323,27 +326,38 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
       return { target, active: persisted?.active ?? readConcurrency().active };
     },
     submitReview: async (pullRequestUrl: string) => {
-      const intent = manualGitHubReviewIntent(pullRequestUrl, "dashboard", ingress.targets);
-      const selected = repositories.getEnabledRepository(intent.repositoryId);
-      const requestedHost = new URL(pullRequestUrl).host;
-      if (selected?.githubHost === undefined || selected.githubHost !== requestedHost)
-        throw new GitHubReviewTargetError("Review request does not identify an enabled host-bound repository");
-      const status = await ingress.reviews.dispatch(intent);
-      return {
-        status,
-        repositoryId: intent.repositoryId,
-        repositoryHost: selected.githubHost,
-        pullRequestNumber: intent.pullRequestNumber,
-      };
+      // A manual review needs no listing and no automatic-review toggle: any
+      // accessible pull request on the configured host is reviewed, and an
+      // unknown repository gets an unlisted row once.
+      const target = parseGitHubPullRequestUrl(pullRequestUrl);
+      try {
+        await repositoryLifecycle.ensureManualRepository?.(target);
+        const intent = manualGitHubReviewIntent(pullRequestUrl, "dashboard", durableGitHubTargets(repositories, true));
+        const selected = repositories.getRepository(intent.repositoryId);
+        if (selected?.githubHost === undefined || selected.githubHost !== target.host)
+          throw new GitHubReviewTargetError("Review request does not identify a host-bound repository");
+        const status = await ingress.reviews.dispatch(intent);
+        return {
+          status,
+          repositoryId: intent.repositoryId,
+          repositoryHost: selected.githubHost,
+          pullRequestNumber: intent.pullRequestNumber,
+        };
+      } catch (error) {
+        // `gh pr view` reports a missing pull request or repository as a GraphQL
+        // resolution error rather than a 404.
+        if (
+          isGhNotFound(error) ||
+          (error instanceof GhApiError && /Could not resolve to a (PullRequest|Repository)\b/.test(error.stderr))
+        )
+          throw new GitHubPullRequestNotAccessibleError();
+        throw error;
+      }
     },
     repositories: {
       list: () => repositoryLifecycle.list(),
       status: (id?: string) => ({ repositories: repositories.repositoryStatus(id) }),
-      add: async (input: RepositoryConfig) => {
-        const parsed = parseRepository(input);
-        await repositoryLifecycle.add(parsed);
-        return undefined;
-      },
+      add: async (input: RepositoryConfig) => await repositoryLifecycle.add(parseRepository(input)),
       ...(repositoryLifecycle.update === undefined
         ? {}
         : { update: repositoryLifecycle.update.bind(repositoryLifecycle) }),
@@ -403,7 +417,21 @@ export function createProductionPassedReviewDispatcher(
 ): (observation: CiObservation) => Promise<void> {
   return async (observation) => {
     const repository = repositories.getEnabledRepository(observation.repositoryId);
-    if (!repository) return;
+    if (!repository) {
+      // A repository that is off or removed admits nothing; the CI evidence of
+      // its already admitted heads is still recorded so those reviews can run.
+      repositories.recordCiSnapshot(
+        observation.repositoryId,
+        observation.pullRequestNumber,
+        observation.headSha,
+        observation.status,
+        observation.sourceUrl,
+        observation.running === true,
+        observation.ciFingerprint,
+        observation,
+      );
+      return;
+    }
     if (observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) {
       if (observation.baseSha === undefined || observation.reviewConfigId === undefined)
         repositories.recordCiSnapshot(
@@ -490,7 +518,12 @@ export function createReviewIngress(
       // the ingress dedupe key so concurrent clicks still admit only one job.
       const manualRequestAt = intent.headSha === undefined ? Math.max(Date.now(), lastManualRequestAt + 1) : undefined;
       if (manualRequestAt !== undefined) lastManualRequestAt = manualRequestAt;
-      const repository = repositories.getEnabledRepository(intent.repositoryId);
+      // Only an operator's manual request may target a repository that is not
+      // listed or has automatic reviews off.
+      const repository =
+        intent.source === "manual"
+          ? repositories.getRepository(intent.repositoryId)
+          : repositories.getEnabledRepository(intent.repositoryId);
       if (!repository || repository.reviewConfigId !== intent.presetId) return undefined;
       const policyRepositoryConfig = policyRepository(repository);
       const explicit =

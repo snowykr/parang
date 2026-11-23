@@ -680,10 +680,24 @@ distinguished without a remote access check, which this operation never performs
 `parang runtime concurrency get` / `set <0..32>` controls simultaneous PRs durably;
 zero pauses starts, and lowering the limit drains existing reviews without aborts.
 
-TOML seeds missing repositories; durable policy edits survive restart. Provider
-and bundled review-policy identity are still reconciled against durable policies
-to revoke stale queued work. `repo remove` disables rather than deletes history;
-webhook intent can remain pending until the normal reconciliation loop succeeds.
+TOML seeds missing repositories only: an existing row, including a removed one,
+is left as it is, so a removal survives restart. Durable policy edits survive
+restart. Provider and bundled review-policy
+identity are still reconciled against durable policies to revoke stale queued
+work. A repository row records two facts: listed (shown by `repo list` and the
+dashboard) and `enabled` (automatic reviews on). Only automatic paths (open-PR
+polling, completed-review discovery, latest-head admission, webhooks, chat) read
+them; claim, worker, publication preflight and fence, retry and reconciliation do
+not. `repo update <id> --enabled false` and `repo remove` therefore stop only
+future automatic admission: queued and running reviews continue (use the review's
+Stop), manual reviews still work, and neither changes the review identity. `repo
+remove` keeps history and requests known webhook cleanup; webhook intent can
+remain pending until the normal reconciliation loop succeeds. `repo add` (or the
+dashboard add form) lists a removed repository again with the same id, settings,
+identity and history. A manual review (`review request`, dashboard **Queue
+review**) of a repository with no row creates one once from GitHub metadata with
+the `repo add` defaults, not listed and with automatic reviews off; a pull
+request GitHub reports as not found is a usage error (dashboard 400).
 
 Overview's **Updated** row has a right-aligned **Newest first / Oldest first**
 toggle. Each status column is sorted independently by the card's recorded
@@ -736,8 +750,7 @@ intact; repeated clicks cannot admit duplicate attempts.
 neither live nor published offers it: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
 cancelled one (`claim_cancelled`, `request_not_active`,
-`controller_policy_changed`, a repository-level `operator_stopped`), and a
-queued one still waiting out a deferral. The button and
+`controller_policy_changed`), and a queued one still waiting out a deferral. The button and
 `parang review retry <job-id>` do the same thing: observe the pull request on
 GitHub and queue a fresh manual-authority attempt at its current head, which the
 worker claims at once. Required CI is recorded but not waited for, because the
@@ -748,8 +761,9 @@ for the pull request is unresolved (`blocked_publication_unresolved`), or when
 the pull request is closed or merged (`blocked_closed`); the dashboard answers
 409 with that code and the CLI exits 4 (`CONFLICT`) with the reason. The same
 409 / `CONFLICT` with `blocked_stale` means the pull request's current state did
-not admit an attempt, for example because the repository is disabled or a stop
-was recorded or released while the retry was in flight. When GitHub cannot be
+not admit an attempt, for example because a stop was recorded or released while
+the retry was in flight. Whether the repository is listed or has automatic reviews
+on does not matter to a retry. When GitHub cannot be
 read the dashboard answers 502 `retry_validation_failed` and the CLI fails;
 nothing is queued and a stop stays in place. An unknown job is 404 /
 `NOT_FOUND`. A retried run that fails again stays failed with the
@@ -762,7 +776,7 @@ has had three attempts, and then fails visibly.
 ## Upgrading a schema-82 deployment
 
 This is the procedure for moving a deployment of the previous release (schema
-82, engine launched as the `gjc` CLI) to this one (schema 92, sandboxed SDK
+82, engine launched as the `gjc` CLI) to this one (schema 93, sandboxed SDK
 review process). The statements about migration, cancelled work, the missing
 host, the schema check, start order and checkouts were measured against a
 file-backed database written by the previous release's own storage code. The two
@@ -771,7 +785,7 @@ the last bullet below is reasoning from the code, not a measurement.
 
 What the upgrade does to existing state:
 
-- **The schema change cannot be undone in place.** Migrations 83 to 92 commit one
+- **The schema change cannot be undone in place.** Migrations 83 to 93 commit one
   at a time, and the previous release refuses any database above 82. The way back
   is a copy of the database taken before any new binary opened it. That includes
   the offline `parang repo ...` commands, which migrate on open.
@@ -1090,7 +1104,7 @@ downgrade; never delete migration rows or execution receipts to force acceptance
 Issue #47's unified native publication implementation advances the database to
 schema **86** with exact-claim native provenance guards. A schema-85 runtime cannot
 open that retained database. This version of Parang migrates the database to schema
-**92** on open; a schema-86 runtime cannot open a retained schema-92 database.
+**93** on open; a schema-86 runtime cannot open a retained schema-93 database.
 The schema-85 fallback qualification below applies only to a retained schema-85
 database. Retain newer databases and qualify a correction compatible with the actual
 retained schema rather than selecting that older baseline. This does not authorize

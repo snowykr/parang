@@ -215,7 +215,7 @@ test("control and dashboard both treat an opaque downstream submission failure a
     const malformed = await dashboard(submit("not a pull request url"));
     expect(malformed.status).toBe(400);
     expect(await malformed.json()).toEqual({
-      error: "Invalid review request. Use a pull request URL for an enabled repository.",
+      error: "Invalid review request. Use a pull request URL on the configured GitHub host.",
     });
   } finally {
     database.close();

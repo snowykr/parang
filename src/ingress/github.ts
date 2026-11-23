@@ -37,8 +37,6 @@ export interface GitHubRepositoryTarget {
   readonly externalId: string;
   readonly reviewConfigId: string;
   readonly githubHost?: string;
-  /** Chat ingress must never target a repository explicitly disabled in policy. */
-  readonly enabled?: boolean;
   /** Webhook events are authoritative only for explicit per-repository opt-in. */
   readonly useWebhook?: boolean;
 }
@@ -46,20 +44,18 @@ export interface GitHubRepositoryTarget {
 /** Resolves the durable, currently configured GitHub repositories for one ingress event. */
 export type GitHubRepositoryTargets = () => readonly GitHubRepositoryTarget[];
 
-/** Builds a live target provider so repository lifecycle changes take effect without a restart. */
-export function durableGitHubTargets(repositories: Repositories): GitHubRepositoryTargets {
+/** Builds a live target provider so repository lifecycle changes take effect without a restart.
+ * Webhook and chat ingress see only listed repositories with automatic reviews on; an operator's
+ * manual review (`allRepositories`) may target any durable row, listed or not. */
+export function durableGitHubTargets(repositories: Repositories, allRepositories = false): GitHubRepositoryTargets {
   return () =>
-    repositories
-      .listRepositories()
-      .filter((repository) => repository.enabled !== false)
-      .map((repository) => ({
-        id: repository.id,
-        externalId: repository.externalId,
-        reviewConfigId: repository.reviewConfigId ?? "",
-        ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
-        enabled: true,
-        useWebhook: repository.useWebhook === true,
-      }));
+    (allRepositories ? repositories.listRepositories() : repositories.listEnabledRepositories()).map((repository) => ({
+      id: repository.id,
+      externalId: repository.externalId,
+      reviewConfigId: repository.reviewConfigId ?? "",
+      ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
+      useWebhook: repository.useWebhook === true,
+    }));
 }
 
 type GitHubRepositoryTargetInput = GitHubRepositoryTargets | readonly GitHubRepositoryTarget[];
@@ -73,6 +69,16 @@ export class GitHubReviewTargetError extends TypeError {
     // Diagnostics log this error's first stack frame as its throw site, so drop the
     // constructor frame instead of reporting a fixed line inside this file.
     if (typeof Error.captureStackTrace === "function") Error.captureStackTrace(this, GitHubReviewTargetError);
+  }
+}
+
+/** GitHub answered not found: the pull request does not exist or the configured account cannot read it. */
+export class GitHubPullRequestNotAccessibleError extends GitHubReviewTargetError {
+  constructor() {
+    super("Pull request not found or not accessible");
+    this.name = "GitHubPullRequestNotAccessibleError";
+    if (typeof Error.captureStackTrace === "function")
+      Error.captureStackTrace(this, GitHubPullRequestNotAccessibleError);
   }
 }
 
@@ -133,12 +139,10 @@ export function manualGitHubReviewIntent(
   const repositories = resolveGitHubRepositoryTargets(targets);
   const externalId = `${parsed.owner}/${parsed.name}`.toLowerCase();
   const target = repositories.find(
-    (candidate) =>
-      candidate.enabled !== false &&
-      candidate.externalId.toLowerCase() === externalId &&
-      candidate.githubHost === parsed.host,
+    (candidate) => candidate.externalId.toLowerCase() === externalId && candidate.githubHost === parsed.host,
   );
-  if (!target) throw new GitHubReviewTargetError("Pull request URL does not identify an enabled configured repository");
+  if (!target)
+    throw new GitHubReviewTargetError("Pull request URL does not identify a repository this request can review");
   const effectivePreset = presetId ?? target.reviewConfigId;
   if (!nonEmpty(effectivePreset)) throw new TypeError("Review preset is required");
   return {
@@ -199,9 +203,7 @@ export function githubWebhookReviewIntent(
     const review = object(payload.review);
     if (nonEmpty(review?.commit_id) !== headSha) return undefined;
   }
-  const target = repositories.find(
-    (candidate) => candidate.enabled !== false && candidate.useWebhook === true && candidate.externalId === externalId,
-  );
+  const target = repositories.find((candidate) => candidate.useWebhook === true && candidate.externalId === externalId);
   if (!target) return undefined;
   let parsed: ReturnType<typeof parseGitHubPullRequestUrl>;
   try {

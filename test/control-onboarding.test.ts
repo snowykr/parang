@@ -108,22 +108,19 @@ test("canonical onboarding identity admits manual reviews without changing URL s
     expect(canonical.body.data.jobs[0].repositoryId).toBe(onboarding.repository.id);
     expect(resolvedPullRequests).toEqual([7, 8]);
 
-    for (const url of [
-      "https://github.com/other/widget/pull/9",
-      "https://github.com/Acme/Other/pull/10",
-      "https://github.example.com/Acme/Widget/pull/11",
-    ]) {
-      const rejected = await request(url);
-      expect(rejected.response.status).toBe(400);
-      expect(rejected.body).toMatchObject({ ok: false, error: { code: "USAGE" } });
-    }
+    // Another host is never a target. (Other repositories on the configured host are
+    // reviewable without being added; see test/manual-review-any-repository.test.ts.)
+    const rejected = await request("https://github.example.com/Acme/Widget/pull/11");
+    expect(rejected.response.status).toBe(400);
+    expect(rejected.body).toMatchObject({ ok: false, error: { code: "USAGE" } });
     expect(resolvedPullRequests).toEqual([7, 8]);
 
+    // With automatic reviews off a manual request is still admitted.
     await lifecycle.update!(onboarding.repository.id, { enabled: false });
-    const disabled = await request(lowerUrl);
-    expect(disabled.response.status).toBe(400);
-    expect(disabled.body).toMatchObject({ ok: false, error: { code: "USAGE" } });
-    expect(resolvedPullRequests).toEqual([7, 8]);
+    const disabled = await request("https://github.com/acme/widget/pull/12");
+    expect(disabled.response.status).toBe(200);
+    expect(disabled.body).toMatchObject({ ok: true, data: { outcome: "accepted" } });
+    expect(resolvedPullRequests).toEqual([7, 8, 12]);
   } finally {
     database.close();
   }

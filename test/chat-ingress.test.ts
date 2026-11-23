@@ -161,7 +161,8 @@ test("chat review targets follow durable repository add, removal, and disabled s
     expect(await dispatchVerifiedChatEvent(event("after-remove"), options)).toBe(
       "That pull request is not an enabled configured repository.",
     );
-    repositories.upsertRepository({ ...target, enabled: false });
+    // Listed again with automatic reviews off: chat still does not target it.
+    expect(repositories.relistRepository(target.id, false)).toBeTrue();
     expect(await dispatchVerifiedChatEvent(event("disabled"), options)).toBe(
       "That pull request is not an enabled configured repository.",
     );
