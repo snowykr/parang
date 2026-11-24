@@ -261,12 +261,14 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
           reviewState: "CHANGES_REQUESTED",
           submittedAt: reviewAt,
         },
+        // A later COMMENT by the account does not clear its requested changes on GitHub.
         {
           repositoryId: repository.id,
           pullRequestNumber: 9,
           headSha: head("9"),
-          status: "STALE",
-          staleReason: "merged",
+          status: "MERGED",
+          reviewState: "CHANGES_REQUESTED",
+          submittedAt: reviewAt,
         },
       ]),
     );

@@ -59,7 +59,8 @@ export interface PullRequestReview {
   readonly id: number;
   readonly state: string;
   readonly commitId: string;
-  readonly login: string;
+  /** Null for an unknown actor: GitHub lists a deleted account's review with `user: null`. Never this account. */
+  readonly login: string | null;
   readonly submittedAt: string;
   readonly body?: string;
 }

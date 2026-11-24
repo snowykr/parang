@@ -3644,7 +3644,15 @@ export class Repositories extends RepositoryWork {
           input.reconciliationToken,
         );
       if (result.changes !== 1) return "conflict";
-      if (state === "CONFIRMED" || state === "ABSENT") {
+      if (state === "ABSENT")
+        this.settlePublicationAbsentV2(
+          input.actionId,
+          input.intentId,
+          input.identityDigest,
+          input.publicationTarget,
+          timestamp,
+        );
+      if (state === "CONFIRMED") {
         const authority = this.database.sqlite
           .query<
             {
@@ -3667,10 +3675,12 @@ export class Repositories extends RepositoryWork {
           )
           .get(input.actionId, input.intentId, input.identityDigest, input.publicationTarget);
         if (!authority) throw new Error("publication reconciliation action authority disappeared");
-        const review =
-          state === "CONFIRMED"
-            ? verifiedPublicationReview(input.review, authority.head_sha, input.publicationTarget, authority.verdict)
-            : undefined;
+        const review = verifiedPublicationReview(
+          input.review,
+          authority.head_sha,
+          input.publicationTarget,
+          authority.verdict,
+        );
         if (review) {
           const reconciledDetail = canonicalizeJson({
             phase: "publication",
@@ -3692,47 +3702,33 @@ export class Repositories extends RepositoryWork {
           throw new Error("native publication reconciliation lacks exact owner authority");
         const intent = this.database.sqlite
           .query(
-            "UPDATE review_publication_intents SET state = ?, confirmed_at = CASE WHEN ? = 'CONFIRMED' THEN ? ELSE confirmed_at END, absent_at = CASE WHEN ? = 'ABSENT' THEN ? ELSE absent_at END, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE'",
+            "UPDATE review_publication_intents SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE'",
           )
-          .run(state, state, timestamp, state, timestamp, timestamp, input.intentId, input.identityDigest);
+          .run(timestamp, timestamp, input.intentId, input.identityDigest);
         if (intent.changes !== 1) throw new Error("publication reconciliation intent conflict");
         if (authority.channel === "review" && authority.owner_job_id !== null && authority.owner_job_epoch !== null) {
           if (authority.owner_claim_token === null)
             throw new Error("native publication reconciliation owner run is absent");
           // The sealed run remains authoritative after re-admission replaces the
           // mutable job epoch. Settle that run without touching its successor.
-          if (state === "CONFIRMED") {
-            this.database.sqlite
-              .query(
-                "UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
-              )
-              .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token).changes;
-            const run = this.database.sqlite
-              .query(
-                "UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, detail_json = ?, verdict = ?, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
-              )
-              .run(
-                timestamp,
-                canonicalizeJson({ phase: "publication", code: "publication_reconciled", ...review }),
-                authority.verdict,
-                authority.owner_claim_token,
-                authority.owner_job_id,
-                authority.owner_job_epoch,
-              ).changes;
-            if (run !== 1) throw new Error("publication reconciliation did not complete its exact owner tuple");
-          } else {
-            this.database.sqlite
-              .query(
-                "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
-              )
-              .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token).changes;
-            const run = this.database.sqlite
-              .query(
-                "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
-              )
-              .run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
-            if (run !== 1) throw new Error("publication absence did not terminalize its exact owner tuple");
-          }
+          this.database.sqlite
+            .query(
+              "UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
+            )
+            .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token).changes;
+          const run = this.database.sqlite
+            .query(
+              "UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, detail_json = ?, verdict = ?, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+            )
+            .run(
+              timestamp,
+              canonicalizeJson({ phase: "publication", code: "publication_reconciled", ...review }),
+              authority.verdict,
+              authority.owner_claim_token,
+              authority.owner_job_id,
+              authority.owner_job_epoch,
+            ).changes;
+          if (run !== 1) throw new Error("publication reconciliation did not complete its exact owner tuple");
         }
         if (review && authority.channel === "review") {
           this.recordCompletedReviewSnapshot({
