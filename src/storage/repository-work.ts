@@ -42,6 +42,7 @@ import {
   makeDescriptionSnapshotKey,
   REVIEW_DEADLINE_MAX_ATTEMPTS,
   ReviewDescriptionSnapshotConflictError,
+  UnresolvedPostSettleError,
 } from "./repository-types.js";
 
 type JobRow = {
@@ -1142,9 +1143,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     stopToken: string | undefined,
     headSha: string,
     enqueue: () => ReviewJob | null,
-    unresolvedPost = false,
+    unresolvedPostHead?: string,
   ): RetryReviewOutcome {
     const rollback = Symbol("operator_retry_rollback");
+    const unresolvedPost = unresolvedPostHead !== undefined;
+    // The operator confirmed the POST of the head they looked at; GitHub has moved on since.
+    if (unresolvedPost && headSha.toLowerCase() !== unresolvedPostHead.toLowerCase()) return "blocked_head_changed";
     try {
       return this.database.transaction(() => {
         const stops = this.activeOperatorStops();
@@ -1224,11 +1228,33 @@ export class RepositoryWork extends RepositoryLifecycle {
         },
         [string, number, string]
       >(
-        `SELECT id, publication_intent_id, identity_digest, publication_target, state FROM action_reservations
-         WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
-           AND state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')`,
+        `SELECT actions.id, actions.publication_intent_id, actions.identity_digest, actions.publication_target, actions.state
+         FROM action_reservations AS actions
+         JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
+         WHERE actions.repository_id = ? AND actions.pull_request_number = ? AND lower(actions.head_sha) = lower(?)
+           AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING') AND intents.channel = 'review'`,
       )
       .all(repositoryId, pullRequestNumber, headSha);
+    try {
+      this.settleOperatorConfirmedAbsent(actions, repositoryId, pullRequestNumber, headSha, jobId);
+    } catch (error) {
+      throw new UnresolvedPostSettleError(error);
+    }
+  }
+
+  private settleOperatorConfirmedAbsent(
+    actions: readonly {
+      id: string;
+      publication_intent_id: string;
+      identity_digest: string;
+      publication_target: string;
+      state: string;
+    }[],
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    jobId: string,
+  ): void {
     for (const action of actions) {
       const timestamp = now();
       this.database.sqlite

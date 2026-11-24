@@ -269,7 +269,8 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     cancel,
     cancelQueued: async (jobId, queuedAt, afterAttempt) =>
       repositories.cancelDashboardQueuedJob(jobId, "cancelled_by_dashboard", queuedAt, afterAttempt).outcome,
-    retry: async (jobId, unresolvedPost) => repositoryLifecycle.retryReview?.(jobId, unresolvedPost) ?? "terminal",
+    retry: async (jobId, unresolvedPostHead) =>
+      repositoryLifecycle.retryReview?.(jobId, unresolvedPostHead) ?? "terminal",
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>

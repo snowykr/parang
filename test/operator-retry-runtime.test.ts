@@ -3318,12 +3318,14 @@ for (const via of ["dashboard", "cli"] as const)
         });
         expect(w.actions()).toEqual(["AMBIGUOUS"]);
 
-        if (via === "dashboard")
-          expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true })).toEqual({
+        if (via === "dashboard") {
+          // The confirmation names the head on the card.
+          expect((await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true })).status).toBe(400);
+          expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true, headSha: HEAD_A })).toEqual({
             status: 202,
             body: { status: "requeued", jobId },
           });
-        else
+        } else
           expect(await w.cli(["review", "retry", jobId, "--unresolved-post"])).toEqual({
             exit: 0,
             out: { ok: true, data: { outcome: "requeued" } },
@@ -3345,6 +3347,44 @@ for (const via of ["dashboard", "cli"] as const)
         await w.controlPass();
         expect(await w.work()).toEqual({ ran: false });
         expect(w.posts).toHaveLength(2);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+for (const via of ["dashboard", "cli"] as const)
+  test(
+    `${via}: a confirmed unresolved-POST retry is refused when GitHub's head is no longer the confirmed one`,
+    async () => {
+      const { w, jobId } = await postLost();
+      try {
+        w.live.account = { login: "other-account", id: "202" };
+        await w.rebuild();
+        await reconcile(w, 3);
+        expect(w.actions()).toEqual(["AMBIGUOUS"]);
+        // The pull request moved on after the operator looked at it.
+        const moved = "9".repeat(40);
+        w.live.headSha = moved;
+        if (via === "dashboard")
+          expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true, headSha: HEAD_A })).toEqual({
+            status: 409,
+            body: { error: expect.stringContaining("has a new head"), code: "blocked_head_changed" },
+          });
+        else
+          expect(await w.cli(["review", "retry", jobId, "--unresolved-post"])).toMatchObject({
+            exit: 4,
+            err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("has a new head") } },
+          });
+        expect(w.actions()).toEqual(["AMBIGUOUS"]);
+        expect(
+          w.database.sqlite
+            .query(
+              "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'publication.absent_confirmed_by_operator'",
+            )
+            .get(),
+        ).toEqual({ count: 0 });
       } finally {
         w.close();
       }

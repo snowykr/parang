@@ -903,8 +903,21 @@ export type RetryReviewOutcome =
   | "blocked_publication_unresolved"
   /** The pull request is closed or merged. */
   | "blocked_closed"
+  /** A confirmed unresolved-POST retry: GitHub's head is no longer the head the operator confirmed. */
+  | "blocked_head_changed"
   /** The pull request's current state did not admit a new attempt. */
   | "blocked_stale";
+
+/** The operator confirmed an unresolved review POST was not posted, but recording it as absent failed. */
+export class UnresolvedPostSettleError extends Error {
+  constructor(cause: unknown) {
+    super(
+      `The unresolved review POST could not be recorded as not posted: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+    this.name = "UnresolvedPostSettleError";
+  }
+}
 
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
