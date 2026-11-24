@@ -8,7 +8,6 @@ import {
   type ReviewJob,
 } from "../storage/repositories.js";
 import type { CompletedReviewObservation } from "../storage/repository-types.js";
-import type { CiCancelledReviewClaim } from "../storage/repository-work.js";
 
 export interface CiCheckFailure {
   readonly name: string;
@@ -66,7 +65,6 @@ function persistCiObservationSnapshot(repositories: Repositories, observation: C
 
 export interface CiObservationProcessingOutcome {
   readonly job: ReviewJob | null;
-  readonly cancelledClaims: readonly CiCancelledReviewClaim[];
 }
 
 /** Commits captured CI and optional description identity under the current policy transaction. */
@@ -151,7 +149,7 @@ export function processCiObservation(
       )
     ) {
       persistCiObservationSnapshot(repositories, observation);
-      return { job: null, cancelledClaims: [] };
+      return { job: null };
     }
     if (carriesDescriptionIdentity && (typeof requestEpoch !== "string" || requestEpoch.length === 0))
       throw new TypeError("CI admission requires complete sealed identity and request/CI epochs");
@@ -187,5 +185,5 @@ export function processCiObservation(
       ? { endedPullRequest: observation.endedPullRequest }
       : {}),
   });
-  return { job: result.job, cancelledClaims: result.cancelledClaims };
+  return { job: result.job };
 }

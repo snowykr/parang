@@ -5416,7 +5416,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
       // A substituted repository hash is rejected at admission, before any
       // worker can claim it. Fresh current-policy evidence may then queue work.
       const poisoned = processCiObservation(repositories, { ...observation, policyDigest: reviewConfigId });
-      expect(poisoned).toEqual({ job: null, cancelledClaims: [] });
+      expect(poisoned).toEqual({ job: null });
       expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
       expect(launched).toBe(0);
 

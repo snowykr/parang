@@ -377,18 +377,9 @@ export interface CiObservationAdmissionInput {
   readonly endedPullRequest?: CompletedReviewObservation;
 }
 
-export interface CiCancelledReviewClaim {
-  readonly jobId: string;
-  readonly claimToken: string;
-  readonly evidenceEpoch: string;
-  readonly requestEpoch?: string;
-  readonly ciFingerprint?: string;
-}
-
 export interface CiObservationAdmissionOutcome {
   readonly policy: "current" | "stale" | "unavailable";
   readonly job: ReviewJob | null;
-  readonly cancelledClaims: readonly CiCancelledReviewClaim[];
 }
 
 /** The least wait before a review deferred by a failure before its publication intent runs again. */
@@ -4266,7 +4257,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
         );
-        return { policy: "unavailable", job: null, cancelledClaims: [] };
+        return { policy: "unavailable", job: null };
       }
 
       const sourcePolicy = input.observationPolicy ?? identity;
@@ -4290,28 +4281,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
         );
-        return { policy: "stale", job: null, cancelledClaims: [] };
+        return { policy: "stale", job: null };
       }
-
-      const priorClaims = this.database.sqlite
-        .query<
-          {
-            job_id: string;
-            claim_token: string;
-            evidence_epoch: string;
-            request_epoch: string | null;
-            ci_fingerprint: string | null;
-          },
-          [string, number, string]
-        >(`SELECT jobs.id AS job_id, jobs.claim_token, runs.evidence_epoch, runs.request_epoch, runs.ci_fingerprint
-          FROM review_jobs AS jobs
-          JOIN review_runs AS runs ON runs.id = jobs.claim_token AND runs.job_id = jobs.id
-          WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) = lower(?)
-            AND jobs.state = 'RUNNING' AND runs.state = 'RUNNING'
-            AND length(jobs.claim_token) > 0 AND length(runs.evidence_epoch) > 0
-            AND runs.evidence_epoch = jobs.evidence_epoch AND runs.request_epoch IS jobs.request_epoch
-            AND (jobs.request_authority IS NULL OR jobs.request_authority != 'manual')`)
-        .all(input.repositoryId, input.pullRequestNumber, input.headSha);
 
       if (input.descriptionSnapshot) this.insertOrGetReviewDescriptionSnapshot(input.descriptionSnapshot);
       const liveBeforeClosure =
@@ -4349,24 +4320,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           .get(JSON.stringify(liveBeforeClosure)) !== null
       )
         this.recordCompletedReviewSnapshot(input.endedPullRequest);
-      const cancelledClaims = priorClaims.flatMap((claim): CiCancelledReviewClaim[] => {
-        const run = this.database.sqlite
-          .query<{ state: string }, [string, string, string, string | null, string | null]>(
-            "SELECT state FROM review_runs WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND request_epoch IS ? AND ci_fingerprint IS ?",
-          )
-          .get(claim.claim_token, claim.job_id, claim.evidence_epoch, claim.request_epoch, claim.ci_fingerprint);
-        if (run?.state !== "CANCELLED") return [];
-        return [
-          {
-            jobId: claim.job_id,
-            claimToken: claim.claim_token,
-            evidenceEpoch: claim.evidence_epoch,
-            ...(claim.request_epoch === null ? {} : { requestEpoch: claim.request_epoch }),
-            ...(claim.ci_fingerprint === null ? {} : { ciFingerprint: claim.ci_fingerprint }),
-          },
-        ];
-      });
-      return { policy: repository === undefined ? "unavailable" : "current", job, cancelledClaims };
+      return { policy: repository === undefined ? "unavailable" : "current", job };
     });
   }
 

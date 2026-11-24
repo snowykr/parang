@@ -2561,13 +2561,6 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
       job_epoch: claimed.evidenceEpoch,
       run_epoch: claimed.evidenceEpoch,
     });
-    const cancelledClaims: Array<ReturnType<typeof processCiObservation>["cancelledClaims"][number]> = [];
-    const recordCiObservation = repositories.recordCiObservationWithAuthority.bind(repositories);
-    repositories.recordCiObservationWithAuthority = (input) => {
-      const result = recordCiObservation(input);
-      cancelledClaims.push(...result.cancelledClaims);
-      return result;
-    };
     const stop = startControlPlaneLifecycle(repositories, {
       discoverOpenPullRequests: async () => [
         {
@@ -2593,7 +2586,6 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
     await stop();
 
     // The claimed review keeps the CI authorization it was claimed under.
-    expect(cancelledClaims).toEqual([]);
     expect(
       database.sqlite.query("SELECT state, claim_token, ci_fingerprint FROM review_jobs WHERE id = ?").get(claimed.id),
     ).toEqual({
