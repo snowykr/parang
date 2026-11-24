@@ -151,34 +151,6 @@ export function interpretGitHubPullRequestEvent(
     ? webhookPullRequest(repositories, webhook, expectedHost, viewerLogin)
     : undefined;
 }
-/** A current-head review event can change the effective formal-review decision. */
-function interpretGitHubPullRequestReviewEvent(
-  repositories: readonly RepositoryConfig[],
-  webhook: VerifiedGitHubWebhook,
-  expectedHost?: string,
-): CiObservation | undefined {
-  if (
-    webhook.event !== "pull_request_review" ||
-    webhook.payload === null ||
-    typeof webhook.payload !== "object" ||
-    Array.isArray(webhook.payload)
-  )
-    return undefined;
-  const payload = webhook.payload as Record<string, unknown>;
-  const review = payload.review;
-  if (review === null || typeof review !== "object" || Array.isArray(review)) return undefined;
-  const action = payload.action;
-  const state = (review as Record<string, unknown>).state;
-  if (
-    !(
-      (action === "submitted" && (state === "approved" || state === "changes_requested")) ||
-      (action === "dismissed" && state === "dismissed")
-    )
-  )
-    return undefined;
-  const pending = webhookPullRequest(repositories, webhook, expectedHost);
-  return pending && (review as Record<string, unknown>).commit_id === pending.headSha ? pending : undefined;
-}
 function webhookPullRequest(
   repositories: readonly RepositoryConfig[],
   webhook: VerifiedGitHubWebhook,
@@ -1306,7 +1278,6 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             await new Promise<void>((resolve) => setImmediate(resolve));
           }
         }
-        const review = interpretGitHubPullRequestReviewEvent(configured, webhook);
         const reviewSnapshot = completedReviewWebhookSnapshot(configured, webhook, undefined, runtime.githubLogin);
         const reviewRepository =
           reviewSnapshot === undefined ? undefined : repositories.getEnabledRepository(reviewSnapshot.repositoryId);
@@ -1318,9 +1289,6 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
         ) {
           repositories.recordCompletedReviewSnapshot(reviewSnapshot);
           repositories.recordDiscoveryHealth(reviewSnapshot.repositoryId, "completed_reviews", "success");
-        } else if (review) {
-          // The HTTP ingress dispatcher owns every requeue; lifecycle only
-          // persists observation/reconciliation state.
         }
         const check =
           webhook.event === "check_suite"

@@ -618,7 +618,10 @@ parang repo update example-owner/example-repository --use-webhook true --json
 
 GitHub delivers to `/webhook`; Discord and Slack use `/ingress/discord` and
 `/ingress/slack`. The daemon provisions configured repository webhooks at
-startup. Restrict the reverse proxy to HTTPS and expose `/metrics` only to the
+startup. With a repository's webhook on, a pull request event or a check suite
+or check run event (debounced 10 seconds) for a requested pull request queues
+its review as soon as GitHub reports its CI passed, without waiting for the next
+poll. Restrict the reverse proxy to HTTPS and expose `/metrics` only to the
 monitoring network. Publish `/dashboard` only through that HTTPS proxy, with
 the proxy forwarding the original host and origin. The dashboard is an
 inline, dependency-free board; it polls bounded status data and provides

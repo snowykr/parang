@@ -6,6 +6,7 @@ import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
   createReviewIngress,
+  startDaemonReviewPaths,
 } from "../src/cli/daemon/run.js";
 import { runCli } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
@@ -33,6 +34,9 @@ interface Check {
   running: boolean;
 }
 const PASSED: Check[] = [{ name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false }];
+const RUNNING: Check[] = [
+  { name: "CI", state: "in_progress", bucket: "pending", link: null, workflow: null, running: true },
+];
 
 const repositoryRow = (id: string, name: string, useWebhook = false) => ({
   id,
@@ -148,6 +152,21 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
       await stop.startupReady;
       await stop();
     },
+    /** The control-plane lifecycle and the webhook dispatch, started as runDaemon starts them. */
+    startDaemon: () => {
+      const runtime = {
+        ...control,
+        diagnose: ({ error }: { error: unknown }) => diagnostics.push(String(error)),
+        reconciliationIntervalMs: 600_000,
+        webhookDebounceMs: 1,
+      };
+      return startDaemonReviewPaths(
+        repositories,
+        runtime,
+        createReviewIngress(repositories, runtime, gjcReviewPolicyDigest()),
+        gjcReviewPolicyDigest(),
+      );
+    },
     http: async (path: string) => {
       const response = await handler(new Request(`http://localhost${path}`));
       return (await response.json()) as unknown;
@@ -211,6 +230,82 @@ test(
       await w.controlPass();
       expect(w.listed.filter((repo) => repo === "widget")).toEqual([]);
       expect(w.jobs()).toEqual([]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+async function until(condition: () => boolean): Promise<boolean> {
+  for (let attempt = 0; attempt < 200 && !condition(); attempt += 1) await Bun.sleep(5);
+  return condition();
+}
+
+test(
+  "a check_suite completed webhook admits the requested review without waiting for a poll",
+  async () => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    try {
+      w.live.get("widget")!.checks = [...RUNNING];
+      const daemon = w.startDaemon();
+      try {
+        await daemon.stop.startupReady;
+        expect(w.jobs()).toEqual([]);
+        w.live.get("widget")!.checks = [...PASSED];
+        await daemon.dispatchWebhook({
+          deliveryId: "suite-1",
+          event: "check_suite",
+          payload: {
+            action: "completed",
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            check_suite: { head_sha: HEAD },
+          },
+        } as never);
+        expect(await until(() => w.jobs().length > 0)).toBe(true);
+        expect(w.jobs()).toEqual([{ repository_id: "repo-0", state: "QUEUED" }]);
+      } finally {
+        await daemon.stop();
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a review_requested webhook with passed CI admits exactly one review without waiting for a poll",
+  async () => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    try {
+      w.live.get("widget")!.requested = false;
+      const daemon = w.startDaemon();
+      try {
+        await daemon.stop.startupReady;
+        expect(w.jobs()).toEqual([]);
+        w.live.get("widget")!.requested = true;
+        await daemon.dispatchWebhook({
+          deliveryId: "requested-1",
+          event: "pull_request",
+          payload: {
+            action: "review_requested",
+            number: 7,
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            sender: { login: "contributor" },
+            requested_reviewer: { login: "reviewer" },
+            pull_request: {
+              number: 7,
+              head: { sha: HEAD },
+              base: { sha: BASE },
+              html_url: "https://github.com/acme/widget/pull/7",
+            },
+          },
+        } as never);
+        expect(w.jobs()).toEqual([{ repository_id: "repo-0", state: "QUEUED" }]);
+      } finally {
+        await daemon.stop();
+      }
     } finally {
       w.close();
     }
