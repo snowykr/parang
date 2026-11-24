@@ -1,6 +1,6 @@
 {
   "name": "parang",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -21,7 +21,8 @@
     "format": "biome format --write .",
     "fix": "biome check --write .",
     "test": "bun test",
-    "cli": "bun run src/cli/bin.ts"
+    "cli": "bun run src/cli/bin.ts",
+    "release": "bun run scripts/release.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.4.14",
