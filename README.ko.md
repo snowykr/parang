@@ -314,7 +314,7 @@ Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 R
 
 설정·인증을 마친 뒤, 위 환경값을 `~/.config/parang/parang.env`에 `KEY=value` 형식으로 저장합니다. 이 파일에는 `export`, 명령 치환, `~` 대신 **실제 값과 절대 경로**를 사용하고 권한을 `0600`으로 제한하세요.
 
-Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 체크아웃을 갱신했다면 재시작하기 전에 그 안에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요(운영 문서의 업그레이드 절 참고).
+Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 체크아웃을 갱신했다면 재시작하기 전에 그 안에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요. 아니면 `parang update`(아래)로 업그레이드 전체를 맡길 수 있습니다.
 
 ```bash
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
@@ -341,6 +341,21 @@ journalctl --user -u parang.service -u parang-review-worker.service -f
 DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-runbook.md)를 참고하세요.
 
 </details>
+
+### 업데이트
+
+`parang update`는 위의 user unit 배포를 최신 GitHub release로 업데이트합니다. System unit 배포는 거부합니다. `~/.config/parang/parang.env`를 직접 읽고(다른 파일은 `--env-file`), 사용자의 `gh` 로그인을 쓰며, release마다 소스 트리를 `~/.local/share/parang/sources/<tag>`에 둡니다. 설치한 CLI로 실행하거나, 아무 Parang 소스 트리에서 `bun run src/cli/bin.ts update`로 실행합니다.
+
+```bash
+parang update --check      # 실행 중인 버전과 최신 release
+parang update --dry-run    # DB 사본 마이그레이션까지 포함한 전체 사전 점검. 아무것도 바꾸지 않음
+parang update              # 업데이트를 예약하고 바로 반환
+parang update --status     # 진행 확인 (또는 journalctl --user -u parang-update-<id>)
+parang update --cancel     # 서비스를 멈추기 전이라면 동시 실행 수를 되돌리고 아무것도 바꾸지 않음
+parang update --rollback   # 가장 최근 백업의 버전과 DB로 되돌림
+```
+
+러너는 새 소스 트리에서 transient user unit으로 실행되므로 로그아웃해도 계속됩니다(linger가 켜져 있어야 하며, `--foreground`면 터미널에 붙어 실행). 동시 실행 수를 0으로 묶고(대시보드에 표시됨) 실행 중인 리뷰가 없을 때까지 기다립니다. `--now`는 기다리지 않고, 중지가 실행 중이던 각 리뷰에 무엇을 했는지 보고합니다. 그다음 워커와 control plane을 멈추고, DB를 `~/.local/share/parang/backups/<id>`에 백업하고(최근 3개 보관), `PARANG_SOURCE_ROOT`를 새 트리로 바꾸고, stager를 다시 설치하고, control plane(마이그레이션 수행)과 워커를 시작한 뒤 마지막으로 동시 실행 수를 되돌립니다. 중지 이후 단계가 실패하면 이전 트리, stager, DB를 되돌려 이전 버전을 시작합니다. 러너가 죽으면 다음 `parang update --status`나 `parang update`가 그 작업을 마치거나 되돌립니다. 롤백은 백업 이후 기록된 모든 것을 대체하고, 그 이후 게시된 head의 대기 중 리뷰를 취소하므로(`published_before_rollback`) 같은 리뷰가 두 번 게시되지 않습니다. `update`가 없는 0.1.0에서의 첫 업그레이드는 직접 clone한 release 트리에서 실행합니다. 운영 문서의 [Updating](docs/rollout-runbook.md#updating)을 참고하세요.
 
 ## 릴리스
 
