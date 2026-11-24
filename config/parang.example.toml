@@ -37,7 +37,8 @@ apiUrl = "https://api.github.com"
 # `review` is a manual request, as the dashboard's Queue review: any pull
 # request the GitHub account can read, without waiting for CI. `status` lists
 # queued and running review jobs (job id, repository#PR, head, state);
-# `cancel` stops one as the dashboard's Stop does. The daemon exposes fixed signed endpoints
+# `cancel` stops one as the dashboard's Stop does, except a review already
+# posting to GitHub, which cannot be stopped. The daemon exposes fixed signed endpoints
 # /ingress/discord and /ingress/slack; credentials stay in
 # /etc/parang/parang.env, never here.
 [ingress.discord]

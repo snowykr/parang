@@ -38,7 +38,9 @@ crash (`runtime_recovery`), or a review POST proven absent), one `review.failed`
 message, `Review failed: <PR URL> (job <id>, <code>)`, is enqueued, only if one of
 these targets is set in the environment of the process that failed it; the daemon
 delivers it to each configured target independently and logs each failed
-delivery with its cause. Omit `[gjc]` for the
+delivery with its cause. A fenced review POST that reconciliation is still
+settling (`publication_reconciliation`) is not notified, since it may yet turn
+out published. Omit `[gjc]` for the
 service default preset (`review-luna`), which must then be a profile of the GJC
 directory as well. An explicit `gjc.preset`
 must name a valid profile in the service-owned GJC state directory. The review
@@ -94,17 +96,6 @@ before native analysis; workspace preparation and final cleanup/drain do not sha
 an aggregate worker budget. Concurrent and subsequent reviews each get
 their own timer. The worker scheduler and Linux command supervisor impose no
 additional aggregate execution deadline.
-
-A deadline above 360 minutes has one interaction to know about. Each review gets a
-private provider view, a directory named `.review-provider-*` next to
-`PARANG_GJC_AGENT_DIR` (or in the temporary directory), and every worker start
-removes the views whose modification time is more than 6 hours old. That sweep
-runs before the worker takes the single-worker database lock. So while a review
-has been running for more than 6 hours, starting another `review-worker` against
-the same environment (one the lock then rejects) can remove the live review's
-provider view. At the default 60 minutes this does not happen; from about 360
-minutes it can, so then do not start a second worker by hand while the service
-runs.
 
 The native subordinate command explicitly uses `timeoutMs: null`, bypassing the
 command runner's 10-minute default without disabling cancellation. No absolute
@@ -690,7 +681,9 @@ and confirm the current card after a conflict; neither endpoint accepts an
 unfenced job-only cancellation. Both require the existing authentication and
 same-origin checks. The legacy session-cancel HTTP route is removed. Chat
 `cancel <job-id>` stops a queued or running review job as Stop does (recorded as
-`cancelled_by_chat`), and chat `status [job-id]` lists the queued and running jobs. CLI cancellation now uses the same
+`cancelled_by_chat`); a running review whose POST is already fenced cannot be
+stopped, and chat answers that it is posting its review now. Chat
+`status [job-id]` lists the queued and running jobs. CLI cancellation now uses the same
 attempt/queue-fenced daemon controls through authenticated `POST /control/v1`.
 
 The machine endpoint is enabled only when `PARANG_CONTROL_TOKEN` is set; an
@@ -902,7 +895,11 @@ that exceeds its deadline, or whose publication check fails before a publication
 intent exists (for example a configured login pin that no longer matches the
 token's account, `publication_prepost_transient`), is deferred and run again
 until its evidence has had three such runs, and then fails visibly with that
-code and the Retry button. A GitHub rate limit or an unavailable GitHub identity
+code and the Retry button. A deadline deferral is retried after a short
+backoff; a failed publication check waits 60 seconds, so its three runs span a
+few minutes. A failure before the intent counts against this bound even when an
+earlier run of the same evidence deferred its publication intent; only an
+intent deferred by the current run takes the deferral under its own budget. A GitHub rate limit or an unavailable GitHub identity
 waits out its gate instead, and a publication deferred after its intent exists
 has its own budget of three (`publication_retry_exhausted`).
 
@@ -1157,8 +1154,8 @@ Then:
    fault that fails reviews quickly (a sandbox or credential problem) would run
    through the whole queue and leave every review failed, each needing Retry. If
    nothing is queued, request a review with **Queue review**. If the review goes
-   back to **Queued** (a deferral after the deadline or a publication check), set
-   1 again until it runs. Once it has published, set concurrency back to the
+   back to **Queued** (a deferral after the deadline or a publication check; the
+   latter waits a minute), set 1 again until it runs. Once it has published, set concurrency back to the
    value noted in step 2. With the control endpoint configured,
    `parang runtime concurrency set <n>` does the same as the dashboard.
    Abort and investigate if either unit restarts, the worker journal shows
