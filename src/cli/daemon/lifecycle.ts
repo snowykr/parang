@@ -1108,40 +1108,25 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             return;
           }
           const action = webhookAction;
-          const requested =
-            action === "closed" || action === "converted_to_draft"
+          const check: ReviewRequestCheck =
+            action === "closed" || action === "converted_to_draft" || runtime.isReviewRequested === undefined
               ? true
-              : runtime.isReviewRequested === undefined
-                ? true
-                : reviewRequestIsActive(
-                    await runtime.isReviewRequested(
-                      policyRepository(repository),
-                      pending.pullRequestNumber,
-                      pending.headSha,
-                    ),
-                  );
-          if (requested) {
+              : await runtime.isReviewRequested(
+                  policyRepository(repository),
+                  pending.pullRequestNumber,
+                  pending.headSha,
+                );
+          if (reviewRequestIsActive(check)) {
             if (
               action !== "closed" &&
               action !== "converted_to_draft" &&
               action !== "edited" &&
               (action === "review_requested" || runtime.isReviewRequested !== undefined)
             ) {
-              const payload =
-                webhook.payload !== null && typeof webhook.payload === "object" && !Array.isArray(webhook.payload)
-                  ? (webhook.payload as Record<string, unknown>)
-                  : undefined;
-              const reviewRequest = payload?.review_request;
-              const requestRecord =
-                reviewRequest !== null && typeof reviewRequest === "object" && !Array.isArray(reviewRequest)
-                  ? (reviewRequest as Record<string, unknown>)
-                  : undefined;
+              // GitHub's review_requested payload carries no request time. The fresh check
+              // returns the request epoch polling stores; without it the upsert time is the epoch.
               const requestedAt =
-                typeof requestRecord?.created_at === "string"
-                  ? requestRecord.created_at
-                  : typeof requestRecord?.requested_at === "string"
-                    ? requestRecord.requested_at
-                    : undefined;
+                typeof check === "object" && check.requestEpoch.length > 0 ? check.requestEpoch : undefined;
               repositories.upsertReviewRequest({
                 repositoryId: pending.repositoryId,
                 pullRequestNumber: pending.pullRequestNumber,

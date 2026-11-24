@@ -3530,6 +3530,8 @@ test("review-requested webhook persists a fallback card before CI evidence exist
       repositories,
       {
         githubLogin: "reviewer",
+        // GitHub's review_requested payload carries no request time; the fresh check's epoch is stored, as polling stores it.
+        isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-21T00:00:00.000Z" }),
         refreshCi: async () => undefined,
         executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
       },
@@ -3540,7 +3542,6 @@ test("review-requested webhook persists a fallback card before CI evidence exist
           action: "review_requested",
           repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
           requested_reviewer: { login: "reviewer" },
-          review_request: { created_at: "2026-08-21T00:00:00.000Z" },
           pull_request: { number: 7, head: { sha: headSha } },
         },
       },
@@ -3589,7 +3590,6 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
           action: "review_requested",
           repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
           requested_reviewer: { login: "reviewer" },
-          review_request: { created_at: "2026-08-21T00:00:00.000Z" },
           pull_request: { number: 7, head: { sha: headSha } },
         },
       },
