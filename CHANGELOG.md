@@ -1,0 +1,65 @@
+# Changelog
+
+All notable changes to Parang are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
+"Releases" in the README.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-11-25
+
+Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
+to schema 93. On the user units, clone `v0.2.0` into `~/.local/share/parang/sources/v0.2.0`
+and run `parang update --to v0.2.0` from there (`docs/rollout-runbook.md`, "Updating");
+it backs up the database and rolls back by itself. The manual steps remain in
+"Upgrading a schema-82 deployment by hand".
+
+### Added
+
+- `parang --version` (and `parang version`) prints the version and source revision.
+- A local release process: `bun scripts/release.ts prepare <X.Y.Z>` and `publish`, with this changelog.
+- `parang update` upgrades a user-unit deployment to the latest release (or `--to vX.Y.Z`) by itself: preflight with a migration dry run, then a detached runner that holds concurrency at 0, drains, stops both units, backs up the database, switches `PARANG_SOURCE_ROOT` to a new source tree, reinstalls the stager, starts both units and restores concurrency, rolling back automatically on failure. `--status`, `--cancel`, `--now`, `--dry-run`, `--check` and `--rollback` (which never posts a review twice) (#106).
+- Retry for any failed or cancelled review: `parang review retry <id>`, and Retry on the card for manual reviews and for automatic ones while the request is open (#81).
+- Manual review of any repository the account can read, from the dashboard, the CLI and chat; Remove takes a repository off the list and a toggle switches automatic reviews (#84, #102).
+- Custom providers with `credential: store` work in the review sandbox (#99).
+- `PARANG_REVIEW_DEADLINE_MINUTES` sets the review deadline (default 60) (#93).
+- Check and pull request webhooks queue reviews directly (#101).
+- An unresolved review POST can be settled by the operator after checking GitHub: Retry with confirmation on the card, or `review retry <id> --unresolved-post` (#100).
+- Chat `status` and `cancel <job-id>` work on review jobs (#102).
+
+### Changed
+
+- Gajae Code 0.16.x to 0.22.0 for the control plane and the review worker (#68, #99).
+- Repositories, their settings and concurrency live only in the database (dashboard, or `parang repo` with the control endpoint). `[[repositories]]`, `maxConcurrentReviews` and `[notifications]` in `config.toml` are warned about and ignored; notification targets come from `parang.env` (#89).
+- The publication mode is chosen from the live exact-head state. An unrequested review is posted formally while the account's own undismissed CHANGES_REQUESTED still blocks the pull request, so an approve verdict clears the block (#76, #97).
+- Reviewer authority, evidence-epoch and request-epoch handling reworked (#61, #62, #67, #68, #72).
+- Deadline runs and failed publication checks stop after three attempts on the same evidence and show Retry; a publication check waits a minute between attempts (#93, #100, #102).
+- A worker shutdown requeues its running review; description edits and CI changes no longer stop a running review; Stop applies per head (#82, #83, #85).
+- A change to a repository's review identity queues live reviews again instead of cancelling them (#90).
+- A closed or merged pull request's failed or cancelled manual reviews leave the dashboard (#90).
+- A manual request starts a review unless the same head and base are live, including a head already published, and every outcome is reported as it happened (#94).
+- New review requests are discovered on every polling cadence, with one list call per repository (#96).
+- A repository whose discovery fails no longer stops the others; its error shows on the dashboard (#101).
+- The systemd units can run the review sandbox (#77).
+- Retry checkouts are isolated per execution claim; the user-unit stager `parang-stage-runtime` changed and must be reinstalled (#23).
+
+### Fixed
+
+- Provider credentials stay out of the model-readable review sandbox (#75).
+- Publication reads are bound to the review's abort signal (#69).
+- One CI fingerprint, so a failed review is never re-run by itself when Required checks are set (#100).
+- Notifications for failed reviews are sent, per target; before, they never fired (#102).
+- Startup failures print and log their real cause, and the worker refuses an unknown `gjc.preset` at start (#102).
+- `bun audit` findings reduced from 37 to 2; the two left are in extract-zip, which has no fix and which the review cannot reach (#95, #99).
+
+### Removed
+
+- Deploy-time guards that cancelled, stopped or dropped ordinary work (#79).
+- Unused code, including the native review-tree machinery and the stranded-custody gate (#86, #105).
+
+## [0.1.0] - 2026-10-13
+
+Initial deployment.

@@ -211,9 +211,9 @@ export interface Preflight {
   readonly checks: readonly string[];
 }
 
-async function currentSource(deps: UpdateDeps, deployment: Deployment) {
+async function currentSource(deployment: Deployment) {
   return {
-    ...(await describeSource(deps.exec, deployment.sourceRoot)),
+    ...(await describeSource(deployment.sourceRoot)),
     schemaVersion: withDatabase(deployment.databasePath, schemaVersion),
   };
 }
@@ -250,7 +250,7 @@ async function preflight(
   }
   await runChecked(exec, ["gh", "auth", "status"], "gh auth status");
   checks.push("gh: authenticated");
-  const current = await currentSource(deps, deployment);
+  const current = await currentSource(deployment);
   const { remote, slug, release } = await findRelease(deps, deployment, options.to);
   checks.push(`release ${release.tag} of ${slug}`);
   if (Bun.semver.order(release.version, current.version) <= 0) {
@@ -310,7 +310,7 @@ async function preflight(
     release,
     upToDate: false,
     target: {
-      ...(await describeSource(exec, targetRoot)),
+      ...(await describeSource(targetRoot)),
       tag: release.tag,
       schemaVersion: migration.toVersion,
     },
@@ -449,7 +449,7 @@ export async function runUpdateCommand(options: UpdateOptions, deps: UpdateDeps)
   if (options.cancel) return { mode: "cancel", state: await cancel(deps, stateDir, options.id) };
   const deployment = await readDeployment(deps, options);
   if (options.check) {
-    const current = await describeSource(deps.exec, deployment.sourceRoot);
+    const current = await describeSource(deployment.sourceRoot);
     const { release } = await findRelease(deps, deployment);
     return {
       mode: "check",
@@ -504,7 +504,7 @@ async function rollback(deps: UpdateDeps, deployment: Deployment, options: Updat
   if (backup === undefined) throw new UpdateError(`There is no backup in ${deployment.backupsDir} to roll back to`);
   if (!existsSync(join(backup.previous.sourceRoot, "package.json")))
     throw new UpdateError(`The source tree of backup ${backup.id}, ${backup.previous.sourceRoot}, no longer exists`);
-  const current = await currentSource(deps, deployment);
+  const current = await currentSource(deployment);
   await confirmOrRefuse(
     deps,
     options,

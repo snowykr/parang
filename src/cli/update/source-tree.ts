@@ -1,20 +1,18 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { parangRevision, parangVersion } from "../../version.js";
 import { type Exec, runChecked, UpdateError } from "./system.js";
 
-// Version seam: until src/version.ts lands, a source tree's release version is its package.json
-// `version`. Replace sourceVersion with that module's reader once it exists.
+/** The release version of a source tree (its package.json `version`). */
 export async function sourceVersion(root: string): Promise<string> {
   try {
-    const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { version?: unknown };
-    if (typeof manifest.version === "string") return manifest.version;
+    return parangVersion(root);
   } catch (error) {
     throw new UpdateError(
       `Cannot read the version of ${root}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  throw new UpdateError(`${join(root, "package.json")} has no version`);
 }
 
 /** The Bun versions a source tree accepts (`engines.bun`), or undefined when it names none. */
@@ -23,8 +21,10 @@ export async function sourceBunRange(root: string): Promise<string | undefined> 
   return typeof manifest.engines?.bun === "string" ? manifest.engines.bun : undefined;
 }
 
-export async function sourceRevision(exec: Exec, root: string): Promise<string> {
-  return (await runChecked(exec, ["git", "-C", root, "rev-parse", "HEAD"], `git rev-parse in ${root}`)).trim();
+export async function sourceRevision(root: string): Promise<string> {
+  const revision = parangRevision(root);
+  if (revision === undefined) throw new UpdateError(`${root} is not a git checkout; its revision is unknown`);
+  return revision;
 }
 
 export interface SourceInfo {
@@ -33,8 +33,8 @@ export interface SourceInfo {
   readonly revision: string;
 }
 
-export async function describeSource(exec: Exec, root: string): Promise<SourceInfo> {
-  return { sourceRoot: root, version: await sourceVersion(root), revision: await sourceRevision(exec, root) };
+export async function describeSource(root: string): Promise<SourceInfo> {
+  return { sourceRoot: root, version: await sourceVersion(root), revision: await sourceRevision(root) };
 }
 
 /** `owner/name` of a GitHub remote URL (https, ssh or scp form), or undefined for any other remote. */
@@ -69,7 +69,7 @@ export async function prepareSourceTree(
 ): Promise<string> {
   const root = join(options.sourcesDir, options.tag);
   if (existsSync(root)) {
-    const head = await sourceRevision(exec, root);
+    const head = await sourceRevision(root);
     const tagged = (
       await runChecked(
         exec,
