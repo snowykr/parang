@@ -19,6 +19,14 @@ export function isGhNotFound(error: unknown): boolean {
   return error instanceof GhApiError && (error.exitCode === 404 || /\b404\b|not found/i.test(error.stderr));
 }
 
+/** `gh pr view` reports a missing pull request or repository as a GraphQL resolution error rather than a 404. */
+export function isGhPullRequestNotFound(error: unknown): boolean {
+  return (
+    isGhNotFound(error) ||
+    (error instanceof GhApiError && /Could not resolve to a (PullRequest|Repository)\b/.test(error.stderr))
+  );
+}
+
 export async function preflightRepository(
   run: Run,
   verifyUser: (expectedLogin?: string) => Promise<GitHubUserIdentity>,

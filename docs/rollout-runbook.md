@@ -648,8 +648,9 @@ number remain current and the job is still unclaimed. A claim or retry invalidat
 the old target, including a retry that returns the same job to the queue. Refresh
 and confirm the current card after a conflict; neither endpoint accepts an
 unfenced job-only cancellation. Both require the existing authentication and
-same-origin checks. The legacy session-cancel HTTP route is removed; intentional
-chat/lifecycle cancellation remains internal. CLI cancellation now uses the same
+same-origin checks. The legacy session-cancel HTTP route is removed. Chat
+`cancel <job-id>` stops a queued or running review job as Stop does (recorded as
+`cancelled_by_chat`), and chat `status [job-id]` lists the queued and running jobs. CLI cancellation now uses the same
 attempt/queue-fenced daemon controls through authenticated `POST /control/v1`.
 
 The machine endpoint is enabled only when `PARANG_CONTROL_TOKEN` is set; an
@@ -805,7 +806,7 @@ only then could a second review be posted; an unresolved POST on an older head
 of the pull request does not refuse a manual review of the current head.
 
 A manual review request (dashboard **Queue review**, `parang review request`,
-or chat) is an explicit operator action and always starts a new review, even of
+or chat `review <PR URL>`) is an explicit operator action and always starts a new review, even of
 a head whose review was already published and whether or not its base or
 description changed, unless a review of the pull request's current head and base
 is already queued or running. Then it queues nothing and answers with that review: dashboard 200

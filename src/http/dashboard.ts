@@ -2,7 +2,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
 import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
-import { GhApiError, isGhNotFound } from "../github-user/gh-gateway-repository.js";
+import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { isGitHubRepositoryOwner } from "../github-user/types.js";
 import type { ReviewIngressOutcome } from "../ingress/dispatch.js";
@@ -236,19 +236,11 @@ function reviewSubmissionFailure(error: unknown): Response {
       { error: "GitHub rate limit reached. Please retry later.", code: "github_rate_limited", retryable: true },
       429,
     );
-  if (error instanceof GitHubPullRequestNotAccessibleError || pullRequestNotFound(error))
+  if (error instanceof GitHubPullRequestNotAccessibleError || isGhPullRequestNotFound(error))
     return json({ error: "Pull request not found or not accessible with the configured GitHub account." }, 400);
   if (invalidTarget)
     return json({ error: "Invalid review request. Use a pull request URL on the configured GitHub host." }, 400);
   return json({ error: "Unable to validate the review request with GitHub", diagnosticId }, 502);
-}
-
-/** `gh pr view` reports a missing pull request or repository as a GraphQL resolution error rather than a 404. */
-function pullRequestNotFound(error: unknown): boolean {
-  return (
-    isGhNotFound(error) ||
-    (error instanceof GhApiError && /Could not resolve to a (PullRequest|Repository)\b/.test(error.stderr))
-  );
 }
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {

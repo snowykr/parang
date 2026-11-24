@@ -2276,7 +2276,8 @@ test("production lifecycle adapter uses GitHub USER runner and durable webhook s
     expect(result).toEqual(listed[0]);
     await api.ensureWebhookEvents!(listed[0]!);
     expect(repositories.getEnabledRepository("widget")).toMatchObject({ policyDigest: digest });
-    expect(await api.status("widget")).toBeDefined();
+    // The repository's status only: review jobs are listed by `review list`, not by a removed session view.
+    expect(await api.status("widget")).toEqual({ repositories: [expect.objectContaining({ id: "widget" })] });
     expect(await api.remove("widget")).toBeTrue();
     expect(calls.some((args) => args.includes("--input"))).toBeTrue();
     expect(calls.some((args) => args.includes("PATCH"))).toBeTrue();

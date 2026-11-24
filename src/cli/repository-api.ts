@@ -667,10 +667,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         .map(policy);
     },
     status(id?: string): unknown {
-      return {
-        repositories: options.repositories.repositoryStatus(id),
-        controller: options.repositories.reviewControllerStatus(id),
-      };
+      return { repositories: options.repositories.repositoryStatus(id) };
     },
     requestReview,
     retryReview,
