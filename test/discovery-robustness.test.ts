@@ -344,3 +344,22 @@ test(
   },
   T,
 );
+
+test(
+  "a CI failure recorded earlier clears on the next pass of a repository with no pending CI",
+  async () => {
+    const w = await makeWorld(["widget"]);
+    try {
+      w.live.get("widget")!.requested = false;
+      w.repositories.recordDiscoveryHealth("repo-0", "ci", "rate_limited");
+      await w.controlPass();
+      const status = (await w.http("/dashboard/api/repositories/status")) as {
+        repositories: { id: string; discoveryErrors?: unknown }[];
+      };
+      expect(status.repositories.find((row) => row.id === "repo-0")?.discoveryErrors).toEqual([]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

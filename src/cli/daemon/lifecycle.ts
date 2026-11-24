@@ -706,6 +706,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
     refreshingCi = true;
+    // A pass that reached its end records success for every enabled repository that did not fail,
+    // so an earlier failure clears also for a repository with nothing pending now.
+    const failed = new Set<string>();
+    const recordCiSuccess = (): void => {
+      if (stopped || runtime.rateLimitGate?.isBlocked()) return;
+      for (const repository of repositories.listEnabledRepositories())
+        if (!failed.has(repository.id)) repositories.recordDiscoveryHealth(repository.id, "ci", "success");
+    };
     try {
       if (runtime.refreshCiBatch) {
         const groups = new Map<
@@ -768,11 +776,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
           } catch (error) {
             repositoryFailed(eligible[0]!.pending.repositoryId, "ci", error);
+            failed.add(eligible[0]!.pending.repositoryId);
           }
         }
+        recordCiSuccess();
         return;
       }
-      const failed = new Set<string>();
       for (const pending of repositories.listPendingCiObservations(4, true)) {
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
         const repository = pendingCiRepository(pending);
@@ -802,8 +811,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           failed.add(pending.repositoryId);
         }
       }
-      for (const repository of repositories.listEnabledRepositories())
-        if (!failed.has(repository.id)) repositories.recordDiscoveryHealth(repository.id, "ci", "success");
+      recordCiSuccess();
     } catch (error) {
       if (stopped) return;
       if (isSqliteBusy(error)) {
