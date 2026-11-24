@@ -378,7 +378,6 @@ export interface CiObservationAdmissionInput {
 }
 
 export interface CiObservationAdmissionOutcome {
-  readonly policy: "current" | "stale" | "unavailable";
   readonly job: ReviewJob | null;
 }
 
@@ -3483,8 +3482,8 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
-   * Dashboard cancellation is job-led: first make the durable job terminal,
-   * then the daemon may abort its in-memory execution by job identity.
+   * Dashboard cancellation is job-led: the durable job becomes terminal and its
+   * claim is revoked, which the review worker's heartbeat turns into an abort.
    */
   private cancelDashboardJobInternal(
     jobId: string,
@@ -4257,7 +4256,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
         );
-        return { policy: "unavailable", job: null };
+        return { job: null };
       }
 
       const sourcePolicy = input.observationPolicy ?? identity;
@@ -4281,7 +4280,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
         );
-        return { policy: "stale", job: null };
+        return { job: null };
       }
 
       if (input.descriptionSnapshot) this.insertOrGetReviewDescriptionSnapshot(input.descriptionSnapshot);
@@ -4320,7 +4319,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           .get(JSON.stringify(liveBeforeClosure)) !== null
       )
         this.recordCompletedReviewSnapshot(input.endedPullRequest);
-      return { policy: repository === undefined ? "unavailable" : "current", job };
+      return { job };
     });
   }
 
