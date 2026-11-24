@@ -1,0 +1,126 @@
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { chmod, copyFile, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { writeFileAtomic } from "./env-file.js";
+import { checkDatabase, vacuumInto, withDatabase } from "./live-db.js";
+import type { SourceInfo } from "./source-tree.js";
+import { UpdateError } from "./system.js";
+
+export const BACKUP_DATABASE = "parang.sqlite";
+export const BACKUP_STAGER = "parang-stage-runtime";
+export const BACKUP_ENV_FILE = "parang.env";
+const META = "meta.json";
+export const KEEP_BACKUPS = 3;
+
+/** What a backup restores: the version that ran when it was taken, and that version's database. */
+export interface BackupMeta {
+  readonly format: 1;
+  readonly id: string;
+  /** Taken while both units were stopped. Anything published after this is unknown to the copy. */
+  readonly createdAt: string;
+  readonly databasePath: string;
+  readonly envFile: string;
+  readonly stagerPath: string;
+  readonly previous: SourceInfo & { readonly schemaVersion: number; readonly stagerSha256: string };
+  /** The concurrency target before the update held it at 0 (null: none saved). The copy itself holds 0. */
+  readonly savedConcurrency: number | null;
+  readonly target: SourceInfo & { readonly tag: string | null; readonly schemaVersion: number };
+}
+
+export async function sha256File(path: string): Promise<string> {
+  return createHash("sha256")
+    .update(await readFile(path))
+    .digest("hex");
+}
+
+async function syncFile(path: string): Promise<void> {
+  const handle = await open(path, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Takes the real backup, with both units stopped: a VACUUM INTO copy of the database checked with
+ * integrity_check, the stager and the environment file. meta.json is written last, so a directory
+ * without it is an interrupted backup and is never listed.
+ */
+export async function createBackup(
+  backupsDir: string,
+  meta: Omit<BackupMeta, "format" | "createdAt" | "previous"> & {
+    readonly previous: SourceInfo & { readonly schemaVersion: number };
+  },
+): Promise<BackupMeta> {
+  const directory = join(backupsDir, meta.id);
+  await rm(directory, { recursive: true, force: true });
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const database = join(directory, BACKUP_DATABASE);
+  const partial = `${database}.partial`;
+  await vacuumInto(meta.databasePath, partial);
+  const check = checkDatabase(partial);
+  if (check.integrity !== "ok") throw new UpdateError(`The backup failed integrity_check: ${check.integrity}`);
+  await syncFile(partial);
+  await rename(partial, database);
+  await copyFile(meta.stagerPath, join(directory, BACKUP_STAGER));
+  await copyFile(meta.envFile, join(directory, BACKUP_ENV_FILE));
+  const complete: BackupMeta = {
+    format: 1,
+    ...meta,
+    createdAt: new Date().toISOString(),
+    previous: { ...meta.previous, stagerSha256: await sha256File(meta.stagerPath) },
+  };
+  await writeFileAtomic(join(directory, META), `${JSON.stringify(complete, null, 2)}\n`, 0o600);
+  return complete;
+}
+
+/** Complete backups, newest first. */
+export async function listBackups(backupsDir: string): Promise<BackupMeta[]> {
+  if (!existsSync(backupsDir)) return [];
+  const metas: BackupMeta[] = [];
+  for (const entry of await readdir(backupsDir)) {
+    const path = join(backupsDir, entry, META);
+    if (!existsSync(path)) continue;
+    metas.push(JSON.parse(await readFile(path, "utf8")) as BackupMeta);
+  }
+  return metas.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+}
+
+export async function readBackup(backupsDir: string, id: string): Promise<BackupMeta> {
+  const path = join(backupsDir, id, META);
+  if (!existsSync(path)) throw new UpdateError(`No complete backup ${id} in ${backupsDir}`);
+  return JSON.parse(await readFile(path, "utf8")) as BackupMeta;
+}
+
+/** Removes an interrupted backup (one without meta.json). */
+export async function removeIncompleteBackup(backupsDir: string, id: string): Promise<void> {
+  if (!existsSync(join(backupsDir, id, META))) await rm(join(backupsDir, id), { recursive: true, force: true });
+}
+
+/** Keeps the newest `keep` complete backups. */
+export async function pruneBackups(backupsDir: string, keep = KEEP_BACKUPS): Promise<string[]> {
+  const removed: string[] = [];
+  for (const meta of (await listBackups(backupsDir)).slice(keep)) {
+    await rm(join(backupsDir, meta.id), { recursive: true, force: true });
+    removed.push(meta.id);
+  }
+  return removed;
+}
+
+/**
+ * Replaces the database file with a copy of `source`. Both units must be stopped. The database is
+ * checkpointed first so that no WAL of the replaced file survives next to the restored one.
+ */
+export async function restoreDatabase(source: string, databasePath: string): Promise<void> {
+  const partial = `${databasePath}.restore-${process.pid}`;
+  await vacuumInto(source, partial);
+  const check = checkDatabase(partial);
+  if (check.integrity !== "ok") throw new UpdateError(`The restored copy failed integrity_check: ${check.integrity}`);
+  await syncFile(partial);
+  await chmod(partial, 0o600);
+  withDatabase(databasePath, (database) => database.exec("PRAGMA wal_checkpoint(TRUNCATE)"));
+  await rename(partial, databasePath);
+  await Promise.all([rm(`${databasePath}-wal`, { force: true }), rm(`${databasePath}-shm`, { force: true })]);
+}

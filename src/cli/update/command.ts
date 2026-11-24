@@ -1,0 +1,587 @@
+// `parang update`: preflight, hand-off to the runner, --status, --cancel and --rollback.
+import { existsSync } from "node:fs";
+import { mkdir, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { acquireNativeFileLock } from "../../runtime/native-child-process.js";
+import { type BackupMeta, listBackups, readBackup } from "./backups.js";
+import { readEnvFile } from "./env-file.js";
+import { schemaVersion, vacuumInto, withDatabase } from "./live-db.js";
+import { type RunnerDeps, recoverUpdate, runRollback, runUpdate } from "./runner.js";
+import {
+  describeSource,
+  lookupRelease,
+  prepareSourceTree,
+  type Release,
+  remoteUrl,
+  repositorySlug,
+  type SourceInfo,
+  sourceBunRange,
+  sourceVersion,
+} from "./source-tree.js";
+import {
+  cancelPath,
+  isTerminal,
+  listStates,
+  lockPath,
+  newUpdateId,
+  readState,
+  runnerUnit,
+  type UpdateSettings,
+  type UpdateState,
+  updateDirectories,
+  writeState,
+} from "./state.js";
+import { realExec, runChecked, type ServiceManager, sleep, systemdServices, UpdateError } from "./system.js";
+
+export interface UpdateOptions {
+  readonly check?: boolean;
+  readonly dryRun?: boolean;
+  readonly now?: boolean;
+  readonly to?: string;
+  readonly envFile?: string;
+  readonly waitTimeoutMs?: number;
+  readonly yes?: boolean;
+  readonly status?: boolean;
+  readonly cancel?: boolean;
+  readonly rollback?: boolean;
+  readonly backup?: string;
+  readonly foreground?: boolean;
+  readonly sourceRootDir?: string;
+  /** Internal: run the runner of this scheduled update. */
+  readonly run?: string;
+  /** The update id of --status and --cancel. */
+  readonly id?: string;
+}
+
+export interface UpdateDeps extends Omit<RunnerDeps, "stateDir"> {
+  readonly environment: NodeJS.ProcessEnv;
+  /** The source tree this CLI runs from; a rollback's runner runs from it. */
+  readonly codeRoot: string;
+  readonly confirm: (question: string) => Promise<boolean>;
+  /** Runs the runner attached to this terminal (--foreground) and returns its exit code. */
+  readonly runAttached: (
+    argv: readonly string[],
+    options: { readonly cwd: string; readonly env: Readonly<Record<string, string>> },
+  ) => Promise<number>;
+  /** How long a scheduled runner may take to report that it started. */
+  readonly handOffTimeoutMs?: number;
+}
+
+export function defaultUpdateDeps(log: (line: string) => void): UpdateDeps {
+  const exec = realExec;
+  return {
+    exec,
+    services: systemdServices(exec),
+    environment: process.env,
+    codeRoot: resolve(import.meta.dir, "..", "..", ".."),
+    log,
+    sleep,
+    lock: (path) => acquireNativeFileLock(path, 0),
+    confirm: async (question) => {
+      if (!process.stdin.isTTY) throw new UpdateError("No terminal to confirm on; pass --yes");
+      process.stderr.write(`${question} [y/N] `);
+      for await (const line of console) return /^y(es)?$/i.test(line.trim());
+      return false;
+    },
+    runAttached: async (argv, options) => {
+      const child = Bun.spawn([...argv], {
+        cwd: options.cwd,
+        env: options.env as Record<string, string>,
+        stdio: ["inherit", "inherit", "inherit"],
+      });
+      return child.exited;
+    },
+  };
+}
+
+const DEFAULT_WAIT_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+
+function secondsFromEnvironment(environment: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = environment[name];
+  if (raw === undefined || raw === "") return fallback * 1000;
+  if (!/^\d+(\.\d+)?$/.test(raw)) throw new UpdateError(`${name} must be a number of seconds`);
+  return Math.round(Number(raw) * 1000);
+}
+
+/** What the environment file and the PARANG_UPDATE_* variables say about the deployment. */
+interface Deployment {
+  readonly envFile: string;
+  readonly databasePath: string;
+  readonly sourceRoot: string;
+  readonly bun: string;
+  readonly configPath: string;
+  readonly agentDir: string | undefined;
+  readonly stagerPath: string;
+  readonly controlUnit: string;
+  readonly workerUnit: string;
+  readonly sourcesDir: string;
+  readonly backupsDir: string;
+  readonly stateDir: string;
+}
+
+async function readDeployment(deps: UpdateDeps, options: UpdateOptions): Promise<Deployment> {
+  const environment = deps.environment;
+  const home = environment.HOME ?? "";
+  const directories = updateDirectories(environment);
+  const envFile = options.envFile ?? environment.PARANG_ENV_FILE ?? join(home, ".config", "parang", "parang.env");
+  const { values } = await readEnvFile(envFile);
+  const databasePath = values.get("PARANG_DATABASE_PATH");
+  if (!databasePath) throw new UpdateError(`${envFile} does not set PARANG_DATABASE_PATH`);
+  return {
+    envFile,
+    databasePath,
+    // The stager's own defaults.
+    sourceRoot: values.get("PARANG_SOURCE_ROOT") || join(home, "coding", "parang"),
+    bun: values.get("PARANG_BUN_SOURCE") || join(home, ".bun", "bin", "bun"),
+    configPath: values.get("PARANG_CONFIG_PATH") || "/etc/parang/config.toml",
+    agentDir: values.get("PARANG_GJC_AGENT_DIR") || undefined,
+    stagerPath: environment.PARANG_UPDATE_STAGER || join(home, ".local", "bin", "parang-stage-runtime"),
+    controlUnit: environment.PARANG_UPDATE_CONTROL_UNIT || "parang.service",
+    workerUnit: environment.PARANG_UPDATE_WORKER_UNIT || "parang-review-worker.service",
+    sourcesDir: options.sourceRootDir ?? directories.sourcesDir,
+    backupsDir: directories.backupsDir,
+    stateDir: directories.stateDir,
+  };
+}
+
+function settingsOf(deps: UpdateDeps, deployment: Deployment, options: UpdateOptions): UpdateSettings {
+  return {
+    envFile: deployment.envFile,
+    databasePath: deployment.databasePath,
+    stagerPath: deployment.stagerPath,
+    backupsDir: deployment.backupsDir,
+    controlUnit: deployment.controlUnit,
+    workerUnit: deployment.workerUnit,
+    now: options.now === true,
+    waitTimeoutMs: options.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+    stableMs: secondsFromEnvironment(deps.environment, "PARANG_UPDATE_STABLE_SECONDS", 20),
+    startTimeoutMs: secondsFromEnvironment(deps.environment, "PARANG_UPDATE_START_TIMEOUT_SECONDS", 600),
+    pollMs: secondsFromEnvironment(deps.environment, "PARANG_UPDATE_POLL_SECONDS", 2),
+  };
+}
+
+/** Refuses anything but the two user units: a system-unit deployment is upgraded by hand. */
+async function checkUnits(services: ServiceManager, deployment: Deployment): Promise<string[]> {
+  const lines: string[] = [];
+  for (const unit of [deployment.controlUnit, deployment.workerUnit]) {
+    const status = await services.status(unit);
+    if (status.loadState !== "loaded") {
+      if (await services.systemUnitLoaded(unit))
+        throw new UpdateError(
+          `${unit} is a system unit. parang update upgrades only the user-unit deployment (systemctl --user); upgrade a system-unit deployment by hand as docs/rollout-runbook.md describes`,
+        );
+      throw new UpdateError(
+        `There is no user unit ${unit} (LoadState=${status.loadState || "unknown"}). parang update upgrades the user-unit deployment described under "User-service installation" in docs/rollout-runbook.md`,
+      );
+    }
+    lines.push(`${unit}: ${status.activeState}`);
+  }
+  return lines;
+}
+
+async function freeBytes(path: string): Promise<number> {
+  let existing = path;
+  while (!existsSync(existing)) existing = dirname(existing);
+  const stats = await statfs(existing);
+  return stats.bavail * stats.bsize;
+}
+
+async function databaseBytes(path: string): Promise<number> {
+  let total = 0;
+  for (const file of [path, `${path}-wal`]) if (existsSync(file)) total += (await stat(file)).size;
+  return total;
+}
+
+interface MigrationDryRun {
+  readonly fromVersion: number;
+  readonly toVersion: number;
+  readonly durationMs: number;
+  readonly integrity: string;
+  readonly foreignKeyViolationsBefore: number;
+  readonly foreignKeyViolations: number;
+}
+
+export interface Preflight {
+  readonly current: SourceInfo & { readonly schemaVersion: number };
+  readonly release: Release;
+  readonly upToDate: boolean;
+  readonly target?: SourceInfo & { readonly tag: string; readonly schemaVersion: number };
+  readonly migration?: MigrationDryRun;
+  readonly warnings: readonly string[];
+  readonly checks: readonly string[];
+}
+
+async function currentSource(deps: UpdateDeps, deployment: Deployment) {
+  return {
+    ...(await describeSource(deps.exec, deployment.sourceRoot)),
+    schemaVersion: withDatabase(deployment.databasePath, schemaVersion),
+  };
+}
+
+async function findRelease(deps: UpdateDeps, deployment: Deployment, tag?: string) {
+  const remote = deps.environment.PARANG_UPDATE_REMOTE || (await remoteUrl(deps.exec, deployment.sourceRoot));
+  const slug = deps.environment.PARANG_UPDATE_REPOSITORY || repositorySlug(remote);
+  if (slug === undefined)
+    throw new UpdateError(
+      `The origin of ${deployment.sourceRoot} (${remote}) is not a GitHub repository; set PARANG_UPDATE_REPOSITORY=owner/name`,
+    );
+  return { remote, slug, release: await lookupRelease(deps.exec, slug, tag) };
+}
+
+/**
+ * Everything that can fail before anything stops: the environment file, the units, linger, gh,
+ * the release, the target source tree, Bun, disk space, `config validate` and a migration of a
+ * copy of the live database, both with the target code. Nothing here changes the deployment.
+ */
+async function preflight(
+  deps: UpdateDeps,
+  deployment: Deployment,
+  options: UpdateOptions,
+): Promise<Preflight & { readonly bunVersion?: string }> {
+  const { exec, log } = deps;
+  const checks: string[] = [`environment file ${deployment.envFile}`];
+  checks.push(...(await checkUnits(deps.services, deployment)));
+  if (!options.foreground) {
+    if (!(await deps.services.lingerEnabled()))
+      throw new UpdateError(
+        "Linger is off for this user, so the update runner would stop at logout; run loginctl enable-linger, or use --foreground",
+      );
+    checks.push("linger: yes");
+  }
+  await runChecked(exec, ["gh", "auth", "status"], "gh auth status");
+  checks.push("gh: authenticated");
+  const current = await currentSource(deps, deployment);
+  const { remote, slug, release } = await findRelease(deps, deployment, options.to);
+  checks.push(`release ${release.tag} of ${slug}`);
+  if (Bun.semver.order(release.version, current.version) <= 0) {
+    if (options.to !== undefined)
+      throw new UpdateError(
+        `${release.tag} is not newer than the running ${current.version}; to go back, use parang update --rollback`,
+      );
+    return { current, release, upToDate: true, warnings: [], checks };
+  }
+  const targetRoot = await prepareSourceTree(exec, {
+    sourcesDir: deployment.sourcesDir,
+    tag: release.tag,
+    remote,
+    bun: deployment.bun,
+    log,
+  });
+  const targetVersion = await sourceVersion(targetRoot);
+  if (targetVersion !== release.version)
+    throw new UpdateError(`${targetRoot} has version ${targetVersion}, but the release is ${release.tag}`);
+  checks.push(`source tree ${targetRoot}`);
+  const bunVersion = (await runChecked(exec, [deployment.bun, "--version"], `${deployment.bun} --version`)).trim();
+  const range = await sourceBunRange(targetRoot);
+  if (range !== undefined && !Bun.semver.satisfies(bunVersion, range))
+    throw new UpdateError(`${release.tag} needs Bun ${range}, but ${deployment.bun} is ${bunVersion}`);
+  checks.push(`bun ${bunVersion}${range === undefined ? "" : ` (${range})`}`);
+  if (!existsSync(join(targetRoot, "systemd", "user", "parang-stage-runtime")))
+    throw new UpdateError(`${targetRoot} has no systemd/user/parang-stage-runtime`);
+  if (!existsSync(deployment.stagerPath)) throw new UpdateError(`The stager ${deployment.stagerPath} does not exist`);
+  const needed = 2 * (await databaseBytes(deployment.databasePath)) + 256 * 1024 * 1024;
+  const free = await freeBytes(deployment.backupsDir);
+  if (free < needed)
+    throw new UpdateError(
+      `${deployment.backupsDir} has ${Math.floor(free / 2 ** 20)} MiB free; the copies need ${Math.ceil(needed / 2 ** 20)} MiB`,
+    );
+  checks.push(`disk: ${Math.floor(free / 2 ** 20)} MiB free`);
+  if (deployment.agentDir === undefined)
+    throw new UpdateError(`${deployment.envFile} does not set PARANG_GJC_AGENT_DIR, which the review worker needs`);
+  const run = (args: readonly string[], what: string, env: Record<string, string | undefined> = {}) =>
+    runChecked(exec, [deployment.bun, "run", "src/cli/bin.ts", ...args, "--json"], what, {
+      cwd: targetRoot,
+      env: { ...deps.environment, ...env },
+    });
+  const validation = JSON.parse(
+    await run(["config", "validate", deployment.configPath], `config validate with ${release.tag}`, {
+      PARANG_GJC_AGENT_DIR: deployment.agentDir,
+    }),
+  ) as { data: { warnings: string[] } };
+  checks.push(`config validate ${deployment.configPath} with ${release.tag}`);
+  const migration = await migrateCopy(deployment, (copy) =>
+    run(["db", "migrate-copy", copy], `the migration dry run with ${release.tag}`),
+  );
+  checks.push(
+    `migration dry run: schema ${migration.fromVersion} -> ${migration.toVersion} in ${migration.durationMs} ms, integrity ${migration.integrity}, ${migration.foreignKeyViolations} foreign key violation(s)`,
+  );
+  return {
+    current,
+    release,
+    upToDate: false,
+    target: {
+      ...(await describeSource(exec, targetRoot)),
+      tag: release.tag,
+      schemaVersion: migration.toVersion,
+    },
+    migration,
+    warnings: validation.data.warnings,
+    checks,
+    bunVersion,
+  };
+}
+
+async function migrateCopy(
+  deployment: Deployment,
+  migrate: (copy: string) => Promise<string>,
+): Promise<MigrationDryRun> {
+  const copy = join(deployment.backupsDir, `.dry-run-${process.pid}.sqlite`);
+  await mkdir(deployment.backupsDir, { recursive: true, mode: 0o700 });
+  try {
+    await vacuumInto(deployment.databasePath, copy);
+    const migration = (JSON.parse(await migrate(copy)) as { data: MigrationDryRun }).data;
+    if (migration.integrity !== "ok")
+      throw new UpdateError(`The migrated copy failed integrity_check: ${migration.integrity}`);
+    if (migration.foreignKeyViolations > migration.foreignKeyViolationsBefore)
+      throw new UpdateError(
+        `The migration adds foreign key violations: ${migration.foreignKeyViolationsBefore} before, ${migration.foreignKeyViolations} after`,
+      );
+    return migration;
+  } finally {
+    await Promise.all(["", "-wal", "-shm"].map((suffix) => rm(`${copy}${suffix}`, { force: true })));
+  }
+}
+
+async function tryLock(deps: UpdateDeps, path: string): Promise<(() => void) | undefined> {
+  try {
+    return await deps.lock(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function runnerDeps(deps: UpdateDeps, stateDir: string): RunnerDeps {
+  return { ...deps, stateDir };
+}
+
+/** Recovers `state` if its runner is gone (its lock is free); returns undefined while the runner runs. */
+async function recoverIfOrphaned(
+  deps: UpdateDeps,
+  stateDir: string,
+  state: UpdateState,
+): Promise<UpdateState | undefined> {
+  if (isTerminal(state)) return state;
+  const release = await tryLock(deps, lockPath(stateDir, state.id));
+  if (release === undefined) return undefined;
+  try {
+    return await recoverUpdate(runnerDeps(deps, stateDir), await readState(stateDir, state.id));
+  } finally {
+    release();
+  }
+}
+
+/**
+ * An unfinished update must end before another starts: a running one refuses, an orphaned one is
+ * recovered first (it may hold concurrency at 0, which must not be saved as the target).
+ */
+async function settleUnfinished(deps: UpdateDeps, stateDir: string): Promise<UpdateState[]> {
+  const recovered: UpdateState[] = [];
+  for (const state of (await listStates(stateDir)).filter((candidate) => !isTerminal(candidate))) {
+    const result = await recoverIfOrphaned(deps, stateDir, state);
+    if (result === undefined)
+      throw new UpdateError(
+        `${state.kind === "update" ? "Update" : "Rollback"} ${state.id} is running (${state.phase}); follow it with parang update --status`,
+      );
+    recovered.push(result);
+  }
+  return recovered;
+}
+
+async function confirmOrRefuse(deps: UpdateDeps, options: UpdateOptions, question: string): Promise<void> {
+  if (options.yes) return;
+  if (!(await deps.confirm(question))) throw new UpdateError("Not confirmed; nothing was changed");
+}
+
+/** Starts the runner from `state.runnerRoot`: a transient user unit, or attached with --foreground. */
+async function launch(
+  deps: UpdateDeps,
+  deployment: Deployment,
+  state: UpdateState,
+  foreground: boolean,
+): Promise<UpdateState> {
+  const argv = [deployment.bun, "run", "src/cli/bin.ts", "update", "--run", state.id];
+  const env = { PATH: deps.environment.PATH ?? "/usr/bin:/bin", PARANG_UPDATE_STATE_DIR: deployment.stateDir };
+  if (foreground) {
+    await deps.runAttached(argv, {
+      cwd: state.runnerRoot,
+      env: { ...deps.environment, ...env } as Record<string, string>,
+    });
+    return readState(deployment.stateDir, state.id);
+  }
+  await deps.services.runDetached(runnerUnit(state.id), argv, { cwd: state.runnerRoot, env });
+  const deadline = Date.now() + (deps.handOffTimeoutMs ?? 30_000);
+  for (;;) {
+    const current = await readState(deployment.stateDir, state.id);
+    if (current.phase !== "scheduled") return current;
+    if (Date.now() >= deadline) {
+      const recovered = await recoverIfOrphaned(deps, deployment.stateDir, current);
+      if (recovered !== undefined && isTerminal(recovered))
+        throw new UpdateError(
+          `The runner did not start; see journalctl --user -u ${runnerUnit(state.id)}. Nothing was changed`,
+        );
+      return current;
+    }
+    await deps.sleep(250);
+  }
+}
+
+export type UpdateResult =
+  | {
+      readonly mode: "check";
+      readonly current: SourceInfo;
+      readonly latest: Release;
+      readonly updateAvailable: boolean;
+    }
+  | { readonly mode: "dry-run"; readonly preflight: Preflight }
+  | { readonly mode: "up-to-date"; readonly preflight: Preflight }
+  | { readonly mode: "recovered"; readonly recovered: readonly UpdateState[] }
+  | {
+      readonly mode: "scheduled" | "foreground" | "run" | "status" | "cancel";
+      readonly state: UpdateState | null;
+      readonly running?: boolean;
+    }
+  | { readonly mode: "rollback"; readonly state: UpdateState; readonly backup: BackupMeta };
+
+export async function runUpdateCommand(options: UpdateOptions, deps: UpdateDeps): Promise<UpdateResult> {
+  const stateDir = updateDirectories(deps.environment).stateDir;
+  if (options.run !== undefined) return { mode: "run", state: await runScheduled(deps, stateDir, options.run) };
+  if (options.status) return status(deps, stateDir, options.id);
+  if (options.cancel) return { mode: "cancel", state: await cancel(deps, stateDir, options.id) };
+  const deployment = await readDeployment(deps, options);
+  if (options.check) {
+    const current = await describeSource(deps.exec, deployment.sourceRoot);
+    const { release } = await findRelease(deps, deployment);
+    return {
+      mode: "check",
+      current,
+      latest: release,
+      updateAvailable: Bun.semver.order(release.version, current.version) > 0,
+    };
+  }
+  if (options.dryRun) return { mode: "dry-run", preflight: await preflight(deps, deployment, options) };
+  const recovered = await settleUnfinished(deps, stateDir);
+  if (recovered.length > 0) return { mode: "recovered", recovered };
+  if (options.rollback) return rollback(deps, deployment, options);
+  const checked = await preflight(deps, deployment, options);
+  if (checked.upToDate || checked.target === undefined) return { mode: "up-to-date", preflight: checked };
+  for (const line of checked.checks) deps.log(`ok: ${line}`);
+  for (const warning of checked.warnings) deps.log(`warning: ${warning}`);
+  await confirmOrRefuse(
+    deps,
+    options,
+    `Update ${checked.current.version} (${checked.current.revision.slice(0, 12)}, schema ${checked.current.schemaVersion}) to ${checked.target.tag} (schema ${checked.target.schemaVersion})${options.now ? " now, interrupting running reviews" : " once running reviews finish"}?`,
+  );
+  const at = new Date();
+  const id = newUpdateId(at);
+  const state: UpdateState = {
+    format: 1,
+    id,
+    kind: "update",
+    phase: "scheduled",
+    settings: settingsOf(deps, deployment, options),
+    runnerRoot: checked.target.sourceRoot,
+    current: checked.current,
+    target: checked.target,
+    createdAt: at.toISOString(),
+    updatedAt: at.toISOString(),
+    history: [{ at: at.toISOString(), phase: "scheduled" }],
+  };
+  await writeState(stateDir, state);
+  const launched = await launch(deps, deployment, state, options.foreground === true);
+  return { mode: options.foreground ? "foreground" : "scheduled", state: launched };
+}
+
+async function rollback(deps: UpdateDeps, deployment: Deployment, options: UpdateOptions): Promise<UpdateResult> {
+  await checkUnits(deps.services, deployment);
+  if (!options.foreground && !(await deps.services.lingerEnabled()))
+    throw new UpdateError(
+      "Linger is off for this user, so the rollback runner would stop at logout; run loginctl enable-linger, or use --foreground",
+    );
+  const backup =
+    options.backup === undefined
+      ? (await listBackups(deployment.backupsDir))[0]
+      : await readBackup(deployment.backupsDir, options.backup);
+  if (backup === undefined) throw new UpdateError(`There is no backup in ${deployment.backupsDir} to roll back to`);
+  if (!existsSync(join(backup.previous.sourceRoot, "package.json")))
+    throw new UpdateError(`The source tree of backup ${backup.id}, ${backup.previous.sourceRoot}, no longer exists`);
+  const current = await currentSource(deps, deployment);
+  await confirmOrRefuse(
+    deps,
+    options,
+    `Roll back ${current.version} (schema ${current.schemaVersion}) to ${backup.previous.version} (${backup.previous.revision.slice(0, 12)}, schema ${backup.previous.schemaVersion}) and the database of ${backup.createdAt}? Everything recorded since then is replaced.`,
+  );
+  const at = new Date();
+  const state: UpdateState = {
+    format: 1,
+    id: newUpdateId(at),
+    kind: "rollback",
+    phase: "scheduled",
+    settings: settingsOf(deps, deployment, options),
+    runnerRoot: deps.codeRoot,
+    current,
+    target: { ...backup.previous, tag: null },
+    backupId: backup.id,
+    createdAt: at.toISOString(),
+    updatedAt: at.toISOString(),
+    history: [{ at: at.toISOString(), phase: "scheduled" }],
+  };
+  await writeState(deployment.stateDir, state);
+  return {
+    mode: "rollback",
+    state: await launch(deps, deployment, state, options.foreground === true),
+    backup,
+  };
+}
+
+async function runScheduled(deps: UpdateDeps, stateDir: string, id: string): Promise<UpdateState> {
+  const state = await readState(stateDir, id);
+  if (isTerminal(state)) return state;
+  let release: () => void;
+  try {
+    release = await deps.lock(lockPath(stateDir, id));
+  } catch {
+    throw new UpdateError(`The runner of ${id} is already running`);
+  }
+  try {
+    const current = await readState(stateDir, id);
+    const runner = runnerDeps(deps, stateDir);
+    if (current.phase !== "scheduled") return await recoverUpdate(runner, current);
+    return await (current.kind === "update" ? runUpdate(runner, current) : runRollback(runner, current));
+  } finally {
+    release();
+  }
+}
+
+async function newestUnfinished(stateDir: string): Promise<UpdateState | undefined> {
+  return (await listStates(stateDir)).find((state) => !isTerminal(state));
+}
+
+async function status(deps: UpdateDeps, stateDir: string, id?: string): Promise<UpdateResult> {
+  const state =
+    id === undefined
+      ? ((await newestUnfinished(stateDir)) ?? (await listStates(stateDir))[0])
+      : await readState(stateDir, id);
+  if (state === undefined) return { mode: "status", state: null };
+  const recovered = await recoverIfOrphaned(deps, stateDir, state);
+  return recovered === undefined ? { mode: "status", state, running: true } : { mode: "status", state: recovered };
+}
+
+const CANCELLABLE = new Set(["scheduled", "holding", "draining"]);
+
+async function cancel(deps: UpdateDeps, stateDir: string, id?: string): Promise<UpdateState> {
+  const state = id === undefined ? await newestUnfinished(stateDir) : await readState(stateDir, id);
+  if (state === undefined) throw new UpdateError("There is no unfinished update to cancel");
+  if (isTerminal(state)) throw new UpdateError(`${state.kind} ${state.id} already ended: ${state.outcome}`);
+  const recovered = await recoverIfOrphaned(deps, stateDir, state);
+  if (recovered !== undefined) return recovered;
+  if (!CANCELLABLE.has(state.phase))
+    throw new UpdateError(
+      `${state.kind} ${state.id} is past the drain (${state.phase}) and can no longer be cancelled: it ends on the new version or rolls back. Follow it with parang update --status`,
+    );
+  await writeFile(cancelPath(stateDir, state.id), "");
+  for (;;) {
+    const current = await readState(stateDir, state.id);
+    if (isTerminal(current) || !CANCELLABLE.has(current.phase)) return current;
+    await deps.sleep(250);
+  }
+}

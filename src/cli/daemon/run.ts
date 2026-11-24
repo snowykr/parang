@@ -51,6 +51,7 @@ import {
   policyRepository,
   type RepositoryCliApi,
 } from "../repository-api.js";
+import { readUpdateHold, type UpdateHold, updateDirectories } from "../update/state.js";
 import {
   type ControlPlaneRuntime,
   type DaemonLifecycleStop,
@@ -131,7 +132,10 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
       const dashboardUser = process.env.PARANG_DASHBOARD_USER;
       const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
       const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
-      const controls = createDashboardControls(repositories, repositoryLifecycle, ingress);
+      const updateStateDir = updateDirectories().stateDir;
+      const controls = createDashboardControls(repositories, repositoryLifecycle, ingress, () =>
+        readUpdateHold(updateStateDir),
+      );
       const control =
         controlToken === undefined
           ? undefined
@@ -216,9 +220,14 @@ export function createDashboardControls(
   repositories: Repositories,
   repositoryLifecycle: RepositoryCliApi,
   ingress: ReviewIngress,
+  /** An unfinished `parang update` that holds the concurrency target at 0. */
+  updateHold: () => UpdateHold | undefined = () => undefined,
 ): DashboardControl {
   // The saved dashboard target, or three when none has been saved.
-  const status = (): DashboardStatus => repositories.dashboardStatus();
+  const status = (): DashboardStatus => {
+    const hold = updateHold();
+    return { ...repositories.dashboardStatus(), ...(hold === undefined ? {} : { updateHold: hold }) };
+  };
   const setPriority = (jobId: string, priority: number): "updated" | "not_found" | "conflict" => {
     const result = repositories.setReviewPriority(jobId, priority);
     return result === "terminal" ? "conflict" : result;
