@@ -673,7 +673,7 @@ export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promi
         id: number(review.id, "id"),
         state,
         commitId: string(review.commit_id, "commit_id"),
-        login: string(object(review.user).login, "user.login"),
+        login: review.user === null ? null : string(object(review.user).login, "user.login"),
         submittedAt: string(review.submitted_at, "submitted_at"),
         ...(typeof review.body === "string" ? { body: review.body } : {}),
       },

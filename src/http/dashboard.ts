@@ -135,7 +135,8 @@ export interface DashboardControl {
     queuedAt: string,
     afterAttempt: number,
   ) => Promise<"cancelled" | "not_found" | "terminal">;
-  readonly retry?: (jobId: string) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
+  /** `unresolvedPost`: the operator confirms an unresolved review POST of the head was not posted. */
+  readonly retry?: (jobId: string, unresolvedPost?: boolean) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
   readonly dismissMerged: (
     repositoryId: string,
     pullRequestNumber: number,
@@ -556,10 +557,13 @@ function renderTypedCard(item){
     const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));
     topActions.append(stop);
   }
-  if(item.jobId&&item.retryable===true){
+  if(item.jobId&&(item.retryable===true||item.unresolvedPost===true)){
     const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{
       try{
-        await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));
+        if(item.unresolvedPost===true){
+          if(!window.confirm('Check the pull request on GitHub first. If no Parang review was posted for this head, retry; if one was posted, this posts a second one.'))return;
+          await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId,unresolvedPost:true}));
+        }else await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));
         await refresh(true);
       }catch(error){say(message,error.message,true)}
     });
@@ -957,9 +961,11 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     }
     if (path === "/dashboard/api/retry") {
       if (options.controls.retry === undefined) return json({ error: "retry_adapter_unavailable" }, 503);
-      if (!exactKeys(body, ["jobId"]) || !validJobId(body.jobId)) return json({ error: "jobId is required" }, 400);
+      const unresolvedPost = body.unresolvedPost === true;
+      if (!exactKeys(body, unresolvedPost ? ["jobId", "unresolvedPost"] : ["jobId"]) || !validJobId(body.jobId))
+        return json({ error: "jobId is required" }, 400);
       try {
-        const result = await options.controls.retry(body.jobId);
+        const result = await options.controls.retry(body.jobId, unresolvedPost);
         return result === "requeued"
           ? json({ status: result, jobId: body.jobId }, 202)
           : json({ error: result }, result === "not_found" ? 404 : 409);

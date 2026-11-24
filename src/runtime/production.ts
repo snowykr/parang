@@ -256,7 +256,7 @@ export function resolveReviewRequestAuthority(
           Date.parse(request.requestedAt) > Date.parse(latest.requestedAt) ? request : latest,
         ).requestedAt;
   const currentHeadReviews = effectiveReviews.filter(
-    (review) => review.login.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
+    (review) => review.login?.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
   );
   if (currentHeadReviews.length === 0)
     return {
@@ -490,9 +490,15 @@ async function createProductionRoleRuntime(
     const headSha = current.headRefOid;
     const viewerLogin = viewer.login.toLowerCase();
     if (current.state.toUpperCase() === "MERGED") {
+      // As the publication preflight reads GitHub's block: a COMMENT never
+      // clears the account's requested changes, so only verdict reviews count.
       const reviews = await readGateway.getPullRequestReviews!(pr);
       const latestReview = newestReviewOccurrence(
-        reviews.filter((review) => review.login.toLowerCase() === viewerLogin),
+        reviews.filter(
+          (review) =>
+            review.login?.toLowerCase() === viewerLogin &&
+            ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state.toUpperCase()),
+        ),
       );
       if (latestReview?.state.toUpperCase() !== "CHANGES_REQUESTED") {
         return {
@@ -637,7 +643,7 @@ async function createProductionRoleRuntime(
         const latestReview = newestReviewOccurrence(
           reviews.filter(
             (review) =>
-              review.login.toLowerCase() === viewerLogin &&
+              review.login?.toLowerCase() === viewerLogin &&
               (["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
                 (commentReviewAllowed && isCommentReviewCompletion(review))),
           ),
@@ -890,7 +896,7 @@ async function createProductionRoleRuntime(
         headSha,
         status: ciStatus(repository, checks),
         running: checks.some((check) => check.running === true),
-        ciFingerprint: normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks),
+        ciFingerprint: ciAuthorizationFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
         policyDigest,
@@ -1637,7 +1643,7 @@ async function createProductionRoleRuntime(
               newestReviewOccurrence(
                 (await gateway.getPullRequestReviews!(reviewRef)).filter(
                   (review) =>
-                    review.login.toLowerCase() === login &&
+                    review.login?.toLowerCase() === login &&
                     ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state),
                 ),
               )?.state === "CHANGES_REQUESTED";
@@ -2109,33 +2115,4 @@ async function createProductionRoleRuntime(
     diagnose: ({ component, error }) =>
       new StructuredLogger().error("production daemon worker failed", { component, error }),
   };
-}
-
-function normalizedCiFingerprint(
-  repository: Pick<RepositoryConfig, "requiredCiChecks">,
-  headSha: string,
-  baseSha: string,
-  checks: readonly {
-    readonly name: string;
-    readonly state: string;
-    readonly bucket: string;
-    readonly running?: boolean;
-    readonly link: string | null;
-    readonly needsHuman?: boolean;
-  }[],
-): string {
-  const required = [...(repository.requiredCiChecks ?? [])].sort();
-  const requiredSet = new Set(required);
-  const evidence = checks
-    .filter((check) => !isNeedsHuman(check) && (required.length === 0 || requiredSet.has(check.name)))
-    .map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, running: check.running === true }))
-    .sort((left, right) => canonicalizeJson(left).localeCompare(canonicalizeJson(right)));
-  return sha256Hex(
-    canonicalizeJson({
-      headSha: headSha.toLowerCase(),
-      baseSha: baseSha.toLowerCase(),
-      requiredChecks: required,
-      evidence,
-    }),
-  );
 }

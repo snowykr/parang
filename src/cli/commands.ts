@@ -39,6 +39,8 @@ interface ValueDefinition {
 }
 interface OptionDefinition extends ValueDefinition {
   readonly valueName: string;
+  /** A flag takes no value; supplied, it is `true`. */
+  readonly flag?: true;
 }
 interface CommandBase {
   readonly path: readonly string[];
@@ -159,6 +161,13 @@ const option = (
   parse: ValueParser = stringValue,
   valueName = "value",
 ): OptionDefinition => ({ name, description, parse, valueName });
+const flag = (name: string, description: string): OptionDefinition => ({
+  name,
+  description,
+  parse: () => true,
+  valueName: "",
+  flag: true,
+});
 const noPositionals: readonly ValueDefinition[] = [];
 const noOptions: readonly OptionDefinition[] = [];
 
@@ -303,16 +312,20 @@ const controlCommands: readonly OperationalCommand[] = [
   {
     kind: "control",
     path: ["review", "retry"],
-    usage: "review retry <job-id>",
+    usage: "review retry <job-id> [--unresolved-post]",
     summary: "Retry a review that failed, was cancelled or stopped, or is waiting out a deferral.",
     details: [
       "Queues a fresh attempt at the pull request's current head; the worker claims it at once. Returns {outcome: requeued}.",
       "Fails with CONFLICT, queuing nothing, when the review is queued or running, already published, has an unresolved review POST, or the pull request is closed.",
+      "An unresolved review POST that reconciliation cannot settle: check the pull request on GitHub first. If no Parang review was posted for this head, retry with --unresolved-post, which records the POST as not posted; if one was posted, that posts a second one.",
     ],
     operation: "review.retry",
     positionals: [positional("job-id", "Review job id")],
-    options: noOptions,
-    input: ({ positionals }) => ({ jobId: positionals[0] as string }),
+    options: [flag("unresolved-post", "Confirm the unresolved review POST of the head was not posted")],
+    input: ({ positionals, options }) => ({
+      jobId: positionals[0] as string,
+      ...(options["unresolved-post"] === true ? { unresolvedPost: true } : {}),
+    }),
   },
   {
     kind: "control",
@@ -752,6 +765,10 @@ function parseInvocation(argv: readonly string[]) {
         continue;
       }
       if (rawOptions.has(name)) fail(`Option --${name} was supplied more than once`);
+      if (definition.flag === true) {
+        rawOptions.set(name, "");
+        continue;
+      }
       const rawValue = argv[index + 1];
       if (rawValue === undefined || rawValue.startsWith("--")) {
         fail(`Option --${name} requires a value`);
@@ -856,7 +873,8 @@ function renderCommandHelp(command: CommandDefinition): string {
   if (command.options.length > 0) {
     lines.push("", "Options:");
     for (const definition of command.options) {
-      const display = `--${definition.name} <${definition.valueName}>`;
+      const display =
+        definition.flag === true ? `--${definition.name}` : `--${definition.name} <${definition.valueName}>`;
       lines.push(`  ${display.padEnd(42)} ${definition.description}`);
     }
   }
