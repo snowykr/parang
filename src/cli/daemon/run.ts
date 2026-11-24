@@ -3,6 +3,7 @@ import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../.
 import { createControlService } from "../../control/service.js";
 import { isGhPullRequestNotFound } from "../../github-user/gh-gateway-repository.js";
 import { classifyGhError, type RateLimitGate, rateLimitDeadline } from "../../github-user/rate-limit.js";
+import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
 import { createControlHandler, validateControlToken } from "../../http/control.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { startWebhookServer } from "../../http/server.js";
@@ -49,7 +50,12 @@ import {
   policyRepository,
   type RepositoryCliApi,
 } from "../repository-api.js";
-import { type ControlPlaneRuntime, dispatchDaemonWebhook, startDaemonLifecycle } from "./lifecycle.js";
+import {
+  type ControlPlaneRuntime,
+  type DaemonLifecycleStop,
+  dispatchDaemonWebhook,
+  startDaemonLifecycle,
+} from "./lifecycle.js";
 import {
   boundedIntervalFromEnvironment,
   portFromEnvironment,
@@ -115,11 +121,8 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
       if (dispatcher !== undefined) stopWorkers = startOutboxWorker(dispatcher, diagnose);
       const reviewPolicyDigest = gjcReviewPolicyDigest();
       const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
-      stopLifecycle = startDaemonLifecycle(
-        repositories,
-        daemonRuntime,
-        createProductionPassedReviewDispatcher(repositories, reviewPolicyDigest),
-      );
+      const reviewPaths = startDaemonReviewPaths(repositories, daemonRuntime, ingress, reviewPolicyDigest);
+      stopLifecycle = reviewPaths.stop;
       const adapters = createChatAdapters(config, repositories, repositoryLifecycle, ingress, daemonRuntime);
       const dashboardUser = process.env.PARANG_DASHBOARD_USER;
       const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
@@ -153,10 +156,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
           ? {}
           : {
               secret: webhookSecret,
-              dispatch: async (webhook: Parameters<typeof dispatchDaemonWebhook>[2]) => {
-                await dispatchDaemonWebhook(repositories, daemonRuntime, webhook);
-                await dispatchGitHubWebhookReview(ingress.reviews, webhook, ingress.targets);
-              },
+              dispatch: reviewPaths.dispatchWebhook,
             }),
         ...(Object.keys(adapters).length === 0 ? {} : { adapters }),
         ...(dashboard === undefined ? {} : { dashboard }),
@@ -176,6 +176,31 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     shutdown.dispose();
     if (!databaseClosed) database.close();
   }
+}
+
+/**
+ * Starts the control-plane lifecycle and returns its stop with the GitHub webhook dispatch
+ * of the daemon's HTTP server. Both admit a PASSED exact head through one dispatcher, so a
+ * pull request or check webhook queues its review without waiting for the next poll.
+ */
+export function startDaemonReviewPaths(
+  repositories: Repositories,
+  runtime: ControlPlaneRuntime,
+  ingress: ReviewIngress,
+  reviewPolicyDigest: string,
+): {
+  readonly stop: DaemonLifecycleStop;
+  readonly dispatchWebhook: (webhook: VerifiedGitHubWebhook) => Promise<void>;
+} {
+  const dispatchPassedReview = createProductionPassedReviewDispatcher(repositories, reviewPolicyDigest);
+  const stop = startDaemonLifecycle(repositories, runtime, dispatchPassedReview);
+  return {
+    stop,
+    dispatchWebhook: async (webhook) => {
+      await dispatchDaemonWebhook(repositories, runtime, webhook, dispatchPassedReview);
+      await dispatchGitHubWebhookReview(ingress.reviews, webhook, ingress.targets);
+    },
+  };
 }
 
 interface ReviewIngress {
@@ -240,7 +265,7 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     cancel,
     cancelQueued: async (jobId, queuedAt, afterAttempt) =>
       repositories.cancelDashboardQueuedJob(jobId, "cancelled_by_dashboard", queuedAt, afterAttempt).outcome,
-    retry: async (jobId) => repositoryLifecycle.retryReview?.(jobId) ?? "terminal",
+    retry: async (jobId, unresolvedPost) => repositoryLifecycle.retryReview?.(jobId, unresolvedPost) ?? "terminal",
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>

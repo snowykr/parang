@@ -345,10 +345,15 @@ async function executeOperation(
       return { status: outcome, jobId };
     }
     case "review.retry": {
-      if (!exactKeys(input, ["jobId"]) || !validText(input.jobId, 256)) usage("jobId is required");
+      if (
+        !exactKeys(input, ["jobId", "unresolvedPost"], ["jobId"]) ||
+        !validText(input.jobId, 256) ||
+        (input.unresolvedPost !== undefined && input.unresolvedPost !== true)
+      )
+        usage("jobId is required");
       if (reviews.get(input.jobId) === undefined) notFound(`Review job ${input.jobId} was not found`);
       if (controls.retry === undefined) unavailable("Review retry is unavailable");
-      const outcome = await controls.retry(input.jobId);
+      const outcome = await controls.retry(input.jobId, input.unresolvedPost === true);
       if (outcome === "not_found") notFound(`Review job ${input.jobId} was not found`);
       if (outcome !== "requeued") throw new ControlError("CONFLICT", retryRefusalMessage(input.jobId, outcome));
       return { outcome };

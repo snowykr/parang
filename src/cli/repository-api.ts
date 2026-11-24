@@ -74,7 +74,8 @@ export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
     readonly owner: string;
     readonly name: string;
   }): Promise<void>;
-  retryReview?(jobId: string): Promise<RetryReviewOutcome>;
+  /** `unresolvedPost`: the operator confirms an unresolved review POST of the head was not posted. */
+  retryReview?(jobId: string, unresolvedPost?: boolean): Promise<RetryReviewOutcome>;
   ensureWebhookEvents?(repository: RepositoryConfig): Promise<void>;
   setUseWebhook?(
     repositoryId: string,
@@ -189,7 +190,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   };
   const requestReview = async (
     pullRequestUrl: string,
-    retry?: { readonly jobId: string; readonly stopToken?: string },
+    retry?: { readonly jobId: string; readonly stopToken?: string; readonly unresolvedPost?: boolean },
   ): Promise<{ review: string; retryOutcome?: RetryReviewOutcome; closed?: true }> => {
     let resolvedCiFingerprint: string | undefined;
     let retryOutcome: RetryReviewOutcome | undefined;
@@ -346,6 +347,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             retry.stopToken,
             request.headSha,
             enqueue,
+            retry.unresolvedPost === true,
           );
           queued = retryOutcome === "requeued";
         }
@@ -365,12 +367,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
    * Retries a review that is neither live nor published by the same fresh
    * admission a manual request gets: the current head is observed on GitHub
    * and queued as a new manual-authority attempt. Whether a review POST is
-   * unresolved is decided for that head, inside the admission.
+   * unresolved is decided for that head, inside the admission; with
+   * `unresolvedPost` the operator confirms it was not posted.
    */
-  const retryReview = async (jobId: string): Promise<RetryReviewOutcome> => {
+  const retryReview = async (jobId: string, unresolvedPost = false): Promise<RetryReviewOutcome> => {
     const review = options.repositories.operatorRetryDisposition(jobId, undefined, null);
     if (review.outcome !== "retryable") return review.outcome;
-    const result = await requestReview(review.pullRequestUrl, review);
+    const result = await requestReview(review.pullRequestUrl, { ...review, unresolvedPost });
     return result.retryOutcome ?? (result.closed ? "blocked_closed" : "blocked_stale");
   };
   const webhookOperations = new Map<string, Promise<unknown>>();

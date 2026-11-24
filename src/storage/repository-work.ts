@@ -318,6 +318,8 @@ export const DEFAULT_DASHBOARD_CONCURRENCY = 3;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
 export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
+/** `not_found` is GitHub's answer for a deleted repository and for one the account can no longer see. */
+export type DiscoveryFailureKind = "not_found" | "rate_limited" | "transient" | "error";
 
 type ActiveOperatorStop = {
   readonly stopToken: string;
@@ -1031,12 +1033,15 @@ export class RepositoryWork extends RepositoryLifecycle {
    * `headSha` is that head. The retry call passes the head GitHub reports now
    * and is the authority; the card's Retry button cannot see GitHub and
    * leaves it out, so the newest attempt's head stands in for it. `null`
-   * skips the POST check, for a caller that has not read GitHub yet.
+   * skips the POST check, for a caller that has not read GitHub yet, and so
+   * does `unresolvedPost`: the operator has checked the pull request on
+   * GitHub and confirms the unresolved POST was not posted.
    */
   operatorRetryDisposition(
     jobId: string,
     activeStops: readonly ActiveOperatorStop[] = this.activeOperatorStops(),
     headSha?: string | null,
+    unresolvedPost = false,
   ): OperatorRetryDisposition {
     if (typeof jobId !== "string" || jobId.length === 0) return { outcome: "not_found" };
     const job = this.database.sqlite
@@ -1102,6 +1107,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (attempt.state === "COMPLETED" || attempt.answered === 1) return { outcome: "blocked_publication_committed" };
     if (
       headSha !== null &&
+      !unresolvedPost &&
       this.manualAdmissionPublicationFenced(job.repository_id, job.pull_request_number, headSha ?? attempt.head_sha)
     )
       return { outcome: "blocked_publication_unresolved" };
@@ -1122,18 +1128,24 @@ export class RepositoryWork extends RepositoryLifecycle {
    * GitHub-validated manual request of that head. The callback
    * runs inside this transaction, so its nested storage writes roll back when
    * it does not return the same repository/PR in QUEUED state.
+   *
+   * With `unresolvedPost` the operator confirms, having checked the pull
+   * request on GitHub, that an unresolved review POST of that head was not
+   * posted: it is settled as absent, with an audit record, before the retry
+   * is admitted.
    */
   retryOperatorReview(
     jobId: string,
     stopToken: string | undefined,
     headSha: string,
     enqueue: () => ReviewJob | null,
+    unresolvedPost = false,
   ): RetryReviewOutcome {
     const rollback = Symbol("operator_retry_rollback");
     try {
       return this.database.transaction(() => {
         const stops = this.activeOperatorStops();
-        const disposition = this.operatorRetryDisposition(jobId, stops, headSha);
+        const disposition = this.operatorRetryDisposition(jobId, stops, headSha, unresolvedPost);
         if (disposition.outcome !== "retryable") return disposition.outcome;
         // A stop recorded or released since the caller looked is a newer
         // operator decision; this retry no longer speaks for it.
@@ -1145,6 +1157,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         // enqueue transaction, and rolls it back with all callback writes on
         // any admission mismatch.
         if (stop !== undefined) this.appendOperatorStopRelease(stop, now());
+        if (unresolvedPost)
+          this.settleUnresolvedPostsAbsentByOperator(
+            disposition.repositoryId,
+            disposition.pullRequestNumber,
+            headSha,
+            jobId,
+          );
         // A policy-readmission placeholder can end before it is sealed.
         // Only this explicit transaction may reopen it for fresh admission;
         // it must gain evidence below or the entire transition rolls back.
@@ -1181,6 +1200,54 @@ export class RepositoryWork extends RepositoryLifecycle {
     } catch (error) {
       if (error === rollback) return "blocked_stale";
       throw error;
+    }
+  }
+
+  /** Settles every unresolved review POST of the head as absent, on the operator's confirmation. */
+  private settleUnresolvedPostsAbsentByOperator(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    jobId: string,
+  ): void {
+    const actions = this.database.sqlite
+      .query<
+        {
+          id: string;
+          publication_intent_id: string;
+          identity_digest: string;
+          publication_target: string;
+          state: string;
+        },
+        [string, number, string]
+      >(
+        `SELECT id, publication_intent_id, identity_digest, publication_target, state FROM action_reservations
+         WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+           AND state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')`,
+      )
+      .all(repositoryId, pullRequestNumber, headSha);
+    for (const action of actions) {
+      const timestamp = now();
+      this.database.sqlite
+        .query(
+          "UPDATE action_reservations SET state = 'ABSENT', absent_at = ?, reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, updated_at = ? WHERE id = ?",
+        )
+        .run(timestamp, timestamp, action.id);
+      this.settlePublicationAbsentV2(
+        action.id,
+        action.publication_intent_id,
+        action.identity_digest,
+        action.publication_target,
+        timestamp,
+      );
+      this.appendAudit(repositoryId, "publication.absent_confirmed_by_operator", action.id, {
+        jobId,
+        pullRequestNumber,
+        headSha,
+        previousState: action.state,
+        intentId: action.publication_intent_id,
+        reason: "The operator checked the pull request on GitHub and confirmed the review POST was not posted.",
+      });
     }
   }
 
@@ -1553,7 +1620,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   recordDiscoveryHealth(
     repositoryId: string,
     component: DiscoveryHealthComponent,
-    result: "success" | "rate_limited" | "transient" | "error",
+    result: "success" | DiscoveryFailureKind,
   ): void {
     const timestamp = now();
     this.database.sqlite
@@ -2305,14 +2372,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       };
     };
     // The card's Retry button and the retry itself share one definition.
-    const retryableJob = (jobId: string, state: JobState): boolean =>
-      state !== "RUNNING" &&
-      state !== "COMPLETED" &&
-      this.operatorRetryDisposition(jobId, activeStops).outcome === "retryable";
+    const retryOutcome = (jobId: string, state: JobState): OperatorRetryDisposition["outcome"] | undefined =>
+      state === "RUNNING" || state === "COMPLETED"
+        ? undefined
+        : this.operatorRetryDisposition(jobId, activeStops).outcome;
     const actionFields = (
       job: DashboardCardJobRow,
       allowCancellation = true,
-    ): Pick<DashboardCard, "jobId" | "priority" | "cancellable" | "cancellation" | "retryable"> => {
+    ): Pick<DashboardCard, "jobId" | "priority" | "cancellable" | "cancellation" | "retryable" | "unresolvedPost"> => {
       let cancellation: DashboardCancellationTarget | undefined;
       if (allowCancellation && job.publication_fenced === 0) {
         if (
@@ -2332,12 +2399,14 @@ export class RepositoryWork extends RepositoryLifecycle {
           cancellation = { kind: "queued", queuedAt: job.requested_at, afterAttempt: job.max_attempt };
         }
       }
+      const retry = retryOutcome(job.id, job.state);
       return {
         jobId: job.id,
         priority: job.priority,
         cancellable: cancellation !== undefined,
         ...(cancellation === undefined ? {} : { cancellation }),
-        ...(retryableJob(job.id, job.state) ? { retryable: true } : {}),
+        ...(retry === "retryable" ? { retryable: true } : {}),
+        ...(retry === "blocked_publication_unresolved" ? { unresolvedPost: true } : {}),
       };
     };
     const runningCard = (job: DashboardCardJobRow, requestedAt?: string): DashboardCard => ({
@@ -3358,7 +3427,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       (SELECT snapshots.status FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_status,
       (SELECT snapshots.running FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_running
       FROM review_requests AS requests JOIN repositories ON repositories.id = requests.repository_id
-      WHERE requests.cleared_at IS NULL ORDER BY requests.observed_at DESC, requests.repository_id, requests.pull_request_number
+      WHERE requests.cleared_at IS NULL
+      -- Discovery skips a repository switched off or removed, so its request rows are no longer
+      -- kept current: they show again when it is switched on. A head with live work keeps its row.
+      AND ((repositories.enabled = 1 AND repositories.listed = 1) OR EXISTS (
+        SELECT 1 FROM review_jobs AS live WHERE live.repository_id = requests.repository_id
+          AND live.pull_request_number = requests.pull_request_number AND lower(live.head_sha) = lower(requests.head_sha)
+          AND live.state IN ('QUEUED','RUNNING')
+      ))
+      ORDER BY requests.observed_at DESC, requests.repository_id, requests.pull_request_number
       LIMIT ${DASHBOARD_JOB_LIMIT}`)
       .all();
     const terminalPullRequestKeys = new Set(
@@ -5571,32 +5648,18 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   /**
    * Defers only the current claimed execution; CI admission remains durable.
-   * A review that exceeds its deadline is bounded: once its evidence epoch has
-   * had REVIEW_DEADLINE_MAX_ATTEMPTS runs that exceeded the deadline it fails,
-   * visibly, instead. Other runs of the epoch, such as other deferrals or one a
-   * worker shutdown interrupted, are not deadline attempts.
+   * A deferral is bounded: once its evidence epoch has had
+   * REVIEW_DEADLINE_MAX_ATTEMPTS runs deferred with the same code it fails,
+   * visibly, instead (a review that exceeds its deadline, a publication
+   * preflight that keeps failing before the intent exists). Other runs of the
+   * epoch, such as other deferrals or one a worker shutdown interrupted, are
+   * not counted. A rate limit and an unavailable GitHub identity wait out
+   * their gate instead, and a deferred publication intent carries its own
+   * retry budget.
    */
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
     return this.database.transaction(() => {
-      if (completion.code === "review_session_stale" && this.hasLiveReviewClaim(jobId, claimToken)) {
-        const attempts =
-          this.database.sqlite
-            .query<{ count: number }, [string, string]>(
-              `SELECT COUNT(*) AS count FROM review_runs AS runs
-               JOIN review_runs AS current ON current.id = ? AND current.job_id = runs.job_id
-               WHERE runs.job_id = ? AND runs.evidence_epoch IS current.evidence_epoch
-                 AND (runs.outcome_code = 'review_session_stale' OR runs.id = current.id)`,
-            )
-            .get(claimToken, jobId)?.count ?? 0;
-        if (attempts >= REVIEW_DEADLINE_MAX_ATTEMPTS) {
-          const { retryNotBefore: _deferral, ...terminal } = completion;
-          this.failReviewJob(jobId, claimToken, completion.code, completion.detail, { ...terminal, retry: "none" });
-          return false;
-        }
-      }
-      const timestamp = now();
-      const detail = canonicalizeJson(boundedOutcomeDetail(completion.detail));
       const intent = this.database.sqlite
         .query<
           { retry_count: number; retry_limit: number; retry_not_before: string | null },
@@ -5608,6 +5671,29 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND actions.state = 'DEFERRED' AND intents.state = 'DEFERRED'
         ORDER BY intents.updated_at DESC LIMIT 1`)
         .get(jobId);
+      const bounded =
+        completion.code === "review_session_stale" ||
+        (intent === null &&
+          completion.code !== "github_rate_limited" &&
+          completion.code !== "github_identity_unavailable");
+      if (bounded && this.hasLiveReviewClaim(jobId, claimToken)) {
+        const attempts =
+          this.database.sqlite
+            .query<{ count: number }, [string, string, string]>(
+              `SELECT COUNT(*) AS count FROM review_runs AS runs
+               JOIN review_runs AS current ON current.id = ? AND current.job_id = runs.job_id
+               WHERE runs.job_id = ? AND runs.evidence_epoch IS current.evidence_epoch
+                 AND (runs.outcome_code = ? OR runs.id = current.id)`,
+            )
+            .get(claimToken, jobId, completion.code)?.count ?? 0;
+        if (attempts >= REVIEW_DEADLINE_MAX_ATTEMPTS) {
+          const { retryNotBefore: _deferral, ...terminal } = completion;
+          this.failReviewJob(jobId, claimToken, completion.code, completion.detail, { ...terminal, retry: "none" });
+          return false;
+        }
+      }
+      const timestamp = now();
+      const detail = canonicalizeJson(boundedOutcomeDetail(completion.detail));
       const exhausted = intent !== null && intent.retry_count >= intent.retry_limit;
       if (exhausted) {
         const updated = this.database.sqlite
@@ -5934,6 +6020,63 @@ export class RepositoryWork extends RepositoryLifecycle {
         "INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       )
       .run(randomUUID(), repositoryId, eventType, subject, canonicalizeJson(detail), now());
+  }
+
+  /**
+   * Settles a fenced review POST whose action has just become ABSENT, by
+   * reconciliation or by the operator's confirmation: its intent is absent,
+   * and the owner's sealed run, and its job unless re-admitted since, fail as
+   * publication_absent, which Retry runs again.
+   */
+  protected settlePublicationAbsentV2(
+    actionId: string,
+    intentId: string,
+    identityDigest: string,
+    publicationTarget: string,
+    timestamp: string,
+  ): void {
+    const authority = this.database.sqlite
+      .query<
+        {
+          owner_job_id: string | null;
+          owner_job_epoch: string | null;
+          owner_claim_token: string | null;
+          channel: string;
+        },
+        [string, string, string, string]
+      >(
+        `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.channel
+        FROM action_reservations AS actions
+        JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
+        WHERE actions.id = ? AND actions.publication_intent_id = ? AND actions.identity_digest = ? AND actions.publication_target = ?`,
+      )
+      .get(actionId, intentId, identityDigest, publicationTarget);
+    if (!authority) throw new Error("publication reconciliation action authority disappeared");
+    if (
+      authority.channel === "review" &&
+      (authority.owner_job_id === null || authority.owner_job_epoch === null || authority.owner_claim_token === null)
+    )
+      throw new Error("native publication reconciliation lacks exact owner authority");
+    const intent = this.database.sqlite
+      .query(
+        "UPDATE review_publication_intents SET state = 'ABSENT', absent_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE'",
+      )
+      .run(timestamp, timestamp, intentId, identityDigest);
+    if (intent.changes !== 1) throw new Error("publication reconciliation intent conflict");
+    if (authority.channel !== "review" || authority.owner_job_id === null || authority.owner_job_epoch === null) return;
+    // The sealed run remains authoritative after re-admission replaces the
+    // mutable job epoch. Settle that run without touching its successor.
+    this.database.sqlite
+      .query(
+        "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
+      )
+      .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token);
+    const run = this.database.sqlite
+      .query(
+        "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+      )
+      .run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
+    if (run !== 1) throw new Error("publication absence did not terminalize its exact owner tuple");
   }
 
   protected nextAttempt(jobId: string): number {

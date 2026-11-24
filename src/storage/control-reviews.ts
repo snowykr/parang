@@ -85,6 +85,7 @@ const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_
   LEFT JOIN review_publication_intents AS intent ON intent.id = publication.publication_intent_id
     AND intent.identity_digest = publication.identity_digest`;
 
+/** Completion codes a review job is ended or deferred with; `review show` reports only these. */
 const safeCompletionCodes = new Set([
   "base_changed",
   "cancelled_by_chat",
@@ -95,6 +96,8 @@ const safeCompletionCodes = new Set([
   "controller_lanes_exhausted",
   "controller_policy_changed",
   "description_changed",
+  "github_identity_unavailable",
+  "github_rate_limited",
   "gjc_formal_review_submitted",
   "head_changed",
   "legacy_custody_unknown",
@@ -102,14 +105,19 @@ const safeCompletionCodes = new Set([
   "legacy_publication_unprovable",
   "operator_stopped",
   "orchestration_migration",
+  "owner_confirmation_required",
   "publication_absent",
   "publication_ambiguous",
+  "publication_authority_mismatch",
+  "publication_confirmed",
   "publication_duplicate_active",
+  "publication_marker_absent",
   "publication_not_observed",
   "publication_prepost_transient",
   "publication_reconciled",
   "publication_reconciliation",
   "publication_retry_exhausted",
+  "pull_request_closed",
   "remote_review_verified",
   "request_not_active",
   "review_config_changed",
@@ -119,7 +127,7 @@ const safeCompletionCodes = new Set([
   "runtime_failure",
   "runtime_recovery",
   "self_review_unpublishable",
-  "superseded_live_job",
+  "superseded_evidence_epoch",
 ]);
 
 export function isSafeControlCompletionCode(value: string): boolean {

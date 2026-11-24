@@ -15,6 +15,7 @@ import { runCli } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
+import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
@@ -104,7 +105,21 @@ interface Live {
   postedBody?: string;
   remoteReviews: unknown[];
   reviews: PullRequestReview[];
+  /** The account the token authenticates as now. */
+  account: { login: string; id: string };
+  /** The pull request also carries a review by a deleted account (`user: null`). */
+  deletedAccountReview: boolean;
 }
+
+/** A review GitHub lists with `user: null`: its author's account was deleted. */
+const DELETED_ACCOUNT_REVIEW = {
+  id: 9,
+  body: "An old review.",
+  user: null,
+  state: "COMMENTED",
+  commit_id: HEAD_A,
+  submitted_at: "2026-09-01T00:00:00.000Z",
+};
 
 interface JobView {
   id: string;
@@ -123,6 +138,7 @@ interface CardView {
   reason?: string;
   jobId?: string;
   retryable?: boolean;
+  unresolvedPost?: boolean;
   cancellation?: { kind: string; attempt?: number; queuedAt?: string; afterAttempt?: number };
 }
 
@@ -162,9 +178,20 @@ const offersRetry = (card: CardView | undefined): boolean =>
   card !== undefined && typeof card.jobId === "string" && card.retryable === true;
 
 async function makeWorld(
-  options: { requested?: boolean; timeoutMs?: number; requirePassedCi?: boolean } = {},
+  options: {
+    requested?: boolean;
+    timeoutMs?: number;
+    requirePassedCi?: boolean;
+    requiredCiChecks?: string[];
+    /** PARANG_GITHUB_USER_LOGIN, the configured login pin. */
+    loginPin?: string;
+  } = {},
 ): Promise<World> {
-  const configured = { ...repository, requirePassedCi: options.requirePassedCi ?? repository.requirePassedCi };
+  const configured = {
+    ...repository,
+    requirePassedCi: options.requirePassedCi ?? repository.requirePassedCi,
+    ...(options.requiredCiChecks === undefined ? {} : { requiredCiChecks: options.requiredCiChecks }),
+  };
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   const live: Live = {
@@ -179,6 +206,8 @@ async function makeWorld(
     failPost: false,
     remoteReviews: [],
     reviews: [],
+    account: { login: "reviewer", id: "101" },
+    deletedAccountReview: false,
   };
   const counts = { launches: 0, pullRequestReads: 0 };
   const posts: string[] = [];
@@ -198,7 +227,7 @@ async function makeWorld(
   });
   const gateway = {
     verifyUser: async (expectedLogin?: string) => {
-      if (expectedLogin !== undefined && expectedLogin.toLowerCase() !== "reviewer")
+      if (expectedLogin !== undefined && expectedLogin.toLowerCase() !== live.account.login)
         throw new Error("Authenticated GitHub login does not match configured login");
       const onReserved = live.onReserved;
       if (
@@ -208,7 +237,7 @@ async function makeWorld(
         live.onReserved = undefined;
         await onReserved();
       }
-      return { login: "reviewer", id: "101" };
+      return { ...live.account };
     },
     getPullRequest: async () => {
       counts.pullRequestReads += 1;
@@ -229,10 +258,26 @@ async function makeWorld(
         : [],
     getPullRequestReviewRequests: async () =>
       live.requested ? [{ login: "reviewer", requestedAt: live.requestedAt }] : [],
-    getPullRequestReviews: async () => [...live.reviews],
+    getPullRequestReviews: async (pr: { owner: string; repo: string; number: number }) => [
+      ...live.reviews,
+      // Through the real parser, as GitHub returns it.
+      ...(live.deletedAccountReview
+        ? await getPullRequestReviews(
+            async () => ({ exitCode: 0, stdout: JSON.stringify([[DELETED_ACCOUNT_REVIEW]]), stderr: "" }),
+            pr,
+          )
+        : []),
+    ],
     getPullRequestCommitShas: async () => [live.headSha],
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
-      if (!args.includes("POST")) return { exitCode: 0, stdout: JSON.stringify([live.remoteReviews]), stderr: "" };
+      if (!args.includes("POST"))
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            [...live.remoteReviews, ...(live.deletedAccountReview ? [DELETED_ACCOUNT_REVIEW] : [])],
+          ]),
+          stderr: "",
+        };
       const payload = JSON.parse(String(stdin)) as { event: string; commit_id: string; body: string };
       posts.push(payload.event);
       live.postedBody = payload.body;
@@ -297,12 +342,13 @@ async function makeWorld(
     close: () => database.close(),
   } as World;
 
+  const pin = options.loginPin === undefined ? {} : { PARANG_GITHUB_USER_LOGIN: options.loginPin };
   w.rebuild = async () => {
     const config = { providers: { github: {} }, repositories: [configured] };
     w.control = await createProductionControlRuntime({
       config,
       repositories,
-      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token", ...pin },
       seams: { gateway },
     });
     w.worker = await createProductionReviewWorkerRuntime({
@@ -310,6 +356,7 @@ async function makeWorld(
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
+        ...pin,
         PARANG_WORKSPACE_ROOT: workspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
@@ -2989,3 +3036,356 @@ for (const phase of ["queued", "failed"] as const)
     },
     T,
   );
+
+const LINT: Check = { name: "lint", state: "success", bucket: "pass", link: null, workflow: null, running: false };
+/** The newest review job row, with the columns a requeue would move. */
+const newestJobRow = (w: World) =>
+  w.database.sqlite
+    .query<{ id: string; state: string; requested_at: string; evidence_epoch: string }, []>(
+      "SELECT id, state, requested_at, evidence_epoch FROM review_jobs ORDER BY rowid DESC LIMIT 1",
+    )
+    .get();
+
+/** One light-pass CI refresh as refreshPendingCi does it (src/cli/daemon/lifecycle.ts): refreshCiBatch, then admission. */
+async function pollBatch(w: World): Promise<void> {
+  const dispatchPassedReview = createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest());
+  const pending = w.repositories.listPendingCiObservations(4, true);
+  const refreshed = await w.control.refreshCiBatch!(
+    w.configured,
+    pending.map((entry) => ({ pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha })),
+  );
+  for (const entry of pending) {
+    const observation = refreshed.get(`${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`);
+    if (observation === undefined) continue;
+    const effective: CiObservation =
+      entry.reviewRequestAt === undefined ? observation : { ...observation, reviewRequestAt: entry.reviewRequestAt };
+    if (effective.status === "PASSED" && !effective.running) await dispatchPassedReview(effective);
+    else processCiObservation(w.repositories, effective);
+  }
+}
+
+test(
+  "with required checks and another check, the CI refresh paths agree: a failed automatic review stays failed",
+  async () => {
+    const w = await makeWorld({ requiredCiChecks: ["CI"] });
+    try {
+      w.live.checks = [...PASSED, LINT];
+      await w.controlPass();
+      expect(newestJobRow(w)).toMatchObject({ state: "QUEUED" });
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      const failed = newestJobRow(w)!;
+      expect(failed.state).toBe("FAILED");
+      // Many cadences of both CI refresh paths: the single-head refresh and the lifecycle's batch refresh.
+      for (let cadence = 0; cadence < 4; cadence += 1) {
+        await w.poll();
+        await pollBatch(w);
+        await w.controlPass();
+        expect(newestJobRow(w)).toEqual(failed);
+        expect(await w.work()).toEqual({ ran: false });
+      }
+      expect(w.counts.launches).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "with required checks and another check, a queued automatic review keeps its place across CI refreshes",
+  async () => {
+    const w = await makeWorld({ requiredCiChecks: ["CI"] });
+    try {
+      w.live.checks = [...PASSED, LINT];
+      await w.controlPass();
+      const queued = newestJobRow(w)!;
+      expect(queued.state).toBe("QUEUED");
+      for (let cadence = 0; cadence < 4; cadence += 1) {
+        await Bun.sleep(5);
+        await w.poll();
+        await Bun.sleep(5);
+        await pollBatch(w);
+        await w.controlPass();
+        expect(newestJobRow(w)).toEqual(queued);
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "merged at the head this account requested changes on, after a later comment reply by the account: merged without fix",
+  async () => {
+    const w = await makeWorld();
+    try {
+      w.live.reviews.push(
+        {
+          id: 200,
+          state: "CHANGES_REQUESTED",
+          commitId: HEAD_A,
+          login: "reviewer",
+          submittedAt: "2026-09-03T01:00:00Z",
+          body: "Please fix.",
+        },
+        {
+          id: 201,
+          state: "COMMENTED",
+          commitId: HEAD_A,
+          login: "reviewer",
+          submittedAt: "2026-09-03T02:00:00Z",
+          body: "A reply in the thread.",
+        },
+      );
+      w.live.state = "MERGED";
+      const observation = await w.control.refreshCi(w.configured, 7, HEAD_A);
+      expect(observation?.endedPullRequest).toMatchObject({ status: "MERGED", reviewState: "CHANGES_REQUESTED" });
+      w.repositories.recordCompletedReviewSnapshot(observation!.endedPullRequest!);
+      expect(await w.card()).toMatchObject({ kind: "COMPLETED", tag: "MERGED WITHOUT FIX" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a publication preflight that keeps failing before the intent ends FAILED after three runs, and Retry runs it at once",
+  async () => {
+    const w = await makeWorld({ loginPin: "reviewer" });
+    try {
+      w.live.checks = [...PASSED];
+      w.observeRequest();
+      const admitted = processCiObservation(w.repositories, (await w.control.refreshCi(w.configured, 7, HEAD_A))!);
+      const jobId = admitted.job!.id;
+      // The account is renamed on GitHub while the review runs: the configured login pin no longer matches.
+      w.session.hook = () => {
+        w.live.account = { ...w.live.account, login: "renamed-reviewer" };
+      };
+      const states: string[] = [];
+      for (let run = 0; run < 6 && w.job(jobId)?.state !== "FAILED"; run += 1) {
+        elapseDeferral(w);
+        expect(await w.work()).toEqual({ ran: true });
+        states.push(`${w.job(jobId)?.state}:${w.job(jobId)?.completion_code}`);
+      }
+      expect(states).toEqual([
+        "QUEUED:publication_prepost_transient",
+        "QUEUED:publication_prepost_transient",
+        "FAILED:publication_prepost_transient",
+      ]);
+      expect(w.counts.launches).toBe(3);
+      expect(w.posts).toEqual([]);
+      elapseDeferral(w);
+      expect(await w.work()).toEqual({ ran: false });
+      const card = await w.card();
+      expect(card).toMatchObject({ jobId, retryable: true });
+      expect(offersRetry(card)).toBeTrue();
+
+      // The operator sets the account's login back and retries.
+      w.live.account = { ...w.live.account, login: "reviewer" };
+      expect(await w.cli(["review", "retry", jobId])).toEqual({
+        exit: 0,
+        out: { ok: true, data: { outcome: "requeued" } },
+        err: undefined,
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.counts.launches).toBe(4);
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual review of an unrequested pull request carrying a deleted account's review publishes once",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      w.live.deletedAccountReview = true;
+      for (let run = 0; run < 4 && w.job(jobId)?.state === "QUEUED"; run += 1) {
+        elapseDeferral(w);
+        expect(await w.work()).toEqual({ ran: true });
+      }
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      expect(w.counts.launches).toBe(1);
+      expect(w.posts).toEqual(["COMMENT"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+/** The review POST is lost and did not land on GitHub: its action is AMBIGUOUS. */
+async function postLost(): Promise<Built> {
+  const built = await assigned();
+  const { w, jobId } = built;
+  w.live.failPost = true;
+  expect(await w.work()).toEqual({ ran: true });
+  w.live.failPost = false;
+  expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous" });
+  expect(w.actions()).toEqual(["AMBIGUOUS"]);
+  return built;
+}
+
+/** Reconciliation passes with the absence quiescence window elapsed each time. */
+async function reconcile(w: World, passes: number): Promise<void> {
+  for (let pass = 0; pass < passes; pass += 1) {
+    w.database.sqlite.exec(
+      "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
+    );
+    await w.controlPass();
+  }
+}
+
+test(
+  "a deleted account's review on the pull request does not keep a lost review POST from being found absent",
+  async () => {
+    const { w, jobId } = await postLost();
+    try {
+      w.live.deletedAccountReview = true;
+      await reconcile(w, 3);
+      expect(w.actions()).toEqual(["ABSENT"]);
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "publication_absent" });
+      expect(offersRetry(await w.card())).toBeTrue();
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 202,
+        body: { status: "requeued", jobId },
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE", "APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const via of ["dashboard", "cli"] as const)
+  test(
+    `${via}: a lost review POST that cannot reconcile after an account change is retried once the operator confirms it`,
+    async () => {
+      const { w, jobId } = await postLost();
+      try {
+        // The operator switches the token to another account and restarts the services.
+        w.live.account = { login: "other-account", id: "202" };
+        await w.rebuild();
+        await reconcile(w, 3);
+        expect(w.actions()).toEqual(["AMBIGUOUS"]);
+        expect(await w.work()).toEqual({ ran: false });
+
+        // The card offers Retry behind a confirmation; a plain retry is still refused and says how to confirm.
+        const card = await w.card();
+        expect(card).toMatchObject({ jobId, unresolvedPost: true });
+        expect(offersRetry(card)).toBeFalse();
+        expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+          status: 409,
+          body: { error: "blocked_publication_unresolved" },
+        });
+        expect(await w.cli(["review", "retry", jobId])).toMatchObject({
+          exit: 4,
+          err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("--unresolved-post") } },
+        });
+        expect(w.actions()).toEqual(["AMBIGUOUS"]);
+
+        if (via === "dashboard")
+          expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true })).toEqual({
+            status: 202,
+            body: { status: "requeued", jobId },
+          });
+        else
+          expect(await w.cli(["review", "retry", jobId, "--unresolved-post"])).toEqual({
+            exit: 0,
+            out: { ok: true, data: { outcome: "requeued" } },
+            err: undefined,
+          });
+        expect(w.actions()).toEqual(["ABSENT"]);
+        expect(
+          w.database.sqlite
+            .query<{ subject: string }, []>(
+              "SELECT subject FROM audit_log WHERE event_type = 'publication.absent_confirmed_by_operator'",
+            )
+            .all(),
+        ).toHaveLength(1);
+        expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED" }]);
+
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toHaveLength(2);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+        await w.controlPass();
+        expect(await w.work()).toEqual({ ran: false });
+        expect(w.posts).toHaveLength(2);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "review show reports the completion code of a review ended because its pull request was merged",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.live.state = "MERGED";
+      await w.control.reconcileClosedPullRequest!(w.configured, 7, "MERGED", HEAD_A);
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "pull_request_closed" });
+      expect(await w.cli(["review", "show", jobId])).toMatchObject({
+        exit: 0,
+        out: { ok: true, data: { id: jobId, state: "CANCELLED", completionCode: "pull_request_closed" } },
+      });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const code of [
+  "superseded_evidence_epoch",
+  "pull_request_closed",
+  "publication_confirmed",
+  "publication_authority_mismatch",
+  "publication_marker_absent",
+  "owner_confirmation_required",
+  "github_rate_limited",
+  "github_identity_unavailable",
+])
+  test(
+    `review show reports the produced completion code ${code}`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        w.database.sqlite.query("UPDATE review_jobs SET completion_code = ? WHERE id = ?").run(code, jobId);
+        expect(await w.cli(["review", "show", jobId])).toMatchObject({
+          exit: 0,
+          out: { ok: true, data: { id: jobId, completionCode: code } },
+        });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "review show does not report a cancellation reason as a completion code",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.database.sqlite.query("UPDATE review_jobs SET completion_code = 'superseded_live_job' WHERE id = ?").run(jobId);
+      const shown = await w.cli(["review", "show", jobId]);
+      expect(shown).toMatchObject({ exit: 0, out: { ok: true, data: { id: jobId } } });
+      expect((shown.out as { data: Record<string, unknown> }).data).not.toHaveProperty("completionCode");
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

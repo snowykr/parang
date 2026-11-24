@@ -3,6 +3,7 @@ import { canonicalizeJson } from "../contracts/canonical.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { DeliverySecurityError, type Provider, type RepositoryInput } from "./repository-types.js";
+import type { DiscoveryFailureKind, DiscoveryHealthComponent } from "./repository-work.js";
 
 const bool = (value: boolean | undefined): number => (value === false ? 0 : 1);
 const webhookBool = (value: boolean | undefined): number => (value === true ? 1 : 0);
@@ -671,7 +672,28 @@ export class RepositoryLifecycle {
     readonly webhookState: string;
     /** Why the webhook could not be set up or removed, until it next converges. */
     readonly webhookLastError?: string;
+    /** The GitHub reads whose last attempt failed while automatic reviews are on. */
+    readonly discoveryErrors: readonly {
+      readonly component: DiscoveryHealthComponent;
+      readonly kind: DiscoveryFailureKind;
+      readonly lastAttemptAt: string;
+      readonly lastSuccessAt?: string;
+    }[];
   }[] {
+    const errors = this.database.sqlite
+      .query<
+        {
+          repository_id: string;
+          component: DiscoveryHealthComponent;
+          last_error_kind: DiscoveryFailureKind;
+          last_attempt_at: string;
+          last_success_at: string | null;
+        },
+        []
+      >(
+        "SELECT repository_id, component, last_error_kind, last_attempt_at, last_success_at FROM discovery_health WHERE last_error_kind IS NOT NULL ORDER BY component",
+      )
+      .all();
     const rows = this.database.sqlite
       .query<
         {
@@ -698,6 +720,17 @@ export class RepositoryLifecycle {
       useWebhook: row.use_webhook === 1,
       webhookState: row.webhook_state,
       ...(row.webhook_last_error === null ? {} : { webhookLastError: row.webhook_last_error }),
+      discoveryErrors:
+        row.enabled === 1
+          ? errors
+              .filter((error) => error.repository_id === row.id)
+              .map((error) => ({
+                component: error.component,
+                kind: error.last_error_kind,
+                lastAttemptAt: error.last_attempt_at,
+                ...(error.last_success_at === null ? {} : { lastSuccessAt: error.last_success_at }),
+              }))
+          : [],
     }));
   }
 
