@@ -3393,6 +3393,74 @@ for (const via of ["dashboard", "cli"] as const)
   );
 
 test(
+  "the CLI's --unresolved-post on an older job of the pull request confirms the head of the newest attempt",
+  async () => {
+    const { w, jobId: older } = await assigned("passed-only", { notify: true });
+    try {
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      // The pull request gets a new head; its review's POST is lost and cannot reconcile.
+      const newHead = "4".repeat(40);
+      w.live.headSha = newHead;
+      w.live.requestedAt = new Date(Date.now() + 1_000).toISOString();
+      w.observeRequest();
+      await w.controlPass();
+      const newest = w.jobs().find((job) => job.head_sha === newHead);
+      expect(newest).toBeDefined();
+      expect(newest!.id).not.toBe(older);
+      w.session.mode = "ok";
+      w.live.failPost = true;
+      expect(await w.work()).toEqual({ ran: true });
+      w.live.failPost = false;
+      w.live.account = { login: "other-account", id: "202" };
+      await w.rebuild();
+      await reconcile(w, 3);
+      expect(w.actions()).toEqual(["AMBIGUOUS"]);
+      // The operator retries the older job id from a "Review failed" message; GitHub's head did not move.
+      expect(await w.cli(["review", "retry", older, "--unresolved-post"])).toEqual({
+        exit: 0,
+        out: { ok: true, data: { outcome: "requeued" } },
+        err: undefined,
+      });
+      expect(w.actions()).toEqual(["ABSENT"]);
+      // The confirmation queues the retry; it is not a failed review (only the first run's failure was notified).
+      expect(
+        w.database.sqlite
+          .query<{ payload_json: string }, []>("SELECT payload_json FROM outbox WHERE topic = 'review.failed'")
+          .all()
+          .map((row) => (JSON.parse(row.payload_json) as { code: string }).code),
+      ).toEqual(["runtime_failure"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a head-changed refusal says to retry plainly for the new head",
+  async () => {
+    const { w, jobId } = await postLost();
+    try {
+      w.live.account = { login: "other-account", id: "202" };
+      await w.rebuild();
+      await reconcile(w, 3);
+      w.live.headSha = "9".repeat(40);
+      expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true, headSha: HEAD_A })).toEqual({
+        status: 409,
+        body: {
+          error: `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Use Retry (or Queue review) without the confirmation to review the new head (blocked_head_changed)`,
+          code: "blocked_head_changed",
+        },
+      });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
   "review show reports the completion code of a review ended because its pull request was merged",
   async () => {
     const { w, jobId } = await assigned();

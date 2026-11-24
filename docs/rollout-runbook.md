@@ -854,9 +854,11 @@ dialog ("Check the pull request on GitHub first. If no Parang review was posted
 for this head, retry; if one was posted, this posts a second one."), which sends
 `POST /dashboard/api/retry` with `{jobId, unresolvedPost: true, headSha}` (the
 card's head); the CLI form is `parang review retry <job-id> --unresolved-post`,
-which confirms the job's head. If GitHub's head is no longer the confirmed one,
-nothing is settled or queued (`blocked_head_changed`); look at the pull request
-again. Only review-channel POSTs are settled, and a failure to record the
+which confirms the head of the pull request's newest attempt (also when given an
+older job id of the pull request). If GitHub's head is no longer the confirmed
+one, nothing is settled or queued (`blocked_head_changed`); a plain Retry (or
+Queue review) reviews the new head. The settled run is not notified as failed,
+since the retry is queued with it. Only review-channel POSTs are settled, and a failure to record the
 settlement is reported with its cause. Without the confirmation
 the refusal stays (`blocked_publication_unresolved`, and the CLI message names
 the flag). On confirmation, in the same transaction as the retry, every
