@@ -26,8 +26,6 @@ OOMPolicy=stop
 UMask=0077
 StateDirectory=parang
 StateDirectoryMode=0700
-RuntimeDirectory=parang
-RuntimeDirectoryMode=0700
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictRealtime=yes
@@ -39,7 +37,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=clone clone3 unshare mount umount2
+SystemCallFilter=clone clone3
 
 [Install]
 WantedBy=multi-user.target
