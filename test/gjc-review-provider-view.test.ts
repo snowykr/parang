@@ -68,7 +68,7 @@ function buildView(startupAuth: StartupAuthConfigSnapshot = directStartupAuth())
   return buildGjcReviewProviderView(agentDir, { acquireBroker: stubBroker(startupAuth) });
 }
 
-function createCredentialDatabase(rows: readonly { id: number; data: string }[]): void {
+function createCredentialDatabase(rows: readonly { id: number; data: string }[], provider = "openai"): void {
   const database = new Database(join(agentDir, "agent.db"));
   try {
     database.exec(`
@@ -85,9 +85,9 @@ function createCredentialDatabase(rows: readonly { id: number; data: string }[])
       )
     `);
     const insert = database.query(
-      "INSERT INTO auth_credentials (id, provider, credential_type, data, identity_key, revision) VALUES (?, 'openai', 'api_key', ?, NULL, ?)",
+      "INSERT INTO auth_credentials (id, provider, credential_type, data, identity_key, revision) VALUES (?, ?, 'api_key', ?, NULL, ?)",
     );
-    for (const row of rows) insert.run(row.id, row.data, row.id);
+    for (const row of rows) insert.run(row.id, provider, row.data, row.id);
   } finally {
     database.close();
   }
@@ -566,6 +566,121 @@ test("an env-file credential resolves to its real value through the host broker"
     await view.cleanup();
   }
 }, 30_000);
+
+test("a custom provider's credential: store marker is mounted and its stored key comes only from the host broker", async () => {
+  // `gjc setup provider` with a pasted key stores the key in agent.db and
+  // declares `credential: store` in models.yml. The marker names no secret; the
+  // review must keep it so the pinned loader accepts the provider, and the key
+  // itself must reach the review only from the host broker over loopback.
+  const stored = "sk-store-CANARY-STORECRED";
+  await writeFile(
+    join(agentDir, "models.yml"),
+    [
+      "providers:",
+      "  store-backed:",
+      "    api: openai-completions",
+      "    baseUrl: https://gateway.example.invalid/v1",
+      "    credential: store",
+      "    models:",
+      "      - id: store-model",
+      "",
+    ].join("\n"),
+  );
+  createCredentialDatabase([{ id: 7, data: JSON.stringify({ type: "api_key", key: stored }) }], "store-backed");
+  const { acquireReviewAuthBroker } = await import("../src/runtime/review-auth-broker.js");
+  const view = await buildGjcReviewProviderView(agentDir, { acquireBroker: () => acquireReviewAuthBroker(agentDir) });
+  try {
+    const mounted = JSON.parse(await readFile(join(view.directory, "models.yml"), "utf8")) as {
+      providers?: Record<string, unknown>;
+    };
+    expect(mounted.providers?.["store-backed"]).toEqual({
+      api: "openai-completions",
+      baseUrl: "https://gateway.example.invalid/v1",
+      credential: "store",
+      models: [{ id: "store-model" }],
+    });
+    // Only the marker is mounted: no view file and no envelope byte holds the key.
+    for (const name of await readdir(view.directory))
+      expect(await readFile(join(view.directory, name), "utf8")).not.toContain(stored);
+    expect(view.credentials).not.toContain(stored);
+    // The field mounts only the exact marker: any other value, such as a key
+    // pasted into it by mistake, is dropped instead of copied.
+    expect(
+      scrubProviderConfig({
+        providers: { pasted: { baseUrl: "https://gateway.example.invalid/v1", credential: "sk-PASTED-CANARY" } },
+      }),
+    ).toEqual({ providers: { pasted: { baseUrl: "https://gateway.example.invalid/v1" } } });
+
+    const script = join(root, "store-credential-probe.ts");
+    // The real pinned SDK runs in its own process, as the review does: it loads
+    // the mounted models.yml and resolves the provider key through the broker.
+    await writeFile(
+      script,
+      `
+const { ModelsConfigFile } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/config/model-registry"))});
+const { createReviewCredentialState } = await import(${JSON.stringify(import.meta.resolve("../src/runtime/gjc-review-process.ts"))});
+const { GJC_REVIEW_EXECUTION_POLICY } = await import(${JSON.stringify(import.meta.resolve("../src/runtime/gjc-review-policy.ts"))});
+const { join } = await import("node:path");
+const dir = process.env.VIEW_DIR;
+const loaded = ModelsConfigFile.relocate(join(dir, "models.yml")).tryLoad();
+const state = await createReviewCredentialState(process.env.REVIEW_CREDENTIALS);
+const [{ SessionManager }, { createAgentSession }] = await Promise.all([
+  import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}),
+  import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}),
+]);
+const { session } = await createAgentSession({
+  ...GJC_REVIEW_EXECUTION_POLICY,
+  cwd: process.cwd(),
+  agentDir: dir,
+  authStorage: state.authStorage,
+  startupAuthConfig: state.startupAuth,
+  modelRegistryStartupMutation: { owner: "cli-root", onAttempt() {} },
+  sessionManager: SessionManager.inMemory(process.cwd()),
+  hasUI: false,
+});
+const key = await session.modelRegistry.getApiKeyForProvider("store-backed");
+process.stdout.write(JSON.stringify({
+  modelsStatus: loaded.status,
+  modelsError: loaded.status === "ok" ? null : String(loaded.error?.message ?? loaded.error),
+  declared: loaded.status === "ok" ? (loaded.value.providers?.["store-backed"]?.credential ?? null) : null,
+  model: session.modelRegistry.find("store-backed", "store-model")?.id ?? null,
+  brokerKey: key === process.env.EXPECTED_STORED_KEY,
+}));
+await session.dispose().catch(() => {});
+state.close();
+process.exit(0);
+`,
+    );
+    const child = Bun.spawn([process.execPath, script], {
+      cwd,
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: root,
+        GJC_CODING_AGENT_DIR: view.directory,
+        VIEW_DIR: view.directory,
+        REVIEW_CREDENTIALS: view.credentials,
+        EXPECTED_STORED_KEY: stored,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+    expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({
+      modelsStatus: "ok",
+      modelsError: null,
+      declared: "store",
+      model: "store-model",
+      brokerKey: true,
+    });
+  } finally {
+    await view.cleanup();
+  }
+}, 60_000);
 
 test("a sandboxed view carries no credential row and only the host broker endpoint", async () => {
   await writeFile(join(agentDir, "config.yml"), "modelProfile:\n  default: review-low\n");
