@@ -261,7 +261,17 @@ const PROVIDER_FIELDS = {
   authHeader: BOOLEAN,
   auth: stringEnum("apiKey", "none", "oauth"),
   discovery: objectOf({
-    type: stringEnum("ollama", "llama.cpp", "lm-studio", "omlx", "vllm", "sglang", "openai-models-list", "models-dev"),
+    type: stringEnum(
+      "ollama",
+      "llama.cpp",
+      "lm-studio",
+      "omlx",
+      "rapid-mlx",
+      "vllm",
+      "sglang",
+      "openai-models-list",
+      "models-dev",
+    ),
     apiByModelPrefix: recordOf(stringEnum("openai-completions", "anthropic-messages")),
     modelsDevProvider: STRING,
     outputModalities: arrayOf(STRING),
