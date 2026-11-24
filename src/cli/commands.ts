@@ -7,6 +7,7 @@ import {
 } from "../control/protocol.js";
 import { isGitHubPublicationLogin } from "../github-user/types.js";
 import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
+import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { runDaemon } from "./daemon/run.js";
 import type { RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
@@ -24,6 +25,8 @@ export interface CliDependencies {
   readonly startDaemon?: (configPath: string) => Promise<void>;
   readonly startReviewWorker?: (configPath: string) => Promise<void>;
   readonly io?: CliIo;
+  /** Where `daemon` and `review-worker` record why they stopped; the journal under systemd. */
+  readonly logger?: StructuredLogger;
 }
 
 interface ParsedArguments {
@@ -570,7 +573,10 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
         result = await command.run(parsed, dependencies);
       } catch (error) {
         if (error instanceof CliUsageError) throw error;
-        const message = localErrorMessage(error, command.path);
+        const message =
+          command.path[0] === "daemon" || command.path[0] === "review-worker"
+            ? serviceFailureMessage(error, command.path[0], dependencies.logger ?? new StructuredLogger())
+            : localErrorMessage(error, command.path);
         if (error instanceof ControlError)
           return writeFailure(io, error.code, message, exitCodes[error.code], jsonOutput, error.diagnosticId);
         if (error instanceof ConfigError) return writeFailure(io, "USAGE", message, 2, jsonOutput);
@@ -649,6 +655,21 @@ const safeTomlReasons = new Set([
   "must be a quoted string, boolean, or string array",
 ]);
 
+/**
+ * Why a service process stopped. The error's own message is logged and printed:
+ * it names the setting, file or account at fault, never a credential value, and
+ * known token formats are redacted. A chained cause and the stack stay out.
+ */
+function serviceFailureMessage(error: unknown, service: "daemon" | "review-worker", logger: StructuredLogger): string {
+  const { message } = redactLogFields({ message: error instanceof Error ? error.message : String(error) }) as {
+    readonly message: string;
+  };
+  logger.error(`${service} failed`, { error: message });
+  if (error instanceof Error && "code" in error && error.code === "EADDRINUSE")
+    return "Listener address is already in use; check for another process using the configured address";
+  return message;
+}
+
 function localErrorMessage(error: unknown, path: readonly string[]): string {
   if (error instanceof ConfigError) {
     if (safeConfigMessages.has(error.message)) return error.message;
@@ -677,15 +698,6 @@ function localErrorMessage(error: unknown, path: readonly string[]): string {
     return "Local configuration is invalid; check the configuration file and settings";
   }
   if (error instanceof Error) {
-    if (
-      path[0] === "daemon" &&
-      error.message.startsWith("Repository ") &&
-      error.message.includes(" is durably bound to GitHub host ") &&
-      error.message.includes("; configured host is ")
-    )
-      return "A repository is bound to a different GitHub host; configure the matching host or investigate the binding";
-    if ((path[0] === "daemon" || path[0] === "review-worker") && "code" in error && error.code === "EADDRINUSE")
-      return "Listener address is already in use; check for another process using the configured address";
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
     if (known !== undefined) return known;
   }

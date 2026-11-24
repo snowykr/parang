@@ -167,8 +167,8 @@ function parseGjc(value: unknown): { readonly preset: string } {
   noUnknownKeys(value, ["preset"], "gjc");
   try {
     return { preset: resolveGjcPreset(value.preset) };
-  } catch (error) {
-    format("gjc.preset", error instanceof Error ? error.message : "is invalid");
+  } catch {
+    format("gjc.preset", "must be a non-empty string");
   }
 }
 function parseChatTarget(value: unknown, path: string, workspace: string): { readonly [key: string]: string } {
