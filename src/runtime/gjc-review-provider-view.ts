@@ -133,6 +133,7 @@ const BOOLEAN: ReviewViewField = { kind: "boolean" };
 const NUMBER: ReviewViewField = { kind: "number" };
 const STRING_OR_ARRAY: ReviewViewField = { kind: "stringOrArray" };
 const PI_NATIVE_TRANSPORT: ReviewViewField = { kind: "literal", value: "pi-native" };
+const STORE_CREDENTIAL: ReviewViewField = { kind: "literal", value: "store" };
 const stringEnum = (...values: string[]): ReviewViewField => ({ kind: "enum", values });
 const arrayOf = (item: ReviewViewField): ReviewViewField => ({ kind: "array", item });
 const recordOf = (value: ReviewViewField): ReviewViewField => ({ kind: "record", value });
@@ -254,6 +255,9 @@ const PROVIDER_FIELDS = {
   baseUrl: URL_VALUE,
   // Only the environment variable *name* is safe; apiKey is intentionally absent.
   apiKeyEnv: ENV_NAME,
+  // `credential: store` is only a marker that the key lives in the host
+  // credential store; the review receives that key from the host broker.
+  credential: STORE_CREDENTIAL,
   api: stringEnum(...PROVIDER_APIS),
   // provider.headers is credential-capable and intentionally absent.
   compat: objectOf(COMPAT_FIELDS),
