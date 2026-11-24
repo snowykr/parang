@@ -168,7 +168,7 @@ test("one parser accepts globals around command paths and consumes short help fl
 test("literal positional ids are not consumed as global flags and pagination is validated", async () => {
   const output = fakeIo();
   const { control, calls } = fakeControl();
-  for (const id of ["-widget", "--help", "--json", "--endpoint", "help"]) {
+  for (const id of ["-widget", "--help", "--json", "--endpoint", "--version", "help"]) {
     expect(await runCli(["--json", "repo", "show", "--", id], { control, io: output.io })).toBe(0);
     expect(calls.at(-1)).toEqual({ operation: "repo.show", input: { id } });
   }

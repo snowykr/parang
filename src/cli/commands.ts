@@ -10,6 +10,7 @@ import { isGitHubPublicationLogin } from "../github-user/types.js";
 import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { validateConfiguredGjcPreset } from "../runtime/gjc-profiles.js";
+import { parangRevision, parangVersion, shortRevision } from "../version.js";
 import { runDaemon } from "./daemon/run.js";
 import type { RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
@@ -67,6 +68,8 @@ interface LocalCommand extends CommandBase {
   readonly kind: "local";
   readonly run: (parsed: ParsedArguments, dependencies: CliDependencies) => Promise<unknown>;
   readonly writesOutput: boolean;
+  /** Text-mode rendering of the result; without it the result is printed as JSON. */
+  readonly text?: (result: unknown) => string;
 }
 type CommandDefinition = OperationalCommand | LocalCommand;
 
@@ -510,6 +513,31 @@ const localCommands: readonly LocalCommand[] = [
   ...storageCommands,
   {
     kind: "local",
+    path: ["version"],
+    usage: "version",
+    summary: "Print the Parang version and source revision (also --version).",
+    details: [
+      "Prints parang <version> (<revision>). The revision is the checkout's commit, or the REVISION file the stager writes next to a staged runtime, else unknown.",
+      "With --json, returns {version, revision, commit}; revision and commit are null when unknown.",
+    ],
+    positionals: noPositionals,
+    options: noOptions,
+    writesOutput: true,
+    run: async () => {
+      const commit = parangRevision();
+      return {
+        version: parangVersion(),
+        revision: commit === undefined ? null : shortRevision(commit),
+        commit: commit ?? null,
+      };
+    },
+    text: (result) => {
+      const { version, revision } = result as { readonly version: string; readonly revision: string | null };
+      return `parang ${version} (${revision ?? "unknown"})\n`;
+    },
+  },
+  {
+    kind: "local",
     path: ["daemon"],
     usage: "daemon",
     summary: "Start the daemon using PARANG_CONFIG_PATH or /etc/parang/config.toml.",
@@ -610,7 +638,10 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
         if (error instanceof ConfigError) return writeFailure(io, "USAGE", message, 2, jsonOutput);
         return writeFailure(io, "FAILED", message, 1, jsonOutput);
       }
-      if (command.writesOutput) writeSuccess(io, result, jsonOutput);
+      if (command.writesOutput) {
+        if (command.text !== undefined && !jsonOutput) io.writeStdout(command.text(result));
+        else writeSuccess(io, result, jsonOutput);
+      }
       return 0;
     }
 
@@ -767,6 +798,12 @@ function parseInvocation(argv: readonly string[]) {
       hasHelpFlag = true;
       continue;
     }
+    // --version alone is the version command; after a command it is an unknown option.
+    if (token === "--version" && args.length === 0) {
+      args.push("version");
+      command = findCommand(args);
+      continue;
+    }
     args.push(token);
     if (command === undefined) {
       command = findCommand(args[0] === "help" ? args.slice(1) : args);
@@ -875,7 +912,7 @@ function renderTopLevelHelp(): string {
     .map((command) => `  ${command.usage.padEnd(92)} ${command.summary}`)
     .join(
       "\n",
-    )}\n\nGlobal options:\n  --json       Wrap command results in {ok:true,data} / {ok:false,error}. ok:true means the operation returned; inspect data.outcome/status for domain results such as live or pending.\n  --help, -h   Show help for a command or command group.\n  --endpoint <url>  Override PARANG_CONTROL_URL for this invocation.\n\nControl connection:\n  PARANG_CONTROL_TOKEN  Required bearer token for control operations.\n  PARANG_CONTROL_URL   Optional HTTPS base URL; default https://localhost:8787. HTTP is rejected, including loopback.\n  PARANG_CONTROL_CA_FILE  Optional PEM CA file for a private daemon certificate. Server identity and hostname are always verified.\n  PARANG_TLS_CERT_FILE / PARANG_TLS_KEY_FILE  Configure both on the daemon for native HTTPS, or use an authenticated HTTPS reverse proxy.\n\nMutations are not automatically retried; inspect outcomes before repeating a command.\nExit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.\n\nRun parang help <command> for full command options and behavior.\n`;
+    )}\n\nGlobal options:\n  --json       Wrap command results in {ok:true,data} / {ok:false,error}. ok:true means the operation returned; inspect data.outcome/status for domain results such as live or pending.\n  --help, -h   Show help for a command or command group.\n  --version    Print the version and source revision.\n  --endpoint <url>  Override PARANG_CONTROL_URL for this invocation.\n\nControl connection:\n  PARANG_CONTROL_TOKEN  Required bearer token for control operations.\n  PARANG_CONTROL_URL   Optional HTTPS base URL; default https://localhost:8787. HTTP is rejected, including loopback.\n  PARANG_CONTROL_CA_FILE  Optional PEM CA file for a private daemon certificate. Server identity and hostname are always verified.\n  PARANG_TLS_CERT_FILE / PARANG_TLS_KEY_FILE  Configure both on the daemon for native HTTPS, or use an authenticated HTTPS reverse proxy.\n\nMutations are not automatically retried; inspect outcomes before repeating a command.\nExit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.\n\nRun parang help <command> for full command options and behavior.\n`;
 }
 
 function renderCommandHelp(command: CommandDefinition): string {
