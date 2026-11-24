@@ -102,10 +102,14 @@ test("retries only incomplete transports and records each successful transport o
     { now: () => new Date("2026-01-01T00:00:00.000Z"), retryDelayMs: () => 1_000 },
   );
 
-  await expect(dispatcher.dispatchOne()).resolves.toEqual({ state: "retry", id: "message", error: "temporary outage" });
+  await expect(dispatcher.dispatchOne()).resolves.toEqual({
+    state: "retry",
+    id: "message",
+    error: "telegram: temporary outage",
+  });
   expect(store.transportDeliveries).toEqual(new Set(["message:discord"]));
   expect(store.retries).toEqual([
-    { id: "message", error: "temporary outage", availableAt: "2026-01-01T00:00:01.000Z" },
+    { id: "message", error: "telegram: temporary outage", availableAt: "2026-01-01T00:00:01.000Z" },
   ]);
 
   await expect(dispatcher.dispatchOne()).resolves.toEqual({ state: "sent", id: "message" });
@@ -187,6 +191,52 @@ test("outbox without an accepting transport is retried rather than marked sent",
   ).resolves.toMatchObject({ state: "retry", id: "orphan" });
   expect(store.sent).toEqual([]);
   expect(store.retries).toHaveLength(1);
+});
+
+test("one failing target does not stop delivery to the others, and each failed delivery is reported with its cause", async () => {
+  const claim = { id: "failed", topic: "review.failed", payloadJson: '{"jobId":"j"}', attempts: 1, claimToken: "c1" };
+  const store = new FakeOutboxStore([claim, { ...claim, attempts: 2, claimToken: "c2" }]);
+  const reported: string[] = [];
+  let slack = 0;
+  let telegramDown = true;
+  const notFound = (async () => new Response("gone", { status: 404 })) as unknown as typeof fetch;
+  const dispatcher = new OutboxDispatcher(
+    store,
+    [
+      new DiscordTransport("https://discord.example/hook", notFound),
+      {
+        name: "telegram",
+        send: async () => {
+          if (telegramDown) throw new Error("telegram outage");
+        },
+      },
+      {
+        name: "slack",
+        send: async () => {
+          slack += 1;
+        },
+      },
+    ],
+    {
+      now: () => new Date("2026-01-01T00:00:00.000Z"),
+      retryDelayMs: () => 1_000,
+      diagnose: (error) => reported.push(error.message),
+    },
+  );
+  // Discord answers 404 and Telegram is down: Slack still gets the message, and both failures are reported.
+  await expect(dispatcher.dispatchOne()).resolves.toMatchObject({ state: "retry", id: "failed" });
+  expect(slack).toBe(1);
+  expect(store.transportDeliveries).toEqual(new Set(["failed:slack"]));
+  expect(reported).toEqual([
+    "Notification failed (review.failed) to discord: Discord delivery failed with HTTP 404",
+    "Notification failed (review.failed) to telegram: telegram outage",
+  ]);
+  // The retry sends only to the targets that have not received it; Discord's 404 is permanent and fails the row.
+  telegramDown = false;
+  await expect(dispatcher.dispatchOne()).resolves.toMatchObject({ state: "failed", id: "failed" });
+  expect(slack).toBe(1);
+  expect(store.transportDeliveries).toEqual(new Set(["failed:slack", "failed:telegram"]));
+  expect(store.failures).toEqual([{ id: "failed", error: "discord: Discord delivery failed with HTTP 404" }]);
 });
 
 /** One queued review of acme/widget#7. */
@@ -301,6 +351,47 @@ test("a review failed by its bounded deferrals is notified once", () => {
         payload_json: JSON.stringify({ jobId, code, pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
       },
     ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("a review whose worker died is notified once when lease recovery fails it", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database, { notifyReviewFailures: true });
+    const jobId = queueOneReview(repositories);
+    expect(repositories.claimNextReviewJob()?.id).toBe(jobId);
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z'").run();
+    repositories.reconcileExpiredLeases();
+    repositories.reconcileExpiredLeases();
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs").get()).toEqual({
+      state: "FAILED",
+      completion_code: "runtime_recovery",
+    });
+    expect(database.sqlite.query("SELECT topic, payload_json FROM outbox").all()).toEqual([
+      {
+        topic: "review.failed",
+        payload_json: JSON.stringify({
+          jobId,
+          code: "runtime_recovery",
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+        }),
+      },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("the unused retryReviewJob enqueues no notification", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database, { notifyReviewFailures: true });
+    queueOneReview(repositories);
+    const claimed = repositories.claimNextReviewJob()!;
+    expect(repositories.retryReviewJob(claimed.id, claimed.claimToken!, "runtime_failure", 1)).toBeFalse();
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM outbox").get()).toEqual({ count: 0 });
   } finally {
     database.close();
   }

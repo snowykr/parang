@@ -3927,11 +3927,15 @@ export class Repositories extends RepositoryWork {
           canonicalizeJson({ phase: "controller", code: "runtime_recovery", reason: jobError }),
           ...leaseParameters,
         );
+      const abandoned = this.database.sqlite
+        .query<{ id: string }, string[]>(`SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition})`)
+        .all(...leaseParameters);
       const recoveredReviewJobs = this.database.sqlite
         .query(
           `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition})`,
         )
         .run(at, ...leaseParameters).changes;
+      for (const job of abandoned) this.notifyReviewFailed(job.id, "runtime_recovery", at);
       const outboxError = "Dispatcher lease expired during recovery";
       const recoveredOutboxMessages = this.database.sqlite
         .query(

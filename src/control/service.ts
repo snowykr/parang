@@ -8,7 +8,7 @@ import {
   parseGitHubRepositorySlug,
 } from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
-import type { JobState } from "../storage/repository-types.js";
+import { type JobState, UnresolvedPostSettleError } from "../storage/repository-types.js";
 import {
   ControlError,
   type ControlOperation,
@@ -351,9 +351,17 @@ async function executeOperation(
         (input.unresolvedPost !== undefined && input.unresolvedPost !== true)
       )
         usage("jobId is required");
-      if (reviews.get(input.jobId) === undefined) notFound(`Review job ${input.jobId} was not found`);
+      const job = reviews.get(input.jobId);
+      if (job === undefined) notFound(`Review job ${input.jobId} was not found`);
       if (controls.retry === undefined) unavailable("Review retry is unavailable");
-      const outcome = await controls.retry(input.jobId, input.unresolvedPost === true);
+      // The CLI confirms the unresolved review POST of the job's own head.
+      let outcome: Awaited<ReturnType<typeof controls.retry>>;
+      try {
+        outcome = await controls.retry(input.jobId, input.unresolvedPost === true ? job.headSha : undefined);
+      } catch (error) {
+        if (error instanceof UnresolvedPostSettleError) throw new ControlError("FAILED", error.message);
+        throw error;
+      }
       if (outcome === "not_found") notFound(`Review job ${input.jobId} was not found`);
       if (outcome !== "requeued") throw new ControlError("CONFLICT", retryRefusalMessage(input.jobId, outcome));
       return { outcome };

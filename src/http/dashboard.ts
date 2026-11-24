@@ -8,7 +8,12 @@ import { isGitHubRepositoryOwner } from "../github-user/types.js";
 import type { ReviewIngressOutcome } from "../ingress/dispatch.js";
 import { GitHubPullRequestNotAccessibleError, GitHubReviewTargetError } from "../ingress/github.js";
 import { errorLocation, StructuredLogger } from "../observability/logger.js";
-import type { DashboardCard, DashboardReviewExecution, RetryReviewOutcome } from "../storage/repository-types.js";
+import {
+  type DashboardCard,
+  type DashboardReviewExecution,
+  type RetryReviewOutcome,
+  UnresolvedPostSettleError,
+} from "../storage/repository-types.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 
 export type { DashboardCard } from "../storage/repository-types.js";
@@ -142,8 +147,8 @@ export interface DashboardControl {
     queuedAt: string,
     afterAttempt: number,
   ) => Promise<"cancelled" | "not_found" | "terminal">;
-  /** `unresolvedPost`: the operator confirms an unresolved review POST of the head was not posted. */
-  readonly retry?: (jobId: string, unresolvedPost?: boolean) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
+  /** `unresolvedPostHead`: the operator confirms the unresolved review POST of that head was not posted. */
+  readonly retry?: (jobId: string, unresolvedPostHead?: string) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
   readonly dismissMerged: (
     repositoryId: string,
     pullRequestNumber: number,
@@ -196,12 +201,19 @@ export function retryRefusalMessage(jobId: string, outcome: Exclude<RetryReviewO
       return `A review POST for the head job ${jobId} would review is unresolved; retry after it is reconciled, or check the pull request on GitHub and, if no Parang review was posted for this head, run review retry ${jobId} --unresolved-post or confirm Retry on the dashboard card (if one was posted, that posts a second one) (blocked_publication_unresolved)`;
     case "blocked_closed":
       return `The pull request of review job ${jobId} is closed or merged (blocked_closed)`;
+    case "blocked_head_changed":
+      return `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Check the pull request again (blocked_head_changed)`;
     default:
       return `The pull request of review job ${jobId} changed or could not be read consistently; no review was queued (${outcome})`;
   }
 }
 
 function reviewSubmissionFailure(error: unknown): Response {
+  // A local failure to record the operator's confirmation: its cause, not a GitHub classification.
+  if (error instanceof UnresolvedPostSettleError) {
+    reviewLogger.error("Unresolved review POST confirmation failed", { error });
+    return json({ error: error.message }, 500);
+  }
   const candidate = error as { readonly code?: unknown; readonly errno?: unknown; readonly message?: unknown } | null;
   const code = typeof candidate?.code === "string" ? candidate.code : "";
   const message = typeof candidate?.message === "string" ? candidate.message : "";
@@ -587,7 +599,7 @@ function renderTypedCard(item){
       try{
         if(item.unresolvedPost===true){
           if(!window.confirm('Check the pull request on GitHub first. If no Parang review was posted for this head, retry; if one was posted, this posts a second one.'))return;
-          await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId,unresolvedPost:true}));
+          await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId,unresolvedPost:true,headSha:item.headSha}));
         }else await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));
         await refresh(true);
       }catch(error){say(message,error.message,true)}
@@ -986,11 +998,16 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     }
     if (path === "/dashboard/api/retry") {
       if (options.controls.retry === undefined) return json({ error: "retry_adapter_unavailable" }, 503);
+      // A confirmed unresolved-POST retry names the head on the card it confirms.
       const unresolvedPost = body.unresolvedPost === true;
-      if (!exactKeys(body, unresolvedPost ? ["jobId", "unresolvedPost"] : ["jobId"]) || !validJobId(body.jobId))
-        return json({ error: "jobId is required" }, 400);
+      if (
+        !exactKeys(body, unresolvedPost ? ["jobId", "unresolvedPost", "headSha"] : ["jobId"]) ||
+        !validJobId(body.jobId) ||
+        (unresolvedPost && (typeof body.headSha !== "string" || !/^[0-9a-f]{40}$/i.test(body.headSha)))
+      )
+        return json({ error: unresolvedPost ? "jobId and the card's headSha are required" : "jobId is required" }, 400);
       try {
-        const result = await options.controls.retry(body.jobId, unresolvedPost);
+        const result = await options.controls.retry(body.jobId, unresolvedPost ? (body.headSha as string) : undefined);
         return result === "requeued"
           ? json({ status: result, jobId: body.jobId }, 202)
           : json({ error: retryRefusalMessage(body.jobId, result), code: result }, result === "not_found" ? 404 : 409);

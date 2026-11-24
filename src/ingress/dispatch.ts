@@ -152,8 +152,11 @@ export class ReviewIngressDispatcher {
 export interface ChatCommandService {
   /** The live review jobs, or the one named, one line each. */
   status(id: string | undefined): Promise<string>;
-  /** Stops a queued or running review job, as the dashboard's Stop does. */
-  cancel(jobId: string): Promise<"cancelled" | "not_found" | "terminal">;
+  /**
+   * Stops a queued or running review job, as the dashboard's Stop does;
+   * `posting` when its review POST is already in flight and cannot be stopped.
+   */
+  cancel(jobId: string): Promise<"cancelled" | "not_found" | "terminal" | "posting">;
 }
 
 export interface ChatIngressDispatcherOptions {
@@ -171,11 +174,9 @@ export async function dispatchVerifiedChatEvent(
   if (event.command.kind === "cancel") {
     const id = event.command.id;
     const outcome = await options.commands.cancel(id);
-    return outcome === "cancelled"
-      ? `Stopped review job ${id}.`
-      : outcome === "terminal"
-        ? `Review job ${id} is not queued or running.`
-        : `Review job ${id} was not found.`;
+    if (outcome === "cancelled") return `Stopped review job ${id}.`;
+    if (outcome === "posting") return `Review job ${id} is posting its review to GitHub now; that cannot be stopped.`;
+    return outcome === "terminal" ? `Review job ${id} is not queued or running.` : `Review job ${id} was not found.`;
   }
   return manualReviewOutcomeMessage(await options.review(event.command.pullRequestUrl, event));
 }

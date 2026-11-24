@@ -31,6 +31,7 @@ import {
   DiscordInteractionReplyTransport,
   DiscordTransport,
   type NotificationTransport,
+  notificationTargetsConfigured,
   OutboxDispatcher,
   SlackReplyTransport,
   SlackTransport,
@@ -90,7 +91,10 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
   const shutdown = registerProcessShutdown();
   let databaseClosed = false;
   try {
-    const repositories = new Repositories(database);
+    // Publication reconciliation here can fail a review too; the worker enqueues the rest.
+    const repositories = new Repositories(database, {
+      notifyReviewFailures: notificationTargetsConfigured(process.env),
+    });
     reconcileRepositoryPolicies(config, repositories);
     const createdRuntime =
       runtime ??
@@ -117,7 +121,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         );
       }, pollIntervalMs);
       const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
-      const dispatcher = createOutboxDispatcher(repositories, config);
+      const dispatcher = createOutboxDispatcher(repositories, config, (error) => diagnose("outbox", error));
       if (dispatcher !== undefined) stopWorkers = startOutboxWorker(dispatcher, diagnose);
       const reviewPolicyDigest = gjcReviewPolicyDigest();
       const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
@@ -265,7 +269,8 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     cancel,
     cancelQueued: async (jobId, queuedAt, afterAttempt) =>
       repositories.cancelDashboardQueuedJob(jobId, "cancelled_by_dashboard", queuedAt, afterAttempt).outcome,
-    retry: async (jobId, unresolvedPost) => repositoryLifecycle.retryReview?.(jobId, unresolvedPost) ?? "terminal",
+    retry: async (jobId, unresolvedPostHead) =>
+      repositoryLifecycle.retryReview?.(jobId, unresolvedPostHead) ?? "terminal",
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>
@@ -689,7 +694,17 @@ export function chatDispatchOptions(
           : `${shown.join("\n")}\n... and ${lines.length - shown.length} more`;
       },
       async cancel(id) {
-        return stopReview(runtime, id, "cancelled_by_chat", repositories.cancelDashboardJob(id, "cancelled_by_chat"));
+        const outcome = stopReview(
+          runtime,
+          id,
+          "cancelled_by_chat",
+          repositories.cancelDashboardJob(id, "cancelled_by_chat"),
+        );
+        // A live review refuses cancellation only once its review POST is fenced.
+        return outcome === "terminal" &&
+          repositories.dashboardStatus().jobs.some((job) => job.id === id && job.state === "RUNNING")
+          ? "posting"
+          : outcome;
       },
     },
   };
@@ -847,7 +862,11 @@ export async function provisionRepositoryWebhooks(
 }
 
 /** Notification targets come from parang.env; an empty value counts as unset. */
-function createOutboxDispatcher(repositories: Repositories, config: ParangConfig): OutboxDispatcher | undefined {
+function createOutboxDispatcher(
+  repositories: Repositories,
+  config: ParangConfig,
+  diagnose: (error: Error) => void,
+): OutboxDispatcher | undefined {
   const setting = (name: string): string | undefined => process.env[name] || undefined;
   const discordWebhookUrl = setting("PARANG_DISCORD_WEBHOOK_URL");
   const slackWebhookUrl = setting("PARANG_SLACK_WEBHOOK_URL");
@@ -865,7 +884,7 @@ function createOutboxDispatcher(repositories: Repositories, config: ParangConfig
   if (discordWebhookUrl !== undefined) transports.push(new DiscordTransport(discordWebhookUrl));
   if (slackWebhookUrl !== undefined) transports.push(new SlackTransport(slackWebhookUrl));
   if (telegram) transports.push(new TelegramTransport(telegramBotToken, telegramChatId));
-  return new OutboxDispatcher(repositories, transports);
+  return new OutboxDispatcher(repositories, transports, { diagnose });
 }
 
 function startOutboxWorker(

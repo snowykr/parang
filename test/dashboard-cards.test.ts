@@ -3780,7 +3780,7 @@ test("dashboard renderer consumes the typed card projection", async () => {
   expect(renderer).toContain(
     "window.confirm('Check the pull request on GitHub first. If no Parang review was posted for this head, retry; if one was posted, this posts a second one.')",
   );
-  expect(renderer).toContain("jsonOptions({jobId:item.jobId,unresolvedPost:true})");
+  expect(renderer).toContain("jsonOptions({jobId:item.jobId,unresolvedPost:true,headSha:item.headSha})");
   expect(renderer).toContain("item.kind==='COMPLETED'&&item.mergedWithoutFix");
   expect(renderer.indexOf("topActions.append(stop)")).toBeLessThan(renderer.indexOf("topActions.append(retry)"));
   expect(renderer.indexOf("topActions.append(retry)")).toBeLessThan(renderer.indexOf("topActions.append(dismiss)"));

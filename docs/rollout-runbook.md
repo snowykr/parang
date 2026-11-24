@@ -32,14 +32,13 @@ warning and ignores them; the dashboard's repository list (or
 Notification targets come from `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`,
 `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with
 `PARANG_TELEGRAM_CHAT_ID`); a `[notifications]` table in the file is ignored with
-a warning. When a review ends FAILED through the worker (`failReviewJob`, which
-includes a deferral that reaches its bound of three), the
-worker enqueues one `review.failed` message, `Review failed: <PR URL> (job <id>,
-<code>)`, only if one of these targets is set in its environment; the daemon
-delivers it to each configured target. These failures are not notified yet:
-exhausted publication retries (`publication_retry_exhausted`), lease recovery
-after a worker crash (`runtime_recovery`) and publication reconciliation
-(`publication_absent`, `publication_reconciliation`). Omit `[gjc]` for the
+a warning. When a review ends FAILED (a failed run, a deferral that reaches its
+bound of three, exhausted publication retries, lease recovery after a worker
+crash (`runtime_recovery`), or a review POST proven absent), one `review.failed`
+message, `Review failed: <PR URL> (job <id>, <code>)`, is enqueued, only if one of
+these targets is set in the environment of the process that failed it; the daemon
+delivers it to each configured target independently and logs each failed
+delivery with its cause. Omit `[gjc]` for the
 service default preset (`review-luna`), which must then be a profile of the GJC
 directory as well. An explicit `gjc.preset`
 must name a valid profile in the service-owned GJC state directory. The review
@@ -860,8 +859,12 @@ GitHub first, and if no Parang review was posted for that head, retry with the
 confirmation. The card of such a review shows Retry behind a confirmation
 dialog ("Check the pull request on GitHub first. If no Parang review was posted
 for this head, retry; if one was posted, this posts a second one."), which sends
-`POST /dashboard/api/retry` with `{jobId, unresolvedPost: true}`; the CLI form
-is `parang review retry <job-id> --unresolved-post`. Without the confirmation
+`POST /dashboard/api/retry` with `{jobId, unresolvedPost: true, headSha}` (the
+card's head); the CLI form is `parang review retry <job-id> --unresolved-post`,
+which confirms the job's head. If GitHub's head is no longer the confirmed one,
+nothing is settled or queued (`blocked_head_changed`); look at the pull request
+again. Only review-channel POSTs are settled, and a failure to record the
+settlement is reported with its cause. Without the confirmation
 the refusal stays (`blocked_publication_unresolved`, and the CLI message names
 the flag). On confirmation, in the same transaction as the retry, every
 unresolved POST of that head is marked `ABSENT`, its intent and owner run end as
