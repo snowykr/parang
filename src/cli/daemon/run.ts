@@ -327,13 +327,6 @@ function stopReview(
   } catch (error) {
     runtime.diagnose?.({ component: "review-worker", error });
   }
-  if (result.sessionId !== undefined) {
-    try {
-      runtime.abortReviewSession?.(result.sessionId, reason);
-    } catch (error) {
-      runtime.diagnose?.({ component: "review-worker", error });
-    }
-  }
   return "cancelled";
 }
 

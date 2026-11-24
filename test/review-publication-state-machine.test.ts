@@ -2016,89 +2016,83 @@ test("native action ownership cannot be omitted, replaced, or used after lease e
   }
 });
 
-for (const recovery of ["startup", "expired lease"] as const) {
-  test(`native unfenced reservation survives ${recovery} recovery with its durable owner intact`, () => {
-    const database = new ParangDatabase(":memory:");
-    try {
-      const repositories = new Repositories(database);
-      const { input, owner } = nativePublication(repositories);
-      const action = repositories.materializePublicationIntentV2(input);
-      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
-      if (!reservation) throw new Error("expected native reservation");
-      if (recovery === "expired lease") {
-        repositories.reconcileExpiredLeases();
-        expect(
-          database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
-        ).toEqual({ state: "RESERVED" });
-        const expiredAt = "2000-01-01T00:00:00.000Z";
-        // Expire the action first, while the native owner is still live.
-        database.sqlite
-          .query("UPDATE action_reservations SET lease_expires_at = ? WHERE id = ?")
-          .run(expiredAt, action.actionId);
-        database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run(expiredAt, owner.jobId);
-        expect(() =>
-          database.sqlite.query("UPDATE action_reservations SET state = 'DEFERRED' WHERE id = ?").run(action.actionId),
-        ).toThrow("native publication requires exact durable owner");
-        expect(() =>
-          database.sqlite
-            .query(`UPDATE action_reservations SET state = 'DEFERRED',
-          claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, owner_claim_token = 'foreign-claim'
-          WHERE id = ?`)
-            .run(action.actionId),
-        ).toThrow("native publication requires exact durable owner");
-        repositories.reconcileExpiredLeases();
-      } else {
-        repositories.reconcileStartup();
-      }
-      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(
-        { state: "FAILED", claim_token: null },
-      );
-      expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(owner.jobClaimToken)).toEqual({
-        state: "FAILED",
-      });
-      expect(
-        database.sqlite
-          .query(`SELECT state, owner_job_id, owner_job_epoch, owner_claim_token,
-        claim_token, heartbeat_at, lease_expires_at, publication_target, post_fenced_at
-        FROM action_reservations WHERE id = ?`)
-          .get(action.actionId),
-      ).toEqual({
-        state: "DEFERRED",
-        owner_job_id: owner.jobId,
-        owner_job_epoch: owner.jobEpoch,
-        owner_claim_token: owner.jobClaimToken,
-        claim_token: null,
-        heartbeat_at: null,
-        lease_expires_at: null,
-        publication_target: null,
-        post_fenced_at: null,
-      });
-      expect(
-        database.sqlite
-          .query("SELECT state, last_error FROM review_publication_intents WHERE id = ?")
-          .get(action.intentId),
-      ).toEqual({ state: "DEFERRED", last_error: "reservation_recovered" });
-      expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
-      expect(() =>
-        database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(action.actionId),
-      ).toThrow("native publication requires exact durable owner");
-      expect(() =>
-        database.sqlite.query("UPDATE action_reservations SET state = 'POST_FENCED' WHERE id = ?").run(action.actionId),
-      ).toThrow();
-      expect(() => repositories.materializePublicationIntentV2(input)).toThrow("exact live job authority");
-      // Re-running recovery is harmless and cannot lose the historical run tuple.
-      if (recovery === "startup") repositories.reconcileStartup();
-      else repositories.reconcileExpiredLeases();
-      expect(
-        database.sqlite
-          .query("SELECT owner_claim_token, state FROM action_reservations WHERE id = ?")
-          .get(action.actionId),
-      ).toEqual({ owner_claim_token: owner.jobClaimToken, state: "DEFERRED" });
-    } finally {
-      database.close();
-    }
-  });
-}
+test("native unfenced reservation survives expired-lease recovery with its durable owner intact", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input, owner } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+    if (!reservation) throw new Error("expected native reservation");
+    repositories.reconcileExpiredLeases();
+    expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+      state: "RESERVED",
+    });
+    const expiredAt = "2000-01-01T00:00:00.000Z";
+    // Expire the action first, while the native owner is still live.
+    database.sqlite
+      .query("UPDATE action_reservations SET lease_expires_at = ? WHERE id = ?")
+      .run(expiredAt, action.actionId);
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run(expiredAt, owner.jobId);
+    expect(() =>
+      database.sqlite.query("UPDATE action_reservations SET state = 'DEFERRED' WHERE id = ?").run(action.actionId),
+    ).toThrow("native publication requires exact durable owner");
+    expect(() =>
+      database.sqlite
+        .query(`UPDATE action_reservations SET state = 'DEFERRED',
+      claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, owner_claim_token = 'foreign-claim'
+      WHERE id = ?`)
+        .run(action.actionId),
+    ).toThrow("native publication requires exact durable owner");
+    repositories.reconcileExpiredLeases();
+    expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual({
+      state: "FAILED",
+      claim_token: null,
+    });
+    expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(owner.jobClaimToken)).toEqual({
+      state: "FAILED",
+    });
+    expect(
+      database.sqlite
+        .query(`SELECT state, owner_job_id, owner_job_epoch, owner_claim_token,
+      claim_token, heartbeat_at, lease_expires_at, publication_target, post_fenced_at
+      FROM action_reservations WHERE id = ?`)
+        .get(action.actionId),
+    ).toEqual({
+      state: "DEFERRED",
+      owner_job_id: owner.jobId,
+      owner_job_epoch: owner.jobEpoch,
+      owner_claim_token: owner.jobClaimToken,
+      claim_token: null,
+      heartbeat_at: null,
+      lease_expires_at: null,
+      publication_target: null,
+      post_fenced_at: null,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT state, last_error FROM review_publication_intents WHERE id = ?")
+        .get(action.intentId),
+    ).toEqual({ state: "DEFERRED", last_error: "reservation_recovered" });
+    expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+    expect(() =>
+      database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(action.actionId),
+    ).toThrow("native publication requires exact durable owner");
+    expect(() =>
+      database.sqlite.query("UPDATE action_reservations SET state = 'POST_FENCED' WHERE id = ?").run(action.actionId),
+    ).toThrow();
+    expect(() => repositories.materializePublicationIntentV2(input)).toThrow("exact live job authority");
+    // Re-running recovery is harmless and cannot lose the historical run tuple.
+    repositories.reconcileExpiredLeases();
+    expect(
+      database.sqlite
+        .query("SELECT owner_claim_token, state FROM action_reservations WHERE id = ?")
+        .get(action.actionId),
+    ).toEqual({ owner_claim_token: owner.jobClaimToken, state: "DEFERRED" });
+  } finally {
+    database.close();
+  }
+});
 
 test("sealed native payload reader rejects corrupted body bytes independently of immutable storage", () => {
   const database = new ParangDatabase(":memory:");
@@ -3034,7 +3028,13 @@ test("pre-fence recovery does not replay a failed review or revive its publicati
     const oldOwner = { jobId: job.id, jobEpoch: job.evidenceEpoch!, jobClaimToken: job.claimToken! };
     const oldReservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, oldOwner);
     if (!oldReservation) throw new Error("expected old reservation");
-    repositories.reconcileStartup();
+    // The worker that owned the claim is gone: its leases expire and recovery reclaims them.
+    const expired = "2000-01-01T00:00:00.000Z";
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run(expired, job.id);
+    database.sqlite
+      .query("UPDATE action_reservations SET lease_expires_at = ? WHERE id = ?")
+      .run(expired, action.actionId);
+    repositories.reconcileExpiredLeases();
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toMatchObject({
       state: "FAILED",

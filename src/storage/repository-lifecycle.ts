@@ -65,23 +65,6 @@ export class RepositoryLifecycle {
         "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ?, outcome_kind = 'claim_cancelled', outcome_code = ?, phase = 'admission' WHERE job_id = ? AND state = 'RUNNING'",
       )
       .run(timestamp, bounded, completionCode, jobId);
-    const sessions = this.database.sqlite
-      .query<{ id: string; generation: number }, [string]>(
-        "SELECT id, generation FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
-      )
-      .all(jobId);
-    for (const session of sessions) {
-      this.database.sqlite
-        .query(
-          "UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')",
-        )
-        .run(bounded, timestamp, timestamp, session.id, session.generation);
-      this.database.sqlite
-        .query(
-          "UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND generation = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
-        )
-        .run(bounded, timestamp, timestamp, session.id, session.generation);
-    }
     const updated = this.database.sqlite
       .query(
         "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",

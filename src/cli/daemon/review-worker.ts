@@ -130,11 +130,7 @@ export function startReviewWorkerLifecycle(
   const reconcileLeases = (phase: "startup" | "poll"): void => {
     if (stopped) return;
     try {
-      const recovered = reconcileExpiredLeases({ repositories });
-      for (let index = 0; index < (recovered.reapedLaneAllocations ?? 0); index += 1)
-        runtime.metrics?.allocation("reaped");
-      for (let index = 0; index < (recovered.cancelledReviewSessions ?? 0); index += 1)
-        runtime.metrics?.session("reaped");
+      reconcileExpiredLeases({ repositories });
       runtime.metrics?.reconcile(phase, "success");
     } catch (error) {
       runtime.metrics?.reconcile(phase, "failure");

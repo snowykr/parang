@@ -125,12 +125,6 @@ export class ControlPlaneMetrics {
   ingress(outcome: "accepted" | "live" | "duplicate" | "stale" | "closed" | "publication_unresolved"): void {
     this.registry.counter("parang_ingress_total", "Review ingress outcomes", { outcome });
   }
-  session(state: "admitted" | "cancelled" | "completed" | "reaped"): void {
-    this.registry.counter("parang_controller_sessions_total", "Controller session lifecycle events", { state });
-  }
-  allocation(state: "allocated" | "running" | "succeeded" | "failed" | "cancelled" | "reaped"): void {
-    this.registry.counter("parang_lane_allocations_total", "Lane allocation lifecycle events", { state });
-  }
   retry(): void {
     this.registry.counter("parang_lane_retries_total", "Lane retry attempts");
   }

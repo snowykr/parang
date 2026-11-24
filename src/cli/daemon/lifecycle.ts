@@ -115,8 +115,6 @@ export interface DaemonRuntime {
     status: "MERGED" | "STALE",
     headSha: string,
   ) => Promise<void>;
-  /** Aborts the in-memory generation matching a durably cancelled controller session. */
-  readonly abortReviewSession?: (sessionId: string, reason: string) => void;
   readonly abortReviewJob?: (jobId: string, reason: string) => void;
   /** Optional bounded-label telemetry for daemon control-plane events. */
   readonly metrics?: ControlPlaneMetrics;

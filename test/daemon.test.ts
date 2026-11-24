@@ -1659,8 +1659,16 @@ test.each(
       ).toBeTrue();
     if (boundary === "ambiguous" || boundary === "reconciling" || boundary === "absent")
       expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review")).toBeTrue();
-    if (boundary !== "running" && boundary !== "base-existing" && boundary !== "base-absent")
-      repositories.reconcileStartup();
+    if (boundary !== "running" && boundary !== "base-existing" && boundary !== "base-absent") {
+      // The worker that owned the claim is gone: its leases expire and recovery reclaims them.
+      // The action lease expires first, while its native owner is still live.
+      const expired = "2000-01-01T00:00:00.000Z";
+      database.sqlite
+        .query("UPDATE action_reservations SET lease_expires_at = ? WHERE lease_expires_at IS NOT NULL")
+        .run(expired);
+      database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run(expired, job.id);
+      repositories.reconcileExpiredLeases();
+    }
     if (boundary === "reconciling" || boundary === "absent") {
       let work = repositories.claimPublicationReconciliationWork(1)[0];
       if (!work) throw new Error("expected reconciliation work");
@@ -1949,7 +1957,6 @@ test("composed dashboard execution list uses actual runs and stops through job c
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected claimed dashboard execution");
     const aborts: Array<{ readonly jobId: string; readonly reason: string }> = [];
-    const sessionAborts: string[] = [];
     const runtime = {
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
@@ -1961,9 +1968,6 @@ test("composed dashboard execution list uses actual runs and stops through job c
           .get(jobId);
         expect(durable).toEqual({ state: "CANCELLED", outcome_code: reason });
         aborts.push({ jobId, reason });
-      },
-      abortReviewSession(sessionId: string): void {
-        sessionAborts.push(sessionId);
       },
     };
     const repositoryLifecycle = { list: () => [], status: () => [], add: () => undefined, remove: () => true };
@@ -1985,7 +1989,6 @@ test("composed dashboard execution list uses actual runs and stops through job c
       { jobId: claimed.id, attempt: 1, state: "RUNNING", cancellable: true },
     ]);
     expect(JSON.stringify(await sessions.list())).not.toContain(claimed.claimToken);
-    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_sessions").get()).toEqual({ count: 0 });
     expect(repositories.retryReviewJob(claimed.id, claimed.claimToken, "runtime_failure", 3)).toBeTrue();
     const retried = repositories.claimNextReviewJob();
     if (!retried?.claimToken) throw new Error("expected retried dashboard execution");
@@ -1994,7 +1997,6 @@ test("composed dashboard execution list uses actual runs and stops through job c
     expect(repositories.hasLiveReviewClaim(retried.id, retried.claimToken)).toBeTrue();
     expect(await controls.cancel(claimed.id, 2)).toBe("cancelled");
     expect(aborts).toEqual([{ jobId: claimed.id, reason: "cancelled_by_dashboard" }]);
-    expect(sessionAborts).toEqual([]);
     const stoppedExecutions = await sessions.list();
     expect(stoppedExecutions.find((row) => row.attempt === 2)).toMatchObject({
       jobId: claimed.id,

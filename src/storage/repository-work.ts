@@ -744,7 +744,6 @@ type DashboardCancellationOutcome = "cancelled" | "not_found" | "terminal";
 export interface DashboardCancellationResult {
   readonly outcome: DashboardCancellationOutcome;
   readonly jobId?: string;
-  readonly sessionId?: string;
 }
 
 // Correlates with the candidate `intents` identity at admission and at the
@@ -3642,26 +3641,6 @@ export class RepositoryWork extends RepositoryLifecycle {
           code === "operator_stopped" ? "operator" : "admission",
           jobId,
         );
-      // A job owns at most one current controller generation. Mark that
-      // generation terminal as part of the same durable transition; the
-      // runtime abort hook then stops its in-memory work by job identity.
-      const session = this.database.sqlite
-        .query<{ id: string; generation: number }, [string]>(
-          "SELECT id, generation FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') LIMIT 1",
-        )
-        .get(jobId);
-      if (session) {
-        this.database.sqlite
-          .query(
-            "UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')",
-          )
-          .run(cancellation, timestamp, timestamp, session.id, session.generation);
-        this.database.sqlite
-          .query(
-            "UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND generation = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
-          )
-          .run(cancellation, timestamp, timestamp, session.id, session.generation);
-      }
       if ((DASHBOARD_STOP_REASONS as readonly string[]).includes(code)) {
         const stopToken = randomUUID();
         this.database.sqlite
@@ -3685,7 +3664,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             `review.operator_stop:${stopToken}`,
           );
       }
-      return { outcome: "cancelled", jobId, ...(session == null ? {} : { sessionId: session.id }) };
+      return { outcome: "cancelled", jobId };
     });
   }
 

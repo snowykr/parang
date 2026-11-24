@@ -966,10 +966,6 @@ export interface StartupReconciliation {
   readonly recoveredOutboxMessages: number;
   /** Claimed deliveries made available for an idempotent replay. */
   readonly recoveredWebhookDeliveries?: number;
-  /** Controller-owned lanes made terminal because their owning process is gone. */
-  readonly reapedLaneAllocations?: number;
-  /** Incomplete controller sessions cancelled with their lanes. */
-  readonly cancelledReviewSessions?: number;
   readonly ambiguousActions: number;
 }
 export interface PendingCiObservation {
@@ -1186,67 +1182,6 @@ export class ReviewDescriptionSnapshotConflictError extends Error {
     this.name = "ReviewDescriptionSnapshotConflictError";
   }
 }
-
-export type ReviewSessionState = "ADMITTED" | "SYNTHESIZING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
-export type ReviewLaneState = "ALLOCATED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
-export interface ReviewGeneration {
-  /** Durable review job that owns this controller generation, when admitted by production. */
-  readonly jobId?: string;
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly baseSha: string;
-  readonly presetId: string;
-  readonly generation: number;
-}
-export interface LaneAllocationRequest extends ReviewGeneration {
-  readonly sessionId: string;
-  readonly taskId: string;
-  readonly lane: string;
-  readonly attempt: number;
-  readonly maxAttempts: number;
-  /** Host-reserved identities; child output may only confirm these values. */
-  readonly protocolSessionNonce: string;
-  readonly protocolLaneNonce: string;
-  /** Digest of the immutable exact-head facts authorized for this attempt. */
-  readonly snapshotDigest: string;
-  readonly leaseMs?: number;
-}
-export interface LaneAllocation {
-  readonly id: string;
-  readonly sessionId: string;
-  readonly generation: number;
-  readonly lane: string;
-  readonly attempt: number;
-  readonly maxAttempts: number;
-  readonly state: ReviewLaneState;
-  readonly leaseToken: string;
-  readonly protocolSessionNonce: string;
-  readonly protocolLaneNonce: string;
-  readonly snapshotDigest: string;
-}
-
-/** Host-issued identity for a durable retry; every field is checked on resume. */
-export interface LaneRetryPermit {
-  readonly allocationId: string;
-  readonly sessionId: string;
-  readonly generation: number;
-  readonly lane: string;
-  readonly attempt: number;
-  readonly snapshotDigest: string;
-}
-
-export interface LaneResumeRequest extends LaneAllocationRequest {
-  /** A retry permit is produced only after the host records the preceding failure. */
-  readonly retryPermit?: LaneRetryPermit | true;
-}
-
-export type LaneResumeOutcome =
-  | { readonly kind: "admitted"; readonly allocation: LaneAllocation }
-  | { readonly kind: "adopted"; readonly artifact: JsonValue; readonly allocation?: LaneAllocation }
-  | { readonly kind: "owned"; readonly allocation?: LaneAllocation }
-  | { readonly kind: "exhausted"; readonly allocation?: LaneAllocation; readonly detail?: JsonValue }
-  | { readonly kind: "invalid"; readonly reason: string };
 
 export type SeverityV1 = "P0" | "P1" | "P2" | "P3";
 export type SourceRoleV1 = "A1" | "A2" | "A3" | "A4" | "A5";
