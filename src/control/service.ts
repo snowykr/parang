@@ -354,10 +354,14 @@ async function executeOperation(
       const job = reviews.get(input.jobId);
       if (job === undefined) notFound(`Review job ${input.jobId} was not found`);
       if (controls.retry === undefined) unavailable("Review retry is unavailable");
-      // The CLI confirms the unresolved review POST of the job's own head.
+      // The CLI confirms the unresolved review POST of the head of the pull
+      // request's newest attempt, the one the retry checks; the given job may
+      // be an older attempt (an id from a "Review failed" message, say).
+      const newest =
+        reviews.list({ repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, limit: 1 })[0] ?? job;
       let outcome: Awaited<ReturnType<typeof controls.retry>>;
       try {
-        outcome = await controls.retry(input.jobId, input.unresolvedPost === true ? job.headSha : undefined);
+        outcome = await controls.retry(input.jobId, input.unresolvedPost === true ? newest.headSha : undefined);
       } catch (error) {
         if (error instanceof UnresolvedPostSettleError) throw new ControlError("FAILED", error.message);
         throw error;

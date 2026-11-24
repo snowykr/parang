@@ -202,7 +202,7 @@ export function retryRefusalMessage(jobId: string, outcome: Exclude<RetryReviewO
     case "blocked_closed":
       return `The pull request of review job ${jobId} is closed or merged (blocked_closed)`;
     case "blocked_head_changed":
-      return `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Check the pull request again (blocked_head_changed)`;
+      return `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Use Retry (or Queue review) without the confirmation to review the new head (blocked_head_changed)`;
     default:
       return `The pull request of review job ${jobId} changed or could not be read consistently; no review was queued (${outcome})`;
   }

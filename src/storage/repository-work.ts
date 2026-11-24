@@ -1262,12 +1262,14 @@ export class RepositoryWork extends RepositoryLifecycle {
           "UPDATE action_reservations SET state = 'ABSENT', absent_at = ?, reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, updated_at = ? WHERE id = ?",
         )
         .run(timestamp, timestamp, action.id);
+      // The operator's retry is queued in this transaction: the settled run is not a failure to notify.
       this.settlePublicationAbsentV2(
         action.id,
         action.publication_intent_id,
         action.identity_digest,
         action.publication_target,
         timestamp,
+        false,
       );
       this.appendAudit(repositoryId, "publication.absent_confirmed_by_operator", action.id, {
         jobId,
@@ -6077,6 +6079,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     identityDigest: string,
     publicationTarget: string,
     timestamp: string,
+    notify = true,
   ): void {
     const authority = this.database.sqlite
       .query<
@@ -6114,7 +6117,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
       )
       .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token);
-    if (absent.changes === 1) this.notifyReviewFailed(authority.owner_job_id, "publication_absent", timestamp);
+    if (notify && absent.changes === 1)
+      this.notifyReviewFailed(authority.owner_job_id, "publication_absent", timestamp);
     const run = this.database.sqlite
       .query(
         "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
