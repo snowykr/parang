@@ -189,8 +189,8 @@ test("outbox without an accepting transport is retried rather than marked sent",
   expect(store.retries).toHaveLength(1);
 });
 
-/** A review that fails in the worker, through the real scheduler and storage. */
-async function failOneReview(repositories: Repositories): Promise<string> {
+/** One queued review of acme/widget#7. */
+function queueOneReview(repositories: Repositories): string {
   const description = createDescriptionObservationV1({ title: "Failing", body: "Review" });
   repositories.upsertRepository({
     id: "widget",
@@ -210,17 +210,24 @@ async function failOneReview(repositories: Repositories): Promise<string> {
     projectionDigest: description.projection.projectionDigest,
   });
   if (!job) throw new Error("expected a queued review");
+  return job.id;
+}
+
+const jobState = (repositories: Repositories, jobId: string) =>
+  (repositories as unknown as { database: ParangDatabase }).database.sqlite
+    .query("SELECT state FROM review_jobs WHERE id = ?")
+    .get(jobId);
+
+/** A review that fails in the worker, through the real scheduler and storage. */
+async function failOneReview(repositories: Repositories): Promise<string> {
+  const jobId = queueOneReview(repositories);
   await expect(
     runOneReview(repositories, async () => {
       throw new Error("model backend exploded");
     }),
   ).rejects.toThrow("model backend exploded");
-  expect(
-    (repositories as unknown as { database: ParangDatabase }).database.sqlite
-      .query("SELECT state FROM review_jobs WHERE id = ?")
-      .get(job.id),
-  ).toEqual({ state: "FAILED" });
-  return job.id;
+  expect(jobState(repositories, jobId)).toEqual({ state: "FAILED" });
+  return jobId;
 }
 
 test("a failed review notifies every configured target once", async () => {
@@ -262,4 +269,39 @@ test("a failed review enqueues nothing when no notification target is configured
   expect(notificationTargetsConfigured({ PARANG_SLACK_WEBHOOK_URL: "https://hooks.slack.com/x" })).toBeTrue();
   expect(notificationTargetsConfigured({ PARANG_TELEGRAM_BOT_TOKEN: "t" })).toBeFalse();
   expect(notificationTargetsConfigured({ PARANG_TELEGRAM_BOT_TOKEN: "t", PARANG_TELEGRAM_CHAT_ID: "c" })).toBeTrue();
+});
+
+test("a review failed by its bounded deferrals is notified once", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database, { notifyReviewFailures: true });
+    const jobId = queueOneReview(repositories);
+    const code = "publication_preflight_unavailable";
+    const completion = {
+      kind: "runtime_failure",
+      code,
+      retry: "defer",
+      phase: "publication",
+      detail: { phase: "publication", code },
+    } as const;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const claimed = repositories.claimNextReviewJob();
+      expect(claimed?.id).toBe(jobId);
+      repositories.deferReviewJob(jobId, claimed!.claimToken!, completion, "2000-01-01T00:00:00.000Z");
+    }
+    expect(jobState(repositories, jobId)).toEqual({ state: "FAILED" });
+    expect(
+      database.sqlite.query("SELECT topic, payload_json FROM outbox").all() as {
+        topic: string;
+        payload_json: string;
+      }[],
+    ).toEqual([
+      {
+        topic: "review.failed",
+        payload_json: JSON.stringify({ jobId, code, pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
+      },
+    ]);
+  } finally {
+    database.close();
+  }
 });

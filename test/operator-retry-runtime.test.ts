@@ -3286,7 +3286,7 @@ for (const via of ["dashboard", "cli"] as const)
         expect(offersRetry(card)).toBeFalse();
         expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
           status: 409,
-          body: { error: "blocked_publication_unresolved" },
+          body: { error: expect.stringContaining("--unresolved-post"), code: "blocked_publication_unresolved" },
         });
         expect(await w.cli(["review", "retry", jobId])).toMatchObject({
           exit: 4,
