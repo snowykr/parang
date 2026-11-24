@@ -63,7 +63,6 @@ export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
   remove(id: string): Promise<boolean> | boolean;
   list(): Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   status(id?: string): Promise<unknown> | unknown;
-  requestReview?(pullRequestUrl: string): Promise<unknown> | unknown;
   /**
    * Makes sure a manual review target has a durable row: an unknown repository on the
    * configured host is created once from GitHub metadata, unlisted and with automatic
@@ -188,14 +187,14 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     }
     return { url: options.webhookUrl, secret: options.webhookSecret };
   };
-  const requestReview = async (
+  /** Observes the pull request afresh and queues its current head as the operator retry of `retry.jobId`. */
+  const admitRetry = async (
     pullRequestUrl: string,
-    retry?: { readonly jobId: string; readonly stopToken?: string; readonly unresolvedPostHead?: string },
-  ): Promise<{ review: string; retryOutcome?: RetryReviewOutcome; closed?: true }> => {
+    retry: { readonly jobId: string; readonly stopToken?: string; readonly unresolvedPostHead?: string },
+  ): Promise<{ retryOutcome?: RetryReviewOutcome; closed?: true }> => {
     let resolvedCiFingerprint: string | undefined;
     let retryOutcome: RetryReviewOutcome | undefined;
     let closed = false;
-    let queued = false;
     const manualRequestEpoch = new Date().toISOString();
     const policyDigest = gjcReviewPolicyDigest();
     const targets = options.repositories
@@ -338,27 +337,20 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             0,
             "manual",
           );
-        if (retry === undefined) {
-          const job = enqueue();
-          queued = job?.state === "QUEUED" || job?.state === "RUNNING";
-        } else {
-          retryOutcome = options.repositories.retryOperatorReview(
-            retry.jobId,
-            retry.stopToken,
-            request.headSha,
-            enqueue,
-            retry.unresolvedPostHead,
-          );
-          queued = retryOutcome === "requeued";
-        }
+        retryOutcome = options.repositories.retryOperatorReview(
+          retry.jobId,
+          retry.stopToken,
+          request.headSha,
+          enqueue,
+          retry.unresolvedPostHead,
+        );
         // Only an admitted request is recorded and counted; a refusal rolls back its receipt.
-        if (!queued) throw new ReviewIngressQueueRefused();
+        if (retryOutcome !== "requeued") throw new ReviewIngressQueueRefused();
         return { outcome: "accepted" };
       },
     });
-    const review = await dispatcher.dispatch(intent);
+    await dispatcher.dispatch(intent);
     return {
-      review,
       ...(retryOutcome === undefined ? {} : { retryOutcome }),
       ...(closed ? { closed } : {}),
     };
@@ -374,7 +366,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const retryReview = async (jobId: string, unresolvedPostHead?: string): Promise<RetryReviewOutcome> => {
     const review = options.repositories.operatorRetryDisposition(jobId, undefined, null);
     if (review.outcome !== "retryable") return review.outcome;
-    const result = await requestReview(review.pullRequestUrl, {
+    const result = await admitRetry(review.pullRequestUrl, {
       ...review,
       ...(unresolvedPostHead === undefined ? {} : { unresolvedPostHead }),
     });
@@ -676,7 +668,6 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     status(id?: string): unknown {
       return { repositories: options.repositories.repositoryStatus(id) };
     },
-    requestReview,
     retryReview,
   };
 }

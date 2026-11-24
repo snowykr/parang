@@ -6,7 +6,9 @@ import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { activeReviewJobs, seedRepositories } from "./fixtures/repositories.js";
@@ -17,10 +19,7 @@ function stopTokenOf(repositories: Repositories, jobId: string): string | undefi
   return disposition.outcome === "retryable" ? disposition.stopToken : undefined;
 }
 
-async function fixture(
-  databasePath = ":memory:",
-  options: { queued?: boolean; initialObservation?: () => Promise<void> } = {},
-) {
+async function fixture(databasePath = ":memory:", options: { queued?: boolean; requestEpoch?: string } = {}) {
   const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
   const repository = {
@@ -42,7 +41,6 @@ async function fixture(
   const gateway = {
     getPullRequest: async () => {
       reads++;
-      if (reads === 1) await options.initialObservation?.();
       if (failure !== undefined) throw failure;
       return {
         number: 7,
@@ -61,7 +59,26 @@ async function fixture(
     getPullRequestChecks: async () => [],
   } as unknown as GhGateway;
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
-  await api.requestReview!("https://github.com/acme/widget/pull/7");
+  // The operator's manual review of the current head, as a dashboard or chat request queues it.
+  const description = createDescriptionObservationV1({ title: "Test", body: "Test description" });
+  const snapshotId = repositories.recordCiSnapshot(repository.id, 7, head, "PASSED");
+  repositories.enqueueReviewForPassedHead(
+    repository.id,
+    7,
+    head,
+    {
+      baseSha: "b".repeat(40),
+      reviewConfigId: repositories.getRepository(repository.id)!.reviewConfigId!,
+      policyDigest: gjcReviewPolicyDigest(),
+      requestEpoch: options.requestEpoch ?? new Date().toISOString(),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    },
+    snapshotId,
+    true,
+    0,
+    "manual",
+  );
   const claimed = options.queued
     ? activeReviewJobs(database, repositories, repository.id)[0]
     : repositories.claimNextReviewJob();
@@ -163,23 +180,11 @@ test("failed or stale retry validation leaves the explicit stop intact", async (
       code: "blocked_closed",
     });
     // A refused retry leaves no ingress receipt behind: only an admitted request is recorded.
-    expect(f.database.sqlite.query("SELECT COUNT(*) AS count FROM review_ingress").get()).toEqual({ count: 1 });
+    expect(f.database.sqlite.query("SELECT COUNT(*) AS count FROM review_ingress").get()).toEqual({ count: 0 });
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", retryable: true }]);
     expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
     f.setOpen(true);
     expect((await f.retry()).status).toBe(202);
-  } finally {
-    f.database.close();
-  }
-});
-
-test("requestReview without an operator release keeps an operator stop (dashboard and CLI requests release it before admission)", async () => {
-  const f = await fixture();
-  try {
-    expect(await f.api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "stale" });
-    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
-    expect(f.repositories.claimNextReviewJob()).toBeNull();
-    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", retryable: true }]);
   } finally {
     f.database.close();
   }
@@ -224,11 +229,7 @@ test("hiding a stopped card persists without releasing Stop or changing review h
     } finally {
       reopened.close();
     }
-    // A manual request for the stopped head is still refused (a new head would be admitted: Stop holds one head).
-    expect(await f.api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "stale" });
-    expect(f.repositories.dashboardStatus().cards).toEqual([]);
-    expect(f.repositories.claimNextReviewJob()).toBeNull();
-    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
+    // A retry admits a new head (Stop holds one head).
     f.setHead("c".repeat(40));
     expect((await f.retry()).status).toBe(202);
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", headSha: "c".repeat(40) }]);
@@ -320,28 +321,10 @@ test.each([0, -1_000])("queued cancellation fences survive durable retry with cl
     } finally {
       schema.close();
     }
-    let observed!: () => void;
-    let release!: () => void;
-    const observationStarted = new Promise<void>((resolve) => {
-      observed = resolve;
-    });
-    const observationGate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
     // The request epoch predates queue admission, allowing a genuinely fresh
     // retry epoch even when the queue clock does not advance (or goes back).
-    setSystemTime(queueTime - 10_000);
-    const pending = fixture(path, {
-      queued: true,
-      initialObservation: async () => {
-        observed();
-        await observationGate;
-      },
-    });
-    await observationStarted;
     setSystemTime(queueTime);
-    release();
-    f = await pending;
+    f = await fixture(path, { queued: true, requestEpoch: new Date(queueTime - 10_000).toISOString() });
     expect(f.claimed.requestedAt).toBe(new Date(queueTime).toISOString());
     expect(f.claimed.requestEpoch).toBe(new Date(queueTime - 10_000).toISOString());
     setSystemTime(queueTime + offset);

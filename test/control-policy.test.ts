@@ -323,7 +323,7 @@ test("a start binds an unbound durable-only repository to the configured host", 
   }
 });
 
-test("a start queues stale work again under the current identity and permits fresh authenticated admission", async () => {
+test("a start queues stale work again under the current identity", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -382,14 +382,6 @@ test("a start queues stale work again under the current identity and permits fre
     expect(requeued).toEqual([
       { id: expect.any(String), review_config_id: persisted.reviewConfigId!, request_authority: "manual" },
     ]);
-    // A later manual request is answered by that queued review.
-    const api = apiFor(repositories, reviewGateway(), changedConfig);
-    expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
-    expect(repositories.claimNextReviewJob()).toMatchObject({
-      id: requeued[0]!.id,
-      reviewConfigId: persisted.reviewConfigId,
-      requestAuthority: "manual",
-    });
   } finally {
     database.close();
   }
@@ -703,7 +695,19 @@ test("policy A B A queues the manual review again under each identity, back on i
     const identityA = policyReviewConfigId(initial, "github.com");
     repositories.upsertRepository({ ...initial, reviewConfigId: identityA, githubHost: "github.com" });
     const api = apiFor(repositories, reviewGateway());
-    expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
+    const snapshotId = repositories.recordCiSnapshot(baseRepository.id, 7, "a".repeat(40), "PASSED");
+    expect(
+      repositories.enqueueReviewForPassedHead(
+        baseRepository.id,
+        7,
+        "a".repeat(40),
+        { baseSha: "b".repeat(40), reviewConfigId: identityA },
+        snapshotId,
+        true,
+        0,
+        "manual",
+      ),
+    ).not.toBeNull();
     const jobs = () =>
       database.sqlite
         .query<{ id: string; state: string; review_config_id: string }, []>(
@@ -727,11 +731,11 @@ test("policy A B A queues the manual review again under each identity, back on i
       { ...original, state: "QUEUED" },
       { ...underB!, state: "CANCELLED" },
     ]);
-    expect(repositories.claimNextReviewJob()).toMatchObject({
-      id: original.id,
-      reviewConfigId: identityA,
-      requestAuthority: "manual",
-    });
+    expect(
+      database.sqlite
+        .query("SELECT review_config_id, request_authority FROM review_jobs WHERE id = ?")
+        .get(original.id),
+    ).toEqual({ review_config_id: identityA, request_authority: "manual" });
   } finally {
     database.close();
   }
