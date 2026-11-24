@@ -1,11 +1,17 @@
 import { expect, test } from "bun:test";
-
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import {
   type ClaimedOutboxMessage,
+  DiscordTransport,
+  notificationTargetsConfigured,
   OutboxDispatcher,
   type OutboxStore,
   SlackReplyTransport,
+  SlackTransport,
 } from "../src/notifications/outbox.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import { runOneReview } from "../src/workers/scheduler.js";
 
 class FakeOutboxStore implements OutboxStore {
   readonly heartbeats: string[] = [];
@@ -181,4 +187,79 @@ test("outbox without an accepting transport is retried rather than marked sent",
   ).resolves.toMatchObject({ state: "retry", id: "orphan" });
   expect(store.sent).toEqual([]);
   expect(store.retries).toHaveLength(1);
+});
+
+/** A review that fails in the worker, through the real scheduler and storage. */
+async function failOneReview(repositories: Repositories): Promise<string> {
+  const description = createDescriptionObservationV1({ title: "Failing", body: "Review" });
+  repositories.upsertRepository({
+    id: "widget",
+    provider: "github",
+    externalId: "acme/widget",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+    enabled: true,
+    reviewConfigId: "c".repeat(64),
+    githubHost: "github.com",
+  });
+  const job = repositories.recordCiAndEnqueue("widget", 7, "a".repeat(40), "PASSED", undefined, {
+    baseSha: "b".repeat(40),
+    reviewConfigId: "c".repeat(64),
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+  });
+  if (!job) throw new Error("expected a queued review");
+  await expect(
+    runOneReview(repositories, async () => {
+      throw new Error("model backend exploded");
+    }),
+  ).rejects.toThrow("model backend exploded");
+  expect(
+    (repositories as unknown as { database: ParangDatabase }).database.sqlite
+      .query("SELECT state FROM review_jobs WHERE id = ?")
+      .get(job.id),
+  ).toEqual({ state: "FAILED" });
+  return job.id;
+}
+
+test("a failed review notifies every configured target once", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database, { notifyReviewFailures: true });
+    const jobId = await failOneReview(repositories);
+    const deliveries: { url: string; body: string }[] = [];
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      deliveries.push({ url, body: String(init.body) });
+      return new Response("ok");
+    }) as unknown as typeof fetch;
+    const dispatcher = new OutboxDispatcher(repositories, [
+      new DiscordTransport("https://discord.example/hook", fetchImpl),
+      new SlackTransport("https://slack.example/hook", fetchImpl),
+    ]);
+    expect((await dispatcher.dispatchOne()).state).toBe("sent");
+    expect((await dispatcher.dispatchOne()).state).toBe("empty");
+    const line = `Review failed: https://github.com/acme/widget/pull/7 (job ${jobId}, runtime_failure)`;
+    expect(deliveries).toEqual([
+      { url: "https://discord.example/hook", body: JSON.stringify({ content: line }) },
+      { url: "https://slack.example/hook", body: JSON.stringify({ text: line }) },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("a failed review enqueues nothing when no notification target is configured", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    await failOneReview(new Repositories(database));
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM outbox").get()).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+  expect(notificationTargetsConfigured({})).toBeFalse();
+  expect(notificationTargetsConfigured({ PARANG_DISCORD_WEBHOOK_URL: "" })).toBeFalse();
+  expect(notificationTargetsConfigured({ PARANG_SLACK_WEBHOOK_URL: "https://hooks.slack.com/x" })).toBeTrue();
+  expect(notificationTargetsConfigured({ PARANG_TELEGRAM_BOT_TOKEN: "t" })).toBeFalse();
+  expect(notificationTargetsConfigured({ PARANG_TELEGRAM_BOT_TOKEN: "t", PARANG_TELEGRAM_CHAT_ID: "c" })).toBeTrue();
 });

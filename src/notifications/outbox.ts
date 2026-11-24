@@ -1,3 +1,12 @@
+/** Whether any review notification target (Discord, Slack or Telegram) is configured in this environment. */
+export function notificationTargetsConfigured(environment: Readonly<Record<string, string | undefined>>): boolean {
+  return Boolean(
+    environment.PARANG_DISCORD_WEBHOOK_URL ||
+      environment.PARANG_SLACK_WEBHOOK_URL ||
+      (environment.PARANG_TELEGRAM_BOT_TOKEN && environment.PARANG_TELEGRAM_CHAT_ID),
+  );
+}
+
 export interface NotificationMessage {
   readonly id: string;
   readonly topic: string;
@@ -129,7 +138,10 @@ export class SlackTransport implements NotificationTransport {
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
   accepts(message: NotificationMessage): boolean {
-    return message.topic !== "chat.command.result" && targetProvider(message) === "slack";
+    return (
+      message.topic !== "chat.command.result" &&
+      (targetProvider(message) === undefined || targetProvider(message) === "slack")
+    );
   }
   async send(message: NotificationMessage, options: NotificationSendOptions = {}): Promise<void> {
     const response = await this.fetchImpl(this.webhookUrl, {
@@ -375,5 +387,8 @@ function replyTarget(message: NotificationMessage):
 }
 
 function renderMessage(message: NotificationMessage): string {
+  const payload = message.payload as Readonly<Record<string, unknown>> | null;
+  if (message.topic === "review.failed" && typeof payload?.pullRequestUrl === "string")
+    return `Review failed: ${payload.pullRequestUrl} (job ${String(payload.jobId)}, ${String(payload.code)})`;
   return `[${message.topic}] ${JSON.stringify(message.payload)}`;
 }

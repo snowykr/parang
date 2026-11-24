@@ -2,6 +2,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadConfigFile } from "../config/load.js";
 import { startWebhookServer } from "../http/server.js";
+import { notificationTargetsConfigured } from "../notifications/outbox.js";
 import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
@@ -102,7 +103,10 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     database = new ParangDatabase(databasePath);
     const prometheus = new PrometheusMetrics();
     const metrics = new ControlPlaneMetrics(prometheus);
-    const repositories = new Repositories(database);
+    // The daemon delivers what the worker enqueues; both read the same environment file.
+    const repositories = new Repositories(database, {
+      notifyReviewFailures: notificationTargetsConfigured(process.env),
+    });
     const workspaceMetadata = await lstatOrAbsent(workspaceRoot);
     const workspaceRootIsSafe =
       workspaceMetadata !== undefined && !workspaceMetadata.isSymbolicLink() && workspaceMetadata.isDirectory();

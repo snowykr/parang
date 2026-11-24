@@ -23,8 +23,16 @@ export class RepositoryIdentityConflictError extends Error {
     this.name = "RepositoryIdentityConflictError";
   }
 }
+export interface RepositoryOptions {
+  /** Enqueue a `review.failed` notification when a review fails; on only where a notification target is configured. */
+  readonly notifyReviewFailures?: boolean;
+}
+
 export class RepositoryLifecycle {
-  constructor(protected readonly database: ParangDatabase) {}
+  constructor(
+    protected readonly database: ParangDatabase,
+    protected readonly options: RepositoryOptions = {},
+  ) {}
 
   /**
    * Revokes one live review job and every controller object linked to its

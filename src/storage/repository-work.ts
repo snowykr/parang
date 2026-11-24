@@ -5899,6 +5899,17 @@ export class RepositoryWork extends RepositoryLifecycle {
           completion?.phase ?? null,
           run.id,
         );
+      // Once per failure: the transition above succeeds only for the live claim.
+      if (state === "FAILED" && this.options.notifyReviewFailures === true)
+        this.database.sqlite
+          .query(
+            `INSERT INTO outbox (id, topic, payload_json, state, available_at, created_at)
+             SELECT ?, 'review.failed', json_object('jobId', jobs.id, 'code', ?,
+               'pullRequestUrl', 'https://' || COALESCE(repositories.github_host, 'github.com') || '/' || repositories.owner || '/' || repositories.name || '/pull/' || jobs.pull_request_number),
+               'PENDING', ?, ?
+             FROM review_jobs AS jobs JOIN repositories ON repositories.id = jobs.repository_id WHERE jobs.id = ?`,
+          )
+          .run(randomUUID(), code, timestamp, timestamp, jobId);
       if (completion) {
         const detail = detailJson ?? canonicalizeJson(boundedOutcomeDetail(completion.detail));
         this.database.sqlite
