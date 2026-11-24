@@ -1,6 +1,6 @@
 import type { RepositoryCliApi } from "../cli/repository-api.js";
 import type { RepositoryConfig } from "../config/types.js";
-import type { DashboardControl, DashboardStatus } from "../http/dashboard.js";
+import { type DashboardControl, type DashboardStatus, retryRefusalMessage } from "../http/dashboard.js";
 import {
   GitHubPullRequestNotAccessibleError,
   GitHubReviewTargetError,
@@ -8,7 +8,7 @@ import {
   parseGitHubRepositorySlug,
 } from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
-import type { JobState, RetryReviewOutcome } from "../storage/repository-types.js";
+import { type JobState, UnresolvedPostSettleError } from "../storage/repository-types.js";
 import {
   ControlError,
   type ControlOperation,
@@ -97,22 +97,6 @@ function isPolicyPatch(value: unknown): value is RepositoryPolicyPatch {
   )
     return false;
   return true;
-}
-
-/** Why a review retry queued nothing, in the operator's terms. */
-function retryRefusal(jobId: string, outcome: Exclude<RetryReviewOutcome, "requeued" | "not_found">): string {
-  switch (outcome) {
-    case "terminal":
-      return `Review job ${jobId} is queued or running; there is nothing to retry (terminal)`;
-    case "blocked_publication_committed":
-      return `The review of job ${jobId} is already published for its head and request (blocked_publication_committed)`;
-    case "blocked_publication_unresolved":
-      return `A review POST for the head job ${jobId} would review is unresolved; retry after it is reconciled, or check the pull request on GitHub and, if no Parang review was posted for this head, run review retry ${jobId} --unresolved-post (if one was posted, that posts a second one) (blocked_publication_unresolved)`;
-    case "blocked_closed":
-      return `The pull request of review job ${jobId} is closed or merged (blocked_closed)`;
-    default:
-      return `The pull request of review job ${jobId} did not admit a new review; refresh review show (${outcome})`;
-  }
 }
 
 async function repositories(lifecycle: RepositoryCliApi): Promise<readonly RepositoryConfig[]> {
@@ -367,11 +351,23 @@ async function executeOperation(
         (input.unresolvedPost !== undefined && input.unresolvedPost !== true)
       )
         usage("jobId is required");
-      if (reviews.get(input.jobId) === undefined) notFound(`Review job ${input.jobId} was not found`);
+      const job = reviews.get(input.jobId);
+      if (job === undefined) notFound(`Review job ${input.jobId} was not found`);
       if (controls.retry === undefined) unavailable("Review retry is unavailable");
-      const outcome = await controls.retry(input.jobId, input.unresolvedPost === true);
+      // The CLI confirms the unresolved review POST of the head of the pull
+      // request's newest attempt, the one the retry checks; the given job may
+      // be an older attempt (an id from a "Review failed" message, say).
+      const newest =
+        reviews.list({ repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, limit: 1 })[0] ?? job;
+      let outcome: Awaited<ReturnType<typeof controls.retry>>;
+      try {
+        outcome = await controls.retry(input.jobId, input.unresolvedPost === true ? newest.headSha : undefined);
+      } catch (error) {
+        if (error instanceof UnresolvedPostSettleError) throw new ControlError("FAILED", error.message);
+        throw error;
+      }
       if (outcome === "not_found") notFound(`Review job ${input.jobId} was not found`);
-      if (outcome !== "requeued") throw new ControlError("CONFLICT", retryRefusal(input.jobId, outcome));
+      if (outcome !== "requeued") throw new ControlError("CONFLICT", retryRefusalMessage(input.jobId, outcome));
       return { outcome };
     }
     case "repo.list": {

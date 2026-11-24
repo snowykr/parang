@@ -12,7 +12,7 @@ import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import { object, parseJson, string } from "../github-user/gh-gateway-json.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
-import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
+import { ReviewIngressDispatcher, ReviewIngressQueueRefused } from "../ingress/dispatch.js";
 import { manualGitHubReviewIntent, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../runtime/production.js";
@@ -74,8 +74,8 @@ export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
     readonly owner: string;
     readonly name: string;
   }): Promise<void>;
-  /** `unresolvedPost`: the operator confirms an unresolved review POST of the head was not posted. */
-  retryReview?(jobId: string, unresolvedPost?: boolean): Promise<RetryReviewOutcome>;
+  /** `unresolvedPostHead`: the operator confirms the unresolved review POST of that head was not posted. */
+  retryReview?(jobId: string, unresolvedPostHead?: string): Promise<RetryReviewOutcome>;
   ensureWebhookEvents?(repository: RepositoryConfig): Promise<void>;
   setUseWebhook?(
     repositoryId: string,
@@ -184,13 +184,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   });
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
     if (options.webhookUrl.length === 0 || options.webhookSecret.length === 0) {
-      throw new ConfigError("PARANG_GITHUB_WEBHOOK_URL and PARANG_GITHUB_WEBHOOK_SECRET must be set for repo add");
+      throw new ConfigError("PARANG_GITHUB_WEBHOOK_URL and PARANG_GITHUB_WEBHOOK_SECRET must be set to use a webhook");
     }
     return { url: options.webhookUrl, secret: options.webhookSecret };
   };
   const requestReview = async (
     pullRequestUrl: string,
-    retry?: { readonly jobId: string; readonly stopToken?: string; readonly unresolvedPost?: boolean },
+    retry?: { readonly jobId: string; readonly stopToken?: string; readonly unresolvedPostHead?: string },
   ): Promise<{ review: string; retryOutcome?: RetryReviewOutcome; closed?: true }> => {
     let resolvedCiFingerprint: string | undefined;
     let retryOutcome: RetryReviewOutcome | undefined;
@@ -347,16 +347,18 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             retry.stopToken,
             request.headSha,
             enqueue,
-            retry.unresolvedPost === true,
+            retry.unresolvedPostHead,
           );
           queued = retryOutcome === "requeued";
         }
+        // Only an admitted request is recorded and counted; a refusal rolls back its receipt.
+        if (!queued) throw new ReviewIngressQueueRefused();
         return { outcome: "accepted" };
       },
     });
     const review = await dispatcher.dispatch(intent);
     return {
-      review: review === "accepted" && !queued ? "stale" : review,
+      review,
       ...(retryOutcome === undefined ? {} : { retryOutcome }),
       ...(closed ? { closed } : {}),
     };
@@ -366,12 +368,16 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
    * admission a manual request gets: the current head is observed on GitHub
    * and queued as a new manual-authority attempt. Whether a review POST is
    * unresolved is decided for that head, inside the admission; with
-   * `unresolvedPost` the operator confirms it was not posted.
+   * `unresolvedPostHead` the operator confirms the POST of that head was not
+   * posted, and the retry is refused if GitHub's head is another one.
    */
-  const retryReview = async (jobId: string, unresolvedPost = false): Promise<RetryReviewOutcome> => {
+  const retryReview = async (jobId: string, unresolvedPostHead?: string): Promise<RetryReviewOutcome> => {
     const review = options.repositories.operatorRetryDisposition(jobId, undefined, null);
     if (review.outcome !== "retryable") return review.outcome;
-    const result = await requestReview(review.pullRequestUrl, { ...review, unresolvedPost });
+    const result = await requestReview(review.pullRequestUrl, {
+      ...review,
+      ...(unresolvedPostHead === undefined ? {} : { unresolvedPostHead }),
+    });
     return result.retryOutcome ?? (result.closed ? "blocked_closed" : "blocked_stale");
   };
   const webhookOperations = new Map<string, Promise<unknown>>();
@@ -391,9 +397,9 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     try {
       if (attemptedIntent) {
         if (!current.enabled) return "updated";
+        const webhook = mutationWebhook();
         if (createPullRequestWebhook === undefined)
           throw new ConfigError("GitHub gateway does not support webhook provisioning");
-        const webhook = mutationWebhook();
         const reconciled = await createPullRequestWebhook(policy(current), webhook.url, webhook.secret);
         options.repositories.completeWebhookLifecycle(repositoryId, true, { id: reconciled.id, url: webhook.url });
         return "updated";
@@ -436,6 +442,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     repositoryId: string,
     useWebhook: boolean,
   ): Promise<"updated" | "not_found" | "pending"> => {
+    if (useWebhook && repositoryById(repositoryId)?.enabled === false) throw automaticReviewsOffWebhook();
     const intent = options.repositories.setUseWebhookIntent(repositoryId, useWebhook);
     if (intent === "not_found") return intent;
     return enqueueWebhookOperation(repositoryId, () => performSetUseWebhook(repositoryId));
@@ -586,8 +593,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             error instanceof Error ? error.message : "Repository policy patch is invalid",
           );
         }
-        if (patch.useWebhook === true && !parsed.enabled)
-          throw new ControlError("USAGE", "a repository with automatic reviews off cannot have webhooks enabled");
+        if (patch.useWebhook === true && !parsed.enabled) throw automaticReviewsOffWebhook();
         return {
           input: { ...current, ...parsed },
           nextReviewConfigId: policyReviewConfigId(parsed, githubHost),
@@ -668,15 +674,15 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         .map(policy);
     },
     status(id?: string): unknown {
-      return {
-        repositories: options.repositories.repositoryStatus(id),
-        controller: options.repositories.reviewControllerStatus(id),
-      };
+      return { repositories: options.repositories.repositoryStatus(id) };
     },
     requestReview,
     retryReview,
   };
 }
+
+const automaticReviewsOffWebhook = (): ControlError =>
+  new ControlError("USAGE", "a repository with automatic reviews off cannot have webhooks enabled");
 
 export function createProductionRepositoryCliApiFromEnvironment(
   config: ParangConfig,

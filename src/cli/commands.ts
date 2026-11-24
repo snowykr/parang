@@ -1,3 +1,4 @@
+import { GjcPresetError } from "../config/gjc-preset.js";
 import { ConfigError, loadConfigFile } from "../config/load.js";
 import {
   ControlError,
@@ -7,6 +8,8 @@ import {
 } from "../control/protocol.js";
 import { isGitHubPublicationLogin } from "../github-user/types.js";
 import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
+import { redactLogFields, StructuredLogger } from "../observability/logger.js";
+import { validateConfiguredGjcPreset } from "../runtime/gjc-profiles.js";
 import { runDaemon } from "./daemon/run.js";
 import type { RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
@@ -20,10 +23,14 @@ export interface CliDependencies {
   readonly control?: ControlService;
   readonly createControl?: (endpoint?: string) => ControlService;
   readonly repositories?: RepositoryHostBindingCliApi;
-  readonly loadConfig?: (path: string) => Promise<{ readonly warnings?: readonly string[] }>;
+  readonly loadConfig?: (
+    path: string,
+  ) => Promise<{ readonly warnings?: readonly string[]; readonly gjc?: { readonly preset: string } }>;
   readonly startDaemon?: (configPath: string) => Promise<void>;
   readonly startReviewWorker?: (configPath: string) => Promise<void>;
   readonly io?: CliIo;
+  /** Where `daemon` and `review-worker` record why they stopped; the journal under systemd. */
+  readonly logger?: StructuredLogger;
 }
 
 interface ParsedArguments {
@@ -536,13 +543,24 @@ const localCommands: readonly LocalCommand[] = [
     path: ["config", "validate"],
     usage: "config validate <path>",
     summary: "Validate a configuration file without contacting the control service.",
-    details: [],
+    details: [
+      "With PARANG_GJC_AGENT_DIR set, gjc.preset is also checked against the model profiles of that GJC directory.",
+    ],
     positionals: [positional("path", "Configuration file path", pathValue)],
     options: noOptions,
     writesOutput: true,
     run: async ({ positionals }, dependencies) => {
       const config = await (dependencies.loadConfig ?? loadConfigFile)(positionals[0] as string);
-      return { valid: true, warnings: config.warnings ?? [] };
+      // The preset is checked where the review worker finds its model profiles.
+      const agentDir = process.env.PARANG_GJC_AGENT_DIR;
+      if (agentDir) await validateConfiguredGjcPreset(config.gjc?.preset, agentDir);
+      return {
+        valid: true,
+        warnings: [
+          ...(config.warnings ?? []),
+          ...(agentDir ? [] : ["gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set"]),
+        ],
+      };
     },
   },
 ];
@@ -583,7 +601,10 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
         result = await command.run(parsed, dependencies);
       } catch (error) {
         if (error instanceof CliUsageError) throw error;
-        const message = localErrorMessage(error, command.path);
+        const message =
+          command.path[0] === "daemon" || command.path[0] === "review-worker"
+            ? serviceFailureMessage(error, command.path[0], dependencies.logger ?? new StructuredLogger())
+            : localErrorMessage(error, command.path);
         if (error instanceof ControlError)
           return writeFailure(io, error.code, message, exitCodes[error.code], jsonOutput, error.diagnosticId);
         if (error instanceof ConfigError) return writeFailure(io, "USAGE", message, 2, jsonOutput);
@@ -662,6 +683,21 @@ const safeTomlReasons = new Set([
   "must be a quoted string, boolean, or string array",
 ]);
 
+/**
+ * Why a service process stopped. The error's own message is logged and printed:
+ * it names the setting, file or account at fault, never a credential value, and
+ * known token formats are redacted. A chained cause and the stack stay out.
+ */
+function serviceFailureMessage(error: unknown, service: "daemon" | "review-worker", logger: StructuredLogger): string {
+  const { message } = redactLogFields({ message: error instanceof Error ? error.message : String(error) }) as {
+    readonly message: string;
+  };
+  logger.error(`${service} failed`, { error: message });
+  if (error instanceof Error && "code" in error && error.code === "EADDRINUSE")
+    return "Listener address is already in use; check for another process using the configured address";
+  return message;
+}
+
 function localErrorMessage(error: unknown, path: readonly string[]): string {
   if (error instanceof ConfigError) {
     if (safeConfigMessages.has(error.message)) return error.message;
@@ -689,16 +725,8 @@ function localErrorMessage(error: unknown, path: readonly string[]): string {
       return "Publisher host does not match the configured GitHub host";
     return "Local configuration is invalid; check the configuration file and settings";
   }
+  if (error instanceof GjcPresetError) return error.message;
   if (error instanceof Error) {
-    if (
-      path[0] === "daemon" &&
-      error.message.startsWith("Repository ") &&
-      error.message.includes(" is durably bound to GitHub host ") &&
-      error.message.includes("; configured host is ")
-    )
-      return "A repository is bound to a different GitHub host; configure the matching host or investigate the binding";
-    if ((path[0] === "daemon" || path[0] === "review-worker") && "code" in error && error.code === "EADDRINUSE")
-      return "Listener address is already in use; check for another process using the configured address";
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
     if (known !== undefined) return known;
   }

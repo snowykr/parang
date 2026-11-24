@@ -24,8 +24,16 @@ export class RepositoryIdentityConflictError extends Error {
     this.name = "RepositoryIdentityConflictError";
   }
 }
+export interface RepositoryOptions {
+  /** Enqueue a `review.failed` notification when a review fails; on only where a notification target is configured. */
+  readonly notifyReviewFailures?: boolean;
+}
+
 export class RepositoryLifecycle {
-  constructor(protected readonly database: ParangDatabase) {}
+  constructor(
+    protected readonly database: ParangDatabase,
+    protected readonly options: RepositoryOptions = {},
+  ) {}
 
   /**
    * Revokes one live review job and every controller object linked to its
@@ -662,6 +670,8 @@ export class RepositoryLifecycle {
     readonly queuedReviews: number;
     readonly useWebhook: boolean;
     readonly webhookState: string;
+    /** Why the webhook could not be set up or removed, until it next converges. */
+    readonly webhookLastError?: string;
     /** The GitHub reads whose last attempt failed while automatic reviews are on. */
     readonly discoveryErrors: readonly {
       readonly component: DiscoveryHealthComponent;
@@ -693,10 +703,11 @@ export class RepositoryLifecycle {
           queued_reviews: number;
           use_webhook: number;
           webhook_state: string;
+          webhook_last_error: string | null;
         },
         [string | null, string | null]
       >(`SELECT repositories.id, repositories.enabled,
-      repositories.use_webhook, repositories.webhook_state,
+      repositories.use_webhook, repositories.webhook_state, repositories.webhook_last_error,
       (SELECT COUNT(*) FROM ci_snapshots AS pending WHERE pending.repository_id = repositories.id AND pending.running = 1 AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid)) AS pending_ci,
       (SELECT COUNT(*) FROM review_jobs WHERE repository_id = repositories.id AND state IN ('QUEUED', 'RUNNING')) AS queued_reviews
       FROM repositories WHERE repositories.listed = 1 AND (? IS NULL OR repositories.id = ?) ORDER BY repositories.id`)
@@ -708,6 +719,7 @@ export class RepositoryLifecycle {
       queuedReviews: row.queued_reviews,
       useWebhook: row.use_webhook === 1,
       webhookState: row.webhook_state,
+      ...(row.webhook_last_error === null ? {} : { webhookLastError: row.webhook_last_error }),
       discoveryErrors:
         row.enabled === 1
           ? errors

@@ -15,6 +15,7 @@ import {
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationMarkerV2,
+  UnresolvedPostSettleError,
 } from "../src/storage/repository-types.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
@@ -356,6 +357,17 @@ test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", 
   expect((await dashboard(request({ jobId: "job" }))).status).toBe(404);
   outcome = "blocked_stale";
   expect((await dashboard(request({ jobId: "job" }))).status).toBe(409);
+  // A failure to record the confirmed unresolved POST as absent is reported with its own cause.
+  const settleFails = handler({
+    retry: async () => {
+      throw new UnresolvedPostSettleError(new Error("database disk image is malformed"));
+    },
+  });
+  const settled = await settleFails(request({ jobId: "job", unresolvedPost: true, headSha: "a".repeat(40) }));
+  expect(settled.status).toBe(500);
+  expect(await settled.json()).toEqual({
+    error: "The unresolved review POST could not be recorded as not posted: database disk image is malformed",
+  });
   expect(
     (
       await dashboard(
@@ -3128,7 +3140,8 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(13);
+  // The webhook toggle refreshes through refreshRepositories(), which ends with refresh(true).
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(12);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");

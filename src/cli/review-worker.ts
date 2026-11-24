@@ -2,9 +2,11 @@ import { lstat, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadConfigFile } from "../config/load.js";
 import { startWebhookServer } from "../http/server.js";
+import { notificationTargetsConfigured } from "../notifications/outbox.js";
 import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
+import { validateConfiguredGjcPreset } from "../runtime/gjc-profiles.js";
 import { sweepStaleReviewProviderViews } from "../runtime/gjc-review-provider-view.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
 import { disableProcessDumpable } from "../runtime/process-hardening.js";
@@ -84,21 +86,28 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       DEFAULT_REVIEW_DEADLINE_MINUTES,
       MAX_REVIEW_DEADLINE_MINUTES,
     );
+    // Refuse a preset the review session could not activate before taking any work.
+    if (runtime === undefined)
+      await validateConfiguredGjcPreset(config.gjc?.preset, requiredEnvironment("PARANG_GJC_AGENT_DIR"));
     if (shutdown.signal.aborted) return;
-    // A crashed review can leave its private provider view behind. This worker is
-    // the only owner of those directories, so each start removes abandoned ones.
-    // An unreadable or live view is left alone; the sweep never fails startup.
+    releaseLock = await acquireNativeFileLock(databasePath, 0);
+    if (shutdown.signal.aborted) return;
+    // A crashed review can leave its private provider view behind. Only the
+    // worker holding the lock owns those directories, so it removes abandoned
+    // ones; a second worker the lock refuses never reaches this. An unreadable
+    // or live view is left alone; the sweep never fails startup.
     try {
       await sweepStaleReviewProviderViews(process.env.PARANG_GJC_AGENT_DIR);
     } catch {
       // Best-effort host cleanup only.
     }
-    releaseLock = await acquireNativeFileLock(databasePath, 0);
-    if (shutdown.signal.aborted) return;
     database = new ParangDatabase(databasePath);
     const prometheus = new PrometheusMetrics();
     const metrics = new ControlPlaneMetrics(prometheus);
-    const repositories = new Repositories(database);
+    // The daemon delivers what the worker enqueues; both read the same environment file.
+    const repositories = new Repositories(database, {
+      notifyReviewFailures: notificationTargetsConfigured(process.env),
+    });
     const workspaceMetadata = await lstatOrAbsent(workspaceRoot);
     const workspaceRootIsSafe =
       workspaceMetadata !== undefined && !workspaceMetadata.isSymbolicLink() && workspaceMetadata.isDirectory();

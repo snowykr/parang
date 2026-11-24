@@ -23,8 +23,20 @@ ignores them; `parang repo list --json` shows what the database holds.
 Notification targets come from `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`,
 `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with
 `PARANG_TELEGRAM_CHAT_ID`); a `[notifications]` table in the file is ignored with
-a warning. Omit `[gjc]` for the built-in default preset. An explicit `gjc.preset`
-must name a valid profile in the service-owned GJC state directory.
+a warning. When a review ends FAILED (a failed run, a deferral that reaches its
+bound of three, exhausted publication retries, lease recovery after a worker
+crash (`runtime_recovery`), or a review POST proven absent), one `review.failed`
+message, `Review failed: <PR URL> (job <id>, <code>)`, is enqueued, only if one of
+these targets is set in the environment of the process that failed it; the daemon
+delivers it to each configured target independently and logs each failed
+delivery with its cause. Omit `[gjc]` for the
+service default preset (`review-luna`), which must then be a profile of the GJC
+directory as well. An explicit `gjc.preset`
+must name a valid profile in the service-owned GJC state directory. The review
+worker checks the preset of its startup configuration against the model profiles
+of `PARANG_GJC_AGENT_DIR` and refuses to start, naming the profiles it found, when
+the preset is not one of them. `parang config validate <path>` runs the same check
+when `PARANG_GJC_AGENT_DIR` is set and otherwise reports it as skipped.
 
 The review worker rereads its original configuration file at the start of each review
 execution and captures `gjc.preset` for that run. Changing it requires no restart:
@@ -646,8 +658,9 @@ number remain current and the job is still unclaimed. A claim or retry invalidat
 the old target, including a retry that returns the same job to the queue. Refresh
 and confirm the current card after a conflict; neither endpoint accepts an
 unfenced job-only cancellation. Both require the existing authentication and
-same-origin checks. The legacy session-cancel HTTP route is removed; intentional
-chat/lifecycle cancellation remains internal. CLI cancellation now uses the same
+same-origin checks. The legacy session-cancel HTTP route is removed. Chat
+`cancel <job-id>` stops a queued or running review job as Stop does (recorded as
+`cancelled_by_chat`), and chat `status [job-id]` lists the queued and running jobs. CLI cancellation now uses the same
 attempt/queue-fenced daemon controls through authenticated `POST /control/v1`.
 
 The machine endpoint is enabled only when `PARANG_CONTROL_TOKEN` is set; an
@@ -783,12 +796,16 @@ still waiting out a deferral. The button and `parang review retry
 <job-id>` do the same thing: observe the pull request on GitHub and queue a
 fresh manual-authority attempt at its current head, which the worker claims at
 once. Required CI is recorded but not waited for, because the attempt is the
-operator's own request. A retry is refused, queuing nothing, when the review is
-queued or running (`terminal`), when it was already published for that head and
+operator's own request. A retry is refused, queuing nothing, when a review of the
+pull request is queued or running (`terminal`), when it was already published for that head and
 request (`blocked_publication_committed`), while a review POST for the head it
 would review is unresolved (`blocked_publication_unresolved`), or when the pull
 request is closed or merged (`blocked_closed`); the dashboard answers 409 with
-that code and the CLI exits 4 (`CONFLICT`) with the reason. While a pull request
+the reason as `error` and the code as `code`, and the CLI exits 4 (`CONFLICT`)
+with the same reason. A Retry that cannot read the pull request on GitHub is
+answered like **Queue review**: 429 on a rate limit, 400 when the pull request
+is missing or not accessible, 503 when local storage is busy, and otherwise 502
+with a diagnostic id that the daemon log records. While a pull request
 is closed, its failed or cancelled manual review has no card; after reopening,
 run it again with `parang review retry <job-id>` or a new review request. The same 409 /
 `CONFLICT` with `blocked_stale` means the pull request's current state did not
@@ -808,8 +825,14 @@ GitHub first, and if no Parang review was posted for that head, retry with the
 confirmation. The card of such a review shows Retry behind a confirmation
 dialog ("Check the pull request on GitHub first. If no Parang review was posted
 for this head, retry; if one was posted, this posts a second one."), which sends
-`POST /dashboard/api/retry` with `{jobId, unresolvedPost: true}`; the CLI form
-is `parang review retry <job-id> --unresolved-post`. Without the confirmation
+`POST /dashboard/api/retry` with `{jobId, unresolvedPost: true, headSha}` (the
+card's head); the CLI form is `parang review retry <job-id> --unresolved-post`,
+which confirms the head of the pull request's newest attempt (also when given an
+older job id of the pull request). If GitHub's head is no longer the confirmed
+one, nothing is settled or queued (`blocked_head_changed`); a plain Retry (or
+Queue review) reviews the new head. The settled run is not notified as failed,
+since the retry is queued with it. Only review-channel POSTs are settled, and a failure to record the
+settlement is reported with its cause. Without the confirmation
 the refusal stays (`blocked_publication_unresolved`, and the CLI message names
 the flag). On confirmation, in the same transaction as the retry, every
 unresolved POST of that head is marked `ABSENT`, its intent and owner run end as
@@ -819,7 +842,7 @@ queued as usual. If a review had in fact been posted, the retry posts a second
 one.
 
 A manual review request (dashboard **Queue review**, `parang review request`,
-or chat) is an explicit operator action and always starts a new review, even of
+or chat `review <PR URL>`) is an explicit operator action and always starts a new review, even of
 a head whose review was already published and whether or not its base or
 description changed, unless a review of the pull request's current head and base
 is already queued or running. Then it queues nothing and answers with that review: dashboard 200

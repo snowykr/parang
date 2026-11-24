@@ -2119,6 +2119,49 @@ test("sealed native payload reader rejects corrupted body bytes independently of
   }
 });
 
+test("pre-intent deferrals after an earlier run deferred the intent are bounded and wait at least a minute", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input, owner } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+    if (!reservation) throw new Error("expected native reservation");
+    const past = "2000-01-01T00:00:00.000Z";
+    // A post-intent transient: this run deferred the intent, so the intent's own retry budget applies.
+    expect(
+      repositories.deferPublicationReservationV2(action.intentId, action.actionId, reservation.claimToken, past, "x"),
+    ).toBeTrue();
+    const transient = {
+      kind: "retryable_lane_runtime_failure",
+      code: "publication_prepost_transient",
+      detail: { phase: "publication" },
+      retry: "defer",
+      phase: "publication",
+    } as const;
+    expect(repositories.deferReviewJob(owner.jobId, owner.jobClaimToken, transient, past)).toBeTrue();
+    // Later runs fail before the intent (a login pin mismatch): bounded at three, each at least a minute apart.
+    const preIntent = { ...transient, code: "github_login_mismatch" } as const;
+    const job = () =>
+      database.sqlite
+        .query<{ state: string; completion_code: string | null; retry_not_before: string | null }, [string]>(
+          "SELECT state, completion_code, retry_not_before FROM review_jobs WHERE id = ?",
+        )
+        .get(owner.jobId)!;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      database.sqlite.query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?").run(past, owner.jobId);
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken) throw new Error(`expected claim ${attempt}`);
+      const before = Date.now();
+      expect(repositories.deferReviewJob(claimed.id, claimed.claimToken, preIntent)).toBe(attempt < 3);
+      if (attempt < 3) expect(Date.parse(job().retry_not_before!)).toBeGreaterThanOrEqual(before + 59_000);
+    }
+    expect(job()).toMatchObject({ state: "FAILED", completion_code: "github_login_mismatch" });
+  } finally {
+    database.close();
+  }
+});
+
 for (const state of ["PENDING", "DEFERRED", "RELEASED"] as const) {
   test(`native ${state} publication transfers only to the real successor claim before fencing`, () => {
     const database = new ParangDatabase(":memory:");

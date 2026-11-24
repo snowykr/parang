@@ -1,7 +1,7 @@
 import { ConfigError, configuredGitHubHost, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { createControlService } from "../../control/service.js";
-import { GhApiError, isGhNotFound } from "../../github-user/gh-gateway-repository.js";
+import { isGhPullRequestNotFound } from "../../github-user/gh-gateway-repository.js";
 import { classifyGhError, type RateLimitGate, rateLimitDeadline } from "../../github-user/rate-limit.js";
 import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
 import { createControlHandler, validateControlToken } from "../../http/control.js";
@@ -9,10 +9,12 @@ import { createDashboardHandler, type DashboardControl, type DashboardStatus } f
 import { startWebhookServer } from "../../http/server.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
 import {
+  type ChatIngressDispatcherOptions,
   dispatchVerifiedChatEvent,
   manualReviewOutcomeMessage,
   ReviewIngressDispatcher,
   ReviewIngressQueueRefused,
+  type ReviewIngressResult,
 } from "../../ingress/dispatch.js";
 import {
   dispatchGitHubWebhookReview,
@@ -29,6 +31,7 @@ import {
   DiscordInteractionReplyTransport,
   DiscordTransport,
   type NotificationTransport,
+  notificationTargetsConfigured,
   OutboxDispatcher,
   SlackReplyTransport,
   SlackTransport,
@@ -88,7 +91,10 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
   const shutdown = registerProcessShutdown();
   let databaseClosed = false;
   try {
-    const repositories = new Repositories(database);
+    // Publication reconciliation here can fail a review too; the worker enqueues the rest.
+    const repositories = new Repositories(database, {
+      notifyReviewFailures: notificationTargetsConfigured(process.env),
+    });
     reconcileRepositoryPolicies(config, repositories);
     const createdRuntime =
       runtime ??
@@ -115,13 +121,13 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         );
       }, pollIntervalMs);
       const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
-      const dispatcher = createOutboxDispatcher(repositories, config);
+      const dispatcher = createOutboxDispatcher(repositories, config, (error) => diagnose("outbox", error));
       if (dispatcher !== undefined) stopWorkers = startOutboxWorker(dispatcher, diagnose);
       const reviewPolicyDigest = gjcReviewPolicyDigest();
       const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
       const reviewPaths = startDaemonReviewPaths(repositories, daemonRuntime, ingress, reviewPolicyDigest);
       stopLifecycle = reviewPaths.stop;
-      const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
+      const adapters = createChatAdapters(config, repositories, repositoryLifecycle, ingress, daemonRuntime);
       const dashboardUser = process.env.PARANG_DASHBOARD_USER;
       const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
       const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
@@ -250,31 +256,21 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     const jobs = status().jobs;
     return jobs.some((job) => job.id === jobId) ? "conflict" : "not_found";
   };
-  const cancel = async (jobId: string, attempt: number): Promise<"cancelled" | "not_found" | "terminal"> => {
-    const result = repositories.cancelDashboardExecution(jobId, "cancelled_by_dashboard", attempt);
-    if (result.outcome === "cancelled") {
-      try {
-        runtime.abortReviewJob?.(jobId, "cancelled_by_dashboard");
-      } catch (error) {
-        runtime.diagnose?.({ component: "review-worker", error });
-      }
-      if (result.sessionId !== undefined) {
-        try {
-          runtime.abortReviewSession?.(result.sessionId, "cancelled_by_dashboard");
-        } catch (error) {
-          runtime.diagnose?.({ component: "review-worker", error });
-        }
-      }
-    }
-    return result.outcome;
-  };
+  const cancel = async (jobId: string, attempt: number): Promise<"cancelled" | "not_found" | "terminal"> =>
+    stopReview(
+      runtime,
+      jobId,
+      "cancelled_by_dashboard",
+      repositories.cancelDashboardExecution(jobId, "cancelled_by_dashboard", attempt),
+    );
   return {
     status,
     setPriority,
     cancel,
     cancelQueued: async (jobId, queuedAt, afterAttempt) =>
       repositories.cancelDashboardQueuedJob(jobId, "cancelled_by_dashboard", queuedAt, afterAttempt).outcome,
-    retry: async (jobId, unresolvedPost) => repositoryLifecycle.retryReview?.(jobId, unresolvedPost) ?? "terminal",
+    retry: async (jobId, unresolvedPostHead) =>
+      repositoryLifecycle.retryReview?.(jobId, unresolvedPostHead) ?? "terminal",
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>
@@ -286,36 +282,16 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
       return repositories.dashboardStatus().concurrency;
     },
     submitReview: async (pullRequestUrl: string) => {
-      // A manual review needs no listing and no automatic-review toggle: any
-      // accessible pull request on the configured host is reviewed, and an
-      // unknown repository gets an unlisted row once.
-      const target = parseGitHubPullRequestUrl(pullRequestUrl);
-      try {
-        await repositoryLifecycle.ensureManualRepository?.(target);
-        const intent = manualGitHubReviewIntent(pullRequestUrl, "dashboard", durableGitHubTargets(repositories, true));
-        const selected = repositories.getRepository(intent.repositoryId);
-        if (selected?.githubHost === undefined || selected.githubHost !== target.host)
-          throw new GitHubReviewTargetError("Review request does not identify a host-bound repository");
-        const result = await ingress.reviews.dispatchDetailed(intent);
-        return {
-          status: result.outcome,
-          ...(result.jobId === undefined ? {} : { jobId: result.jobId }),
-          ...(result.jobState === undefined ? {} : { jobState: result.jobState }),
-          message: manualReviewOutcomeMessage(result),
-          repositoryId: intent.repositoryId,
-          repositoryHost: selected.githubHost,
-          pullRequestNumber: intent.pullRequestNumber,
-        };
-      } catch (error) {
-        // `gh pr view` reports a missing pull request or repository as a GraphQL
-        // resolution error rather than a 404.
-        if (
-          isGhNotFound(error) ||
-          (error instanceof GhApiError && /Could not resolve to a (PullRequest|Repository)\b/.test(error.stderr))
-        )
-          throw new GitHubPullRequestNotAccessibleError();
-        throw error;
-      }
+      const result = await requestManualReview(repositories, repositoryLifecycle, ingress, pullRequestUrl, "dashboard");
+      return {
+        status: result.outcome,
+        ...(result.jobId === undefined ? {} : { jobId: result.jobId }),
+        ...(result.jobState === undefined ? {} : { jobState: result.jobState }),
+        message: manualReviewOutcomeMessage(result),
+        repositoryId: result.repositoryId,
+        repositoryHost: result.repositoryHost,
+        pullRequestNumber: result.pullRequestNumber,
+      };
     },
     repositories: {
       list: () => repositoryLifecycle.list(),
@@ -338,30 +314,70 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
   };
 }
 
-export function cancelControllerReview(
-  repositories: Repositories,
+/** Stops the runtime work of a review that a dashboard Stop or a chat cancel has just cancelled durably. */
+function stopReview(
   runtime: ControlPlaneRuntime,
-  sessionId: string,
+  jobId: string,
+  reason: "cancelled_by_dashboard" | "cancelled_by_chat",
+  result: ReturnType<Repositories["cancelDashboardJob"]>,
 ): "cancelled" | "not_found" | "terminal" {
-  return cancelSessionDurablyAndAbort(repositories, runtime, sessionId, "cancelled_by_chat");
-}
-
-function cancelSessionDurablyAndAbort(
-  repositories: Repositories,
-  runtime: ControlPlaneRuntime,
-  sessionId: string,
-  reason: string,
-): "cancelled" | "not_found" | "terminal" {
-  const review = repositories.reviewControllerStatus().find((candidate) => candidate.sessionId === sessionId);
-  if (!review) return "not_found";
-  const cancelled = repositories.cancelReviewSession(sessionId, reason);
-  if (!cancelled) return "terminal";
+  if (result.outcome !== "cancelled") return result.outcome;
   try {
-    runtime.abortReviewSession?.(sessionId, reason);
+    runtime.abortReviewJob?.(jobId, reason);
   } catch (error) {
     runtime.diagnose?.({ component: "review-worker", error });
   }
+  if (result.sessionId !== undefined) {
+    try {
+      runtime.abortReviewSession?.(result.sessionId, reason);
+    } catch (error) {
+      runtime.diagnose?.({ component: "review-worker", error });
+    }
+  }
   return "cancelled";
+}
+
+/**
+ * A manual review request of any accessible pull request on the configured
+ * host, as the dashboard's Queue review and chat make it: it needs no listing
+ * and no automatic-review toggle, and an unknown repository gets an unlisted
+ * row once.
+ */
+async function requestManualReview(
+  repositories: Repositories,
+  repositoryLifecycle: RepositoryCliApi,
+  ingress: ReviewIngress,
+  pullRequestUrl: string,
+  actor: string,
+  request?: { readonly source: ReviewRequestIntent["source"]; readonly dedupeKey: string },
+): Promise<
+  ReviewIngressResult & {
+    readonly repositoryId: string;
+    readonly repositoryHost: string;
+    readonly pullRequestNumber: number;
+  }
+> {
+  const target = parseGitHubPullRequestUrl(pullRequestUrl);
+  try {
+    await repositoryLifecycle.ensureManualRepository?.(target);
+    const intent = {
+      ...manualGitHubReviewIntent(pullRequestUrl, actor, durableGitHubTargets(repositories, true)),
+      ...request,
+    };
+    const selected = repositories.getRepository(intent.repositoryId);
+    if (selected?.githubHost === undefined || selected.githubHost !== target.host)
+      throw new GitHubReviewTargetError("Review request does not identify a host-bound repository");
+    const result = await ingress.reviews.dispatchDetailed(intent);
+    return {
+      ...result,
+      repositoryId: intent.repositoryId,
+      repositoryHost: selected.githubHost,
+      pullRequestNumber: intent.pullRequestNumber,
+    };
+  } catch (error) {
+    if (isGhPullRequestNotFound(error)) throw new GitHubPullRequestNotAccessibleError();
+    throw error;
+  }
 }
 
 export function createProductionPassedReviewDispatcher(
@@ -471,10 +487,11 @@ export function createReviewIngress(
       // the ingress dedupe key so concurrent clicks still admit only one job.
       const manualRequestAt = intent.headSha === undefined ? Math.max(Date.now(), lastManualRequestAt + 1) : undefined;
       if (manualRequestAt !== undefined) lastManualRequestAt = manualRequestAt;
-      // Only an operator's manual request may target a repository that is not
-      // listed or has automatic reviews off.
+      // Only an operator's request (dashboard, CLI or chat), which names no
+      // head, may target a repository that is not listed or has automatic
+      // reviews off.
       const repository =
-        intent.source === "manual"
+        intent.headSha === undefined
           ? repositories.getRepository(intent.repositoryId)
           : repositories.getEnabledRepository(intent.repositoryId);
       if (!repository || repository.reviewConfigId !== intent.presetId) return undefined;
@@ -519,7 +536,7 @@ export function createReviewIngress(
         observation.repositoryId !== repository.id ||
         observation.pullRequestNumber !== intent.pullRequestNumber ||
         observation.headSha.toLowerCase() !== headSha.toLowerCase() ||
-        (intent.source !== "manual" &&
+        (intent.headSha !== undefined &&
           requiresPassedCi(repository) &&
           !observation.running &&
           observation.status !== "PASSED") ||
@@ -640,27 +657,70 @@ export function createReviewIngress(
   };
 }
 
+/** Chat review requests are manual requests, answered like the dashboard's; status and cancel act on review jobs. */
+export function chatDispatchOptions(
+  repositories: Repositories,
+  runtime: ControlPlaneRuntime,
+  repositoryLifecycle: RepositoryCliApi,
+  ingress: ReviewIngress,
+): ChatIngressDispatcherOptions {
+  return {
+    review: async (pullRequestUrl, event) =>
+      await requestManualReview(repositories, repositoryLifecycle, ingress, pullRequestUrl, event.actor, {
+        source: event.provider,
+        dedupeKey: `${event.provider}:${event.eventId}`,
+      }),
+    commands: {
+      async status(id) {
+        const live = repositories
+          .dashboardStatus()
+          .jobs.filter(
+            (job) => (job.state === "QUEUED" || job.state === "RUNNING") && (id === undefined || job.id === id),
+          );
+        if (live.length === 0)
+          return id === undefined ? "No reviews are queued or running." : `Review job ${id} is not queued or running.`;
+        const lines = live.map((job) => {
+          const target = parseGitHubPullRequestUrl(job.pullRequestUrl);
+          return `${job.id} ${target.owner}/${target.name}#${target.pullRequestNumber} ${job.headSha.slice(0, 7)} ${job.state}`;
+        });
+        // Whole lines only: the reply is bounded.
+        const shown: string[] = [];
+        for (const line of lines) {
+          if ([...shown, line].join("\n").length > 900) break;
+          shown.push(line);
+        }
+        return shown.length === lines.length
+          ? shown.join("\n")
+          : `${shown.join("\n")}\n... and ${lines.length - shown.length} more`;
+      },
+      async cancel(id) {
+        const outcome = stopReview(
+          runtime,
+          id,
+          "cancelled_by_chat",
+          repositories.cancelDashboardJob(id, "cancelled_by_chat"),
+        );
+        // A live review refuses cancellation only once its review POST is fenced.
+        return outcome === "terminal" &&
+          repositories.dashboardStatus().jobs.some((job) => job.id === id && job.state === "RUNNING")
+          ? "posting"
+          : outcome;
+      },
+    },
+  };
+}
+
 function createChatAdapters(
   config: ParangConfig,
   repositories: Repositories,
+  repositoryLifecycle: RepositoryCliApi,
   ingress: ReviewIngress,
   runtime: ControlPlaneRuntime,
 ): Readonly<Record<string, (request: Request) => Promise<Response>>> {
   if (config.ingress === undefined) return {};
-  const commands = {
-    async status(id: string | undefined, _actor: string): Promise<string> {
-      const state =
-        id === undefined
-          ? repositories.reviewControllerStatus()
-          : repositories.reviewControllerStatus().filter((session) => session.sessionId === id);
-      return JSON.stringify(state).slice(0, 1_000);
-    },
-    async cancel(id: string, _actor: string): Promise<"cancelled" | "not_found" | "terminal"> {
-      return cancelControllerReview(repositories, runtime, id);
-    },
-  };
+  const options = chatDispatchOptions(repositories, runtime, repositoryLifecycle, ingress);
   const dispatch = (event: Parameters<typeof dispatchVerifiedChatEvent>[0]): void => {
-    void dispatchVerifiedChatEvent(event, { reviews: ingress.reviews, repositories: ingress.targets, commands })
+    void dispatchVerifiedChatEvent(event, options)
       .then((result) => {
         repositories.enqueueOutbox("chat.command.result", {
           provider: event.provider,
@@ -802,7 +862,11 @@ export async function provisionRepositoryWebhooks(
 }
 
 /** Notification targets come from parang.env; an empty value counts as unset. */
-function createOutboxDispatcher(repositories: Repositories, config: ParangConfig): OutboxDispatcher | undefined {
+function createOutboxDispatcher(
+  repositories: Repositories,
+  config: ParangConfig,
+  diagnose: (error: Error) => void,
+): OutboxDispatcher | undefined {
   const setting = (name: string): string | undefined => process.env[name] || undefined;
   const discordWebhookUrl = setting("PARANG_DISCORD_WEBHOOK_URL");
   const slackWebhookUrl = setting("PARANG_SLACK_WEBHOOK_URL");
@@ -820,7 +884,7 @@ function createOutboxDispatcher(repositories: Repositories, config: ParangConfig
   if (discordWebhookUrl !== undefined) transports.push(new DiscordTransport(discordWebhookUrl));
   if (slackWebhookUrl !== undefined) transports.push(new SlackTransport(slackWebhookUrl));
   if (telegram) transports.push(new TelegramTransport(telegramBotToken, telegramChatId));
-  return new OutboxDispatcher(repositories, transports);
+  return new OutboxDispatcher(repositories, transports, { diagnose });
 }
 
 function startOutboxWorker(

@@ -2,12 +2,18 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
 import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
+import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { isGitHubRepositoryOwner } from "../github-user/types.js";
 import type { ReviewIngressOutcome } from "../ingress/dispatch.js";
 import { GitHubPullRequestNotAccessibleError, GitHubReviewTargetError } from "../ingress/github.js";
 import { errorLocation, StructuredLogger } from "../observability/logger.js";
-import type { DashboardCard, DashboardReviewExecution, RetryReviewOutcome } from "../storage/repository-types.js";
+import {
+  type DashboardCard,
+  type DashboardReviewExecution,
+  type RetryReviewOutcome,
+  UnresolvedPostSettleError,
+} from "../storage/repository-types.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 
 export type { DashboardCard } from "../storage/repository-types.js";
@@ -141,8 +147,8 @@ export interface DashboardControl {
     queuedAt: string,
     afterAttempt: number,
   ) => Promise<"cancelled" | "not_found" | "terminal">;
-  /** `unresolvedPost`: the operator confirms an unresolved review POST of the head was not posted. */
-  readonly retry?: (jobId: string, unresolvedPost?: boolean) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
+  /** `unresolvedPostHead`: the operator confirms the unresolved review POST of that head was not posted. */
+  readonly retry?: (jobId: string, unresolvedPostHead?: string) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
   readonly dismissMerged: (
     repositoryId: string,
     pullRequestNumber: number,
@@ -182,7 +188,32 @@ export type DashboardHandler = (request: Request) => Promise<Response>;
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
 const reviewLogger = new StructuredLogger();
 
+/** Why a review retry queued nothing, in the operator's terms; the dashboard and the CLI show the same sentence. */
+export function retryRefusalMessage(jobId: string, outcome: Exclude<RetryReviewOutcome, "requeued">): string {
+  switch (outcome) {
+    case "not_found":
+      return `Review job ${jobId} was not found`;
+    case "terminal":
+      return `A review of the pull request of job ${jobId} is already queued or running; there is nothing to retry (terminal)`;
+    case "blocked_publication_committed":
+      return `The review of job ${jobId} is already published for its head and request (blocked_publication_committed)`;
+    case "blocked_publication_unresolved":
+      return `A review POST for the head job ${jobId} would review is unresolved; retry after it is reconciled, or check the pull request on GitHub and, if no Parang review was posted for this head, run review retry ${jobId} --unresolved-post or confirm Retry on the dashboard card (if one was posted, that posts a second one) (blocked_publication_unresolved)`;
+    case "blocked_closed":
+      return `The pull request of review job ${jobId} is closed or merged (blocked_closed)`;
+    case "blocked_head_changed":
+      return `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Use Retry (or Queue review) without the confirmation to review the new head (blocked_head_changed)`;
+    default:
+      return `The pull request of review job ${jobId} changed or could not be read consistently; no review was queued (${outcome})`;
+  }
+}
+
 function reviewSubmissionFailure(error: unknown): Response {
+  // A local failure to record the operator's confirmation: its cause, not a GitHub classification.
+  if (error instanceof UnresolvedPostSettleError) {
+    reviewLogger.error("Unresolved review POST confirmation failed", { error });
+    return json({ error: error.message }, 500);
+  }
   const candidate = error as { readonly code?: unknown; readonly errno?: unknown; readonly message?: unknown } | null;
   const code = typeof candidate?.code === "string" ? candidate.code : "";
   const message = typeof candidate?.message === "string" ? candidate.message : "";
@@ -224,7 +255,7 @@ function reviewSubmissionFailure(error: unknown): Response {
       { error: "GitHub rate limit reached. Please retry later.", code: "github_rate_limited", retryable: true },
       429,
     );
-  if (error instanceof GitHubPullRequestNotAccessibleError)
+  if (error instanceof GitHubPullRequestNotAccessibleError || isGhPullRequestNotFound(error))
     return json({ error: "Pull request not found or not accessible with the configured GitHub account." }, 400);
   if (invalidTarget)
     return json({ error: "Invalid review request. Use a pull request URL on the configured GitHub host." }, 400);
@@ -568,7 +599,7 @@ function renderTypedCard(item){
       try{
         if(item.unresolvedPost===true){
           if(!window.confirm('Check the pull request on GitHub first. If no Parang review was posted for this head, retry; if one was posted, this posts a second one.'))return;
-          await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId,unresolvedPost:true}));
+          await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId,unresolvedPost:true,headSha:item.headSha}));
         }else await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));
         await refresh(true);
       }catch(error){say(message,error.message,true)}
@@ -847,7 +878,7 @@ function pollSessions(){if(!document.hidden&&document.querySelector('[data-panel
 new MutationObserver(()=>relabelPriorityOptions($('board'))).observe($('board'),{childList:true,subtree:true});
 $('sort-cards').onclick=toggleCardSort;$('refresh-sessions').onclick=()=>refreshSessions(true);refresh();setInterval(refresh,5000);setInterval(pollSessions,5000);
 async function syncRepositoryPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos;try{repos=rows(await call('/dashboard/api/repositories',{method:'GET'}))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-policy-heading]')){const heading=document.createElement('th');heading.dataset.policyHeading='true';heading.textContent='Require passed CI';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-policy-cell]');if(!cell||cell.querySelector('[data-require-passed-ci]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.requirePassedCi!==false;input.dataset.requirePassedCi='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Require passed CI for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);let policyBusy=false;input.onchange=async()=>{if(policyBusy){input.checked=!input.checked;return}policyBusy=true;const value=input.checked;input.disabled=true;try{const saved=await call('/dashboard/api/repositories/settings',jsonOptions({repositoryId:String(repo.id),requirePassedCi:value}));say($('repository-message'),saved.reviewsRequeued?'Saved. Reviews queued or running under the previous settings were queued again under the new settings.':'Saved.');await refresh(true)}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{policyBusy=false;input.disabled=false}}})}
-async function syncWebhookPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos,statuses;try{const result=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);repos=rows(result[0]);statuses=new Map(rows(result[1]).map(item=>[item.id,item]))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-webhook-heading]')){const heading=document.createElement('th');heading.dataset.webhookHeading='true';heading.textContent='Webhook';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-webhook-cell]');if(!cell||cell.querySelector('[data-use-webhook]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.useWebhook===true;input.dataset.useWebhook='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Use webhook acceleration for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);let busy=false;input.onchange=async()=>{if(busy){input.checked=!input.checked;return}busy=true;const value=input.checked;input.disabled=true;try{const result=await call('/dashboard/api/repositories/use-webhook',jsonOptions({repositoryId:String(repo.id),useWebhook:value}));say($('repository-message'),result.status==='pending'?'Webhook change is converging; polling remains active.':value?'Webhook acceleration enabled.':'Polling-only mode enabled.');await refresh(true)}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{busy=false;input.disabled=false}}})}
+async function syncWebhookPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos,statuses;try{const result=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);repos=rows(result[0]);statuses=new Map(rows(result[1]).map(item=>[item.id,item]))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-webhook-heading]')){const heading=document.createElement('th');heading.dataset.webhookHeading='true';heading.textContent='Webhook';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-webhook-cell]');if(!cell||cell.querySelector('[data-use-webhook]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.useWebhook===true;input.dataset.useWebhook='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Use webhook acceleration for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);const webhookError=statuses.get(repo.id)?.webhookLastError;if(webhookError){const note=document.createElement('div');note.className='metric-note';note.dataset.webhookError='true';note.textContent=String(webhookError);cell.append(note)}let busy=false;input.onchange=async()=>{if(busy){input.checked=!input.checked;return}busy=true;const value=input.checked;input.disabled=true;try{const result=await call('/dashboard/api/repositories/use-webhook',jsonOptions({repositoryId:String(repo.id),useWebhook:value}));say($('repository-message'),result.status==='pending'?'Webhook change is converging; polling remains active.':value?'Webhook acceleration enabled.':'Polling-only mode enabled.');await refreshRepositories()}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{busy=false;input.disabled=false}}})}
 const baseRefreshRepositories=refreshRepositories;refreshRepositories=async()=>{await baseRefreshRepositories();await syncRepositoryPolicies();await syncWebhookPolicies();await refresh(true)};$('refresh-repositories').onclick=refreshRepositories;selectTab(location.hash.slice(1)||'overview',false);
 </script></body></html>`;
   return page;
@@ -967,16 +998,21 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     }
     if (path === "/dashboard/api/retry") {
       if (options.controls.retry === undefined) return json({ error: "retry_adapter_unavailable" }, 503);
+      // A confirmed unresolved-POST retry names the head on the card it confirms.
       const unresolvedPost = body.unresolvedPost === true;
-      if (!exactKeys(body, unresolvedPost ? ["jobId", "unresolvedPost"] : ["jobId"]) || !validJobId(body.jobId))
-        return json({ error: "jobId is required" }, 400);
+      if (
+        !exactKeys(body, unresolvedPost ? ["jobId", "unresolvedPost", "headSha"] : ["jobId"]) ||
+        !validJobId(body.jobId) ||
+        (unresolvedPost && (typeof body.headSha !== "string" || !/^[0-9a-f]{40}$/i.test(body.headSha)))
+      )
+        return json({ error: unresolvedPost ? "jobId and the card's headSha are required" : "jobId is required" }, 400);
       try {
-        const result = await options.controls.retry(body.jobId, unresolvedPost);
+        const result = await options.controls.retry(body.jobId, unresolvedPost ? (body.headSha as string) : undefined);
         return result === "requeued"
           ? json({ status: result, jobId: body.jobId }, 202)
-          : json({ error: result }, result === "not_found" ? 404 : 409);
-      } catch {
-        return json({ error: "retry_validation_failed" }, 502);
+          : json({ error: retryRefusalMessage(body.jobId, result), code: result }, result === "not_found" ? 404 : 409);
+      } catch (error) {
+        return reviewSubmissionFailure(error);
       }
     }
     if (path === "/dashboard/api/dismiss") {
@@ -1115,8 +1151,8 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       }
     }
     if (path === "/dashboard/api/repositories/use-webhook") {
-      if (options.controls.repositories?.setUseWebhook === undefined)
-        return json({ error: "repository_webhook_adapter_unavailable" }, 503);
+      const setUseWebhook = options.controls.repositories?.setUseWebhook;
+      if (setUseWebhook === undefined) return json({ error: "repository_webhook_adapter_unavailable" }, 503);
       if (
         !exactKeys(body, ["repositoryId", "useWebhook"]) ||
         !validId(body.repositoryId) ||
@@ -1124,7 +1160,13 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       ) {
         return json({ error: "repositoryId and useWebhook are required" }, 400);
       }
-      const result = await options.controls.repositories.setUseWebhook(body.repositoryId, body.useWebhook);
+      let result: Awaited<ReturnType<typeof setUseWebhook>>;
+      try {
+        result = await setUseWebhook(body.repositoryId, body.useWebhook);
+      } catch (error) {
+        if (error instanceof ControlError && error.code === "USAGE") return json({ error: error.message }, 400);
+        throw error;
+      }
       return result === "updated" || result === "pending"
         ? json(
             { status: result, repositoryId: body.repositoryId, useWebhook: body.useWebhook },

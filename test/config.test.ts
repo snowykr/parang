@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_GJC_PRESET, resolveValidatedGjcPreset } from "../src/config/gjc-preset.js";
 import { ConfigError, githubApiHost, loadConfigText, parseConfig, parseRepository } from "../src/config/load.js";
+import { validateConfiguredGjcPreset } from "../src/runtime/gjc-profiles.js";
 import {
   bunCommandRunner,
   ciProofPassed,
@@ -24,6 +25,41 @@ test("GJC has one global preset and rejects per-axis execution selectors", () =>
   expect(() => resolveValidatedGjcPreset("unknown", { has: (name) => name === "alternate" })).toThrow("unavailable");
   expect(resolveValidatedGjcPreset("alternate", { has: (name) => name === "alternate" })).toBe("alternate");
 });
+
+test("the configured preset is checked against the model profiles of the GJC agent directory", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "parang-gjc-profiles-"));
+  try {
+    // A built-in SDK profile needs no models.yml.
+    expect(await validateConfiguredGjcPreset("codex-eco", agentDir)).toBe("codex-eco");
+    await expect(validateConfiguredGjcPreset(undefined, agentDir)).rejects.toThrow(
+      `GJC model profile is unavailable: ${DEFAULT_GJC_PRESET}`,
+    );
+    await Bun.write(
+      join(agentDir, "models.yml"),
+      [
+        "profiles:",
+        "  team-review:",
+        "    required_providers: [openai-codex]",
+        "    model_mapping:",
+        "      default: openai-codex/gpt-6-luna:low",
+        "",
+      ].join("\n"),
+    );
+    expect(await validateConfiguredGjcPreset("team-review", agentDir)).toBe("team-review");
+    // The refusal names the preset, the directory and what it does offer.
+    const refusal = validateConfiguredGjcPreset("missing-preset", agentDir);
+    await expect(refusal).rejects.toThrow("GJC model profile is unavailable: missing-preset");
+    await expect(refusal).rejects.toThrow(agentDir);
+    await expect(refusal).rejects.toThrow("team-review");
+    // A models.yml the SDK cannot load is reported with the SDK's reason.
+    await Bun.write(join(agentDir, "models.yml"), "profiles:\n  broken:\n    model_mapping: 7\n");
+    await expect(validateConfiguredGjcPreset("broken", agentDir)).rejects.toThrow(
+      `Unable to read GJC model profiles from ${agentDir}`,
+    );
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test("[[repositories]] and maxConcurrentReviews are ignored with one warning and never validated", () => {
   const config = parseConfig({

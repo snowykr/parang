@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import {
+  chatDispatchOptions,
   createDashboardControls,
   createProductionPassedReviewDispatcher,
   createReviewIngress,
@@ -23,6 +24,7 @@ import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { PullRequestRef, RepositoryRef } from "../src/github-user/types.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
+import { dispatchVerifiedChatEvent } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent } from "../src/ingress/github.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
@@ -44,6 +46,7 @@ afterAll(async () => {
 const BASE = "b".repeat(40);
 const EPOCH = "2026-11-01T00:00:00.000Z";
 const PASSED = [{ name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false }];
+const FAILED_CI = [{ name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false }];
 
 const listedBase = {
   id: "repo-1",
@@ -153,6 +156,8 @@ async function makeWorld() {
   /** Repositories whose requested pull requests were listed (automatic discovery and review-path reads alike). */
   const listedRequests: string[] = [];
   const posts: Post[] = [];
+  /** Runs while a review POST is in flight: fenced in storage, not yet answered by GitHub. */
+  const posting: { hook?: (() => Promise<void>) | undefined } = {};
   const gateway = {
     verifyUser: async () => ({ login: "reviewer", id: "101" }),
     getPullRequest: async (pr: PullRequestRef) => view(pr),
@@ -192,6 +197,9 @@ async function makeWorld() {
       const target = /^repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/reviews/.exec(path);
       if (!args.includes("POST")) return { exitCode: 0, stdout: JSON.stringify([[]]), stderr: "" };
       if (target === null) throw new Error(`unexpected POST ${path}`);
+      const inFlight = posting.hook;
+      posting.hook = undefined;
+      if (inFlight !== undefined) await inFlight();
       const pr = { owner: target[1]!, repo: target[2]!, number: Number(target[3]) };
       const state = live(pr);
       const payload = JSON.parse(String(stdin)) as { event: string; commit_id: string; body: string };
@@ -247,12 +255,26 @@ async function makeWorld() {
     },
   });
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
-  const controls = createDashboardControls(
-    repositories,
-    control,
-    api,
-    createReviewIngress(repositories, control, gjcReviewPolicyDigest()),
-  );
+  const ingress = createReviewIngress(repositories, control, gjcReviewPolicyDigest());
+  const controls = createDashboardControls(repositories, control, api, ingress);
+  const chatOptions = chatDispatchOptions(repositories, control, api, ingress);
+  let chatEvents = 0;
+  /** One verified chat command from the allowlisted actor, answered as the chat reply would be. */
+  const chat = async (command: Parameters<typeof dispatchVerifiedChatEvent>[0]["command"]) => {
+    chatEvents += 1;
+    return await dispatchVerifiedChatEvent(
+      {
+        provider: "slack",
+        eventId: `event-${chatEvents}`,
+        actor: "U1",
+        channelId: "C1",
+        workspaceId: "T1",
+        replyTarget: { provider: "slack", channelId: "C1" },
+        command,
+      },
+      chatOptions,
+    );
+  };
   const handler = createDashboardHandler({ controls });
   const service = createControlService(controls, api, createControlReviewReader(database));
 
@@ -299,8 +321,13 @@ async function makeWorld() {
     posts,
     listedRequests,
     session,
+    posting,
     http,
     cli,
+    chat,
+    /** The dashboard's automatic-review switch of the listed repository; answers the HTTP status. */
+    setEnabled: async (enabled: boolean) =>
+      (await http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, enabled } })).status,
     jobs,
     rows,
     /** What a daemon start does to the database: recompute each row's review identity. */
@@ -402,6 +429,115 @@ test("a manual review of an unregistered repository records it once, unlisted, a
     const repositoryStatus = (await w.http("/dashboard/api/repositories/status")).body as { repositories: unknown };
     expect(listedIds(repositoryStatus.repositories)).toEqual([listed.id]);
     expect(listedIds((await w.cli(["repo", "list"])).out?.data)).toEqual([listed.id]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("chat review requests are manual requests: any accessible repository, no CI wait; status and cancel use review jobs", async () => {
+  const w = await makeWorld();
+  try {
+    const review = (slug: string, number: number) => w.chat({ kind: "review", pullRequestUrl: url(slug, number) });
+    // Listed with automatic reviews on, but its required CI failed: chat queues it as the dashboard would.
+    w.pull("acme/widget", 7, "1".repeat(40), false);
+    w.pulls.get("acme/widget#7")!.checks = [...FAILED_CI];
+    expect(await review("acme/widget", 7)).toStartWith("Review queued (job ");
+    // A repository nobody added is recorded once, unlisted, and reviewed.
+    w.pull(ONE_OFF, 8, "2".repeat(40), false);
+    expect(await review(ONE_OFF, 8)).toStartWith("Review queued (job ");
+    // Listed with automatic reviews off.
+    expect(await w.setEnabled(false)).toBe(200);
+    expect(stored(w, listed.id)).toMatchObject({ listed: true, enabled: false });
+    w.pull("acme/widget", 9, "3".repeat(40), false);
+    expect(await review("acme/widget", 9)).toStartWith("Review queued (job ");
+    const jobs = w.jobs();
+    expect(jobs).toMatchObject([
+      { repository_id: listed.id, pull_request_number: 7, state: "QUEUED", request_authority: "manual" },
+      { repository_id: ONE_OFF_ID, pull_request_number: 8, state: "QUEUED", request_authority: "manual" },
+      { repository_id: listed.id, pull_request_number: 9, state: "QUEUED", request_authority: "manual" },
+    ]);
+    expect(stored(w, ONE_OFF_ID)).toMatchObject({ listed: false, enabled: false });
+    // A missing pull request is reported as such.
+    await expect(review(ONE_OFF, 99)).rejects.toThrow("Pull request not found or not accessible");
+
+    // Status lists the live review jobs, one per line.
+    const status = await w.chat({ kind: "status" });
+    for (const job of jobs)
+      expect(status).toContain(
+        `${job.id} ${job.repository_id === ONE_OFF_ID ? ONE_OFF : "acme/widget"}#${job.pull_request_number} ${job.head_sha.slice(0, 7)} QUEUED`,
+      );
+    expect(await w.chat({ kind: "status", id: jobs[1]!.id })).toBe(
+      `${jobs[1]!.id} ${ONE_OFF}#8 ${"2".repeat(7)} QUEUED`,
+    );
+
+    // Cancel stops a review job as the dashboard's Stop does.
+    expect(await w.chat({ kind: "cancel", id: jobs[0]!.id })).toBe(`Stopped review job ${jobs[0]!.id}.`);
+    expect(w.jobs()[0]).toMatchObject({ state: "CANCELLED", completion_code: "cancelled_by_chat" });
+    expect(await w.chat({ kind: "cancel", id: jobs[0]!.id })).toBe(
+      `Review job ${jobs[0]!.id} is not queued or running.`,
+    );
+    expect(await w.chat({ kind: "cancel", id: "no-such-job" })).toBe("Review job no-such-job was not found.");
+    expect(await w.chat({ kind: "status", id: jobs[0]!.id })).toBe(
+      `Review job ${jobs[0]!.id} is not queued or running.`,
+    );
+    // The stopped head is not run again until Retry; the other two run.
+    expect(await w.work()).toBe(true);
+    expect(await w.work()).toBe(true);
+    expect(await w.work()).toBe(false);
+    expect(await w.chat({ kind: "status" })).toBe("No reviews are queued or running.");
+  } finally {
+    w.database.close();
+  }
+});
+
+test("the dashboard webhook toggle refuses a repository with automatic reviews off and shows why a webhook is not set up", async () => {
+  const w = await makeWorld();
+  try {
+    const toggle = (useWebhook: boolean) =>
+      w.http("/dashboard/api/repositories/use-webhook", { body: { repositoryId: listed.id, useWebhook } });
+    const status = async () =>
+      ((await w.http("/dashboard/api/repositories/status")).body as { repositories: Record<string, unknown>[] })
+        .repositories[0];
+    // Automatic reviews off: refused like `repo update --use-webhook true`, nothing changes.
+    expect(await w.setEnabled(false)).toBe(200);
+    expect(await toggle(true)).toEqual({
+      status: 400,
+      body: { error: "a repository with automatic reviews off cannot have webhooks enabled" },
+    });
+    expect(stored(w, listed.id)).toMatchObject({ enabled: false, useWebhook: false });
+    expect(await status()).toMatchObject({ useWebhook: false, webhookState: "disabled" });
+    expect(await status()).not.toHaveProperty("webhookLastError");
+
+    // Automatic reviews on, but PARANG_GITHUB_WEBHOOK_URL is unset: the reason is on the dashboard and in repo show.
+    expect(await w.setEnabled(true)).toBe(200);
+    expect((await toggle(true)).status).toBe(202);
+    const reason = "PARANG_GITHUB_WEBHOOK_URL and PARANG_GITHUB_WEBHOOK_SECRET must be set to use a webhook";
+    expect(await status()).toMatchObject({ useWebhook: true, webhookState: "enable_retry", webhookLastError: reason });
+    const shown = await w.cli(["repo", "show", listed.id]);
+    expect(shown.out?.data).toMatchObject({ runtime: { repositories: [{ webhookLastError: reason }] } });
+  } finally {
+    w.database.close();
+  }
+});
+
+test("chat cancel of a review whose POST is in flight says it cannot be stopped", async () => {
+  const w = await makeWorld();
+  try {
+    w.pull(ONE_OFF, 8, "2".repeat(40), false);
+    expect(await w.chat({ kind: "review", pullRequestUrl: url(ONE_OFF, 8) })).toStartWith("Review queued (job ");
+    const jobId = w.jobs()[0]!.id;
+    const replies: string[] = [];
+    w.posting.hook = async () => {
+      replies.push(await w.chat({ kind: "status" }), await w.chat({ kind: "cancel", id: jobId }));
+    };
+    expect(await w.work()).toBe(true);
+    expect(replies).toEqual([
+      `${jobId} ${ONE_OFF}#8 ${"2".repeat(7)} RUNNING`,
+      `Review job ${jobId} is posting its review to GitHub now; that cannot be stopped.`,
+    ]);
+    // The POST completed and the review is published.
+    expect(w.jobs()[0]).toMatchObject({ state: "COMPLETED" });
+    expect(w.posts).toHaveLength(1);
   } finally {
     w.database.close();
   }
@@ -655,7 +791,6 @@ test("a repository removed on the dashboard stays removed after a restart", asyn
 });
 
 const RUNNING_CI = [{ name: "CI", state: "pending", bucket: "pending", link: null, workflow: null, running: true }];
-const FAILED_CI = [{ name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false }];
 
 /** A queued automatic review of PR 7, then the repository switched off on the dashboard. */
 async function queuedThenSwitchedOff(w: Awaited<ReturnType<typeof makeWorld>>): Promise<string> {

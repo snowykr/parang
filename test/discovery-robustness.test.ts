@@ -12,7 +12,7 @@ import { runCli } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
-import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
+import { GhApiError, isGhNotFound } from "../src/github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
@@ -58,6 +58,8 @@ interface Live {
   requested: boolean;
   checks: Check[];
   fail?: Error | undefined;
+  /** Makes only CI reads of the repository throw. */
+  ciFail?: Error | undefined;
 }
 
 async function makeWorld(names: readonly string[], options: { useWebhook?: boolean } = {}) {
@@ -88,7 +90,10 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
     getPullRequest: async ({ repo }: { repo: string }) => pullRequest(repo),
     getCoherentPullRequestObservation: async ({ repo }: { repo: string }) => ({
       pullRequest: pullRequest(repo),
-      checks: [...state(repo).checks],
+      checks: (() => {
+        if (state(repo).ciFail !== undefined) throw state(repo).ciFail;
+        return [...state(repo).checks];
+      })(),
       description: createDescriptionObservationV1({ title: "Fixture", body: "Fixture body" }),
     }),
     listReviewRequestedPullRequests: async ({ repo }: { repo: string }) => {
@@ -220,6 +225,38 @@ test(
   },
   T,
 );
+
+test(
+  "a CI read that fails during discovery is filed under CI, not under review requests",
+  async () => {
+    const w = await makeWorld(["widget"]);
+    try {
+      w.live.get("widget")!.ciFail = new GhApiError(1, "gh: Server Error (HTTP 502)");
+      await w.controlPass();
+      const status = (await w.http("/dashboard/api/repositories/status")) as {
+        repositories: { id: string; discoveryErrors?: { component: string }[] }[];
+      };
+      expect(status.repositories[0]?.discoveryErrors?.map((error) => error.component)).toEqual(["ci"]);
+      // CI answers again: the error clears.
+      w.live.get("widget")!.ciFail = undefined;
+      await w.controlPass();
+      const recovered = (await w.http("/dashboard/api/repositories/status")) as typeof status;
+      expect(recovered.repositories[0]?.discoveryErrors).toEqual([]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test("only an HTTP 404 status is a not-found answer, not a 404 elsewhere in the message", () => {
+  expect(isGhNotFound(new GhApiError(1, "gh: Not Found (HTTP 404)"))).toBeTrue();
+  expect(isGhNotFound(new GhApiError(1, "HTTP 404: Not Found (https://api.github.com/repos/acme/widget)"))).toBeTrue();
+  expect(
+    isGhNotFound(new GhApiError(1, "gh: Server Error (HTTP 502) https://api.github.com/repos/acme/widget/pulls/404")),
+  ).toBeFalse();
+  expect(isGhNotFound(new GhApiError(1, "error: branch main not found in pull request 404"))).toBeFalse();
+});
 
 test(
   "a rate-limited repository still stops the whole discovery pass",

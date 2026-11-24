@@ -2,7 +2,6 @@ import { canonicalJsonSha256 } from "../contracts/canonical.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 import type { Repositories } from "../storage/repositories.js";
 import { descriptionIdentityIsCurrent } from "../storage/repository-types.js";
-import { type GitHubRepositoryTarget, type GitHubRepositoryTargets, manualGitHubReviewIntent } from "./github.js";
 import type {
   ReviewIntentQueue,
   ReviewIntentResolver,
@@ -151,13 +150,18 @@ export class ReviewIngressDispatcher {
 }
 
 export interface ChatCommandService {
-  status(id: string | undefined, actor: string): Promise<string>;
-  cancel(id: string, actor: string): Promise<"cancelled" | "not_found" | "terminal">;
+  /** The live review jobs, or the one named, one line each. */
+  status(id: string | undefined): Promise<string>;
+  /**
+   * Stops a queued or running review job, as the dashboard's Stop does;
+   * `posting` when its review POST is already in flight and cannot be stopped.
+   */
+  cancel(jobId: string): Promise<"cancelled" | "not_found" | "terminal" | "posting">;
 }
 
 export interface ChatIngressDispatcherOptions {
-  readonly reviews: ReviewIngressDispatcher;
-  readonly repositories: GitHubRepositoryTargets | readonly GitHubRepositoryTarget[];
+  /** A manual review request, admitted as the dashboard's Queue review admits it. */
+  readonly review: (pullRequestUrl: string, event: VerifiedChatEvent) => Promise<ReviewIngressResult>;
   readonly commands: ChatCommandService;
 }
 
@@ -166,21 +170,13 @@ export async function dispatchVerifiedChatEvent(
   event: VerifiedChatEvent,
   options: ChatIngressDispatcherOptions,
 ): Promise<string> {
-  if (event.command.kind === "status") return options.commands.status(event.command.id, event.actor);
+  if (event.command.kind === "status") return options.commands.status(event.command.id);
   if (event.command.kind === "cancel") {
-    const outcome = await options.commands.cancel(event.command.id, event.actor);
-    return outcome === "cancelled"
-      ? `Cancelled ${event.command.id}.`
-      : outcome === "terminal"
-        ? `Request ${event.command.id} is already terminal.`
-        : `Request ${event.command.id} was not found.`;
+    const id = event.command.id;
+    const outcome = await options.commands.cancel(id);
+    if (outcome === "cancelled") return `Stopped review job ${id}.`;
+    if (outcome === "posting") return `Review job ${id} is posting its review to GitHub now; that cannot be stopped.`;
+    return outcome === "terminal" ? `Review job ${id} is not queued or running.` : `Review job ${id} was not found.`;
   }
-  let intent: ReviewRequestIntent;
-  try {
-    const base = manualGitHubReviewIntent(event.command.pullRequestUrl, event.actor, options.repositories);
-    intent = { ...base, source: event.provider, dedupeKey: `${event.provider}:${event.eventId}` };
-  } catch {
-    return "That pull request is not an enabled configured repository.";
-  }
-  return manualReviewOutcomeMessage(await options.reviews.dispatchDetailed(intent));
+  return manualReviewOutcomeMessage(await options.review(event.command.pullRequestUrl, event));
 }

@@ -29,6 +29,7 @@ import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import type { DashboardControl } from "../src/http/dashboard.js";
+import { StructuredLogger } from "../src/observability/logger.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -438,9 +439,18 @@ test("local daemon, worker, and config validation remain independent from contro
     `daemon:${process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"}`,
     `worker:${process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"}`,
   ]);
-  expect(await runCli(["config", "validate", "custom.toml"], dependencies)).toBe(0);
+  const agentDir = process.env.PARANG_GJC_AGENT_DIR;
+  delete process.env.PARANG_GJC_AGENT_DIR;
+  try {
+    expect(await runCli(["config", "validate", "custom.toml"], dependencies)).toBe(0);
+  } finally {
+    if (agentDir !== undefined) process.env.PARANG_GJC_AGENT_DIR = agentDir;
+  }
   expect(loadedPath).toBe("custom.toml");
-  expect(JSON.parse(output.stdout[0]!)).toEqual({ valid: true, warnings: [] });
+  expect(JSON.parse(output.stdout[0]!)).toEqual({
+    valid: true,
+    warnings: ["gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set"],
+  });
   expect(await runCli(["review-worker", "extra"], dependencies)).toBe(2);
   expect(started).toHaveLength(2);
 
@@ -458,6 +468,42 @@ test("local daemon, worker, and config validation remain independent from contro
     error: { code: "USAGE", message: "Local configuration is invalid; check the configuration file and settings" },
   });
 });
+
+test("config validate checks gjc.preset against the GJC agent directory", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "parang-cli-gjc-"));
+  const previous = process.env.PARANG_GJC_AGENT_DIR;
+  process.env.PARANG_GJC_AGENT_DIR = agentDir;
+  try {
+    await Bun.write(
+      join(agentDir, "models.yml"),
+      "profiles:\n  team-review:\n    required_providers: [openai-codex]\n    model_mapping:\n      default: openai-codex/gpt-6-luna:low\n",
+    );
+    const known = fakeIo();
+    expect(
+      await runCli(["config", "validate", "x.toml"], {
+        io: known.io,
+        loadConfig: async () => parseConfig({ providers: {}, gjc: { preset: "team-review" } }),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(known.stdout[0]!)).toEqual({ valid: true, warnings: [] });
+    for (const json of [false, true]) {
+      const unknown = fakeIo();
+      expect(
+        await runCli(["config", "validate", "x.toml", ...(json ? ["--json"] : [])], {
+          io: unknown.io,
+          loadConfig: async () => parseConfig({ providers: {}, gjc: { preset: "missing-preset" } }),
+        }),
+      ).toBe(1);
+      const message = json ? jsonError(unknown).error.message : unknown.stderr[0]!;
+      expect(message).toContain("GJC model profile is unavailable: missing-preset");
+      expect(message).toContain("team-review");
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PARANG_GJC_AGENT_DIR;
+    else process.env.PARANG_GJC_AGENT_DIR = previous;
+    await rm(agentDir, { recursive: true, force: true });
+  }
+}, 30_000);
 
 const repository: RepositoryConfig = {
   id: "widget",
@@ -755,48 +801,65 @@ function attestPublicationArguments(input = publisherAttestation): string[] {
   ];
 }
 
-test("local failures use fixed diagnostics without exposing arbitrary details", async () => {
-  const secret = "https://hooks.slack.com/services/T000/B000/opaqueValue unlabelledOpaqueCredential";
+test("daemon and worker startup failures print and log their real cause", async () => {
+  const causes = [
+    "Control API token must be at least 32 printable ASCII characters",
+    "PARANG_GITHUB_USER_TOKEN must be set",
+    "Configured GitHub login octo does not match the authenticated account other",
+  ];
   for (const json of [false, true]) {
-    for (const [thrown, expected, exitCode] of [
-      [
-        Object.assign(new Error(secret, { cause: new Error("hidden cause") }), { code: "EADDRINUSE" }),
-        "Listener address is already in use",
-        1,
-      ],
-      [new Error(secret, { cause: new Error("hidden cause") }), "Local operation failed", 1],
-      [new ConfigError(secret), "Local configuration is invalid", 2],
-      [secret, "Local operation failed", 1],
-      [{ message: secret }, "Local operation failed", 1],
+    for (const [command, dependency] of [
+      ["daemon", "startDaemon"],
+      ["review-worker", "startReviewWorker"],
     ] as const) {
-      const output = fakeIo();
-      expect(
-        await runCli(["daemon", ...(json ? ["--json"] : [])], {
-          io: output.io,
-          startDaemon: async () => {
-            throw thrown;
-          },
-        }),
-      ).toBe(exitCode);
-      expect(output.stderr[0]).toContain(expected);
-      expect(output.stderr[0]).not.toContain("hooks.slack.com");
-      expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
-      expect(output.stderr[0]).not.toContain("hidden cause");
-      expect(output.stderr[0]).not.toContain(" at ");
-      expect(output.stdout).toEqual([]);
+      for (const [thrown, expected, exitCode] of [
+        ...causes.map((cause) => [new Error(cause, { cause: new Error("hidden cause") }), cause, 1] as const),
+        [new ConfigError("PARANG_DATABASE_PATH must be set"), "PARANG_DATABASE_PATH must be set", 2],
+        ["a thrown string", "a thrown string", 1],
+        [new Error("gh api user failed with ghp_abcdefghijklmnopqrstuvwxyz0123456789"), "gh api user failed", 1],
+      ] as const) {
+        const output = fakeIo();
+        const journal: string[] = [];
+        expect(
+          await runCli([command, ...(json ? ["--json"] : [])], {
+            io: output.io,
+            logger: new StructuredLogger({ write: (entry) => journal.push(entry) }),
+            [dependency]: async () => {
+              throw thrown;
+            },
+          }),
+        ).toBe(exitCode);
+        const printed = json ? jsonError(output).error.message : output.stderr[0]!;
+        expect(printed).toContain(expected);
+        expect(journal).toHaveLength(1);
+        const entry = JSON.parse(journal[0]!) as { level: string; message: string; fields: { error: string } };
+        expect(entry).toMatchObject({ level: "error", message: `${command} failed` });
+        expect(entry.fields.error).toContain(expected);
+        // The message is the cause; its chained cause, stack and token values are not.
+        for (const text of [printed, journal[0]!]) {
+          expect(text).not.toContain("hidden cause");
+          expect(text).not.toMatch(/\n\s+at /);
+          expect(text).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+        }
+        expect(output.stdout).toEqual([]);
+      }
     }
-    const worker = fakeIo();
-    expect(
-      await runCli(["review-worker", ...(json ? ["--json"] : [])], {
-        io: worker.io,
-        startReviewWorker: async () => {
-          throw new Error(secret);
-        },
-      }),
-    ).toBe(1);
-    expect(worker.stderr[0]).toContain("Local operation failed");
-    expect(worker.stderr[0]).not.toContain("opaqueValue");
   }
+});
+
+test("other local failures keep their fixed diagnostics", async () => {
+  const secret = "https://hooks.slack.com/services/T000/B000/opaqueValue unlabelledOpaqueCredential";
+  const output = fakeIo();
+  expect(
+    await runCli(["config", "validate", "x.toml"], {
+      io: output.io,
+      loadConfig: async () => {
+        throw new Error(secret);
+      },
+    }),
+  ).toBe(1);
+  expect(output.stderr[0]).toContain("Local operation failed");
+  expect(output.stderr[0]).not.toContain("opaqueValue");
 });
 
 test("local daemon reports an actual occupied listener without exposing error details", async () => {
@@ -869,6 +932,7 @@ test("local configuration diagnostics expose only known fields and fixed reasons
         "github.apiUrl: must be an HTTPS origin",
       ],
       [() => parseConfig({ providers: {}, unlabelledOpaqueCredential: true }), "Local configuration is invalid"],
+      [() => parseConfig({ providers: {}, gjc: { preset: " " } }), "gjc.preset: must be a non-empty string"],
       [() => loadConfigText("repositories = bad"), "line 1: must be a quoted string, boolean, or string array"],
       [() => loadConfigText("not a valid assignment"), "line 1: must be a table or scalar assignment"],
       [() => loadConfigText("opaqueValue = 1\nopaqueValue = 2"), "line 2: duplicate configuration key"],
@@ -905,7 +969,7 @@ test("local config file read failure reports a safe category without disclosing 
   }
 });
 
-test("local environment and host binding errors retain safe operator guidance", async () => {
+test("local environment and host binding errors name their cause", async () => {
   const oldPort = process.env.PARANG_HTTP_PORT;
   const oldDatabase = process.env.PARANG_DATABASE_PATH;
   const oldCert = process.env.PARANG_TLS_CERT_FILE;
@@ -986,10 +1050,10 @@ test("local environment and host binding errors retain safe operator guidance", 
           },
         }),
       ).toBe(1);
-      expect(output.stderr[0]).toContain("different GitHub host");
-      expect(output.stderr[0]).toContain("configure the matching host");
-      expect(output.stderr[0]).not.toContain("private-host.example");
-      expect(output.stderr[0]).not.toContain(repository.id);
+      // The operator sees which repository is bound to which host.
+      expect(output.stderr[0]).toContain(
+        `Repository ${repository.id} is durably bound to GitHub host private-host.example; configured host is github.com`,
+      );
     }
   } finally {
     database.close();
@@ -2212,7 +2276,8 @@ test("production lifecycle adapter uses GitHub USER runner and durable webhook s
     expect(result).toEqual(listed[0]);
     await api.ensureWebhookEvents!(listed[0]!);
     expect(repositories.getEnabledRepository("widget")).toMatchObject({ policyDigest: digest });
-    expect(await api.status("widget")).toBeDefined();
+    // The repository's status only: review jobs are listed by `review list`, not by a removed session view.
+    expect(await api.status("widget")).toEqual({ repositories: [expect.objectContaining({ id: "widget" })] });
     expect(await api.remove("widget")).toBeTrue();
     expect(calls.some((args) => args.includes("--input"))).toBeTrue();
     expect(calls.some((args) => args.includes("PATCH"))).toBeTrue();

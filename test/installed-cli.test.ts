@@ -180,7 +180,8 @@ test("isolated user-prefix executable supports every command outside the checkou
     for (const command of [["daemon"], ["review-worker"], ["config", "validate", env.PARANG_CONFIG_PATH]]) {
       const result = await run([...command, "--json"], "");
       expect(result.code).not.toBe(0);
-      expect(JSON.parse(result.stderr).ok).toBe(false);
+      // A service logs why it stopped (its journal record) before the JSON result.
+      expect(JSON.parse(result.stderr.trim().split("\n").at(-1)!).ok).toBe(false);
     }
     const config = join(outside, "config.toml");
     await writeFile(config, await Bun.file(new URL("../config/parang.example.toml", import.meta.url)).text());

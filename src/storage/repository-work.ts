@@ -42,6 +42,7 @@ import {
   makeDescriptionSnapshotKey,
   REVIEW_DEADLINE_MAX_ATTEMPTS,
   ReviewDescriptionSnapshotConflictError,
+  UnresolvedPostSettleError,
 } from "./repository-types.js";
 
 type JobRow = {
@@ -389,6 +390,9 @@ export interface CiObservationAdmissionOutcome {
   readonly job: ReviewJob | null;
   readonly cancelledClaims: readonly CiCancelledReviewClaim[];
 }
+
+/** The least wait before a review deferred by a failure before its publication intent runs again. */
+const PRE_INTENT_DEFERRAL_DELAY_MS = 60_000;
 
 function terminalError(error: string): string {
   const sanitized = error
@@ -1139,9 +1143,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     stopToken: string | undefined,
     headSha: string,
     enqueue: () => ReviewJob | null,
-    unresolvedPost = false,
+    unresolvedPostHead?: string,
   ): RetryReviewOutcome {
     const rollback = Symbol("operator_retry_rollback");
+    const unresolvedPost = unresolvedPostHead !== undefined;
+    // The operator confirmed the POST of the head they looked at; GitHub has moved on since.
+    if (unresolvedPost && headSha.toLowerCase() !== unresolvedPostHead.toLowerCase()) return "blocked_head_changed";
     try {
       return this.database.transaction(() => {
         const stops = this.activeOperatorStops();
@@ -1221,11 +1228,33 @@ export class RepositoryWork extends RepositoryLifecycle {
         },
         [string, number, string]
       >(
-        `SELECT id, publication_intent_id, identity_digest, publication_target, state FROM action_reservations
-         WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
-           AND state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')`,
+        `SELECT actions.id, actions.publication_intent_id, actions.identity_digest, actions.publication_target, actions.state
+         FROM action_reservations AS actions
+         JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
+         WHERE actions.repository_id = ? AND actions.pull_request_number = ? AND lower(actions.head_sha) = lower(?)
+           AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING') AND intents.channel = 'review'`,
       )
       .all(repositoryId, pullRequestNumber, headSha);
+    try {
+      this.settleOperatorConfirmedAbsent(actions, repositoryId, pullRequestNumber, headSha, jobId);
+    } catch (error) {
+      throw new UnresolvedPostSettleError(error);
+    }
+  }
+
+  private settleOperatorConfirmedAbsent(
+    actions: readonly {
+      id: string;
+      publication_intent_id: string;
+      identity_digest: string;
+      publication_target: string;
+      state: string;
+    }[],
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    jobId: string,
+  ): void {
     for (const action of actions) {
       const timestamp = now();
       this.database.sqlite
@@ -1233,12 +1262,14 @@ export class RepositoryWork extends RepositoryLifecycle {
           "UPDATE action_reservations SET state = 'ABSENT', absent_at = ?, reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, updated_at = ? WHERE id = ?",
         )
         .run(timestamp, timestamp, action.id);
+      // The operator's retry is queued in this transaction: the settled run is not a failure to notify.
       this.settlePublicationAbsentV2(
         action.id,
         action.publication_intent_id,
         action.identity_digest,
         action.publication_target,
         timestamp,
+        false,
       );
       this.appendAudit(repositoryId, "publication.absent_confirmed_by_operator", action.id, {
         jobId,
@@ -5660,17 +5691,21 @@ export class RepositoryWork extends RepositoryLifecycle {
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
     return this.database.transaction(() => {
+      // The publication intent this run deferred, whose own retry budget then
+      // applies. An intent an earlier run deferred does not own this deferral:
+      // a later failure before the intent is a pre-intent failure, bounded below.
       const intent = this.database.sqlite
         .query<
           { retry_count: number; retry_limit: number; retry_not_before: string | null },
-          [string]
+          [string, string]
         >(`SELECT intents.retry_count, intents.retry_limit, intents.retry_not_before
         FROM action_reservations AS actions JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
         JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
         WHERE actions.owner_job_id = ? AND actions.owner_job_epoch = jobs.evidence_epoch
           AND actions.state = 'DEFERRED' AND intents.state = 'DEFERRED'
+          AND intents.updated_at >= (SELECT runs.started_at FROM review_runs AS runs WHERE runs.id = ?)
         ORDER BY intents.updated_at DESC LIMIT 1`)
-        .get(jobId);
+        .get(jobId, claimToken);
       const bounded =
         completion.code === "review_session_stale" ||
         (intent === null &&
@@ -5707,13 +5742,19 @@ export class RepositoryWork extends RepositoryLifecycle {
             "UPDATE review_runs SET state = 'FAILED', finished_at = ?, detail_json = ?, error = 'publication_retry_exhausted', outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'publication_retry_exhausted', phase = 'publication' WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
           )
           .run(timestamp, detail, claimToken, jobId);
+        this.notifyReviewFailed(jobId, "publication_retry_exhausted", timestamp);
         return false;
       }
       const effectiveNotBefore =
         retryNotBefore ??
         intent?.retry_not_before ??
         new Date(
-          Date.now() + Math.min(15 * 60_000, 1_000 * 2 ** Math.max(0, (intent?.retry_count ?? 1) - 1)),
+          Date.now() +
+            (intent === null && completion.code !== "review_session_stale"
+              ? // A failure before the intent (GitHub briefly unavailable, say) waits out
+                // a short outage instead of spending its three attempts in seconds.
+                PRE_INTENT_DEFERRAL_DELAY_MS
+              : Math.min(15 * 60_000, 1_000 * 2 ** Math.max(0, (intent?.retry_count ?? 1) - 1))),
         ).toISOString();
       if (
         !this.requeueClaimedReviewJob(
@@ -5872,11 +5913,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             timestamp,
             `review.failed:${jobId}:${run.attempt}`,
           );
-        this.database.sqlite
-          .query(
-            "INSERT INTO outbox (id, topic, payload_json, state, available_at, created_at) VALUES (?, 'review.failed', ?, 'PENDING', ?, ?)",
-          )
-          .run(randomUUID(), canonicalizeJson(payload), timestamp, timestamp);
         return false;
       }
       // Job ownership is advisory; only an exact owner epoch on a fenced v2
@@ -5985,6 +6021,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           completion?.phase ?? null,
           run.id,
         );
+      // Once per failure: the transition above succeeds only for the live claim.
+      if (state === "FAILED") this.notifyReviewFailed(jobId, code ?? "runtime_failure", timestamp);
       if (completion) {
         const detail = detailJson ?? canonicalizeJson(boundedOutcomeDetail(completion.detail));
         this.database.sqlite
@@ -6001,6 +6039,24 @@ export class RepositoryWork extends RepositoryLifecycle {
           );
       }
     });
+  }
+
+  /**
+   * Enqueues the `review.failed` notification of a review that has just ended
+   * FAILED, in the caller's transaction; only where a notification target is
+   * configured. Every FAILED transition calls it once.
+   */
+  protected notifyReviewFailed(jobId: string, code: string, timestamp: string): void {
+    if (this.options.notifyReviewFailures !== true) return;
+    this.database.sqlite
+      .query(
+        `INSERT INTO outbox (id, topic, payload_json, state, available_at, created_at)
+         SELECT ?, 'review.failed', json_object('jobId', jobs.id, 'code', ?,
+           'pullRequestUrl', 'https://' || COALESCE(repositories.github_host, 'github.com') || '/' || repositories.owner || '/' || repositories.name || '/pull/' || jobs.pull_request_number),
+           'PENDING', ?, ?
+         FROM review_jobs AS jobs JOIN repositories ON repositories.id = jobs.repository_id WHERE jobs.id = ?`,
+      )
+      .run(randomUUID(), code, timestamp, timestamp, jobId);
   }
 
   appendAudit(repositoryId: string | null, eventType: string, subject: string, detail: JsonValue): void {
@@ -6023,6 +6079,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     identityDigest: string,
     publicationTarget: string,
     timestamp: string,
+    notify = true,
   ): void {
     const authority = this.database.sqlite
       .query<
@@ -6055,11 +6112,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (authority.channel !== "review" || authority.owner_job_id === null || authority.owner_job_epoch === null) return;
     // The sealed run remains authoritative after re-admission replaces the
     // mutable job epoch. Settle that run without touching its successor.
-    this.database.sqlite
+    const absent = this.database.sqlite
       .query(
         "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
       )
       .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token);
+    if (notify && absent.changes === 1)
+      this.notifyReviewFailed(authority.owner_job_id, "publication_absent", timestamp);
     const run = this.database.sqlite
       .query(
         "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",

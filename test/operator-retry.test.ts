@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -36,13 +37,13 @@ async function fixture(
   seedRepositories(repositories, [repository]);
   let head = "a".repeat(40);
   let open = true;
-  let failure = false;
+  let failure: Error | undefined;
   let reads = 0;
   const gateway = {
     getPullRequest: async () => {
       reads++;
       if (reads === 1) await options.initialObservation?.();
-      if (failure) throw new Error("GitHub unavailable");
+      if (failure !== undefined) throw failure;
       return {
         number: 7,
         headRefOid: head,
@@ -112,7 +113,7 @@ async function fixture(
     setOpen: (value: boolean) => {
       open = value;
     },
-    setFailure: (value: boolean) => {
+    setFailure: (value: Error | undefined) => {
       failure = value;
     },
     reads: () => reads,
@@ -143,13 +144,36 @@ test("stopped card exposes retry and HTTP retry queues fresh head through normal
 test("failed or stale retry validation leaves the explicit stop intact", async () => {
   const f = await fixture();
   try {
-    f.setFailure(true);
-    expect((await f.retry()).status).toBe(502);
+    // GitHub failures are classified like a manual request's, with a diagnostic id to find the log line.
+    f.setFailure(new Error("GitHub unavailable"));
+    const unavailable = await f.retry();
+    expect(unavailable.status).toBe(502);
+    expect(await unavailable.json()).toEqual({
+      error: "Unable to validate the review request with GitHub",
+      diagnosticId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
+    f.setFailure(new GhApiError(1, "gh: API rate limit exceeded for user. (HTTP 403)"));
+    const limited = await f.retry();
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toMatchObject({ code: "github_rate_limited", retryable: true });
+    f.setFailure(new GhApiError(1, "GraphQL: Could not resolve to a PullRequest with the number of 7."));
+    const missing = await f.retry();
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toEqual({
+      error: "Pull request not found or not accessible with the configured GitHub account.",
+    });
     expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
     expect(f.repositories.claimNextReviewJob()).toBeNull();
-    f.setFailure(false);
+    f.setFailure(undefined);
     f.setOpen(false);
-    expect((await f.retry()).status).toBe(409);
+    const closed = await f.retry();
+    expect(closed.status).toBe(409);
+    expect(await closed.json()).toEqual({
+      error: `The pull request of review job ${f.claimed.id} is closed or merged (blocked_closed)`,
+      code: "blocked_closed",
+    });
+    // A refused retry leaves no ingress receipt behind: only an admitted request is recorded.
+    expect(f.database.sqlite.query("SELECT COUNT(*) AS count FROM review_ingress").get()).toEqual({ count: 1 });
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", retryable: true }]);
     expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
     f.setOpen(true);

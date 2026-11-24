@@ -185,6 +185,8 @@ async function makeWorld(
     requiredCiChecks?: string[];
     /** PARANG_GITHUB_USER_LOGIN, the configured login pin. */
     loginPin?: string;
+    /** A notification target is configured: failed reviews enqueue `review.failed`. */
+    notify?: boolean;
   } = {},
 ): Promise<World> {
   const configured = {
@@ -193,7 +195,7 @@ async function makeWorld(
     ...(options.requiredCiChecks === undefined ? {} : { requiredCiChecks: options.requiredCiChecks }),
   };
   const database = new ParangDatabase(":memory:");
-  const repositories = new Repositories(database);
+  const repositories = new Repositories(database, { notifyReviewFailures: options.notify === true });
   const live: Live = {
     headSha: HEAD_A,
     baseSha: BASE,
@@ -486,7 +488,7 @@ interface Built {
 /** An assigned review of required CI, admitted as the daemon admits it (refreshCi -> processCiObservation). */
 async function assigned(
   history: History = "passed-only",
-  options: { timeoutMs?: number; requirePassedCi?: boolean } = {},
+  options: { timeoutMs?: number; requirePassedCi?: boolean; notify?: boolean } = {},
 ): Promise<Built> {
   const w = await makeWorld(options);
   w.live.checks = history === "pending-then-passed" ? [] : [...PASSED];
@@ -540,6 +542,28 @@ async function publicationAbsent(build: () => Promise<Built>): Promise<Built> {
   expect(w.actions()).toEqual(["ABSENT"]);
   return built;
 }
+
+test(
+  "a review whose POST reconciliation proves absent is notified once",
+  async () => {
+    const { w, jobId } = await publicationAbsent(() => assigned("passed-only", { notify: true }));
+    try {
+      expect(w.database.sqlite.query("SELECT topic, payload_json FROM outbox").all()).toEqual([
+        {
+          topic: "review.failed",
+          payload_json: JSON.stringify({
+            jobId,
+            code: "publication_absent",
+            pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          }),
+        },
+      ]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
 
 async function stoppedFromDashboard(history: History = "passed-only"): Promise<Built> {
   const built = await assigned(history);
@@ -707,7 +731,10 @@ for (const [name, scenario] of Object.entries(retryable))
           expect(offersRetry(await w.card())).toBeFalse();
           expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
             status: 409,
-            body: { error: "blocked_publication_committed" },
+            body: {
+              error: `The review of job ${jobId} is already published for its head and request (blocked_publication_committed)`,
+              code: "blocked_publication_committed",
+            },
           });
           expect(await w.work()).toEqual({ ran: false });
           expect(w.counts.launches - launches).toBe(1);
@@ -730,13 +757,19 @@ test(
       expect(offersRetry(await w.card())).toBeTrue();
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
-        body: { error: "blocked_closed" },
+        body: {
+          error: `The pull request of review job ${jobId} is closed or merged (blocked_closed)`,
+          code: "blocked_closed",
+        },
       });
       await w.controlPass();
       expect(await w.card()).toBeUndefined();
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
-        body: { error: "blocked_closed" },
+        body: {
+          error: `The pull request of review job ${jobId} is closed or merged (blocked_closed)`,
+          code: "blocked_closed",
+        },
       });
       expect(await w.cli(["review", "retry", jobId])).toMatchObject({
         exit: 4,
@@ -762,10 +795,14 @@ test(
       expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous" });
       expect(w.actions()).toEqual(["AMBIGUOUS"]);
       expect(offersRetry(await w.card())).toBeFalse();
+      const receipts = () => w.database.sqlite.query("SELECT COUNT(*) AS count FROM review_ingress").get();
+      const before = receipts();
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
-        body: { error: "blocked_publication_unresolved" },
+        body: { error: expect.stringContaining("is unresolved"), code: "blocked_publication_unresolved" },
       });
+      // The refusal is not recorded as an admitted request.
+      expect(receipts()).toEqual(before);
       expect(await w.cli(["review", "retry", jobId])).toMatchObject({
         exit: 4,
         err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("unresolved") } },
@@ -800,7 +837,7 @@ test(
       w.session.mode = "ok";
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
-        body: { error: "blocked_publication_committed" },
+        body: { error: expect.stringContaining("already published"), code: "blocked_publication_committed" },
       });
       expect(await w.work()).toEqual({ ran: false });
       await w.controlPass();
@@ -930,18 +967,22 @@ test(
     const { w, jobId } = await assigned();
     try {
       // A queued, claimable review is live: there is nothing to retry.
-      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({ status: 409, body: { error: "terminal" } });
+      const live = `A review of the pull request of job ${jobId} is already queued or running; there is nothing to retry (terminal)`;
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 409,
+        body: { error: live, code: "terminal" },
+      });
       const refused = await w.cli(["review", "retry", jobId]);
       expect(refused).toMatchObject({
         exit: 4,
         out: undefined,
-        err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("queued or running") } },
+        err: { ok: false, error: { code: "CONFLICT", message: live } },
       });
       expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED", request_authority: "assignment" }]);
 
       expect(await w.http("/dashboard/api/retry", { jobId: UNKNOWN_JOB })).toEqual({
         status: 404,
-        body: { error: "not_found" },
+        body: { error: `Review job ${UNKNOWN_JOB} was not found`, code: "not_found" },
       });
       expect(await w.cli(["review", "retry", UNKNOWN_JOB])).toMatchObject({
         exit: 3,
@@ -2075,7 +2116,7 @@ for (const [ending, tag, code] of [
           expect(await w.card()).toBeUndefined();
           expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
             status: 409,
-            body: { error: "blocked_closed" },
+            body: { error: expect.stringContaining("is closed or merged"), code: "blocked_closed" },
           });
           expect(await w.work()).toEqual({ ran: false });
           // Later passes do not read the closed pull request for its ended review.
@@ -2196,7 +2237,7 @@ for (const repositoryState of ["automatic reviews off", "removed"] as const)
           expect(await w.card()).toBeUndefined();
           expect(await w.http("/dashboard/api/retry", { jobId: job!.id })).toEqual({
             status: 409,
-            body: { error: "blocked_closed" },
+            body: { error: expect.stringContaining("is closed or merged"), code: "blocked_closed" },
           });
 
           w.live.state = "OPEN";
@@ -2237,7 +2278,7 @@ for (const ending of ["CLOSED", "MERGED"] as const)
         expect(await w.card()).toBeUndefined();
         expect(await w.http("/dashboard/api/retry", { jobId: job!.id })).toEqual({
           status: 409,
-          body: { error: "blocked_closed" },
+          body: { error: expect.stringContaining("is closed or merged"), code: "blocked_closed" },
         });
         expect(await w.work()).toEqual({ ran: false });
         expect(w.posts).toEqual([]);
@@ -2296,7 +2337,7 @@ for (const repositoryState of ["automatic reviews off", "removed"] as const)
           expect(await w.card()).toBeUndefined();
           expect(await w.http("/dashboard/api/retry", { jobId: job!.id })).toEqual({
             status: 409,
-            body: { error: "blocked_closed" },
+            body: { error: expect.stringContaining("is closed or merged"), code: "blocked_closed" },
           });
           expect(await w.work()).toEqual({ ran: false });
           expect(w.posts).toEqual([]);
@@ -3269,7 +3310,7 @@ for (const via of ["dashboard", "cli"] as const)
         expect(offersRetry(card)).toBeFalse();
         expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
           status: 409,
-          body: { error: "blocked_publication_unresolved" },
+          body: { error: expect.stringContaining("--unresolved-post"), code: "blocked_publication_unresolved" },
         });
         expect(await w.cli(["review", "retry", jobId])).toMatchObject({
           exit: 4,
@@ -3277,12 +3318,14 @@ for (const via of ["dashboard", "cli"] as const)
         });
         expect(w.actions()).toEqual(["AMBIGUOUS"]);
 
-        if (via === "dashboard")
-          expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true })).toEqual({
+        if (via === "dashboard") {
+          // The confirmation names the head on the card.
+          expect((await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true })).status).toBe(400);
+          expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true, headSha: HEAD_A })).toEqual({
             status: 202,
             body: { status: "requeued", jobId },
           });
-        else
+        } else
           expect(await w.cli(["review", "retry", jobId, "--unresolved-post"])).toEqual({
             exit: 0,
             out: { ok: true, data: { outcome: "requeued" } },
@@ -3310,6 +3353,112 @@ for (const via of ["dashboard", "cli"] as const)
     },
     T,
   );
+
+for (const via of ["dashboard", "cli"] as const)
+  test(
+    `${via}: a confirmed unresolved-POST retry is refused when GitHub's head is no longer the confirmed one`,
+    async () => {
+      const { w, jobId } = await postLost();
+      try {
+        w.live.account = { login: "other-account", id: "202" };
+        await w.rebuild();
+        await reconcile(w, 3);
+        expect(w.actions()).toEqual(["AMBIGUOUS"]);
+        // The pull request moved on after the operator looked at it.
+        const moved = "9".repeat(40);
+        w.live.headSha = moved;
+        if (via === "dashboard")
+          expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true, headSha: HEAD_A })).toEqual({
+            status: 409,
+            body: { error: expect.stringContaining("has a new head"), code: "blocked_head_changed" },
+          });
+        else
+          expect(await w.cli(["review", "retry", jobId, "--unresolved-post"])).toMatchObject({
+            exit: 4,
+            err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("has a new head") } },
+          });
+        expect(w.actions()).toEqual(["AMBIGUOUS"]);
+        expect(
+          w.database.sqlite
+            .query(
+              "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'publication.absent_confirmed_by_operator'",
+            )
+            .get(),
+        ).toEqual({ count: 0 });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "the CLI's --unresolved-post on an older job of the pull request confirms the head of the newest attempt",
+  async () => {
+    const { w, jobId: older } = await assigned("passed-only", { notify: true });
+    try {
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      // The pull request gets a new head; its review's POST is lost and cannot reconcile.
+      const newHead = "4".repeat(40);
+      w.live.headSha = newHead;
+      w.live.requestedAt = new Date(Date.now() + 1_000).toISOString();
+      w.observeRequest();
+      await w.controlPass();
+      const newest = w.jobs().find((job) => job.head_sha === newHead);
+      expect(newest).toBeDefined();
+      expect(newest!.id).not.toBe(older);
+      w.session.mode = "ok";
+      w.live.failPost = true;
+      expect(await w.work()).toEqual({ ran: true });
+      w.live.failPost = false;
+      w.live.account = { login: "other-account", id: "202" };
+      await w.rebuild();
+      await reconcile(w, 3);
+      expect(w.actions()).toEqual(["AMBIGUOUS"]);
+      // The operator retries the older job id from a "Review failed" message; GitHub's head did not move.
+      expect(await w.cli(["review", "retry", older, "--unresolved-post"])).toEqual({
+        exit: 0,
+        out: { ok: true, data: { outcome: "requeued" } },
+        err: undefined,
+      });
+      expect(w.actions()).toEqual(["ABSENT"]);
+      // The confirmation queues the retry; it is not a failed review (only the first run's failure was notified).
+      expect(
+        w.database.sqlite
+          .query<{ payload_json: string }, []>("SELECT payload_json FROM outbox WHERE topic = 'review.failed'")
+          .all()
+          .map((row) => (JSON.parse(row.payload_json) as { code: string }).code),
+      ).toEqual(["runtime_failure"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a head-changed refusal says to retry plainly for the new head",
+  async () => {
+    const { w, jobId } = await postLost();
+    try {
+      w.live.account = { login: "other-account", id: "202" };
+      await w.rebuild();
+      await reconcile(w, 3);
+      w.live.headSha = "9".repeat(40);
+      expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true, headSha: HEAD_A })).toEqual({
+        status: 409,
+        body: {
+          error: `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Use Retry (or Queue review) without the confirmation to review the new head (blocked_head_changed)`,
+          code: "blocked_head_changed",
+        },
+      });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
 
 test(
   "review show reports the completion code of a review ended because its pull request was merged",

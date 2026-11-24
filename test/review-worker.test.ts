@@ -20,6 +20,7 @@ import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
+import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
 import { createReviewDiagnosticStore, REVIEW_DIAGNOSTIC_MAX_AGE_MS } from "../src/runtime/review-diagnostic-store.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories, type ReviewJob } from "../src/storage/repositories.js";
@@ -267,20 +268,78 @@ async function until(check: () => boolean): Promise<void> {
   throw new Error("condition timed out");
 }
 
+test("a second review worker refused by the lock leaves the running worker's provider views alone", async () => {
+  const f = fixture();
+  const release = await acquireNativeFileLock(f.path, 0);
+  try {
+    const configPath = join(f.directory, "config.toml");
+    await writeFile(configPath, "[providers.github]\n");
+    const agentDir = join(f.directory, "gjc-agent");
+    mkdirSync(agentDir);
+    await writeFile(
+      join(agentDir, "models.yml"),
+      "profiles:\n  review-luna:\n    required_providers: [openai-codex]\n    model_mapping:\n      default: openai-codex/gpt-6-luna:low\n",
+    );
+    // A long review of the running worker: its provider view is older than the stale-view age.
+    const view = join(f.directory, ".review-provider-live");
+    mkdirSync(view);
+    const sevenHoursAgo = new Date(Date.now() - 7 * 60 * 60 * 1_000);
+    utimesSync(view, sevenHoursAgo, sevenHoursAgo);
+    const worker = Bun.spawn(
+      [process.execPath, new URL("../src/cli/bin.ts", import.meta.url).pathname, "review-worker"],
+      {
+        env: {
+          ...process.env,
+          PARANG_CONFIG_PATH: configPath,
+          PARANG_DATABASE_PATH: f.path,
+          PARANG_WORKSPACE_ROOT: join(f.directory, "workspaces"),
+          PARANG_GJC_AGENT_DIR: agentDir,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const stderr = new Response(worker.stderr).text();
+    expect(await barrier(worker.exited, 15_000)).toBe(1);
+    expect(await stderr).toContain("native file lock is unavailable");
+    expect(existsSync(view)).toBeTrue();
+  } finally {
+    release();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test.each([
-  ["unset", undefined, 0, "60"],
-  ["45", "45", 0, "45"],
-  ["0", "0", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791"],
-  ["abc", "abc", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791"],
-  ["35792", "35792", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791"],
+  ["unset", undefined, 0, "60", undefined],
+  ["45", "45", 0, "45", undefined],
+  ["0", "0", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791", undefined],
+  ["abc", "abc", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791", undefined],
+  ["35792", "35792", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791", undefined],
+  ["a configured gjc.preset", undefined, 0, "60", "team-review"],
+  ["an unknown gjc.preset", undefined, 1, "GJC model profile is unavailable: missing-preset", "missing-preset"],
 ] as const)(
-  "review-worker start reads PARANG_REVIEW_DEADLINE_MINUTES: %s",
-  async (_label, minutes, exitCode, expected) => {
+  "review-worker start reads PARANG_REVIEW_DEADLINE_MINUTES and checks gjc.preset: %s",
+  async (_label, minutes, exitCode, expected, preset) => {
     const f = fixture();
     let child: ReturnType<typeof Bun.spawn> | undefined;
     try {
       const configPath = join(f.directory, "config.toml");
-      await writeFile(configPath, "[providers.github]\n");
+      await writeFile(configPath, `[providers.github]\n${preset === undefined ? "" : `[gjc]\npreset = "${preset}"\n`}`);
+      // The dedicated GJC directory offers the default preset and one more.
+      const agentDir = join(f.directory, "gjc-agent");
+      mkdirSync(agentDir);
+      await writeFile(
+        join(agentDir, "models.yml"),
+        ["review-luna", "team-review"]
+          .map(
+            (name) =>
+              `  ${name}:\n    required_providers: [openai-codex]\n    model_mapping:\n      default: openai-codex/gpt-6-luna:low\n`,
+          )
+          .join("")
+          .replace(/^/, "profiles:\n"),
+      );
       const fixturePath = join(f.directory, "worker.ts");
       const production = new URL("../src/runtime/production.ts", import.meta.url).pathname;
       await writeFile(
@@ -310,6 +369,7 @@ await import(${JSON.stringify(new URL("../src/cli/bin.ts", import.meta.url).path
         PARANG_DATABASE_PATH: f.path,
         PARANG_WORKSPACE_ROOT: join(f.directory, "workspaces"),
         PARANG_WORKER_METRICS_PORT: String(port),
+        PARANG_GJC_AGENT_DIR: agentDir,
       };
       delete environment.PARANG_REVIEW_DEADLINE_MINUTES;
       if (minutes !== undefined) environment.PARANG_REVIEW_DEADLINE_MINUTES = minutes;
