@@ -63,9 +63,7 @@ flowchart LR
 
 정책은 초기 critic을 정확히 다섯 명으로 정하고, 결론을 공유하기 전에 독립적인 초기 분석을 제출하도록 요구합니다. 담당 축은 최소 책임이지 조사 범위의 상한이 아닙니다. SDK 호스트는 ID A1–A5와 명시적인 `inheritContext: none`을 사용하는 단일 초기 배치, 서로 다른 다섯 critic의 성공한 yield 제출과 완료, 최종 메시지 및 인계 시 미완료 자식 작업이 없음을 기계적으로 확인합니다. 초기 분석 완료 전 추가 배치나 critic 조작·재개는 실행을 무효화하며, 초기 작업이 실패하면 새로운 호스트 시도가 필요합니다. 초기 성공 후 사실 확인은 기존 critic 문맥을 재사용할 수 있습니다. 이 검사는 배정·제출·완료의 증거이지 의미상 독립성, 충분한 조사나 누락 방지를 보장하지 않습니다. 조정은 다수결이나 중복 조사 대신 범위가 명확한 사실 확인과 중요한 충돌·고영향 후보 기각에 대한 독립 반증을 사용합니다. 영속 데이터가 바뀌는 경우 base가 남긴 상태를 head의 시작·복구 경로에 대입하고 중단 시점과 guard 실행 순서를 확인합니다. 구조화된 결과와 불변 소스 인용 검증은 계속 코드가 강제합니다.
 
-각 레인은 `critic` 모델 역할을 사용합니다. Parang은 실행 중 일회성 리뷰 체크아웃의 `.gjc/agents/critic.md`에 읽기 전용 [PR 코드 리뷰 critic 계약](src/runtime/gjc-review-critic.txt)을 제공하여, GJC의 기본 계획 검토 계약 대신 프로젝트 에이전트로 로드합니다. 실행 종료 시 해당 파일을 제거하며 공유 모델 인증 상태와 프리셋 매핑은 변경하지 않습니다. 기존 critic 파일이나 심볼릭 링크인 에이전트 디렉터리는 덮어쓰지 않고 실행을 중단합니다. 부모 프롬프트와 critic 계약 모두 리뷰 정책 식별자에 반영됩니다.
-
-Discovery also rejects any Markdown role declaring `name: critic` and symlinked Markdown agent files without overwriting them. The critic excludes mutating LSP tools and restricts shell access to read-only Git commands.
+각 레인은 `critic` 모델 역할을 사용합니다. Parang은 실행하는 동안 일회성 리뷰 체크아웃의 `.gjc/agents/critic.md`에 읽기 전용 [PR 코드 리뷰 critic 계약](src/runtime/gjc-review-critic.txt)을 두어, 프로젝트 에이전트 탐색을 통해 GJC에 내장된 계획 검토용 critic 계약을 대신합니다. 이 파일은 실행이 끝나면 지우며, 공유 프로바이더 상태와 프리셋 매핑은 바꾸지 않습니다. 기존 critic 파일, `name: critic`을 선언한 Markdown 역할 파일, 심볼릭 링크인 에이전트 디렉터리나 Markdown 파일이 있으면 덮어쓰지 않고 실행을 실패시킵니다. 이 역할에서는 내용을 바꾸는 LSP 도구를 빼고, 셸은 읽기 전용 Git 명령으로만 제한합니다. 부모 프롬프트와 critic 계약은 모두 리뷰 정책 식별자에 반영됩니다.
 
 | 축 | 확인하는 것 |
 | :--- | :--- |
@@ -84,11 +82,13 @@ Discovery also rejects any Markdown role declaring `name: critic` and symlinked 
 | 다른 사람의 PR이고 현재 내게 리뷰 요청이 없음 | `COMMENT` 리뷰 + 본문의 검토 결과. 단, 그 PR에 내가 남긴 `COMMENT` 외 마지막 리뷰가 dismiss되지 않은 `CHANGES_REQUESTED`면 `APPROVE` 또는 `REQUEST_CHANGES` |
 | 내 PR이고 `commentOnSelfReview = false` | 자체 리뷰 게시를 허용하지 않음 |
 
-`COMMENT`는 이슈 댓글이나 정식 승인이 아니라 **특정 커밋에 묶인 GitHub 네이티브 리뷰**입니다. GitHub은 내가 남긴 `CHANGES_REQUESTED`를(어느 head에 남겼든) 내가 이후 `APPROVED`나 `CHANGES_REQUESTED`를 다시 제출할 때까지 병합 차단으로 유지하며, 이후의 `COMMENT`로는 풀리지 않습니다. 그래서 그 차단이 남아 있으면 요청받지 않은 리뷰도 정식 리뷰로 게시합니다. 승인 결과면 차단이 풀리고, 변경 요청 결과면 차단이 그대로 유지됩니다. dismiss된 리뷰는 더 이상 차단하지 않으며, 그 이전의 `CHANGES_REQUESTED`도 되살아나지 않습니다. 차단은 이후 리뷰가 실제로 게시되어야 풀리므로, 재리뷰가 대기열에 들어가지 못한 PR은 누군가 리뷰를 dismiss할 때까지 차단된 채로 남습니다. GJC와 critic은 분석만 수행합니다. Parang은 정확한 head에 대응하는 구조화된 결과와 소스 인용을 검증하고, 두 게시 방식에 동일한 표준 렌더러를 적용한 뒤 호스트가 소유하는 v2 마커 하나를 추가합니다. 결정론적 리뷰 POST는 영속적인 게시 펜스 뒤에서만 실행됩니다. 출력이 잘못되었거나 권한이 바뀌면 게시를 거부하며, POST 성공 여부가 불확실하면 무작정 재시도하지 않고 게시 증거를 대조합니다.
+`COMMENT`는 이슈 댓글이나 정식 승인이 아니라 **특정 커밋에 묶인 GitHub 네이티브 리뷰**입니다. GitHub은 내가 남긴 `CHANGES_REQUESTED`를(어느 head에 남겼든) 내가 이후 `APPROVED`나 `CHANGES_REQUESTED`를 다시 제출할 때까지 병합 차단으로 유지하며, 이후의 `COMMENT`로는 풀리지 않습니다. 그래서 그 차단이 남아 있으면 요청받지 않은 리뷰도 정식 리뷰로 게시합니다. 승인 결과면 차단이 풀리고, 변경 요청 결과면 차단이 그대로 유지됩니다. dismiss된 리뷰는 더 이상 차단하지 않으며, 그 이전의 `CHANGES_REQUESTED`도 되살아나지 않습니다. 차단은 이후 리뷰가 실제로 게시되어야 풀리므로, 재리뷰가 대기열에 들어가지 못한 PR은 누군가 리뷰를 dismiss할 때까지 차단된 채로 남습니다. GJC와 critic은 분석만 수행합니다. Parang은 정확한 head에 대응하는 구조화된 결과와 소스 인용을 검증하고, 두 게시 방식에 동일한 표준 렌더러를 적용한 뒤 호스트가 소유하는 v2 마커 하나를 추가합니다. 결정론적인 `gh api` 리뷰 POST는 영속적인 게시 펜스 뒤에서만 실행됩니다. 출력이 잘못되었거나 권한이 바뀌었거나 증거가 없으면 게시하지 않습니다. POST 성공 여부가 불확실하면 자동으로 두 번째 POST를 보내지 않고 조정(reconciliation)으로 넘깁니다. 요청 메타데이터를 검증할 수 없으면 게시 방식을 추측하지 않습니다.
 
-SDK 코디네이터에는 읽기·검색, 허용된 Git 조회와 critic 위임만 노출됩니다. GitHub 문맥은 호스트가 읽기 전용으로 제공하며, 모델 프로세스에는 GitHub 토큰을 전달하지 않습니다. Critic의 셸 명령 접두사도 제한됩니다. Linux Bubblewrap은 코디네이터와 모든 critic이 상속하는 파일시스템 보기를 추가로 제한합니다. 다른 리뷰의 체크아웃과 보존된 호스트 분석은 부모 경로·심볼릭 링크·Git 파일 인자로도 읽을 수 없습니다. 현재 체크아웃, 신뢰하는 런타임·시스템 파일, 시도별로 비밀을 제거한 프로바이더 뷰, 비공개 임시 파일, 이번 시도의 SDK 체크포인트·소켓만 필요한 범위에서 노출합니다. 격리를 시작하지 못하면 실행을 거부하며 비격리 대체 경로는 없습니다. 프로바이더 통신을 위한 네트워크는 유지되며 같은 사용자 권한의 실행 파일·프로바이더 상태·SDK 내부 구현은 여전히 신뢰 대상입니다. 리뷰 런타임은 PR 코드나 테스트를 실행하지 않습니다.
+SDK는 코디네이터에게 읽기·검색, 허용된 Git 조회, critic 위임만 허용하고, critic에게는 범위가 제한된 읽기 전용 셸 명령 접두사만 줍니다. GitHub 문맥은 자격 증명을 가진 모델 셸이 아니라 호스트가 제공합니다. 일반 셸 명령, 외부 게시 도구, 확장 기능, MCP 자동 로드는 코디네이터에게 노출되지 않습니다. Linux Bubblewrap은 코디네이터와 모든 critic이 물려받는 파일시스템 보기를 추가로 제한합니다. 다른 리뷰의 체크아웃과 보존된 호스트 분석은 부모 경로·심볼릭 링크·Git 파일 인자로도 읽을 수 없습니다. 허용된 체크아웃, 신뢰하는 런타임·시스템 파일, 시도별로 비밀을 걸러 낸 프로바이더 뷰, 비공개 임시 파일, 이번 시도의 SDK 체크포인트·소켓만 보이며, 실제 프로바이더 디렉터리는 마운트하지 않습니다. 격리에 실패하면 실행을 거부하며 격리 없이 실행하는 대체 경로는 없습니다. 프로바이더 통신을 위한 네트워크는 열려 있고, 같은 사용자 권한의 신뢰된 실행 파일·프로바이더 상태·SDK 내부 구현은 여전히 신뢰 경계 안에 있습니다. 서비스 계정도 그에 맞게 분리하세요. 리뷰 런타임은 PR 코드나 테스트를 실행하지 않습니다.
 
-비공개 진단 자료는 `PARANG_WORKSPACE_ROOT/.review-diagnostics`에 남아 실패한 체크아웃을 정리해도 보존됩니다. 크기가 제한된 실행 메타데이터와 가능한 경우 비밀정보를 가린 스키마 유효 최종 분석만 저장하며, 중간 사고·도구 원문·프로바이더 상태는 수집하지 않습니다. SDK가 생성하는 텍스트 캐시는 시도별로 격리하고 원문 오류·크래시 로그는 리뷰에서 노출하지 않습니다. 리뷰 뷰에는 비밀이 아닌 프로바이더 설정만 들어가며, 호스트 측 auth broker가 실제 프로바이더 저장소를 소유합니다. 리뷰는 루프백 엔드포인트와 bearer 토큰, 비밀이 아닌 시작 스냅샷만 사설 stdin으로 받고, `<GJC_CODING_AGENT_DIR>/.env`의 변수를 가리키는 저장된 자격 증명은 그 호스트 broker가 해석합니다. 그 파일에 변수로만 있고 이를 가리키는 저장된 자격 증명이 없는 키는 리뷰에서 쓸 수 없습니다. worker 전용 프로필을 사용하세요. 리뷰는 취소·정체 감지를 위해 호스트 PID 네임스페이스와 호스트 `/proc`을 유지하며, worker·리뷰 프로세스·auth broker는 `PR_SET_DUMPABLE=0`을 설정해 같은 UID의 다른 프로세스가 `/proc/<pid>/{mem,root,fd,environ}`을 읽지 못하게 합니다. 이는 PID 네임스페이스 격리가 아니며, dumpable 설정을 적용할 수 없는 호스트에서는 `kernel.yama.ptrace_scope>=1`을 배포 전제 조건으로 요구합니다. 잘못된 출력은 기각 메타데이터와 digest로만 남깁니다. 보존 기간과 해석상의 한계는 [운영 문서](docs/rollout-runbook.md#retained-review-diagnostics)를 참고하세요.
+비공개 진단 자료는 `PARANG_WORKSPACE_ROOT/.review-diagnostics`에 남아 실패한 체크아웃을 정리해도 보존됩니다. 크기가 제한된 실행 메타데이터와, 가능한 경우 비밀정보를 가린 스키마 유효 최종 분석만 남기며, 중간 추론·도구 원문·프로바이더 상태는 남기지 않습니다. SDK가 만드는 텍스트 캐시는 시도별 비공개 영역에 두고, SDK의 원본 사후 분석 로그는 리뷰 뷰에서 쓸 수 없습니다. 리뷰 뷰에는 비밀이 아닌 프로바이더 설정만 들어갑니다. 실제 프로바이더 저장소는 호스트 측 auth broker가 소유하며, 리뷰는 그 broker의 루프백 엔드포인트와 bearer 토큰, 비밀이 아닌 시작 스냅샷만 비공개 stdin 채널로 받은 뒤 broker를 통해 자격 증명을 얻습니다. 갱신된 자격 증명은 호스트 저장소에만 남으므로 자격 증명이 든 프로바이더 파일은 마운트되지 않습니다. `<GJC_CODING_AGENT_DIR>/.env`의 변수를 가리키는 저장된 자격 증명은 샌드박스가 아니라 그 호스트 broker가 해석합니다. 그 파일에 변수로만 있고 이를 가리키는 저장된 자격 증명이 없는 키는 리뷰에서 쓸 수 없습니다. worker 전용 프로필을 사용하세요.
+
+잠정적인 경계: 취소와 정체 감지가 호스트에서 보이는 자식 PID에 의존하므로, 리뷰는 호스트 PID 네임스페이스와 호스트가 마운트한 `/proc`을 그대로 씁니다. worker, 리뷰 프로세스, auth broker는 `PR_SET_DUMPABLE=0`을 설정하므로 `kernel.yama.ptrace_scope=0`이어도 같은 UID의 다른 프로세스는 `/proc/<pid>/{mem,root,fd,environ}`에 접근할 수 없습니다. `stat`과 `cmdline`은 계속 읽을 수 있습니다. 이는 PID 네임스페이스 격리가 아니며 호스트의 PID 항목은 그대로 보입니다. dumpable 설정을 적용하지 못하는 경우에 대비해 `kernel.yama.ptrace_scope>=1`을 배포 전제 조건으로 두세요. 잘못된 출력은 기각 메타데이터와 digest로만 남깁니다. 보존 기간과 해석상의 한계는 [운영 문서](docs/rollout-runbook.md#retained-review-diagnostics)를 참고하세요.
 
 ## 시작하기
 
@@ -121,7 +121,7 @@ export PATH="$HOME/.local/bin:$PATH"
 parang --help
 ```
 
-The user-prefix installer copies runtime sources/assets and production dependencies to `<prefix>/lib/parang`, exposing the executable `<prefix>/bin/parang`. Keep Bun 1.4.0 or newer on PATH, matching the bundled GJC engine minimum; Node alone is insufficient. No administrator access or package publication is needed. Installation is independent of the source checkout and refuses existing paths; use a fresh prefix for upgrades. Remove only the owned executable and `lib/parang` directory to uninstall. Developer-only launch: `bun run cli -- <command>`. See the [English CLI contract](README.md#5-add-a-repository-and-manage-reviews-in-the-browser) and `parang help review status` for observation freshness and history semantics.
+사용자 prefix 설치 프로그램은 런타임 소스·자산 전체를 복사하고 운영 의존성을 `<prefix>/lib/parang`에 설치합니다. `<prefix>/bin/parang`은 이 체크아웃을 가리키는 별칭이나 링크가 아닌 실제 실행 파일입니다. 번들된 GJC 엔진의 최소 요구 버전에 맞춰 PATH에 **Bun 1.4.0 이상**을 두세요(CI는 1.4.2로 고정). 설치한 뒤에는 어느 디렉터리에서나 명령을 쓸 수 있으며, Node만으로는 실행되지 않습니다. 레지스트리 배포, 관리자 권한, 서비스, 전역 런타임 설정은 필요하지 않습니다. 기존 설치는 덮어쓰지 않으므로, 업그레이드할 때는 새 prefix에 설치하고 PATH를 바꾼 뒤 이전 prefix만 지우세요. 기본 설치를 제거하려면 `$HOME/.local/bin/parang`과 `$HOME/.local/lib/parang`을 삭제합니다. 개발용으로 소스에서 직접 실행할 때는 `bun run cli -- <command>`를 씁니다.
 
 ### 2. 서비스 기본 설정
 
@@ -137,7 +137,7 @@ TOML
 parang config validate "$HOME/.config/parang/config.toml"
 ```
 
-이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다. 고급 설정은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가합니다. 채팅의 `review <PR URL>`은 대시보드의 **Queue review**와 같은 수동 요청입니다(읽을 수 있는 PR이면 무엇이든, CI를 기다리지 않음). `status [job-id]`는 대기·실행 중인 리뷰 작업을 보여 주고, `cancel <job-id>`는 대시보드의 Stop처럼 그 작업을 멈춥니다.
+이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다. 고급 설정은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가합니다. 채팅의 `review <PR URL>`은 대시보드의 **Queue review**와 같은 수동 요청입니다(읽을 수 있는 PR이면 무엇이든, CI를 기다리지 않음). `status [job-id]`는 대기·실행 중인 리뷰 작업을 보여 주고, `cancel <job-id>`는 대시보드의 Stop처럼 그 작업을 멈춥니다(이미 GitHub에 리뷰를 게시하고 있는 작업은 멈출 수 없으며, 채팅이 그렇게 알려 줍니다).
 
 저장소와 저장소 설정, 동시 실행 수는 DB에 저장되며 대시보드나 `parang repo ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패하면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`.
 
@@ -211,9 +211,9 @@ parang review-worker
 
 **Reviews → Review executions**는 이전 controller session ID 대신 실제 워커 실행 이력을 최대 200개 표시하며, 실행 중인 작업이 먼저 나옵니다. 탭이 보이는 동안 5초마다 갱신되고, 각 행에서 해당 시도의 상태·안전하게 분류된 실패 사유·워커 시작 및 종료 시각(브라우저 현지 시간대)과 GitHub에서 확인된 리뷰 링크를 볼 수 있습니다. **Comment review**는 승인이 아니며, 검증된 결과가 없는 **Completed**도 게시 성공을 뜻하지 않습니다. 재시도 이력은 별도 행으로 유지합니다. 에이전트·lane별 세부 진행률과 원본 로그는 이 목록에 제공하지 않습니다. **Stop**은 표시된 실행 시도에만 적용되며, 대기 요청은 Overview에서 확인합니다.
 
-이 흐름에서는 CLI 리뷰 명령이 필요하지 않습니다. 목록에 있고 **Automatic reviews**가 켜진 저장소에 들어오는 유효한 GitHub 리뷰 요청은 자동으로 관찰·처리합니다.
+이 흐름에서는 CLI 리뷰 명령이 필요하지 않습니다. 유효한 GitHub 리뷰 요청도 자동으로 처리하지만, 목록에 있고 **Automatic reviews**가 켜진 저장소에서 설정된 계정 자체에 리뷰를 요청한 경우에만 그렇습니다. 계정이 속한 팀에 요청한 리뷰는 처리하지 않습니다.
 
-**저장소 목록:** 목록의 저장소마다 **Automatic reviews** 스위치, **Require passed CI**, **Webhook**, **Self-review COMMENT**, **CI source**, **Required checks**(한 줄에 하나) 설정과 **Remove** 버튼이 있습니다. Require passed CI, Self-review COMMENT, CI source, required checks를 바꾸면 `repo update`와 마찬가지로 이전 설정으로 대기·실행 중이던 리뷰가 새 설정으로 다시 대기열에 들어갑니다(실행 중이던 리뷰는 중단된 뒤 다시 실행됩니다). 리뷰 POST가 이미 펜스된 리뷰는 재조정이 마무리합니다. 자동 리뷰를 끄면 저장소와 나머지 설정은 목록에 그대로 두고 새 자동 리뷰를 멈추며 webhook도 끕니다. 자동 리뷰를 다시 켜도 webhook은 다시 켜지지 않으니 **Webhook** 설정이나 `repo update <id> --use-webhook true`로 켭니다. 자동 리뷰가 꺼진 저장소에서는 webhook을 켤 수 없으며 두 방법 모두 거절합니다. webhook을 설정하지 못하면(예: `PARANG_GITHUB_WEBHOOK_URL` 미설정) 그 이유가 **Webhook** 설정 아래와 `repo show`(`runtime.repositories[].webhookLastError`)에 표시됩니다. **Remove**는 저장소를 목록에서 뺍니다. 어느 쪽도 이미 대기·실행 중인 리뷰를 취소하지 않으며(취소는 리뷰별 Stop으로 합니다. PR을 닫으면 그 리뷰는 끝납니다), 수동 리뷰도 계속 됩니다. 대기·실행 중인 리뷰 없이 CI나 승인을 기다리던 리뷰 요청은 자동 리뷰가 꺼져 있거나 저장소를 뺀 동안 보드에서 사라지고, 다시 켜면 돌아옵니다. 뺀 저장소를 **Add repository**나 `repo add`로 다시 추가하면 같은 id·설정·이력을 가진 저장소가 목록에 돌아옵니다. 자동 리뷰가 켜진 저장소의 GitHub 조회가 실패하면(예: 저장소가 삭제됐거나 계정이 접근 권한을 잃어 *repository not found or not accessible*로 표시) 목록의 저장소 이름 아래에 어떤 조회가 실패하는지와 마지막 성공 시각이 나오고, `parang repo show <id> --json`의 `runtime.repositories[0].discoveryErrors`에도 같은 내용이 나옵니다. 다른 저장소는 매 주기 그대로 조회합니다.
+**저장소 목록:** 목록의 저장소마다 **Automatic reviews** 스위치, **Require passed CI**, **Webhook**, **Self-review COMMENT**, **CI source**, **Required checks**(한 줄에 하나) 설정과 **Remove** 버튼이 있습니다. **Required checks**는 반드시 있어야 할 체크 이름을 더할 뿐입니다. **Require passed CI**가 켜져 있으면 자동 리뷰는 그 head의 모든 체크가 통과하거나 건너뛰어질 때까지 기다리며, 목록의 체크는 그중에 정확히 한 번씩 있어야 합니다. 조건을 목록의 체크로 좁히는 것이 아니며, 체크가 하나도 없는 head는 통과하지 못합니다. 따로 빼 주는 체크가 없으므로, 리뷰가 게시되어야 통과하는 체크가 있는 저장소의 자동 리뷰는 계속 기다립니다. 그런 저장소에서는 **Queue review**를 쓰거나 Require passed CI를 끄세요. 설정과 관계없이 자동 리뷰는 head의 체크가 실행 중인 동안 기다리고, 수동 리뷰는 어느 쪽도 기다리지 않습니다. Require passed CI, Self-review COMMENT, CI source, required checks를 바꾸면 `repo update`와 마찬가지로 이전 설정으로 대기·실행 중이던 리뷰가 새 설정으로 다시 대기열에 들어갑니다(실행 중이던 리뷰는 중단된 뒤 다시 실행됩니다). 리뷰 POST가 이미 펜스된 리뷰는 재조정이 마무리합니다. 자동 리뷰를 끄면 저장소와 나머지 설정은 목록에 그대로 두고 새 자동 리뷰를 멈추며 webhook도 끕니다. 자동 리뷰를 다시 켜도 webhook은 다시 켜지지 않으니 **Webhook** 설정이나 `repo update <id> --use-webhook true`로 켭니다. 자동 리뷰가 꺼진 저장소에서는 webhook을 켤 수 없으며 두 방법 모두 거절합니다. webhook을 설정하지 못하면(예: `PARANG_GITHUB_WEBHOOK_URL` 미설정) 그 이유가 **Webhook** 설정 아래와 `repo show`(`runtime.repositories[].webhookLastError`)에 표시됩니다. **Remove**는 저장소를 목록에서 뺍니다. 어느 쪽도 이미 대기·실행 중인 리뷰를 취소하지 않으며(취소는 리뷰별 Stop으로 합니다. PR을 닫으면 그 리뷰는 끝납니다), 수동 리뷰도 계속 됩니다. 대기·실행 중인 리뷰 없이 CI나 승인을 기다리던 리뷰 요청은 자동 리뷰가 꺼져 있거나 저장소를 뺀 동안 보드에서 사라지고, 다시 켜면 돌아옵니다. 뺀 저장소를 **Add repository**나 `repo add`로 다시 추가하면 같은 id·설정·이력을 가진 저장소가 목록에 돌아옵니다. 자동 리뷰가 켜진 저장소의 GitHub 조회가 실패하면(예: 저장소가 삭제됐거나 계정이 접근 권한을 잃어 *repository not found or not accessible*로 표시) 목록의 저장소 이름 아래에 어떤 조회가 실패하는지와 마지막 성공 시각이 나오고, `parang repo show <id> --json`의 `runtime.repositories[0].discoveryErrors`에도 같은 내용이 나옵니다. 다른 저장소는 매 주기 그대로 조회합니다.
 
 **Stop 보호:** 두 탭 모두 화면에 표시된 실행 시도만 중단합니다. Overview의 대기 요청 취소는 해당 대기 상태가 그대로인 경우에만 적용되며, 확인 전에 실행이 시작되거나 재시도되면 새 작업을 중단하는 대신 거부합니다. 충돌 시 새로고침 후 현재 카드를 확인하세요.
 
@@ -252,9 +252,11 @@ parang runtime concurrency set 3 --json
 parang runtime concurrency set 0 --json
 ```
 
-Concurrency is a durable simultaneous-PR limit (0..32); zero pauses starts and active reviews drain. `review status` is a read-only local observation, not a live GitHub access/head check. It never registers or requests a review. History is paginated independently of the current-head job; completed jobs do not prove publication. See `parang review status --help` for dispositions and limitations.
+동시 실행 수는 **0부터 32까지**의 영속적인 동시 PR 한도이며, 리뷰 하나 안의 하위 에이전트 수가 아닙니다. 0이면 새 리뷰를 시작하지 않고, 값을 줄이면 진행 중인 리뷰는 취소되지 않고 끝까지 실행됩니다.
 
-If the latest request and CI observations share a timestamp but disagree on the head, `review status` reports `ambiguous_head` with null `observedHead.sha` and `currentJob` rather than guessing their order. Historic jobs without a bound GitHub host have a null `pullRequestUrl` until the host is explicitly bound.
+`review status`는 `github.com` PR URL(또는 등록된 엔터프라이즈 호스트·저장소와 정확히 일치하는 식별자)에 대해 데몬이 가진 증거만 읽습니다. 저장소 등록, 대기열 추가, 비공개 PR 정보 조회, GitHub 접근 권한 확인은 하지 않습니다. `remoteAccess: not_checked`는 원격 PR이 없는지, 비공개인지, 접근할 수 없는지를 실시간으로 구분할 수 없다는 뜻입니다. `never_seen`과 `registration`은 알 수 없는 PR과 등록되지 않은 저장소를 구분하고, `registered_no_review`는 관찰된 PR에 작업이 없다는 뜻입니다. `stale_head`는 이전 head의 작업만 있다는 뜻입니다. `observedHead`에는 출처와 관찰 시각이 함께 나오며, **GitHub의 현재 head를 보장하지 않습니다**. `currentJob`은 그 head의 가장 최근 요청으로, 이력 페이지와 무관합니다. `latestJob`은 이전 head를 가리킬 수 있습니다. `history.hasMore`로 범위를 나눠 페이지를 조회합니다. 네이티브 시도와 게시 식별자·상태·대상·판정은 기록되어 있을 때 표시됩니다. 완료된 작업만으로는 리뷰가 게시되었다는 증거가 되지 않으며, 원본 오류나 토큰은 반환하지 않습니다. PR 링크가 기준 링크이며, 이 로컬 조회에서는 리뷰별 URL을 제공하지 않습니다.
+
+마지막 요청 관찰과 CI 관찰의 시각이 같은데 head가 서로 다르면, `review status`는 순서를 추측하지 않고 `ambiguous_head`를 보고하며 `observedHead.sha`와 `currentJob`을 null로 둡니다. 마찬가지로 GitHub 호스트가 바인딩되지 않은 저장소의 과거 작업은 호스트를 명시적으로 바인딩할 때까지 `pullRequestUrl`이 null입니다.
 
 게시 필드는 작업의 현재 evidence epoch만 나타냅니다. 작업을 더 새로운 요청에 재사용하면 이전 게시 기록은 보존되지만 CLI 리뷰 조회에는 표시되지 않습니다.
 
@@ -264,9 +266,26 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
 
-Repository policy edits survive restart unchanged. Ordinary remote control commands do not open SQLite. The explicit offline recovery commands `repo bind-host`, `repo recovery-list`, and `repo attest-publication` open the configured local database; follow the operator recovery procedure before using them. Every remote CLI connection requires authenticated HTTPS, including loopback, because a different local UID can occupy an HTTP port and capture the bearer while the daemon is stopped. Certificate chain/hostname verification is mandatory; inherited proxies are ignored and HTTP is rejected before sending credentials. Use an existing trusted HTTPS proxy, or configure both `PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE` before starting the single daemon to enable TLS on its existing listener. For a private CA, provide its public PEM via `PARANG_CONTROL_CA_FILE`; protect the server key and never distribute it. SSH tunnels retain verified TLS. See the [English TLS setup](README.md#5-add-a-repository-and-manage-reviews-in-the-browser) for an unprivileged local certificate example. This deliberately tightens the original loopback HTTP exception; dashboard Basic/trusted-tailnet authentication still does not authorize the machine API. Native process startup also requires Linux `setsid` on PATH; development TLS tests require OpenSSL.
+저장소 정책 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다. 일반 원격 제어 명령은 SQLite를 열지 않습니다. 반면 명시적인 오프라인 복구 명령 `repo bind-host`, `repo recovery-list`, `repo attest-publication`은 설정된 로컬 DB를 엽니다. 사용하기 전에 운영자 복구 절차를 따르세요. **모든 원격 CLI 연결은 루프백을 포함해 인증된 HTTPS가 필요합니다.** 데몬이 멈춘 사이 다른 로컬 UID가 비특권 HTTP 포트를 차지해 bearer 토큰을 가로챌 수 있기 때문입니다. 평문 HTTP는 자격 증명을 보내기 전에 거부합니다. 직접 TLS 연결은 상속된 프록시 설정을 무시하고, 인증서 체인과 호스트 이름을 검증하며, 검증을 건너뛰는 옵션이 없습니다. `--endpoint <URL>`은 `PARANG_CONTROL_URL`보다 우선합니다. 대시보드 Basic 인증과 trusted-tailnet 모드는 `/control/v1`을 인증하지 않습니다.
 
-Offline recovery requires `PARANG_DATABASE_PATH`; `PARANG_CONFIG_PATH` selects the configuration file and defaults to `/etc/parang/config.toml`. Opening the database can create or migrate its schema. Host binding and publisher attestation write audited durable evidence; use them only under the documented operator procedure.
+오프라인 복구에는 `PARANG_DATABASE_PATH`가 필요하며, `PARANG_CONFIG_PATH`로 설정 파일을 지정합니다(기본값 `/etc/parang/config.toml`). DB를 열면 스키마가 생성되거나 마이그레이션될 수 있습니다. 호스트 바인딩과 게시자 증명은 감사 기록이 남는 영속 증거를 쓰므로, 문서화된 운영자 절차에 따라서만 사용하세요.
+
+신뢰할 수 있는 인증서를 쓰는 기존 HTTPS reverse proxy를 사용하거나, 하나뿐인 데몬을 시작하기 **전에** `PARANG_TLS_CERT_FILE`과 `PARANG_TLS_KEY_FILE`을 모두 설정해 기존 리스너에서 TLS를 켭니다(그러면 대시보드·webhook·제어 URL이 모두 HTTPS가 됩니다). 개인 키는 데몬 소유자만 읽을 수 있게 제한하세요. 사설 CA를 쓴다면 CLI에는 `PARANG_CONTROL_CA_FILE`로 공개 PEM 인증서만 주고, 서버 키는 절대 배포하지 마세요. 로컬 개발 환경에서는 관리자 권한 없이 사설 인증서를 만들 수 있습니다.
+
+```bash
+mkdir -p "$HOME/.config/parang/tls"
+chmod 700 "$HOME/.config/parang/tls"
+openssl req -x509 -newkey rsa:3072 -nodes -days 30 -subj '/CN=localhost' \
+  -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1' \
+  -keyout "$HOME/.config/parang/tls/key.pem" -out "$HOME/.config/parang/tls/cert.pem"
+chmod 600 "$HOME/.config/parang/tls/key.pem"
+export PARANG_TLS_CERT_FILE="$HOME/.config/parang/tls/cert.pem"
+export PARANG_TLS_KEY_FILE="$HOME/.config/parang/tls/key.pem"
+export PARANG_CONTROL_CA_FILE="$PARANG_TLS_CERT_FILE"
+# 이 변수들로 설정된 데몬 하나를 시작합니다. 두 번째 인스턴스는 띄우지 마세요.
+```
+
+polling과 대시보드만 쓰는 HTTP 데몬이거나 신뢰하는 HTTPS proxy가 TLS를 종료한다면 TLS 파일은 선택 사항입니다. 다만 CLI 자체는 HTTP를 절대 허용하지 않습니다. SSH 터널을 쓸 때도 터널 안에서 검증된 TLS를 유지해야 합니다. 이는 네이티브 리뷰가 다른 UID의 포트 탈취 가능성을 찾아낸 뒤, #34의 원래 신뢰 루프백 HTTP 예외를 의도적으로 강화한 것입니다.
 
 `--json`은 stdout에 `{ok:true,data}`, 오류 시 stderr에 `{ok:false,error:{code,message,diagnosticId?}}`를 반환합니다. 데몬이 실패를 로그로 남길 수 있을 때는 요청별 임의 `diagnosticId`가 추가되며, 이 값은 데몬 진단 로그 줄의 `[diagnostic …]`과 일치합니다. 텍스트 모드는 같은 접미사를 덧붙이고, 로그가 남지 않은 실패에는 이 필드가 없습니다. 종료 코드는 성공 `0`, 사용법 `2`, 미발견 `3`, 충돌 `4`, 연결·인증 불가 `5`, 예상 밖 오류 `1`입니다. RPC가 성공해도 `data`의 도메인 결과가 `live`나 `pending`일 수 있으므로 확인하세요. 자격증명은 명령 인자가 아닌 환경변수로 전달합니다. MCP, wait/watch, 통신 요청 중복 제거, Unix socket은 구현 범위에 포함하지 않습니다.
 
@@ -279,13 +298,13 @@ Offline recovery requires `PARANG_DATABASE_PATH`; `PARANG_CONFIG_PATH` selects t
 ### 기억할 네 가지
 
 **1. Stop과 Hide는 다릅니다.**\
-Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 Retry 전까지 다시 실행되지 않으며, 재시작·폴링·CI 변경으로 풀리지 않습니다. 같은 PR에 새 커밋이나 force-push로 새 head가 생기면 평소처럼 리뷰합니다. Hide는 카드만 치우며, 중단 상태와 리뷰 이력은 보존합니다. 명시적 Retry만 새 증거를 확인하고 Stop을 해제합니다. Retry는 실패하거나 취소된 리뷰의 카드에도 표시되며, 필수 CI를 기다리지 않고 바로 실행됩니다. 리뷰 POST 결과가 확정되지 않은 카드에서는 Retry가 먼저 GitHub에서 PR을 확인하라고 묻습니다. 그 head에 Parang 리뷰가 게시되지 않았을 때만 확인을 누르세요. 이미 게시되어 있다면 두 번째 리뷰가 게시됩니다.
+Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 Retry나 새 수동 요청 전까지 다시 실행되지 않으며, 재시작·폴링·CI 변경으로 풀리지 않습니다. 같은 PR에 새 커밋이나 force-push로 새 head가 생기면 평소처럼 리뷰합니다. Hide는 카드만 치우며, 중단 상태와 리뷰 이력은 보존합니다. 명시적인 Retry나 수동 리뷰 요청(**Queue review**, `review request`, 채팅 `review`)만 새 증거를 확인하고 Stop을 해제합니다. Retry는 실패하거나 취소된 수동 리뷰의 카드에도 표시되고, 자동 리뷰라면 GitHub 리뷰 요청이 아직 열려 있는 동안 카드에 표시됩니다. `review retry <job-id>`는 실패하거나 취소된 리뷰라면 무엇이든 다시 실행합니다. 필수 CI를 기다리지 않고 바로 실행됩니다. 리뷰 POST 결과가 확정되지 않은 카드에서는 Retry가 먼저 GitHub에서 PR을 확인하라고 묻습니다. 그 head에 Parang 리뷰가 게시되지 않았을 때만 확인을 누르세요. 이미 게시되어 있다면 두 번째 리뷰가 게시됩니다. 확인은 카드에 표시된 head에만 적용되므로, 그사이 PR에 새 head가 생겼다면 아무것도 정리하거나 대기열에 넣지 않습니다. PR을 다시 확인하세요.
 
 **2. 모델 설정 변경에 worker 재시작은 필요 없습니다.**\
 `gjc.preset`은 실행 시작 때 다시 읽습니다. 대기 작업은 새 값을, 이미 실행 중인 작업은 시작 당시 값을 사용합니다. 설정 파일은 원자적으로 교체하세요. 이 동작은 프리셋에 한정되며, 다른 설정 전체를 hot-reload하는 것은 아닙니다.
 
 **3. Heartbeat는 진행률이 아닙니다.**\
-각 네이티브 리뷰에는 독립적인 호스트 실행 제한이 적용됩니다. 기본값은 60분이며, 워커 환경의 `PARANG_REVIEW_DEADLINE_MINUTES`로 분 단위 정수를 지정해 바꿀 수 있습니다(0, 정수가 아닌 값, 35791보다 큰 값이면 워커가 시작하지 않습니다). 이는 조사 목표 시간이 아니라 안전 상한입니다. 워커에는 리뷰 전체를 묶는 실행 제한이 없으며, 하위 명령은 `timeoutMs: null`을 사용하므로 명령 실행기의 기본 10분 제한이 분석을 중단하지 않습니다. SDK 제어 프롬프트 임대 시간은 기본 60분, 최대 실행 시간은 6시간입니다. 네이티브 헬퍼는 이 제어 전송 경로가 아니라 `session.prompt`의 완료를 직접 기다립니다. 자식 프로세스 종료 대기와 정리는 별도로 완료를 기다리므로 총 소요 시간은 제한 시간을 넘을 수 있습니다. 제한 시간 도달, PR 종료, 실행 권한 회수 또는 워커 종료 시 리뷰를 취소하고 자식 프로세스가 모두 종료된 후 작업 공간을 정리합니다. 지원되는 시스템 및 사용자 워커 서비스는 종료 시 90초를 허용한 뒤 cgroup을 강제 종료합니다. 분석 중에는 매분 PR 종료 여부를 확인하며, 원격 리뷰가 검증된 출력이나 호스트의 게시 펜스를 대신할 수는 없습니다. 닫히거나 병합된 PR은 재시도하지 않습니다. 제한 시간을 넘긴 리뷰, 그리고 아무것도 게시하기 전에 게시 확인이 실패한 리뷰(예: 설정한 로그인 고정값이 토큰의 계정과 더 이상 맞지 않는 경우)는 같은 증거에 대해 최대 세 번까지 시도한 뒤 실패로 표시되고 Retry를 제공합니다. 워커가 종료되면 리뷰 POST에 아직 게시 펜스가 걸리지 않은 중단된 리뷰는 같은 작업 그대로 곧바로 큐로 돌아가고, 다음에 시작하는 워커(또는 실행 중인 다른 워커)가 이를 실행합니다. 중단된 실행은 이력에 취소로 남지만 시도 횟수에는 들어가지 않습니다. 90초 한도에서 강제 종료되거나 비정상 종료된 워커의 리뷰는 임대 복구가 실패(`runtime_recovery`)로 처리하므로 Retry로 다시 실행하세요. 그 밖의 실패는 자동으로 다시 실행하지 않으므로 카드의 Retry나 `review retry`를 사용하세요. 게시 여부가 불확실한 작업은 다시 실행하지 않습니다. 실제 종료 시점은 취소 처리와 API 응답에 따라 달라집니다.
+각 네이티브 리뷰에는 독립적인 호스트 실행 제한이 적용됩니다. 기본값은 60분이며, 워커 환경의 `PARANG_REVIEW_DEADLINE_MINUTES`로 분 단위 정수를 지정해 바꿀 수 있습니다(0, 정수가 아닌 값, 35791보다 큰 값이면 워커가 시작하지 않습니다). 이는 조사 목표 시간이 아니라 안전 상한입니다. 워커에는 리뷰 전체를 묶는 실행 제한이 없으며, 하위 명령은 `timeoutMs: null`을 사용하므로 명령 실행기의 기본 10분 제한이 분석을 중단하지 않습니다. SDK 제어 프롬프트 임대 시간은 기본 60분, 최대 실행 시간은 6시간입니다. 네이티브 헬퍼는 이 제어 전송 경로가 아니라 `session.prompt`의 완료를 직접 기다립니다. 자식 프로세스 종료 대기와 정리는 별도로 완료를 기다리므로 총 소요 시간은 제한 시간을 넘을 수 있습니다. 제한 시간 도달, PR 종료, 실행 권한 회수 또는 워커 종료 시 리뷰를 취소하고 자식 프로세스가 모두 종료된 후 작업 공간을 정리합니다. 지원되는 시스템 및 사용자 워커 서비스는 종료 시 90초를 허용한 뒤 cgroup을 강제 종료합니다. 분석 중에는 매분 PR 종료 여부를 확인하며, 원격 리뷰가 검증된 출력이나 호스트의 게시 펜스를 대신할 수는 없습니다. 닫히거나 병합된 PR은 재시도하지 않습니다. 제한 시간을 넘긴 리뷰, 그리고 아무것도 게시하기 전에 게시 확인이 실패한 리뷰(예: 설정한 로그인 고정값이 토큰의 계정과 더 이상 맞지 않는 경우)는 같은 증거에 대해 최대 세 번까지 시도한 뒤 실패로 표시되고 Retry를 제공합니다. 게시 확인이 실패했다면 다음 시도까지 1분을 기다립니다. 워커가 종료되면 리뷰 POST에 아직 게시 펜스가 걸리지 않은 중단된 리뷰는 같은 작업 그대로 곧바로 큐로 돌아가고, 다음에 시작하는 워커가 이를 실행합니다. 중단된 실행은 이력에 취소로 남지만 시도 횟수에는 들어가지 않습니다. 90초 한도에서 강제 종료되거나 비정상 종료된 워커의 리뷰는 임대 복구가 실패(`runtime_recovery`)로 처리하므로 Retry로 다시 실행하세요. 그 밖의 실패는 자동으로 다시 실행하지 않으므로 카드의 Retry나 `review retry`를 사용하세요. 게시 여부가 불확실한 작업은 다시 실행하지 않습니다. 실제 종료 시점은 취소 처리와 API 응답에 따라 달라집니다.
 
 **4. Dashboard는 관리 인터페이스입니다.**\
 공개 노출 시 HTTPS와 인증을 사용하세요. `PARANG_DASHBOARD_TRUST_TAILNET=true`는 Basic 인증을 제거합니다. 이 모드를 사용할 때는 **리스너 바인딩과 네트워크 접근 제어를 직접 제한**해야 합니다. 리뷰 대상 코드와 모델 실행은 신뢰할 수 없는 입력을 다루므로, 호스트와 계정도 그에 맞게 분리하세요.
@@ -295,7 +314,7 @@ Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 R
 
 설정·인증을 마친 뒤, 위 환경값을 `~/.config/parang/parang.env`에 `KEY=value` 형식으로 저장합니다. 이 파일에는 `export`, 명령 치환, `~` 대신 **실제 값과 절대 경로**를 사용하고 권한을 `0600`으로 제한하세요.
 
-Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다.
+Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 체크아웃을 갱신했다면 재시작하기 전에 그 안에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요(운영 문서의 업그레이드 절 참고).
 
 ```bash
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
@@ -328,7 +347,7 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 ```bash
 bun run check   # Biome 포맷·import·lint + TypeScript
 bun test        # 전체 테스트
-# Developer-only: validate this checkout rather than an installed snapshot.
+# 개발용: 설치된 스냅샷이 아니라 이 체크아웃을 검증합니다.
 bun run cli -- config validate config/parang.example.toml
 ```
 
