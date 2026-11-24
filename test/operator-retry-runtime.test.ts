@@ -162,9 +162,13 @@ const offersRetry = (card: CardView | undefined): boolean =>
   card !== undefined && typeof card.jobId === "string" && card.retryable === true;
 
 async function makeWorld(
-  options: { requested?: boolean; timeoutMs?: number; requirePassedCi?: boolean } = {},
+  options: { requested?: boolean; timeoutMs?: number; requirePassedCi?: boolean; requiredCiChecks?: string[] } = {},
 ): Promise<World> {
-  const configured = { ...repository, requirePassedCi: options.requirePassedCi ?? repository.requirePassedCi };
+  const configured = {
+    ...repository,
+    requirePassedCi: options.requirePassedCi ?? repository.requirePassedCi,
+    ...(options.requiredCiChecks === undefined ? {} : { requiredCiChecks: options.requiredCiChecks }),
+  };
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   const live: Live = {
@@ -2972,3 +2976,82 @@ for (const phase of ["queued", "failed"] as const)
     },
     T,
   );
+
+const LINT: Check = { name: "lint", state: "success", bucket: "pass", link: null, workflow: null, running: false };
+/** The newest review job row, with the columns a requeue would move. */
+const newestJobRow = (w: World) =>
+  w.database.sqlite
+    .query<{ id: string; state: string; requested_at: string; evidence_epoch: string }, []>(
+      "SELECT id, state, requested_at, evidence_epoch FROM review_jobs ORDER BY rowid DESC LIMIT 1",
+    )
+    .get();
+
+/** One light-pass CI refresh as refreshPendingCi does it (src/cli/daemon/lifecycle.ts): refreshCiBatch, then admission. */
+async function pollBatch(w: World): Promise<void> {
+  const dispatchPassedReview = createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest());
+  const pending = w.repositories.listPendingCiObservations(4, true);
+  const refreshed = await w.control.refreshCiBatch!(
+    w.configured,
+    pending.map((entry) => ({ pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha })),
+  );
+  for (const entry of pending) {
+    const observation = refreshed.get(`${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`);
+    if (observation === undefined) continue;
+    const effective: CiObservation =
+      entry.reviewRequestAt === undefined ? observation : { ...observation, reviewRequestAt: entry.reviewRequestAt };
+    if (effective.status === "PASSED" && !effective.running) await dispatchPassedReview(effective);
+    else processCiObservation(w.repositories, effective);
+  }
+}
+
+test(
+  "with required checks and another check, the CI refresh paths agree: a failed automatic review stays failed",
+  async () => {
+    const w = await makeWorld({ requiredCiChecks: ["CI"] });
+    try {
+      w.live.checks = [...PASSED, LINT];
+      await w.controlPass();
+      expect(newestJobRow(w)).toMatchObject({ state: "QUEUED" });
+      w.session.mode = "throw";
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      const failed = newestJobRow(w)!;
+      expect(failed.state).toBe("FAILED");
+      // Many cadences of both CI refresh paths: the single-head refresh and the lifecycle's batch refresh.
+      for (let cadence = 0; cadence < 4; cadence += 1) {
+        await w.poll();
+        await pollBatch(w);
+        await w.controlPass();
+        expect(newestJobRow(w)).toEqual(failed);
+        expect(await w.work()).toEqual({ ran: false });
+      }
+      expect(w.counts.launches).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "with required checks and another check, a queued automatic review keeps its place across CI refreshes",
+  async () => {
+    const w = await makeWorld({ requiredCiChecks: ["CI"] });
+    try {
+      w.live.checks = [...PASSED, LINT];
+      await w.controlPass();
+      const queued = newestJobRow(w)!;
+      expect(queued.state).toBe("QUEUED");
+      for (let cadence = 0; cadence < 4; cadence += 1) {
+        await Bun.sleep(5);
+        await w.poll();
+        await Bun.sleep(5);
+        await pollBatch(w);
+        await w.controlPass();
+        expect(newestJobRow(w)).toEqual(queued);
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

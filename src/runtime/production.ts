@@ -890,7 +890,7 @@ async function createProductionRoleRuntime(
         headSha,
         status: ciStatus(repository, checks),
         running: checks.some((check) => check.running === true),
-        ciFingerprint: normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks),
+        ciFingerprint: ciAuthorizationFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
         policyDigest,
@@ -2109,33 +2109,4 @@ async function createProductionRoleRuntime(
     diagnose: ({ component, error }) =>
       new StructuredLogger().error("production daemon worker failed", { component, error }),
   };
-}
-
-function normalizedCiFingerprint(
-  repository: Pick<RepositoryConfig, "requiredCiChecks">,
-  headSha: string,
-  baseSha: string,
-  checks: readonly {
-    readonly name: string;
-    readonly state: string;
-    readonly bucket: string;
-    readonly running?: boolean;
-    readonly link: string | null;
-    readonly needsHuman?: boolean;
-  }[],
-): string {
-  const required = [...(repository.requiredCiChecks ?? [])].sort();
-  const requiredSet = new Set(required);
-  const evidence = checks
-    .filter((check) => !isNeedsHuman(check) && (required.length === 0 || requiredSet.has(check.name)))
-    .map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, running: check.running === true }))
-    .sort((left, right) => canonicalizeJson(left).localeCompare(canonicalizeJson(right)));
-  return sha256Hex(
-    canonicalizeJson({
-      headSha: headSha.toLowerCase(),
-      baseSha: baseSha.toLowerCase(),
-      requiredChecks: required,
-      evidence,
-    }),
-  );
 }
