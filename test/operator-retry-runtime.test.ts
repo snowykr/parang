@@ -3310,3 +3310,65 @@ for (const via of ["dashboard", "cli"] as const)
     },
     T,
   );
+
+test(
+  "review show reports the completion code of a review ended because its pull request was merged",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.live.state = "MERGED";
+      await w.control.reconcileClosedPullRequest!(w.configured, 7, "MERGED", HEAD_A);
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "pull_request_closed" });
+      expect(await w.cli(["review", "show", jobId])).toMatchObject({
+        exit: 0,
+        out: { ok: true, data: { id: jobId, state: "CANCELLED", completionCode: "pull_request_closed" } },
+      });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const code of [
+  "superseded_evidence_epoch",
+  "pull_request_closed",
+  "publication_confirmed",
+  "publication_authority_mismatch",
+  "publication_marker_absent",
+  "owner_confirmation_required",
+  "github_rate_limited",
+  "github_identity_unavailable",
+])
+  test(
+    `review show reports the produced completion code ${code}`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        w.database.sqlite.query("UPDATE review_jobs SET completion_code = ? WHERE id = ?").run(code, jobId);
+        expect(await w.cli(["review", "show", jobId])).toMatchObject({
+          exit: 0,
+          out: { ok: true, data: { id: jobId, completionCode: code } },
+        });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "review show does not report a cancellation reason as a completion code",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.database.sqlite.query("UPDATE review_jobs SET completion_code = 'superseded_live_job' WHERE id = ?").run(jobId);
+      const shown = await w.cli(["review", "show", jobId]);
+      expect(shown).toMatchObject({ exit: 0, out: { ok: true, data: { id: jobId } } });
+      expect((shown.out as { data: Record<string, unknown> }).data).not.toHaveProperty("completionCode");
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
