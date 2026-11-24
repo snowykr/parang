@@ -107,7 +107,7 @@ function retryRefusal(jobId: string, outcome: Exclude<RetryReviewOutcome, "reque
     case "blocked_publication_committed":
       return `The review of job ${jobId} is already published for its head and request (blocked_publication_committed)`;
     case "blocked_publication_unresolved":
-      return `A review POST for the head job ${jobId} would review is unresolved; retry after it is reconciled (blocked_publication_unresolved)`;
+      return `A review POST for the head job ${jobId} would review is unresolved; retry after it is reconciled, or check the pull request on GitHub and, if no Parang review was posted for this head, run review retry ${jobId} --unresolved-post (if one was posted, that posts a second one) (blocked_publication_unresolved)`;
     case "blocked_closed":
       return `The pull request of review job ${jobId} is closed or merged (blocked_closed)`;
     default:
@@ -361,10 +361,15 @@ async function executeOperation(
       return { status: outcome, jobId };
     }
     case "review.retry": {
-      if (!exactKeys(input, ["jobId"]) || !validText(input.jobId, 256)) usage("jobId is required");
+      if (
+        !exactKeys(input, ["jobId", "unresolvedPost"], ["jobId"]) ||
+        !validText(input.jobId, 256) ||
+        (input.unresolvedPost !== undefined && input.unresolvedPost !== true)
+      )
+        usage("jobId is required");
       if (reviews.get(input.jobId) === undefined) notFound(`Review job ${input.jobId} was not found`);
       if (controls.retry === undefined) unavailable("Review retry is unavailable");
-      const outcome = await controls.retry(input.jobId);
+      const outcome = await controls.retry(input.jobId, input.unresolvedPost === true);
       if (outcome === "not_found") notFound(`Review job ${input.jobId} was not found`);
       if (outcome !== "requeued") throw new ControlError("CONFLICT", retryRefusal(input.jobId, outcome));
       return { outcome };

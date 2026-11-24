@@ -260,7 +260,7 @@ If the latest request and CI observations share a timestamp but disagree on the 
 
 CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. `review request`는 `{outcome, jobId, message, jobs}`를 반환합니다. `accepted`는 새 리뷰를 대기열에 넣었다는 뜻이고(이미 리뷰했거나 실패·취소·중단된 head도 마찬가지), `live`는 PR의 현재 head·base에서 이미 대기·실행 중인 리뷰 `jobId`가 요청에 답하므로 아무것도 넣지 않았다는 뜻입니다(대기 중인 자동 리뷰는 같은 job 그대로 넘겨받습니다). PR이 닫혔거나 병합된 경우(`closed`), 현재 head의 리뷰 POST 결과가 아직 확정되지 않은 경우(`publication_unresolved`), 읽는 동안 PR이 바뀐 경우(`stale`)에는 아무것도 넣지 않고 이유를 담은 메시지와 함께 `CONFLICT`(종료 코드 4)로 끝납니다. base나 설명이 바뀌어도 자동으로 다시 대기열에 넣지 않으니 리뷰를 다시 요청하세요. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
 
-취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry <job-id>`는 실패·취소·중단되었거나 지연 대기 중인 리뷰를 PR의 현재 head에서 새 시도로 대기열에 넣고, 워커가 곧바로 가져갑니다. 리뷰가 이미 대기·실행 중이거나 게시된 경우, 리뷰 POST 결과가 아직 확정되지 않은 경우, PR이 닫힌 경우에는 아무것도 넣지 않고 `CONFLICT`(종료 코드 4)로 끝납니다. `repo update <id> --enabled false|true`는 자동 리뷰를 끄고 켭니다. `repo remove`는 저장소를 목록에서 빼고 알려진 webhook 정리를 요청합니다. 대기·실행 중인 리뷰는 계속되고 수동 리뷰도 되며 이력은 남고, `repo add`로 다시 목록에 넣을 수 있습니다. `repo list`는 목록에 있는 저장소만 보여 줍니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
+취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry <job-id>`는 실패·취소·중단되었거나 지연 대기 중인 리뷰를 PR의 현재 head에서 새 시도로 대기열에 넣고, 워커가 곧바로 가져갑니다. 리뷰가 이미 대기·실행 중이거나 게시된 경우, 리뷰 POST 결과가 아직 확정되지 않은 경우, PR이 닫힌 경우에는 아무것도 넣지 않고 `CONFLICT`(종료 코드 4)로 끝납니다. 확정되지 않은 POST는 보통 조정 과정에서 정리됩니다. 정리되지 않는다면(예: 토큰을 다른 계정으로 바꾼 뒤) 먼저 GitHub에서 PR을 확인하고, 그 head에 Parang 리뷰가 게시되지 않았을 때만 `review retry <job-id> --unresolved-post`를 실행하세요. 이 명령은 POST를 게시되지 않은 것으로 기록하고 감사 기록을 남긴 뒤 재시도를 대기열에 넣습니다(리뷰가 이미 게시되어 있었다면 두 번째 리뷰가 게시됩니다). `repo update <id> --enabled false|true`는 자동 리뷰를 끄고 켭니다. `repo remove`는 저장소를 목록에서 빼고 알려진 webhook 정리를 요청합니다. 대기·실행 중인 리뷰는 계속되고 수동 리뷰도 되며 이력은 남고, `repo add`로 다시 목록에 넣을 수 있습니다. `repo list`는 목록에 있는 저장소만 보여 줍니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
 
@@ -279,7 +279,7 @@ Offline recovery requires `PARANG_DATABASE_PATH`; `PARANG_CONFIG_PATH` selects t
 ### 기억할 네 가지
 
 **1. Stop과 Hide는 다릅니다.**\
-Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 Retry 전까지 다시 실행되지 않으며, 재시작·폴링·CI 변경으로 풀리지 않습니다. 같은 PR에 새 커밋이나 force-push로 새 head가 생기면 평소처럼 리뷰합니다. Hide는 카드만 치우며, 중단 상태와 리뷰 이력은 보존합니다. 명시적 Retry만 새 증거를 확인하고 Stop을 해제합니다. Retry는 실패하거나 취소된 리뷰의 카드에도 표시되며, 필수 CI를 기다리지 않고 바로 실행됩니다.
+Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 Retry 전까지 다시 실행되지 않으며, 재시작·폴링·CI 변경으로 풀리지 않습니다. 같은 PR에 새 커밋이나 force-push로 새 head가 생기면 평소처럼 리뷰합니다. Hide는 카드만 치우며, 중단 상태와 리뷰 이력은 보존합니다. 명시적 Retry만 새 증거를 확인하고 Stop을 해제합니다. Retry는 실패하거나 취소된 리뷰의 카드에도 표시되며, 필수 CI를 기다리지 않고 바로 실행됩니다. 리뷰 POST 결과가 확정되지 않은 카드에서는 Retry가 먼저 GitHub에서 PR을 확인하라고 묻습니다. 그 head에 Parang 리뷰가 게시되지 않았을 때만 확인을 누르세요. 이미 게시되어 있다면 두 번째 리뷰가 게시됩니다.
 
 **2. 모델 설정 변경에 worker 재시작은 필요 없습니다.**\
 `gjc.preset`은 실행 시작 때 다시 읽습니다. 대기 작업은 새 값을, 이미 실행 중인 작업은 시작 당시 값을 사용합니다. 설정 파일은 원자적으로 교체하세요. 이 동작은 프리셋에 한정되며, 다른 설정 전체를 hot-reload하는 것은 아닙니다.

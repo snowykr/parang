@@ -700,6 +700,11 @@ export interface DashboardCardBase {
   readonly cancellable: boolean;
   readonly cancellation?: DashboardCancellationTarget;
   readonly retryable?: boolean;
+  /**
+   * Retry is refused only because a review POST of the head is unresolved: the card offers Retry behind a
+   * confirmation that the operator checked the pull request on GitHub and no review of this head was posted.
+   */
+  readonly unresolvedPost?: boolean;
   /** Durable publication boundary state, when publication rather than request admission owns the card. */
   readonly publicationState?: PublicationIntentState;
 }

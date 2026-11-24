@@ -138,6 +138,7 @@ interface CardView {
   reason?: string;
   jobId?: string;
   retryable?: boolean;
+  unresolvedPost?: boolean;
   cancellation?: { kind: string; attempt?: number; queuedAt?: string; afterAttempt?: number };
 }
 
@@ -3202,3 +3203,110 @@ test(
   },
   T,
 );
+
+/** The review POST is lost and did not land on GitHub: its action is AMBIGUOUS. */
+async function postLost(): Promise<Built> {
+  const built = await assigned();
+  const { w, jobId } = built;
+  w.live.failPost = true;
+  expect(await w.work()).toEqual({ ran: true });
+  w.live.failPost = false;
+  expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous" });
+  expect(w.actions()).toEqual(["AMBIGUOUS"]);
+  return built;
+}
+
+/** Reconciliation passes with the absence quiescence window elapsed each time. */
+async function reconcile(w: World, passes: number): Promise<void> {
+  for (let pass = 0; pass < passes; pass += 1) {
+    w.database.sqlite.exec(
+      "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
+    );
+    await w.controlPass();
+  }
+}
+
+test(
+  "a deleted account's review on the pull request does not keep a lost review POST from being found absent",
+  async () => {
+    const { w, jobId } = await postLost();
+    try {
+      w.live.deletedAccountReview = true;
+      await reconcile(w, 3);
+      expect(w.actions()).toEqual(["ABSENT"]);
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "publication_absent" });
+      expect(offersRetry(await w.card())).toBeTrue();
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 202,
+        body: { status: "requeued", jobId },
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE", "APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const via of ["dashboard", "cli"] as const)
+  test(
+    `${via}: a lost review POST that cannot reconcile after an account change is retried once the operator confirms it`,
+    async () => {
+      const { w, jobId } = await postLost();
+      try {
+        // The operator switches the token to another account and restarts the services.
+        w.live.account = { login: "other-account", id: "202" };
+        await w.rebuild();
+        await reconcile(w, 3);
+        expect(w.actions()).toEqual(["AMBIGUOUS"]);
+        expect(await w.work()).toEqual({ ran: false });
+
+        // The card offers Retry behind a confirmation; a plain retry is still refused and says how to confirm.
+        const card = await w.card();
+        expect(card).toMatchObject({ jobId, unresolvedPost: true });
+        expect(offersRetry(card)).toBeFalse();
+        expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+          status: 409,
+          body: { error: "blocked_publication_unresolved" },
+        });
+        expect(await w.cli(["review", "retry", jobId])).toMatchObject({
+          exit: 4,
+          err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("--unresolved-post") } },
+        });
+        expect(w.actions()).toEqual(["AMBIGUOUS"]);
+
+        if (via === "dashboard")
+          expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true })).toEqual({
+            status: 202,
+            body: { status: "requeued", jobId },
+          });
+        else
+          expect(await w.cli(["review", "retry", jobId, "--unresolved-post"])).toEqual({
+            exit: 0,
+            out: { ok: true, data: { outcome: "requeued" } },
+            err: undefined,
+          });
+        expect(w.actions()).toEqual(["ABSENT"]);
+        expect(
+          w.database.sqlite
+            .query<{ subject: string }, []>(
+              "SELECT subject FROM audit_log WHERE event_type = 'publication.absent_confirmed_by_operator'",
+            )
+            .all(),
+        ).toHaveLength(1);
+        expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED" }]);
+
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toHaveLength(2);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+        await w.controlPass();
+        expect(await w.work()).toEqual({ ran: false });
+        expect(w.posts).toHaveLength(2);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );

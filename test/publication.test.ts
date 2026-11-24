@@ -448,7 +448,7 @@ test("formal review reconciliation retains verdict and dismissal semantics", asy
   }
 });
 
-test("unknown actors block absence but never mask exact published matches", async () => {
+test("unknown actors are never the publisher: they neither block absence nor mask exact published matches", async () => {
   const body = "body\n<!-- parang:nullable-review -->";
   for (const [target, state] of [
     ["formal_review", "APPROVED"],
@@ -505,7 +505,7 @@ test("unknown actors block absence but never mask exact published matches", asyn
                   reviewState: state,
                 },
               }
-            : { kind: nonmatch.state === "PENDING" && nonmatch.user === review.user ? "NOT_OBSERVED" : "INCONCLUSIVE" },
+            : { kind: "NOT_OBSERVED" },
         );
       }
     }
@@ -571,7 +571,6 @@ test("unreadable native review pages or records never establish absence", async 
         [],
         {},
         { ...review, body: undefined },
-        { ...review, user: {} },
         { ...review, state: undefined },
         { ...review, commit_id: undefined },
         { ...review, commit_id: "not-a-sha" },

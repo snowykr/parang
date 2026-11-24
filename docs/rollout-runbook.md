@@ -795,6 +795,26 @@ same head is unresolved (`POST_FENCED`, `AMBIGUOUS` or `RECONCILING`), since
 only then could a second review be posted; an unresolved POST on an older head
 of the pull request does not refuse a manual review of the current head.
 
+Reconciliation settles an unresolved POST once it can read the account's
+reviews of the pull request (a review by a deleted account, listed with
+`user: null`, is not the account's and does not hold it up). It cannot settle
+one while the authenticated account differs from the account that made the POST
+(the token was switched to another account) or while the read keeps failing.
+For that case the operator has an explicit escape: check the pull request on
+GitHub first, and if no Parang review was posted for that head, retry with the
+confirmation. The card of such a review shows Retry behind a confirmation
+dialog ("Check the pull request on GitHub first. If no Parang review was posted
+for this head, retry; if one was posted, this posts a second one."), which sends
+`POST /dashboard/api/retry` with `{jobId, unresolvedPost: true}`; the CLI form
+is `parang review retry <job-id> --unresolved-post`. Without the confirmation
+the refusal stays (`blocked_publication_unresolved`, and the CLI message names
+the flag). On confirmation, in the same transaction as the retry, every
+unresolved POST of that head is marked `ABSENT`, its intent and owner run end as
+`publication_absent`, and a `publication.absent_confirmed_by_operator` audit
+record names the action, job, head and previous state; then the retry is
+queued as usual. If a review had in fact been posted, the retry posts a second
+one.
+
 A manual review request (dashboard **Queue review**, `parang review request`,
 or chat) is an explicit operator action and always starts a new review, even of
 a head whose review was already published and whether or not its base or

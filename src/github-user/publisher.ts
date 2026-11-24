@@ -110,10 +110,7 @@ export type PublicationReconciliation =
   | { readonly kind: "NOT_OBSERVED" }
   | { readonly kind: "INCONCLUSIVE"; readonly error: unknown };
 
-async function publicationRecords(
-  gateway: GhGateway,
-  endpoint: string,
-): Promise<{ records: Record<string, unknown>[]; unknownActor: boolean }> {
+async function publicationRecords(gateway: GhGateway, endpoint: string): Promise<Record<string, unknown>[]> {
   let result: Awaited<ReturnType<GhGateway["run"]>>;
   try {
     result = await gateway.run(["api", endpoint, "--method", "GET", "--paginate", "--slurp"]);
@@ -131,7 +128,6 @@ async function publicationRecords(
   if (!Array.isArray(pages) || pages.length === 0 || pages.some((page) => !Array.isArray(page)))
     throw new PublicationFailure("preflight", "GitHub publication reconciliation returned incomplete review pages");
   const records: Record<string, unknown>[] = [];
-  let unknownActor = false;
   for (const page of pages) {
     for (const value of page) {
       if (value === null || typeof value !== "object" || Array.isArray(value))
@@ -148,6 +144,8 @@ async function publicationRecords(
           (typeof record.submitted_at !== "string" || !Number.isFinite(Date.parse(record.submitted_at))))
       )
         throw new PublicationFailure("preflight", "GitHub publication reconciliation returned an incomplete review");
+      // An unknown actor (a deleted account's `user: null`, or an account without a readable ID) is
+      // not the publisher, whose authenticated account ID was just verified.
       if (
         user === null ||
         typeof user !== "object" ||
@@ -156,14 +154,12 @@ async function publicationRecords(
         !(user as Record<string, unknown>).login ||
         typeof (user as Record<string, unknown>).id !== "string" ||
         !/^[1-9][0-9]*$/.test((user as Record<string, unknown>).id as string)
-      ) {
-        unknownActor = true;
+      )
         continue;
-      }
       records.push(record);
     }
   }
-  return { records, unknownActor };
+  return records;
 }
 
 /**
@@ -202,7 +198,7 @@ export async function reconcilePublishedVerdict(
     )
       throw new Error("GitHub USER identity does not match the sealed publication publisher");
     const endpoint = `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
-    const { records, unknownActor } = await publicationRecords(gateway, endpoint);
+    const records = await publicationRecords(gateway, endpoint);
     const match = records.find((record) =>
       matchingReview(record, target, marker, body, expectedPublisherUserId, verdict, pr.headSha),
     );
@@ -211,15 +207,7 @@ export async function reconcilePublishedVerdict(
           kind: "MATCH",
           publication: { verdict, body, publication: target, ...reviewResult(match, target, verdict, pr.headSha) },
         }
-      : unknownActor
-        ? {
-            kind: "INCONCLUSIVE",
-            error: new PublicationFailure(
-              "preflight",
-              "GitHub publication reconciliation returned an unknown review actor",
-            ),
-          }
-        : { kind: "NOT_OBSERVED" };
+      : { kind: "NOT_OBSERVED" };
   } catch (error) {
     return { kind: "INCONCLUSIVE", error };
   }
