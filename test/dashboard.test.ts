@@ -17,6 +17,7 @@ import {
   publicationMarkerV2,
   UnresolvedPostSettleError,
 } from "../src/storage/repository-types.js";
+import { deferClaimedReview } from "./fixtures/repositories.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
 const reviewDescriptionIdentity = {
@@ -1730,191 +1731,6 @@ test("a newer description leaves the running review of description A in place", 
   }
 });
 
-test("dashboard cancellation only terminates the controller session linked to its running job", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const repository = {
-      id: "repo",
-      provider: "github" as const,
-      externalId: "acme/widget",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-      enabled: true,
-      reviewConfigId: "c".repeat(64),
-    };
-    const headSha = "a".repeat(40);
-    const baseSha = "b".repeat(40);
-    repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(
-      repository.id,
-      7,
-      headSha,
-      "PASSED",
-      undefined,
-      reviewJobIdentity(baseSha, repository.reviewConfigId),
-    );
-    const running = repositories.claimNextReviewJob();
-    if (!queued || !running) throw new Error("expected a running review job");
-    repositories.admitControllerSession(
-      {
-        jobId: running.id,
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        baseSha,
-        presetId: "lunamaxxing",
-        generation: 1,
-      },
-      "linked",
-      "linked-task",
-    );
-    repositories.admitControllerSession(
-      { repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "other", generation: 1 },
-      "other",
-      "other-task",
-    );
-
-    expect(repositories.cancelDashboardJob(running.id, "cancelled_by_dashboard")).toEqual({
-      outcome: "cancelled",
-      jobId: running.id,
-      sessionId: "linked",
-    });
-    expect(
-      database.sqlite
-        .query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?")
-        .get("linked"),
-    ).toEqual({ state: "CANCELLED" });
-    expect(
-      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get("other"),
-    ).toEqual({ state: "ADMITTED" });
-  } finally {
-    database.close();
-  }
-});
-
-test("a cancelled job cannot admit a controller session after dashboard cancellation", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const repository = {
-      id: "repo",
-      provider: "github" as const,
-      externalId: "acme/widget",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-      enabled: true,
-      reviewConfigId: "c".repeat(64),
-    };
-    const headSha = "a".repeat(40);
-    const baseSha = "b".repeat(40);
-    repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(
-      repository.id,
-      7,
-      headSha,
-      "PASSED",
-      undefined,
-      reviewJobIdentity(baseSha, repository.reviewConfigId),
-    );
-    const job = repositories.claimNextReviewJob();
-    if (!job) throw new Error("expected a claimed review job");
-    expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard")).toEqual({
-      outcome: "cancelled",
-      jobId: job.id,
-    });
-
-    expect(() =>
-      repositories.admitControllerSession(
-        {
-          jobId: job.id,
-          repositoryId: repository.id,
-          pullRequestNumber: 7,
-          headSha,
-          baseSha,
-          presetId: "lunamaxxing",
-          generation: 1,
-        },
-        "late",
-        "late-task",
-      ),
-    ).toThrow(`Review job ${job.id} is not running`);
-  } finally {
-    database.close();
-  }
-});
-
-test("a recovered terminal controller session releases its job for the next generation", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const repository = {
-      id: "repo",
-      provider: "github" as const,
-      externalId: "acme/widget",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-      enabled: true,
-      reviewConfigId: "c".repeat(64),
-    };
-    const headSha = "a".repeat(40);
-    const baseSha = "b".repeat(40);
-    repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(
-      repository.id,
-      7,
-      headSha,
-      "PASSED",
-      undefined,
-      reviewJobIdentity(baseSha, repository.reviewConfigId),
-    );
-    const job = repositories.claimNextReviewJob();
-    if (!job) throw new Error("expected a claimed review job");
-    repositories.admitControllerSession(
-      {
-        jobId: job.id,
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        baseSha,
-        presetId: "lunamaxxing",
-        generation: 1,
-      },
-      "old",
-      "old-task",
-    );
-    database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED' WHERE id = ?").run("old");
-    repositories.admitControllerSession(
-      {
-        jobId: job.id,
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        baseSha,
-        presetId: "lunamaxxing",
-        generation: 2,
-      },
-      "new",
-      "new-task",
-    );
-    expect(
-      database.sqlite
-        .query<{ job_id: string | null }, [string]>("SELECT job_id FROM review_sessions WHERE id = ?")
-        .get("old"),
-    ).toEqual({ job_id: null });
-    expect(
-      database.sqlite
-        .query<{ job_id: string | null }, [string]>("SELECT job_id FROM review_sessions WHERE id = ?")
-        .get("new"),
-    ).toEqual({ job_id: job.id });
-  } finally {
-    database.close();
-  }
-});
-
 test("dashboard cancellation cannot cross a v2 publication fence", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -2587,9 +2403,7 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
         webhookSecret: "",
       });
       const runtime = { refreshCi: async () => undefined };
-      const dashboard = handler(
-        createDashboardControls(repositories, runtime, api, createReviewIngress(repositories, runtime)),
-      );
+      const dashboard = handler(createDashboardControls(repositories, api, createReviewIngress(repositories, runtime)));
       const removed = await dashboard(
         new Request(`http://localhost/dashboard/api/repositories/${encodeURIComponent(id)}`, {
           method: "DELETE",
@@ -3352,7 +3166,7 @@ test("attempt-less public cancellation cannot stop a newer retry", async () => {
       reviewJobIdentity("b".repeat(40), "c".repeat(64)),
     );
     const first = repositories.claimNextReviewJob()!;
-    expect(repositories.retryReviewJob(first.id, first.claimToken!, "runtime_failure", 3)).toBeTrue();
+    expect(deferClaimedReview(repositories, first)).toBeTrue();
     const second = repositories.claimNextReviewJob()!;
     const before = repositories.dashboardReviewExecutions();
     let dispatched = 0;

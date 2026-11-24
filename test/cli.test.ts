@@ -1599,6 +1599,38 @@ function productionCliRequestFixture(checks: readonly PullRequestCheck[], requir
   };
 }
 
+/**
+ * Retries a failed manual review of PR 7. Retry is the path on which this adapter observes
+ * the pull request afresh (its head, description and CI) and queues it again.
+ */
+async function retryFailedManualReview(fixture: ReturnType<typeof productionCliRequestFixture>) {
+  const description = createDescriptionObservationV1({
+    title: "CI observation",
+    body: "Manual request shares exact-head evidence.",
+  });
+  const snapshotId = fixture.repositories.recordCiSnapshot(fixture.repository.id, 7, fixture.headSha, "PASSED");
+  const job = fixture.repositories.enqueueReviewForPassedHead(
+    fixture.repository.id,
+    7,
+    fixture.headSha,
+    {
+      baseSha: fixture.baseSha,
+      reviewConfigId: fixture.storedRepository.reviewConfigId!,
+      policyDigest: gjcReviewPolicyDigest(),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    },
+    snapshotId,
+    true,
+    0,
+    "manual",
+  );
+  const claimed = fixture.repositories.claimNextReviewJob();
+  if (!job || claimed?.id !== job.id || !claimed.claimToken) throw new Error("expected a claimed manual review");
+  fixture.repositories.failReviewJob(claimed.id, claimed.claimToken, "runtime_failure");
+  return await fixture.api.retryReview!(job.id);
+}
+
 test("legacy add rejects a concurrently created repository while preserving disabled re-enable", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-legacy-add-race-"));
   const database = new ParangDatabase(join(root, "state.sqlite"));
@@ -1943,7 +1975,7 @@ test("repository policy patches merge with the authoritative row after interleav
   }
 });
 
-test("production CLI request persists running CI independently of manual admission and publication authority", async () => {
+test("operator retry persists running CI independently of manual admission and publication authority", async () => {
   const checks: readonly PullRequestCheck[] = [
     { name: "Unit tests", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false },
     { name: "Integration tests", state: "IN_PROGRESS", bucket: "pending", link: null, workflow: null, running: true },
@@ -1955,7 +1987,7 @@ test("production CLI request persists running CI independently of manual admissi
       body: "Manual request shares exact-head evidence.",
     });
 
-    expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+    expect(await retryFailedManualReview(fixture)).toBe("requeued");
 
     const expectedAuthorizationFingerprint = ciAuthorizationFingerprint(
       fixture.repository,
@@ -2044,7 +2076,7 @@ test("production CLI request persists running CI independently of manual admissi
   }
 });
 
-test("optional manual CLI retains needs-human check evidence without treating the marker as authority", async () => {
+test("operator retry retains needs-human check evidence without treating the marker as authority", async () => {
   const scenarios: readonly {
     readonly check: PullRequestCheck;
     readonly status: "PENDING" | "FAILED";
@@ -2080,7 +2112,7 @@ test("optional manual CLI retains needs-human check evidence without treating th
   for (const scenario of scenarios) {
     const fixture = productionCliRequestFixture([scenario.check]);
     try {
-      expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+      expect(await retryFailedManualReview(fixture)).toBe("requeued");
       const snapshot = fixture.database.sqlite
         .query<{ status: string; running: number; authorization_fingerprint: string | null }, []>(
           "SELECT status, running, authorization_fingerprint FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
@@ -2120,26 +2152,26 @@ test("manual admission is not held for required CI, and needs-human names or fla
     const fixture = productionCliRequestFixture([passed, failed], true);
     try {
       // The operator's explicit request is admitted under manual authority; the observed CI stays FAILED.
-      expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+      expect(await retryFailedManualReview(fixture)).toBe("requeued");
       expect(fixture.database.sqlite.query("SELECT state, request_authority FROM review_jobs").all()).toEqual([
         { state: "QUEUED", request_authority: "manual" },
       ]);
-      expect(fixture.database.sqlite.query("SELECT status, running FROM ci_snapshots").all()).toEqual([
-        { status: "FAILED", running: 0 },
-      ]);
+      expect(
+        fixture.database.sqlite.query("SELECT status, running FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").all(),
+      ).toEqual([{ status: "FAILED", running: 0 }]);
     } finally {
       fixture.database.close();
     }
   }
   const fixture = productionCliRequestFixture([passed], true);
   try {
-    expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+    expect(await retryFailedManualReview(fixture)).toBe("requeued");
   } finally {
     fixture.database.close();
   }
 });
 
-test("REST needs-human annotation does not turn a failed GitHub Actions check into passed CI for a manual request", async () => {
+test("REST needs-human annotation does not turn a failed GitHub Actions check into passed CI for an operator retry", async () => {
   const headSha = "a".repeat(40);
   const baseSha = "b".repeat(40);
   const checks = await getPullRequestRestChecks(
@@ -2198,11 +2230,13 @@ test("REST needs-human annotation does not turn a failed GitHub Actions check in
   const fixture = productionCliRequestFixture(checks, true);
   try {
     // Manual admission does not wait for required CI; the annotated failure is still recorded as FAILED.
-    expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+    expect(await retryFailedManualReview(fixture)).toBe("requeued");
     expect(fixture.database.sqlite.query("SELECT state, request_authority FROM review_jobs").all()).toEqual([
       { state: "QUEUED", request_authority: "manual" },
     ]);
-    expect(fixture.database.sqlite.query("SELECT status FROM ci_snapshots").all()).toEqual([{ status: "FAILED" }]);
+    expect(fixture.database.sqlite.query("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").all()).toEqual([
+      { status: "FAILED" },
+    ]);
   } finally {
     fixture.database.close();
   }

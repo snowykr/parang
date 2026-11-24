@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { provisionRepositoryWebhooks } from "../src/cli/daemon/run.js";
-import { type DaemonRuntime, startDaemonLifecycle } from "../src/cli/main.js";
+import { type ControlPlaneRuntime, startDaemonLifecycle } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
@@ -11,7 +11,7 @@ import {
   type PublicationIntentV2Identity,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
-import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
+import { reconcileExpiredLeases } from "../src/workers/reconciler.js";
 
 const repository = {
   id: "repo-1",
@@ -42,49 +42,20 @@ const descriptionIdentity = {
 };
 const at = "2026-01-01T00:00:00.000Z";
 
-test("recovery terminalizes interrupted reviews while preserving healthy sibling leases", () => {
+test("expired-lease recovery terminalizes interrupted reviews while preserving healthy leases", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity)!;
-    repositories.claimNextReviewJob();
-    const outbox = repositories.enqueueOutbox("review.completed", { id: 1 });
-    repositories.claimNextOutboxMessage();
-    expect(reconcileStartup({ repositories, at })).toEqual({
-      recoveredReviewJobs: 1,
-      recoveredOutboxMessages: 1,
-      recoveredWebhookDeliveries: 0,
-      ambiguousActions: 0,
-      reapedLaneAllocations: 0,
-      cancelledReviewSessions: 0,
-    });
-    expect(
-      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
-        ?.state,
-    ).toBe("FAILED");
-    expect(
-      database.sqlite
-        .query<{ state: string; outcome_code: string | null }, [string]>(
-          "SELECT state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
-        )
-        .get(job.id),
-    ).toEqual({ state: "FAILED", outcome_code: "process_restarted" });
-    expect(
-      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state,
-    ).toBe("PENDING");
-
-    expect(repositories.claimNextReviewJob()).toBeNull();
     repositories.recordCiAndEnqueue(repository.id, 8, head, "PASSED", undefined, reviewIdentity);
     const activeJob = repositories.claimNextReviewJob(1)!;
+    const outbox = repositories.enqueueOutbox("review.completed", { id: 1 });
     repositories.claimNextOutboxMessage(1)!;
     expect(reconcileExpiredLeases({ repositories, at })).toEqual({
       recoveredReviewJobs: 0,
       recoveredOutboxMessages: 0,
       recoveredWebhookDeliveries: 0,
       ambiguousActions: 0,
-      reapedLaneAllocations: 0,
-      cancelledReviewSessions: 0,
     });
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(reconcileExpiredLeases({ repositories, at: "2999-01-01T00:00:00.000Z" })).toEqual({
@@ -92,8 +63,6 @@ test("recovery terminalizes interrupted reviews while preserving healthy sibling
       recoveredOutboxMessages: 1,
       recoveredWebhookDeliveries: 0,
       ambiguousActions: 0,
-      reapedLaneAllocations: 0,
-      cancelledReviewSessions: 0,
     });
     expect(repositories.heartbeatReviewJob(activeJob.id, activeJob.claimToken!)).toBe("revoked");
     expect(() => repositories.completeReviewJob(activeJob.id, activeJob.claimToken!, "APPROVED", {})).toThrow();
@@ -101,6 +70,16 @@ test("recovery terminalizes interrupted reviews while preserving healthy sibling
     expect(
       database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(activeJob.id),
     ).toMatchObject({ state: "FAILED", completion_code: "runtime_recovery" });
+    expect(
+      database.sqlite
+        .query<{ state: string; outcome_code: string | null }, [string]>(
+          "SELECT state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
+        )
+        .get(activeJob.id),
+    ).toEqual({ state: "FAILED", outcome_code: "runtime_recovery" });
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state,
+    ).toBe("PENDING");
   } finally {
     database.close();
   }
@@ -226,12 +205,7 @@ test("lifecycle keeps a recovered review claimed when its exact head becomes PEN
     repositories.upsertRepository(repository);
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     repositories.claimNextReviewJob();
-    let executeStarted = false;
-    let releaseExecution!: () => void;
-    const executionHeld = new Promise<void>((resolve) => {
-      releaseExecution = resolve;
-    });
-    const runtime: DaemonRuntime = {
+    const runtime: ControlPlaneRuntime = {
       refreshCi: async () => ({
         repositoryId: repository.id,
         pullRequestNumber: 7,
@@ -239,21 +213,13 @@ test("lifecycle keeps a recovered review claimed when its exact head becomes PEN
         status: "PENDING",
         running: true,
       }),
-      executeReview: async () => {
-        executeStarted = true;
-        await executionHeld;
-        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: {} };
-      },
       reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 1_000,
     };
 
     const stop = startDaemonLifecycle(repositories, runtime);
     await new Promise((resolve) => setTimeout(resolve, 20));
     // The claim admitted the head's CI; a later PENDING observation leaves it alone.
-    expect(executeStarted).toBeFalse();
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("RUNNING");
-    releaseExecution();
     await stop();
   } finally {
     database.close();
@@ -425,36 +391,17 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
       repositories.applyPublicationReconciliationObservation({ ...confirmedAbsence, observation: "NOT_OBSERVED" }),
     ).toBe("absent");
     expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId)).toBeNull();
-    expect(reconcileStartup({ repositories, at })).toEqual({
+    expect(reconcileExpiredLeases({ repositories, at: "2999-01-01T00:00:00.000Z" })).toEqual({
       recoveredReviewJobs: 0,
       recoveredOutboxMessages: 0,
       recoveredWebhookDeliveries: 0,
       ambiguousActions: 0,
-      reapedLaneAllocations: 0,
-      cancelledReviewSessions: 0,
     });
     expect(
       database.sqlite
         .query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?")
         .get(action.actionId),
     ).toEqual({ state: "ABSENT" });
-  } finally {
-    database.close();
-  }
-});
-test("completed review detail retains the publication body for reconciliation", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
-    const job = repositories.claimNextReviewJob();
-    if (!job?.claimToken) throw new Error("review job was not claimed");
-    repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", { publicationBody: "durable review" });
-
-    expect(repositories.getCompletedReviewDetail(repository.id, 7, head)).toEqual({
-      publicationBody: "durable review",
-    });
   } finally {
     database.close();
   }

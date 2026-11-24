@@ -123,7 +123,6 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
   const controls = createDashboardControls(
     repositories,
-    control,
     api,
     createReviewIngress(repositories, control, gjcReviewPolicyDigest()),
   );

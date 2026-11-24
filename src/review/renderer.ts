@@ -16,19 +16,6 @@ export type ReviewDisplayFinding = Pick<
   readonly blocking?: boolean;
 };
 
-export interface CiFailureRenderInput {
-  readonly reviewedHeadSha: string;
-  readonly baseSha: string;
-  readonly failedChecks: readonly {
-    readonly name: string;
-    readonly state: string;
-    readonly bucket: string;
-    readonly link?: string;
-  }[];
-  readonly evidenceDigest: string;
-  readonly marker: string;
-}
-
 export interface FormalReviewRenderInput {
   readonly verdict: "APPROVED" | "CHANGES_REQUESTED";
   readonly summary: string;
@@ -265,47 +252,4 @@ function axisLabel(axis: "A1" | "A2" | "A3" | "A4" | "A5"): string {
       A5: "A5. Context / Compatibility / Platform",
     } as const
   )[axis];
-}
-
-/** Renders a bounded, neutralized CI failure verdict without model-generated review content. */
-export function renderCiFailureReview(input: CiFailureRenderInput): string {
-  return renderFormalReview({
-    verdict: "CHANGES_REQUESTED",
-    summary: "Required CI has not passed; code review cannot be approved.",
-    findings: input.failedChecks.slice(0, 25).map((check, index) => ({
-      schemaVersion: 1,
-      findingId: `ci-${index}`,
-      originRawFindingIds: [],
-      targetId: check.name,
-      action: "Restore required CI to passing.",
-      blocking: true,
-      severity: "P1" as const,
-      title: `Required check ${check.name} reported ${check.state} (${check.bucket})`,
-      explanation: check.link === undefined ? "Required CI did not pass." : check.link,
-      evidence: {
-        type: "host_policy",
-        policyId: "ci_failure",
-        policyDigest: input.evidenceDigest,
-        ruleId: "required_ci",
-      } as never,
-      evidenceDigest: input.evidenceDigest,
-      sourceRoles: ["A4"] as const,
-      adjudicationReasonCode: "ci_failure",
-    })),
-    verification: ["Repository policy requires passing CI; A1-A5 review lanes were not invoked."],
-    ciChecks: input.failedChecks,
-    limitations: [],
-    axisCoverage: {
-      A1: "Not run: CI failed.",
-      A2: "Not run: CI failed.",
-      A3: "Not run: CI failed.",
-      A4: "Required CI failed.",
-      A5: "Not run: CI failed.",
-    },
-    axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "CHANGES_REQUESTED", A5: "APPROVED" },
-    reviewedHeadSha: input.reviewedHeadSha,
-    baseSha: input.baseSha,
-    evidenceDigest: input.evidenceDigest,
-    marker: input.marker,
-  });
 }

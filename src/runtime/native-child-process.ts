@@ -11,7 +11,6 @@ const libc = dlopen("libc.so.6", {
   pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   memfd_create: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
   lseek: { args: [FFIType.i32, FFIType.i64, FFIType.i32], returns: FFIType.i64 },
-  socketpair: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
   fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
   flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
   posix_spawn_file_actions_init: { args: [FFIType.ptr], returns: FFIType.i32 },
@@ -21,27 +20,12 @@ const libc = dlopen("libc.so.6", {
   posix_spawn_file_actions_destroy: { args: [FFIType.ptr], returns: FFIType.i32 },
   posix_spawnattr_init: { args: [FFIType.ptr], returns: FFIType.i32 },
   posix_spawnattr_setflags: { args: [FFIType.ptr, FFIType.i16], returns: FFIType.i32 },
-  posix_spawnattr_setpgroup: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   posix_spawnattr_destroy: { args: [FFIType.ptr], returns: FFIType.i32 },
   posix_spawn: {
     args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
     returns: FFIType.i32,
   },
-  posix_spawnp: {
-    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
-    returns: FFIType.i32,
-  },
 }).symbols;
-
-export interface NativeChildProcess {
-  readonly pid: number;
-  readonly stdout: ReadableStream<Uint8Array>;
-  readonly stderr: ReadableStream<Uint8Array>;
-  readonly brokerFd: number;
-  readonly exited: Promise<number>;
-  readonly exitCode: number | null;
-  kill(signal?: NodeJS.Signals): void;
-}
 
 export class UndrainedCommandError extends Error {
   readonly code = "COMMAND_UNDRAINED";
@@ -161,118 +145,6 @@ function exitStatusFromPipe(fd: number, initial: string): Promise<number> {
       closeSync(fd);
     } catch {}
   });
-}
-
-/** Linux-only posix_spawn wrapper that never registers a Bun subprocess watcher. */
-export function spawnNativeSandbox(argv: readonly string[]): NativeChildProcess {
-  if (argv.length === 0 || !argv[0]!.startsWith("/")) throw new Error("native sandbox executable must be absolute");
-  const stdoutPipe = new Int32Array(2);
-  const stderrPipe = new Int32Array(2);
-  const brokerPair = new Int32Array(2);
-  const statusPipe = new Int32Array(2);
-  if (
-    libc.pipe2(ptr(stdoutPipe), O_CLOEXEC) !== 0 ||
-    libc.pipe2(ptr(stderrPipe), O_CLOEXEC) !== 0 ||
-    libc.pipe2(ptr(statusPipe), O_CLOEXEC) !== 0 ||
-    libc.socketpair(1, 1 | O_CLOEXEC, 0, ptr(brokerPair)) !== 0
-  )
-    throw new Error("native sandbox failed to create process descriptors");
-  const nullFd = openSync("/dev/null", "r");
-  const actions = Buffer.alloc(512);
-  const opened = [
-    stdoutPipe[0]!,
-    stdoutPipe[1]!,
-    stderrPipe[0]!,
-    stderrPipe[1]!,
-    statusPipe[0]!,
-    statusPipe[1]!,
-    brokerPair[0]!,
-    brokerPair[1]!,
-    nullFd,
-  ];
-  let actionsInitialized = false;
-  try {
-    if (libc.posix_spawn_file_actions_init(ptr(actions)) !== 0)
-      throw new Error("native sandbox failed to initialize spawn actions");
-    actionsInitialized = true;
-    for (const [source, target] of [
-      [nullFd, 0],
-      [stdoutPipe[1]!, 1],
-      [stderrPipe[1]!, 2],
-      [brokerPair[1]!, 3],
-      [statusPipe[1]!, 4],
-    ] as const)
-      if (libc.posix_spawn_file_actions_adddup2(ptr(actions), source, target) !== 0)
-        throw new Error("native sandbox failed to configure process descriptors");
-    for (const fd of opened)
-      if (fd > 4 && libc.posix_spawn_file_actions_addclose(ptr(actions), fd) !== 0)
-        throw new Error("native sandbox failed to seal process descriptors");
-    const pid = new Int32Array(1);
-    const wrapperScript = `setsid /bin/sh -c '"$@"; code=$?; printf "exit:%s\\\\n" "$code" >&4' parang-child "$@" & child=$!; printf "pid:%s\\\\n" "$child" >&4`;
-    const wrappedArgv = ["/bin/sh", "-c", wrapperScript, "parang-launch", ...argv];
-    const args = pointerVector(wrappedArgv);
-    const environment = new BigUint64Array(1);
-    const result = libc.posix_spawn(
-      ptr(pid),
-      ptr(args.storage[0]!),
-      ptr(actions),
-      null,
-      ptr(args.vector),
-      ptr(environment),
-    );
-    if (result !== 0) throw new Error(`native sandbox spawn failed with errno ${result}`);
-    // Reap only this native launcher. Changing SIGCHLD process-wide breaks
-    // Bun.spawn by causing the kernel to discard statuses for unrelated children.
-    const launcherExited = waitForChildProcess(
-      pid[0]!,
-      async () => -1,
-      () => null,
-    );
-    closeSync(stdoutPipe[1]!);
-    closeSync(stderrPipe[1]!);
-    closeSync(statusPipe[1]!);
-    closeSync(brokerPair[1]!);
-    closeSync(nullFd);
-    const statusBuffer = Buffer.allocUnsafe(256);
-    const statusBytes = readSync(statusPipe[0]!, statusBuffer, 0, statusBuffer.byteLength, null);
-    const initialStatus = statusBuffer.toString("utf8", 0, statusBytes);
-    const pidMatch = /pid:(\d+)\n/.exec(initialStatus);
-    if (pidMatch === null) throw new Error("native sandbox launcher did not report its detached pid");
-    libc.fcntl(statusPipe[0]!, F_SETFL, O_NONBLOCK);
-    if (libc.fcntl(brokerPair[0]!, F_SETFL, O_NONBLOCK) !== 0)
-      throw new Error("native sandbox failed to make its host broker nonblocking");
-    const childPid = Number(pidMatch[1]);
-    let observedExitCode: number | null = null;
-    const exited = Promise.all([exitStatusFromPipe(statusPipe[0]!, initialStatus), launcherExited]).then(([value]) => {
-      observedExitCode = value;
-      return value;
-    });
-    return {
-      pid: childPid,
-      stdout: nonblockingStream(stdoutPipe[0]!),
-      stderr: nonblockingStream(stderrPipe[0]!),
-      brokerFd: brokerPair[0]!,
-      exited,
-      get exitCode() {
-        return observedExitCode;
-      },
-      kill: (signal = "SIGTERM") => {
-        try {
-          process.kill(-childPid, signal);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-        }
-      },
-    };
-  } catch (error) {
-    for (const fd of opened)
-      try {
-        closeSync(fd);
-      } catch {}
-    throw error;
-  } finally {
-    if (actionsInitialized) libc.posix_spawn_file_actions_destroy(ptr(actions));
-  }
 }
 
 export interface NativeCommandProcess {

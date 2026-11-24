@@ -377,18 +377,8 @@ export interface CiObservationAdmissionInput {
   readonly endedPullRequest?: CompletedReviewObservation;
 }
 
-export interface CiCancelledReviewClaim {
-  readonly jobId: string;
-  readonly claimToken: string;
-  readonly evidenceEpoch: string;
-  readonly requestEpoch?: string;
-  readonly ciFingerprint?: string;
-}
-
 export interface CiObservationAdmissionOutcome {
-  readonly policy: "current" | "stale" | "unavailable";
   readonly job: ReviewJob | null;
-  readonly cancelledClaims: readonly CiCancelledReviewClaim[];
 }
 
 /** The least wait before a review deferred by a failure before its publication intent runs again. */
@@ -400,12 +390,6 @@ function terminalError(error: string): string {
     .trim()
     .slice(0, TERMINAL_ERROR_LIMIT);
   return sanitized || "Unknown review execution failure";
-}
-function completionCodeForReason(reason: string): string {
-  if (/review request|request .*active|request .*removed/i.test(reason)) return "request_not_active";
-  if (/dashboard|chat/i.test(reason)) return reason;
-  if (/operator|shutdown|stop/i.test(reason)) return "operator_stopped";
-  return terminalError(reason);
 }
 
 const canonicalEvidence = (value: Omit<ReviewEvidenceEpoch, "digest">): string =>
@@ -744,7 +728,6 @@ type DashboardCancellationOutcome = "cancelled" | "not_found" | "terminal";
 export interface DashboardCancellationResult {
   readonly outcome: DashboardCancellationOutcome;
   readonly jobId?: string;
-  readonly sessionId?: string;
 }
 
 // Correlates with the candidate `intents` identity at admission and at the
@@ -1338,29 +1321,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  /** Reads one bounded exact-head description projection without exposing raw prose. */
-  readReviewDescriptionSnapshot(
-    identityInput: ReviewDescriptionSnapshotIdentity,
-  ): ReviewDescriptionSnapshot | undefined {
-    const identity = reviewDescriptionIdentity(identityInput);
-    return this.database.transaction(() => {
-      const row = this.database.sqlite
-        .query<ReviewDescriptionSnapshotRow, [string, number, string, string, string]>(
-          `SELECT repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at
-         FROM review_description_snapshots
-         WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND observed_description_digest = ?`,
-        )
-        .get(
-          identity.repositoryId,
-          identity.pullRequestNumber,
-          identity.headSha,
-          identity.baseSha,
-          identity.observedDescriptionDigest,
-        );
-      return row === null || row === undefined ? undefined : mapReviewDescriptionSnapshot(row);
-    });
-  }
-
   /**
    * What an operator's manual request for the pull request at `headSha` and
    * `baseSha` does, decided inside the admission transaction. A queued or
@@ -1550,31 +1510,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       ON CONFLICT(repository_id, pull_request_number) DO UPDATE SET author_login = excluded.author_login, observed_at = excluded.observed_at`)
       .run(repositoryId, pullRequestNumber, authorLogin, now());
   }
-  reviewJobRequestAuthority(jobId: string): "assignment" | "manual" {
-    return (
-      this.database.sqlite
-        .query<{ request_authority: "assignment" | "manual" }, [string]>(
-          "SELECT request_authority FROM review_jobs WHERE id = ?",
-        )
-        .get(jobId)?.request_authority ?? "assignment"
-    );
-  }
-  /** Returns a bounded, exact-head view of active jobs for request reconciliation. */
-  listActiveReviewJobs(repositoryId: string, limit = REVIEW_REQUEST_RECONCILIATION_LIMIT): readonly ReviewJob[] {
-    if (!Number.isSafeInteger(limit) || limit < 1)
-      throw new TypeError("active review job limit must be a positive safe integer");
-    const boundedLimit = Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT);
-    const rows = this.database.sqlite
-      .query<JobRow, [string, number]>(
-        `SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority
-       FROM review_jobs
-       WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING')
-       ORDER BY requested_at, rowid, id
-       LIMIT ?`,
-      )
-      .all(repositoryId, boundedLimit);
-    return rows.map(mapJob);
-  }
 
   /** Returns the oldest live job for one exact head, independent of request visibility. */
   getActiveReviewJobForHead(repositoryId: string, pullRequestNumber: number, headSha: string): ReviewJob | undefined {
@@ -1589,15 +1524,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       .get(repositoryId, pullRequestNumber, headSha);
     return row === null || row === undefined ? undefined : mapJob(row);
-  }
-
-  runningReviewJobIds(repositoryId: string, pullRequestNumber: number, headSha: string): readonly string[] {
-    return this.database.sqlite
-      .query<{ id: string }, [string, number, string]>(
-        "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING' AND request_authority != 'manual'",
-      )
-      .all(repositoryId, pullRequestNumber, headSha)
-      .map((row) => row.id);
   }
 
   /** Returns every non-terminal job for a pull request so closure can cancel queued and running work. */
@@ -3555,13 +3481,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     return row === null || row === undefined ? "not_found" : "terminal";
   }
 
-  setReviewJobPriority(jobId: string, priority: number): "updated" | "not_found" | "terminal" {
-    return this.setReviewPriority(jobId, priority);
-  }
-
   /**
-   * Dashboard cancellation is job-led: first make the durable job terminal,
-   * then the daemon may abort its in-memory execution by job identity.
+   * Dashboard cancellation is job-led: the durable job becomes terminal and its
+   * claim is revoked, which the review worker's heartbeat turns into an abort.
    */
   private cancelDashboardJobInternal(
     jobId: string,
@@ -3578,8 +3500,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         expected.afterAttempt < 0)
     )
       return { outcome: "terminal" };
-    const cancellation = terminalError(reason);
-    const code = completionCodeForReason(reason);
+    // Callers pass a fixed completion code: a dashboard or chat stop, a closed pull request or a removed request.
+    const code = terminalError(reason);
     return this.database.transaction(() => {
       const existing = this.database.sqlite
         .query<
@@ -3618,50 +3540,22 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query(`UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
         WHERE id = ? AND state IN ('QUEUED', 'RUNNING')
           AND NOT EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))`)
-        .run(timestamp, code === reason ? cancellation : code, code, jobId);
+        .run(timestamp, code, code, jobId);
       if (updated.changes !== 1) return { outcome: "terminal" };
-      const detail = canonicalizeJson({
-        phase: code === "operator_stopped" ? "operator" : "admission",
-        code,
-        reason: cancellation,
-      });
+      const detail = canonicalizeJson({ phase: "admission", code, reason: code });
       this.database.sqlite
         .query(
           "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = ?, outcome_code = ?, phase = ? WHERE job_id = ? AND state = 'RUNNING'",
         )
         .run(
           timestamp,
-          code === reason ? cancellation : code,
-          detail,
-          code === "request_not_active"
-            ? "review_request_removed"
-            : code === "operator_stopped"
-              ? "operator_stopped"
-              : "claim_cancelled",
           code,
-          code === "operator_stopped" ? "operator" : "admission",
+          detail,
+          code === "request_not_active" ? "review_request_removed" : "claim_cancelled",
+          code,
+          "admission",
           jobId,
         );
-      // A job owns at most one current controller generation. Mark that
-      // generation terminal as part of the same durable transition; the
-      // runtime abort hook then stops its in-memory work by job identity.
-      const session = this.database.sqlite
-        .query<{ id: string; generation: number }, [string]>(
-          "SELECT id, generation FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') LIMIT 1",
-        )
-        .get(jobId);
-      if (session) {
-        this.database.sqlite
-          .query(
-            "UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')",
-          )
-          .run(cancellation, timestamp, timestamp, session.id, session.generation);
-        this.database.sqlite
-          .query(
-            "UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND generation = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
-          )
-          .run(cancellation, timestamp, timestamp, session.id, session.generation);
-      }
       if ((DASHBOARD_STOP_REASONS as readonly string[]).includes(code)) {
         const stopToken = randomUUID();
         this.database.sqlite
@@ -3685,7 +3579,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             `review.operator_stop:${stopToken}`,
           );
       }
-      return { outcome: "cancelled", jobId, ...(session == null ? {} : { sessionId: session.id }) };
+      return { outcome: "cancelled", jobId };
     });
   }
 
@@ -3712,10 +3606,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       reason,
       expectedAttempt === undefined ? undefined : { kind: "execution", attempt: expectedAttempt },
     );
-  }
-
-  cancelDashboardReview(jobId: string, reason: string, expectedAttempt?: number): DashboardCancellationResult {
-    return this.cancelDashboardJob(jobId, reason, expectedAttempt);
   }
 
   recordCiSnapshot(
@@ -4366,7 +4256,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
         );
-        return { policy: "unavailable", job: null, cancelledClaims: [] };
+        return { job: null };
       }
 
       const sourcePolicy = input.observationPolicy ?? identity;
@@ -4390,28 +4280,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
         );
-        return { policy: "stale", job: null, cancelledClaims: [] };
+        return { job: null };
       }
-
-      const priorClaims = this.database.sqlite
-        .query<
-          {
-            job_id: string;
-            claim_token: string;
-            evidence_epoch: string;
-            request_epoch: string | null;
-            ci_fingerprint: string | null;
-          },
-          [string, number, string]
-        >(`SELECT jobs.id AS job_id, jobs.claim_token, runs.evidence_epoch, runs.request_epoch, runs.ci_fingerprint
-          FROM review_jobs AS jobs
-          JOIN review_runs AS runs ON runs.id = jobs.claim_token AND runs.job_id = jobs.id
-          WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) = lower(?)
-            AND jobs.state = 'RUNNING' AND runs.state = 'RUNNING'
-            AND length(jobs.claim_token) > 0 AND length(runs.evidence_epoch) > 0
-            AND runs.evidence_epoch = jobs.evidence_epoch AND runs.request_epoch IS jobs.request_epoch
-            AND (jobs.request_authority IS NULL OR jobs.request_authority != 'manual')`)
-        .all(input.repositoryId, input.pullRequestNumber, input.headSha);
 
       if (input.descriptionSnapshot) this.insertOrGetReviewDescriptionSnapshot(input.descriptionSnapshot);
       const liveBeforeClosure =
@@ -4449,24 +4319,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           .get(JSON.stringify(liveBeforeClosure)) !== null
       )
         this.recordCompletedReviewSnapshot(input.endedPullRequest);
-      const cancelledClaims = priorClaims.flatMap((claim): CiCancelledReviewClaim[] => {
-        const run = this.database.sqlite
-          .query<{ state: string }, [string, string, string, string | null, string | null]>(
-            "SELECT state FROM review_runs WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND request_epoch IS ? AND ci_fingerprint IS ?",
-          )
-          .get(claim.claim_token, claim.job_id, claim.evidence_epoch, claim.request_epoch, claim.ci_fingerprint);
-        if (run?.state !== "CANCELLED") return [];
-        return [
-          {
-            jobId: claim.job_id,
-            claimToken: claim.claim_token,
-            evidenceEpoch: claim.evidence_epoch,
-            ...(claim.request_epoch === null ? {} : { requestEpoch: claim.request_epoch }),
-            ...(claim.ci_fingerprint === null ? {} : { ciFingerprint: claim.ci_fingerprint }),
-          },
-        ];
-      });
-      return { policy: repository === undefined ? "unavailable" : "current", job, cancelledClaims };
+      return { job };
     });
   }
 
@@ -4670,41 +4523,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(row.request_authority === "manual" ? { requestAuthority: "manual" as const } : {}),
       }));
   }
-  getCompletedReviewDetail(repositoryId: string, pullRequestNumber: number, headSha: string): JsonValue | undefined {
-    const row = this.database.sqlite
-      .query<{ detail_json: string }, [string, number, string]>(
-        "SELECT runs.detail_json FROM review_runs AS runs JOIN review_jobs AS jobs ON jobs.id = runs.job_id WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND jobs.head_sha = ? AND runs.state = 'COMPLETED' AND runs.detail_json IS NOT NULL ORDER BY runs.attempt DESC LIMIT 1",
-      )
-      .get(repositoryId, pullRequestNumber, headSha);
-    return row === null || row === undefined ? undefined : (JSON.parse(row.detail_json) as JsonValue);
-  }
-  getReviewIdentity(repositoryId: string, pullRequestNumber: number, headSha: string): ReviewIdentity | undefined {
-    const row = this.database.sqlite
-      .query<
-        {
-          base_sha: string;
-          review_config_id: string;
-          policy_digest: string | null;
-          observed_description_digest: string | null;
-          projection_digest: string | null;
-        },
-        [string, number, string]
-      >(
-        "SELECT base_sha, review_config_id, policy_digest, observed_description_digest, projection_digest FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? ORDER BY requested_at DESC LIMIT 1",
-      )
-      .get(repositoryId, pullRequestNumber, headSha);
-    return row === null || row === undefined
-      ? undefined
-      : {
-          baseSha: row.base_sha,
-          reviewConfigId: row.review_config_id,
-          ...(row.policy_digest === null ? {} : { policyDigest: row.policy_digest }),
-          ...(row.observed_description_digest === null
-            ? {}
-            : { observedDescriptionDigest: row.observed_description_digest.toLowerCase() }),
-          ...(row.projection_digest === null ? {} : { projectionDigest: row.projection_digest.toLowerCase() }),
-        };
-  }
 
   /** Builds the stable exact-head/request/CI evidence epoch for admission. */
   getReviewEvidenceEpoch(
@@ -4757,112 +4575,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  /** Explicitly re-evaluates a completed review after a policy-relevant review event. */
-  requeueCompletedReviewForExactHead(
-    repositoryId: string,
-    pullRequestNumber: number,
-    headSha: string,
-  ): ReviewJob | null {
-    return this.database.transaction(() => {
-      const repository = this.getEnabledRepository(repositoryId);
-      if (!repository) return null;
-      if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return null;
-      const request = this.database.sqlite
-        .query<{ cleared_at: string | null }, [string, number, string]>(
-          "SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
-        )
-        .get(repositoryId, pullRequestNumber, headSha);
-      if (request && request.cleared_at !== null) return null;
-      const current = this.database.sqlite
-        .query<{ id: string; head_sha: string; status: CiStatus; running: number }, [string, number]>(
-          "SELECT id, head_sha, status, running FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
-        )
-        .get(repositoryId, pullRequestNumber);
-      if (
-        !current ||
-        current.head_sha !== headSha ||
-        current.running === 1 ||
-        (requiresPassedCi(repository) && current.status !== "PASSED")
-      )
-        return null;
-      const completed = this.database.sqlite
-        .query<JobRow, [string, number, string]>(
-          "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'COMPLETED' ORDER BY finished_at DESC LIMIT 1",
-        )
-        .get(repositoryId, pullRequestNumber, headSha);
-      if (!completed) return null;
-      if (
-        !descriptionIdentityIsCurrent({
-          observedDescriptionDigest: completed.observed_description_digest ?? null,
-          projectionDigest: completed.projection_digest ?? null,
-        })
-      )
-        return null;
-      const conflicting = this.database.sqlite
-        .query<{ id: string }, [string, number, string]>(
-          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND id != ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
-        )
-        .get(repositoryId, pullRequestNumber, completed.id);
-      if (conflicting !== null && conflicting !== undefined) {
-        this.auditLiveConstraintOutcome(
-          repositoryId,
-          pullRequestNumber,
-          "requeue_completed_blocked_live_job",
-          completed.id,
-          conflicting.id,
-        );
-        return null;
-      }
-      const epoch = this.getReviewEvidenceEpoch(
-        repositoryId,
-        pullRequestNumber,
-        headSha,
-        {
-          baseSha: completed.base_sha,
-          reviewConfigId: completed.review_config_id,
-          ...(completed.policy_digest === null || completed.policy_digest === undefined
-            ? {}
-            : { policyDigest: completed.policy_digest }),
-          ...(completed.observed_description_digest === null || completed.observed_description_digest === undefined
-            ? {}
-            : { observedDescriptionDigest: completed.observed_description_digest }),
-          ...(completed.projection_digest === null || completed.projection_digest === undefined
-            ? {}
-            : { projectionDigest: completed.projection_digest }),
-        },
-        current.id,
-      );
-      if (
-        completed.evidence_epoch !== null &&
-        completed.evidence_epoch !== undefined &&
-        completed.evidence_epoch === epoch.digest
-      )
-        return null;
-      const requestedAt = this.nextQueueRequestedAt(completed.id);
-      const result = this.database.sqlite
-        .query(
-          "UPDATE review_jobs SET state = 'QUEUED', requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, completion_code = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ?, evidence_epoch = ?, request_epoch = ?, ci_fingerprint = ? WHERE id = ? AND state = 'COMPLETED'",
-        )
-        .run(
-          requestedAt,
-          current.id,
-          epoch.digest,
-          epoch.requestEpoch ?? null,
-          epoch.ciFingerprint ?? null,
-          completed.id,
-        );
-      return result.changes === 1
-        ? {
-            ...mapJob(completed),
-            state: "QUEUED",
-            requestedAt,
-            evidenceEpoch: epoch.digest,
-            ...(epoch.requestEpoch === undefined ? {} : { requestEpoch: epoch.requestEpoch }),
-            ...(epoch.ciFingerprint === undefined ? {} : { ciFingerprint: epoch.ciFingerprint }),
-          }
-        : null;
-    });
-  }
   /**
    * The head's latest material transition into revoked CI authority under the
    * current policy, or nothing when passed CI is not required or CI was never
@@ -5590,14 +5302,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  getRunningReviewAttempt(jobId: string, claimToken: string): Readonly<{ runId: string; attempt: number }> | undefined {
-    const row = this.database.sqlite
-      .query<{ id: string; attempt: number }, [string, string]>(
-        "SELECT id, attempt FROM review_runs WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
-      )
-      .get(claimToken, jobId);
-    return row === null || row === undefined ? undefined : { runId: row.id, attempt: row.attempt };
-  }
   hasLiveReviewClaim(jobId: string, claimToken: string): boolean {
     return (
       this.database.sqlite
@@ -5844,128 +5548,6 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')`)
         .get(jobId) !== null
     );
-  }
-
-  /** Requeues a failed execution while attempts remain; otherwise records terminal failure. */
-  retryReviewJob(
-    jobId: string,
-    claimToken: string,
-    error: string,
-    maxAttempts = 3,
-    detail?: JsonValue,
-    completion?: ReviewCompletion,
-  ): boolean {
-    if (completion !== undefined) assertReviewCompletion(completion);
-    return this.database.transaction(() => {
-      const run = this.getRunningReviewAttempt(jobId, claimToken);
-      if (!run) throw new Error(`Review job ${jobId} has no running attempt`);
-      const timestamp = now();
-      const failure = terminalError(error);
-      if (run.attempt >= maxAttempts) {
-        const job = this.database.sqlite
-          .query<{ repository_id: string; pull_request_number: number; head_sha: string }, [string]>(
-            "SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE id = ?",
-          )
-          .get(jobId);
-        if (!job) throw new Error(`Review job ${jobId} does not exist`);
-        const updated = this.database.sqlite
-          .query(
-            "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
-          )
-          .run(timestamp, completion?.code ?? failure, completion?.code ?? failure, jobId, claimToken, timestamp);
-        if (updated.changes !== 1) throw new Error(`Review job ${jobId} cannot transition to FAILED`);
-        const durableDetail =
-          detail === undefined
-            ? canonicalizeJson({ phase: "controller", code: completion?.code ?? "runtime_failure", error: failure })
-            : canonicalizeJson(boundedOutcomeDetail(detail));
-        this.database.sqlite
-          .query(
-            "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = ?, outcome_code = ?, phase = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
-          )
-          .run(
-            timestamp,
-            failure,
-            durableDetail,
-            completion?.kind ?? "retryable_lane_runtime_failure",
-            completion?.code ?? failure,
-            completion?.phase ?? "controller",
-            claimToken,
-            jobId,
-          );
-        const payload = {
-          repositoryId: job.repository_id,
-          pullRequestNumber: job.pull_request_number,
-          headSha: job.head_sha,
-          attempt: run.attempt,
-          error: failure,
-          ...(completion === undefined ? {} : { outcome: completion.kind, code: completion.code }),
-          detail: JSON.parse(durableDetail) as JsonValue,
-        };
-        this.database.sqlite
-          .query(
-            "INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key) VALUES (?, ?, 'review.failed', ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-          )
-          .run(
-            randomUUID(),
-            job.repository_id,
-            `${job.pull_request_number}:${job.head_sha}`,
-            canonicalizeJson(payload),
-            timestamp,
-            `review.failed:${jobId}:${run.attempt}`,
-          );
-        return false;
-      }
-      // Job ownership is advisory; only an exact owner epoch on a fenced v2
-      // action can prevent this same execution from being retried.
-      if (this.hasFencedReviewPost(jobId)) {
-        const updated = this.database.sqlite
-          .query(
-            "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
-          )
-          .run(timestamp, completion?.code ?? failure, completion?.code ?? failure, jobId, claimToken, timestamp);
-        if (updated.changes !== 1) throw new Error(`Review job ${jobId} cannot retain committed publication failure`);
-        this.database.sqlite
-          .query(
-            "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = ?, outcome_code = ?, phase = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
-          )
-          .run(
-            timestamp,
-            failure,
-            detail === undefined
-              ? canonicalizeJson({ phase: "controller", code: completion?.code ?? "runtime_failure", error: failure })
-              : canonicalizeJson(boundedOutcomeDetail(detail)),
-            completion?.kind ?? "retryable_lane_runtime_failure",
-            completion?.code ?? failure,
-            completion?.phase ?? "controller",
-            claimToken,
-            jobId,
-          );
-        return false;
-      }
-      const updated = this.database.sqlite
-        .query(
-          "UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, finished_at = NULL, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
-        )
-        .run(completion?.code ?? failure, completion?.code ?? failure, jobId, claimToken, timestamp);
-      if (updated.changes !== 1) throw new Error(`Review job ${jobId} cannot be retried`);
-      this.database.sqlite
-        .query(
-          "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = ?, outcome_code = ?, phase = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
-        )
-        .run(
-          timestamp,
-          failure,
-          detail === undefined
-            ? canonicalizeJson({ phase: "controller", code: completion?.code ?? "runtime_failure", error: failure })
-            : canonicalizeJson(boundedOutcomeDetail(detail)),
-          completion?.kind ?? "retryable_lane_runtime_failure",
-          completion?.code ?? failure,
-          completion?.phase ?? "controller",
-          claimToken,
-          jobId,
-        );
-      return true;
-    });
   }
 
   protected finishReviewJob(

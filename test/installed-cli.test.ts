@@ -124,7 +124,6 @@ test("isolated user-prefix executable supports every command outside the checkou
     });
     const controls = createDashboardControls(
       repositories,
-      observationRuntime,
       lifecycle,
       createReviewIngress(repositories, observationRuntime, gjcReviewPolicyDigest()),
     );

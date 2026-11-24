@@ -176,7 +176,4 @@ export class RateLimitGate {
   isBlocked(nowMs = Date.now()): boolean {
     return this.blockedUntilValue !== undefined && nowMs < this.blockedUntilValue;
   }
-  consecutiveFailureCount(): number {
-    return this.consecutiveFailures;
-  }
 }

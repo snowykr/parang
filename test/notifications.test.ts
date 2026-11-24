@@ -383,16 +383,3 @@ test("a review whose worker died is notified once when lease recovery fails it",
     database.close();
   }
 });
-
-test("the unused retryReviewJob enqueues no notification", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database, { notifyReviewFailures: true });
-    queueOneReview(repositories);
-    const claimed = repositories.claimNextReviewJob()!;
-    expect(repositories.retryReviewJob(claimed.id, claimed.claimToken!, "runtime_failure", 1)).toBeFalse();
-    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM outbox").get()).toEqual({ count: 0 });
-  } finally {
-    database.close();
-  }
-});

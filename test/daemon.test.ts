@@ -2,8 +2,8 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DaemonLifecycleStop, DaemonRuntime } from "../src/cli/daemon/lifecycle.js";
-import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
+import type { ControlPlaneRuntime, DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
+import { type ReviewWorkerRuntime, startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
@@ -39,12 +39,12 @@ import {
   ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
-import { seedRepositories } from "./fixtures/repositories.js";
+import { deferClaimedReview, seedRepositories } from "./fixtures/repositories.js";
 
 // Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
 function startDaemonLifecycle(
   repositories: Repositories,
-  runtime: DaemonRuntime,
+  runtime: ControlPlaneRuntime & ReviewWorkerRuntime,
   dispatchPassedReview?: Parameters<typeof startControlPlaneLifecycle>[2],
 ): DaemonLifecycleStop {
   const control = startControlPlaneLifecycle(repositories, runtime, dispatchPassedReview);
@@ -736,7 +736,8 @@ test("a start that rotates the identity queues the review again, claimable only 
       projection_digest: reviewDescriptionIdentity.projectionDigest,
     });
 
-    expect(repositories.setRequirePassedCi(settings.id, false)).toBe("updated");
+    // The stored CI setting changes without the review identity (a DB-only policy edit).
+    database.sqlite.query("UPDATE repositories SET require_passed_ci = 0 WHERE id = ?").run(settings.id);
     reconcileRepositoryPolicies(config, repositories);
 
     expect(repositories.getEnabledRepository(settings.id)).toMatchObject({
@@ -1068,7 +1069,6 @@ test.each([
     const ingress = createReviewIngress(repositories, runtime);
     const controls = createDashboardControls(
       repositories,
-      runtime,
       { list: () => [], status: () => [], add: () => {}, remove: () => true },
       ingress,
     );
@@ -1659,8 +1659,16 @@ test.each(
       ).toBeTrue();
     if (boundary === "ambiguous" || boundary === "reconciling" || boundary === "absent")
       expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review")).toBeTrue();
-    if (boundary !== "running" && boundary !== "base-existing" && boundary !== "base-absent")
-      repositories.reconcileStartup();
+    if (boundary !== "running" && boundary !== "base-existing" && boundary !== "base-absent") {
+      // The worker that owned the claim is gone: its leases expire and recovery reclaims them.
+      // The action lease expires first, while its native owner is still live.
+      const expired = "2000-01-01T00:00:00.000Z";
+      database.sqlite
+        .query("UPDATE action_reservations SET lease_expires_at = ? WHERE lease_expires_at IS NOT NULL")
+        .run(expired);
+      database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run(expired, job.id);
+      repositories.reconcileExpiredLeases();
+    }
     if (boundary === "reconciling" || boundary === "absent") {
       let work = repositories.claimPublicationReconciliationWork(1)[0];
       if (!work) throw new Error("expected reconciliation work");
@@ -1948,24 +1956,6 @@ test("composed dashboard execution list uses actual runs and stops through job c
     if (!queued) throw new Error("expected queued dashboard execution");
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected claimed dashboard execution");
-    const aborts: Array<{ readonly jobId: string; readonly reason: string }> = [];
-    const sessionAborts: string[] = [];
-    const runtime = {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      abortReviewJob(jobId: string, reason: string): void {
-        const durable = database.sqlite
-          .query<{ state: string; outcome_code: string | null }, [string]>(
-            "SELECT state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
-          )
-          .get(jobId);
-        expect(durable).toEqual({ state: "CANCELLED", outcome_code: reason });
-        aborts.push({ jobId, reason });
-      },
-      abortReviewSession(sessionId: string): void {
-        sessionAborts.push(sessionId);
-      },
-    };
     const repositoryLifecycle = { list: () => [], status: () => [], add: () => undefined, remove: () => true };
     const ingress = {
       targets: durableGitHubTargets(repositories),
@@ -1975,7 +1965,7 @@ test("composed dashboard execution list uses actual runs and stops through job c
         queue: () => ({ outcome: "accepted" }),
       }),
     };
-    const controls = createDashboardControls(repositories, runtime, repositoryLifecycle, ingress);
+    const controls = createDashboardControls(repositories, repositoryLifecycle, ingress);
     const sessions = controls.sessions;
     if (sessions === undefined) throw new Error("dashboard session controls are missing");
 
@@ -1985,16 +1975,19 @@ test("composed dashboard execution list uses actual runs and stops through job c
       { jobId: claimed.id, attempt: 1, state: "RUNNING", cancellable: true },
     ]);
     expect(JSON.stringify(await sessions.list())).not.toContain(claimed.claimToken);
-    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_sessions").get()).toEqual({ count: 0 });
-    expect(repositories.retryReviewJob(claimed.id, claimed.claimToken, "runtime_failure", 3)).toBeTrue();
+    expect(deferClaimedReview(repositories, claimed)).toBeTrue();
     const retried = repositories.claimNextReviewJob();
     if (!retried?.claimToken) throw new Error("expected retried dashboard execution");
     expect(await controls.cancel(claimed.id, 1)).toBe("terminal");
-    expect(aborts).toEqual([]);
     expect(repositories.hasLiveReviewClaim(retried.id, retried.claimToken)).toBeTrue();
     expect(await controls.cancel(claimed.id, 2)).toBe("cancelled");
-    expect(aborts).toEqual([{ jobId: claimed.id, reason: "cancelled_by_dashboard" }]);
-    expect(sessionAborts).toEqual([]);
+    // The durable cancellation revokes the claim, which stops the worker at its next heartbeat.
+    expect(repositories.hasLiveReviewClaim(retried.id, retried.claimToken)).toBeFalse();
+    expect(
+      database.sqlite
+        .query("SELECT state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1")
+        .get(claimed.id),
+    ).toEqual({ state: "CANCELLED", outcome_code: "cancelled_by_dashboard" });
     const stoppedExecutions = await sessions.list();
     expect(stoppedExecutions.find((row) => row.attempt === 2)).toMatchObject({
       jobId: claimed.id,
@@ -2003,7 +1996,7 @@ test("composed dashboard execution list uses actual runs and stops through job c
     });
     expect(stoppedExecutions.find((row) => row.attempt === 1)).toMatchObject({
       jobId: claimed.id,
-      state: "FAILED",
+      state: "CANCELLED",
       cancellable: false,
     });
   } finally {
@@ -2025,16 +2018,8 @@ test("composed dashboard queued cancellation cannot follow work into an executio
       reviewJobIdentity(baseSha, repository.reviewConfigId!),
     )!;
     database.sqlite.query("UPDATE review_jobs SET request_authority = 'manual' WHERE id = ?").run(job.id);
-    const aborts: string[] = [];
     const controls = createDashboardControls(
       repositories,
-      {
-        refreshCi: async () => undefined,
-        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-        abortReviewJob: (id: string) => {
-          aborts.push(id);
-        },
-      },
       { list: () => [], status: () => [], add: () => {}, remove: () => true },
       {
         targets: durableGitHubTargets(repositories),
@@ -2059,13 +2044,12 @@ test("composed dashboard queued cancellation cannot follow work into an executio
     const first = repositories.claimNextReviewJob()!;
     expect((await cancelQueued(queued)).status).toBe(409);
     expect(repositories.hasLiveReviewClaim(first.id, first.claimToken!)).toBeTrue();
-    expect(repositories.retryReviewJob(first.id, first.claimToken!, "runtime_failure", 3)).toBeTrue();
+    expect(deferClaimedReview(repositories, first)).toBeTrue();
     expect((await cancelQueued(queued)).status).toBe(409);
     const next = controls.status().cards.find((row) => row.jobId === job.id)!.cancellation!;
     if (next.kind !== "queued") throw new Error("expected retried queue cancellation identity");
     expect(next.afterAttempt).toBe(1);
     expect((await cancelQueued(next)).status).toBe(200);
-    expect(aborts).toEqual([]);
   } finally {
     database.close();
   }
@@ -2087,19 +2071,8 @@ test("composed dashboard job cancellation preserves the repository store receive
     if (!job) throw new Error("expected dashboard cancellation job");
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected claimed dashboard cancellation job");
-    const aborts: string[] = [];
     const controls = createDashboardControls(
       repositories,
-      {
-        refreshCi: async () => undefined,
-        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-        abortReviewJob(jobId: string): void {
-          expect(
-            database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(jobId),
-          ).toEqual({ state: "CANCELLED" });
-          aborts.push(jobId);
-        },
-      },
       { list: () => [], status: () => [], add: () => {}, remove: () => true },
       {
         targets: durableGitHubTargets(repositories),
@@ -2111,7 +2084,7 @@ test("composed dashboard job cancellation preserves the repository store receive
       },
     );
     expect(await controls.cancel(claimed.id, 1)).toBe("cancelled");
-    expect(aborts).toEqual([claimed.id]);
+    expect(repositories.hasLiveReviewClaim(claimed.id, claimed.claimToken)).toBeFalse();
   } finally {
     database.close();
   }
@@ -2138,10 +2111,6 @@ test("dashboard retry without an operator retry adapter leaves failures terminal
       claimed.claimToken,
       "controller synthesis failed: transient provider response",
     );
-    const runtime = {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-    };
     const repositoryLifecycle = { list: () => [], status: () => [], add: () => undefined, remove: () => true };
     const ingress = {
       targets: durableGitHubTargets(repositories),
@@ -2151,7 +2120,7 @@ test("dashboard retry without an operator retry adapter leaves failures terminal
         queue: () => ({ outcome: "accepted" }),
       }),
     };
-    const controls = createDashboardControls(repositories, runtime, repositoryLifecycle, ingress);
+    const controls = createDashboardControls(repositories, repositoryLifecycle, ingress);
     expect(await controls.retry!(claimed.id)).toBe("terminal");
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id),
@@ -2376,7 +2345,6 @@ test("periodic CI policy rotation at the storage boundary does not abort a fresh
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     const currentDescription = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
     const staleDescription = createDescriptionObservationV1({ title: "Stale", body: "Captured policy A" });
-    const aborts: string[] = [];
     let currentJobId: string | undefined;
     const recordCiObservation = repositories.recordCiObservationWithAuthority.bind(repositories);
     let rotated = false;
@@ -2431,14 +2399,12 @@ test("periodic CI policy rotation at the storage boundary does not abort a fresh
         projectionDigest: staleDescription.projection.projectionDigest,
         intentProjection: staleDescription.projection,
       }),
-      abortReviewJob: (jobId: string) => aborts.push(jobId),
       reconciliationIntervalMs: 60_000,
     });
     await stop.startupReady;
     await stop();
 
     if (!currentJobId) throw new Error("the periodic observation did not cross the storage boundary");
-    expect(aborts).toEqual([]);
     expect(
       database.sqlite
         .query("SELECT status, running, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")
@@ -2595,14 +2561,6 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
       job_epoch: claimed.evidenceEpoch,
       run_epoch: claimed.evidenceEpoch,
     });
-    const cancelledClaims: Array<ReturnType<typeof processCiObservation>["cancelledClaims"][number]> = [];
-    const recordCiObservation = repositories.recordCiObservationWithAuthority.bind(repositories);
-    repositories.recordCiObservationWithAuthority = (input) => {
-      const result = recordCiObservation(input);
-      cancelledClaims.push(...result.cancelledClaims);
-      return result;
-    };
-    const aborts: string[] = [];
     const stop = startControlPlaneLifecycle(repositories, {
       discoverOpenPullRequests: async () => [
         {
@@ -2620,12 +2578,6 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
         ciFingerprint: ciAuthorizationFingerprint(configured, headSha, baseSha, checksFailed),
         ciEvidence: checksFailed,
       }),
-      abortReviewJob: (jobId: string) => {
-        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(jobId)).toEqual({
-          state: "CANCELLED",
-        });
-        aborts.push(jobId);
-      },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
@@ -2634,8 +2586,6 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
     await stop();
 
     // The claimed review keeps the CI authorization it was claimed under.
-    expect(cancelledClaims).toEqual([]);
-    expect(aborts).toEqual([]);
     expect(
       database.sqlite.query("SELECT state, claim_token, ci_fingerprint FROM review_jobs WHERE id = ?").get(claimed.id),
     ).toEqual({
@@ -2686,7 +2636,6 @@ test("PR webhook CI policy rotation at the storage boundary does not abort a fre
     });
     const currentDescription = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
     const staleDescription = createDescriptionObservationV1({ title: "Stale", body: "Captured policy A" });
-    const aborts: string[] = [];
     let currentJobId: string | undefined;
     const recordCiObservation = repositories.recordCiObservationWithAuthority.bind(repositories);
     let rotated = false;
@@ -2746,14 +2695,12 @@ test("PR webhook CI policy rotation at the storage boundary does not abort a fre
           projectionDigest: staleDescription.projection.projectionDigest,
           intentProjection: staleDescription.projection,
         }),
-        abortReviewJob: (jobId: string) => aborts.push(jobId),
         executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       },
       webhook,
     );
 
     if (!currentJobId) throw new Error("the PR webhook observation did not cross the storage boundary");
-    expect(aborts).toEqual([]);
     expect(
       database.sqlite
         .query("SELECT status, running, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")
@@ -2911,7 +2858,6 @@ test("edited webhook with an obsolete same-config digest records evidence withou
     });
     const staleDescription = createDescriptionObservationV1({ title: "Edited", body: "Old policy digest" });
     const currentDescription = createDescriptionObservationV1({ title: "Current", body: "New policy digest" });
-    const aborts: string[] = [];
     const webhook = {
       deliveryId: "edited-old-policy-digest",
       event: "pull_request" as const,
@@ -2965,14 +2911,12 @@ test("edited webhook with an obsolete same-config digest records evidence withou
             intentProjection: staleDescription.projection,
           };
         },
-        abortReviewJob: (jobId: string) => aborts.push(jobId),
         executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       },
       webhook,
     );
 
     if (!currentJobId) throw new Error("the edit callback did not reach current-job reconciliation");
-    expect(aborts).toEqual([]);
     expect(
       database.sqlite
         .query("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE observed_description_digest = ?")
@@ -3042,7 +2986,6 @@ test("edited webhook preserves missing source policy fields and cannot cancel cu
     });
     if (!currentJob) throw new Error("expected a current-policy job");
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
-    const aborts: string[] = [];
     let refreshCount = 0;
     const webhook = (deliveryId: string) => ({
       deliveryId,
@@ -3074,7 +3017,6 @@ test("edited webhook preserves missing source policy fields and cannot cancel cu
           intentProjection: staleDescription.projection,
         };
       },
-      abortReviewJob: (jobId: string) => aborts.push(jobId),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
 
@@ -3082,7 +3024,6 @@ test("edited webhook preserves missing source policy fields and cannot cancel cu
     await dispatchDaemonWebhook(repositories, runtime, webhook("missing-config-old-digest"));
 
     expect(refreshCount).toBe(2);
-    expect(aborts).toEqual([]);
     expect(
       database.sqlite
         .query("SELECT review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 2")
@@ -4855,7 +4796,6 @@ test("request discovery preserves an admitted running job without aborting", asy
     const releaseDiscovery = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const aborts: string[] = [];
     const stop = startControlPlaneLifecycle(repositories, {
       discoverOpenPullRequests: async () => {
         entered();
@@ -4865,7 +4805,6 @@ test("request discovery preserves an admitted running job without aborting", asy
       isReviewRequested: async () => false,
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      abortReviewJob: (jobId) => aborts.push(jobId),
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
     });
@@ -4875,7 +4814,6 @@ test("request discovery preserves an admitted running job without aborting", asy
     await stop.startupReady;
     await stop();
 
-    expect(aborts).toEqual([]);
     expect(
       database.sqlite
         .query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?")

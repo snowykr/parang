@@ -86,7 +86,6 @@ export interface ReviewCompletion {
   readonly policyDigest?: string;
   readonly retryNotBefore?: string;
 }
-export type ReviewExecutionOutcome = ReviewCompletion;
 
 /** Rejects contradictory typed outcomes before they can become durable state. */
 export function assertReviewCompletion(outcome: ReviewCompletion): void {
@@ -171,16 +170,6 @@ export interface PublicationIntentV2Identity {
   readonly descriptionSnapshotKey: string;
 }
 
-export type PublicationActionStateV2 =
-  | "PENDING"
-  | "DEFERRED"
-  | "RESERVED"
-  | "POST_FENCED"
-  | "AMBIGUOUS"
-  | "RECONCILING"
-  | "CONFIRMED"
-  | "ABSENT"
-  | "RELEASED";
 export type PublicationTarget = "formal_review" | "pr_comment";
 
 export class PublicationIdentityConflictError extends Error {
@@ -370,12 +359,6 @@ export interface LegacyPublicationPublisherAttestationRequestV1 {
   readonly requestReceiptId: string;
 }
 
-export interface LegacyPublicationPublisherAttestationV1 extends LegacyPublicationPublisherAttestationRequestV1 {
-  readonly repositoryId: string;
-  readonly marker: string;
-  readonly createdAt: string;
-}
-
 export interface LegacyPublicationPublisherAttestationCandidateV2
   extends Omit<LegacyPublicationPublisherAttestationCandidateV1, "publisherAttestationReceiptId"> {
   readonly marker: string;
@@ -453,87 +436,6 @@ export interface PublicationDescriptionIdentityInput {
 
 /** Exact legacy cancellation signature handled by the bounded startup migration. */
 export const LEGACY_PUBLICATION_STALE_ERROR = "Formal review publication became stale" as const;
-
-export type LegacyPublicationStaleActionState = "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED";
-
-export interface LegacyPublicationStaleAction {
-  readonly actionKey: string;
-  readonly state: LegacyPublicationStaleActionState;
-  readonly jobId?: string;
-  readonly evidenceEpoch?: string;
-  readonly detail?: JsonValue;
-}
-
-export interface LegacyPublicationStaleIntent {
-  readonly id: string;
-  readonly actionKey: string;
-  readonly state: PublicationIntentState;
-  readonly evidenceEpoch: string;
-  readonly baseSha: string;
-  readonly reviewConfigId: string;
-  readonly policyDigest?: string;
-  readonly requestEpoch?: string;
-  readonly ciFingerprint?: string;
-  readonly observedDescriptionDigest?: string;
-  readonly projectionDigest?: string;
-  readonly descriptionSnapshotKey?: string;
-  readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
-  readonly body: string;
-  readonly jobId?: string;
-  readonly retryNotBefore?: string;
-  readonly detail?: JsonValue;
-}
-
-export interface LegacyPublicationStaleCandidate {
-  readonly jobId: string;
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly baseSha: string;
-  readonly reviewConfigId: string;
-  readonly priority: number;
-  readonly requestedAt: string;
-  readonly error: typeof LEGACY_PUBLICATION_STALE_ERROR;
-  readonly completionCode?: string;
-  readonly publicationCommittedAt?: string;
-  readonly requestEpoch?: string;
-  readonly evidenceEpoch?: string;
-  readonly ciFingerprint?: string;
-  readonly policyDigest?: string;
-  /** Full observed PR-description identity, absent on legacy rows. */
-  readonly observedDescriptionDigest?: string;
-  /** Retained bounded projection identity, absent on legacy rows. */
-  readonly projectionDigest?: string;
-  readonly historicalDetail?: JsonValue;
-  readonly publicationTarget?: PublicationTarget;
-  readonly actions: readonly LegacyPublicationStaleAction[];
-  readonly intents: readonly LegacyPublicationStaleIntent[];
-}
-
-export type LegacyPublicationStaleLocalClassification =
-  | {
-      readonly kind: "reconciling";
-      readonly actionKey: string;
-      readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
-      readonly body: string;
-      readonly evidenceEpoch: string;
-      readonly publicationTarget: PublicationTarget;
-      readonly detail: JsonValue;
-    }
-  | { readonly kind: "unprovable"; readonly code: "legacy_publication_unprovable"; readonly detail: JsonValue };
-
-export type LegacyPublicationStaleRemoteDecision =
-  | { readonly kind: "publication_observed"; readonly detail: JsonValue }
-  | { readonly kind: "publication_absent"; readonly detail: JsonValue }
-  /** The remote read was rate/transient limited; leave the candidate for a later turn. */
-  | { readonly kind: "defer"; readonly detail?: JsonValue };
-
-export type LegacyPublicationStaleMigrationOutcome =
-  | "resolved"
-  | "terminal"
-  | "already_applied"
-  | "live_conflict"
-  | "deferred";
 
 export type RequestedReviewCiDisposition = "awaiting_ci" | "awaiting_admission";
 
@@ -666,18 +568,6 @@ export interface DashboardCompletedReview {
  * rank competing feeds.  Every card is keyed by repository and pull request
  * number and carries the exact head that authorised the projection.
  */
-export type DashboardCardKind =
-  | "REQUESTED_AWAITING_CI"
-  | "REQUESTED_AWAITING_ADMISSION"
-  | "CI_BLOCKED"
-  | "QUEUED"
-  | "RUNNING"
-  | "PUBLICATION_RECONCILING"
-  | "PUBLICATION_RETRYING"
-  | "OWNER_CONFIRMATION"
-  | "COMPLETED"
-  | "INACTIVE";
-
 export type DashboardCancellationTarget =
   | { readonly kind: "execution"; readonly attempt: number }
   | { readonly kind: "queued"; readonly queuedAt: string; readonly afterAttempt: number };
@@ -882,13 +772,6 @@ export interface DashboardRequestedReview {
   readonly ciDisposition?: RequestedReviewCiDisposition;
   readonly ciStatus?: CiStatus;
 }
-export interface MergedReviewDismissal {
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly submittedAt: string;
-  readonly dismissedAt: string;
-}
 export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
 /** Dashboard-only completed-card presentation dismissal; it never changes PR or review lifecycle state. */
 export type DismissCompletedCardOutcome = "dismissed" | "not_found" | "conflict";
@@ -996,20 +879,7 @@ export interface StartupReconciliation {
   readonly recoveredOutboxMessages: number;
   /** Claimed deliveries made available for an idempotent replay. */
   readonly recoveredWebhookDeliveries?: number;
-  /** Controller-owned lanes made terminal because their owning process is gone. */
-  readonly reapedLaneAllocations?: number;
-  /** Incomplete controller sessions cancelled with their lanes. */
-  readonly cancelledReviewSessions?: number;
   readonly ambiguousActions: number;
-}
-export interface AmbiguousActionReservation {
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly actionKey: string;
-  readonly observedDescriptionDigest?: string;
-  readonly projectionDigest?: string;
-  readonly descriptionSnapshotKey?: string;
 }
 export interface PendingCiObservation {
   readonly repositoryId: string;
@@ -1225,67 +1095,6 @@ export class ReviewDescriptionSnapshotConflictError extends Error {
     this.name = "ReviewDescriptionSnapshotConflictError";
   }
 }
-
-export type ReviewSessionState = "ADMITTED" | "SYNTHESIZING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
-export type ReviewLaneState = "ALLOCATED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
-export interface ReviewGeneration {
-  /** Durable review job that owns this controller generation, when admitted by production. */
-  readonly jobId?: string;
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly baseSha: string;
-  readonly presetId: string;
-  readonly generation: number;
-}
-export interface LaneAllocationRequest extends ReviewGeneration {
-  readonly sessionId: string;
-  readonly taskId: string;
-  readonly lane: string;
-  readonly attempt: number;
-  readonly maxAttempts: number;
-  /** Host-reserved identities; child output may only confirm these values. */
-  readonly protocolSessionNonce: string;
-  readonly protocolLaneNonce: string;
-  /** Digest of the immutable exact-head facts authorized for this attempt. */
-  readonly snapshotDigest: string;
-  readonly leaseMs?: number;
-}
-export interface LaneAllocation {
-  readonly id: string;
-  readonly sessionId: string;
-  readonly generation: number;
-  readonly lane: string;
-  readonly attempt: number;
-  readonly maxAttempts: number;
-  readonly state: ReviewLaneState;
-  readonly leaseToken: string;
-  readonly protocolSessionNonce: string;
-  readonly protocolLaneNonce: string;
-  readonly snapshotDigest: string;
-}
-
-/** Host-issued identity for a durable retry; every field is checked on resume. */
-export interface LaneRetryPermit {
-  readonly allocationId: string;
-  readonly sessionId: string;
-  readonly generation: number;
-  readonly lane: string;
-  readonly attempt: number;
-  readonly snapshotDigest: string;
-}
-
-export interface LaneResumeRequest extends LaneAllocationRequest {
-  /** A retry permit is produced only after the host records the preceding failure. */
-  readonly retryPermit?: LaneRetryPermit | true;
-}
-
-export type LaneResumeOutcome =
-  | { readonly kind: "admitted"; readonly allocation: LaneAllocation }
-  | { readonly kind: "adopted"; readonly artifact: JsonValue; readonly allocation?: LaneAllocation }
-  | { readonly kind: "owned"; readonly allocation?: LaneAllocation }
-  | { readonly kind: "exhausted"; readonly allocation?: LaneAllocation; readonly detail?: JsonValue }
-  | { readonly kind: "invalid"; readonly reason: string };
 
 export type SeverityV1 = "P0" | "P1" | "P2" | "P3";
 export type SourceRoleV1 = "A1" | "A2" | "A3" | "A4" | "A5";

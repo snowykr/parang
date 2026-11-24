@@ -57,12 +57,7 @@ test("manual request URL spelling resolves a durable job that stays queryable af
     };
     const runtime = { refreshCi: async () => observation, resolvePullRequest: async () => observation };
     const lifecycle = { add: () => undefined, remove: () => true, list: () => [repository], status: () => ({}) };
-    const controls = createDashboardControls(
-      repositories,
-      runtime,
-      lifecycle,
-      createReviewIngress(repositories, runtime),
-    );
+    const controls = createDashboardControls(repositories, lifecycle, createReviewIngress(repositories, runtime));
     const handler = createControlHandler({
       token: "integration-token-0123456789abcdef",
       service: createControlService(controls, lifecycle, createControlReviewReader(database)),
@@ -112,7 +107,7 @@ test("manual submission rejects a target removed before durable host revalidatio
         { id: "acme/widget", externalId: "acme/widget", githubHost: "github.com", reviewConfigId: "c".repeat(64) },
       ],
     };
-    const controls = createDashboardControls(repositories, runtime, lifecycle, ingress);
+    const controls = createDashboardControls(repositories, lifecycle, ingress);
     const url = "https://github.com/acme/widget/pull/8";
     const service = createControlService(controls, lifecycle, createControlReviewReader(database));
     await expect(service.execute("review.request", { url })).rejects.toMatchObject({ code: "USAGE" });
@@ -160,7 +155,7 @@ test("control and dashboard both treat an opaque downstream submission failure a
     };
     const lifecycle = { add: () => undefined, remove: () => false, list: () => [repository], status: () => ({}) };
     const ingress = createReviewIngress(repositories, runtime);
-    const controls = createDashboardControls(repositories, runtime, lifecycle, ingress);
+    const controls = createDashboardControls(repositories, lifecycle, ingress);
     const url = "https://github.com/acme/widget/pull/8";
     const service = createControlService(controls, lifecycle, createControlReviewReader(database));
     const token = "integration-token-0123456789abcdef";
@@ -256,12 +251,7 @@ test("authenticated status redacts credential-bearing worker errors", async () =
       list: () => [repository],
       status: () => ({}),
     };
-    const controls = createDashboardControls(
-      repositories,
-      runtime,
-      lifecycle,
-      createReviewIngress(repositories, runtime),
-    );
+    const controls = createDashboardControls(repositories, lifecycle, createReviewIngress(repositories, runtime));
     expect(JSON.stringify(controls.status())).toContain(diagnostic);
     const handler = createControlHandler({
       token: "integration-token-0123456789abcdef",
@@ -306,16 +296,9 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
   });
   if (!job) throw new Error("Expected queued review");
   database.sqlite.query("UPDATE review_jobs SET request_authority = 'manual' WHERE id = ?").run(job.id);
-  const aborts: string[] = [];
-  const runtime = {
-    refreshCi: async () => undefined,
-    abortReviewJob: (id: string) => {
-      aborts.push(id);
-    },
-  };
+  const runtime = { refreshCi: async () => undefined };
   const controls = createDashboardControls(
     repositories,
-    runtime,
     {
       add: () => {},
       remove: (id) => repositories.removeRepository(id),
@@ -358,9 +341,8 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
     ).toBe(409);
     expect(repositories.hasLiveReviewClaim(first.id, first.claimToken)).toBe(true);
     expect((await call("review.cancel", { jobId: job.id, attempt: 2 })).status).toBe(409);
-    expect(aborts).toEqual([]);
+    expect(repositories.hasLiveReviewClaim(first.id, first.claimToken)).toBe(true);
     expect((await call("review.cancel", { jobId: job.id, attempt: 1 })).status).toBe(200);
-    expect(aborts).toEqual([job.id]);
     expect(repositories.hasLiveReviewClaim(first.id, first.claimToken)).toBe(false);
     expect((await call("runtime.concurrency.set", { value: 0 })).status).toBe(200);
     expect(new Repositories(database).getDashboardConcurrencyTarget()).toBe(0);
@@ -472,12 +454,7 @@ test("configured Enterprise HTTPS ports survive CLI status/request and webhook i
     };
     const runtime = { resolvePullRequest: async () => observation, refreshCi: async () => observation };
     const lifecycle = { list: () => [repository], add: () => undefined, remove: () => false, status: () => ({}) };
-    const controls = createDashboardControls(
-      repositories,
-      runtime,
-      lifecycle,
-      createReviewIngress(repositories, runtime),
-    );
+    const controls = createDashboardControls(repositories, lifecycle, createReviewIngress(repositories, runtime));
     const service = createControlService(controls, lifecycle, createControlReviewReader(database));
     const cli = async (command: string[]) => {
       let stdout = "",

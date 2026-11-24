@@ -980,9 +980,12 @@ What the upgrade does to existing state:
   more (the native command supervisor uses `bun:ffi`, which fails to load
   without the JIT), and the worker's `SystemCallFilter` adds `pivot_root`
   (bubblewrap calls it, and without it every review ends with the sandbox killed
-  by `SIGSYS`). Step 7 reinstalls them. The user `.service` files are
-  unchanged; `parang-stage-runtime` changed (an interrupted promotion no longer
-  blocks the next start) and is reinstalled in step 7.
+  by `SIGSYS`). `parang.service` no longer creates `/run/parang`
+  (`RuntimeDirectory=`) or allows `unshare`, `mount` and `umount2`: nothing in
+  the control plane uses them since review sandboxes moved to the worker. Step 7
+  reinstalls them. The user `.service` files are unchanged;
+  `parang-stage-runtime` changed (an interrupted promotion no longer blocks the
+  next start) and is reinstalled in step 7.
 - **Repositories and concurrency come from the database only.** `[[repositories]]`
   and `maxConcurrentReviews` in `config.toml` are ignored; the control plane logs
   a warning naming them at each start. The repositories are the database rows

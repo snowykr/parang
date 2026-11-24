@@ -94,21 +94,6 @@ export type DashboardReviewResult = {
   readonly pullRequestNumber: number;
 };
 
-export interface DashboardRepositoryStatus {
-  readonly id: string;
-  readonly enabled: boolean;
-  readonly pendingCi: number;
-  readonly queuedReviews: number;
-  readonly useWebhook?: boolean;
-  readonly webhookState?: string;
-  readonly discoveryErrors?: readonly {
-    readonly component: string;
-    readonly kind: string;
-    readonly lastAttemptAt: string;
-    readonly lastSuccessAt?: string;
-  }[];
-}
-
 export interface DashboardRepositories {
   readonly list: () => Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   readonly status: (id?: string) => Promise<unknown> | unknown;

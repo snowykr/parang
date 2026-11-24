@@ -2041,7 +2041,7 @@ test("partial live-job invariant reconciles a second evidence identity", () => {
   }
 });
 
-test("superseded running jobs revoke their run and controller session linkage", () => {
+test("superseded running jobs revoke their claim and run", () => {
   const { database, repositories } = fixture(false);
   try {
     const oldHead = head("a");
@@ -2055,19 +2055,6 @@ test("superseded running jobs revoke their run and controller session linkage", 
     repositories.recordCiAndEnqueue(repository.id, 111, oldHead, "PASSED", undefined, identity);
     const running = repositories.claimNextReviewJob();
     expect(running?.claimToken).toBeTruthy();
-    repositories.admitControllerSession(
-      {
-        jobId: running!.id,
-        repositoryId: repository.id,
-        pullRequestNumber: 111,
-        headSha: oldHead,
-        baseSha,
-        presetId: "test",
-        generation: 1,
-      },
-      "session-111",
-      "task-111",
-    );
     repositories.upsertReviewRequest({
       repositoryId: repository.id,
       pullRequestNumber: 111,
@@ -2081,11 +2068,6 @@ test("superseded running jobs revoke their run and controller session linkage", 
         )
         .get(running!.id),
     ).toEqual({ state: "CANCELLED", claim_token: null });
-    expect(
-      database.sqlite
-        .query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?")
-        .get("session-111"),
-    ).toEqual({ state: "CANCELLED" });
     expect(
       database.sqlite
         .query<{ state: string }, [string]>(
@@ -2561,22 +2543,6 @@ test("a live claimed job keeps its pending publication card In progress", () => 
     const claimed = repositories.claimNextReviewJob();
     expect(queued).not.toBeNull();
     expect(claimed?.claimToken).toBeTruthy();
-    repositories.admitControllerSession(
-      {
-        jobId: claimed!.id,
-        repositoryId: repository.id,
-        pullRequestNumber: 34,
-        headSha: sha,
-        baseSha,
-        presetId: "test",
-        generation: 1,
-      },
-      "session-34",
-      "task-34",
-    );
-    database.sqlite
-      .query("UPDATE review_sessions SET state = 'SUCCEEDED', finished_at = ?, updated_at = ? WHERE id = ?")
-      .run(new Date().toISOString(), new Date().toISOString(), "session-34");
     const pendingIdentity = {
       ...publicationIdentity(34, sha, "4"),
       evidenceEpoch: claimed!.evidenceEpoch!,

@@ -59,17 +59,6 @@ export interface CommandResult {
 
 export type CommandRunner = (request: CommandRequest) => Promise<CommandResult>;
 
-export function selectGitHubUserCredential(credentials: readonly GitHubUserCredential[]): GitHubUserCredential {
-  if (credentials.length !== 1) {
-    throw new TypeError("Exactly one GitHub USER credential must be configured");
-  }
-  const credential = credentials[0];
-  if (credential === undefined || credential.kind !== "github_user" || credential.token.length === 0) {
-    throw new TypeError("A non-empty GitHub USER credential is required");
-  }
-  return credential;
-}
-
 const gitCommitSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 export function isGitHubUserLogin(login: string): boolean {

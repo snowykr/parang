@@ -2,7 +2,7 @@ import { isGitHubRepositoryName, isGitHubRepositoryOwner } from "../github-user/
 import type { VerifiedGitHubWebhook } from "../github-user/webhooks.js";
 import type { Repositories } from "../storage/repositories.js";
 import type { ReviewIngressDispatcher, ReviewIngressOutcome } from "./dispatch.js";
-import type { ReviewRequestIntent, ReviewRequestSource } from "./types.js";
+import type { ReviewRequestIntent } from "./types.js";
 
 type ObjectValue = Readonly<Record<string, unknown>>;
 const sha = /^[a-f0-9]{40}$/i;
@@ -233,20 +233,4 @@ export async function dispatchGitHubWebhookReview(
 ): Promise<ReviewIngressOutcome | "ignored"> {
   const intent = githubWebhookReviewIntent(webhook, targets);
   return intent === undefined ? "ignored" : dispatcher.dispatch(intent);
-}
-
-export function githubPollReviewIntent(
-  request: Omit<ReviewRequestIntent, "source" | "dedupeKey" | "headSha" | "baseSha"> & {
-    readonly headSha: string;
-    readonly baseSha: string;
-    readonly reviewRequestAt?: string;
-  },
-): ReviewRequestIntent {
-  if (!sha.test(request.headSha) || !sha.test(request.baseSha) || !nonEmpty(request.actor))
-    throw new TypeError("Poll request must contain an actor and exact 40-character heads");
-  return {
-    ...request,
-    source: "github_poll" as ReviewRequestSource,
-    dedupeKey: `${request.repositoryId}:${request.pullRequestNumber}:${request.headSha}:${request.presetId}:${request.reviewRequestAt ?? "manual"}`,
-  };
 }

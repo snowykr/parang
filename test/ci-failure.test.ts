@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { dispatchDaemonWebhook } from "../src/cli/main.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { renderCiFailureReview, renderFormalReview } from "../src/review/renderer.js";
+import { renderFormalReview } from "../src/review/renderer.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -15,6 +15,7 @@ import {
 import type { CiObservation } from "../src/workers/ci-gate.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { activeReviewJobs } from "./fixtures/repositories.js";
 
 const repository = {
   id: "repo-1",
@@ -1045,7 +1046,7 @@ test("FAILED and a later PASSED leave a claimed same-head review running without
     expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
     expect(await work()).toBeFalse();
     expect(executions).toBe(0);
-    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
       expect.objectContaining({ id: running.id, state: "RUNNING" }),
     ]);
   } finally {
@@ -1269,43 +1270,6 @@ test("current request evidence is carried into pending FAILED CI admission", () 
   } finally {
     database.close();
   }
-});
-
-test("CI failure rendering is structured, bounded, and neutralized", () => {
-  const rendered = renderCiFailureReview({
-    reviewedHeadSha: headSha,
-    baseSha,
-    failedChecks: [{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }],
-    evidenceDigest: "d".repeat(64),
-    marker: `ci-failure:${headSha}`,
-  });
-
-  expect(rendered).toStartWith("## Verdict\n\n**CHANGES_REQUESTED**");
-  expect(rendered).toContain("## Findings / Required Changes");
-  expect(rendered).toContain("## CI / Verification");
-  expect(rendered).toContain("| Axis | Verdict | Coverage |");
-  expect(rendered).toContain("## Limitations\n\nNone.");
-  expect(rendered).toContain("unit &lt;failure&gt;");
-  expect(rendered).toContain("https://ci.example.test/run/1");
-  expect(rendered).toContain("A1-A5 review lanes were not invoked");
-  expect(sha256Hex(rendered)).toBe("6a0000cc99dc2f5bc57a8fe8c2b1c9a093404844236e03af3e78539375164345");
-});
-test("CI failure rendering caps check count and untrusted field length", () => {
-  const rendered = renderCiFailureReview({
-    reviewedHeadSha: headSha,
-    baseSha,
-    failedChecks: Array.from({ length: 26 }, (_, index) => ({
-      name: index === 0 ? `REQUEST_CHANGES${"<".repeat(600)}` : `check-${index}`,
-      state: "FAILURE",
-      bucket: "fail",
-    })),
-    evidenceDigest: "e".repeat(64),
-    marker: `ci-failure:${headSha}`,
-  });
-
-  expect(rendered).not.toContain("check-25");
-  expect(rendered).not.toContain("<".repeat(10));
-  expect(rendered.length).toBeLessThan(10_000);
 });
 
 test("formal rendering follows the reference section order and preserves only valid finding references", () => {

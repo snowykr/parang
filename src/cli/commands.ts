@@ -651,22 +651,9 @@ const localStorageRefusals: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
-const safeConfigMessages = new Set([
-  "config is empty",
-  "PARANG_DATABASE_PATH must be set",
-  "PARANG_WORKSPACE_ROOT must be set",
-  "PARANG_DISCORD_PUBLIC_KEY must be set",
-  "PARANG_SLACK_SIGNING_SECRET must be set",
-  "PARANG_SLACK_BOT_TOKEN must be set",
-  "PARANG_TLS_CERT_FILE and PARANG_TLS_KEY_FILE must be configured together",
-  "Unable to read daemon TLS certificate/key files",
-  "PARANG_HTTP_PORT must be an integer between 1 and 65535",
-  "PARANG_WORKER_METRICS_PORT must be an integer between 1 and 65535",
-  "PARANG_POLL_INTERVAL_MS must be a non-negative integer",
-  "PARANG_POLL_INTERVAL_MS must be at least 30000 milliseconds",
-  "PARANG_CLEANUP_MAX_AGE_MS must be a non-negative integer",
-  "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791",
-]);
+// The daemon and the review worker report their own failures (serviceFailureMessage);
+// these are the configuration errors `config validate` and the `repo` storage commands can raise.
+const safeConfigMessages = new Set(["config is empty", "PARANG_DATABASE_PATH must be set"]);
 const configReasons = new Set([
   "must be an object",
   "must be a non-empty string",
