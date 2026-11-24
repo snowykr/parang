@@ -2,6 +2,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
 import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
+import { GhApiError, isGhNotFound } from "../github-user/gh-gateway-repository.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { isGitHubRepositoryOwner } from "../github-user/types.js";
 import type { ReviewIngressOutcome } from "../ingress/dispatch.js";
@@ -175,6 +176,24 @@ export type DashboardHandler = (request: Request) => Promise<Response>;
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
 const reviewLogger = new StructuredLogger();
 
+/** Why a review retry queued nothing, in the operator's terms; the dashboard and the CLI show the same sentence. */
+export function retryRefusalMessage(jobId: string, outcome: Exclude<RetryReviewOutcome, "requeued">): string {
+  switch (outcome) {
+    case "not_found":
+      return `Review job ${jobId} was not found`;
+    case "terminal":
+      return `A review of the pull request of job ${jobId} is already queued or running; there is nothing to retry (terminal)`;
+    case "blocked_publication_committed":
+      return `The review of job ${jobId} is already published for its head and request (blocked_publication_committed)`;
+    case "blocked_publication_unresolved":
+      return `A review POST for the head job ${jobId} would review is unresolved; retry after it is reconciled (blocked_publication_unresolved)`;
+    case "blocked_closed":
+      return `The pull request of review job ${jobId} is closed or merged (blocked_closed)`;
+    default:
+      return `The pull request of review job ${jobId} changed or could not be read consistently; no review was queued (${outcome})`;
+  }
+}
+
 function reviewSubmissionFailure(error: unknown): Response {
   const candidate = error as { readonly code?: unknown; readonly errno?: unknown; readonly message?: unknown } | null;
   const code = typeof candidate?.code === "string" ? candidate.code : "";
@@ -217,11 +236,19 @@ function reviewSubmissionFailure(error: unknown): Response {
       { error: "GitHub rate limit reached. Please retry later.", code: "github_rate_limited", retryable: true },
       429,
     );
-  if (error instanceof GitHubPullRequestNotAccessibleError)
+  if (error instanceof GitHubPullRequestNotAccessibleError || pullRequestNotFound(error))
     return json({ error: "Pull request not found or not accessible with the configured GitHub account." }, 400);
   if (invalidTarget)
     return json({ error: "Invalid review request. Use a pull request URL on the configured GitHub host." }, 400);
   return json({ error: "Unable to validate the review request with GitHub", diagnosticId }, 502);
+}
+
+/** `gh pr view` reports a missing pull request or repository as a GraphQL resolution error rather than a 404. */
+function pullRequestNotFound(error: unknown): boolean {
+  return (
+    isGhNotFound(error) ||
+    (error instanceof GhApiError && /Could not resolve to a (PullRequest|Repository)\b/.test(error.stderr))
+  );
 }
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
@@ -962,9 +989,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         const result = await options.controls.retry(body.jobId);
         return result === "requeued"
           ? json({ status: result, jobId: body.jobId }, 202)
-          : json({ error: result }, result === "not_found" ? 404 : 409);
-      } catch {
-        return json({ error: "retry_validation_failed" }, 502);
+          : json({ error: retryRefusalMessage(body.jobId, result), code: result }, result === "not_found" ? 404 : 409);
+      } catch (error) {
+        return reviewSubmissionFailure(error);
       }
     }
     if (path === "/dashboard/api/dismiss") {

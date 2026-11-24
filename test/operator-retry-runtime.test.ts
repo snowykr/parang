@@ -660,7 +660,10 @@ for (const [name, scenario] of Object.entries(retryable))
           expect(offersRetry(await w.card())).toBeFalse();
           expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
             status: 409,
-            body: { error: "blocked_publication_committed" },
+            body: {
+              error: `The review of job ${jobId} is already published for its head and request (blocked_publication_committed)`,
+              code: "blocked_publication_committed",
+            },
           });
           expect(await w.work()).toEqual({ ran: false });
           expect(w.counts.launches - launches).toBe(1);
@@ -683,13 +686,19 @@ test(
       expect(offersRetry(await w.card())).toBeTrue();
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
-        body: { error: "blocked_closed" },
+        body: {
+          error: `The pull request of review job ${jobId} is closed or merged (blocked_closed)`,
+          code: "blocked_closed",
+        },
       });
       await w.controlPass();
       expect(await w.card()).toBeUndefined();
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
-        body: { error: "blocked_closed" },
+        body: {
+          error: `The pull request of review job ${jobId} is closed or merged (blocked_closed)`,
+          code: "blocked_closed",
+        },
       });
       expect(await w.cli(["review", "retry", jobId])).toMatchObject({
         exit: 4,
@@ -715,10 +724,14 @@ test(
       expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous" });
       expect(w.actions()).toEqual(["AMBIGUOUS"]);
       expect(offersRetry(await w.card())).toBeFalse();
+      const receipts = () => w.database.sqlite.query("SELECT COUNT(*) AS count FROM review_ingress").get();
+      const before = receipts();
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
-        body: { error: "blocked_publication_unresolved" },
+        body: { error: expect.stringContaining("is unresolved"), code: "blocked_publication_unresolved" },
       });
+      // The refusal is not recorded as an admitted request.
+      expect(receipts()).toEqual(before);
       expect(await w.cli(["review", "retry", jobId])).toMatchObject({
         exit: 4,
         err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("unresolved") } },
@@ -753,7 +766,7 @@ test(
       w.session.mode = "ok";
       expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
         status: 409,
-        body: { error: "blocked_publication_committed" },
+        body: { error: expect.stringContaining("already published"), code: "blocked_publication_committed" },
       });
       expect(await w.work()).toEqual({ ran: false });
       await w.controlPass();
@@ -883,18 +896,22 @@ test(
     const { w, jobId } = await assigned();
     try {
       // A queued, claimable review is live: there is nothing to retry.
-      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({ status: 409, body: { error: "terminal" } });
+      const live = `A review of the pull request of job ${jobId} is already queued or running; there is nothing to retry (terminal)`;
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 409,
+        body: { error: live, code: "terminal" },
+      });
       const refused = await w.cli(["review", "retry", jobId]);
       expect(refused).toMatchObject({
         exit: 4,
         out: undefined,
-        err: { ok: false, error: { code: "CONFLICT", message: expect.stringContaining("queued or running") } },
+        err: { ok: false, error: { code: "CONFLICT", message: live } },
       });
       expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED", request_authority: "assignment" }]);
 
       expect(await w.http("/dashboard/api/retry", { jobId: UNKNOWN_JOB })).toEqual({
         status: 404,
-        body: { error: "not_found" },
+        body: { error: `Review job ${UNKNOWN_JOB} was not found`, code: "not_found" },
       });
       expect(await w.cli(["review", "retry", UNKNOWN_JOB])).toMatchObject({
         exit: 3,
@@ -2028,7 +2045,7 @@ for (const [ending, tag, code] of [
           expect(await w.card()).toBeUndefined();
           expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
             status: 409,
-            body: { error: "blocked_closed" },
+            body: { error: expect.stringContaining("is closed or merged"), code: "blocked_closed" },
           });
           expect(await w.work()).toEqual({ ran: false });
           // Later passes do not read the closed pull request for its ended review.
@@ -2149,7 +2166,7 @@ for (const repositoryState of ["automatic reviews off", "removed"] as const)
           expect(await w.card()).toBeUndefined();
           expect(await w.http("/dashboard/api/retry", { jobId: job!.id })).toEqual({
             status: 409,
-            body: { error: "blocked_closed" },
+            body: { error: expect.stringContaining("is closed or merged"), code: "blocked_closed" },
           });
 
           w.live.state = "OPEN";
@@ -2190,7 +2207,7 @@ for (const ending of ["CLOSED", "MERGED"] as const)
         expect(await w.card()).toBeUndefined();
         expect(await w.http("/dashboard/api/retry", { jobId: job!.id })).toEqual({
           status: 409,
-          body: { error: "blocked_closed" },
+          body: { error: expect.stringContaining("is closed or merged"), code: "blocked_closed" },
         });
         expect(await w.work()).toEqual({ ran: false });
         expect(w.posts).toEqual([]);
@@ -2249,7 +2266,7 @@ for (const repositoryState of ["automatic reviews off", "removed"] as const)
           expect(await w.card()).toBeUndefined();
           expect(await w.http("/dashboard/api/retry", { jobId: job!.id })).toEqual({
             status: 409,
-            body: { error: "blocked_closed" },
+            body: { error: expect.stringContaining("is closed or merged"), code: "blocked_closed" },
           });
           expect(await w.work()).toEqual({ ran: false });
           expect(w.posts).toEqual([]);

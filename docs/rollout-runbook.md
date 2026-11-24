@@ -785,12 +785,16 @@ still waiting out a deferral. The button and `parang review retry
 <job-id>` do the same thing: observe the pull request on GitHub and queue a
 fresh manual-authority attempt at its current head, which the worker claims at
 once. Required CI is recorded but not waited for, because the attempt is the
-operator's own request. A retry is refused, queuing nothing, when the review is
-queued or running (`terminal`), when it was already published for that head and
+operator's own request. A retry is refused, queuing nothing, when a review of the
+pull request is queued or running (`terminal`), when it was already published for that head and
 request (`blocked_publication_committed`), while a review POST for the head it
 would review is unresolved (`blocked_publication_unresolved`), or when the pull
 request is closed or merged (`blocked_closed`); the dashboard answers 409 with
-that code and the CLI exits 4 (`CONFLICT`) with the reason. While a pull request
+the reason as `error` and the code as `code`, and the CLI exits 4 (`CONFLICT`)
+with the same reason. A Retry that cannot read the pull request on GitHub is
+answered like **Queue review**: 429 on a rate limit, 400 when the pull request
+is missing or not accessible, 503 when local storage is busy, and otherwise 502
+with a diagnostic id that the daemon log records. While a pull request
 is closed, its failed or cancelled manual review has no card; after reopening,
 run it again with `parang review retry <job-id>` or a new review request. The same 409 /
 `CONFLICT` with `blocked_stale` means the pull request's current state did not

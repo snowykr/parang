@@ -12,7 +12,7 @@ import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import { object, parseJson, string } from "../github-user/gh-gateway-json.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
-import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
+import { ReviewIngressDispatcher, ReviewIngressQueueRefused } from "../ingress/dispatch.js";
 import { manualGitHubReviewIntent, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../runtime/production.js";
@@ -349,12 +349,14 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           );
           queued = retryOutcome === "requeued";
         }
+        // Only an admitted request is recorded and counted; a refusal rolls back its receipt.
+        if (!queued) throw new ReviewIngressQueueRefused();
         return { outcome: "accepted" };
       },
     });
     const review = await dispatcher.dispatch(intent);
     return {
-      review: review === "accepted" && !queued ? "stale" : review,
+      review,
       ...(retryOutcome === undefined ? {} : { retryOutcome }),
       ...(closed ? { closed } : {}),
     };
