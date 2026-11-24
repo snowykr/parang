@@ -103,8 +103,9 @@ removes the views whose modification time is more than 6 hours old. That sweep
 runs before the worker takes the single-worker database lock. So while a review
 has been running for more than 6 hours, starting another `review-worker` against
 the same environment (one the lock then rejects) can remove the live review's
-provider view. With the default 60 minutes, or any value up to 360, this cannot
-happen. Above 360, do not start a second worker by hand while the service runs.
+provider view. At the default 60 minutes this does not happen; from about 360
+minutes it can, so then do not start a second worker by hand while the service
+runs.
 
 The native subordinate command explicitly uses `timeoutMs: null`, bypassing the
 command runner's 10-minute default without disabling cancellation. No absolute
@@ -954,7 +955,8 @@ What the upgrade does to existing state:
   discovery does not admit it again either. It stays cancelled, manual or
   automatic, and runs again only through Retry: the button on its card (an
   automatic review keeps a card while its review request is open) or
-  `parang review retry <job-id>`. Step 6 avoids this by letting running reviews
+  `parang review retry <job-id>`; without a card or the CLI, request the pull
+  request again with **Queue review**. Step 6 avoids this by letting running reviews
   finish before the stop. Only a job left `RUNNING` (a worker that was killed or
   crashed) reaches the requeue above.
 - **Some failed or cancelled automatic reviews run once more.** The single-head
@@ -970,10 +972,8 @@ What the upgrade does to existing state:
   `gjc.preset` (or the default `review-luna` when `[gjc]` is omitted) is not a
   model profile of `PARANG_GJC_AGENT_DIR`. The journal then shows
   `review-worker failed` with `GJC model profile is unavailable: <preset>; the
-  profiles in <dir> are …`. `Restart=on-failure` only repeats the refusal: the
-  user unit every 5 seconds without end, the system unit until its start limit
-  (5 starts in 60 seconds) leaves it failed. Step 7 runs the same check before
-  the start.
+  profiles in <dir> are …`, and `Restart=on-failure` only restarts it into the
+  same refusal. Step 7 runs the same check before the start.
 - **The system units changed.** Neither sets `MemoryDenyWriteExecute=yes` any
   more (the native command supervisor uses `bun:ffi`, which fails to load
   without the JIT), and the worker's `SystemCallFilter` adds `pivot_root`
@@ -1032,8 +1032,8 @@ Before stopping anything, on the running deployment:
    and head (a new job id), unless admission refuses it (for example an automatic
    review whose CI is running or has not passed), in which case it is cancelled
    `review_config_changed`. A `RUNNING` row that is still running when the
-   worker stops in step 6 is cancelled `claim_cancelled` and needs Retry, manual
-   or automatic alike.
+   worker stops in step 6 is cancelled `claim_cancelled` and needs Retry (or
+   **Queue review**), manual or automatic alike.
 3. Check the provider credential. The review no longer reads the provider
    directory; the host auth broker serves stored credentials only. A key that
    exists only as a variable in `<PARANG_GJC_AGENT_DIR>/.env`, a literal `apiKey`,
