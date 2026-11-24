@@ -359,12 +359,6 @@ export interface LegacyPublicationPublisherAttestationRequestV1 {
   readonly requestReceiptId: string;
 }
 
-export interface LegacyPublicationPublisherAttestationV1 extends LegacyPublicationPublisherAttestationRequestV1 {
-  readonly repositoryId: string;
-  readonly marker: string;
-  readonly createdAt: string;
-}
-
 export interface LegacyPublicationPublisherAttestationCandidateV2
   extends Omit<LegacyPublicationPublisherAttestationCandidateV1, "publisherAttestationReceiptId"> {
   readonly marker: string;
@@ -442,87 +436,6 @@ export interface PublicationDescriptionIdentityInput {
 
 /** Exact legacy cancellation signature handled by the bounded startup migration. */
 export const LEGACY_PUBLICATION_STALE_ERROR = "Formal review publication became stale" as const;
-
-export type LegacyPublicationStaleActionState = "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED";
-
-export interface LegacyPublicationStaleAction {
-  readonly actionKey: string;
-  readonly state: LegacyPublicationStaleActionState;
-  readonly jobId?: string;
-  readonly evidenceEpoch?: string;
-  readonly detail?: JsonValue;
-}
-
-export interface LegacyPublicationStaleIntent {
-  readonly id: string;
-  readonly actionKey: string;
-  readonly state: PublicationIntentState;
-  readonly evidenceEpoch: string;
-  readonly baseSha: string;
-  readonly reviewConfigId: string;
-  readonly policyDigest?: string;
-  readonly requestEpoch?: string;
-  readonly ciFingerprint?: string;
-  readonly observedDescriptionDigest?: string;
-  readonly projectionDigest?: string;
-  readonly descriptionSnapshotKey?: string;
-  readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
-  readonly body: string;
-  readonly jobId?: string;
-  readonly retryNotBefore?: string;
-  readonly detail?: JsonValue;
-}
-
-export interface LegacyPublicationStaleCandidate {
-  readonly jobId: string;
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly baseSha: string;
-  readonly reviewConfigId: string;
-  readonly priority: number;
-  readonly requestedAt: string;
-  readonly error: typeof LEGACY_PUBLICATION_STALE_ERROR;
-  readonly completionCode?: string;
-  readonly publicationCommittedAt?: string;
-  readonly requestEpoch?: string;
-  readonly evidenceEpoch?: string;
-  readonly ciFingerprint?: string;
-  readonly policyDigest?: string;
-  /** Full observed PR-description identity, absent on legacy rows. */
-  readonly observedDescriptionDigest?: string;
-  /** Retained bounded projection identity, absent on legacy rows. */
-  readonly projectionDigest?: string;
-  readonly historicalDetail?: JsonValue;
-  readonly publicationTarget?: PublicationTarget;
-  readonly actions: readonly LegacyPublicationStaleAction[];
-  readonly intents: readonly LegacyPublicationStaleIntent[];
-}
-
-export type LegacyPublicationStaleLocalClassification =
-  | {
-      readonly kind: "reconciling";
-      readonly actionKey: string;
-      readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
-      readonly body: string;
-      readonly evidenceEpoch: string;
-      readonly publicationTarget: PublicationTarget;
-      readonly detail: JsonValue;
-    }
-  | { readonly kind: "unprovable"; readonly code: "legacy_publication_unprovable"; readonly detail: JsonValue };
-
-export type LegacyPublicationStaleRemoteDecision =
-  | { readonly kind: "publication_observed"; readonly detail: JsonValue }
-  | { readonly kind: "publication_absent"; readonly detail: JsonValue }
-  /** The remote read was rate/transient limited; leave the candidate for a later turn. */
-  | { readonly kind: "defer"; readonly detail?: JsonValue };
-
-export type LegacyPublicationStaleMigrationOutcome =
-  | "resolved"
-  | "terminal"
-  | "already_applied"
-  | "live_conflict"
-  | "deferred";
 
 export type RequestedReviewCiDisposition = "awaiting_ci" | "awaiting_admission";
 
