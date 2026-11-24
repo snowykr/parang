@@ -185,6 +185,8 @@ async function makeWorld(
     requiredCiChecks?: string[];
     /** PARANG_GITHUB_USER_LOGIN, the configured login pin. */
     loginPin?: string;
+    /** A notification target is configured: failed reviews enqueue `review.failed`. */
+    notify?: boolean;
   } = {},
 ): Promise<World> {
   const configured = {
@@ -193,7 +195,7 @@ async function makeWorld(
     ...(options.requiredCiChecks === undefined ? {} : { requiredCiChecks: options.requiredCiChecks }),
   };
   const database = new ParangDatabase(":memory:");
-  const repositories = new Repositories(database);
+  const repositories = new Repositories(database, { notifyReviewFailures: options.notify === true });
   const live: Live = {
     headSha: HEAD_A,
     baseSha: BASE,
@@ -486,7 +488,7 @@ interface Built {
 /** An assigned review of required CI, admitted as the daemon admits it (refreshCi -> processCiObservation). */
 async function assigned(
   history: History = "passed-only",
-  options: { timeoutMs?: number; requirePassedCi?: boolean } = {},
+  options: { timeoutMs?: number; requirePassedCi?: boolean; notify?: boolean } = {},
 ): Promise<Built> {
   const w = await makeWorld(options);
   w.live.checks = history === "pending-then-passed" ? [] : [...PASSED];
@@ -540,6 +542,28 @@ async function publicationAbsent(build: () => Promise<Built>): Promise<Built> {
   expect(w.actions()).toEqual(["ABSENT"]);
   return built;
 }
+
+test(
+  "a review whose POST reconciliation proves absent is notified once",
+  async () => {
+    const { w, jobId } = await publicationAbsent(() => assigned("passed-only", { notify: true }));
+    try {
+      expect(w.database.sqlite.query("SELECT topic, payload_json FROM outbox").all()).toEqual([
+        {
+          topic: "review.failed",
+          payload_json: JSON.stringify({
+            jobId,
+            code: "publication_absent",
+            pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          }),
+        },
+      ]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
 
 async function stoppedFromDashboard(history: History = "passed-only"): Promise<Built> {
   const built = await assigned(history);

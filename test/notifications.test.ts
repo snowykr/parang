@@ -355,3 +355,44 @@ test("a review failed by its bounded deferrals is notified once", () => {
     database.close();
   }
 });
+
+test("a review whose worker died is notified once when lease recovery fails it", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database, { notifyReviewFailures: true });
+    const jobId = queueOneReview(repositories);
+    expect(repositories.claimNextReviewJob()?.id).toBe(jobId);
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z'").run();
+    repositories.reconcileExpiredLeases();
+    repositories.reconcileExpiredLeases();
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs").get()).toEqual({
+      state: "FAILED",
+      completion_code: "runtime_recovery",
+    });
+    expect(database.sqlite.query("SELECT topic, payload_json FROM outbox").all()).toEqual([
+      {
+        topic: "review.failed",
+        payload_json: JSON.stringify({
+          jobId,
+          code: "runtime_recovery",
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+        }),
+      },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("the unused retryReviewJob enqueues no notification", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database, { notifyReviewFailures: true });
+    queueOneReview(repositories);
+    const claimed = repositories.claimNextReviewJob()!;
+    expect(repositories.retryReviewJob(claimed.id, claimed.claimToken!, "runtime_failure", 1)).toBeFalse();
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM outbox").get()).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});

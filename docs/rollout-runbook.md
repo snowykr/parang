@@ -23,14 +23,13 @@ ignores them; `parang repo list --json` shows what the database holds.
 Notification targets come from `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`,
 `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with
 `PARANG_TELEGRAM_CHAT_ID`); a `[notifications]` table in the file is ignored with
-a warning. When a review ends FAILED through the worker (`failReviewJob`, which
-includes a deferral that reaches its bound of three), the
-worker enqueues one `review.failed` message, `Review failed: <PR URL> (job <id>,
-<code>)`, only if one of these targets is set in its environment; the daemon
-delivers it to each configured target. These failures are not notified yet:
-exhausted publication retries (`publication_retry_exhausted`), lease recovery
-after a worker crash (`runtime_recovery`) and publication reconciliation
-(`publication_absent`, `publication_reconciliation`). Omit `[gjc]` for the
+a warning. When a review ends FAILED (a failed run, a deferral that reaches its
+bound of three, exhausted publication retries, lease recovery after a worker
+crash (`runtime_recovery`), or a review POST proven absent), one `review.failed`
+message, `Review failed: <PR URL> (job <id>, <code>)`, is enqueued, only if one of
+these targets is set in the environment of the process that failed it; the daemon
+delivers it to each configured target independently and logs each failed
+delivery with its cause. Omit `[gjc]` for the
 service default preset (`review-luna`), which must then be a profile of the GJC
 directory as well. An explicit `gjc.preset`
 must name a valid profile in the service-owned GJC state directory. The review

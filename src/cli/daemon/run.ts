@@ -31,6 +31,7 @@ import {
   DiscordInteractionReplyTransport,
   DiscordTransport,
   type NotificationTransport,
+  notificationTargetsConfigured,
   OutboxDispatcher,
   SlackReplyTransport,
   SlackTransport,
@@ -90,7 +91,10 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
   const shutdown = registerProcessShutdown();
   let databaseClosed = false;
   try {
-    const repositories = new Repositories(database);
+    // Publication reconciliation here can fail a review too; the worker enqueues the rest.
+    const repositories = new Repositories(database, {
+      notifyReviewFailures: notificationTargetsConfigured(process.env),
+    });
     reconcileRepositoryPolicies(config, repositories);
     const createdRuntime =
       runtime ??

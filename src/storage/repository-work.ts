@@ -5707,6 +5707,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             "UPDATE review_runs SET state = 'FAILED', finished_at = ?, detail_json = ?, error = 'publication_retry_exhausted', outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'publication_retry_exhausted', phase = 'publication' WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
           )
           .run(timestamp, detail, claimToken, jobId);
+        this.notifyReviewFailed(jobId, "publication_retry_exhausted", timestamp);
         return false;
       }
       const effectiveNotBefore =
@@ -5872,11 +5873,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             timestamp,
             `review.failed:${jobId}:${run.attempt}`,
           );
-        this.database.sqlite
-          .query(
-            "INSERT INTO outbox (id, topic, payload_json, state, available_at, created_at) VALUES (?, 'review.failed', ?, 'PENDING', ?, ?)",
-          )
-          .run(randomUUID(), canonicalizeJson(payload), timestamp, timestamp);
         return false;
       }
       // Job ownership is advisory; only an exact owner epoch on a fenced v2
@@ -5986,16 +5982,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           run.id,
         );
       // Once per failure: the transition above succeeds only for the live claim.
-      if (state === "FAILED" && this.options.notifyReviewFailures === true)
-        this.database.sqlite
-          .query(
-            `INSERT INTO outbox (id, topic, payload_json, state, available_at, created_at)
-             SELECT ?, 'review.failed', json_object('jobId', jobs.id, 'code', ?,
-               'pullRequestUrl', 'https://' || COALESCE(repositories.github_host, 'github.com') || '/' || repositories.owner || '/' || repositories.name || '/pull/' || jobs.pull_request_number),
-               'PENDING', ?, ?
-             FROM review_jobs AS jobs JOIN repositories ON repositories.id = jobs.repository_id WHERE jobs.id = ?`,
-          )
-          .run(randomUUID(), code, timestamp, timestamp, jobId);
+      if (state === "FAILED") this.notifyReviewFailed(jobId, code ?? "runtime_failure", timestamp);
       if (completion) {
         const detail = detailJson ?? canonicalizeJson(boundedOutcomeDetail(completion.detail));
         this.database.sqlite
@@ -6012,6 +5999,24 @@ export class RepositoryWork extends RepositoryLifecycle {
           );
       }
     });
+  }
+
+  /**
+   * Enqueues the `review.failed` notification of a review that has just ended
+   * FAILED, in the caller's transaction; only where a notification target is
+   * configured. Every FAILED transition calls it once.
+   */
+  protected notifyReviewFailed(jobId: string, code: string, timestamp: string): void {
+    if (this.options.notifyReviewFailures !== true) return;
+    this.database.sqlite
+      .query(
+        `INSERT INTO outbox (id, topic, payload_json, state, available_at, created_at)
+         SELECT ?, 'review.failed', json_object('jobId', jobs.id, 'code', ?,
+           'pullRequestUrl', 'https://' || COALESCE(repositories.github_host, 'github.com') || '/' || repositories.owner || '/' || repositories.name || '/pull/' || jobs.pull_request_number),
+           'PENDING', ?, ?
+         FROM review_jobs AS jobs JOIN repositories ON repositories.id = jobs.repository_id WHERE jobs.id = ?`,
+      )
+      .run(randomUUID(), code, timestamp, timestamp, jobId);
   }
 
   appendAudit(repositoryId: string | null, eventType: string, subject: string, detail: JsonValue): void {
@@ -6066,11 +6071,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (authority.channel !== "review" || authority.owner_job_id === null || authority.owner_job_epoch === null) return;
     // The sealed run remains authoritative after re-admission replaces the
     // mutable job epoch. Settle that run without touching its successor.
-    this.database.sqlite
+    const absent = this.database.sqlite
       .query(
         "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
       )
       .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token);
+    if (absent.changes === 1) this.notifyReviewFailed(authority.owner_job_id, "publication_absent", timestamp);
     const run = this.database.sqlite
       .query(
         "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
