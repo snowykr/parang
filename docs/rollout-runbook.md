@@ -10,16 +10,25 @@ sudo install -m 0640 -o root -g parang systemd/parang.env.example /etc/parang/pa
 sudo install -m 0644 systemd/parang.service /etc/systemd/system/parang.service
 sudo install -m 0644 systemd/parang-review-worker.service /etc/systemd/system/parang-review-worker.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now parang parang-review-worker
-sudo systemctl status parang parang-review-worker
+sudo systemctl enable --now parang
+# Confirm that the control plane stays up (it migrates the database) before starting the worker:
+sudo systemctl status parang
+sudo systemctl enable --now parang-review-worker
+sudo systemctl status parang-review-worker
 ```
+
+Edit `/etc/parang/parang.env` before the first start: the example leaves the
+dashboard off until both of its credentials are set, and `PARANG_HTTP_HOST`
+keeps the listener on loopback for the HTTPS reverse proxy.
 
 `/etc/parang/config.toml` holds process wiring only: `providers.github.apiUrl`,
 `gjc.preset` and the chat ingress allowlists. Repositories, their settings and
-review concurrency are saved in the database; manage them with `parang repo ...`
-and `parang runtime concurrency ...` or the dashboard. If the file still has
-`[[repositories]]` or `maxConcurrentReviews`, the daemon logs a warning and
-ignores them; `parang repo list --json` shows what the database holds.
+review concurrency are saved in the database; manage them on the dashboard, or
+with `parang repo ...` and `parang runtime concurrency ...` when the control
+endpoint is configured (`PARANG_CONTROL_TOKEN` and HTTPS; see "Ingress"). If the
+file still has `[[repositories]]` or `maxConcurrentReviews`, the daemon logs a
+warning and ignores them; the dashboard's repository list (or
+`parang repo list --json`) shows what the database holds.
 Notification targets come from `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`,
 `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with
 `PARANG_TELEGRAM_CHAT_ID`); a `[notifications]` table in the file is ignored with
@@ -87,6 +96,16 @@ an aggregate worker budget. Concurrent and subsequent reviews each get
 their own timer. The worker scheduler and Linux command supervisor impose no
 additional aggregate execution deadline.
 
+A deadline above 360 minutes has one interaction to know about. Each review gets a
+private provider view, a directory named `.review-provider-*` next to
+`PARANG_GJC_AGENT_DIR` (or in the temporary directory), and every worker start
+removes the views whose modification time is more than 6 hours old. That sweep
+runs before the worker takes the single-worker database lock. So while a review
+has been running for more than 6 hours, starting another `review-worker` against
+the same environment (one the lock then rejects) can remove the live review's
+provider view. With the default 60 minutes, or any value up to 360, this cannot
+happen. Above 360, do not start a second worker by hand while the service runs.
+
 The native subordinate command explicitly uses `timeoutMs: null`, bypassing the
 command runner's 10-minute default without disabling cancellation. No absolute
 command deadline is supplied on this path. The installed SDK's control prompt
@@ -110,7 +129,10 @@ as successful drain or permission to delete an unproven workspace.
 A review that a worker shutdown interrupts is not a result. Unless its review
 POST was already fenced (that case is left to publication reconciliation), the
 job goes back to `QUEUED` at once, as the same row, and the next worker start
-claims and runs it, automatic and manual reviews alike, whatever the CI history.
+claims it under the ordinary claim rules: the pull request's latest CI
+observation must be of the job's head, and an automatic review waits while that
+CI is running and, in a repository with **Require passed CI**, until it has
+passed; a manual review does not wait for CI.
 The interrupted run is recorded as `CANCELLED` `claim_cancelled` with reason
 `review worker shutdown`, and no attempt bound counts it. This happens while the
 worker drains within the stop budget; a review whose worker is killed at that
@@ -383,11 +405,18 @@ install -m 0644 systemd/user/parang.service ~/.config/systemd/user/parang.servic
 install -m 0644 systemd/user/parang-review-worker.service ~/.config/systemd/user/parang-review-worker.service
 systemctl --user daemon-reload
 systemctl --user enable --now parang.service
+# Confirm that the control plane stays up (it migrates the database) before starting the worker:
+systemctl --user status parang.service
 systemctl --user enable --now parang-review-worker.service
 ```
 
 Stop the old unified service before this installation; `enable --now` does not
-restart an already-running process. The stager uses separate disk-backed
+restart an already-running process. Each start runs `parang-stage-runtime` first
+(`ExecStartPre`): it copies `src`, `node_modules`, `package.json`, `bun.lock`,
+`tsconfig.json` and `biome.json` from the checkout at `PARANG_SOURCE_ROOT`
+(default `~/coding/parang`) and the Bun binary at `PARANG_BUN_SOURCE` (default
+`~/.bun/bin/bun`) into the role's runtime. It does not run `bun install`: install
+the dependencies in that checkout yourself after every update. The stager uses separate disk-backed
 `~/.local/share/parang/runtime/control/current` and `worker/current` roots.
 Restarting one role replaces only its own files, never the sibling's runtime.
 Do not reuse the former shared tmpfs staging root: it cannot safely be replaced
@@ -787,13 +816,17 @@ current GitHub head, description and repository policy, then atomically releases
 that stop and queues a new manual attempt. Failed validation leaves the stop
 intact; repeated clicks cannot admit duplicate attempts.
 
-**Retry** is not limited to stopped reviews. The card of every review that is
-neither live nor published offers it: a failed review (any completion code,
+**Retry** is not limited to stopped reviews. It applies to every review that is
+neither live nor published: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
 cancelled one (`claim_cancelled`, `request_not_active`, `review_config_changed`,
-`controller_policy_changed`; the Retry button is on manual reviews' cards, and
-`parang review retry <job-id>` works for automatic ones too), and a queued one
-still waiting out a deferral. The button and `parang review retry
+`controller_policy_changed`), and a queued one still waiting out a deferral.
+`parang review retry <job-id>` works for any of them, manual or automatic. The
+dashboard's Retry button is on the review's card, and a failed or cancelled
+review keeps a card when it is manual, or when it is automatic and its GitHub
+review request for that head is still open; an automatic one whose request is
+gone has no card, so request the pull request again with **Queue review**
+instead. The button and `parang review retry
 <job-id>` do the same thing: observe the pull request on GitHub and queue a
 fresh manual-authority attempt at its current head, which the worker claims at
 once. Required CI is recorded but not waited for, because the attempt is the
@@ -877,10 +910,28 @@ against a file-backed database written by the previous release's own storage
 code, when this section was first written (then schema 92): the forward-only
 migration, the previous release's schema check, the start order and the
 checkouts. Migration 93 is covered by its own migration test. The config-file
-warnings were measured by loading a file shaped like the production one with
-this release's config loader, not on the production host. Everything else here,
-including the requeue at the first start and the queries, is reasoning from the
-code and from tests that use current-schema databases, not a measurement.
+warnings and the `config validate` output were measured by running this
+release's loader on a file shaped like the production one, not on the
+production host. Everything else here, including the requeue at the first start
+and the queries, is reasoning from the code and from tests that use
+current-schema databases, not a measurement.
+
+It covers both supported deployments. The **user units** (`systemd/user`, see
+"User-service installation") run the daemon and the worker from runtimes that
+`parang-stage-runtime` copies out of the checkout at `PARANG_SOURCE_ROOT`, with
+settings in `~/.config/parang/parang.env`. The **system units** (`systemd/*.service`)
+run the checkout at `/opt/parang` with `/usr/bin/bun` and `/etc/parang/parang.env`.
+Each step gives the user-unit command first.
+
+The steps use the dashboard for concurrency, repositories and Retry. The CLI's
+control commands (`parang runtime concurrency set`, `parang review retry`,
+`parang repo list`, …) are an alternative only where the control endpoint is
+configured: `PARANG_CONTROL_TOKEN` in the daemon's environment, HTTPS on the
+control plane (`PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE`, or an HTTPS
+reverse proxy), and `PARANG_CONTROL_URL` (with `PARANG_CONTROL_CA_FILE` for a
+private CA) and the same token for the CLI, which refuses plain HTTP even on
+loopback. Without them, only `config validate` and the offline recovery commands
+(`repo bind-host`, `repo recovery-list`, `repo attest-publication`) run.
 
 What the upgrade does to existing state:
 
@@ -896,22 +947,50 @@ What the upgrade does to existing state:
   review stays manual), head, base and priority; the old row ends `CANCELLED`
   `superseded_evidence_epoch`. A job that admission refuses is cancelled as
   `review_config_changed` and can be retried. Later restarts keep the identities.
+  No log line or audit row records this; step 8 checks it with a query.
 - **A review the previous worker was running when it stopped is not resumed.**
   That worker records it `CANCELLED` `claim_cancelled` and, if its request was
-  still active, replayed it at its own next start; this release does not. An
-  automatic review whose GitHub review request is still active is admitted again
-  when it is next discovered; a manual one needs Retry or
-  `parang review retry <job-id>`. Only a job left `RUNNING` (a worker that was
-  killed or crashed) reaches the requeue above.
+  still active, replayed it at its own next start; this release does not, and
+  discovery does not admit it again either. It stays cancelled, manual or
+  automatic, and runs again only through Retry: the button on its card (an
+  automatic review keeps a card while its review request is open) or
+  `parang review retry <job-id>`. Step 6 avoids this by letting running reviews
+  finish before the stop. Only a job left `RUNNING` (a worker that was killed or
+  crashed) reaches the requeue above.
+- **Some failed or cancelled automatic reviews run once more.** The single-head
+  CI refresh used to seal CI with a fingerprint of the required checks only,
+  while the batch refresh used every check; both now use every check. Where the
+  two differed (a repository with **Required checks** whose head also has other
+  checks, or a head with a needs-human check), the first refresh after the
+  upgrade sees a changed CI fingerprint, and a failed or cancelled automatic
+  review of that head whose review request is still open is queued again. That
+  can include a review the old worker cancelled in step 6. It happens once:
+  later refreshes agree.
+- **The review worker checks the preset at start.** It refuses to start when
+  `gjc.preset` (or the default `review-luna` when `[gjc]` is omitted) is not a
+  model profile of `PARANG_GJC_AGENT_DIR`. The journal then shows
+  `review-worker failed` with `GJC model profile is unavailable: <preset>; the
+  profiles in <dir> are …`. `Restart=on-failure` only repeats the refusal: the
+  user unit every 5 seconds without end, the system unit until its start limit
+  (5 starts in 60 seconds) leaves it failed. Step 7 runs the same check before
+  the start.
+- **The system units changed.** Neither sets `MemoryDenyWriteExecute=yes` any
+  more (the native command supervisor uses `bun:ffi`, which fails to load
+  without the JIT), and the worker's `SystemCallFilter` adds `pivot_root`
+  (bubblewrap calls it, and without it every review ends with the sandbox killed
+  by `SIGSYS`). Step 7 reinstalls them. The user `.service` files are
+  unchanged; `parang-stage-runtime` changed (an interrupted promotion no longer
+  blocks the next start) and is reinstalled in step 7.
 - **Repositories and concurrency come from the database only.** `[[repositories]]`
   and `maxConcurrentReviews` in `config.toml` are ignored; the control plane logs
   a warning naming them at each start. The repositories are the database rows
-  (`parang repo list --json`) and concurrency is the saved dashboard target, or 3
-  when none is saved. The previous release already preferred a saved target over
-  the file value, so a deployment with a saved target (4 on the production host)
-  keeps it. A `[notifications]` table is ignored with a warning too; notification
-  targets are `PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`,
-  `PARANG_TELEGRAM_BOT_TOKEN` and `PARANG_TELEGRAM_CHAT_ID` in `parang.env`.
+  (the dashboard's repository list) and concurrency is the saved dashboard
+  target, or 3 when none is saved. The previous release already preferred a
+  saved target over the file value, so a deployment with a saved target (4 on
+  the production host) keeps it. A `[notifications]` table is ignored with a
+  warning too; notification targets are `PARANG_DISCORD_WEBHOOK_URL`,
+  `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` and
+  `PARANG_TELEGRAM_CHAT_ID` in `parang.env`.
 - **Every requested pull request is discovered.** The previous release took only
   the first 25 per repository on each pass, so the first discovery can admit
   more automatic reviews at once than before.
@@ -925,7 +1004,7 @@ What the upgrade does to existing state:
   again on its next cadence, so a request read just before the failure is not
   skipped. A failing repository (deleted, access lost, a GitHub 502) no longer
   stops the pass for the repositories after it; its failure shows on its row of
-  the dashboard repository list and in `parang repo show <id> --json`. A rate
+  the dashboard repository list (and in `parang repo show <id> --json`). A rate
   limit still stops the whole pass, and a rate-limited full pass is repeated in
   full on the next cadence. A review and a
   re-request of the same head within one cadence leave the list unchanged and
@@ -946,52 +1025,142 @@ Before stopping anything, on the running deployment:
    needs no step: the first start binds it to the configured host and queues
    that repository's queued and running reviews again, like any other identity
    change.
-2. List live reviews, to check them after the start:
+2. Note the saved concurrency on the dashboard (Overview) and list live reviews,
+   to check them after the start:
    `SELECT repository_id, pull_request_number, head_sha, request_authority, state FROM review_jobs WHERE state IN ('QUEUED', 'RUNNING');`
    A `QUEUED` row should reappear queued for the same repository, pull request
    and head (a new job id), unless admission refuses it (for example an automatic
    review whose CI is running or has not passed), in which case it is cancelled
-   `review_config_changed`. A `RUNNING` row is cancelled when the worker stops in
-   step 6: a manual one needs Retry, an automatic one with an active request is
-   admitted again by discovery. Note the saved concurrency on the dashboard too.
+   `review_config_changed`. A `RUNNING` row that is still running when the
+   worker stops in step 6 is cancelled `claim_cancelled` and needs Retry, manual
+   or automatic alike.
 3. Check the provider credential. The review no longer reads the provider
    directory; the host auth broker serves stored credentials only. A key that
    exists only as a variable in `<PARANG_GJC_AGENT_DIR>/.env`, a literal `apiKey`,
    `headers`, `requestTransform` or `extraBody` in `models.yml`, and a `baseUrl`
    with a query string are not available to the review. Every provider the
    selected profile uses needs a stored credential. With the store layout of the
-   SDK pinned by this release, this lists them without printing secrets (never
-   select `data`). The store written by the previous release's SDK was not
-   inspected, so treat a query error there as "unknown", not as "missing":
+   SDK pinned by this release, this query against `<PARANG_GJC_AGENT_DIR>/agent.db`
+   lists them without printing secrets (never select `data`). The store written
+   by the previous release's SDK was not inspected, so treat a query error there
+   as "unknown", not as "missing":
    `SELECT id, provider, credential_type, disabled_cause FROM auth_credentials ORDER BY provider, id;`
-4. Check the host: `bun --version` is 1.4.0 or newer, and, as the service user,
+4. Check the host, as the service user: the Bun that runs the services
+   (`PARANG_BUN_SOURCE` for the user units, `/usr/bin/bun` for the system units)
+   reports `--version` 1.4.0 or newer, and
    `setpriv --no-new-privs bwrap --unshare-user --cap-drop ALL --die-with-parent --ro-bind / / -- /usr/bin/true`
    succeeds. On the system units, also run the `systemd-run` probe under
-   "Service setup".
+   "Retained review diagnostics", which applies the new worker unit's
+   `SystemCallFilter`.
 5. If `config.toml` has a `[notifications]` table, copy its targets into
    `parang.env` under the variable names above.
 
 Then:
 
-6. Stop the review worker, then the control plane. Do not restart one role on the
-   new code while the other still runs the old code: a running process has no
-   schema check, and jobs admitted across that window can be stranded until a
-   new head, a new request or a manual retry.
+6. Let running reviews finish, then stop both roles. Set concurrency to **0** on
+   the dashboard and wait until no card is **In progress**: the previous release
+   lets claimed reviews finish at 0, so none is cancelled by the stop. Then stop
+   the review worker, then the control plane:
+
+   ```sh
+   systemctl --user stop parang-review-worker.service
+   systemctl --user stop parang.service
+   # System units:
+   sudo systemctl stop parang-review-worker
+   sudo systemctl stop parang
+   ```
+
+   Do not restart one role on the new code while the other still runs the old
+   code: a running process has no schema check, and jobs admitted across that
+   window can be stranded until a new head, a new request or a manual retry.
 7. Copy the database file together with its `-wal` and `-shm` files, the provider
-   directory and `config.toml`. Update the checkout, run
-   `bun install --frozen-lockfile --ignore-scripts`, and run
-   `parang config validate <config.toml>`: it succeeds, listing the ignored keys
-   as warnings. Remove those keys from the file once the upgrade is accepted.
-8. Start the control plane and wait until it stays up, then start the review
-   worker. Starting both at once makes one of them fail its first start while the
-   other migrates; `Restart=on-failure` recovers it, but the order avoids it. To
-   run the first review alone, set concurrency to 1 on the dashboard (or
-   `parang runtime concurrency set 1`, which needs the running control plane, its
-   control endpoint and `PARANG_CONTROL_TOKEN`) before starting the worker.
-9. Let one review publish (request one manually if none is queued), then set
-   concurrency back to the value noted in step 2. Abort and investigate if
-   either unit restarts, the worker journal shows
-   `production review worker failed`, or that review ends `FAILED`. A failure of the review process keeps
+   directory, `config.toml` and `parang.env`. Then update the code.
+
+   User units: update the checkout at `PARANG_SOURCE_ROOT` to this release and
+   install its dependencies there with the Bun the services use. The stager copies
+   that checkout's `src` and `node_modules` at every start but never installs
+   anything, so a skipped install starts the new code on the old dependencies.
+   Reinstall the stager, which changed:
+
+   ```sh
+   cd <PARANG_SOURCE_ROOT>
+   git pull --ff-only    # or check out the release
+   <PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts
+   install -m 0755 systemd/user/parang-stage-runtime ~/.local/bin/parang-stage-runtime
+   ```
+
+   System units: update the checkout at `/opt/parang`, run
+   `bun install --frozen-lockfile --ignore-scripts` there, and reinstall both unit
+   files; the old ones break this release's reviews (see above):
+
+   ```sh
+   sudo install -m 0644 systemd/parang.service /etc/systemd/system/parang.service
+   sudo install -m 0644 systemd/parang-review-worker.service /etc/systemd/system/parang-review-worker.service
+   sudo systemctl daemon-reload
+   ```
+
+   Validate the configuration with the new code, with `PARANG_GJC_AGENT_DIR` set
+   so the preset is checked against the same directory the worker uses. Without
+   that variable the check is skipped (the output then warns
+   `gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set`). Take the
+   values from `parang.env`; `parang config validate` does the same where the CLI
+   is installed:
+
+   ```sh
+   cd <PARANG_SOURCE_ROOT>
+   PARANG_GJC_AGENT_DIR=<PARANG_GJC_AGENT_DIR> <PARANG_BUN_SOURCE> run src/cli/bin.ts config validate <PARANG_CONFIG_PATH>
+   # System units:
+   cd /opt/parang
+   sudo -u parang env PARANG_GJC_AGENT_DIR=/var/lib/parang/gjc-agent /usr/bin/bun run src/cli/bin.ts config validate /etc/parang/config.toml
+   ```
+
+   It prints `"valid": true` and lists the ignored keys as warnings. An unknown
+   preset exits 1 with `GJC model profile is unavailable: <preset>; the profiles
+   in <dir> are …`, which is what the worker would refuse at start: fix
+   `gjc.preset` or the directory's `models.yml` before going on. Remove the
+   ignored keys from the file once the upgrade is accepted.
+8. Start the control plane and wait until it stays up:
+
+   ```sh
+   systemctl --user start parang.service
+   systemctl --user status parang.service
+   # System units:
+   sudo systemctl start parang
+   sudo systemctl status parang
+   ```
+
+   Starting both roles at once makes one of them fail its first start while the
+   other migrates; `Restart=on-failure` recovers it, but the order avoids it.
+   Check the requeue against the list from step 2:
+   `SELECT id, repository_id, pull_request_number, head_sha, request_authority, state, completion_code FROM review_jobs WHERE state IN ('QUEUED','RUNNING') OR completion_code IN ('superseded_evidence_epoch','review_config_changed');`
+   Each `QUEUED` row from step 2 should now be an old row ended
+   `superseded_evidence_epoch` next to a new `QUEUED` row for the same pull
+   request and head, or a row ended `review_config_changed`. (Rows from earlier
+   identity changes match too; compare by pull request and head.)
+   Make sure concurrency is still **0** on the dashboard (set it now if step 6
+   was skipped), then start the review worker:
+
+   ```sh
+   systemctl --user start parang-review-worker.service
+   # System units:
+   sudo systemctl start parang-review-worker
+   ```
+
+   Its journal must not show `review-worker failed`; at 0 it claims nothing.
+9. Run one review alone. Set concurrency to **1**; as soon as one review shows
+   **In progress**, set it back to **0**, and leave it at 0 until that review
+   publishes (its card moves to **Completed** with the GitHub review link). At 1
+   the worker claims the next queued review the moment the first one ends, so a
+   fault that fails reviews quickly (a sandbox or credential problem) would run
+   through the whole queue and leave every review failed, each needing Retry. If
+   nothing is queued, request a review with **Queue review**. If the review goes
+   back to **Queued** (a deferral after the deadline or a publication check), set
+   1 again until it runs. Once it has published, set concurrency back to the
+   value noted in step 2. With the control endpoint configured,
+   `parang runtime concurrency set <n>` does the same as the dashboard.
+   Abort and investigate if either unit restarts, the worker journal shows
+   `review-worker failed` (a refused start) or `production review worker failed`,
+   or that review ends `FAILED`. A failure of the review process keeps
    only an exit code and a stderr size and digest in the job; the worker journal
    also logs `GJC review session failed` with the same digest and up to the last
    4,000 characters of its stderr (stdout when stderr is empty),
