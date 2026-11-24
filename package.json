@@ -34,5 +34,12 @@
     "@gajae-code/coding-agent": "0.22.0",
     "@gajae-code/utils": "0.22.0",
     "undici": "7.30.1"
+  },
+  "overrides": {
+    "basic-ftp": "6.2.6",
+    "fast-xml-parser": "5.12.1",
+    "fflate": "0.8.3",
+    "music-metadata": "11.16.1",
+    "zod": "4.6.7"
   }
 }
