@@ -414,6 +414,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   let discoveryPass = 0;
   // The review-request listing of each repository as last applied by discovery.
   const appliedListings = new Map<string, ReadonlyMap<number, string>>();
+  // Repositories whose CI read failed in their last discovery: the pending-CI pass does not clear that error.
+  const discoveryCiFailures = new Set<string>();
   let lastCompletedRefreshAt = 0;
   const reconciliationCadenceMs = runtime.reconciliationIntervalMs ?? 30_000;
 
@@ -491,6 +493,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     try {
       for (const stored of repositories.listEnabledRepositories()) {
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
+        // Which read a failure belongs to: the request listing, then the CI of its heads.
+        let reading: DiscoveryHealthComponent = "open_prs";
         try {
           const repository = policyRepository(stored);
           const unchanged = new Set<string>();
@@ -549,6 +553,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           // bounded set of exact heads whose CI/job lifecycle is stale or
           // stranded so a fresh/reasserted request can advance without waiting
           // for another CI poller turn.
+          repositories.recordDiscoveryHealth(repository.id, "open_prs", "success");
+          reading = "ci";
           const bootstrapped = new Set<string>();
           let ciBootstrapSucceeded = false;
           // A light pass reads CI only for the requests it validated freshly (below).
@@ -578,7 +584,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                 : { ...observation, reviewRequestAt: request.requestedAt },
             );
           }
-          if (ciBootstrapSucceeded) repositories.recordDiscoveryHealth(repository.id, "ci", "success");
+          if (ciBootstrapSucceeded) {
+            discoveryCiFailures.delete(repository.id);
+            repositories.recordDiscoveryHealth(repository.id, "ci", "success");
+          }
           for (const pending of discovered) {
             if (bootstrapped.has(`${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`)) continue;
             const key = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
@@ -596,10 +605,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             await applyCiObservation(repository, pending, observation);
           }
           appliedListings.set(repository.id, listing);
-          repositories.recordDiscoveryHealth(repository.id, "open_prs", "success");
+          discoveryCiFailures.delete(repository.id);
           runtime.metrics?.api("discover_open", "success");
         } catch (error) {
-          repositoryFailed(stored.id, "open_prs", error);
+          repositoryFailed(stored.id, reading, error);
+          if (reading === "ci") discoveryCiFailures.add(stored.id);
           runtime.metrics?.api("discover_open", "failure");
         }
       }
@@ -712,7 +722,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     const recordCiSuccess = (): void => {
       if (stopped || runtime.rateLimitGate?.isBlocked()) return;
       for (const repository of repositories.listEnabledRepositories())
-        if (!failed.has(repository.id)) repositories.recordDiscoveryHealth(repository.id, "ci", "success");
+        if (!failed.has(repository.id) && !discoveryCiFailures.has(repository.id))
+          repositories.recordDiscoveryHealth(repository.id, "ci", "success");
     };
     try {
       if (runtime.refreshCiBatch) {
