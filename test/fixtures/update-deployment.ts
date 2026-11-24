@@ -14,6 +14,7 @@ import { migrateDatabaseCopy } from "../../src/cli/update/migrate-copy.js";
 import { readUpdateHold } from "../../src/cli/update/state.js";
 import {
   type Exec,
+  type ExecOptions,
   type ExecResult,
   realExec,
   type ServiceManager,
@@ -273,7 +274,7 @@ export interface Deployment {
   latest: string;
   bunVersion: string;
   /** Answers an exec call before the defaults (git runs for real, gh and bun are fakes). */
-  execOverride?: (argv: readonly string[], cwd?: string) => Promise<ExecResult | undefined>;
+  execOverride?: (argv: readonly string[], options: ExecOptions) => Promise<ExecResult | undefined>;
   readonly environment: NodeJS.ProcessEnv;
   readonly locks: Map<string, () => void>;
   deps(overrides?: Partial<UpdateDeps>): UpdateDeps;
@@ -372,7 +373,7 @@ export async function makeDeployment(
           ...(execOptions.cwd === undefined ? {} : { cwd: execOptions.cwd }),
           ...(execOptions.env === undefined ? {} : { env: execOptions.env }),
         });
-        const answered = await deployment.execOverride?.(argv, execOptions.cwd);
+        const answered = await deployment.execOverride?.(argv, execOptions);
         if (answered !== undefined) return answered;
         const [program, ...args] = argv;
         if (program === "git") return realExec(argv, execOptions);

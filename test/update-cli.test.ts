@@ -1,0 +1,241 @@
+// `parang update` through the CLI: the environment file, refusals, --check, --dry-run, and the
+// bootstrap from a version without `update` with the real migration and `config validate`.
+import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { runCli } from "../src/cli/commands.js";
+import { runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
+import { concurrencyTarget, schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
+import { realExec } from "../src/cli/update/system.js";
+import { SCHEMA_VERSION } from "../src/storage/schema.js";
+import {
+  CONTROL,
+  type Deployment,
+  expectSettled,
+  FAKE_BUN,
+  makeDeployment,
+  OLD_SCHEMA,
+} from "./fixtures/update-deployment.js";
+
+const T = 60_000;
+
+async function cli(argv: readonly string[], deps: Partial<UpdateDeps>) {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const exit = await runCli(argv, {
+    io: { writeStdout: (value) => stdout.push(value), writeStderr: (value) => stderr.push(value) },
+    update: deps,
+  });
+  return { exit, stdout: stdout.join(""), stderr: stderr.join("") };
+}
+
+/** Nothing about the running deployment changed. */
+function expectUntouched(d: Deployment): void {
+  expect(d.services.sourceRoot()).toBe(d.oldRoot);
+  expect(withDatabase(d.databasePath, schemaVersion)).toBe(OLD_SCHEMA);
+  expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(4);
+  expect(d.services.events).toEqual([]);
+  expect(existsSync(d.stateDir)).toBe(false);
+  expect(existsSync(d.backupsDir) ? readdirSync(d.backupsDir) : []).toEqual([]);
+}
+
+test(
+  "update reads parang.env itself and reports its own errors (invariant 11)",
+  async () => {
+    const d = await makeDeployment();
+    const previous = process.env.PARANG_DATABASE_PATH;
+    delete process.env.PARANG_DATABASE_PATH;
+    try {
+      const check = await cli(["update", "--check", "--env-file", d.envFile], d.deps());
+      expect(check).toMatchObject({ exit: 0, stderr: "" });
+      expect(check.stdout).toContain("Running 0.1.0 (");
+      expect(check.stdout).toContain(`from ${d.oldRoot}`);
+      expect(check.stdout).toContain("Latest release v0.2.0 (2026-11-20T00:00:00Z): update available");
+      const json = await cli(["update", "--check", "--json"], d.deps());
+      expect(JSON.parse(json.stdout)).toMatchObject({
+        ok: true,
+        data: { mode: "check", current: { version: "0.1.0" }, latest: { tag: "v0.2.0" }, updateAvailable: true },
+      });
+      const missing = await cli(["update", "--check", "--env-file", join(d.root, "absent.env")], d.deps());
+      expect(missing.exit).toBe(1);
+      expect(missing.stderr).toContain(
+        `FAILED: Cannot read the environment file ${join(d.root, "absent.env")}: ENOENT`,
+      );
+      writeFileSync(join(d.root, "partial.env"), "PARANG_SOURCE_ROOT=/x\n");
+      expect((await cli(["update", "--dry-run", "--env-file", join(d.root, "partial.env")], d.deps())).stderr).toBe(
+        `FAILED: ${join(d.root, "partial.env")} does not set PARANG_DATABASE_PATH\n`,
+      );
+      d.execOverride = async (argv) =>
+        argv[0] === "gh" && argv[1] === "api"
+          ? { exitCode: 1, stdout: "", stderr: "HTTP 401: Bad credentials" }
+          : undefined;
+      expect((await cli(["update", "--check"], d.deps())).stderr).toContain(
+        "FAILED: gh api repos/acme/parang/releases/latest failed (exit 1): HTTP 401: Bad credentials",
+      );
+    } finally {
+      if (previous !== undefined) process.env.PARANG_DATABASE_PATH = previous;
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a system-unit deployment, or one without the user units, is refused (invariant 12)",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      d.services.systemUnits.add(CONTROL);
+      const system = await cli(["update", "--yes"], d.deps());
+      expect(system.exit).toBe(1);
+      expect(system.stderr).toContain(
+        "FAILED: parang.service is a system unit. parang update upgrades only the user-unit deployment",
+      );
+      d.services.systemUnits.clear();
+      d.services.missingUnits.add(CONTROL);
+      expect((await cli(["update", "--rollback", "--yes"], d.deps())).stderr).toContain(
+        "FAILED: There is no user unit parang.service (LoadState=not-found)",
+      );
+      expectUntouched(d);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "--dry-run runs the whole preflight and changes nothing in the deployment (invariants 3 and 10)",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const dryRun = await cli(["update", "--dry-run"], d.deps());
+      expect(dryRun.exit).toBe(0);
+      expect(dryRun.stdout).toContain(`ok: config validate ${d.configPath} with v0.2.0`);
+      expect(dryRun.stdout).toContain(`ok: migration dry run: schema ${OLD_SCHEMA} -> ${SCHEMA_VERSION} in `);
+      expect(dryRun.stdout).toContain("integrity ok, 0 foreign key violation(s)");
+      expect(dryRun.stdout).toContain("ok: bun 1.4.2 (>=1.4.0)");
+      expect(dryRun.stdout).toContain("Dry run passed: 0.1.0 -> v0.2.0; nothing was changed");
+      // The target tree exists for the update; the running deployment and the live database are as they were.
+      expect(existsSync(join(d.newRoot, "package.json"))).toBe(true);
+      expectUntouched(d);
+      const validate = d.execCalls.find((call) => call.argv[2] === "src/cli/bin.ts" && call.argv[3] === "config");
+      expect(validate).toMatchObject({
+        argv: [FAKE_BUN, "run", "src/cli/bin.ts", "config", "validate", d.configPath, "--json"],
+        cwd: d.newRoot,
+      });
+      expect(validate?.env?.PARANG_GJC_AGENT_DIR).toBe(d.agentDir);
+      expect(
+        d.execCalls.some((call) => call.argv.join(" ") === `${FAKE_BUN} install --frozen-lockfile --ignore-scripts`),
+      ).toBe(true);
+      // A Bun older than the target's engines.bun is refused before anything stops.
+      d.bunVersion = "1.3.9";
+      expect((await cli(["update", "--yes"], d.deps())).stderr).toBe(
+        `FAILED: v0.2.0 needs Bun >=1.4.0, but ${FAKE_BUN} is 1.3.9\n`,
+      );
+      expectUntouched(d);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "the release must be newer; an update with linger off needs --foreground; usage errors",
+  async () => {
+    const d = await makeDeployment({ versions: ["0.1.0", "0.2.0"], current: "0.2.0" });
+    try {
+      d.services.schemas.set(d.oldRoot, SCHEMA_VERSION);
+      const current = await cli(["update", "--yes"], d.deps());
+      expect(current.stdout).toContain("Up to date: 0.2.0 is the latest release (v0.2.0)");
+      expect((await cli(["update", "--to", "v0.1.0", "--yes"], d.deps())).stderr).toBe(
+        "FAILED: v0.1.0 is not newer than the running 0.2.0; to go back, use parang update --rollback\n",
+      );
+      d.services.linger = false;
+      expect((await cli(["update", "--yes"], d.deps())).stderr).toContain("Linger is off for this user");
+      expect((await cli(["update", "--status", "--check"], d.deps())).stderr).toBe(
+        "USAGE: update takes one of --check, --status\n",
+      );
+      expect((await cli(["update", "some-id"], d.deps())).stderr).toBe(
+        "USAGE: An update id is accepted only with --status or --cancel\n",
+      );
+      expect((await cli(["update", "--to", "latest"], d.deps())).stderr).toBe(
+        "USAGE: --to must be a release tag such as v0.2.0\n",
+      );
+      expect((await cli(["update", "--wait-timeout", "5"], d.deps())).stderr).toBe(
+        "USAGE: --wait-timeout must be a duration such as 90s, 30m or 2h\n",
+      );
+      expect((await cli(["update", "--status"], d.deps())).stdout).toBe("No update has run.\n");
+      expect((await cli(["update", "--cancel"], d.deps())).stderr).toBe(
+        "FAILED: There is no unfinished update to cancel\n",
+      );
+      expect((await cli(["update", "--rollback", "--yes", "--foreground"], d.deps())).stderr).toContain(
+        "FAILED: There is no backup in",
+      );
+      // Internal commands stay out of the top-level help.
+      const help = await cli(["--help"], d.deps());
+      expect(help.stdout).toContain("update [--check");
+      expect(help.stdout).not.toContain("migrate-copy");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+/** sources/v0.2.0 as the operator clones it for the bootstrap: this checkout's code, tagged. */
+function cloneThisCodeAsRelease(d: Deployment): void {
+  const root = d.newRoot;
+  mkdirSync(root, { recursive: true });
+  for (const entry of ["src", "systemd", "package.json", "bun.lock", "tsconfig.json", "biome.json", ".gitignore"])
+    cpSync(resolve(entry), join(root, entry), { recursive: true });
+  symlinkSync(resolve("node_modules"), join(root, "node_modules"));
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=Parang Test", "-c", "user.email=test@example.com", ...args], {
+      cwd: root,
+      stdio: "ignore",
+    });
+  git("init", "--quiet");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "Release 0.2.0");
+  git("tag", "-a", "v0.2.0", "-m", "v0.2.0");
+}
+
+test(
+  "bootstrap: `bun run src/cli/bin.ts update --to v0.2.0` from a hand-cloned target updates a 0.1.0 deployment",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      cloneThisCodeAsRelease(d);
+      // The target's own code runs `config validate` and the migration of the copy, with the real Bun.
+      d.execOverride = async (argv, options) =>
+        argv[0] === FAKE_BUN && argv[1] === "run" ? realExec([process.execPath, ...argv.slice(1)], options) : undefined;
+      const result = await cli(["update", "--to", "v0.2.0", "--yes", "--foreground", "--env-file", d.envFile], {
+        ...d.deps(),
+        // The runner the CLI starts attached; it runs from the target tree like `bun run src/cli/bin.ts update --run <id>`.
+        runAttached: async (argv, options) => {
+          expect(argv).toEqual([FAKE_BUN, "run", "src/cli/bin.ts", "update", "--run", argv.at(-1)!]);
+          expect(options.cwd).toBe(d.newRoot);
+          await runUpdateCommand({ run: argv.at(-1)! }, d.deps());
+          return 0;
+        },
+      });
+      expect(result.stderr).toBe("");
+      expect(result.exit).toBe(0);
+      expect(result.stdout).toContain(": completed");
+      expect(result.stdout).toContain(`schema ${OLD_SCHEMA}`);
+      expect(
+        d.execCalls.filter((call) => call.argv[1] === "run").map((call) => [call.argv.slice(3, 5).join(" "), call.cwd]),
+      ).toEqual([
+        ["config validate", d.newRoot],
+        ["db migrate-copy", d.newRoot],
+      ]);
+      expectSettled(d, "new");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
