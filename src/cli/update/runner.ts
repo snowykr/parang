@@ -9,8 +9,10 @@ import {
   BACKUP_STAGER,
   type BackupMeta,
   createBackup,
+  markBackupCompleted,
   pruneBackups,
   readBackup,
+  removeBackup,
   removeIncompleteBackup,
   restoreDatabase,
 } from "./backups.js";
@@ -245,6 +247,8 @@ async function abort(run: Run, error: unknown): Promise<UpdateState> {
     reason = `${reason}; starting ${run.state.current.version} again also failed: ${message(startError)}`;
   }
   await restoreConcurrency(run);
+  if (run.state.kind === "update" && run.state.backupId !== undefined)
+    await removeBackup(run.settings.backupsDir, run.state.backupId);
   return run.finish(outcome, reason);
 }
 
@@ -307,6 +311,8 @@ async function rollBack(run: Run, reason: string): Promise<UpdateState> {
     return run.finish("rollback_failed", `${reason}; the rollback failed too: ${message(error)}`);
   }
   await restoreConcurrency(run);
+  // The backup holds the version and database running again now; it is no rollback target.
+  await removeBackup(run.settings.backupsDir, run.state.backupId!);
   return run.finish("rolled_back", reason);
 }
 
@@ -364,8 +370,10 @@ async function complete(run: Run): Promise<UpdateState> {
   if (run.state.phase !== "restoring_concurrency") await run.enter("restoring_concurrency");
   await restoreConcurrency(run);
   await run.step("concurrency");
-  if (run.state.kind === "update")
+  if (run.state.kind === "update") {
+    await markBackupCompleted(run.settings.backupsDir, run.state.backupId!);
     for (const id of await pruneBackups(run.settings.backupsDir)) run.deps.log(`removed old backup ${id}`);
+  }
   return run.finish("completed");
 }
 

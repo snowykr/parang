@@ -26,6 +26,8 @@ export interface BackupMeta {
   /** The concurrency target before the update held it at 0 (null: none saved). The copy itself holds 0. */
   readonly savedConcurrency: number | null;
   readonly target: SourceInfo & { readonly tag: string | null; readonly schemaVersion: number };
+  /** Set when the update that took the backup completed. Only such a backup is a rollback target. */
+  readonly completedAt?: string;
 }
 
 export async function sha256File(path: string): Promise<string> {
@@ -76,8 +78,28 @@ export async function createBackup(
   return complete;
 }
 
-/** Complete backups, newest first. */
+/** Backups of completed updates, newest first: the ones a rollback can return to. */
 export async function listBackups(backupsDir: string): Promise<BackupMeta[]> {
+  return (await listAllBackups(backupsDir)).filter((meta) => meta.completedAt !== undefined);
+}
+
+/** Records that the update that took this backup completed. */
+export async function markBackupCompleted(backupsDir: string, id: string): Promise<void> {
+  const meta = await readBackup(backupsDir, id);
+  if (meta.completedAt !== undefined) return;
+  await writeFileAtomic(
+    join(backupsDir, id, META),
+    `${JSON.stringify({ ...meta, completedAt: new Date().toISOString() }, null, 2)}\n`,
+    0o600,
+  );
+}
+
+/** Removes the backup of an update that did not complete: what it holds is what runs again. */
+export async function removeBackup(backupsDir: string, id: string): Promise<void> {
+  await rm(join(backupsDir, id), { recursive: true, force: true });
+}
+
+async function listAllBackups(backupsDir: string): Promise<BackupMeta[]> {
   if (!existsSync(backupsDir)) return [];
   const metas: BackupMeta[] = [];
   for (const entry of await readdir(backupsDir)) {
@@ -99,7 +121,7 @@ export async function removeIncompleteBackup(backupsDir: string, id: string): Pr
   if (!existsSync(join(backupsDir, id, META))) await rm(join(backupsDir, id), { recursive: true, force: true });
 }
 
-/** Keeps the newest `keep` complete backups. */
+/** Keeps the backups of the newest `keep` completed updates. */
 export async function pruneBackups(backupsDir: string, keep = KEEP_BACKUPS): Promise<string[]> {
   const removed: string[] = [];
   for (const meta of (await listBackups(backupsDir)).slice(keep)) {

@@ -4,6 +4,7 @@
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -71,7 +72,8 @@ export function insertJob(
     head: string;
     /** Pull request number; at most one QUEUED or RUNNING job per pull request. */
     pr?: number;
-    state: "QUEUED" | "RUNNING" | "COMPLETED";
+    state: "QUEUED" | "RUNNING" | "COMPLETED" | "CANCELLED";
+    completionCode?: string;
     leaseExpiresAt?: string;
     authority?: "manual" | "assignment";
   },
@@ -79,20 +81,21 @@ export function insertJob(
   withDatabase(path, (database) =>
     database
       .query(`INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state,
-        requested_at, started_at, lease_expires_at, claim_token, request_authority)
-        VALUES (?, 'repo-1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        requested_at, started_at, lease_expires_at, claim_token, request_authority, completion_code)
+        VALUES (?, 'repo-1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         job.id,
         job.pr ?? 7,
         job.head,
         "b".repeat(40),
-        `${"c".repeat(60)}${job.id.slice(-4).padStart(4, "0")}`,
+        createHash("sha256").update(job.id).digest("hex"),
         job.state,
         "2026-11-01T00:00:00.000Z",
         job.state === "RUNNING" ? "2026-11-01T00:00:01.000Z" : null,
         job.leaseExpiresAt ?? null,
         job.state === "RUNNING" ? `claim-${job.id}` : null,
         job.authority ?? "assignment",
+        job.completionCode ?? null,
       ),
   );
 }

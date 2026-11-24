@@ -7,7 +7,7 @@ import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
 import { runUpdateCommand, type UpdateDeps, type UpdateResult } from "../src/cli/update/command.js";
 import { concurrencyTarget, schemaVersion, setConcurrencyTarget, withDatabase } from "../src/cli/update/live-db.js";
-import { lockPath, readUpdateHold, type UpdateState } from "../src/cli/update/state.js";
+import { lockPath, readState, readUpdateHold, type UpdateState } from "../src/cli/update/state.js";
 import { systemdServices } from "../src/cli/update/system.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -52,10 +52,15 @@ async function schedule(
   d: Deployment,
   options: Parameters<typeof runUpdateCommand>[0],
   deps: UpdateDeps = d.deps(),
-): Promise<{ result: UpdateResult; runner: () => Promise<UpdateResult> }> {
-  let runner: Promise<UpdateResult> | undefined;
+): Promise<{ result: UpdateResult; runner: () => Promise<UpdateState> }> {
+  let runner: Promise<UpdateState> | undefined;
   d.services.onDetached = (_unit, argv) => {
-    runner = runUpdateCommand({ run: argv.at(-1)! }, deps);
+    const id = argv.at(-1)!;
+    // `update --run` fails (exits non-zero) unless the update completed; its outcome is in the state file.
+    runner = runUpdateCommand({ run: id }, deps).then(
+      () => readState(d.stateDir, id),
+      () => readState(d.stateDir, id),
+    );
   };
   const result = await runUpdateCommand({ yes: true, ...options }, deps);
   return { result, runner: () => runner! };
@@ -64,7 +69,7 @@ async function schedule(
 async function update(d: Deployment, options: Parameters<typeof runUpdateCommand>[0] = {}, deps?: UpdateDeps) {
   const { result, runner } = await schedule(d, options, deps);
   expect(result.mode).toBe(options.rollback ? "rollback" : "scheduled");
-  return stateOf(await runner());
+  return runner();
 }
 
 /** Kills the runner of `id`: its process and so its flock are gone. */
@@ -332,6 +337,13 @@ test(
       expect(state.outcome).toBe("rolled_back");
       expect(state.error).toContain(`${CONTROL} failed after its start`);
       expectSettled(d, "old");
+      // `update --run` exits non-zero, so the transient unit and a rehearsal script see the failure.
+      await expect(runUpdateCommand({ run: state.id }, d.deps())).rejects.toThrow(
+        `Update ${state.id} ended rolled_back: ${CONTROL} failed after its start`,
+      );
+      // Its backup holds what runs now: it is gone, and no rollback returns to it.
+      expect(existsSync(join(d.backupsDir, state.id))).toBe(false);
+      await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(/There is no backup/);
     } finally {
       d.cleanup();
     }
@@ -390,7 +402,7 @@ test(
       expect(controls.status().updateHold).toMatchObject({ id, savedConcurrency: 4 });
       const cancelled = stateOf(await runUpdateCommand({ cancel: true }, d.deps()));
       expect(cancelled.outcome).toBe("cancelled");
-      expect(stateOf(await runner()).outcome).toBe("cancelled");
+      expect((await runner()).outcome).toBe("cancelled");
       expect(controls.status().updateHold).toBeUndefined();
       expectSettled(d, "old");
       expect(d.services.events).toEqual([]);
@@ -469,8 +481,19 @@ test(
         ["requeue-1", "a", 7],
         ["cancel-1", "b", 8],
         ["killed-1", "c", 9],
+        ["fenced-1", "e", 10],
       ] as const)
         insertJob(d.databasePath, { id, head: head.repeat(40), pr, state: "RUNNING", leaseExpiresAt: live });
+      // fenced-1 fenced its review POST before the stop; the kill leaves it RUNNING like killed-1.
+      withDatabase(d.databasePath, (database) => {
+        const at = new Date().toISOString();
+        database.exec("PRAGMA foreign_keys = OFF");
+        database
+          .query(`INSERT INTO action_reservations (id, publication_intent_id, identity_digest, repository_id, pull_request_number,
+            head_sha, action_key, state, publication_target, post_fenced_at, owner_job_id, created_at, updated_at)
+            VALUES ('action-fenced', 'intent-fenced', ?, 'repo-1', 10, ?, 'key-fenced', 'POST_FENCED', 'formal_review', ?, 'fenced-1', ?, ?)`)
+          .run("2".repeat(64), "e".repeat(40), at, at, at);
+      });
       d.services.workerStopResult = "timeout";
       d.services.onWorkerStop = () =>
         withDatabase(d.databasePath, (database) => {
@@ -490,6 +513,7 @@ test(
       expect(state.workerKilled).toBe(true);
       expect(state.stoppedJobs?.map((job) => [job.id, job.outcome])).toEqual([
         ["cancel-1", "cancelled_needs_retry"],
+        ["fenced-1", "fenced_post_reconciliation"],
         ["killed-1", "killed_runtime_recovery"],
         ["requeue-1", "requeued"],
       ]);
@@ -509,6 +533,8 @@ test(
       const head = "d".repeat(40);
       insertJob(d.databasePath, { id: "queued-manual", head, state: "QUEUED", authority: "manual" });
       insertJob(d.databasePath, { id: "queued-other", head: "f".repeat(40), state: "QUEUED", pr: 8 });
+      // The 0.1.0 worker cancels an interrupted review as claim_cancelled and replays it at its next start.
+      insertJob(d.databasePath, { id: "stopped-auto", head, state: "CANCELLED", completionCode: "claim_cancelled" });
       const updated = await update(d);
       expect(updated.outcome).toBe("completed");
       // The new version publishes a review of that head after the backup (fenced, then confirmed).
@@ -534,17 +560,29 @@ test(
       ]);
       expect(rolledBack.cancelledJobs?.map((job) => [job.id, job.requestAuthority, job.previousState])).toEqual([
         ["queued-manual", "manual", "QUEUED"],
+        ["stopped-auto", "assignment", "CANCELLED"],
       ]);
-      expect(
+      const jobs = () =>
         withDatabase(d.databasePath, (database) =>
           database.query("SELECT id, state, completion_code FROM review_jobs ORDER BY id").all(),
-        ),
-      ).toEqual([
+        );
+      const expected = [
         { id: "queued-manual", state: "CANCELLED", completion_code: "published_before_rollback" },
         { id: "queued-other", state: "QUEUED", completion_code: null },
-      ]);
+        { id: "stopped-auto", state: "CANCELLED", completion_code: "published_before_rollback" },
+      ];
+      expect(jobs()).toEqual(expected);
       expectSettled(d, "old");
       expect(existsSync(join(d.backupsDir, updated.backupId!, `pre-rollback-${rolledBack.id}.sqlite`))).toBe(true);
+      // A second rollback to the same backup: the database it replaces no longer has the publication,
+      // but it has the jobs the first rollback cancelled, so their head is still never run again.
+      const again = await update(d, { rollback: true });
+      expect(again.outcome).toBe("completed");
+      expect(again.publishedHeads?.map((published) => [published.headSha, published.state])).toEqual([
+        [head, "CANCELLED_BY_ROLLBACK"],
+      ]);
+      expect(jobs()).toEqual(expected);
+      expectSettled(d, "old");
     } finally {
       d.cleanup();
     }

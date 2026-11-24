@@ -989,8 +989,9 @@ or `journalctl --user -u parang-update-<id>`. Its state is in
 4. **Backup:** `VACUUM INTO ~/.local/share/parang/backups/<id>/parang.sqlite`,
    checked with `integrity_check`, with copies of the stager and `parang.env`.
    `meta.json` records the previous source root, version, commit, schema, stager
-   hash, the saved concurrency and the target. The newest three backups are
-   kept.
+   hash, the saved concurrency and the target. The backups of the newest three
+   completed updates are kept; the backup of an update that failed or rolled
+   back is removed, since what it holds is what runs again.
 5. **Switch:** only the `PARANG_SOURCE_ROOT=` line of `parang.env` changes (the
    previous file is kept as `parang.env.bak`), the stager is reinstalled from the
    release, and `systemctl --user daemon-reload` runs.
@@ -1005,7 +1006,9 @@ back, and the old version starts with concurrency restored. Nothing can have
 been posted, because concurrency was 0. A failure before step 4 starts the
 units again and restores concurrency. The state ends `completed`,
 `rolled_back`, `cancelled`, `failed` or, if the rollback itself fails,
-`rollback_failed` with both errors (concurrency is restored in every case).
+`rollback_failed` with both errors (concurrency is restored in every case, and
+a `rollback_failed` backup is kept for `--rollback --backup <id>`). The runner,
+and `update --foreground`, exit non-zero unless the outcome is `completed`.
 
 The unit files themselves are not reinstalled. A release that changes them says
 so in its changelog.
@@ -1040,7 +1043,10 @@ every pull request head with a review POST that was confirmed or fenced after
 the backup. After restoring the database it cancels every `QUEUED` or `RUNNING`
 job of those heads, manual or automatic, with the code
 `published_before_rollback` (shown on the card as the reason), and lists each one
-in its result. Its runner runs from the tree of the CLI you started it with;
+in its result. A job of those heads that a worker stop cancelled as
+`claim_cancelled` is re-coded the same way, because the 0.1.0 worker replays
+such jobs at its start. Heads of jobs an earlier rollback cancelled count as
+published too, so a second rollback does not run them either. Its runner runs from the tree of the CLI you started it with;
 neither tree is changed by the rollback.
 
 ### First upgrade from 0.1.0

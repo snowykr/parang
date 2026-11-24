@@ -444,7 +444,8 @@ export type UpdateResult =
 
 export async function runUpdateCommand(options: UpdateOptions, deps: UpdateDeps): Promise<UpdateResult> {
   const stateDir = updateDirectories(deps.environment).stateDir;
-  if (options.run !== undefined) return { mode: "run", state: await runScheduled(deps, stateDir, options.run) };
+  if (options.run !== undefined)
+    return { mode: "run", state: requireCompleted(await runScheduled(deps, stateDir, options.run)) };
   if (options.status) return status(deps, stateDir, options.id);
   if (options.cancel) return { mode: "cancel", state: await cancel(deps, stateDir, options.id) };
   const deployment = await readDeployment(deps, options);
@@ -488,6 +489,7 @@ export async function runUpdateCommand(options: UpdateOptions, deps: UpdateDeps)
   };
   await writeState(stateDir, state);
   const launched = await launch(deps, deployment, state, options.foreground === true);
+  if (options.foreground) requireCompleted(launched);
   return { mode: options.foreground ? "foreground" : "scheduled", state: launched };
 }
 
@@ -526,11 +528,17 @@ async function rollback(deps: UpdateDeps, deployment: Deployment, options: Updat
     history: [{ at: at.toISOString(), phase: "scheduled" }],
   };
   await writeState(deployment.stateDir, state);
-  return {
-    mode: "rollback",
-    state: await launch(deps, deployment, state, options.foreground === true),
-    backup,
-  };
+  const launched = await launch(deps, deployment, state, options.foreground === true);
+  if (options.foreground) requireCompleted(launched);
+  return { mode: "rollback", state: launched, backup };
+}
+
+/** The runner, and a --foreground command, fail unless the update or rollback completed. */
+function requireCompleted(state: UpdateState): UpdateState {
+  if (state.outcome === undefined || state.outcome === "completed") return state;
+  throw new UpdateError(
+    `${state.kind === "update" ? "Update" : "Rollback"} ${state.id} ended ${state.outcome}${state.error === undefined ? "" : `: ${state.error}`}. See parang update --status ${state.id}`,
+  );
 }
 
 async function runScheduled(deps: UpdateDeps, stateDir: string, id: string): Promise<UpdateState> {

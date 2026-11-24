@@ -117,10 +117,10 @@ export function classifyStoppedJobs(database: Database, before: readonly Running
     const outcome: StopOutcome =
       state === "QUEUED"
         ? "requeued"
-        : state === "RUNNING"
-          ? "killed_runtime_recovery"
-          : row?.fenced === 1 && state !== "COMPLETED"
-            ? "fenced_post_reconciliation"
+        : row?.fenced === 1 && state !== "COMPLETED"
+          ? "fenced_post_reconciliation"
+          : state === "RUNNING"
+            ? "killed_runtime_recovery"
             : state === "CANCELLED" && completionCode === "claim_cancelled"
               ? "cancelled_needs_retry"
               : "finished";
@@ -165,19 +165,25 @@ export interface PublishedHead {
 
 /**
  * Heads whose review POST was fenced or confirmed after `since`. CONFIRMED is a posted review; a
- * fenced, ambiguous or reconciling POST may be on GitHub too, so it counts as well.
+ * fenced, ambiguous or reconciling POST may be on GitHub too, so it counts as well. Heads an earlier
+ * rollback cancelled jobs of count too: that rollback already forgot their publication.
  */
 export function publishedHeadsSince(database: Database, since: string): PublishedHead[] {
   return database
-    .query<PublishedHead, [string, string]>(
-      `SELECT repository_id AS repositoryId, pull_request_number AS pullRequestNumber, lower(head_sha) AS headSha,
-         MAX(COALESCE(confirmed_at, post_fenced_at)) AS publishedAt, MIN(state) AS state
-       FROM action_reservations
-       WHERE state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED') AND (confirmed_at > ? OR post_fenced_at > ?)
-       GROUP BY repository_id, pull_request_number, lower(head_sha)
+    .query<PublishedHead, [string, string, string]>(
+      `SELECT repositoryId, pullRequestNumber, headSha, MAX(publishedAt) AS publishedAt, MIN(state) AS state FROM (
+         SELECT repository_id AS repositoryId, pull_request_number AS pullRequestNumber, lower(head_sha) AS headSha,
+           COALESCE(confirmed_at, post_fenced_at) AS publishedAt, state
+         FROM action_reservations
+         WHERE state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED') AND (confirmed_at > ? OR post_fenced_at > ?)
+         UNION ALL
+         SELECT repository_id, pull_request_number, lower(head_sha), finished_at, 'CANCELLED_BY_ROLLBACK'
+         FROM review_jobs WHERE completion_code = ?
+       )
+       GROUP BY repositoryId, pullRequestNumber, headSha
        ORDER BY repositoryId, pullRequestNumber, headSha`,
     )
-    .all(since, since);
+    .all(since, since, ROLLBACK_CANCEL_CODE);
 }
 
 /** Completion code of a job that a rollback cancelled because its head was published after the backup. */
@@ -195,6 +201,8 @@ export interface CancelledJob {
 /**
  * Cancels every QUEUED or RUNNING job of the given heads, manual or automatic. The restored database
  * does not know that these heads were reviewed on GitHub, so running them would post a second review.
+ * A job a worker stop cancelled as claim_cancelled is re-coded too: the 0.1.0 worker replays those
+ * at its next start.
  */
 export function cancelJobsOfHeads(database: Database, heads: readonly PublishedHead[]): CancelledJob[] {
   const at = new Date().toISOString();
@@ -206,7 +214,8 @@ export function cancelJobsOfHeads(database: Database, heads: readonly PublishedH
           `SELECT id, repository_id AS repositoryId, pull_request_number AS pullRequestNumber, head_sha AS headSha,
              request_authority AS requestAuthority, state AS previousState
            FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = ?
-             AND state IN ('QUEUED', 'RUNNING') ORDER BY requested_at, id`,
+             AND (state IN ('QUEUED', 'RUNNING') OR (state = 'CANCELLED' AND completion_code = 'claim_cancelled'))
+           ORDER BY requested_at, id`,
         )
         .all(head.repositoryId, head.pullRequestNumber, head.headSha);
       for (const job of jobs) {
