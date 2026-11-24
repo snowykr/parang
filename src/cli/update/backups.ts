@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, copyFile, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { writeFileAtomic } from "./env-file.js";
-import { checkDatabase, vacuumInto, withDatabase } from "./live-db.js";
+import { checkDatabase, schemaVersion, vacuumInto, withDatabase } from "./live-db.js";
 import type { SourceInfo } from "./source-tree.js";
 import { UpdateError } from "./system.js";
 
@@ -28,6 +28,8 @@ export interface BackupMeta {
   readonly target: SourceInfo & { readonly tag: string | null; readonly schemaVersion: number };
   /** Set when the update that took the backup completed. Only such a backup is a rollback target. */
   readonly completedAt?: string;
+  /** Set when a rollback restored this backup; `--rollback` then defaults to an older one. */
+  readonly restoredAt?: string;
 }
 
 export async function sha256File(path: string): Promise<string> {
@@ -66,13 +68,15 @@ export async function createBackup(
   if (check.integrity !== "ok") throw new UpdateError(`The backup failed integrity_check: ${check.integrity}`);
   await syncFile(partial);
   await rename(partial, database);
+  // The schema of the copy itself, not of the preflight: that is what a rollback must start.
+  const backupSchema = withDatabase(database, schemaVersion);
   await copyFile(meta.stagerPath, join(directory, BACKUP_STAGER));
   await copyFile(meta.envFile, join(directory, BACKUP_ENV_FILE));
   const complete: BackupMeta = {
     format: 1,
     ...meta,
     createdAt: new Date().toISOString(),
-    previous: { ...meta.previous, stagerSha256: await sha256File(meta.stagerPath) },
+    previous: { ...meta.previous, schemaVersion: backupSchema, stagerSha256: await sha256File(meta.stagerPath) },
   };
   await writeFileAtomic(join(directory, META), `${JSON.stringify(complete, null, 2)}\n`, 0o600);
   return complete;
@@ -83,16 +87,23 @@ export async function listBackups(backupsDir: string): Promise<BackupMeta[]> {
   return (await listAllBackups(backupsDir)).filter((meta) => meta.completedAt !== undefined);
 }
 
-/** Records that the update that took this backup completed. */
-export async function markBackupCompleted(backupsDir: string, id: string): Promise<void> {
+async function markBackup(backupsDir: string, id: string, field: "completedAt" | "restoredAt"): Promise<void> {
   const meta = await readBackup(backupsDir, id);
-  if (meta.completedAt !== undefined) return;
+  if (meta[field] !== undefined) return;
   await writeFileAtomic(
     join(backupsDir, id, META),
-    `${JSON.stringify({ ...meta, completedAt: new Date().toISOString() }, null, 2)}\n`,
+    `${JSON.stringify({ ...meta, [field]: new Date().toISOString() }, null, 2)}\n`,
     0o600,
   );
 }
+
+/** Records that the update that took this backup completed. */
+export const markBackupCompleted = (backupsDir: string, id: string): Promise<void> =>
+  markBackup(backupsDir, id, "completedAt");
+
+/** Records that a completed rollback restored this backup. */
+export const markBackupRestored = (backupsDir: string, id: string): Promise<void> =>
+  markBackup(backupsDir, id, "restoredAt");
 
 /** Removes the backup of an update that did not complete: what it holds is what runs again. */
 export async function removeBackup(backupsDir: string, id: string): Promise<void> {
@@ -114,11 +125,6 @@ export async function readBackup(backupsDir: string, id: string): Promise<Backup
   const path = join(backupsDir, id, META);
   if (!existsSync(path)) throw new UpdateError(`No complete backup ${id} in ${backupsDir}`);
   return JSON.parse(await readFile(path, "utf8")) as BackupMeta;
-}
-
-/** Removes an interrupted backup (one without meta.json). */
-export async function removeIncompleteBackup(backupsDir: string, id: string): Promise<void> {
-  if (!existsSync(join(backupsDir, id, META))) await rm(join(backupsDir, id), { recursive: true, force: true });
 }
 
 /** Keeps the backups of the newest `keep` completed updates. */

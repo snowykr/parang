@@ -2,21 +2,22 @@
 // Every step is recorded in the state file before it starts, so `recoverUpdate` can finish or undo
 // the work of a runner that was killed.
 import { existsSync } from "node:fs";
-import { chmod, copyFile, rename, rm } from "node:fs/promises";
+import { chmod, copyFile, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { parangRevision } from "../../version.js";
 import {
   BACKUP_DATABASE,
   BACKUP_STAGER,
   type BackupMeta,
   createBackup,
   markBackupCompleted,
+  markBackupRestored,
   pruneBackups,
   readBackup,
   removeBackup,
-  removeIncompleteBackup,
   restoreDatabase,
 } from "./backups.js";
-import { setSourceRoot } from "./env-file.js";
+import { readEnvFile, setSourceRoot } from "./env-file.js";
 import {
   cancelJobsOfHeads,
   classifyStoppedJobs,
@@ -143,13 +144,41 @@ async function proveWorkerGone(run: Run): Promise<void> {
   release();
 }
 
+/**
+ * Whether a process holds an exclusive flock on the database file, read from /proc/locks so that the
+ * probe never takes the lock itself: a worker starting at that moment would fail its own
+ * zero-timeout acquisition.
+ */
 async function workerHoldsLock(run: Run): Promise<boolean> {
-  try {
-    (await run.deps.lock(run.settings.databasePath))();
-    return false;
-  } catch {
-    return true;
-  }
+  const inode = String((await stat(run.settings.databasePath)).ino);
+  return (await readFile("/proc/locks", "utf8")).split("\n").some((line) => {
+    const fields = line.trim().split(/\s+/);
+    return fields[1] === "FLOCK" && fields[3] === "WRITE" && fields[5]?.split(":")[2] === inode;
+  });
+}
+
+/**
+ * The deployment the update was planned for must still be the one running: another update may have
+ * run between the preflight and this runner. Returns why not, or undefined.
+ */
+async function deploymentChanged(run: Run): Promise<string | undefined> {
+  const { current } = run.state;
+  const sourceRoot =
+    (await readEnvFile(run.settings.envFile)).values.get("PARANG_SOURCE_ROOT") ||
+    join(process.env.HOME ?? "", "coding", "parang");
+  const revision = parangRevision(sourceRoot);
+  const schema = withDatabase(run.settings.databasePath, schemaVersion);
+  if (sourceRoot === current.sourceRoot && revision === current.revision && schema === current.schemaVersion)
+    return undefined;
+  return `The deployment changed since this ${run.state.kind} was scheduled: it runs ${sourceRoot} (${revision?.slice(0, 12) ?? "unknown revision"}, schema ${schema}), not ${current.sourceRoot} (${current.revision.slice(0, 12)}, schema ${current.schemaVersion}). Nothing was changed; run parang update again`;
+}
+
+/** Before anything changes: a cancel request or a changed deployment ends the runner at once. */
+async function startChecks(run: Run): Promise<UpdateState | undefined> {
+  if (existsSync(cancelPath(run.deps.stateDir, run.state.id)))
+    return run.finish("cancelled", new CancelRequested().message);
+  const changed = await deploymentChanged(run);
+  return changed === undefined ? undefined : run.finish("failed", changed);
 }
 
 async function stopBoth(run: Run): Promise<void> {
@@ -276,7 +305,10 @@ async function restoreBackup(run: Run, backup: BackupMeta): Promise<void> {
   if (run.state.kind === "rollback") {
     // The database being replaced, for the operator; taken once, before the first restore.
     const copy = join(directory, `pre-rollback-${run.state.id}.sqlite`);
-    if (!existsSync(copy)) await vacuumInto(settings.databasePath, copy);
+    if (!existsSync(copy)) {
+      await vacuumInto(settings.databasePath, `${copy}.partial`);
+      await rename(`${copy}.partial`, copy);
+    }
   }
   await restoreDatabase(join(directory, BACKUP_DATABASE), settings.databasePath);
   await run.step("restore:database");
@@ -320,6 +352,8 @@ async function rollBack(run: Run, reason: string): Promise<UpdateState> {
 export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise<UpdateState> {
   const run = new Run(deps, initial);
   const { settings } = run;
+  const ended = await startChecks(run);
+  if (ended !== undefined) return ended;
   try {
     await run.enter("holding");
     await holdConcurrency(run);
@@ -342,6 +376,7 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
       savedConcurrency: run.state.savedConcurrency ?? null,
       target: run.state.target,
     });
+    await run.step("backup:written");
     await run.save({ backupId: backup.id });
     await run.step("backup");
     await run.enter("switching");
@@ -358,7 +393,7 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
     await startServices(run, run.state.target.schemaVersion);
   } catch (error) {
     if (run.state.backupId === undefined) {
-      await removeIncompleteBackup(settings.backupsDir, run.state.id);
+      await removeBackup(settings.backupsDir, run.state.id);
       return abort(run, error);
     }
     return rollBack(run, message(error));
@@ -373,13 +408,15 @@ async function complete(run: Run): Promise<UpdateState> {
   if (run.state.kind === "update") {
     await markBackupCompleted(run.settings.backupsDir, run.state.backupId!);
     for (const id of await pruneBackups(run.settings.backupsDir)) run.deps.log(`removed old backup ${id}`);
-  }
+  } else await markBackupRestored(run.settings.backupsDir, run.state.backupId!);
   return run.finish("completed");
 }
 
 /** Runs a scheduled `--rollback` to its end. */
 export async function runRollback(deps: RunnerDeps, initial: UpdateState): Promise<UpdateState> {
   const run = new Run(deps, initial);
+  const ended = await startChecks(run);
+  if (ended !== undefined) return ended;
   try {
     await run.enter("holding");
     await holdConcurrency(run);
@@ -414,15 +451,20 @@ export async function recoverUpdate(deps: RunnerDeps, initial: UpdateState): Pro
   const run = new Run(deps, initial);
   const stopped = `The runner stopped during ${run.state.phase}`;
   deps.log(`recovering ${run.state.kind} ${run.state.id}: ${stopped}`);
+  // A cancel request the runner did not get to: the update ends cancelled, as it would have.
+  const cancelled = existsSync(cancelPath(deps.stateDir, run.state.id));
   switch (run.state.phase) {
     case "scheduled":
-      return run.finish("failed", "The runner never started");
+      return cancelled
+        ? run.finish("cancelled", new CancelRequested().message)
+        : run.finish("failed", "The runner never started");
     case "holding":
     case "draining":
     case "stopping":
-      return abort(run, new UpdateError(stopped));
+      return abort(run, cancelled ? new CancelRequested() : new UpdateError(stopped));
     case "backing_up":
-      if (run.state.backupId === undefined) await removeIncompleteBackup(run.settings.backupsDir, run.state.id);
+      // The backup may be complete (meta.json written) without its id saved: it is never a rollback target.
+      await removeBackup(run.settings.backupsDir, run.state.id);
       return abort(run, new UpdateError(stopped));
     case "switching":
     case "starting":

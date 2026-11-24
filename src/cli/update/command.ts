@@ -1,6 +1,6 @@
 // `parang update`: preflight, hand-off to the runner, --status, --cancel and --rollback.
 import { existsSync } from "node:fs";
-import { mkdir, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { acquireNativeFileLock } from "../../runtime/native-child-process.js";
 import { type BackupMeta, listBackups, readBackup } from "./backups.js";
@@ -22,13 +22,13 @@ import {
   cancelPath,
   isTerminal,
   listStates,
-  lockPath,
   newUpdateId,
   readState,
   runnerUnit,
   type UpdateSettings,
   type UpdateState,
   updateDirectories,
+  updateLockPath,
   writeState,
 } from "./state.js";
 import { realExec, runChecked, type ServiceManager, sleep, systemdServices, UpdateError } from "./system.js";
@@ -342,26 +342,48 @@ async function migrateCopy(
   }
 }
 
-async function tryLock(deps: UpdateDeps, path: string): Promise<(() => void) | undefined> {
+/** A scheduled update this young may still be waiting for its runner to take the update lock. */
+const STARTING_MS = 60_000;
+const isStarting = (state: UpdateState): boolean =>
+  state.phase === "scheduled" && Date.now() - Date.parse(state.createdAt) < STARTING_MS;
+
+/** Takes the deployment's update lock and records who holds it; undefined while someone else does. */
+async function tryUpdateLock(deps: UpdateDeps, stateDir: string, holder: string): Promise<(() => void) | undefined> {
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  const path = updateLockPath(stateDir);
+  let release: () => void;
   try {
-    return await deps.lock(path);
+    release = await deps.lock(path);
   } catch {
     return undefined;
   }
+  await writeFile(path, `${holder}\n`);
+  return release;
+}
+
+async function takeUpdateLock(deps: UpdateDeps, stateDir: string, holder: string): Promise<() => void> {
+  const release = await tryUpdateLock(deps, stateDir, holder);
+  if (release !== undefined) return release;
+  const current = (await readFile(updateLockPath(stateDir), "utf8")).trim() || "unknown";
+  throw new UpdateError(`Another update or rollback is running (${current}); follow it with parang update --status`);
 }
 
 function runnerDeps(deps: UpdateDeps, stateDir: string): RunnerDeps {
   return { ...deps, stateDir };
 }
 
-/** Recovers `state` if its runner is gone (its lock is free); returns undefined while the runner runs. */
+/**
+ * Recovers `state` if nothing runs it: no runner or command holds the update lock, and it is not a
+ * runner that is still starting. Returns undefined while it runs.
+ */
 async function recoverIfOrphaned(
   deps: UpdateDeps,
   stateDir: string,
   state: UpdateState,
 ): Promise<UpdateState | undefined> {
   if (isTerminal(state)) return state;
-  const release = await tryLock(deps, lockPath(stateDir, state.id));
+  if (isStarting(state)) return undefined;
+  const release = await tryUpdateLock(deps, stateDir, `recovery of ${state.id} (pid ${process.pid})`);
   if (release === undefined) return undefined;
   try {
     return await recoverUpdate(runnerDeps(deps, stateDir), await readState(stateDir, state.id));
@@ -371,18 +393,18 @@ async function recoverIfOrphaned(
 }
 
 /**
- * An unfinished update must end before another starts: a running one refuses, an orphaned one is
- * recovered first (it may hold concurrency at 0, which must not be saved as the target).
+ * With the update lock held, every unfinished update is orphaned (its runner would hold the lock)
+ * unless it is still starting. An orphan is recovered first: it may hold concurrency at 0, which
+ * must not be saved as the target.
  */
 async function settleUnfinished(deps: UpdateDeps, stateDir: string): Promise<UpdateState[]> {
   const recovered: UpdateState[] = [];
   for (const state of (await listStates(stateDir)).filter((candidate) => !isTerminal(candidate))) {
-    const result = await recoverIfOrphaned(deps, stateDir, state);
-    if (result === undefined)
+    if (isStarting(state))
       throw new UpdateError(
-        `${state.kind === "update" ? "Update" : "Rollback"} ${state.id} is running (${state.phase}); follow it with parang update --status`,
+        `${state.kind === "update" ? "Update" : "Rollback"} ${state.id} is starting; follow it with parang update --status`,
       );
-    recovered.push(result);
+    recovered.push(await recoverUpdate(runnerDeps(deps, stateDir), state));
   }
   return recovered;
 }
@@ -414,12 +436,18 @@ async function launch(
     const current = await readState(deployment.stateDir, state.id);
     if (current.phase !== "scheduled") return current;
     if (Date.now() >= deadline) {
-      const recovered = await recoverIfOrphaned(deps, deployment.stateDir, current);
-      if (recovered !== undefined && isTerminal(recovered))
-        throw new UpdateError(
-          `The runner did not start; see journalctl --user -u ${runnerUnit(state.id)}. Nothing was changed`,
-        );
-      return current;
+      const release = await tryUpdateLock(deps, deployment.stateDir, `recovery of ${state.id} (pid ${process.pid})`);
+      if (release === undefined) return current;
+      try {
+        const latest = await readState(deployment.stateDir, state.id);
+        if (latest.phase !== "scheduled") return latest;
+        await recoverUpdate(runnerDeps(deps, deployment.stateDir), latest);
+      } finally {
+        release();
+      }
+      throw new UpdateError(
+        `The runner did not start; see journalctl --user -u ${runnerUnit(state.id)}. Nothing was changed`,
+      );
     }
     await deps.sleep(250);
   }
@@ -460,9 +488,33 @@ export async function runUpdateCommand(options: UpdateOptions, deps: UpdateDeps)
     };
   }
   if (options.dryRun) return { mode: "dry-run", preflight: await preflight(deps, deployment, options) };
-  const recovered = await settleUnfinished(deps, stateDir);
-  if (recovered.length > 0) return { mode: "recovered", recovered };
-  if (options.rollback) return rollback(deps, deployment, options);
+  // From reading the unfinished updates until this one's state is written, no other command or
+  // runner may start: the preflight, the prompt and the saved concurrency must stay true.
+  const release = await takeUpdateLock(deps, stateDir, `a parang update command (pid ${process.pid})`);
+  let prepared: UpdateResult | { readonly state: UpdateState; readonly backup?: BackupMeta };
+  try {
+    const recovered = await settleUnfinished(deps, stateDir);
+    prepared =
+      recovered.length > 0
+        ? { mode: "recovered", recovered }
+        : options.rollback
+          ? await prepareRollback(deps, deployment, options)
+          : await prepareUpdate(deps, deployment, options);
+  } finally {
+    release();
+  }
+  if ("mode" in prepared) return prepared;
+  const launched = await launch(deps, deployment, prepared.state, options.foreground === true);
+  if (options.foreground) requireCompleted(launched);
+  if (prepared.backup !== undefined) return { mode: "rollback", state: launched, backup: prepared.backup };
+  return { mode: options.foreground ? "foreground" : "scheduled", state: launched };
+}
+
+async function prepareUpdate(
+  deps: UpdateDeps,
+  deployment: Deployment,
+  options: UpdateOptions,
+): Promise<UpdateResult | { readonly state: UpdateState }> {
   const checked = await preflight(deps, deployment, options);
   if (checked.upToDate || checked.target === undefined) return { mode: "up-to-date", preflight: checked };
   for (const line of checked.checks) deps.log(`ok: ${line}`);
@@ -487,23 +539,30 @@ export async function runUpdateCommand(options: UpdateOptions, deps: UpdateDeps)
     updatedAt: at.toISOString(),
     history: [{ at: at.toISOString(), phase: "scheduled" }],
   };
-  await writeState(stateDir, state);
-  const launched = await launch(deps, deployment, state, options.foreground === true);
-  if (options.foreground) requireCompleted(launched);
-  return { mode: options.foreground ? "foreground" : "scheduled", state: launched };
+  await writeState(deployment.stateDir, state);
+  return { state };
 }
 
-async function rollback(deps: UpdateDeps, deployment: Deployment, options: UpdateOptions): Promise<UpdateResult> {
+async function prepareRollback(
+  deps: UpdateDeps,
+  deployment: Deployment,
+  options: UpdateOptions,
+): Promise<{ readonly state: UpdateState; readonly backup: BackupMeta }> {
   await checkUnits(deps.services, deployment);
   if (!options.foreground && !(await deps.services.lingerEnabled()))
     throw new UpdateError(
       "Linger is off for this user, so the rollback runner would stop at logout; run loginctl enable-linger, or use --foreground",
     );
+  const backups = await listBackups(deployment.backupsDir);
+  // A backup a rollback already restored is what runs now: the default is the next older one.
   const backup =
     options.backup === undefined
-      ? (await listBackups(deployment.backupsDir))[0]
+      ? backups.find((candidate) => candidate.restoredAt === undefined)
       : await readBackup(deployment.backupsDir, options.backup);
-  if (backup === undefined) throw new UpdateError(`There is no backup in ${deployment.backupsDir} to roll back to`);
+  if (backup === undefined)
+    throw new UpdateError(
+      `There is no backup in ${deployment.backupsDir} to roll back to${backups[0] === undefined ? "" : `: backup ${backups[0].id} (${backups[0].previous.version}) was already restored by a rollback; pass --backup ${backups[0].id} to restore it again`}`,
+    );
   if (!existsSync(join(backup.previous.sourceRoot, "package.json")))
     throw new UpdateError(`The source tree of backup ${backup.id}, ${backup.previous.sourceRoot}, no longer exists`);
   const current = await currentSource(deployment);
@@ -528,9 +587,7 @@ async function rollback(deps: UpdateDeps, deployment: Deployment, options: Updat
     history: [{ at: at.toISOString(), phase: "scheduled" }],
   };
   await writeState(deployment.stateDir, state);
-  const launched = await launch(deps, deployment, state, options.foreground === true);
-  if (options.foreground) requireCompleted(launched);
-  return { mode: "rollback", state: launched, backup };
+  return { state, backup };
 }
 
 /** The runner, and a --foreground command, fail unless the update or rollback completed. */
@@ -544,12 +601,7 @@ function requireCompleted(state: UpdateState): UpdateState {
 async function runScheduled(deps: UpdateDeps, stateDir: string, id: string): Promise<UpdateState> {
   const state = await readState(stateDir, id);
   if (isTerminal(state)) return state;
-  let release: () => void;
-  try {
-    release = await deps.lock(lockPath(stateDir, id));
-  } catch {
-    throw new UpdateError(`The runner of ${id} is already running`);
-  }
+  const release = await takeUpdateLock(deps, stateDir, `${state.kind} ${id} (runner pid ${process.pid})`);
   try {
     const current = await readState(stateDir, id);
     const runner = runnerDeps(deps, stateDir);
@@ -590,6 +642,9 @@ async function cancel(deps: UpdateDeps, stateDir: string, id?: string): Promise<
   for (;;) {
     const current = await readState(stateDir, state.id);
     if (isTerminal(current) || !CANCELLABLE.has(current.phase)) return current;
+    // A runner killed before it saw the request: its recovery ends the update cancelled.
+    const recovered = await recoverIfOrphaned(deps, stateDir, current);
+    if (recovered !== undefined) return recovered;
     await deps.sleep(250);
   }
 }

@@ -101,7 +101,11 @@ export function newUpdateId(at = new Date()): string {
 }
 
 export const statePath = (stateDir: string, id: string): string => join(stateDir, `${id}.json`);
-export const lockPath = (stateDir: string, id: string): string => join(stateDir, `${id}.lock`);
+/**
+ * One lock for every update and rollback of the deployment: a command holds it from reading the
+ * unfinished updates until it has written its own, and a runner (or a recovery) for its lifetime.
+ */
+export const updateLockPath = (stateDir: string): string => join(stateDir, "update.lock");
 /** A cancel request: the runner honours it until the services are stopped. */
 export const cancelPath = (stateDir: string, id: string): string => join(stateDir, `${id}.cancel`);
 export const runnerUnit = (id: string): string => `parang-update-${id}.service`;

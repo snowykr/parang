@@ -1013,16 +1013,27 @@ and `update --foreground`, exit non-zero unless the outcome is `completed`.
 The unit files themselves are not reinstalled. A release that changes them says
 so in its changelog.
 
-### Cancel, and a runner that dies
+### One at a time, cancel, and a runner that dies
+
+One lock, `~/.local/state/parang/update/update.lock`, serialises every update
+and rollback of the deployment. A command holds it from reading the unfinished
+updates through its preflight and confirmation until it has recorded its own;
+the runner holds it for its whole life. A second command or runner is refused
+at once with `Another update or rollback is running (<holder>)`. When the
+runner starts it also checks that `PARANG_SOURCE_ROOT`, that tree's commit and
+the database schema are still what the preflight saw; if not, it ends `failed`
+before changing anything, and you run `parang update` again. The backup records
+the schema of the copy it took.
 
 `--cancel` works until the services stop: the runner restores concurrency and
-ends `cancelled` with nothing changed. After the stop it is refused; the update
-ends on the new version or rolls back.
+ends `cancelled` with nothing changed. A cancel before the runner has started
+ends the update `cancelled` too. After the stop it is refused; the update ends
+on the new version or rolls back.
 
-The runner holds a lock on `~/.local/state/parang/update/<id>.lock` for its
-lifetime. If it dies (killed, host reboot), the next `parang update --status`
-or `parang update` takes that lock and finishes its work by the step it had
-reached: before the stop it restores concurrency and makes sure both units run;
+If the runner dies (killed, host reboot), its lock is released, and the next
+`parang update --status`, `--cancel` or `parang update` takes it and finishes
+the work by the step the runner had reached (a cancel that was requested ends
+`cancelled`): before the stop it restores concurrency and makes sure both units run;
 after the switch it rolls back to the backup; once both units were healthy on
 the new version it only restores concurrency. A plain `parang update` that did
 such a recovery stops after reporting it; run it again to update.
@@ -1030,7 +1041,10 @@ such a recovery stops after reporting it; run it again to update.
 ### Rollback
 
 `parang update --rollback` returns to the version and the database of the newest
-backup (or `--backup <id>`); the backup's source tree must still exist. Like an
+backup that no rollback has restored yet (or `--backup <id>`, which may name any
+backup); the backup's source tree must still exist. So a second `--rollback`
+goes one update further back, and with no older backup it is refused and names
+the backup already restored. Like an
 update it holds concurrency at 0, drains (or `--now`), stops both units and
 proves the worker is gone. Then it keeps the current database as
 `backups/<backup>/pre-rollback-<id>.sqlite`, restores the backup's database,

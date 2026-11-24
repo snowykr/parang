@@ -7,7 +7,7 @@ import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
 import { runUpdateCommand, type UpdateDeps, type UpdateResult } from "../src/cli/update/command.js";
 import { concurrencyTarget, schemaVersion, setConcurrencyTarget, withDatabase } from "../src/cli/update/live-db.js";
-import { lockPath, readState, readUpdateHold, type UpdateState } from "../src/cli/update/state.js";
+import { listStates, readState, readUpdateHold, type UpdateState, updateLockPath } from "../src/cli/update/state.js";
 import { systemdServices } from "../src/cli/update/system.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -72,9 +72,9 @@ async function update(d: Deployment, options: Parameters<typeof runUpdateCommand
   return runner();
 }
 
-/** Kills the runner of `id`: its process and so its flock are gone. */
-function kill(d: Deployment, id: string): void {
-  d.locks.get(lockPath(d.stateDir, id))!();
+/** Kills the runner (or recovery) holding the update lock: its process and so its flock are gone. */
+function kill(d: Deployment, _id?: string): void {
+  d.locks.get(updateLockPath(d.stateDir))!();
 }
 
 const UPDATE_STEPS: readonly [string, "old" | "new"][] = [
@@ -83,6 +83,8 @@ const UPDATE_STEPS: readonly [string, "old" | "new"][] = [
   ["drained", "old"],
   ["stop:worker", "old"],
   ["stop:control", "old"],
+  // The backup is complete (meta.json) but its id is not saved yet.
+  ["backup:written", "old"],
   ["backup", "old"],
   ["switch:env", "old"],
   ["switch:stager", "old"],
@@ -115,6 +117,8 @@ for (const [step, settled] of UPDATE_STEPS)
               : "failed",
         );
         expectSettled(d, settled);
+        // Only a completed update keeps its backup; any other leaves none behind.
+        expect(existsSync(join(d.backupsDir, id))).toBe(settled === "new");
       } finally {
         d.cleanup();
       }
@@ -576,7 +580,10 @@ test(
       expect(existsSync(join(d.backupsDir, updated.backupId!, `pre-rollback-${rolledBack.id}.sqlite`))).toBe(true);
       // A second rollback to the same backup: the database it replaces no longer has the publication,
       // but it has the jobs the first rollback cancelled, so their head is still never run again.
-      const again = await update(d, { rollback: true });
+      await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
+        `There is no backup in ${d.backupsDir} to roll back to: backup ${updated.backupId} (0.1.0) was already restored by a rollback; pass --backup ${updated.backupId} to restore it again`,
+      );
+      const again = await update(d, { rollback: true, backup: updated.backupId! });
       expect(again.outcome).toBe("completed");
       expect(again.publishedHeads?.map((published) => [published.headSha, published.state])).toEqual([
         [head, "CANCELLED_BY_ROLLBACK"],
@@ -623,7 +630,9 @@ test(
       const { result } = await schedule(d, {}, d.deps({ checkpoint }));
       await killed;
       // The runner still holds its lock: it is alive.
-      await expect(runUpdateCommand({ yes: true }, d.deps())).rejects.toThrow(/is running \(backing_up\)/);
+      await expect(runUpdateCommand({ yes: true }, d.deps())).rejects.toThrow(
+        `Another update or rollback is running (update ${stateOf(result).id} (runner pid ${process.pid}))`,
+      );
       await expect(runUpdateCommand({ cancel: true }, d.deps())).rejects.toThrow(/past the drain/);
       const status = await runUpdateCommand({ status: true }, d.deps());
       expect(status).toMatchObject({ mode: "status", running: true });
@@ -644,6 +653,137 @@ test(
     try {
       await update(d);
       expect(statSync(d.stagerPath).mode & 0o777).toBe(0o755);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a second update command is refused while the first waits at its prompt; the first then completes",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      let atPrompt!: () => void;
+      const prompted = new Promise<void>((resolve) => {
+        atPrompt = resolve;
+      });
+      let answer!: (yes: boolean) => void;
+      const answered = new Promise<boolean>((resolve) => {
+        answer = resolve;
+      });
+      const deps = d.deps({
+        confirm: async () => {
+          atPrompt();
+          return answered;
+        },
+      });
+      let runner: Promise<UpdateState> | undefined;
+      d.services.onDetached = (_unit, argv) => {
+        const id = argv.at(-1)!;
+        runner = runUpdateCommand({ run: id }, deps).then(
+          () => readState(d.stateDir, id),
+          () => readState(d.stateDir, id),
+        );
+      };
+      const first = runUpdateCommand({}, deps);
+      await prompted;
+      // Another terminal: refused at once, before its preflight, without touching anything.
+      await expect(runUpdateCommand({ yes: true }, d.deps())).rejects.toThrow(
+        `Another update or rollback is running (a parang update command (pid ${process.pid}))`,
+      );
+      await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(/Another update/);
+      expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(4);
+      answer(true);
+      expect((await first).mode).toBe("scheduled");
+      expect((await runner!).outcome).toBe("completed");
+      expectSettled(d, "new");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a runner whose deployment changed since its preflight ends failed before touching anything",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      d.services.onDetached = (_unit, argv) => {
+        // Between the preflight and this runner, something else migrated the database.
+        withDatabase(d.databasePath, (database) =>
+          database.query("INSERT INTO schema_migrations (version, applied_at) VALUES (83, 'x')").run(),
+        );
+        void runUpdateCommand({ run: argv.at(-1)! }, d.deps()).catch(() => {});
+      };
+      const result = await runUpdateCommand({ yes: true }, d.deps());
+      let state = stateOf(result);
+      for (let attempt = 0; state.outcome === undefined && attempt < 200; attempt += 1) {
+        await Bun.sleep(5);
+        state = await readState(d.stateDir, state.id);
+      }
+      expect(state.outcome).toBe("failed");
+      expect(state.error).toContain("The deployment changed since this update was scheduled");
+      expect(state.error).toContain("schema 83), not");
+      expect(state.savedConcurrency).toBeUndefined();
+      expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(4);
+      expect(d.services.events).toEqual([]);
+      expect(d.services.sourceRoot()).toBe(d.oldRoot);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "--cancel finishes the cancel itself when the runner is killed while it waits",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      insertJob(d.databasePath, {
+        id: "running-1",
+        head: "a".repeat(40),
+        state: "RUNNING",
+        leaseExpiresAt: new Date(Date.now() + 600_000).toISOString(),
+      });
+      // The runner dies in the drain before it sees the cancel request.
+      const { checkpoint, killed } = killAt("hold:zero");
+      const { result } = await schedule(d, {}, d.deps({ checkpoint }));
+      await killed;
+      const cancelling = runUpdateCommand({ cancel: true }, d.deps());
+      await Bun.sleep(20);
+      kill(d, stateOf(result).id);
+      const cancelled = stateOf(await cancelling);
+      expect(cancelled.outcome).toBe("cancelled");
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a cancel before the runner started ends the update cancelled",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      // systemd-run succeeded but the runner never takes the lock.
+      d.services.onDetached = () => {};
+      const deps = d.deps({ handOffTimeoutMs: 200 });
+      const scheduling = runUpdateCommand({ yes: true }, deps);
+      let id: string | undefined;
+      for (let attempt = 0; id === undefined && attempt < 200; attempt += 1) {
+        await Bun.sleep(5);
+        id = (await listStates(d.stateDir))[0]?.id;
+      }
+      const cancelling = runUpdateCommand({ cancel: true }, deps);
+      await expect(scheduling).rejects.toThrow("The runner did not start");
+      expect(stateOf(await cancelling).outcome).toBe("cancelled");
+      expectSettled(d, "old");
     } finally {
       d.cleanup();
     }
