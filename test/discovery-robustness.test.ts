@@ -312,3 +312,35 @@ test(
   },
   T,
 );
+
+type Card = { repositoryId?: string; pullRequestNumber?: number; kind?: string; tag?: string };
+const requestCard = async (w: Awaited<ReturnType<typeof makeWorld>>): Promise<Card | undefined> =>
+  ((await w.http("/dashboard/api/status")) as { cards: Card[] }).cards.find((card) => card.pullRequestNumber === 7);
+
+test(
+  "switching automatic reviews off or removing the repository drops its waiting request card; switching on brings it back",
+  async () => {
+    const w = await makeWorld(["widget"]);
+    try {
+      w.live.get("widget")!.checks = [...RUNNING];
+      await w.controlPass();
+      expect(await requestCard(w)).toMatchObject({ repositoryId: "repo-0", kind: "QUEUED", tag: "CI RUNNING" });
+
+      expect((await w.cli(["repo", "update", "repo-0", "--enabled", "false"])).exit).toBe(0);
+      await w.controlPass();
+      expect(await requestCard(w)).toBeUndefined();
+
+      expect((await w.cli(["repo", "update", "repo-0", "--enabled", "true"])).exit).toBe(0);
+      await w.controlPass();
+      expect(await requestCard(w)).toMatchObject({ repositoryId: "repo-0", kind: "QUEUED", tag: "CI RUNNING" });
+
+      expect((await w.cli(["repo", "remove", "repo-0"])).exit).toBe(0);
+      await w.controlPass();
+      expect(await requestCard(w)).toBeUndefined();
+      expect(w.jobs()).toEqual([]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

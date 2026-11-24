@@ -3360,7 +3360,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       (SELECT snapshots.status FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_status,
       (SELECT snapshots.running FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_running
       FROM review_requests AS requests JOIN repositories ON repositories.id = requests.repository_id
-      WHERE requests.cleared_at IS NULL ORDER BY requests.observed_at DESC, requests.repository_id, requests.pull_request_number
+      WHERE requests.cleared_at IS NULL
+      -- Discovery skips a repository switched off or removed, so its request rows are no longer
+      -- kept current: they show again when it is switched on. A head with live work keeps its row.
+      AND ((repositories.enabled = 1 AND repositories.listed = 1) OR EXISTS (
+        SELECT 1 FROM review_jobs AS live WHERE live.repository_id = requests.repository_id
+          AND live.pull_request_number = requests.pull_request_number AND lower(live.head_sha) = lower(requests.head_sha)
+          AND live.state IN ('QUEUED','RUNNING')
+      ))
+      ORDER BY requests.observed_at DESC, requests.repository_id, requests.pull_request_number
       LIMIT ${DASHBOARD_JOB_LIMIT}`)
       .all();
     const terminalPullRequestKeys = new Set(
