@@ -849,6 +849,8 @@ function localErrorMessage(error: unknown, path: readonly string[]): string {
     return "Local configuration is invalid; check the configuration file and settings";
   }
   if (error instanceof GjcPresetError || error instanceof UpdateError) return error.message;
+  // `update` reports the real cause of any failure: it names files, units and commands, never secrets.
+  if (path[0] === "update" && error instanceof Error) return error.message;
   if (error instanceof Error) {
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
     if (known !== undefined) return known;

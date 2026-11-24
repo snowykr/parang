@@ -6,8 +6,10 @@ const assignment = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 
 function unquote(raw: string): string {
   const value = raw.trim();
-  if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.at(-1) === value[0])
-    return value.slice(1, -1);
+  if (value.length >= 2 && value[0] === "'" && value.at(-1) === "'") return value.slice(1, -1);
+  // Inside double quotes a backslash escapes ", \, $ and ` (what `quoted` writes).
+  if (value.length >= 2 && value[0] === '"' && value.at(-1) === '"')
+    return value.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
   return value;
 }
 

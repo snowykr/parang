@@ -2,10 +2,23 @@
 // bootstrap from a version without `update` with the real migration and `config validate`.
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runCli } from "../src/cli/commands.js";
 import { runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
+import { parseEnvFile, setSourceRoot } from "../src/cli/update/env-file.js";
 import { concurrencyTarget, schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
 import { realExec } from "../src/cli/update/system.js";
 import { SCHEMA_VERSION } from "../src/storage/schema.js";
@@ -36,7 +49,8 @@ function expectUntouched(d: Deployment): void {
   expect(withDatabase(d.databasePath, schemaVersion)).toBe(OLD_SCHEMA);
   expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(4);
   expect(d.services.events).toEqual([]);
-  expect(existsSync(d.stateDir)).toBe(false);
+  // No update was recorded (a refused update may leave only the empty lock file).
+  expect((existsSync(d.stateDir) ? readdirSync(d.stateDir) : []).filter((name) => name !== "update.lock")).toEqual([]);
   expect(existsSync(d.backupsDir) ? readdirSync(d.backupsDir) : []).toEqual([]);
 }
 
@@ -239,3 +253,54 @@ test(
   },
   T,
 );
+
+test(
+  "update reports the real cause of any error: a database file that is not SQLite, a release tag that is not vX.Y.Z",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const notDatabase = join(d.root, "not-a-db.sqlite");
+      writeFileSync(notDatabase, "not sqlite\n".repeat(200));
+      writeFileSync(
+        d.envFile,
+        readFileSync(d.envFile, "utf8").replace(/^PARANG_DATABASE_PATH=.*$/m, `PARANG_DATABASE_PATH=${notDatabase}`),
+      );
+      const broken = await cli(["update", "--dry-run"], d.deps());
+      expect(broken.exit).toBe(1);
+      expect(broken.stderr).toBe("FAILED: file is not a database\n");
+    } finally {
+      d.cleanup();
+    }
+    const e = await makeDeployment();
+    try {
+      e.execOverride = async (argv) =>
+        argv[0] === "gh" && argv[1] === "api"
+          ? { exitCode: 0, stdout: JSON.stringify({ tag_name: "nightly-2026" }), stderr: "" }
+          : undefined;
+      for (const mode of ["--check", "--dry-run"])
+        expect((await cli(["update", mode], e.deps())).stderr).toBe(
+          "FAILED: The release tag nightly-2026 of acme/parang is not a vX.Y.Z release tag\n",
+        );
+    } finally {
+      e.cleanup();
+    }
+  },
+  T,
+);
+
+test("the PARANG_SOURCE_ROOT line the switch writes reads back as written; the files keep mode 0600", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-env-"));
+  try {
+    const env = join(directory, "parang.env");
+    writeFileSync(env, "# c\nPARANG_SOURCE_ROOT=/old\nPARANG_GITHUB_USER_TOKEN=secret\n", { mode: 0o600 });
+    for (const root of ["/new root/$x", '/a "quoted" \\ `tree`', "/plain/v0.2.0"]) {
+      await setSourceRoot(env, root);
+      expect(parseEnvFile(readFileSync(env, "utf8")).get("PARANG_SOURCE_ROOT")).toBe(root);
+      expect(parseEnvFile(readFileSync(env, "utf8")).get("PARANG_GITHUB_USER_TOKEN")).toBe("secret");
+    }
+    expect(statSync(env).mode & 0o777).toBe(0o600);
+    expect(statSync(`${env}.bak`).mode & 0o777).toBe(0o600);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

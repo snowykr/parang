@@ -134,6 +134,8 @@ export async function lookupRelease(exec: Exec, slug: string, tag?: string): Pro
   const output = await runChecked(exec, ["gh", "api", path], `gh api ${path}`);
   const release = JSON.parse(output) as { tag_name?: unknown; html_url?: unknown; published_at?: unknown };
   if (typeof release.tag_name !== "string") throw new UpdateError(`gh api ${path} returned no tag_name`);
+  if (!/^v\d+\.\d+\.\d+$/.test(release.tag_name))
+    throw new UpdateError(`The release tag ${release.tag_name} of ${slug} is not a vX.Y.Z release tag`);
   return {
     tag: release.tag_name,
     version: release.tag_name.replace(/^v/, ""),
