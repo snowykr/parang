@@ -819,9 +819,14 @@ and the CLI fails; nothing is queued and a stop stays in place. An unknown job
 is 404 / `NOT_FOUND`. A retried run that fails again stays failed with the Retry
 button; nothing runs it again until the operator retries it or the reviewer is
 requested anew. Apart from this explicit operator action, failed model
-executions are not retried automatically, with one bound exception: a review
-that exceeds its deadline is deferred and run again until its evidence has had
-three attempts, and then fails visibly.
+executions are not retried automatically, with bounded exceptions: a review
+that exceeds its deadline, or whose publication check fails before a publication
+intent exists (for example a configured login pin that no longer matches the
+token's account, `publication_prepost_transient`), is deferred and run again
+until its evidence has had three such runs, and then fails visibly with that
+code and the Retry button. A GitHub rate limit or an unavailable GitHub identity
+waits out its gate instead, and a publication deferred after its intent exists
+has its own budget of three (`publication_retry_exhausted`).
 
 ## Upgrading a schema-82 deployment
 

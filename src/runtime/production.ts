@@ -256,7 +256,7 @@ export function resolveReviewRequestAuthority(
           Date.parse(request.requestedAt) > Date.parse(latest.requestedAt) ? request : latest,
         ).requestedAt;
   const currentHeadReviews = effectiveReviews.filter(
-    (review) => review.login.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
+    (review) => review.login?.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
   );
   if (currentHeadReviews.length === 0)
     return {
@@ -496,7 +496,7 @@ async function createProductionRoleRuntime(
       const latestReview = newestReviewOccurrence(
         reviews.filter(
           (review) =>
-            review.login.toLowerCase() === viewerLogin &&
+            review.login?.toLowerCase() === viewerLogin &&
             ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state.toUpperCase()),
         ),
       );
@@ -643,7 +643,7 @@ async function createProductionRoleRuntime(
         const latestReview = newestReviewOccurrence(
           reviews.filter(
             (review) =>
-              review.login.toLowerCase() === viewerLogin &&
+              review.login?.toLowerCase() === viewerLogin &&
               (["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
                 (commentReviewAllowed && isCommentReviewCompletion(review))),
           ),
@@ -1643,7 +1643,7 @@ async function createProductionRoleRuntime(
               newestReviewOccurrence(
                 (await gateway.getPullRequestReviews!(reviewRef)).filter(
                   (review) =>
-                    review.login.toLowerCase() === login &&
+                    review.login?.toLowerCase() === login &&
                     ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state),
                 ),
               )?.state === "CHANGES_REQUESTED";

@@ -15,6 +15,7 @@ import { runCli } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
+import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
@@ -104,7 +105,21 @@ interface Live {
   postedBody?: string;
   remoteReviews: unknown[];
   reviews: PullRequestReview[];
+  /** The account the token authenticates as now. */
+  account: { login: string; id: string };
+  /** The pull request also carries a review by a deleted account (`user: null`). */
+  deletedAccountReview: boolean;
 }
+
+/** A review GitHub lists with `user: null`: its author's account was deleted. */
+const DELETED_ACCOUNT_REVIEW = {
+  id: 9,
+  body: "An old review.",
+  user: null,
+  state: "COMMENTED",
+  commit_id: HEAD_A,
+  submitted_at: "2026-09-01T00:00:00.000Z",
+};
 
 interface JobView {
   id: string;
@@ -162,7 +177,14 @@ const offersRetry = (card: CardView | undefined): boolean =>
   card !== undefined && typeof card.jobId === "string" && card.retryable === true;
 
 async function makeWorld(
-  options: { requested?: boolean; timeoutMs?: number; requirePassedCi?: boolean; requiredCiChecks?: string[] } = {},
+  options: {
+    requested?: boolean;
+    timeoutMs?: number;
+    requirePassedCi?: boolean;
+    requiredCiChecks?: string[];
+    /** PARANG_GITHUB_USER_LOGIN, the configured login pin. */
+    loginPin?: string;
+  } = {},
 ): Promise<World> {
   const configured = {
     ...repository,
@@ -183,6 +205,8 @@ async function makeWorld(
     failPost: false,
     remoteReviews: [],
     reviews: [],
+    account: { login: "reviewer", id: "101" },
+    deletedAccountReview: false,
   };
   const counts = { launches: 0, pullRequestReads: 0 };
   const posts: string[] = [];
@@ -202,7 +226,7 @@ async function makeWorld(
   });
   const gateway = {
     verifyUser: async (expectedLogin?: string) => {
-      if (expectedLogin !== undefined && expectedLogin.toLowerCase() !== "reviewer")
+      if (expectedLogin !== undefined && expectedLogin.toLowerCase() !== live.account.login)
         throw new Error("Authenticated GitHub login does not match configured login");
       const onReserved = live.onReserved;
       if (
@@ -212,7 +236,7 @@ async function makeWorld(
         live.onReserved = undefined;
         await onReserved();
       }
-      return { login: "reviewer", id: "101" };
+      return { ...live.account };
     },
     getPullRequest: async () => {
       counts.pullRequestReads += 1;
@@ -233,10 +257,26 @@ async function makeWorld(
         : [],
     getPullRequestReviewRequests: async () =>
       live.requested ? [{ login: "reviewer", requestedAt: live.requestedAt }] : [],
-    getPullRequestReviews: async () => [...live.reviews],
+    getPullRequestReviews: async (pr: { owner: string; repo: string; number: number }) => [
+      ...live.reviews,
+      // Through the real parser, as GitHub returns it.
+      ...(live.deletedAccountReview
+        ? await getPullRequestReviews(
+            async () => ({ exitCode: 0, stdout: JSON.stringify([[DELETED_ACCOUNT_REVIEW]]), stderr: "" }),
+            pr,
+          )
+        : []),
+    ],
     getPullRequestCommitShas: async () => [live.headSha],
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
-      if (!args.includes("POST")) return { exitCode: 0, stdout: JSON.stringify([live.remoteReviews]), stderr: "" };
+      if (!args.includes("POST"))
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            [...live.remoteReviews, ...(live.deletedAccountReview ? [DELETED_ACCOUNT_REVIEW] : [])],
+          ]),
+          stderr: "",
+        };
       const payload = JSON.parse(String(stdin)) as { event: string; commit_id: string; body: string };
       posts.push(payload.event);
       live.postedBody = payload.body;
@@ -301,12 +341,13 @@ async function makeWorld(
     close: () => database.close(),
   } as World;
 
+  const pin = options.loginPin === undefined ? {} : { PARANG_GITHUB_USER_LOGIN: options.loginPin };
   w.rebuild = async () => {
     const config = { providers: { github: {} }, repositories: [configured] };
     w.control = await createProductionControlRuntime({
       config,
       repositories,
-      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token", ...pin },
       seams: { gateway },
     });
     w.worker = await createProductionReviewWorkerRuntime({
@@ -314,6 +355,7 @@ async function makeWorld(
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
+        ...pin,
         PARANG_WORKSPACE_ROOT: workspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
@@ -3084,6 +3126,76 @@ test(
       expect(observation?.endedPullRequest).toMatchObject({ status: "MERGED", reviewState: "CHANGES_REQUESTED" });
       w.repositories.recordCompletedReviewSnapshot(observation!.endedPullRequest!);
       expect(await w.card()).toMatchObject({ kind: "COMPLETED", tag: "MERGED WITHOUT FIX" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a publication preflight that keeps failing before the intent ends FAILED after three runs, and Retry runs it at once",
+  async () => {
+    const w = await makeWorld({ loginPin: "reviewer" });
+    try {
+      w.live.checks = [...PASSED];
+      w.observeRequest();
+      const admitted = processCiObservation(w.repositories, (await w.control.refreshCi(w.configured, 7, HEAD_A))!);
+      const jobId = admitted.job!.id;
+      // The account is renamed on GitHub while the review runs: the configured login pin no longer matches.
+      w.session.hook = () => {
+        w.live.account = { ...w.live.account, login: "renamed-reviewer" };
+      };
+      const states: string[] = [];
+      for (let run = 0; run < 6 && w.job(jobId)?.state !== "FAILED"; run += 1) {
+        elapseDeferral(w);
+        expect(await w.work()).toEqual({ ran: true });
+        states.push(`${w.job(jobId)?.state}:${w.job(jobId)?.completion_code}`);
+      }
+      expect(states).toEqual([
+        "QUEUED:publication_prepost_transient",
+        "QUEUED:publication_prepost_transient",
+        "FAILED:publication_prepost_transient",
+      ]);
+      expect(w.counts.launches).toBe(3);
+      expect(w.posts).toEqual([]);
+      elapseDeferral(w);
+      expect(await w.work()).toEqual({ ran: false });
+      const card = await w.card();
+      expect(card).toMatchObject({ jobId, retryable: true });
+      expect(offersRetry(card)).toBeTrue();
+
+      // The operator sets the account's login back and retries.
+      w.live.account = { ...w.live.account, login: "reviewer" };
+      expect(await w.cli(["review", "retry", jobId])).toEqual({
+        exit: 0,
+        out: { ok: true, data: { outcome: "requeued" } },
+        err: undefined,
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.counts.launches).toBe(4);
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a manual review of an unrequested pull request carrying a deleted account's review publishes once",
+  async () => {
+    const { w, jobId } = await manualSubmitted();
+    try {
+      w.live.deletedAccountReview = true;
+      for (let run = 0; run < 4 && w.job(jobId)?.state === "QUEUED"; run += 1) {
+        elapseDeferral(w);
+        expect(await w.work()).toEqual({ ran: true });
+      }
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      expect(w.counts.launches).toBe(1);
+      expect(w.posts).toEqual(["COMMENT"]);
     } finally {
       w.close();
     }

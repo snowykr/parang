@@ -5571,32 +5571,18 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   /**
    * Defers only the current claimed execution; CI admission remains durable.
-   * A review that exceeds its deadline is bounded: once its evidence epoch has
-   * had REVIEW_DEADLINE_MAX_ATTEMPTS runs that exceeded the deadline it fails,
-   * visibly, instead. Other runs of the epoch, such as other deferrals or one a
-   * worker shutdown interrupted, are not deadline attempts.
+   * A deferral is bounded: once its evidence epoch has had
+   * REVIEW_DEADLINE_MAX_ATTEMPTS runs deferred with the same code it fails,
+   * visibly, instead (a review that exceeds its deadline, a publication
+   * preflight that keeps failing before the intent exists). Other runs of the
+   * epoch, such as other deferrals or one a worker shutdown interrupted, are
+   * not counted. A rate limit and an unavailable GitHub identity wait out
+   * their gate instead, and a deferred publication intent carries its own
+   * retry budget.
    */
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
     return this.database.transaction(() => {
-      if (completion.code === "review_session_stale" && this.hasLiveReviewClaim(jobId, claimToken)) {
-        const attempts =
-          this.database.sqlite
-            .query<{ count: number }, [string, string]>(
-              `SELECT COUNT(*) AS count FROM review_runs AS runs
-               JOIN review_runs AS current ON current.id = ? AND current.job_id = runs.job_id
-               WHERE runs.job_id = ? AND runs.evidence_epoch IS current.evidence_epoch
-                 AND (runs.outcome_code = 'review_session_stale' OR runs.id = current.id)`,
-            )
-            .get(claimToken, jobId)?.count ?? 0;
-        if (attempts >= REVIEW_DEADLINE_MAX_ATTEMPTS) {
-          const { retryNotBefore: _deferral, ...terminal } = completion;
-          this.failReviewJob(jobId, claimToken, completion.code, completion.detail, { ...terminal, retry: "none" });
-          return false;
-        }
-      }
-      const timestamp = now();
-      const detail = canonicalizeJson(boundedOutcomeDetail(completion.detail));
       const intent = this.database.sqlite
         .query<
           { retry_count: number; retry_limit: number; retry_not_before: string | null },
@@ -5608,6 +5594,29 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND actions.state = 'DEFERRED' AND intents.state = 'DEFERRED'
         ORDER BY intents.updated_at DESC LIMIT 1`)
         .get(jobId);
+      const bounded =
+        completion.code === "review_session_stale" ||
+        (intent === null &&
+          completion.code !== "github_rate_limited" &&
+          completion.code !== "github_identity_unavailable");
+      if (bounded && this.hasLiveReviewClaim(jobId, claimToken)) {
+        const attempts =
+          this.database.sqlite
+            .query<{ count: number }, [string, string, string]>(
+              `SELECT COUNT(*) AS count FROM review_runs AS runs
+               JOIN review_runs AS current ON current.id = ? AND current.job_id = runs.job_id
+               WHERE runs.job_id = ? AND runs.evidence_epoch IS current.evidence_epoch
+                 AND (runs.outcome_code = ? OR runs.id = current.id)`,
+            )
+            .get(claimToken, jobId, completion.code)?.count ?? 0;
+        if (attempts >= REVIEW_DEADLINE_MAX_ATTEMPTS) {
+          const { retryNotBefore: _deferral, ...terminal } = completion;
+          this.failReviewJob(jobId, claimToken, completion.code, completion.detail, { ...terminal, retry: "none" });
+          return false;
+        }
+      }
+      const timestamp = now();
+      const detail = canonicalizeJson(boundedOutcomeDetail(completion.detail));
       const exhausted = intent !== null && intent.retry_count >= intent.retry_limit;
       if (exhausted) {
         const updated = this.database.sqlite
