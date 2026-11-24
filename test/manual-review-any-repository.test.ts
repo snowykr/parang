@@ -256,8 +256,8 @@ async function makeWorld() {
   });
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
   const ingress = createReviewIngress(repositories, control, gjcReviewPolicyDigest());
-  const controls = createDashboardControls(repositories, control, api, ingress);
-  const chatOptions = chatDispatchOptions(repositories, control, api, ingress);
+  const controls = createDashboardControls(repositories, api, ingress);
+  const chatOptions = chatDispatchOptions(repositories, api, ingress);
   let chatEvents = 0;
   /** One verified chat command from the allowlisted actor, answered as the chat reply would be. */
   const chat = async (command: Parameters<typeof dispatchVerifiedChatEvent>[0]["command"]) => {

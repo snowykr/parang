@@ -62,17 +62,14 @@ export async function runOneReview(
         })
       )
         return true;
-      const code =
-        message.toLowerCase().includes("dashboard") || message.toLowerCase().includes("operator")
-          ? "operator_stopped"
-          : "claim_cancelled";
+      const code = "claim_cancelled";
       repositories.cancelReviewJob(
         job.id,
         job.claimToken,
         code,
         { phase: "operator", code, reason: message || "Review execution cancelled" },
         {
-          kind: code === "operator_stopped" ? "operator_stopped" : "claim_cancelled",
+          kind: code,
           code,
           detail: { phase: "operator", code, reason: message || "Review execution cancelled" },
           retry: "none",

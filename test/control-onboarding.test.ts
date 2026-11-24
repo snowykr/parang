@@ -74,7 +74,7 @@ test("canonical onboarding identity admits manual reviews without changing URL s
       },
     };
     const ingress = createReviewIngress(repositories, runtime);
-    const controls = createDashboardControls(repositories, runtime, lifecycle, ingress);
+    const controls = createDashboardControls(repositories, lifecycle, ingress);
     const service = createControlService(controls, lifecycle, createControlReviewReader(database));
     const handler = createControlHandler({ token: "integration-token-0123456789abcdef", service });
     const request = async (url: string) => {

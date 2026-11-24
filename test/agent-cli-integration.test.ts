@@ -180,12 +180,7 @@ test("real CLI reports the live review for repeated manual requests and replaces
   });
   const runtime = { resolvePullRequest: async () => observation(), refreshCi: async () => observation() };
   const lifecycle = { list: () => [repository], add: () => undefined, remove: () => false, status: () => ({}) };
-  const controls = createDashboardControls(
-    repositories,
-    runtime,
-    lifecycle,
-    createReviewIngress(repositories, runtime),
-  );
+  const controls = createDashboardControls(repositories, lifecycle, createReviewIngress(repositories, runtime));
   const handler = createControlHandler({
     token: controlToken,
     service: createControlService(controls, lifecycle, createControlReviewReader(database)),

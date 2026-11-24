@@ -388,7 +388,6 @@ async function makeWorld(
     const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
     const controls = createDashboardControls(
       repositories,
-      w.control,
       api,
       createReviewIngress(repositories, w.control, gjcReviewPolicyDigest()),
     );
@@ -1506,7 +1505,7 @@ async function deliverEditedWebhook(w: World, deliveryId: string): Promise<void>
   w.repositories.upsertRepository({ ...w.configured, githubHost: "github.com", useWebhook: true });
   await dispatchDaemonWebhook(
     w.repositories,
-    { ...w.control, abortReviewJob: (jobId: string, reason: string) => w.worker.abortReviewJob?.(jobId, reason) },
+    w.control,
     {
       deliveryId,
       event: "pull_request",

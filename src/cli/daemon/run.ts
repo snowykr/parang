@@ -127,11 +127,11 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
       const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
       const reviewPaths = startDaemonReviewPaths(repositories, daemonRuntime, ingress, reviewPolicyDigest);
       stopLifecycle = reviewPaths.stop;
-      const adapters = createChatAdapters(config, repositories, repositoryLifecycle, ingress, daemonRuntime);
+      const adapters = createChatAdapters(config, repositories, repositoryLifecycle, ingress);
       const dashboardUser = process.env.PARANG_DASHBOARD_USER;
       const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
       const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
-      const controls = createDashboardControls(repositories, daemonRuntime, repositoryLifecycle, ingress);
+      const controls = createDashboardControls(repositories, repositoryLifecycle, ingress);
       const control =
         controlToken === undefined
           ? undefined
@@ -212,57 +212,20 @@ interface ReviewIngress {
   readonly targets: GitHubRepositoryTargets;
 }
 
-interface DashboardRepositoryApi {
-  readonly setReviewPriority?: (jobId: string, priority: number) => unknown;
-  readonly setReviewJobPriority?: (jobId: string, priority: number) => unknown;
-  readonly setUseWebhook?: (
-    repositoryId: string,
-    useWebhook: boolean,
-  ) => "updated" | "not_found" | "pending" | Promise<"updated" | "not_found" | "pending">;
-  readonly dismissMergedCompletedReview: (
-    repositoryId: string,
-    pullRequestNumber: number,
-    headSha: string,
-  ) => "dismissed" | "not_found" | "conflict";
-  readonly dismissCompletedCard: (
-    repositoryId: string,
-    pullRequestNumber: number,
-    headSha: string,
-  ) => "dismissed" | "not_found" | "conflict";
-  readonly dismissStoppedCard: (jobId: string, stopToken: string) => "dismissed" | "not_found" | "conflict";
-}
-
-export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
+export function createDashboardControls(
   repositories: Repositories,
-  runtime: Runtime,
   repositoryLifecycle: RepositoryCliApi,
   ingress: ReviewIngress,
 ): DashboardControl {
-  const store = repositories as unknown as DashboardRepositoryApi;
   // The saved dashboard target, or three when none has been saved.
   const status = (): DashboardStatus => repositories.dashboardStatus();
   const setPriority = (jobId: string, priority: number): "updated" | "not_found" | "conflict" => {
-    const result =
-      store.setReviewJobPriority !== undefined
-        ? store.setReviewJobPriority(jobId, priority)
-        : store.setReviewPriority?.(jobId, priority);
-    if (
-      result === "updated" ||
-      (result !== undefined && result !== null && result !== false && typeof result !== "string")
-    )
-      return "updated";
-    if (result === "terminal") return "conflict";
-    if (result === "not_found") return "not_found";
-    const jobs = status().jobs;
-    return jobs.some((job) => job.id === jobId) ? "conflict" : "not_found";
+    const result = repositories.setReviewPriority(jobId, priority);
+    return result === "terminal" ? "conflict" : result;
   };
+  // The durable cancellation revokes the claim; the review worker that holds it stops at its next heartbeat.
   const cancel = async (jobId: string, attempt: number): Promise<"cancelled" | "not_found" | "terminal"> =>
-    stopReview(
-      runtime,
-      jobId,
-      "cancelled_by_dashboard",
-      repositories.cancelDashboardExecution(jobId, "cancelled_by_dashboard", attempt),
-    );
+    repositories.cancelDashboardExecution(jobId, "cancelled_by_dashboard", attempt).outcome;
   return {
     status,
     setPriority,
@@ -272,10 +235,10 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     retry: async (jobId, unresolvedPostHead) =>
       repositoryLifecycle.retryReview?.(jobId, unresolvedPostHead) ?? "terminal",
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
-      store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
+      repositories.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>
-      store.dismissCompletedCard(repositoryId, pullRequestNumber, headSha),
-    dismissStopped: (jobId, stopToken) => store.dismissStoppedCard(jobId, stopToken),
+      repositories.dismissCompletedCard(repositoryId, pullRequestNumber, headSha),
+    dismissStopped: (jobId, stopToken) => repositories.dismissStoppedCard(jobId, stopToken),
     concurrency: () => repositories.dashboardStatus().concurrency,
     setConcurrency: (value: number) => {
       repositories.setDashboardConcurrencyTarget(value);
@@ -312,22 +275,6 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
       list: () => repositories.dashboardReviewExecutions(),
     },
   };
-}
-
-/** Stops the runtime work of a review that a dashboard Stop or a chat cancel has just cancelled durably. */
-function stopReview(
-  runtime: ControlPlaneRuntime,
-  jobId: string,
-  reason: "cancelled_by_dashboard" | "cancelled_by_chat",
-  result: ReturnType<Repositories["cancelDashboardJob"]>,
-): "cancelled" | "not_found" | "terminal" {
-  if (result.outcome !== "cancelled") return result.outcome;
-  try {
-    runtime.abortReviewJob?.(jobId, reason);
-  } catch (error) {
-    runtime.diagnose?.({ component: "review-worker", error });
-  }
-  return "cancelled";
 }
 
 /**
@@ -653,7 +600,6 @@ export function createReviewIngress(
 /** Chat review requests are manual requests, answered like the dashboard's; status and cancel act on review jobs. */
 export function chatDispatchOptions(
   repositories: Repositories,
-  runtime: ControlPlaneRuntime,
   repositoryLifecycle: RepositoryCliApi,
   ingress: ReviewIngress,
 ): ChatIngressDispatcherOptions {
@@ -687,12 +633,7 @@ export function chatDispatchOptions(
           : `${shown.join("\n")}\n... and ${lines.length - shown.length} more`;
       },
       async cancel(id) {
-        const outcome = stopReview(
-          runtime,
-          id,
-          "cancelled_by_chat",
-          repositories.cancelDashboardJob(id, "cancelled_by_chat"),
-        );
+        const outcome = repositories.cancelDashboardJob(id, "cancelled_by_chat").outcome;
         // A live review refuses cancellation only once its review POST is fenced.
         return outcome === "terminal" &&
           repositories.dashboardStatus().jobs.some((job) => job.id === id && job.state === "RUNNING")
@@ -708,10 +649,9 @@ function createChatAdapters(
   repositories: Repositories,
   repositoryLifecycle: RepositoryCliApi,
   ingress: ReviewIngress,
-  runtime: ControlPlaneRuntime,
 ): Readonly<Record<string, (request: Request) => Promise<Response>>> {
   if (config.ingress === undefined) return {};
-  const options = chatDispatchOptions(repositories, runtime, repositoryLifecycle, ingress);
+  const options = chatDispatchOptions(repositories, repositoryLifecycle, ingress);
   const dispatch = (event: Parameters<typeof dispatchVerifiedChatEvent>[0]): void => {
     void dispatchVerifiedChatEvent(event, options)
       .then((result) => {

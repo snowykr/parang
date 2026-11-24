@@ -73,17 +73,7 @@ async function fixture(
     ? repositories.cancelDashboardQueuedJob(claimed.id, "cancelled_by_dashboard", claimed.requestedAt, 0)
     : repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard");
   expect(cancellation.outcome).toBe("cancelled");
-  const controls = createDashboardControls(
-    repositories,
-    {
-      refreshCi: async () => undefined,
-      executeReview: async () => {
-        throw new Error("This test must not execute a model");
-      },
-    },
-    api,
-    {} as Parameters<typeof createDashboardControls>[3],
-  );
+  const controls = createDashboardControls(repositories, api, {} as Parameters<typeof createDashboardControls>[2]);
   const handler = createDashboardHandler({ controls });
   const retry = () =>
     handler(

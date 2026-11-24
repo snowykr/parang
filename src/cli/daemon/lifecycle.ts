@@ -115,7 +115,6 @@ export interface DaemonRuntime {
     status: "MERGED" | "STALE",
     headSha: string,
   ) => Promise<void>;
-  readonly abortReviewJob?: (jobId: string, reason: string) => void;
   /** Optional bounded-label telemetry for daemon control-plane events. */
   readonly metrics?: ControlPlaneMetrics;
   readonly logger?: StructuredLogger;
@@ -671,9 +670,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       observation.reviewRequestAt !== undefined || admissionEpoch === undefined
         ? observation
         : { ...observation, reviewRequestAt: admissionEpoch };
-    let cancelledClaims: ReturnType<typeof processCiObservation>["cancelledClaims"] = [];
     if (effective.status === "CANCELLED") {
-      if (requiresPassedCi(repository)) cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
+      if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
       else
         repositories.recordCiSnapshot(
           effective.repositoryId,
@@ -700,9 +698,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           undefined,
           effective,
         );
-    } else cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
-    for (const claim of cancelledClaims)
-      runtime.abortReviewJob?.(claim.jobId, "Pull request observation cancelled this review");
+    } else processCiObservation(repositories, effective);
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
   // Switching automatic reviews off or removing a repository leaves admitted work
@@ -1100,10 +1096,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 ? [draftJob.id]
                 : [];
           const reason = webhookAction === "closed" ? "pull_request_closed" : "request_not_active";
-          for (const jobId of jobIds) {
-            if (repositories.cancelReviewJobById(jobId, reason) === "cancelled")
-              runtime.abortReviewJob?.(jobId, reason);
-          }
+          for (const jobId of jobIds) repositories.cancelReviewJobById(jobId, reason);
         }
         if (runtime.rateLimitGate?.isBlocked()) {
           runtime.metrics?.githubBlockedSeconds(
@@ -1238,10 +1231,8 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   observation.reviewRequestAt !== undefined || requestAt === undefined
                     ? observation
                     : { ...observation, reviewRequestAt: requestAt };
-                let cancelledClaims: ReturnType<typeof processCiObservation>["cancelledClaims"] = [];
                 if (effective.status === "CANCELLED") {
-                  if (requiresPassedCi(repository))
-                    cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
+                  if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
                   else
                     repositories.recordCiSnapshot(
                       effective.repositoryId,
@@ -1266,9 +1257,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       undefined,
                       effective,
                     );
-                } else cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
-                for (const claim of cancelledClaims)
-                  runtime.abortReviewJob?.(claim.jobId, "Pull request observation cancelled this review");
+                } else processCiObservation(repositories, effective);
                 repositories.appendAudit(
                   effective.repositoryId,
                   "ci.refreshed",
@@ -1403,11 +1392,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                           undefined,
                           effective,
                         );
-                    } else {
-                      const result = processCiObservation(repositories, effective);
-                      for (const claim of result.cancelledClaims)
-                        runtime.abortReviewJob?.(claim.jobId, "Pull request observation cancelled this review");
-                    }
+                    } else processCiObservation(repositories, effective);
                   })
                   .catch((error) => {
                     if (!state.stopped) runtime.diagnose?.({ component: "webhook", error });

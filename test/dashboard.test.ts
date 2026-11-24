@@ -2403,9 +2403,7 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
         webhookSecret: "",
       });
       const runtime = { refreshCi: async () => undefined };
-      const dashboard = handler(
-        createDashboardControls(repositories, runtime, api, createReviewIngress(repositories, runtime)),
-      );
+      const dashboard = handler(createDashboardControls(repositories, api, createReviewIngress(repositories, runtime)));
       const removed = await dashboard(
         new Request(`http://localhost/dashboard/api/repositories/${encodeURIComponent(id)}`, {
           method: "DELETE",

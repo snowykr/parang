@@ -401,12 +401,6 @@ function terminalError(error: string): string {
     .slice(0, TERMINAL_ERROR_LIMIT);
   return sanitized || "Unknown review execution failure";
 }
-function completionCodeForReason(reason: string): string {
-  if (/review request|request .*active|request .*removed/i.test(reason)) return "request_not_active";
-  if (/dashboard|chat/i.test(reason)) return reason;
-  if (/operator|shutdown|stop/i.test(reason)) return "operator_stopped";
-  return terminalError(reason);
-}
 
 const canonicalEvidence = (value: Omit<ReviewEvidenceEpoch, "digest">): string =>
   canonicalizeJson({
@@ -3497,10 +3491,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     return row === null || row === undefined ? "not_found" : "terminal";
   }
 
-  setReviewJobPriority(jobId: string, priority: number): "updated" | "not_found" | "terminal" {
-    return this.setReviewPriority(jobId, priority);
-  }
-
   /**
    * Dashboard cancellation is job-led: first make the durable job terminal,
    * then the daemon may abort its in-memory execution by job identity.
@@ -3520,8 +3510,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         expected.afterAttempt < 0)
     )
       return { outcome: "terminal" };
-    const cancellation = terminalError(reason);
-    const code = completionCodeForReason(reason);
+    // Callers pass a fixed completion code: a dashboard or chat stop, a closed pull request or a removed request.
+    const code = terminalError(reason);
     return this.database.transaction(() => {
       const existing = this.database.sqlite
         .query<
@@ -3560,28 +3550,20 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query(`UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
         WHERE id = ? AND state IN ('QUEUED', 'RUNNING')
           AND NOT EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))`)
-        .run(timestamp, code === reason ? cancellation : code, code, jobId);
+        .run(timestamp, code, code, jobId);
       if (updated.changes !== 1) return { outcome: "terminal" };
-      const detail = canonicalizeJson({
-        phase: code === "operator_stopped" ? "operator" : "admission",
-        code,
-        reason: cancellation,
-      });
+      const detail = canonicalizeJson({ phase: "admission", code, reason: code });
       this.database.sqlite
         .query(
           "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = ?, outcome_code = ?, phase = ? WHERE job_id = ? AND state = 'RUNNING'",
         )
         .run(
           timestamp,
-          code === reason ? cancellation : code,
-          detail,
-          code === "request_not_active"
-            ? "review_request_removed"
-            : code === "operator_stopped"
-              ? "operator_stopped"
-              : "claim_cancelled",
           code,
-          code === "operator_stopped" ? "operator" : "admission",
+          detail,
+          code === "request_not_active" ? "review_request_removed" : "claim_cancelled",
+          code,
+          "admission",
           jobId,
         );
       if ((DASHBOARD_STOP_REASONS as readonly string[]).includes(code)) {
