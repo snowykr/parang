@@ -874,10 +874,14 @@ What the upgrade does to existing state:
   `PARANG_POLL_INTERVAL_MS` of 120000). Each cadence now lists the requests and
   reads only those that are new or whose head, base, draft state or reviewer
   assignment changed; a request that disappears from that list is cleared on
-  that same cadence. Every fourth cadence still re-reads all of them, and a
-  failed full pass is repeated in full on the next cadence. A repository whose
-  pass failed at any step has all of its listed requests read again on its next
-  cadence, so a request read just before the failure is not skipped. A review and a
+  that same cadence. Every fourth cadence still re-reads all of them. A
+  repository whose pass failed at any step has all of its listed requests read
+  again on its next cadence, so a request read just before the failure is not
+  skipped. A failing repository (deleted, access lost, a GitHub 502) no longer
+  stops the pass for the repositories after it; its failure shows on its row of
+  the dashboard repository list and in `parang repo show <id> --json`. A rate
+  limit still stops the whole pass, and a rate-limited full pass is repeated in
+  full on the next cadence. A review and a
   re-request of the same head within one cadence leave the list unchanged and
   wait for the next full pass. That list is now fetched four times as often per
   repository.

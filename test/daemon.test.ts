@@ -5828,7 +5828,7 @@ test("periodic GitHub observation failures do not stop review scheduling", async
     expect(diagnostics).toContainEqual(
       expect.objectContaining({
         component: "reconciliation",
-        error: expect.objectContaining({ message: "GitHub check-runs pagination failed" }),
+        error: expect.objectContaining({ message: "Repository repo-1: GitHub check-runs pagination failed" }),
       }),
     );
     await stop();

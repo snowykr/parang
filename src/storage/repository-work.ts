@@ -318,6 +318,8 @@ export const DEFAULT_DASHBOARD_CONCURRENCY = 3;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
 export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
+/** `not_found` is GitHub's answer for a deleted repository and for one the account can no longer see. */
+export type DiscoveryFailureKind = "not_found" | "rate_limited" | "transient" | "error";
 
 type ActiveOperatorStop = {
   readonly stopToken: string;
@@ -1553,7 +1555,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   recordDiscoveryHealth(
     repositoryId: string,
     component: DiscoveryHealthComponent,
-    result: "success" | "rate_limited" | "transient" | "error",
+    result: "success" | DiscoveryFailureKind,
   ): void {
     const timestamp = now();
     this.database.sqlite
