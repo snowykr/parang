@@ -102,10 +102,14 @@ test("retries only incomplete transports and records each successful transport o
     { now: () => new Date("2026-01-01T00:00:00.000Z"), retryDelayMs: () => 1_000 },
   );
 
-  await expect(dispatcher.dispatchOne()).resolves.toEqual({ state: "retry", id: "message", error: "temporary outage" });
+  await expect(dispatcher.dispatchOne()).resolves.toEqual({
+    state: "retry",
+    id: "message",
+    error: "telegram: temporary outage",
+  });
   expect(store.transportDeliveries).toEqual(new Set(["message:discord"]));
   expect(store.retries).toEqual([
-    { id: "message", error: "temporary outage", availableAt: "2026-01-01T00:00:01.000Z" },
+    { id: "message", error: "telegram: temporary outage", availableAt: "2026-01-01T00:00:01.000Z" },
   ]);
 
   await expect(dispatcher.dispatchOne()).resolves.toEqual({ state: "sent", id: "message" });
@@ -187,6 +191,52 @@ test("outbox without an accepting transport is retried rather than marked sent",
   ).resolves.toMatchObject({ state: "retry", id: "orphan" });
   expect(store.sent).toEqual([]);
   expect(store.retries).toHaveLength(1);
+});
+
+test("one failing target does not stop delivery to the others, and each failed delivery is reported with its cause", async () => {
+  const claim = { id: "failed", topic: "review.failed", payloadJson: '{"jobId":"j"}', attempts: 1, claimToken: "c1" };
+  const store = new FakeOutboxStore([claim, { ...claim, attempts: 2, claimToken: "c2" }]);
+  const reported: string[] = [];
+  let slack = 0;
+  let telegramDown = true;
+  const notFound = (async () => new Response("gone", { status: 404 })) as unknown as typeof fetch;
+  const dispatcher = new OutboxDispatcher(
+    store,
+    [
+      new DiscordTransport("https://discord.example/hook", notFound),
+      {
+        name: "telegram",
+        send: async () => {
+          if (telegramDown) throw new Error("telegram outage");
+        },
+      },
+      {
+        name: "slack",
+        send: async () => {
+          slack += 1;
+        },
+      },
+    ],
+    {
+      now: () => new Date("2026-01-01T00:00:00.000Z"),
+      retryDelayMs: () => 1_000,
+      diagnose: (error) => reported.push(error.message),
+    },
+  );
+  // Discord answers 404 and Telegram is down: Slack still gets the message, and both failures are reported.
+  await expect(dispatcher.dispatchOne()).resolves.toMatchObject({ state: "retry", id: "failed" });
+  expect(slack).toBe(1);
+  expect(store.transportDeliveries).toEqual(new Set(["failed:slack"]));
+  expect(reported).toEqual([
+    "Notification failed (review.failed) to discord: Discord delivery failed with HTTP 404",
+    "Notification failed (review.failed) to telegram: telegram outage",
+  ]);
+  // The retry sends only to the targets that have not received it; Discord's 404 is permanent and fails the row.
+  telegramDown = false;
+  await expect(dispatcher.dispatchOne()).resolves.toMatchObject({ state: "failed", id: "failed" });
+  expect(slack).toBe(1);
+  expect(store.transportDeliveries).toEqual(new Set(["failed:slack", "failed:telegram"]));
+  expect(store.failures).toEqual([{ id: "failed", error: "discord: Discord delivery failed with HTTP 404" }]);
 });
 
 /** One queued review of acme/widget#7. */

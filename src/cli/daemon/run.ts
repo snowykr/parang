@@ -117,7 +117,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         );
       }, pollIntervalMs);
       const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
-      const dispatcher = createOutboxDispatcher(repositories, config);
+      const dispatcher = createOutboxDispatcher(repositories, config, (error) => diagnose("outbox", error));
       if (dispatcher !== undefined) stopWorkers = startOutboxWorker(dispatcher, diagnose);
       const reviewPolicyDigest = gjcReviewPolicyDigest();
       const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
@@ -847,7 +847,11 @@ export async function provisionRepositoryWebhooks(
 }
 
 /** Notification targets come from parang.env; an empty value counts as unset. */
-function createOutboxDispatcher(repositories: Repositories, config: ParangConfig): OutboxDispatcher | undefined {
+function createOutboxDispatcher(
+  repositories: Repositories,
+  config: ParangConfig,
+  diagnose: (error: Error) => void,
+): OutboxDispatcher | undefined {
   const setting = (name: string): string | undefined => process.env[name] || undefined;
   const discordWebhookUrl = setting("PARANG_DISCORD_WEBHOOK_URL");
   const slackWebhookUrl = setting("PARANG_SLACK_WEBHOOK_URL");
@@ -865,7 +869,7 @@ function createOutboxDispatcher(repositories: Repositories, config: ParangConfig
   if (discordWebhookUrl !== undefined) transports.push(new DiscordTransport(discordWebhookUrl));
   if (slackWebhookUrl !== undefined) transports.push(new SlackTransport(slackWebhookUrl));
   if (telegram) transports.push(new TelegramTransport(telegramBotToken, telegramChatId));
-  return new OutboxDispatcher(repositories, transports);
+  return new OutboxDispatcher(repositories, transports, { diagnose });
 }
 
 function startOutboxWorker(
