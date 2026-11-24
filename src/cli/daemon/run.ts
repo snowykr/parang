@@ -694,7 +694,17 @@ export function chatDispatchOptions(
           : `${shown.join("\n")}\n... and ${lines.length - shown.length} more`;
       },
       async cancel(id) {
-        return stopReview(runtime, id, "cancelled_by_chat", repositories.cancelDashboardJob(id, "cancelled_by_chat"));
+        const outcome = stopReview(
+          runtime,
+          id,
+          "cancelled_by_chat",
+          repositories.cancelDashboardJob(id, "cancelled_by_chat"),
+        );
+        // A live review refuses cancellation only once its review POST is fenced.
+        return outcome === "terminal" &&
+          repositories.dashboardStatus().jobs.some((job) => job.id === id && job.state === "RUNNING")
+          ? "posting"
+          : outcome;
       },
     },
   };

@@ -156,6 +156,8 @@ async function makeWorld() {
   /** Repositories whose requested pull requests were listed (automatic discovery and review-path reads alike). */
   const listedRequests: string[] = [];
   const posts: Post[] = [];
+  /** Runs while a review POST is in flight: fenced in storage, not yet answered by GitHub. */
+  const posting: { hook?: (() => Promise<void>) | undefined } = {};
   const gateway = {
     verifyUser: async () => ({ login: "reviewer", id: "101" }),
     getPullRequest: async (pr: PullRequestRef) => view(pr),
@@ -195,6 +197,9 @@ async function makeWorld() {
       const target = /^repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/reviews/.exec(path);
       if (!args.includes("POST")) return { exitCode: 0, stdout: JSON.stringify([[]]), stderr: "" };
       if (target === null) throw new Error(`unexpected POST ${path}`);
+      const inFlight = posting.hook;
+      posting.hook = undefined;
+      if (inFlight !== undefined) await inFlight();
       const pr = { owner: target[1]!, repo: target[2]!, number: Number(target[3]) };
       const state = live(pr);
       const payload = JSON.parse(String(stdin)) as { event: string; commit_id: string; body: string };
@@ -316,6 +321,7 @@ async function makeWorld() {
     posts,
     listedRequests,
     session,
+    posting,
     http,
     cli,
     chat,
@@ -509,6 +515,29 @@ test("the dashboard webhook toggle refuses a repository with automatic reviews o
     expect(await status()).toMatchObject({ useWebhook: true, webhookState: "enable_retry", webhookLastError: reason });
     const shown = await w.cli(["repo", "show", listed.id]);
     expect(shown.out?.data).toMatchObject({ runtime: { repositories: [{ webhookLastError: reason }] } });
+  } finally {
+    w.database.close();
+  }
+});
+
+test("chat cancel of a review whose POST is in flight says it cannot be stopped", async () => {
+  const w = await makeWorld();
+  try {
+    w.pull(ONE_OFF, 8, "2".repeat(40), false);
+    expect(await w.chat({ kind: "review", pullRequestUrl: url(ONE_OFF, 8) })).toStartWith("Review queued (job ");
+    const jobId = w.jobs()[0]!.id;
+    const replies: string[] = [];
+    w.posting.hook = async () => {
+      replies.push(await w.chat({ kind: "status" }), await w.chat({ kind: "cancel", id: jobId }));
+    };
+    expect(await w.work()).toBe(true);
+    expect(replies).toEqual([
+      `${jobId} ${ONE_OFF}#8 ${"2".repeat(7)} RUNNING`,
+      `Review job ${jobId} is posting its review to GitHub now; that cannot be stopped.`,
+    ]);
+    // The POST completed and the review is published.
+    expect(w.jobs()[0]).toMatchObject({ state: "COMPLETED" });
+    expect(w.posts).toHaveLength(1);
   } finally {
     w.database.close();
   }
