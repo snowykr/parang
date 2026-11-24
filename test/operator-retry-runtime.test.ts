@@ -3055,3 +3055,38 @@ test(
   },
   T,
 );
+
+test(
+  "merged at the head this account requested changes on, after a later comment reply by the account: merged without fix",
+  async () => {
+    const w = await makeWorld();
+    try {
+      w.live.reviews.push(
+        {
+          id: 200,
+          state: "CHANGES_REQUESTED",
+          commitId: HEAD_A,
+          login: "reviewer",
+          submittedAt: "2026-09-03T01:00:00Z",
+          body: "Please fix.",
+        },
+        {
+          id: 201,
+          state: "COMMENTED",
+          commitId: HEAD_A,
+          login: "reviewer",
+          submittedAt: "2026-09-03T02:00:00Z",
+          body: "A reply in the thread.",
+        },
+      );
+      w.live.state = "MERGED";
+      const observation = await w.control.refreshCi(w.configured, 7, HEAD_A);
+      expect(observation?.endedPullRequest).toMatchObject({ status: "MERGED", reviewState: "CHANGES_REQUESTED" });
+      w.repositories.recordCompletedReviewSnapshot(observation!.endedPullRequest!);
+      expect(await w.card()).toMatchObject({ kind: "COMPLETED", tag: "MERGED WITHOUT FIX" });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

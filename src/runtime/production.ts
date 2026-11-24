@@ -490,9 +490,15 @@ async function createProductionRoleRuntime(
     const headSha = current.headRefOid;
     const viewerLogin = viewer.login.toLowerCase();
     if (current.state.toUpperCase() === "MERGED") {
+      // As the publication preflight reads GitHub's block: a COMMENT never
+      // clears the account's requested changes, so only verdict reviews count.
       const reviews = await readGateway.getPullRequestReviews!(pr);
       const latestReview = newestReviewOccurrence(
-        reviews.filter((review) => review.login.toLowerCase() === viewerLogin),
+        reviews.filter(
+          (review) =>
+            review.login.toLowerCase() === viewerLogin &&
+            ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state.toUpperCase()),
+        ),
       );
       if (latestReview?.state.toUpperCase() !== "CHANGES_REQUESTED") {
         return {
