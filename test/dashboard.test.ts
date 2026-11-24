@@ -3128,7 +3128,8 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(13);
+  // The webhook toggle refreshes through refreshRepositories(), which ends with refresh(true).
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(12);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");

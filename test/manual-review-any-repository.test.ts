@@ -319,6 +319,9 @@ async function makeWorld() {
     http,
     cli,
     chat,
+    /** The dashboard's automatic-review switch of the listed repository; answers the HTTP status. */
+    setEnabled: async (enabled: boolean) =>
+      (await http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, enabled } })).status,
     jobs,
     rows,
     /** What a daemon start does to the database: recompute each row's review identity. */
@@ -437,7 +440,8 @@ test("chat review requests are manual requests: any accessible repository, no CI
     w.pull(ONE_OFF, 8, "2".repeat(40), false);
     expect(await review(ONE_OFF, 8)).toStartWith("Review queued (job ");
     // Listed with automatic reviews off.
-    w.repositories.relistRepository(listed.id, false);
+    expect(await w.setEnabled(false)).toBe(200);
+    expect(stored(w, listed.id)).toMatchObject({ listed: true, enabled: false });
     w.pull("acme/widget", 9, "3".repeat(40), false);
     expect(await review("acme/widget", 9)).toStartWith("Review queued (job ");
     const jobs = w.jobs();
@@ -475,6 +479,36 @@ test("chat review requests are manual requests: any accessible repository, no CI
     expect(await w.work()).toBe(true);
     expect(await w.work()).toBe(false);
     expect(await w.chat({ kind: "status" })).toBe("No reviews are queued or running.");
+  } finally {
+    w.database.close();
+  }
+});
+
+test("the dashboard webhook toggle refuses a repository with automatic reviews off and shows why a webhook is not set up", async () => {
+  const w = await makeWorld();
+  try {
+    const toggle = (useWebhook: boolean) =>
+      w.http("/dashboard/api/repositories/use-webhook", { body: { repositoryId: listed.id, useWebhook } });
+    const status = async () =>
+      ((await w.http("/dashboard/api/repositories/status")).body as { repositories: Record<string, unknown>[] })
+        .repositories[0];
+    // Automatic reviews off: refused like `repo update --use-webhook true`, nothing changes.
+    expect(await w.setEnabled(false)).toBe(200);
+    expect(await toggle(true)).toEqual({
+      status: 400,
+      body: { error: "a repository with automatic reviews off cannot have webhooks enabled" },
+    });
+    expect(stored(w, listed.id)).toMatchObject({ enabled: false, useWebhook: false });
+    expect(await status()).toMatchObject({ useWebhook: false, webhookState: "disabled" });
+    expect(await status()).not.toHaveProperty("webhookLastError");
+
+    // Automatic reviews on, but PARANG_GITHUB_WEBHOOK_URL is unset: the reason is on the dashboard and in repo show.
+    expect(await w.setEnabled(true)).toBe(200);
+    expect((await toggle(true)).status).toBe(202);
+    const reason = "PARANG_GITHUB_WEBHOOK_URL and PARANG_GITHUB_WEBHOOK_SECRET must be set to use a webhook";
+    expect(await status()).toMatchObject({ useWebhook: true, webhookState: "enable_retry", webhookLastError: reason });
+    const shown = await w.cli(["repo", "show", listed.id]);
+    expect(shown.out?.data).toMatchObject({ runtime: { repositories: [{ webhookLastError: reason }] } });
   } finally {
     w.database.close();
   }

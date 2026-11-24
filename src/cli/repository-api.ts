@@ -183,7 +183,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   });
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
     if (options.webhookUrl.length === 0 || options.webhookSecret.length === 0) {
-      throw new ConfigError("PARANG_GITHUB_WEBHOOK_URL and PARANG_GITHUB_WEBHOOK_SECRET must be set for repo add");
+      throw new ConfigError("PARANG_GITHUB_WEBHOOK_URL and PARANG_GITHUB_WEBHOOK_SECRET must be set to use a webhook");
     }
     return { url: options.webhookUrl, secret: options.webhookSecret };
   };
@@ -390,9 +390,9 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     try {
       if (attemptedIntent) {
         if (!current.enabled) return "updated";
+        const webhook = mutationWebhook();
         if (createPullRequestWebhook === undefined)
           throw new ConfigError("GitHub gateway does not support webhook provisioning");
-        const webhook = mutationWebhook();
         const reconciled = await createPullRequestWebhook(policy(current), webhook.url, webhook.secret);
         options.repositories.completeWebhookLifecycle(repositoryId, true, { id: reconciled.id, url: webhook.url });
         return "updated";
@@ -435,6 +435,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     repositoryId: string,
     useWebhook: boolean,
   ): Promise<"updated" | "not_found" | "pending"> => {
+    if (useWebhook && repositoryById(repositoryId)?.enabled === false) throw automaticReviewsOffWebhook();
     const intent = options.repositories.setUseWebhookIntent(repositoryId, useWebhook);
     if (intent === "not_found") return intent;
     return enqueueWebhookOperation(repositoryId, () => performSetUseWebhook(repositoryId));
@@ -585,8 +586,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             error instanceof Error ? error.message : "Repository policy patch is invalid",
           );
         }
-        if (patch.useWebhook === true && !parsed.enabled)
-          throw new ControlError("USAGE", "a repository with automatic reviews off cannot have webhooks enabled");
+        if (patch.useWebhook === true && !parsed.enabled) throw automaticReviewsOffWebhook();
         return {
           input: { ...current, ...parsed },
           nextReviewConfigId: policyReviewConfigId(parsed, githubHost),
@@ -673,6 +673,9 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     retryReview,
   };
 }
+
+const automaticReviewsOffWebhook = (): ControlError =>
+  new ControlError("USAGE", "a repository with automatic reviews off cannot have webhooks enabled");
 
 export function createProductionRepositoryCliApiFromEnvironment(
   config: ParangConfig,
