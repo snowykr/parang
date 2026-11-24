@@ -1918,11 +1918,6 @@ async function createProductionRoleRuntime(
     };
   };
   if (role === "review-worker") return createWorker();
-  // Per repository: the listing entries validated by the last lifecycle discovery
-  // pass, keyed by pull request number. A light pass re-reads only listed entries
-  // whose head, base, draft state or viewer assignment differs from this memory. Other callers
-  // read everything and leave it alone, since the lifecycle never applies their result.
-  const validatedListings = new Map<string, Map<number, string>>();
   return {
     githubLogin: viewer.login,
     rateLimitGate: startupGate,
@@ -2035,13 +2030,15 @@ async function createProductionRoleRuntime(
         repo: repository.name,
       });
       const viewerLogin = viewer.login.toLowerCase();
+      // A light pass re-reads only listed entries whose head, base, draft state or viewer
+      // assignment differs from the listing the lifecycle last applied. Callers without
+      // a pass read everything.
       const listingKey = (pr: (typeof pullRequests)[number]): string =>
         `${pr.headSha.toLowerCase()}:${pr.baseSha.toLowerCase()}:${pr.draft === true}:${
           pr.requestedReviewers?.some((login) => login.toLowerCase() === viewerLogin) === true
         }`;
-      const previous = validatedListings.get(repository.id);
       const toRead = pullRequests.filter((pr) => {
-        if (pass === undefined || pass.full || previous?.get(pr.number) !== listingKey(pr)) return true;
+        if (pass === undefined || pass.full || pass.previous?.get(pr.number) !== listingKey(pr)) return true;
         pass.unchanged.add(`${pr.number}:${pr.headSha.toLowerCase()}`);
         return false;
       });
@@ -2083,8 +2080,7 @@ async function createProductionRoleRuntime(
         }
       };
       await Promise.all(Array.from({ length: Math.min(4, toRead.length) }, () => worker()));
-      if (pass !== undefined)
-        validatedListings.set(repository.id, new Map(pullRequests.map((pr) => [pr.number, listingKey(pr)])));
+      for (const pr of pullRequests) pass?.listing.set(pr.number, listingKey(pr));
       return requested
         .filter(({ requestedAt }) => requestedAt !== undefined)
         .map(({ pr, requestedAt, description }) => ({

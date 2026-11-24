@@ -618,7 +618,10 @@ parang repo update example-owner/example-repository --use-webhook true --json
 
 GitHub delivers to `/webhook`; Discord and Slack use `/ingress/discord` and
 `/ingress/slack`. The daemon provisions configured repository webhooks at
-startup. Restrict the reverse proxy to HTTPS and expose `/metrics` only to the
+startup. With a repository's webhook on, a pull request event or a check suite
+or check run event (debounced 10 seconds) for a requested pull request queues
+its review as soon as GitHub reports its CI passed, without waiting for the next
+poll. Restrict the reverse proxy to HTTPS and expose `/metrics` only to the
 monitoring network. Publish `/dashboard` only through that HTTPS proxy, with
 the proxy forwarding the original host and origin. The dashboard is an
 inline, dependency-free board; it polls bounded status data and provides
@@ -899,8 +902,14 @@ What the upgrade does to existing state:
   `PARANG_POLL_INTERVAL_MS` of 120000). Each cadence now lists the requests and
   reads only those that are new or whose head, base, draft state or reviewer
   assignment changed; a request that disappears from that list is cleared on
-  that same cadence. Every fourth cadence still re-reads all of them, and a
-  failed full pass is repeated in full on the next cadence. A review and a
+  that same cadence. Every fourth cadence still re-reads all of them. A
+  repository whose pass failed at any step has all of its listed requests read
+  again on its next cadence, so a request read just before the failure is not
+  skipped. A failing repository (deleted, access lost, a GitHub 502) no longer
+  stops the pass for the repositories after it; its failure shows on its row of
+  the dashboard repository list and in `parang repo show <id> --json`. A rate
+  limit still stops the whole pass, and a rate-limited full pass is repeated in
+  full on the next cadence. A review and a
   re-request of the same head within one cadence leave the list unchanged and
   wait for the next full pass. That list is now fetched four times as often per
   repository.
