@@ -39,7 +39,7 @@ import {
   ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
-import { seedRepositories } from "./fixtures/repositories.js";
+import { deferClaimedReview, seedRepositories } from "./fixtures/repositories.js";
 
 // Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
 function startDaemonLifecycle(
@@ -736,7 +736,8 @@ test("a start that rotates the identity queues the review again, claimable only 
       projection_digest: reviewDescriptionIdentity.projectionDigest,
     });
 
-    expect(repositories.setRequirePassedCi(settings.id, false)).toBe("updated");
+    // The stored CI setting changes without the review identity (a DB-only policy edit).
+    database.sqlite.query("UPDATE repositories SET require_passed_ci = 0 WHERE id = ?").run(settings.id);
     reconcileRepositoryPolicies(config, repositories);
 
     expect(repositories.getEnabledRepository(settings.id)).toMatchObject({
@@ -1989,7 +1990,7 @@ test("composed dashboard execution list uses actual runs and stops through job c
       { jobId: claimed.id, attempt: 1, state: "RUNNING", cancellable: true },
     ]);
     expect(JSON.stringify(await sessions.list())).not.toContain(claimed.claimToken);
-    expect(repositories.retryReviewJob(claimed.id, claimed.claimToken, "runtime_failure", 3)).toBeTrue();
+    expect(deferClaimedReview(repositories, claimed)).toBeTrue();
     const retried = repositories.claimNextReviewJob();
     if (!retried?.claimToken) throw new Error("expected retried dashboard execution");
     expect(await controls.cancel(claimed.id, 1)).toBe("terminal");
@@ -2005,7 +2006,7 @@ test("composed dashboard execution list uses actual runs and stops through job c
     });
     expect(stoppedExecutions.find((row) => row.attempt === 1)).toMatchObject({
       jobId: claimed.id,
-      state: "FAILED",
+      state: "CANCELLED",
       cancellable: false,
     });
   } finally {
@@ -2061,7 +2062,7 @@ test("composed dashboard queued cancellation cannot follow work into an executio
     const first = repositories.claimNextReviewJob()!;
     expect((await cancelQueued(queued)).status).toBe(409);
     expect(repositories.hasLiveReviewClaim(first.id, first.claimToken!)).toBeTrue();
-    expect(repositories.retryReviewJob(first.id, first.claimToken!, "runtime_failure", 3)).toBeTrue();
+    expect(deferClaimedReview(repositories, first)).toBeTrue();
     expect((await cancelQueued(queued)).status).toBe(409);
     const next = controls.status().cards.find((row) => row.jobId === job.id)!.cancellation!;
     if (next.kind !== "queued") throw new Error("expected retried queue cancellation identity");

@@ -21,6 +21,7 @@ import {
   ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { deferClaimedReview } from "./fixtures/repositories.js";
 
 const repository = {
   id: "repo-1",
@@ -613,15 +614,13 @@ test("CI schedules only a passed current head and delivery recording is idempote
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    expect(repositories.recordWebhookDelivery("github", "delivery-1", "digest-a")).toBe(true);
     const deliveryClaim = repositories.claimWebhookDelivery("github", "delivery-1", "digest-a");
     expect(deliveryClaim).not.toBeNull();
     if (deliveryClaim === null) throw new Error("delivery claim was not acquired");
     repositories.markWebhookProcessed("delivery-1", deliveryClaim);
-    expect(repositories.recordWebhookDelivery("github", "delivery-1", "digest-a")).toBe(false);
-    expect(() => repositories.recordWebhookDelivery("github", "delivery-1", "digest-b")).toThrow(DeliverySecurityError);
+    expect(repositories.claimWebhookDelivery("github", "delivery-1", "digest-a")).toBeNull();
+    expect(() => repositories.claimWebhookDelivery("github", "delivery-1", "digest-b")).toThrow(DeliverySecurityError);
 
-    expect(repositories.recordWebhookDelivery("github", "delivery-unprocessed", "digest-retry")).toBe(true);
     const initialRetryClaim = repositories.claimWebhookDelivery("github", "delivery-unprocessed", "digest-retry");
     expect(initialRetryClaim).not.toBeNull();
     if (initialRetryClaim === null) throw new Error("delivery retry claim was not acquired");
@@ -835,7 +834,6 @@ test("review description snapshots migrate, insert idempotently, and read only b
       observedAt: "2026-08-25T00:01:00.000Z",
     });
     expect(second).toEqual(first);
-    expect(repositories.readReviewDescriptionSnapshot(input)).toEqual(first);
     expect(
       database.sqlite
         .query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")
@@ -950,7 +948,7 @@ test("description identity changes produce a distinct same-head evidence epoch a
         projectionDigest: secondObservation.projection.projectionDigest,
       }).digest,
     ).toBe(second!.evidenceEpoch!);
-    expect(repositories.getReviewIdentity(repository.id, 81, headSha)).toMatchObject({
+    expect(repositories.getActiveReviewJobForHead(repository.id, 81, headSha)).toMatchObject({
       observedDescriptionDigest: secondObservation.observedDescriptionDigest,
       projectionDigest: secondObservation.projection.projectionDigest,
     });
@@ -3902,17 +3900,15 @@ test("dashboard review executions isolate retry history from newer results and j
     const first = claimDashboardExecution(repositories);
     const firstStart = "2026-09-01T00:00:00Z";
     database.sqlite.query("UPDATE review_runs SET started_at = ? WHERE id = ?").run(firstStart, first.claimToken);
-    expect(
-      repositories.retryReviewJob(first.id, first.claimToken, "GJC review session exited with code 7: secret", 3),
-    ).toBeTrue();
+    expect(deferClaimedReview(repositories, first)).toBeTrue();
     const second = repositories.claimNextReviewJob();
     if (!second?.claimToken) throw new Error("expected second dashboard execution");
     const running = repositories.dashboardReviewExecutions();
     expect(running.map((row) => ({ attempt: row.attempt, state: row.state, cancellable: row.cancellable }))).toEqual([
       { attempt: 2, state: "RUNNING", cancellable: true },
-      { attempt: 1, state: "FAILED", cancellable: false },
+      { attempt: 1, state: "CANCELLED", cancellable: false },
     ]);
-    expect(running[1]).toMatchObject({ startedAt: firstStart, outcomeCode: "gjc_exit_7" });
+    expect(running[1]).toMatchObject({ startedAt: firstStart, outcomeCode: "runtime_failure" });
     const detail = {
       reviewId: 31,
       reviewState: "COMMENTED",
@@ -4067,7 +4063,7 @@ test("dashboard attempt cancellation rejects stale retry controls without changi
       kind: "execution",
       attempt: 1,
     });
-    expect(repositories.retryReviewJob(first.id, first.claimToken, "runtime_failure", 3)).toBeTrue();
+    expect(deferClaimedReview(repositories, first)).toBeTrue();
     expect(repositories.cancelDashboardExecution(first.id, "cancelled_by_dashboard", displayed.attempt)).toEqual({
       outcome: "terminal",
     });
@@ -4231,7 +4227,7 @@ test("dashboard queued cancellation rejects claim and retry ABA while Overview a
     });
     expect(dashboardCancellationState(database)).toEqual(claimed);
     expect(repositories.hasLiveReviewClaim(job.id, running.claimToken)).toBeTrue();
-    expect(repositories.retryReviewJob(job.id, running.claimToken, "runtime_failure", 3)).toBeTrue();
+    expect(deferClaimedReview(repositories, running)).toBeTrue();
     const retried = repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation;
     expect(retried).toEqual({ kind: "queued", queuedAt: initial.queuedAt, afterAttempt: 1 });
     if (retried?.kind !== "queued") throw new Error("expected retried queue target");
@@ -4315,7 +4311,7 @@ test("dashboard exact execution and queue targets cannot bypass any committed pu
         const job = queueDashboardJob(repositories);
         const running = repositories.claimNextReviewJob();
         if (!running?.claimToken || !running.evidenceEpoch) throw new Error("expected publication owner");
-        if (queued) expect(repositories.retryReviewJob(job.id, running.claimToken, "runtime_failure", 3)).toBeTrue();
+        if (queued) expect(deferClaimedReview(repositories, running)).toBeTrue();
         const displayed = repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation;
         if (!displayed) throw new Error("expected unfenced cancellation target");
         const identity: PublicationIntentV2Identity = {
@@ -5016,7 +5012,7 @@ for (const retry of ["execution", "operator"] as const) {
       if (!running?.claimToken) throw new Error("initial review was not claimed");
       repositories.setDashboardConcurrencyTarget(0);
       if (retry === "execution") {
-        expect(repositories.retryReviewJob(running.id, running.claimToken, "transient lane failure")).toBeTrue();
+        expect(deferClaimedReview(repositories, running)).toBeTrue();
       } else {
         repositories.failReviewJob(running.id, running.claimToken, "transient lane failure");
         const snapshotId = repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
@@ -5037,8 +5033,10 @@ for (const retry of ["execution", "operator"] as const) {
       }
       const queued = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id);
       expect(queued).toMatchObject({ state: "QUEUED", claim_token: null, started_at: null });
+      // A deferred execution closes its run as cancelled; an operator retry follows a failed run.
+      const firstRunState = retry === "execution" ? "CANCELLED" : "FAILED";
       const runs = database.sqlite.query("SELECT * FROM review_runs ORDER BY attempt").all();
-      expect(runs).toMatchObject([{ id: running.claimToken, state: "FAILED", attempt: 1 }]);
+      expect(runs).toMatchObject([{ id: running.claimToken, state: firstRunState, attempt: 1 }]);
       expect(repositories.claimNextReviewJob()).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id)).toEqual(queued);
       expect(database.sqlite.query("SELECT * FROM review_runs ORDER BY attempt").all()).toEqual(runs);
@@ -5048,7 +5046,7 @@ for (const retry of ["execution", "operator"] as const) {
       expect(resumed).toMatchObject({ id: running.id, state: "RUNNING" });
       expect(resumed?.claimToken).not.toBe(running.claimToken);
       expect(database.sqlite.query("SELECT id, attempt, state FROM review_runs ORDER BY attempt").all()).toEqual([
-        { id: running.claimToken, attempt: 1, state: "FAILED" },
+        { id: running.claimToken, attempt: 1, state: firstRunState },
         { id: resumed!.claimToken, attempt: 2, state: "RUNNING" },
       ]);
     } finally {

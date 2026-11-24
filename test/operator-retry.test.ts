@@ -9,7 +9,7 @@ import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { seedRepositories } from "./fixtures/repositories.js";
+import { activeReviewJobs, seedRepositories } from "./fixtures/repositories.js";
 
 /** The operator stop that a retry of the job would release, if there is one. */
 function stopTokenOf(repositories: Repositories, jobId: string): string | undefined {
@@ -63,7 +63,7 @@ async function fixture(
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
   await api.requestReview!("https://github.com/acme/widget/pull/7");
   const claimed = options.queued
-    ? repositories.listActiveReviewJobs(repository.id)[0]
+    ? activeReviewJobs(database, repositories, repository.id)[0]
     : repositories.claimNextReviewJob();
   if (!claimed) {
     database.close();
@@ -304,7 +304,7 @@ test.each([
     setSystemTime(start + 1_000);
     await expect(f.api.retryReview!(f.claimed.id)).rejects.toThrow("persisted queue timestamp is invalid");
     expect(stopTokenOf(f.repositories, f.claimed.id)).toBe(stopToken);
-    expect(f.repositories.listActiveReviewJobs("repo")).toEqual([]);
+    expect(activeReviewJobs(f.database, f.repositories, "repo")).toEqual([]);
     expect(
       f.database.sqlite.query("SELECT state, requested_at FROM review_jobs WHERE id = ?").get(f.claimed.id),
     ).toEqual({
@@ -356,7 +356,7 @@ test.each([0, -1_000])("queued cancellation fences survive durable retry with cl
     expect(f.claimed.requestEpoch).toBe(new Date(queueTime - 10_000).toISOString());
     setSystemTime(queueTime + offset);
     expect((await f.retry()).status).toBe(202);
-    const queued = f.repositories.listActiveReviewJobs("repo")[0]!;
+    const queued = activeReviewJobs(f.database, f.repositories, "repo")[0]!;
     expect(queued.id).toBe(f.claimed.id);
     expect(queued.requestEpoch).toBe(new Date(queueTime + offset).toISOString());
     expect(queued.evidenceEpoch).not.toBe(f.claimed.evidenceEpoch);
@@ -365,15 +365,15 @@ test.each([0, -1_000])("queued cancellation fences survive durable retry with cl
     // Reopen the actual SQLite file before exercising both cancellation identities.
     reopened = new ParangDatabase(path);
     const repositories = new Repositories(reopened);
-    expect(repositories.listActiveReviewJobs("repo")[0]).toEqual(queued);
+    expect(activeReviewJobs(reopened, repositories, "repo")[0]).toEqual(queued);
     expect(
       repositories.cancelDashboardQueuedJob(queued.id, "cancelled_by_dashboard", f.claimed.requestedAt, 0).outcome,
     ).toBe("terminal"); // Storage's stale-identity result; control maps it to CONFLICT.
-    expect(repositories.listActiveReviewJobs("repo")[0]).toEqual(queued);
+    expect(activeReviewJobs(reopened, repositories, "repo")[0]).toEqual(queued);
     expect(
       repositories.cancelDashboardQueuedJob(queued.id, "cancelled_by_dashboard", queued.requestedAt, 0).outcome,
     ).toBe("cancelled");
-    expect(repositories.listActiveReviewJobs("repo")).toEqual([]);
+    expect(activeReviewJobs(reopened, repositories, "repo")).toEqual([]);
   } finally {
     setSystemTime();
     reopened?.close();

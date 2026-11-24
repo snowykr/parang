@@ -419,23 +419,6 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
     database.close();
   }
 });
-test("completed review detail retains the publication body for reconciliation", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
-    const job = repositories.claimNextReviewJob();
-    if (!job?.claimToken) throw new Error("review job was not claimed");
-    repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", { publicationBody: "durable review" });
-
-    expect(repositories.getCompletedReviewDetail(repository.id, 7, head)).toEqual({
-      publicationBody: "durable review",
-    });
-  } finally {
-    database.close();
-  }
-});
 test("documented daemon environment includes the repository lifecycle webhook URL", async () => {
   const environment = await Bun.file("systemd/parang.env.example").text();
   const service = await Bun.file("systemd/parang.service").text();

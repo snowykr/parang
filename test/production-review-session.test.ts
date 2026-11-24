@@ -34,6 +34,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { activeReviewJobs } from "./fixtures/repositories.js";
 
 let fixtureWorkspaceRoot: string;
 
@@ -5333,7 +5334,7 @@ for (const running of [false, true]) {
           });
         else {
           expect(execution).toBeUndefined();
-          expect(repositories.listActiveReviewJobs(repository.id)).toEqual([
+          expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
             expect.objectContaining({ headSha, state: "QUEUED" }),
           ]);
         }
@@ -6102,14 +6103,14 @@ test("#73 head-first: a review published under a superseded same-head request ep
     // the edited head was neither polled nor admitted again.
     expect(repolled).toEqual([]);
     expect(requestRow()).toEqual({ request_epoch: liveEpoch, cleared_reason: "review_submitted" });
-    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([]);
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([]);
 
     // A genuinely new request on the same head still earns one new review.
     authority.requested = true;
     authority.requestedAt = laterEpoch;
     observeRequest(laterEpoch);
     expect(await pollPendingCiOnce(repositories, harness.control)).toHaveLength(1);
-    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
       expect.objectContaining({ id: job.id, headSha, state: "QUEUED", requestEpoch: laterEpoch }),
     ]);
     expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
@@ -6118,7 +6119,7 @@ test("#73 head-first: a review published under a superseded same-head request ep
     expect(harness.posts[1]).toMatchObject({ event: "APPROVE", commit_id: headSha });
     expect(requestRow()).toEqual({ request_epoch: laterEpoch, cleared_reason: "review_submitted" });
     expect(await pollPendingCiOnce(repositories, harness.control)).toEqual([]);
-    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([]);
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([]);
   } finally {
     database.close();
   }
@@ -6224,7 +6225,7 @@ test.each([
       completion_code: "head_changed",
     });
 
-    const first = repositories.listActiveReviewJobs(repository.id);
+    const first = activeReviewJobs(database, repositories, repository.id);
     if (replacement === "unassigned") {
       expect(first).toEqual([]);
       expect(await harness.control.discoverOpenPullRequests!(repository)).toEqual([]);
@@ -6278,7 +6279,7 @@ test("#73 head-first: typed coherent admission drift queues the latest head with
     expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
     expect(harness.posts).toEqual([]);
     expect(harness.launches()).toBe(0);
-    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
       expect.objectContaining({ headSha: advancedHead, state: "QUEUED" }),
     ]);
   } finally {

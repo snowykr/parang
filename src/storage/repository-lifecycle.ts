@@ -445,24 +445,6 @@ export class RepositoryLifecycle {
   protected supersedeLiveReviewJob(jobId: string, _reviewConfigId: string | null, _policyDigest?: string): void {
     this.cancelLiveReviewJob(jobId, "review_config_changed", "review_config_changed");
   }
-  /** Updates only the durable CI admission policy for an existing repository. */
-  setRequirePassedCi(id: string, requirePassedCi: boolean): "updated" | "not_found" {
-    if (typeof requirePassedCi !== "boolean") throw new TypeError("requirePassedCi must be a boolean");
-    return this.database.transaction(() => {
-      const result = this.database.sqlite
-        .query("UPDATE repositories SET require_passed_ci = ?, updated_at = ? WHERE id = ?")
-        .run(bool(requirePassedCi), now(), id);
-      return result.changes === 1 ? "updated" : "not_found";
-    });
-  }
-  setCiSource(id: string, source: "rest_check_runs" | "graphql_status_check_rollup"): "updated" | "not_found" {
-    if (source !== "rest_check_runs" && source !== "graphql_status_check_rollup")
-      throw new TypeError("unsupported CI source");
-    const result = this.database.sqlite
-      .query("UPDATE repositories SET ci_source = ?, updated_at = ? WHERE id = ?")
-      .run(source, now(), id);
-    return result.changes === 1 ? "updated" : "not_found";
-  }
   /** Persists webhook intent before any external GitHub side effect. */
   setUseWebhookIntent(id: string, useWebhook: boolean): "updated" | "not_found" {
     if (typeof useWebhook !== "boolean") throw new TypeError("useWebhook must be a boolean");
@@ -549,13 +531,6 @@ export class RepositoryLifecycle {
       return result.changes === 1;
     });
   }
-  listWebhookLifecyclePending(limit = 100): readonly RepositoryInput[] {
-    if (!Number.isSafeInteger(limit) || limit < 1)
-      throw new TypeError("webhook lifecycle limit must be a positive safe integer");
-    return this.listRepositories()
-      .filter((repository) => repository.webhookState !== "disabled" && repository.webhookState !== "enabled")
-      .slice(0, Math.min(limit, 500));
-  }
   private appendWebhookAudit(repositoryId: string, eventType: string, detail: Readonly<Record<string, unknown>>): void {
     this.database.sqlite
       .query(
@@ -638,11 +613,6 @@ export class RepositoryLifecycle {
   }
   getEnabledRepository(id: string): RepositoryInput | undefined {
     return this.listEnabledRepositories().find((repository) => repository.id === id);
-  }
-  getEnabledRepositoryByExternalId(provider: Provider, externalId: string): RepositoryInput | undefined {
-    return this.listEnabledRepositories().find(
-      (repository) => repository.provider === provider && repository.externalId === externalId,
-    );
   }
 
   /** Status of the listed repositories, the ones `repo list` shows. */
@@ -740,24 +710,6 @@ export class RepositoryLifecycle {
     );
   }
 
-  /** Records a delivery body and rejects identifier reuse with another body. */
-  recordWebhookDelivery(provider: Provider, deliveryId: string, payloadHash: string): boolean {
-    return this.database.transaction(() => {
-      const existing = this.database.sqlite
-        .query<{ payload_hash: string }, [string]>("SELECT payload_hash FROM webhook_deliveries WHERE delivery_id = ?")
-        .get(deliveryId);
-      if (existing) {
-        if (existing.payload_hash !== payloadHash) throw new DeliverySecurityError(deliveryId);
-        return false;
-      }
-      this.database.sqlite
-        .query(
-          "INSERT INTO webhook_deliveries (delivery_id, provider, payload_hash, received_at, state) VALUES (?, ?, ?, ?, 'RECORDED')",
-        )
-        .run(deliveryId, provider, payloadHash, now());
-      return true;
-    });
-  }
   /** Claims an unprocessed, matching delivery. An expired claim is recoverable after a crash. */
   claimWebhookDelivery(
     provider: Provider,

@@ -15,6 +15,7 @@ import {
 import type { CiObservation } from "../src/workers/ci-gate.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { activeReviewJobs } from "./fixtures/repositories.js";
 
 const repository = {
   id: "repo-1",
@@ -1045,7 +1046,7 @@ test("FAILED and a later PASSED leave a claimed same-head review running without
     expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
     expect(await work()).toBeFalse();
     expect(executions).toBe(0);
-    expect(repositories.listActiveReviewJobs(repository.id)).toEqual([
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
       expect.objectContaining({ id: running.id, state: "RUNNING" }),
     ]);
   } finally {

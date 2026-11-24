@@ -17,6 +17,7 @@ import {
   publicationMarkerV2,
   UnresolvedPostSettleError,
 } from "../src/storage/repository-types.js";
+import { deferClaimedReview } from "./fixtures/repositories.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
 const reviewDescriptionIdentity = {
@@ -3167,7 +3168,7 @@ test("attempt-less public cancellation cannot stop a newer retry", async () => {
       reviewJobIdentity("b".repeat(40), "c".repeat(64)),
     );
     const first = repositories.claimNextReviewJob()!;
-    expect(repositories.retryReviewJob(first.id, first.claimToken!, "runtime_failure", 3)).toBeTrue();
+    expect(deferClaimedReview(repositories, first)).toBeTrue();
     const second = repositories.claimNextReviewJob()!;
     const before = repositories.dashboardReviewExecutions();
     let dispatched = 0;
