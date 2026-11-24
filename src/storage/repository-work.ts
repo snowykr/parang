@@ -390,6 +390,9 @@ export interface CiObservationAdmissionOutcome {
   readonly cancelledClaims: readonly CiCancelledReviewClaim[];
 }
 
+/** The least wait before a review deferred by a failure before its publication intent runs again. */
+const PRE_INTENT_DEFERRAL_DELAY_MS = 60_000;
+
 function terminalError(error: string): string {
   const sanitized = error
     .replace(/[\u0000-\u001F\u007F]/g, " ")
@@ -5660,17 +5663,21 @@ export class RepositoryWork extends RepositoryLifecycle {
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
     return this.database.transaction(() => {
+      // The publication intent this run deferred, whose own retry budget then
+      // applies. An intent an earlier run deferred does not own this deferral:
+      // a later failure before the intent is a pre-intent failure, bounded below.
       const intent = this.database.sqlite
         .query<
           { retry_count: number; retry_limit: number; retry_not_before: string | null },
-          [string]
+          [string, string]
         >(`SELECT intents.retry_count, intents.retry_limit, intents.retry_not_before
         FROM action_reservations AS actions JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
         JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
         WHERE actions.owner_job_id = ? AND actions.owner_job_epoch = jobs.evidence_epoch
           AND actions.state = 'DEFERRED' AND intents.state = 'DEFERRED'
+          AND intents.updated_at >= (SELECT runs.started_at FROM review_runs AS runs WHERE runs.id = ?)
         ORDER BY intents.updated_at DESC LIMIT 1`)
-        .get(jobId);
+        .get(jobId, claimToken);
       const bounded =
         completion.code === "review_session_stale" ||
         (intent === null &&
@@ -5714,7 +5721,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         retryNotBefore ??
         intent?.retry_not_before ??
         new Date(
-          Date.now() + Math.min(15 * 60_000, 1_000 * 2 ** Math.max(0, (intent?.retry_count ?? 1) - 1)),
+          Date.now() +
+            (intent === null && completion.code !== "review_session_stale"
+              ? // A failure before the intent (GitHub briefly unavailable, say) waits out
+                // a short outage instead of spending its three attempts in seconds.
+                PRE_INTENT_DEFERRAL_DELAY_MS
+              : Math.min(15 * 60_000, 1_000 * 2 ** Math.max(0, (intent?.retry_count ?? 1) - 1))),
         ).toISOString();
       if (
         !this.requeueClaimedReviewJob(
