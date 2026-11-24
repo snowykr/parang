@@ -86,7 +86,6 @@ export interface ReviewCompletion {
   readonly policyDigest?: string;
   readonly retryNotBefore?: string;
 }
-export type ReviewExecutionOutcome = ReviewCompletion;
 
 /** Rejects contradictory typed outcomes before they can become durable state. */
 export function assertReviewCompletion(outcome: ReviewCompletion): void {
@@ -171,16 +170,6 @@ export interface PublicationIntentV2Identity {
   readonly descriptionSnapshotKey: string;
 }
 
-export type PublicationActionStateV2 =
-  | "PENDING"
-  | "DEFERRED"
-  | "RESERVED"
-  | "POST_FENCED"
-  | "AMBIGUOUS"
-  | "RECONCILING"
-  | "CONFIRMED"
-  | "ABSENT"
-  | "RELEASED";
 export type PublicationTarget = "formal_review" | "pr_comment";
 
 export class PublicationIdentityConflictError extends Error {
@@ -666,18 +655,6 @@ export interface DashboardCompletedReview {
  * rank competing feeds.  Every card is keyed by repository and pull request
  * number and carries the exact head that authorised the projection.
  */
-export type DashboardCardKind =
-  | "REQUESTED_AWAITING_CI"
-  | "REQUESTED_AWAITING_ADMISSION"
-  | "CI_BLOCKED"
-  | "QUEUED"
-  | "RUNNING"
-  | "PUBLICATION_RECONCILING"
-  | "PUBLICATION_RETRYING"
-  | "OWNER_CONFIRMATION"
-  | "COMPLETED"
-  | "INACTIVE";
-
 export type DashboardCancellationTarget =
   | { readonly kind: "execution"; readonly attempt: number }
   | { readonly kind: "queued"; readonly queuedAt: string; readonly afterAttempt: number };
@@ -882,13 +859,6 @@ export interface DashboardRequestedReview {
   readonly ciDisposition?: RequestedReviewCiDisposition;
   readonly ciStatus?: CiStatus;
 }
-export interface MergedReviewDismissal {
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly submittedAt: string;
-  readonly dismissedAt: string;
-}
 export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
 /** Dashboard-only completed-card presentation dismissal; it never changes PR or review lifecycle state. */
 export type DismissCompletedCardOutcome = "dismissed" | "not_found" | "conflict";
@@ -1001,15 +971,6 @@ export interface StartupReconciliation {
   /** Incomplete controller sessions cancelled with their lanes. */
   readonly cancelledReviewSessions?: number;
   readonly ambiguousActions: number;
-}
-export interface AmbiguousActionReservation {
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly actionKey: string;
-  readonly observedDescriptionDigest?: string;
-  readonly projectionDigest?: string;
-  readonly descriptionSnapshotKey?: string;
 }
 export interface PendingCiObservation {
   readonly repositoryId: string;

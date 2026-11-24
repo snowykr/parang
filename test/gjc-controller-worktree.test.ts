@@ -10,9 +10,7 @@ import {
   controllerWorktreeMarkerName,
   controllerWorktreeName,
   createControllerWorktree,
-  createExactHeadCheckoutDescriptorV1,
   parseControllerWorktreeName,
-  preflightExactHeadCheckoutV1,
   readControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
 } from "../src/runtime/gjc-controller-worktree.js";
@@ -253,15 +251,6 @@ test("authorized reaping requires an exact marker commitment", async () => {
         headSha: "a".repeat(40),
         baseSha: "b".repeat(40),
       });
-      const descriptor = createExactHeadCheckoutDescriptorV1({
-        workspaceRoot: workspace,
-        checkoutName: name,
-        headSha: "a".repeat(40),
-        baseSha: "b".repeat(40),
-        mergeBase: "a".repeat(40),
-        snapshotDigest: "c".repeat(64),
-      });
-      expect(await preflightExactHeadCheckoutV1(descriptor)).toMatchObject({ ok: true, path });
       const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
       const markerPath =
         parseControllerWorktreeName(name)?.attemptId === undefined

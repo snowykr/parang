@@ -66,10 +66,6 @@ export function array(value: unknown, message: string): readonly unknown[] {
   return value;
 }
 
-export function paginatedArray(output: string, message: string): readonly unknown[] {
-  const pages = array(parseJson(output), message);
-  return pages.every(Array.isArray) ? pages.flat() : pages;
-}
 export function slurpedPaginatedArray(output: string, message: string): readonly unknown[] {
   const pages = array(parseJson(output), message);
   if (!pages.every(Array.isArray)) throw new Error(message);

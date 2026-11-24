@@ -1,11 +1,6 @@
-import type { OutboxMessage, Repositories, ReviewJob } from "../storage/repositories.js";
+import type { Repositories, ReviewJob } from "../storage/repositories.js";
 import { assertReviewCompletion, type ReviewCompletion } from "../storage/repository-types.js";
 
-export type { ReviewCompletion as ReviewExecutionOutcome } from "../storage/repository-types.js";
-
-export interface ScheduledWork {
-  readonly review: ReviewJob | null;
-}
 export interface ReviewExecution {
   readonly verdict?: "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
   readonly detail: import("../contracts/canonical.js").JsonValue;
@@ -20,11 +15,6 @@ function isCancellation(error: unknown): boolean {
   return error instanceof DOMException
     ? error.name === "AbortError"
     : error instanceof Error && error.name === "AbortError";
-}
-
-/** Claims at most one durable review job; callers may safely poll this from many workers. */
-export function claimScheduledWork(repositories: Repositories): ScheduledWork {
-  return { review: repositories.claimNextReviewJob() };
 }
 
 /** Runs a single claimed review with durable terminal state on success or failure. */
@@ -105,29 +95,6 @@ export async function runOneReview(
       ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
       ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
     });
-    throw error;
-  }
-  return true;
-}
-/** Dispatches one durable outbox message, returning it to pending after a delivery failure. */
-export async function dispatchOneOutbox(
-  repositories: Repositories,
-  dispatch: (message: OutboxMessage) => Promise<void>,
-  retryAt: (error: unknown) => string,
-): Promise<boolean> {
-  const message = repositories.claimNextOutboxMessage();
-  if (!message) return false;
-  if (!message.claimToken) throw new Error(`Outbox message ${message.id} is missing a claim token`);
-  try {
-    await dispatch(message);
-    repositories.markOutboxSent(message.id, message.claimToken);
-  } catch (error) {
-    repositories.retryOutboxMessage(
-      message.id,
-      message.claimToken,
-      error instanceof Error ? error.message : String(error),
-      retryAt(error),
-    );
     throw error;
   }
   return true;
