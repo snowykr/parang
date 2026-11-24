@@ -23,8 +23,13 @@ ignores them; `parang repo list --json` shows what the database holds.
 Notification targets come from `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`,
 `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with
 `PARANG_TELEGRAM_CHAT_ID`); a `[notifications]` table in the file is ignored with
-a warning. Omit `[gjc]` for the built-in default preset. An explicit `gjc.preset`
-must name a valid profile in the service-owned GJC state directory.
+a warning. Omit `[gjc]` for the service default preset (`review-luna`), which must then
+be a profile of the GJC directory as well. An explicit `gjc.preset`
+must name a valid profile in the service-owned GJC state directory. The review
+worker checks the preset of its startup configuration against the model profiles
+of `PARANG_GJC_AGENT_DIR` and refuses to start, naming the profiles it found, when
+the preset is not one of them. `parang config validate <path>` runs the same check
+when `PARANG_GJC_AGENT_DIR` is set and otherwise reports it as skipped.
 
 The review worker rereads its original configuration file at the start of each review
 execution and captures `gjc.preset` for that run. Changing it requires no restart:

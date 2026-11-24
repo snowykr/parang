@@ -171,7 +171,7 @@ Worker를 시작하기 전에 아래 명령으로 **그 전용 디렉터리의**
 GJC_CODING_AGENT_DIR="$PARANG_GJC_AGENT_DIR" ./node_modules/.bin/gjc
 ```
 
-다른 프리셋을 사용하려면 설정 파일에 다음 테이블을 추가합니다. 이름은 전용 GJC 디렉터리에 실제로 설정된 프리셋과 일치해야 합니다.
+다른 프리셋을 사용하려면 설정 파일에 다음 테이블을 추가합니다. 이름은 전용 GJC 디렉터리에 실제로 설정된 프리셋과 일치해야 합니다. 그 디렉터리에 없는 프리셋이면 worker는 시작하지 않고 찾은 프로필 목록을 알려 줍니다. `PARANG_GJC_AGENT_DIR`이 설정되어 있으면 `parang config validate <path>`도 같은 검사를 합니다.
 
 ```toml
 [gjc]

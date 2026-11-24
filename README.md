@@ -171,7 +171,7 @@ Before starting the worker, use the following command to configure model authent
 GJC_CODING_AGENT_DIR="$PARANG_GJC_AGENT_DIR" ./node_modules/.bin/gjc
 ```
 
-To select another preset, add this table to your configuration. The name must match a preset actually configured in the dedicated GJC directory.
+To select another preset, add this table to your configuration. The name must match a preset actually configured in the dedicated GJC directory. The worker refuses to start with a preset that is not there and lists the profiles it found; `parang config validate <path>` runs the same check when `PARANG_GJC_AGENT_DIR` is set.
 
 ```toml
 [gjc]

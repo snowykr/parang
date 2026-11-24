@@ -1,3 +1,4 @@
+import { GjcPresetError } from "../config/gjc-preset.js";
 import { ConfigError, loadConfigFile } from "../config/load.js";
 import {
   ControlError,
@@ -8,6 +9,7 @@ import {
 import { isGitHubPublicationLogin } from "../github-user/types.js";
 import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { redactLogFields, StructuredLogger } from "../observability/logger.js";
+import { validateConfiguredGjcPreset } from "../runtime/gjc-profiles.js";
 import { runDaemon } from "./daemon/run.js";
 import type { RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
@@ -21,7 +23,9 @@ export interface CliDependencies {
   readonly control?: ControlService;
   readonly createControl?: (endpoint?: string) => ControlService;
   readonly repositories?: RepositoryHostBindingCliApi;
-  readonly loadConfig?: (path: string) => Promise<{ readonly warnings?: readonly string[] }>;
+  readonly loadConfig?: (
+    path: string,
+  ) => Promise<{ readonly warnings?: readonly string[]; readonly gjc?: { readonly preset: string } }>;
   readonly startDaemon?: (configPath: string) => Promise<void>;
   readonly startReviewWorker?: (configPath: string) => Promise<void>;
   readonly io?: CliIo;
@@ -526,13 +530,24 @@ const localCommands: readonly LocalCommand[] = [
     path: ["config", "validate"],
     usage: "config validate <path>",
     summary: "Validate a configuration file without contacting the control service.",
-    details: [],
+    details: [
+      "With PARANG_GJC_AGENT_DIR set, gjc.preset is also checked against the model profiles of that GJC directory.",
+    ],
     positionals: [positional("path", "Configuration file path", pathValue)],
     options: noOptions,
     writesOutput: true,
     run: async ({ positionals }, dependencies) => {
       const config = await (dependencies.loadConfig ?? loadConfigFile)(positionals[0] as string);
-      return { valid: true, warnings: config.warnings ?? [] };
+      // The preset is checked where the review worker finds its model profiles.
+      const agentDir = process.env.PARANG_GJC_AGENT_DIR;
+      if (agentDir) await validateConfiguredGjcPreset(config.gjc?.preset, agentDir);
+      return {
+        valid: true,
+        warnings: [
+          ...(config.warnings ?? []),
+          ...(agentDir ? [] : ["gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set"]),
+        ],
+      };
     },
   },
 ];
@@ -697,6 +712,7 @@ function localErrorMessage(error: unknown, path: readonly string[]): string {
       return "Publisher host does not match the configured GitHub host";
     return "Local configuration is invalid; check the configuration file and settings";
   }
+  if (error instanceof GjcPresetError) return error.message;
   if (error instanceof Error) {
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
     if (known !== undefined) return known;

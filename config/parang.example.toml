@@ -12,6 +12,9 @@
 # queued reviews. Running reviews keep their captured preset. Use atomic file
 # replacement: unreadable/invalid configuration fails execution rather than
 # silently using the previous preset. GJC rejects unavailable profile names.
+# The review worker refuses to start when gjc.preset is not a profile of
+# PARANG_GJC_AGENT_DIR; `parang config validate` checks it too when that
+# variable is set.
 # Preset-only changes do not change admission policy or reopen completed work.
 # This reloads only the execution preset, not other daemon configuration.
 # Operate one daemon per durable database. On restart, recovery replays only

@@ -268,19 +268,34 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 test.each([
-  ["unset", undefined, 0, "60"],
-  ["45", "45", 0, "45"],
-  ["0", "0", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791"],
-  ["abc", "abc", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791"],
-  ["35792", "35792", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791"],
+  ["unset", undefined, 0, "60", undefined],
+  ["45", "45", 0, "45", undefined],
+  ["0", "0", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791", undefined],
+  ["abc", "abc", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791", undefined],
+  ["35792", "35792", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791", undefined],
+  ["a configured gjc.preset", undefined, 0, "60", "team-review"],
+  ["an unknown gjc.preset", undefined, 1, "GJC model profile is unavailable: missing-preset", "missing-preset"],
 ] as const)(
-  "review-worker start reads PARANG_REVIEW_DEADLINE_MINUTES: %s",
-  async (_label, minutes, exitCode, expected) => {
+  "review-worker start reads PARANG_REVIEW_DEADLINE_MINUTES and checks gjc.preset: %s",
+  async (_label, minutes, exitCode, expected, preset) => {
     const f = fixture();
     let child: ReturnType<typeof Bun.spawn> | undefined;
     try {
       const configPath = join(f.directory, "config.toml");
-      await writeFile(configPath, "[providers.github]\n");
+      await writeFile(configPath, `[providers.github]\n${preset === undefined ? "" : `[gjc]\npreset = "${preset}"\n`}`);
+      // The dedicated GJC directory offers the default preset and one more.
+      const agentDir = join(f.directory, "gjc-agent");
+      mkdirSync(agentDir);
+      await writeFile(
+        join(agentDir, "models.yml"),
+        ["review-luna", "team-review"]
+          .map(
+            (name) =>
+              `  ${name}:\n    required_providers: [openai-codex]\n    model_mapping:\n      default: openai-codex/gpt-6-luna:low\n`,
+          )
+          .join("")
+          .replace(/^/, "profiles:\n"),
+      );
       const fixturePath = join(f.directory, "worker.ts");
       const production = new URL("../src/runtime/production.ts", import.meta.url).pathname;
       await writeFile(
@@ -310,6 +325,7 @@ await import(${JSON.stringify(new URL("../src/cli/bin.ts", import.meta.url).path
         PARANG_DATABASE_PATH: f.path,
         PARANG_WORKSPACE_ROOT: join(f.directory, "workspaces"),
         PARANG_WORKER_METRICS_PORT: String(port),
+        PARANG_GJC_AGENT_DIR: agentDir,
       };
       delete environment.PARANG_REVIEW_DEADLINE_MINUTES;
       if (minutes !== undefined) environment.PARANG_REVIEW_DEADLINE_MINUTES = minutes;

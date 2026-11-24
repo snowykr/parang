@@ -439,9 +439,18 @@ test("local daemon, worker, and config validation remain independent from contro
     `daemon:${process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"}`,
     `worker:${process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"}`,
   ]);
-  expect(await runCli(["config", "validate", "custom.toml"], dependencies)).toBe(0);
+  const agentDir = process.env.PARANG_GJC_AGENT_DIR;
+  delete process.env.PARANG_GJC_AGENT_DIR;
+  try {
+    expect(await runCli(["config", "validate", "custom.toml"], dependencies)).toBe(0);
+  } finally {
+    if (agentDir !== undefined) process.env.PARANG_GJC_AGENT_DIR = agentDir;
+  }
   expect(loadedPath).toBe("custom.toml");
-  expect(JSON.parse(output.stdout[0]!)).toEqual({ valid: true, warnings: [] });
+  expect(JSON.parse(output.stdout[0]!)).toEqual({
+    valid: true,
+    warnings: ["gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set"],
+  });
   expect(await runCli(["review-worker", "extra"], dependencies)).toBe(2);
   expect(started).toHaveLength(2);
 
@@ -459,6 +468,42 @@ test("local daemon, worker, and config validation remain independent from contro
     error: { code: "USAGE", message: "Local configuration is invalid; check the configuration file and settings" },
   });
 });
+
+test("config validate checks gjc.preset against the GJC agent directory", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "parang-cli-gjc-"));
+  const previous = process.env.PARANG_GJC_AGENT_DIR;
+  process.env.PARANG_GJC_AGENT_DIR = agentDir;
+  try {
+    await Bun.write(
+      join(agentDir, "models.yml"),
+      "profiles:\n  team-review:\n    required_providers: [openai-codex]\n    model_mapping:\n      default: openai-codex/gpt-6-luna:low\n",
+    );
+    const known = fakeIo();
+    expect(
+      await runCli(["config", "validate", "x.toml"], {
+        io: known.io,
+        loadConfig: async () => parseConfig({ providers: {}, gjc: { preset: "team-review" } }),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(known.stdout[0]!)).toEqual({ valid: true, warnings: [] });
+    for (const json of [false, true]) {
+      const unknown = fakeIo();
+      expect(
+        await runCli(["config", "validate", "x.toml", ...(json ? ["--json"] : [])], {
+          io: unknown.io,
+          loadConfig: async () => parseConfig({ providers: {}, gjc: { preset: "missing-preset" } }),
+        }),
+      ).toBe(1);
+      const message = json ? jsonError(unknown).error.message : unknown.stderr[0]!;
+      expect(message).toContain("GJC model profile is unavailable: missing-preset");
+      expect(message).toContain("team-review");
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PARANG_GJC_AGENT_DIR;
+    else process.env.PARANG_GJC_AGENT_DIR = previous;
+    await rm(agentDir, { recursive: true, force: true });
+  }
+}, 30_000);
 
 const repository: RepositoryConfig = {
   id: "widget",

@@ -5,6 +5,7 @@ import { startWebhookServer } from "../http/server.js";
 import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
+import { validateConfiguredGjcPreset } from "../runtime/gjc-profiles.js";
 import { sweepStaleReviewProviderViews } from "../runtime/gjc-review-provider-view.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
 import { disableProcessDumpable } from "../runtime/process-hardening.js";
@@ -84,6 +85,9 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       DEFAULT_REVIEW_DEADLINE_MINUTES,
       MAX_REVIEW_DEADLINE_MINUTES,
     );
+    // Refuse a preset the review session could not activate before taking any work.
+    if (runtime === undefined)
+      await validateConfiguredGjcPreset(config.gjc?.preset, requiredEnvironment("PARANG_GJC_AGENT_DIR"));
     if (shutdown.signal.aborted) return;
     // A crashed review can leave its private provider view behind. This worker is
     // the only owner of those directories, so each start removes abandoned ones.

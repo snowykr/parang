@@ -220,7 +220,11 @@ enabled = true
   expect(errors).toEqual([]);
   const validated = JSON.parse(output.join("")) as { ok: boolean; data: { valid: boolean; warnings: string[] } };
   expect(validated.ok).toBeTrue();
-  expect(validated.data.warnings).toEqual(messages);
+  // The same warning as the daemon's, plus the preset check that needs the GJC directory.
+  expect(validated.data.warnings).toEqual([
+    ...messages,
+    ...(process.env.PARANG_GJC_AGENT_DIR ? [] : ["gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set"]),
+  ]);
 }, 60_000);
 
 test("a dashboard-added repository also listed in the file under another id does not stop the daemon", async () => {
