@@ -16,6 +16,13 @@ export interface DaemonDiagnostic {
   readonly component: "webhook" | "reconciliation" | "review-worker" | "outbox" | "cleanup" | "control-service";
   readonly error: unknown;
 }
+/** One lifecycle discovery read of a repository; see `DaemonRuntime.discoverOpenPullRequests`. */
+export interface DiscoveryPass {
+  readonly full: boolean;
+  readonly previous?: ReadonlyMap<number, string>;
+  readonly unchanged: Set<string>;
+  readonly listing: Map<number, string>;
+}
 type ReviewRequestCheck = boolean | { readonly requested: boolean; readonly requestEpoch: string };
 
 function reviewRequestIsActive(check: ReviewRequestCheck): boolean {
@@ -54,14 +61,16 @@ export interface DaemonRuntime {
   readonly webhookHeartbeatIntervalMs?: number;
   /**
    * Authenticated startup and periodic discovery of currently open GitHub pull requests.
-   * The lifecycle passes `pass`, and only its passes update the runtime's memory of
-   * validated listings. On a light pass (`full: false`), listed requests that match the
-   * last validation are not read again: their `number:headSha` keys are added to
-   * `unchanged` and only freshly validated requests are returned.
+   * The lifecycle passes `pass` with the listing it last applied for this repository as
+   * `previous`. On a light pass (`full: false`), listed requests that match `previous`
+   * are not read again: their `number:headSha` keys are added to `unchanged` and only
+   * freshly validated requests are returned. The listing just read is written to
+   * `listing`; the lifecycle keeps it as the next `previous` only once it has applied
+   * the result.
    */
   readonly discoverOpenPullRequests?: (
     repository: RepositoryConfig,
-    pass?: { readonly full: boolean; readonly unchanged: Set<string> },
+    pass?: DiscoveryPass,
   ) => Promise<readonly CiObservation[]>;
   /**
    * Resolves an explicitly requested PR from one authenticated coherent PR/CI/description observation;
@@ -430,6 +439,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   let refreshingCompleted = false;
   // Every pass lists review requests; every 4th pass re-validates all of them.
   let discoveryPass = 0;
+  // The review-request listing of each repository as last applied by discovery.
+  const appliedListings = new Map<string, ReadonlyMap<number, string>>();
   let lastCompletedRefreshAt = 0;
   const reconciliationCadenceMs = runtime.reconciliationIntervalMs ?? 30_000;
 
@@ -493,7 +504,16 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         if (stopped) break;
         const repository = policyRepository(stored);
         const unchanged = new Set<string>();
-        const discovered = await runtime.discoverOpenPullRequests(repository, { full, unchanged });
+        const listing = new Map<number, string>();
+        // A pass that fails before the end leaves no memory, so the next one reads every listed request.
+        const previous = appliedListings.get(repository.id);
+        appliedListings.delete(repository.id);
+        const discovered = await runtime.discoverOpenPullRequests(repository, {
+          full,
+          ...(previous === undefined ? {} : { previous }),
+          unchanged,
+          listing,
+        });
         if (stopped) break;
         const unique = new Set<string>();
         const uniquePullRequests = new Set<number>();
@@ -583,6 +603,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             throw new Error("CI refresh did not return the discovered pull request's exact head");
           await applyCiObservation(repository, pending, observation);
         }
+        appliedListings.set(repository.id, listing);
         repositories.recordDiscoveryHealth(repository.id, "open_prs", "success");
         runtime.metrics?.api("discover_open", "success");
       }

@@ -875,7 +875,9 @@ What the upgrade does to existing state:
   reads only those that are new or whose head, base, draft state or reviewer
   assignment changed; a request that disappears from that list is cleared on
   that same cadence. Every fourth cadence still re-reads all of them, and a
-  failed full pass is repeated in full on the next cadence. A review and a
+  failed full pass is repeated in full on the next cadence. A repository whose
+  pass failed at any step has all of its listed requests read again on its next
+  cadence, so a request read just before the failure is not skipped. A review and a
   re-request of the same head within one cadence leave the list unchanged and
   wait for the next full pass. That list is now fetched four times as often per
   repository.

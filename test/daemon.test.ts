@@ -5299,6 +5299,23 @@ test("#29: a failed full pass makes the next cadence a full pass", async () => {
   expect([...segments[5]!.slice(1)].sort()).toEqual([...fullRead(7), ...fullRead(8)].sort());
   expect(segments[6]).toEqual(["list"]);
 });
+test("#29: a light pass that fails after the listing was read still reads a fresh request on the next cadence", async () => {
+  const upsert = spyOn(Repositories.prototype, "upsertReviewRequest").mockImplementationOnce(() => {
+    throw new Error("disk I/O error");
+  });
+  try {
+    const { segments, open } = await runDiscoveryCadences(
+      (cadence) => (cadence === 0 ? [] : [{ number: 7, head: headSha, reviewers: ["reviewer"] }]),
+      3,
+    );
+    // Cadence 1 read #7 but failed to store it; cadence 2 reads it again instead of trusting the listing.
+    expect([...segments[1]!.slice(1)].sort()).toEqual(fullRead(7));
+    expect([...segments[2]!.slice(1)].sort()).toEqual(fullRead(7));
+    expect(open).toEqual([{ number: 7, head: headSha }]);
+  } finally {
+    upsert.mockRestore();
+  }
+});
 test("#29: a withdrawn review request is cleared on the next cadence", async () => {
   const { segments, open } = await runDiscoveryCadences(
     (cadence) =>
