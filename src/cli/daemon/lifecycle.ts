@@ -10,14 +10,13 @@ import type { Repositories, ReviewJob } from "../../storage/repositories.js";
 import type { CompletedReviewObservation, PendingCiObservation } from "../../storage/repository-types.js";
 import { type DiscoveryHealthComponent, REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
 import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
-import type { ReviewExecution } from "../../workers/scheduler.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 export interface DaemonDiagnostic {
   readonly component: "webhook" | "reconciliation" | "review-worker" | "outbox" | "cleanup" | "control-service";
   readonly error: unknown;
 }
-/** One lifecycle discovery read of a repository; see `DaemonRuntime.discoverOpenPullRequests`. */
+/** One lifecycle discovery read of a repository; see `ControlPlaneRuntime.discoverOpenPullRequests`. */
 export interface DiscoveryPass {
   readonly full: boolean;
   readonly previous?: ReadonlyMap<number, string>;
@@ -40,8 +39,8 @@ function activeAdmittedReviewJob(
   return repositories.getActiveReviewJobForHead(repositoryId, pullRequestNumber, headSha);
 }
 
-/** Composite capabilities for explicit in-process embedding; production roles use narrowed runtimes. */
-export interface DaemonRuntime {
+/** What the control-plane lifecycle uses; review execution has its own `ReviewWorkerRuntime`. */
+export interface ControlPlaneRuntime {
   readonly refreshCi: (
     repository: RepositoryConfig,
     pullRequestNumber: number,
@@ -52,12 +51,8 @@ export interface DaemonRuntime {
     repository: RepositoryConfig,
     pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[],
   ) => Promise<ReadonlyMap<string, CiObservation | undefined>>;
-  readonly executeReview: (job: ReviewJob) => Promise<ReviewExecution>;
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly reconciliationIntervalMs?: number;
-  readonly reviewPollIntervalMs?: number;
-  /** Overrides the periodic review claim heartbeat interval for worker embedding and tests (at most 10s). */
-  readonly reviewHeartbeatIntervalMs?: number;
   readonly webhookClaimLeaseMs?: number;
   readonly webhookHeartbeatIntervalMs?: number;
   /**
@@ -104,10 +99,6 @@ export interface DaemonRuntime {
     pullRequestNumber: number,
     headSha: string,
   ) => Promise<ReviewRequestCheck>;
-  /** Stops active review commands before review-worker shutdown completes. */
-  readonly stopReviewRuntime?: () => Promise<void>;
-  /** Evidence-gated predicate used by the periodic workspace janitor. */
-  readonly isWorktreeReclaimable?: (name: string) => boolean;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
   readonly reconcileClosedPullRequest?: (
     repository: RepositoryConfig,
@@ -122,7 +113,6 @@ export interface DaemonRuntime {
   readonly rateLimitGate?: RateLimitGate;
   readonly webhookDebounceMs?: number;
 }
-export type ControlPlaneRuntime = Omit<DaemonRuntime, "executeReview" | "stopReviewRuntime" | "isWorktreeReclaimable">;
 
 interface WebhookRefreshState {
   readonly pending: Map<

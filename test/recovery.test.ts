@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { provisionRepositoryWebhooks } from "../src/cli/daemon/run.js";
-import { type DaemonRuntime, startDaemonLifecycle } from "../src/cli/main.js";
+import { type ControlPlaneRuntime, startDaemonLifecycle } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
@@ -205,12 +205,7 @@ test("lifecycle keeps a recovered review claimed when its exact head becomes PEN
     repositories.upsertRepository(repository);
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     repositories.claimNextReviewJob();
-    let executeStarted = false;
-    let releaseExecution!: () => void;
-    const executionHeld = new Promise<void>((resolve) => {
-      releaseExecution = resolve;
-    });
-    const runtime: DaemonRuntime = {
+    const runtime: ControlPlaneRuntime = {
       refreshCi: async () => ({
         repositoryId: repository.id,
         pullRequestNumber: 7,
@@ -218,21 +213,13 @@ test("lifecycle keeps a recovered review claimed when its exact head becomes PEN
         status: "PENDING",
         running: true,
       }),
-      executeReview: async () => {
-        executeStarted = true;
-        await executionHeld;
-        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: {} };
-      },
       reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 1_000,
     };
 
     const stop = startDaemonLifecycle(repositories, runtime);
     await new Promise((resolve) => setTimeout(resolve, 20));
     // The claim admitted the head's CI; a later PENDING observation leaves it alone.
-    expect(executeStarted).toBeFalse();
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("RUNNING");
-    releaseExecution();
     await stop();
   } finally {
     database.close();

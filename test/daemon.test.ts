@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DaemonLifecycleStop, DaemonRuntime } from "../src/cli/daemon/lifecycle.js";
+import type { ControlPlaneRuntime, DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
 import { type ReviewWorkerRuntime, startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import {
   createDashboardControls,
@@ -44,7 +44,7 @@ import { deferClaimedReview, seedRepositories } from "./fixtures/repositories.js
 // Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
 function startDaemonLifecycle(
   repositories: Repositories,
-  runtime: DaemonRuntime & ReviewWorkerRuntime,
+  runtime: ControlPlaneRuntime & ReviewWorkerRuntime,
   dispatchPassedReview?: Parameters<typeof startControlPlaneLifecycle>[2],
 ): DaemonLifecycleStop {
   const control = startControlPlaneLifecycle(repositories, runtime, dispatchPassedReview);
