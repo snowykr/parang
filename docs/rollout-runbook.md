@@ -930,9 +930,10 @@ token's account, `publication_prepost_transient`), or whose read of the pull
 request at admission or after the analysis fails with a transient GitHub error
 such as a 502 or a timeout (`github_unavailable`), is deferred and run again
 until its evidence has had three such runs, and then fails visibly with that
-code and the Retry button. A run whose deadline ends its analysis waits 60
-seconds before it runs again; one whose deadline expires after the analysis,
-while its publication is prepared, is queued again after about a second. A
+code and the Retry button. A run stopped by its deadline waits 60 seconds
+before it runs again, except when the deadline fires in the publication step and
+that step returns without posting: then it is queued again after about a second
+(or at the retry time of the publication intent the run deferred). A
 failed publication check or GitHub read waits 60 seconds, so its three runs span
 a few minutes. A finished analysis is not kept across such a
 deferral: the next run analyses again. A failed analysis is reported with its
@@ -1094,8 +1095,9 @@ the schema of the copy it took.
 
 `--cancel` works while the update is scheduled, holding or draining: the runner
 restores concurrency and ends `cancelled` with nothing changed. From the start
-of the stop phase it is refused, and the update ends on the new version or
-rolls back. A cancel before the runner has started,
+of the stop phase it is refused; the update then ends on the new version, rolls
+back, or, when the stop or the backup fails, ends `failed` on the old version.
+A cancel before the runner has started,
 or after it died during the drain, ends the update `cancelled` too. If
 `systemd-run` itself fails, the update ends `failed` with its error at once.
 With `--foreground`, a runner that exits before it finished is recovered by the

@@ -16,9 +16,9 @@ to schema 93. The installed 0.1.0 `parang` has no `update`. On the user units,
 clone `v0.2.0` from GitHub into `~/.local/share/parang/sources/v0.2.0`, install its
 dependencies there (`<PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts`)
 and run `<PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.0` in that tree,
-with the Bun the units use (`PARANG_BUN_SOURCE`, default `~/.bun/bin/bun`)
-(`docs/rollout-runbook.md`, "Updating" > "First upgrade from 0.1.0"); it backs up
-the database and rolls back by itself. The system units, and the manual steps,
+where `<PARANG_BUN_SOURCE>` is the Bun the units use (default `~/.bun/bin/bun`).
+See `docs/rollout-runbook.md`, "Updating" > "First upgrade from 0.1.0". The update
+backs up the database and rolls back by itself. The system units, and the manual steps,
 are in "Appendix: upgrading a schema-82 deployment by hand".
 
 ### Added
