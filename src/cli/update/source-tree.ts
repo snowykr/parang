@@ -39,7 +39,8 @@ export async function describeSource(root: string): Promise<SourceInfo> {
 
 /** Removes credentials (`https://user:token@host/…`) from every URL in `text`, before it is logged or shown. */
 export function withoutCredentials(text: string): string {
-  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@'"]+@/gi, "$1");
+  // Up to the last @ of the authority: a password may contain an unencoded @.
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/'"]*@/gi, "$1");
 }
 
 /** `owner/name` of a GitHub remote URL (https, ssh or scp form), or undefined for any other remote. */

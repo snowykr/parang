@@ -3,7 +3,8 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { acquireNativeFileLock } from "../../runtime/native-child-process.js";
-import { type BackupMeta, listBackups, readBackup } from "./backups.js";
+import { parangRevision } from "../../version.js";
+import { type BackupMeta, readBackup, readHead } from "./backups.js";
 import { readEnvFile } from "./env-file.js";
 import { schemaVersion, vacuumInto, withDatabase } from "./live-db.js";
 import { type RunnerDeps, recoverUpdate, runRollback, runUpdate } from "./runner.js";
@@ -452,7 +453,9 @@ async function launch(
     // The runner exited before it finished: finish its work now, while nothing else holds the lock.
     const release = await takeUpdateLock(deps, deployment.stateDir, `recovery of ${state.id} (pid ${process.pid})`);
     try {
-      const recovered = await recoverUpdate(runnerDeps(deps, deployment.stateDir), ended);
+      const orphan = await readState(deployment.stateDir, state.id);
+      if (isTerminal(orphan)) return orphan;
+      const recovered = await recoverUpdate(runnerDeps(deps, deployment.stateDir), orphan);
       return {
         ...recovered,
         error: `The runner exited with code ${exitCode}; ${recovered.error ?? recovered.outcome}`,
@@ -588,21 +591,21 @@ async function prepareUpdate(
 }
 
 /**
- * The backup a plain `--rollback` returns to: the newest one no rollback restored and no rollback
- * left behind. A backup taken by an update after an older backup was restored belongs to the
- * timeline that rollback discarded; returning to it would jump forward, not back.
+ * The backup a rollback restores: `--backup <id>`, or the one whose update made the running
+ * deployment, which is one step back along its own history.
  */
-export function defaultRollbackTarget(backups: readonly BackupMeta[]): BackupMeta | undefined {
-  return backups.find(
-    (candidate) =>
-      candidate.restoredAt === undefined &&
-      !backups.some(
-        (older) =>
-          older.createdAt < candidate.createdAt &&
-          older.restoredAt !== undefined &&
-          older.restoredAt > (candidate.completedAt ?? candidate.createdAt),
-      ),
-  );
+async function rollbackTarget(backupsDir: string, id: string | undefined): Promise<BackupMeta> {
+  if (id !== undefined) return readBackup(backupsDir, id);
+  const head = await readHead(backupsDir);
+  if (head === null)
+    throw new UpdateError(
+      "There is no backup to roll back to by default: no recorded update made the running deployment; pass --backup <id> to choose one",
+    );
+  if (!existsSync(join(backupsDir, head, "meta.json")))
+    throw new UpdateError(
+      `Backup ${head}, whose update made the running deployment, was removed; pass --backup <id> to choose another`,
+    );
+  return readBackup(backupsDir, head);
 }
 
 async function prepareRollback(
@@ -615,21 +618,14 @@ async function prepareRollback(
     throw new UpdateError(
       "Linger is off for this user, so the rollback runner would stop at logout; run loginctl enable-linger, or use --foreground",
     );
-  const backups = await listBackups(deployment.backupsDir);
-  const backup =
-    options.backup === undefined
-      ? defaultRollbackTarget(backups)
-      : await readBackup(deployment.backupsDir, options.backup);
-  if (backup === undefined) {
-    const restored = backups
-      .filter((candidate) => candidate.restoredAt !== undefined)
-      .sort((left, right) => right.restoredAt!.localeCompare(left.restoredAt!))[0];
-    throw new UpdateError(
-      `There is no backup in ${deployment.backupsDir} to roll back to${restored === undefined ? "" : `: the deployment runs what rollback restored from backup ${restored.id} (${restored.previous.version}), and no older backup is left; pass --backup <id> to choose one`}`,
-    );
-  }
+  const backup = await rollbackTarget(deployment.backupsDir, options.backup);
   if (!existsSync(join(backup.previous.sourceRoot, "package.json")))
     throw new UpdateError(`The source tree of backup ${backup.id}, ${backup.previous.sourceRoot}, no longer exists`);
+  const revision = parangRevision(backup.previous.sourceRoot);
+  if (revision !== backup.previous.revision)
+    throw new UpdateError(
+      `The source tree of backup ${backup.id}, ${backup.previous.sourceRoot}, is at ${revision?.slice(0, 12) ?? "an unknown revision"}, not at the recorded ${backup.previous.revision.slice(0, 12)}; check out ${backup.previous.revision} there first`,
+    );
   const current = await currentSource(deployment);
   await confirmOrRefuse(
     deps,

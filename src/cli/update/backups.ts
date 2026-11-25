@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, copyFile, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { writeFileAtomic } from "./env-file.js";
-import { checkDatabase, schemaVersion, vacuumInto, withDatabase } from "./live-db.js";
+import { checkDatabase, type PublishedHead, schemaVersion, vacuumInto, withDatabase } from "./live-db.js";
 import type { SourceInfo } from "./source-tree.js";
 import { UpdateError } from "./system.js";
 
@@ -28,8 +28,13 @@ export interface BackupMeta {
   readonly target: SourceInfo & { readonly tag: string | null; readonly schemaVersion: number };
   /** Set when the update that took the backup completed. Only such a backup is a rollback target. */
   readonly completedAt?: string;
-  /** Set when a rollback restored this backup; `--rollback` then defaults to an older one. */
+  /** When a rollback last restored this backup. */
   readonly restoredAt?: string;
+  /**
+   * The backup whose update made the deployment this backup was taken from (null: none on record).
+   * After a rollback restores this backup, that is the update the running deployment came from.
+   */
+  readonly parent: string | null;
 }
 
 export async function sha256File(path: string): Promise<string> {
@@ -54,7 +59,7 @@ async function syncFile(path: string): Promise<void> {
  */
 export async function createBackup(
   backupsDir: string,
-  meta: Omit<BackupMeta, "format" | "createdAt" | "previous"> & {
+  meta: Omit<BackupMeta, "format" | "createdAt" | "previous" | "parent"> & {
     readonly previous: SourceInfo & { readonly schemaVersion: number };
   },
 ): Promise<BackupMeta> {
@@ -76,6 +81,7 @@ export async function createBackup(
   const complete: BackupMeta = {
     format: 1,
     ...meta,
+    parent: await readHead(backupsDir),
     createdAt: new Date().toISOString(),
     previous: { ...meta.previous, schemaVersion: backupSchema, stagerSha256: await sha256File(meta.stagerPath) },
   };
@@ -90,7 +96,8 @@ export async function listBackups(backupsDir: string): Promise<BackupMeta[]> {
 
 async function markBackup(backupsDir: string, id: string, field: "completedAt" | "restoredAt"): Promise<void> {
   const meta = await readBackup(backupsDir, id);
-  if (meta[field] !== undefined) return;
+  // An update completes once; a backup can be restored again.
+  if (field === "completedAt" && meta.completedAt !== undefined) return;
   await writeFileAtomic(
     join(backupsDir, id, META),
     `${JSON.stringify({ ...meta, [field]: new Date().toISOString() }, null, 2)}\n`,
@@ -105,6 +112,60 @@ export const markBackupCompleted = (backupsDir: string, id: string): Promise<voi
 /** Records that a completed rollback restored this backup. */
 export const markBackupRestored = (backupsDir: string, id: string): Promise<void> =>
   markBackup(backupsDir, id, "restoredAt");
+
+const HEAD = "head.json";
+const PUBLISHED_HEADS = "published-heads.jsonl";
+
+/**
+ * The backup whose update made the running deployment: set when an update completes, and to the
+ * restored backup's `parent` when a rollback completes. A plain `--rollback` restores it, which is
+ * one step back along the deployment's own history, never into a timeline a rollback discarded.
+ */
+export async function readHead(backupsDir: string): Promise<string | null> {
+  const path = join(backupsDir, HEAD);
+  if (!existsSync(path)) return null;
+  return (JSON.parse(await readFile(path, "utf8")) as { backup: string | null }).backup;
+}
+
+export async function writeHead(backupsDir: string, backup: string | null): Promise<void> {
+  await mkdir(backupsDir, { recursive: true, mode: 0o700 });
+  await writeFileAtomic(join(backupsDir, HEAD), `${JSON.stringify({ backup, at: new Date().toISOString() })}\n`, 0o600);
+}
+
+/**
+ * Appends heads a rollback collected before replacing the database that knew they were published.
+ * The file is append-only and never pruned: GitHub has one history, so a head published once must
+ * never be run again by any restored database.
+ */
+export async function recordPublishedHeads(
+  backupsDir: string,
+  heads: readonly PublishedHead[],
+  rollbackId: string,
+): Promise<void> {
+  if (heads.length === 0) return;
+  await mkdir(backupsDir, { recursive: true, mode: 0o700 });
+  const collectedAt = new Date().toISOString();
+  const lines = heads.map((head) => `${JSON.stringify({ ...head, collectedAt, rollbackId })}\n`).join("");
+  const handle = await open(join(backupsDir, PUBLISHED_HEADS), "a", 0o600);
+  try {
+    await handle.appendFile(lines);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function readPublishedHeads(backupsDir: string): Promise<PublishedHead[]> {
+  const path = join(backupsDir, PUBLISHED_HEADS);
+  if (!existsSync(path)) return [];
+  return (await readFile(path, "utf8"))
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => {
+      const { repositoryId, pullRequestNumber, headSha, publishedAt, state } = JSON.parse(line) as PublishedHead;
+      return { repositoryId, pullRequestNumber, headSha, publishedAt, state };
+    });
+}
 
 /** Removes the backup of an update that did not complete: what it holds is what runs again. */
 export async function removeBackup(backupsDir: string, id: string): Promise<void> {

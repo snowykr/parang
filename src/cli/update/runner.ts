@@ -14,8 +14,11 @@ import {
   markBackupRestored,
   pruneBackups,
   readBackup,
+  readPublishedHeads,
+  recordPublishedHeads,
   removeBackup,
   restoreDatabase,
+  writeHead,
 } from "./backups.js";
 import { readEnvFile, setSourceRoot } from "./env-file.js";
 import {
@@ -30,7 +33,7 @@ import {
   vacuumInto,
   withDatabase,
 } from "./live-db.js";
-import { cancelPath, listStates, type UpdateOutcome, type UpdatePhase, type UpdateState, writeState } from "./state.js";
+import { cancelPath, type UpdateOutcome, type UpdatePhase, type UpdateState, writeState } from "./state.js";
 import { type Exec, type ServiceManager, UpdateError } from "./system.js";
 
 export interface RunnerDeps {
@@ -297,8 +300,12 @@ async function abort(run: Run, error: unknown): Promise<UpdateState> {
 async function restoreBackup(run: Run, backup: BackupMeta): Promise<void> {
   const { settings } = run;
   await stopBoth(run);
-  if (run.state.publishedHeads === undefined)
-    await run.save({ publishedHeads: await headsPublishedSince(run, backup.createdAt) });
+  if (run.state.publishedHeads === undefined) {
+    const heads = await headsPublishedSince(run, backup.createdAt);
+    // Kept outside the state file and the backups, before the database that knows them is replaced.
+    await recordPublishedHeads(settings.backupsDir, heads, run.state.id);
+    await run.save({ publishedHeads: heads });
+  }
   for (const head of run.state.publishedHeads ?? [])
     run.deps.log(
       `published after the backup: ${head.repositoryId}#${head.pullRequestNumber} ${head.headSha} (${head.state})`,
@@ -335,9 +342,10 @@ async function restoreBackup(run: Run, backup: BackupMeta): Promise<void> {
 }
 
 /**
- * Heads published after `since`: those the current database knows, and those an earlier rollback
- * after `since` collected. That rollback replaced the database that knew them, so every publication
- * the current database has forgotten was collected by some rollback.
+ * Heads not to run again: those the current database knows were published after `since` (or an
+ * earlier rollback cancelled jobs of), and every head an earlier rollback collected. That rollback
+ * replaced the database that knew them, so each publication the current database has forgotten is
+ * in the published-heads file.
  */
 async function headsPublishedSince(run: Run, since: string): Promise<PublishedHead[]> {
   const heads = new Map<string, PublishedHead>();
@@ -347,8 +355,7 @@ async function headsPublishedSince(run: Run, since: string): Promise<PublishedHe
   };
   for (const head of withDatabase(run.settings.databasePath, (database) => publishedHeadsSince(database, since)))
     add(head);
-  for (const state of await listStates(run.deps.stateDir))
-    if (state.id !== run.state.id && state.createdAt > since) for (const head of state.publishedHeads ?? []) add(head);
+  for (const head of await readPublishedHeads(run.settings.backupsDir)) add(head);
   return [...heads.values()].sort((left, right) =>
     `${left.repositoryId}:${left.pullRequestNumber}:${left.headSha}`.localeCompare(
       `${right.repositoryId}:${right.pullRequestNumber}:${right.headSha}`,
@@ -431,10 +438,16 @@ async function complete(run: Run): Promise<UpdateState> {
   if (run.state.phase !== "restoring_concurrency") await run.enter("restoring_concurrency");
   await restoreConcurrency(run);
   await run.step("concurrency");
+  const { backupsDir } = run.settings;
+  const backup = await readBackup(backupsDir, run.state.backupId!);
   if (run.state.kind === "update") {
-    await markBackupCompleted(run.settings.backupsDir, run.state.backupId!);
-    for (const id of await pruneBackups(run.settings.backupsDir)) run.deps.log(`removed old backup ${id}`);
-  } else await markBackupRestored(run.settings.backupsDir, run.state.backupId!);
+    await markBackupCompleted(backupsDir, backup.id);
+    await writeHead(backupsDir, backup.id);
+    for (const id of await pruneBackups(backupsDir)) run.deps.log(`removed old backup ${id}`);
+  } else {
+    await markBackupRestored(backupsDir, backup.id);
+    await writeHead(backupsDir, backup.parent);
+  }
   return run.finish("completed");
 }
 

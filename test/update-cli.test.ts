@@ -193,7 +193,7 @@ test(
         "FAILED: There is no unfinished update to cancel\n",
       );
       expect((await cli(["update", "--rollback", "--yes", "--foreground"], d.deps())).stderr).toContain(
-        "FAILED: There is no backup in",
+        "FAILED: There is no backup to roll back to by default: no recorded update made the running deployment",
       );
       // Internal commands stay out of the top-level help.
       const help = await cli(["--help"], d.deps());
@@ -332,6 +332,10 @@ test(
       expect(`${result.stdout}${result.stderr}${logged.join("\n")}`).not.toContain("SECRETTOKEN");
       expect(withoutCredentials("ssh://git@github.com/a/b and https://x:y@h/p")).toBe(
         "ssh://github.com/a/b and https://h/p",
+      );
+      // A password with an unencoded @ is removed up to the last @ of the authority.
+      expect(withoutCredentials("fatal: 'https://user:p@ss-SECRET@host/acme/parang.git/' and https://h")).toBe(
+        "fatal: 'https://host/acme/parang.git/' and https://h",
       );
     } finally {
       d.cleanup();

@@ -9,7 +9,7 @@ const stopOutcomes: Readonly<Record<StopOutcome, (job: StoppedJob) => string>> =
   fenced_post_reconciliation: () => "its review POST is fenced; publication reconciliation settles it",
   cancelled_needs_retry: () => "cancelled by the stop (claim_cancelled); press Retry to run it again",
   failed_during_stop: (job) =>
-    `failed during the stop (${job.completionCode ?? "no code"}); press Retry to run it again`,
+    `ended FAILED during the stop (${job.completionCode ?? "no code"}); press Retry to run it again`,
   killed_runtime_recovery: () =>
     "killed by the stop timeout; it fails as runtime_recovery when its lease expires, then Retry runs it",
   finished: (job) => `ended ${job.state} during the stop`,
@@ -36,9 +36,14 @@ export function renderState(state: UpdateState, running?: boolean): string {
     );
   if (state.workerKilled) lines.push("  the worker was killed by its stop timeout");
   if (state.controlKilled) lines.push("  the control plane was killed by its stop timeout");
+  if (state.kind === "rollback" && (state.stoppedJobs ?? []).length > 0)
+    lines.push("  in the database the rollback replaced:");
   for (const job of state.stoppedJobs ?? [])
     lines.push(`  stopped ${job.id} (${job.repositoryId}#${job.pullRequestNumber}): ${stopOutcomes[job.outcome](job)}`);
-  const retry = (state.stoppedJobs ?? []).filter((job) => needsRetry.has(job.outcome)).map((job) => job.id);
+  const cancelled = new Set((state.cancelledJobs ?? []).map((job) => job.id));
+  const retry = (state.stoppedJobs ?? [])
+    .filter((job) => needsRetry.has(job.outcome) && !cancelled.has(job.id))
+    .map((job) => job.id);
   if (retry.length > 0) lines.push(`  needs Retry: ${retry.join(", ")}`);
   for (const head of state.publishedHeads ?? [])
     lines.push(

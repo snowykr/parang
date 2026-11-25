@@ -984,12 +984,14 @@ or `journalctl --user -u parang-update-<id>`. Its state is in
    lifetime, then stops the control plane. The result says when the 90-second
    stop timeout killed the worker or the control plane. With `--now`, it lists
    each review that was running and what the stop did to it: requeued (this
-   version's worker), cancelled `claim_cancelled`, failed during the stop (the
-   0.1.0 worker: the stop's SIGTERM kills the review's processes and the review
-   ends `FAILED`, typically `runtime_failure`), its review POST fenced and left
-   to publication reconciliation, or killed at the 90-second stop timeout (it
-   fails as `runtime_recovery` when its lease expires). The cancelled, failed
-   and killed ones are listed again under "needs Retry".
+   version's worker), cancelled `claim_cancelled`, ended `FAILED` during the
+   stop (the 0.1.0 worker: the stop's SIGTERM kills the review's processes,
+   typically `runtime_failure`), its review POST fenced and left to publication
+   reconciliation, or killed at the 90-second stop timeout (it fails as
+   `runtime_recovery` when its lease expires). The cancelled, failed and killed
+   ones are listed again under "needs Retry". In a rollback the list describes
+   the database the rollback replaced, and a job the rollback cancelled is not
+   listed under "needs Retry".
 4. **Backup:** `VACUUM INTO ~/.local/share/parang/backups/<id>/parang.sqlite`,
    checked with `integrity_check`, with copies of the stager and `parang.env`.
    `meta.json` records the previous source root, version, commit, schema, stager
@@ -1055,13 +1057,15 @@ it again to update.
 ### Rollback
 
 `parang update --rollback` returns to the version and the database of a backup
-of a completed update; the backup's source tree must still exist. By default it
-is the newest backup that no rollback has restored and that no rollback left
-behind: a backup taken by an update after an older backup was restored belongs
-to the timeline that rollback discarded, and returning to it would jump forward.
-So a second `--rollback` goes one update further back, and when no such backup
-is left it is refused and names the backup that runs now. `--backup <id>` picks
-any backup, also one of a discarded timeline. Like an
+of a completed update; the backup's source tree must still exist at the commit
+the backup recorded (a rollback is refused if it moved). By default it is the
+backup whose update made the running deployment, recorded in
+`backups/head.json`: each backup records the backup the deployment it was taken
+from came from, so a rollback that restores a backup moves the head to that
+one. A second `--rollback` therefore goes one update further back along the
+deployment's own history, never forward into updates a rollback discarded; when
+no recorded update made the running deployment (or its backup was pruned), it
+is refused. `--backup <id>` picks any backup, also one of a discarded timeline. Like an
 update it holds concurrency at 0, drains (or `--now`), stops both units and
 proves the worker is gone. Then it keeps the current database as
 `backups/<backup>/pre-rollback-<id>.sqlite`, restores the backup's database,
@@ -1071,8 +1075,11 @@ concurrency target you had before the rollback.
 Everything recorded since the backup is replaced, including reviews published
 by the newer version. So that none is posted twice, the rollback first collects
 every pull request head with a review POST that was confirmed or fenced after
-the backup, together with the heads every earlier rollback since that backup
-collected (the database it replaced knew them; the current one may not). After
+the backup, together with every head an earlier rollback collected. Each
+rollback appends what it collects to `backups/published-heads.jsonl` before it
+replaces the database that knew it; the file is never pruned, because GitHub has
+one history and a head published once must not run again from any restored
+database. After
 restoring the database it cancels every `QUEUED` or `RUNNING`
 job of those heads, manual or automatic, with the code
 `published_before_rollback` (shown on the card as the reason), and lists each one

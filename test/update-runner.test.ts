@@ -1,12 +1,19 @@
 // `parang update` runner: the failure matrix (a runner killed after each step, then `update --status`
 // or `update`) and the invariants of issue #106, on a schema-82 deployment with fake units.
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
 import { runUpdateCommand, type UpdateDeps, type UpdateResult } from "../src/cli/update/command.js";
-import { concurrencyTarget, schemaVersion, setConcurrencyTarget, withDatabase } from "../src/cli/update/live-db.js";
+import {
+  concurrencyTarget,
+  type StoppedJob,
+  schemaVersion,
+  setConcurrencyTarget,
+  withDatabase,
+} from "../src/cli/update/live-db.js";
 import { renderState } from "../src/cli/update/render.js";
 import { listStates, readState, readUpdateHold, type UpdateState, updateLockPath } from "../src/cli/update/state.js";
 import { systemdServices } from "../src/cli/update/system.js";
@@ -552,7 +559,9 @@ test(
         ["requeue-1", "requeued"],
       ]);
       const report = renderState(state);
-      expect(report).toContain("stopped failed-1 (repo-1#11): failed during the stop (runtime_failure); press Retry");
+      expect(report).toContain(
+        "stopped failed-1 (repo-1#11): ended FAILED during the stop (runtime_failure); press Retry",
+      );
       expect(report).toContain("the worker was killed by its stop timeout");
       expect(report).toContain("the control plane was killed by its stop timeout");
       expect(report).toContain("needs Retry: cancel-1, failed-1, killed-1");
@@ -618,7 +627,7 @@ test(
       // A second rollback to the same backup: the database it replaces no longer has the publication,
       // but it has the jobs the first rollback cancelled, so their head is still never run again.
       await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
-        `There is no backup in ${d.backupsDir} to roll back to: the deployment runs what rollback restored from backup ${updated.backupId} (0.1.0), and no older backup is left; pass --backup <id> to choose one`,
+        "There is no backup to roll back to by default: no recorded update made the running deployment; pass --backup <id> to choose one",
       );
       const again = await update(d, { rollback: true, backup: updated.backupId! });
       expect(again.outcome).toBe("completed");
@@ -843,6 +852,12 @@ async function threeUpdates(d: Deployment): Promise<{ head: string; backups: str
   );
   backups.push((await update(d, { to: "v0.4.0" })).backupId!);
   // On 0.4.0 a review of H is published.
+  publish(d, head);
+  return { head, backups };
+}
+
+/** The running version confirms a published review of `head` (pull request 7). */
+function publish(d: Deployment, head: string): void {
   withDatabase(d.databasePath, (database) => {
     const at = new Date().toISOString();
     database.exec("PRAGMA foreign_keys = OFF");
@@ -852,7 +867,6 @@ async function threeUpdates(d: Deployment): Promise<{ head: string; backups: str
         VALUES ('action-h', 'intent-h', ?, 'repo-1', 7, ?, 'key-h', 'CONFIRMED', 'formal_review', ?, ?, ?, ?)`)
       .run("3".repeat(64), head, at, at, at, at);
   });
-  return { head, backups };
 }
 
 const liveJobsOf = (d: Deployment, head: string) =>
@@ -896,7 +910,7 @@ test(
       expectSettled(d, "old");
       // B2 and B3 were taken by updates the rollback to B1 discarded.
       await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
-        `the deployment runs what rollback restored from backup ${backups[0]} (0.1.0), and no older backup is left`,
+        "There is no backup to roll back to by default: no recorded update made the running deployment; pass --backup <id> to choose one",
       );
       // An explicit forward jump to B2 still never runs the published head.
       const forward = await update(d, { rollback: true, backup: backups[1]! });
@@ -1000,3 +1014,153 @@ test(
   },
   T,
 );
+
+/** Every state file gone: the protection of invariant 9 must not rest on them. */
+function forgetStates(d: Deployment): void {
+  for (const name of readdirSync(d.stateDir)) if (name.endsWith(".json")) rmSync(join(d.stateDir, name));
+}
+
+test(
+  "A: after updating twice to the same release, --backup B1 then a plain rollback never jumps forward",
+  async () => {
+    const d = await makeDeployment({ versions: ["0.1.0", "0.2.0", "0.3.0"] });
+    try {
+      for (const version of ["0.2.0", "0.3.0"])
+        d.services.schemas.set(join(d.sourcesDir, `v${version}`), SCHEMA_VERSION);
+      const head = "d".repeat(40);
+      const first = (await update(d, { to: "v0.2.0" })).backupId!;
+      expect((await update(d, { rollback: true })).backupId).toBe(first);
+      expect((await update(d, { to: "v0.2.0" })).outcome).toBe("completed");
+      insertJob(d.databasePath, { id: "manual-j", head, state: "QUEUED", authority: "manual" });
+      expect((await update(d, { to: "v0.3.0" })).outcome).toBe("completed");
+      publish(d, head);
+      const back = await update(d, { rollback: true, backup: first });
+      expect(back.outcome).toBe("completed");
+      await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
+        "There is no backup to roll back to by default: no recorded update made the running deployment; pass --backup <id> to choose one",
+      );
+      expect(liveJobsOf(d, head)).toEqual([]);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T * 2,
+);
+
+test(
+  "B: with the rollback state files deleted and the oldest backup pruned, a published head never runs again",
+  async () => {
+    const d = await makeDeployment({ versions: ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0"] });
+    try {
+      d.services.schemas.set(join(d.sourcesDir, "v0.5.0"), SCHEMA_VERSION);
+      const { head, backups } = await threeUpdates(d);
+      // Back to before everything: nothing to cancel there, but H is collected.
+      expect((await update(d, { rollback: true, backup: backups[0]! })).cancelledJobs).toEqual([]);
+      const fourth = (await update(d, { to: "v0.5.0" })).backupId!;
+      expect((await listBackups(d.backupsDir)).map((backup) => backup.id)).toEqual([
+        fourth,
+        ...backups.slice(1).reverse(),
+      ]);
+      forgetStates(d);
+      // The step back from 0.5.0 is its own update; after that there is none (B2 and B3 were discarded).
+      expect((await update(d, { rollback: true })).backupId).toBe(fourth);
+      forgetStates(d);
+      await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
+        "There is no backup to roll back to by default: no recorded update made the running deployment; pass --backup <id> to choose one",
+      );
+      // An explicit jump into the discarded timeline, where manual-j is still queued.
+      const jump = await update(d, { rollback: true, backup: backups[1]! });
+      expect(jump.cancelledJobs?.map((job) => job.id)).toEqual(["manual-j"]);
+      expect(liveJobsOf(d, head)).toEqual([]);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T * 2,
+);
+
+test(
+  "C: after --backup B1 then --backup B3, a plain rollback steps back to B2",
+  async () => {
+    const d = await makeDeployment({ versions: ["0.1.0", "0.2.0", "0.3.0", "0.4.0"] });
+    try {
+      const { head, backups } = await threeUpdates(d);
+      await update(d, { rollback: true, backup: backups[0]! });
+      expect((await update(d, { rollback: true, backup: backups[2]! })).outcome).toBe("completed");
+      forgetStates(d);
+      const step = await update(d, { rollback: true });
+      expect(step.backupId).toBe(backups[1]);
+      expect(step.cancelledJobs?.map((job) => job.id)).toEqual(["manual-j"]);
+      expect(liveJobsOf(d, head)).toEqual([]);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T * 2,
+);
+
+test(
+  "a rollback is refused when the backup's source tree moved off the recorded commit",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const updated = await update(d);
+      execFileSync(
+        "git",
+        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "--allow-empty", "-m", "local"],
+        { cwd: d.oldRoot },
+      );
+      const moved = execFileSync("git", ["rev-parse", "HEAD"], { cwd: d.oldRoot, encoding: "utf8" }).trim();
+      const backup = await readBackup(d.backupsDir, updated.backupId!);
+      await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
+        `The source tree of backup ${backup.id}, ${d.oldRoot}, is at ${moved.slice(0, 12)}, not at the recorded ${backup.previous.revision.slice(0, 12)}; check out ${backup.previous.revision} there first`,
+      );
+      expectSettled(d, "new");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test("a rollback's stop report describes the database it replaced and leaves out jobs it cancelled", () => {
+  const job = (id: string, outcome: string) => ({
+    id,
+    repositoryId: "repo-1",
+    pullRequestNumber: 7,
+    headSha: "d".repeat(40),
+    requestAuthority: "manual",
+    leaseExpiresAt: "x",
+    outcome,
+    state: "FAILED",
+    completionCode: "runtime_failure",
+  });
+  const report = renderState({
+    format: 1,
+    id: "r1",
+    kind: "rollback",
+    phase: "done",
+    outcome: "completed",
+    settings: { backupsDir: "/nonexistent" } as UpdateState["settings"],
+    runnerRoot: "/x",
+    current: { sourceRoot: "/new", version: "0.2.0", revision: "a".repeat(40), schemaVersion: 93 },
+    target: { sourceRoot: "/old", version: "0.1.0", revision: "b".repeat(40), schemaVersion: 82, tag: null },
+    stoppedJobs: [job("j1", "failed_during_stop"), job("j2", "failed_during_stop")] as StoppedJob[],
+    cancelledJobs: [
+      {
+        id: "j1",
+        repositoryId: "repo-1",
+        pullRequestNumber: 7,
+        headSha: "d".repeat(40),
+        requestAuthority: "manual",
+        previousState: "QUEUED",
+      },
+    ],
+    createdAt: "t",
+    updatedAt: "t",
+    history: [],
+  });
+  expect(report).toContain("in the database the rollback replaced:");
+  expect(report).toContain("needs Retry: j2");
+  expect(report).not.toContain("needs Retry: j1");
+});
