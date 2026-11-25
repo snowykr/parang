@@ -3452,7 +3452,7 @@ test(
       expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true, headSha: HEAD_A })).toEqual({
         status: 409,
         body: {
-          error: `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Use Retry (or Queue review) without the confirmation to review the new head (blocked_head_changed)`,
+          error: `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Queue review, or run parang review retry ${jobId}, to review the new head (blocked_head_changed)`,
           code: "blocked_head_changed",
         },
       });
