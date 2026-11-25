@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { ROLLBACK_CANCEL_CODE } from "../cli/update/live-db.js";
 import { requiresPassedCi } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { isGitHubRepositoryName, isGitHubRepositoryOwner, isGitHubUserLogin } from "../github-user/types.js";
@@ -1089,8 +1090,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     // formal review answers it - the same exact-head evidence that keeps a
     // queued job from being claimed.
     const attempt = this.database.sqlite
-      .query<{ state: JobState; head_sha: string; answered: number }, [string, number]>(
-        `SELECT attempt.state, attempt.head_sha, EXISTS (
+      .query<{ state: JobState; head_sha: string; completion_code: string | null; answered: number }, [string, number]>(
+        `SELECT attempt.state, attempt.head_sha, attempt.completion_code, EXISTS (
             SELECT 1 FROM completed_review_snapshots AS completed
             WHERE completed.repository_id = attempt.repository_id
               AND completed.pull_request_number = attempt.pull_request_number
@@ -1119,6 +1120,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       .get(job.repository_id, job.pull_request_number);
     if (attempt === null || attempt === undefined) return { outcome: "not_found" };
     if (attempt.state === "COMPLETED" || attempt.answered === 1) return { outcome: "blocked_publication_committed" };
+    // The restored database does not know of the review published before the
+    // rollback until discovery records it; a retry would post a second one.
+    if (attempt.state === "CANCELLED" && attempt.completion_code === ROLLBACK_CANCEL_CODE)
+      return { outcome: "blocked_published_before_rollback" };
     if (
       headSha !== null &&
       !unresolvedPost &&

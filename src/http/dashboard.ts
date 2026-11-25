@@ -191,6 +191,8 @@ export function retryRefusalMessage(jobId: string, outcome: Exclude<RetryReviewO
       return `A review of the pull request of job ${jobId} is already queued or running; there is nothing to retry (terminal)`;
     case "blocked_publication_committed":
       return `The review of job ${jobId} is already published for its head and request (blocked_publication_committed)`;
+    case "blocked_published_before_rollback":
+      return `A review was already published for the head of job ${jobId} before a rollback; use Queue review to review it again (blocked_published_before_rollback)`;
     case "blocked_publication_unresolved":
       return `A review POST for the head job ${jobId} would review is unresolved; retry after it is reconciled, or check the pull request on GitHub and, if no Parang review was posted for this head, run review retry ${jobId} --unresolved-post or confirm Retry on the dashboard card (if one was posted, that posts a second one) (blocked_publication_unresolved)`;
     case "blocked_closed":

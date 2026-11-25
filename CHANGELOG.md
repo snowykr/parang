@@ -57,6 +57,7 @@ it backs up the database and rolls back by itself. The manual steps remain in
 - A review cancelled with `claim_cancelled` or `publication_authority_mismatch` stays in the stopped-jobs list with Retry.
 - A worker shutdown during the review checkout's `git fetch` stops the fetch and requeues the review, instead of waiting for the fetch until the service is killed and the review fails as `runtime_recovery`.
 - A failed git command of the review checkout reports its exit code and the end of git's error output, with the token and URL credentials removed, instead of only `git <command> failed`.
+- Retry of a review a rollback cancelled as `published_before_rollback` is refused (`blocked_published_before_rollback`) and not offered on the card, so it cannot post a second review before discovery records the first; Queue review still reviews the head again.
 - A transient GitHub error (a 502, a timeout) on the worker's pull request reads at admission or after the analysis defers the review under the bound of three (`github_unavailable`) instead of failing it, and a rate limit there waits out the gate uncounted; a failed analysis reports its own error rather than a GitHub read error after it.
 - `bun audit` findings reduced from 37 to 2; the two left are in extract-zip, which has no fix and which the review cannot reach (#95, #99).
 

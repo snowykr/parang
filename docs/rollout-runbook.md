@@ -827,7 +827,9 @@ fresh manual-authority attempt at its current head, which the worker claims at
 once. Required CI is recorded but not waited for, because the attempt is the
 operator's own request. A retry is refused, queuing nothing, when a review of the
 pull request is queued or running (`terminal`), when it was already published for that head and
-request (`blocked_publication_committed`), while a review POST for the head it
+request (`blocked_publication_committed`), when a rollback cancelled it because
+its head was published before the rollback (`blocked_published_before_rollback`;
+use **Queue review**), while a review POST for the head it
 would review is unresolved (`blocked_publication_unresolved`), or when the pull
 request is closed or merged (`blocked_closed`); the dashboard answers 409 with
 the reason as `error` and the code as `code`, and the CLI exits 4 (`CONFLICT`)
@@ -1095,7 +1097,9 @@ line. After
 restoring the database it cancels every `QUEUED` or `RUNNING`
 job of those heads, manual or automatic, with the code
 `published_before_rollback` (shown on the card as the reason), and lists each one
-in its result. A job of those heads that a worker stop cancelled as
+in its result. Such a review is treated as published: the card offers no Retry,
+and a retry is refused (`blocked_published_before_rollback`, dashboard 409, CLI
+exit 4); **Queue review** is a new manual request and reviews the head again. A job of those heads that a worker stop cancelled as
 `claim_cancelled` is re-coded the same way, because the 0.1.0 worker replays
 such jobs at its start. Heads of jobs an earlier rollback cancelled count as
 published too, so a second rollback does not run them either. Its runner runs from the tree of the CLI you started it with;

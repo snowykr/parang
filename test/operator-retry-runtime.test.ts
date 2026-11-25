@@ -3590,6 +3590,18 @@ for (const kind of ["manual", "automatic"] as const)
         };
         const rolledBack = await restore(true);
         expect(rolledBack.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: ROLLBACK_CANCEL_CODE });
+        // Before discovery records the review posted before the rollback, nothing else in the restored
+        // database knows of it: Retry is not offered and is refused, as for a published head.
+        expect(offersRetry(await rolledBack.card())).toBeFalse();
+        const refusal = `A review was already published for the head of job ${jobId} before a rollback; use Queue review to review it again (blocked_published_before_rollback)`;
+        expect(await rolledBack.http("/dashboard/api/retry", { jobId })).toEqual({
+          status: 409,
+          body: { error: refusal, code: "blocked_published_before_rollback" },
+        });
+        expect(await rolledBack.cli(["review", "retry", jobId])).toMatchObject({
+          exit: 4,
+          err: { ok: false, error: { code: "CONFLICT", message: refusal } },
+        });
         for (let pass = 0; pass < 2; pass += 1) {
           await rolledBack.controlPass();
           await rolledBack.poll();
@@ -3597,6 +3609,12 @@ for (const kind of ["manual", "automatic"] as const)
         }
         expect(rolledBack.posts).toEqual([]);
         expect(rolledBack.jobs().filter((job) => job.state === "QUEUED" || job.state === "RUNNING")).toEqual([]);
+        // Queue review is the operator's way to review it again: a new manual request.
+        expect(await rolledBack.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+          status: 202,
+        });
+        expect(await rolledBack.work()).toEqual({ ran: true });
+        expect(rolledBack.posts).toHaveLength(1);
         // Without the cancellation the restored manual review runs and posts a second review.
         if (kind === "manual") {
           const unprotected = await restore(false);
