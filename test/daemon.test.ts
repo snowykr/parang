@@ -5369,6 +5369,12 @@ test("a fresh daemon instance does not resurrect a repository removed from SQLit
     database.close();
   }
 });
+/** The claim token of the job's latest run: what the review worker aborts a run by. */
+const latestRunId = (database: ParangDatabase, jobId: string): string =>
+  database.sqlite
+    .query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1")
+    .get(jobId)!.id;
+
 test("daemon heartbeat stops benignly when a closed pull request revokes a held review claim", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -5392,7 +5398,7 @@ test("daemon heartbeat stops benignly when a closed pull request revokes a held 
       releaseExecution = resolve;
     });
     const diagnostics: unknown[] = [];
-    const aborts: Array<{ jobId: string; reason: string }> = [];
+    const aborts: Array<{ claimToken: string; reason: string }> = [];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => undefined,
       executeReview: async () => {
@@ -5401,7 +5407,7 @@ test("daemon heartbeat stops benignly when a closed pull request revokes a held 
         return { verdict: "APPROVED", detail: {} };
       },
       diagnose: (diagnostic) => diagnostics.push(diagnostic),
-      abortReviewJob: (jobId, reason) => aborts.push({ jobId, reason }),
+      abortReviewJob: (claimToken, reason) => aborts.push({ claimToken, reason }),
       reviewHeartbeatIntervalMs: 1,
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
@@ -5416,7 +5422,7 @@ test("daemon heartbeat stops benignly when a closed pull request revokes a held 
     await Bun.sleep(5);
     expect(heartbeatCalls).toBe(callsAfterRevocation);
     expect(diagnostics).toEqual([]);
-    expect(aborts).toEqual([{ jobId: queued!.id, reason: "review claim revoked" }]);
+    expect(aborts).toEqual([{ claimToken: latestRunId(database, queued!.id), reason: "review claim revoked" }]);
     releaseExecution();
     await stop();
 
@@ -5448,7 +5454,7 @@ test("daemon heartbeat aborts held execution when the requested head supersedes 
     const execution = new Promise<void>((resolve) => {
       releaseExecution = resolve;
     });
-    const aborts: Array<{ jobId: string; reason: string }> = [];
+    const aborts: Array<{ claimToken: string; reason: string }> = [];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => undefined,
       executeReview: async () => {
@@ -5456,7 +5462,7 @@ test("daemon heartbeat aborts held execution when the requested head supersedes 
         await execution;
         return { verdict: "APPROVED", detail: {} };
       },
-      abortReviewJob: (jobId, reason) => aborts.push({ jobId, reason }),
+      abortReviewJob: (claimToken, reason) => aborts.push({ claimToken, reason }),
       reviewHeartbeatIntervalMs: 1,
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
@@ -5469,7 +5475,7 @@ test("daemon heartbeat aborts held execution when the requested head supersedes 
       source: "poll",
     });
     for (let attempt = 0; attempt < 20 && aborts.length === 0; attempt += 1) await Bun.sleep(2);
-    expect(aborts).toEqual([{ jobId: queued!.id, reason: "review claim revoked" }]);
+    expect(aborts).toEqual([{ claimToken: latestRunId(database, queued!.id), reason: "review claim revoked" }]);
     releaseExecution();
     await stop();
   } finally {
@@ -5493,7 +5499,7 @@ test("daemon heartbeat keeps held execution when its review request is cleared",
     const execution = new Promise<void>((resolve) => {
       releaseExecution = resolve;
     });
-    const aborts: Array<{ jobId: string; reason: string }> = [];
+    const aborts: Array<{ claimToken: string; reason: string }> = [];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => undefined,
       executeReview: async () => {
@@ -5501,7 +5507,7 @@ test("daemon heartbeat keeps held execution when its review request is cleared",
         await execution;
         return { verdict: "APPROVED", detail: {} };
       },
-      abortReviewJob: (jobId, reason) => aborts.push({ jobId, reason }),
+      abortReviewJob: (claimToken, reason) => aborts.push({ claimToken, reason }),
       reviewHeartbeatIntervalMs: 1,
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,

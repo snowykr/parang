@@ -7,6 +7,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
@@ -18,7 +19,9 @@ import { cancelJobsOfHeads, publishedHeadsSince, ROLLBACK_CANCEL_CODE } from "..
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
+import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { GhRateLimitedError } from "../src/github-user/rate-limit.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
@@ -111,6 +114,10 @@ interface Live {
   account: { login: string; id: string };
   /** The pull request also carries a review by a deleted account (`user: null`). */
   deletedAccountReview: boolean;
+  /** Errors the next pull request reads throw, one per read, in order. */
+  failPullRequestReads: Error[];
+  /** Errors the next coherent pull request and checks observations throw, one per read, in order. */
+  failCoherentReads: Error[];
 }
 
 /** A review GitHub lists with `user: null`: its author's account was deleted. */
@@ -153,6 +160,8 @@ interface World {
   /** Review sessions launched, and GitHub reads of pull request 7. */
   readonly counts: { launches: number; pullRequestReads: number };
   readonly posts: string[];
+  /** The abort signal of each review session launched, in order. */
+  readonly sessionSignals: (AbortSignal | undefined)[];
   control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
   worker: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
   handler: ReturnType<typeof createDashboardHandler>;
@@ -174,6 +183,12 @@ interface World {
   actions(): string[];
   close(): void;
 }
+
+/** The claim token of the job's latest run: what the review worker aborts a run by. */
+const latestClaim = (w: World, jobId: string): string =>
+  w.database.sqlite
+    .query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1")
+    .get(jobId)!.id;
 
 /** The client's rule for drawing the Retry button (src/http/dashboard.ts). */
 const offersRetry = (card: CardView | undefined): boolean =>
@@ -214,9 +229,12 @@ async function makeWorld(
     reviews: [],
     account: { login: "reviewer", id: "101" },
     deletedAccountReview: false,
+    failPullRequestReads: [],
+    failCoherentReads: [],
   };
   const counts = { launches: 0, pullRequestReads: 0 };
   const posts: string[] = [];
+  const sessionSignals: (AbortSignal | undefined)[] = [];
   const session: World["session"] = { mode: "ok" };
   const livePullRequest = () => ({
     number: 7,
@@ -247,10 +265,14 @@ async function makeWorld(
     },
     getPullRequest: async () => {
       counts.pullRequestReads += 1;
+      const failure = live.failPullRequestReads.shift();
+      if (failure !== undefined) throw failure;
       return livePullRequest();
     },
     getCoherentPullRequestObservation: async () => {
       counts.pullRequestReads += 1;
+      const failure = live.failCoherentReads.shift();
+      if (failure !== undefined) throw failure;
       const pullRequest = livePullRequest();
       return {
         pullRequest,
@@ -338,6 +360,7 @@ async function makeWorld(
     session,
     counts,
     posts,
+    sessionSignals,
     jobs,
     job: (jobId: string) => jobs().find((job) => job.id === jobId),
     actions: () =>
@@ -374,6 +397,7 @@ async function makeWorld(
         createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-retry", cleanup: async () => {} }),
         runReviewSession: async (input) => {
           counts.launches += 1;
+          sessionSignals.push(input.signal);
           const hook = session.hook;
           session.hook = undefined;
           if (hook !== undefined) await hook();
@@ -635,7 +659,7 @@ const retryable: Record<string, { build: () => Promise<Built>; state: string; co
       const built = await assigned("passed-only");
       const { w } = built;
       w.session.hook = () => {
-        w.worker.abortReviewJob?.(built.jobId, "review claim revoked");
+        w.worker.abortReviewJob?.(latestClaim(w, built.jobId), "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
       return built;
@@ -650,7 +674,7 @@ const retryable: Record<string, { build: () => Promise<Built>; state: string; co
     code: "publication_absent",
     event: "APPROVE",
   },
-  "request_not_active after a draft flip": {
+  "pull_request_draft after a draft flip": {
     build: async () => {
       const built = await assigned();
       built.w.session.hook = () => {
@@ -661,7 +685,7 @@ const retryable: Record<string, { build: () => Promise<Built>; state: string; co
       return built;
     },
     state: "CANCELLED",
-    code: "request_not_active",
+    code: "pull_request_draft",
     event: "APPROVE",
   },
   "operator_stopped without a stop event": {
@@ -941,7 +965,7 @@ test(
       // ... and that attempt is cancelled: its claim is revoked mid-run.
       w.session.mode = "ok";
       w.session.hook = () => {
-        w.worker.abortReviewJob?.(jobId, "review claim revoked");
+        w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
       expect(w.job(jobId)).toMatchObject({
@@ -1180,7 +1204,7 @@ for (const history of ["passed-only", "pending-then-passed"] as const)
         expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
         w.session.mode = "ok";
         w.session.hook = () => {
-          w.worker.abortReviewJob?.(jobId, "review claim revoked");
+          w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
         };
         expect(await w.work()).toEqual({ ran: true });
         const cancelled = {
@@ -1450,7 +1474,7 @@ test(
 // A queued review that is claimed after these changes ends with the same code, before any analysis.
 for (const [change, code] of [
   ["the head moved", "head_changed"],
-  ["the pull request closed", "review_request_removed"],
+  ["the pull request closed", "pull_request_closed"],
 ] as const)
   test(
     `a review requeued by a worker shutdown after ${change} is claimed and ends ${code} without posting`,
@@ -2057,7 +2081,7 @@ test(
         ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
         // What the review worker's heartbeat does when it finds its claim revoked (src/cli/daemon/review-worker.ts).
         expect(w.repositories.heartbeatReviewJob(jobId, claim.claim_token)).toBe("revoked");
-        w.worker.abortReviewJob?.(jobId, "review claim revoked");
+        w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
       expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "superseded_evidence_epoch" });
@@ -2513,7 +2537,7 @@ test(
         await changeSettingAndBack(w);
         // What the review worker's heartbeat does when it finds its claim revoked (src/cli/daemon/review-worker.ts).
         expect(w.repositories.heartbeatReviewJob(jobId, claim.claim_token)).toBe("revoked");
-        w.worker.abortReviewJob?.(jobId, "review claim revoked");
+        w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
       expect(w.posts).toEqual([]);
@@ -3571,6 +3595,18 @@ for (const kind of ["manual", "automatic"] as const)
         };
         const rolledBack = await restore(true);
         expect(rolledBack.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: ROLLBACK_CANCEL_CODE });
+        // Before discovery records the review posted before the rollback, nothing else in the restored
+        // database knows of it: Retry is not offered and is refused, as for a published head.
+        expect(offersRetry(await rolledBack.card())).toBeFalse();
+        const refusal = `A review was already published for the head of job ${jobId} before a rollback; use Queue review to review it again (blocked_published_before_rollback)`;
+        expect(await rolledBack.http("/dashboard/api/retry", { jobId })).toEqual({
+          status: 409,
+          body: { error: refusal, code: "blocked_published_before_rollback" },
+        });
+        expect(await rolledBack.cli(["review", "retry", jobId])).toMatchObject({
+          exit: 4,
+          err: { ok: false, error: { code: "CONFLICT", message: refusal } },
+        });
         for (let pass = 0; pass < 2; pass += 1) {
           await rolledBack.controlPass();
           await rolledBack.poll();
@@ -3578,6 +3614,12 @@ for (const kind of ["manual", "automatic"] as const)
         }
         expect(rolledBack.posts).toEqual([]);
         expect(rolledBack.jobs().filter((job) => job.state === "QUEUED" || job.state === "RUNNING")).toEqual([]);
+        // Queue review is the operator's way to review it again: a new manual request.
+        expect(await rolledBack.http("/dashboard/api/reviews", { pullRequestUrl: PR_URL })).toMatchObject({
+          status: 202,
+        });
+        expect(await rolledBack.work()).toEqual({ ran: true });
+        expect(rolledBack.posts).toHaveLength(1);
         // Without the cancellation the restored manual review runs and posts a second review.
         if (kind === "manual") {
           const unprotected = await restore(false);
@@ -3588,6 +3630,390 @@ for (const kind of ["manual", "automatic"] as const)
         for (const restored of restoredWorlds) restored.close();
         w.close();
         await rm(directory, { recursive: true, force: true });
+      }
+    },
+    T,
+  );
+
+// The same job row claimed again while its previous run is still draining: the previous run's heartbeat finds
+// its own claim revoked and must abort that run only, never the run of the new claim.
+async function until(condition: () => boolean, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not reached");
+    await Bun.sleep(5);
+  }
+}
+
+for (const sequence of ["Stop then Retry", "a setting changed and changed back"] as const)
+  test(
+    `${sequence} within one heartbeat: the earlier run is aborted, the new run of the same job publishes once`,
+    async () => {
+      const { w, jobId } = await assigned();
+      // The first run's analysis hangs until it is aborted; the next one returns at once.
+      w.session.mode = "hang";
+      const stop = startReviewWorkerLifecycle(w.repositories, {
+        ...w.worker,
+        reviewHeartbeatIntervalMs: 200,
+        reviewPollIntervalMs: 5,
+      });
+      try {
+        await stop.startupReady;
+        await until(() => w.counts.launches === 1);
+        w.session.mode = "ok";
+        if (sequence === "Stop then Retry") {
+          const attempt = (await w.card())?.cancellation?.attempt;
+          expect(await w.http("/dashboard/api/cancel", { jobId, attempt })).toMatchObject({ status: 200 });
+          expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+            status: 202,
+            body: { status: "requeued", jobId },
+          });
+        } else {
+          expect(w.repositories.reconcileRepositoryPolicy(repository.id, "d".repeat(64), true)).toBeTrue();
+          expect(w.repositories.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId, true)).toBeTrue();
+        }
+        await until(() => w.posts.length === 1);
+        // Several heartbeats of both runs pass.
+        await Bun.sleep(800);
+        expect(w.counts.launches).toBe(2);
+        // The earlier run was aborted by its own heartbeat, before the worker stops.
+        expect(w.sessionSignals.map((signal) => signal?.aborted)).toEqual([true, false]);
+        expect(w.repositories.dashboardStatus().concurrency.active).toBe(0);
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+        expect(
+          w.jobs().filter((job) => job.state === "QUEUED" || job.state === "RUNNING" || job.state === "FAILED"),
+        ).toEqual([]);
+      } finally {
+        await stop();
+        w.close();
+      }
+    },
+    T,
+  );
+
+// GitHub reads the worker cannot do without, outside the publication: a rate limit waits out its gate and is not
+// counted; another transient GitHub failure is deferred 60 seconds and fails visibly on its third run.
+const badGateway = () => new GhApiError(1, "HTTP 502: Bad Gateway");
+const rateLimited = () => new GhRateLimitedError("rest_primary", Date.now() + 120_000);
+const jobError = (w: World, jobId: string) =>
+  w.database.sqlite.query<{ error: string | null }, [string]>("SELECT error FROM review_jobs WHERE id = ?").get(jobId)
+    ?.error;
+const failureNotices = (w: World) =>
+  w.database.sqlite
+    .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'")
+    .get()?.count;
+
+for (const read of ["admission", "coherent observation"] as const)
+  test(
+    `a transient GitHub error on the ${read} read is deferred, three times at most, and then fails visibly`,
+    async () => {
+      const { w, jobId } = await assigned("passed-only", { notify: true });
+      try {
+        const failures = read === "admission" ? w.live.failPullRequestReads : w.live.failCoherentReads;
+        for (let run = 1; run <= 2; run += 1) {
+          failures.push(badGateway());
+          expect(await w.work()).toEqual({ ran: true });
+          const job = w.job(jobId)!;
+          expect(job).toMatchObject({ state: "QUEUED", completion_code: "github_unavailable", runs: run });
+          // It waits about a minute, as a pre-intent publication failure does.
+          expect(Date.parse(job.retry_not_before!) - Date.now()).toBeGreaterThan(50_000);
+          expect(await w.work()).toEqual({ ran: false });
+          elapseDeferral(w);
+        }
+        failures.push(badGateway());
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "github_unavailable", runs: 3 });
+        // The card names the code; each run keeps GitHub's own error.
+        expect(await w.card()).toMatchObject({ tag: "FAILED", reason: "github_unavailable", retryable: true });
+        expect(
+          w.database.sqlite
+            .query<{ detail_json: string }, []>("SELECT detail_json FROM review_runs")
+            .all()
+            .map((run) => JSON.parse(run.detail_json).error),
+        ).toEqual(Array(3).fill("gh failed (1): HTTP 502: Bad Gateway"));
+        expect(failureNotices(w)).toBe(1);
+        expect(w.counts.launches).toBe(0);
+        expect(offersRetry(await w.card())).toBeTrue();
+        expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a rate limit on the admission read waits out the gate and is not counted against the bound",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { notify: true });
+    try {
+      for (let run = 1; run <= 4; run += 1) {
+        w.live.failPullRequestReads.push(rateLimited());
+        expect(await w.work()).toEqual({ ran: true });
+        const job = w.job(jobId)!;
+        expect(job).toMatchObject({ state: "QUEUED", completion_code: "github_rate_limited", runs: run });
+        expect(Date.parse(job.retry_not_before!) - Date.now()).toBeGreaterThan(100_000);
+        expect(w.worker.rateLimitGate?.isBlocked()).toBeTrue();
+        elapseDeferral(w);
+      }
+      expect(failureNotices(w)).toBe(0);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const failure of ["rate limit", "502"] as const)
+  test(
+    `a ${failure} on the read after a finished analysis defers the review instead of failing it`,
+    async () => {
+      const { w, jobId } = await assigned("passed-only", { notify: true });
+      try {
+        w.session.hook = async () => {
+          // The remote observation's first read has happened; the next read is the one after the analysis.
+          await Bun.sleep(20);
+          w.live.failPullRequestReads.push(failure === "502" ? badGateway() : rateLimited());
+        };
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.counts.launches).toBe(1);
+        expect(w.job(jobId)).toMatchObject({
+          state: "QUEUED",
+          completion_code: failure === "502" ? "github_unavailable" : "github_rate_limited",
+        });
+        expect(failureNotices(w)).toBe(0);
+        elapseDeferral(w);
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a failed analysis reports its own error, not a GitHub read error after it",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { notify: true });
+    try {
+      w.session.mode = "throw";
+      w.session.hook = async () => {
+        await Bun.sleep(20);
+        w.live.failPullRequestReads.push(new Error("GitHub read failed after the analysis"));
+      };
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
+      expect(jobError(w, jobId)).toBe("model backend exploded");
+      expect(failureNotices(w)).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const code of [
+  "claim_cancelled",
+  "publication_authority_mismatch",
+  "pull_request_draft",
+  "pull_request_closed",
+] as const)
+  test(
+    `an automatic review ended ${code} is listed with Retry`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        if (code === "claim_cancelled") {
+          w.session.hook = () => {
+            w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
+          };
+          expect(await w.work()).toEqual({ ran: true });
+        } else {
+          // As the worker ends a review for that reason; the request is still open.
+          w.database.sqlite
+            .query("UPDATE review_jobs SET state = 'CANCELLED', completion_code = ?, error = ? WHERE id = ?")
+            .run(code, code, jobId);
+        }
+        expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: code });
+        expect(w.repositories.dashboardStatus().jobs).toMatchObject([{ id: jobId, retryable: true }]);
+        expect(await w.card()).toMatchObject({ kind: "INACTIVE", jobId, reason: code, retryable: true });
+        expect((await w.cli(["status"])).out).toMatchObject({
+          data: { jobs: [{ id: jobId, completionCode: code, retryable: true }] },
+        });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+// Never drop work: a review cancelled because its pull request became a draft or was closed runs again once the
+// pull request is ready and open again on the same head with the request still open, on every path and setting.
+/** A pull_request webhook of `action` for the head GitHub shows now. */
+async function deliverPullRequestWebhook(w: World, action: string, deliveryId: string): Promise<void> {
+  await dispatchDaemonWebhook(
+    w.repositories,
+    w.control,
+    {
+      deliveryId,
+      event: "pull_request",
+      payload: {
+        action,
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        pull_request: {
+          number: 7,
+          head: { sha: w.live.headSha },
+          base: { sha: BASE },
+          state: w.live.state === "OPEN" ? "open" : "closed",
+          draft: w.live.isDraft,
+        },
+        sender: { login: "contributor" },
+      },
+    },
+    createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+  );
+}
+
+for (const via of ["polling", "webhook"] as const)
+  for (const requirePassedCi of [true, false])
+    for (const change of ["draft then ready", "closed then reopened"] as const)
+      test(
+        `${change}, observed by ${via}, Require passed CI ${requirePassedCi ? "on" : "off"}: the review is posted once`,
+        async () => {
+          const { w, jobId } = await assigned("passed-only", { requirePassedCi });
+          try {
+            if (via === "webhook")
+              w.repositories.upsertRepository({ ...w.configured, githubHost: "github.com", useWebhook: true });
+            const away = async () => {
+              if (change === "draft then ready") w.live.isDraft = true;
+              else w.live.state = "CLOSED";
+              if (via === "webhook")
+                await deliverPullRequestWebhook(
+                  w,
+                  change === "draft then ready" ? "converted_to_draft" : "closed",
+                  "away",
+                );
+              else await w.controlPass();
+              await w.work();
+            };
+            await away();
+            expect(w.job(jobId)?.state).toBe("CANCELLED");
+            // Nothing runs it while the pull request is a draft or closed.
+            await w.controlPass();
+            await w.poll();
+            expect(await w.work()).toEqual({ ran: false });
+            expect(w.counts.launches).toBe(0);
+
+            if (change === "draft then ready") w.live.isDraft = false;
+            else w.live.state = "OPEN";
+            if (via === "webhook")
+              await deliverPullRequestWebhook(
+                w,
+                change === "draft then ready" ? "ready_for_review" : "reopened",
+                "back",
+              );
+            else await w.controlPass();
+            expect(await w.work()).toEqual({ ran: true });
+            expect(w.posts).toEqual(["APPROVE"]);
+            expect(w.jobs().filter((job) => job.state === "COMPLETED")).toHaveLength(1);
+            await expectSettled(w, ["APPROVE"], 1);
+          } finally {
+            w.close();
+          }
+        },
+        T,
+      );
+
+test(
+  "a review whose lease expires during its POST waits for reconciliation without a notice, and is notified once when the POST proves absent",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { notify: true });
+    try {
+      w.live.failPost = true;
+      w.live.onPost = () => {
+        // The worker stalls past its lease while the POST is in flight; lease recovery runs.
+        w.database.sqlite.exec(
+          "UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE state = 'RUNNING'",
+        );
+        w.repositories.reconcileExpiredLeases();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      w.live.failPost = false;
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "publication_reconciliation" });
+      // It may still turn out published: no failure notice yet.
+      expect(failureNotices(w)).toBe(0);
+      for (let pass = 0; pass < 4 && w.job(jobId)?.completion_code !== "publication_absent"; pass += 1) {
+        w.database.sqlite.exec(
+          "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')",
+        );
+        await w.controlPass();
+      }
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "publication_absent" });
+      expect(failureNotices(w)).toBe(1);
+      await w.controlPass();
+      expect(failureNotices(w)).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+// The same, for a review the pull request's change cancels while it runs: once it is ready and open again, the
+// review is posted once and its earlier run leaves no publication behind.
+for (const change of [
+  "closed during the analysis",
+  "made a draft after the publication was reserved",
+  "made a draft by webhook during the analysis",
+] as const)
+  test(
+    `a running review ${change} is posted once after the pull request is open and ready again`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        if (change === "closed during the analysis")
+          w.session.hook = () => {
+            w.live.state = "CLOSED";
+          };
+        else if (change === "made a draft after the publication was reserved")
+          w.live.onReserved = () => {
+            w.live.isDraft = true;
+          };
+        else {
+          w.repositories.upsertRepository({ ...w.configured, githubHost: "github.com", useWebhook: true });
+          w.session.hook = async () => {
+            w.live.isDraft = true;
+            await deliverPullRequestWebhook(w, "converted_to_draft", "draft-mid-run");
+          };
+        }
+        await w.work();
+        expect(w.job(jobId)?.state).toBe("CANCELLED");
+        expect(w.posts).toEqual([]);
+        await w.controlPass();
+        expect(await w.work()).toEqual({ ran: false });
+
+        w.live.state = "OPEN";
+        w.live.isDraft = false;
+        if (change === "made a draft by webhook during the analysis")
+          await deliverPullRequestWebhook(w, "ready_for_review", "ready");
+        else await w.controlPass();
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.actions().filter((state) => state !== "RELEASED")).toEqual(["CONFIRMED"]);
+        // A run cancelled after its publication was sealed leaves the analysis for the next run to publish.
+        const launches = change === "made a draft after the publication was reserved" ? 1 : 2;
+        expect(w.counts.launches).toBe(launches);
+        await expectSettled(w, ["APPROVE"], launches);
+      } finally {
+        w.close();
       }
     },
     T,

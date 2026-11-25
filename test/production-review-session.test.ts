@@ -1735,7 +1735,8 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
           }),
           runReviewSession: async ({ signal }) => {
             running = true;
-            if (scenario === "cancel") queueMicrotask(() => runtime.abortReviewJob!(job.id, "cancelled by test"));
+            if (scenario === "cancel")
+              queueMicrotask(() => runtime.abortReviewJob!(job.claimToken!, "cancelled by test"));
             await new Promise<void>((resolve) => {
               const finish = () =>
                 setTimeout(() => {
@@ -1752,7 +1753,7 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
       if (scenario === "cancel") await expect(runtime.executeReview(job)).rejects.toThrow();
       else
         expect((await runtime.executeReview(job)).completion).toMatchObject({
-          code: scenario === "closed" ? "review_request_removed" : "review_session_stale",
+          code: scenario === "closed" ? "pull_request_closed" : "review_session_stale",
         });
       expect(posts).toBe(0);
       expect(cleaned).toBeTrue();
@@ -2761,7 +2762,7 @@ test("the post-deadline closure probe starts live and through the review gateway
       live: true,
       notReviewSignal: true,
       isPullRequestView: true,
-      completion: expect.objectContaining({ kind: "stale_request", code: "review_request_removed" }),
+      completion: expect.objectContaining({ kind: "stale_request", code: "pull_request_closed" }),
     });
   } finally {
     database.close();
@@ -2933,7 +2934,7 @@ for (const scenario of ["budget", "shutdown"] as const) {
       while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
       const children = fixture.children();
       const probeLiveAtStart = probeSignal !== undefined && !probeSignal.aborted;
-      if (scenario === "shutdown") runtime.abortReviewJob!(job.id, "closure probe shutdown");
+      if (scenario === "shutdown") runtime.abortReviewJob!(job.claimToken!, "closure probe shutdown");
       const outcome = await Promise.race([
         pending.then((execution) => ({ settled: "resolved" as const, completion: execution.completion })),
         Bun.sleep(3_000).then(() => ({ settled: "hung" as const, completion: undefined })),
@@ -3343,7 +3344,7 @@ test("an aborted review's stalled remote-state read no longer holds the worker s
     // holds the inherited open file description that carries the singleton lock.
     release();
     const abortAt = Date.now();
-    runtime.abortReviewJob!(job.id, "review cancelled");
+    runtime.abortReviewJob!(job.claimToken!, "review cancelled");
     let reacquired = false;
     try {
       const reused = await acquireNativeFileLock(lockPath, 1_000);
@@ -3408,10 +3409,7 @@ test.each([
     const { claimToken: _fixtureClaim, ...unclaimedJob } = reviewJob(description);
     const job = claimToken === undefined ? unclaimedJob : { ...unclaimedJob, claimToken };
     if (claimToken === undefined)
-      expect((await runtime.executeReview(job)).completion).toMatchObject({
-        code: "publication_authority_mismatch",
-        retry: "none",
-      });
+      await expect(runtime.executeReview(job)).rejects.toThrow(`Review job ${job.id} is missing a claim token`);
     else await expect(runtime.executeReview(job)).rejects.toThrow();
     await expect(access(workspaceRoot)).rejects.toThrow();
     expect(
@@ -3977,7 +3975,7 @@ test.each([
         } as unknown as GhGateway),
         createWorktree: async () => {
           expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
-          if (scenario === "cancelled") runtime.abortReviewJob!(job.id, "cancelled during preparation");
+          if (scenario === "cancelled") runtime.abortReviewJob!(job.claimToken!, "cancelled during preparation");
           throw new Error("preparation failed");
         },
       },
@@ -4249,7 +4247,7 @@ test.each([
       expect(Date.parse(result.completion!.retryNotBefore!)).toBeGreaterThanOrEqual(started + 60_000);
     } else {
       expect(result).toMatchObject({
-        completion: { kind: "stale_request", code: "review_request_removed", retry: "none" },
+        completion: { kind: "stale_request", code: "pull_request_closed", retry: "none" },
       });
       expect(result.completion!.retryNotBefore).toBeUndefined();
       expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
@@ -5577,7 +5575,7 @@ test("an abort inside the final PR read terminates its supervised child and star
     expect(sessionStarted).toBeTrue();
     expect(fixture.children().length).toBeGreaterThan(0);
     abortedAt = Date.now();
-    runtime.abortReviewJob!(claimed!.id, "test abort");
+    runtime.abortReviewJob!(claimed!.claimToken!, "test abort");
     const settled = await pending.then(
       () => "resolved",
       () => "rejected",
@@ -5674,11 +5672,11 @@ test("a 403 through the review-path gateway blocks the worker startup gate", asy
       },
     });
     expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
-    const settlement = await runtime.executeReview(job).then(
-      () => "resolved",
-      (error: unknown) => error,
-    );
-    expect(settlement).toBeInstanceOf(Error);
+    // The review waits out the gate instead of failing.
+    expect((await runtime.executeReview(job)).completion).toMatchObject({
+      code: "github_rate_limited",
+      retry: "defer",
+    });
     expect(reviewPathReads.length).toBeGreaterThan(0);
     expect(reviewPathReads[0]).toContain("pr view");
     expect(runtime.rateLimitGate?.isBlocked()).toBeTrue();
@@ -6560,7 +6558,7 @@ test.each([
         .all(headSha),
     ).toMatchObject([
       posts.length === 0
-        ? { state: "CANCELLED", completion_code: "review_request_removed", request_epoch: sealedEpoch }
+        ? { state: "CANCELLED", completion_code: "pull_request_closed", request_epoch: sealedEpoch }
         : { state: "COMPLETED", completion_code: "completed_publication", request_epoch: sealedEpoch },
     ]);
     expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual(
@@ -6922,3 +6920,85 @@ test("#73: a description-edit successor is not run while the prior POST is unres
     database.close();
   }
 });
+
+test("a worker shutdown during the checkout's git fetch stops the fetch and requeues the review", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-fetch-shutdown-"));
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    let fetchStarted = false;
+    // A fetch of a large repository: it takes far longer than the 90 seconds a shutdown is given.
+    const runner = createSupervisedCommandRunner(release.fd, (request) => {
+      if (request.command !== "git" || request.args[0] !== "fetch") return request;
+      fetchStarted = true;
+      return { ...request, command: "sleep", args: ["30"] };
+    });
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      executionDatabasePath: databasePath,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+        } as unknown as GhGateway),
+        runReviewSession: async () => {
+          throw new Error("the review must not reach its analysis");
+        },
+      },
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      headSha,
+      { ...reviewJob(description), requestEpoch: new Date().toISOString() },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    if (queued === null) throw new Error("expected a queued review");
+    const work = runOneReview(repositories, runtime.executeReview);
+    const deadline = Date.now() + 10_000;
+    while (!fetchStarted && Date.now() < deadline) await Bun.sleep(5);
+    expect(fetchStarted).toBeTrue();
+    await Bun.sleep(100);
+    const stoppedAt = Date.now();
+    await runtime.stopReviewRuntime!();
+    expect(await work).toBeTrue();
+    expect(Date.now() - stoppedAt).toBeLessThan(5_000);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(
+      { state: "QUEUED", completion_code: null },
+    );
+    // The interrupted run is in the history as cancelled; it is not an attempt.
+    expect(
+      database.sqlite.query("SELECT state, outcome_code FROM review_runs WHERE job_id = ?").all(queued.id),
+    ).toEqual([{ state: "CANCELLED", outcome_code: "claim_cancelled" }]);
+  } finally {
+    release();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);

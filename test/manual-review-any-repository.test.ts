@@ -1036,7 +1036,7 @@ async function reviewsQueuedAgainAfterIdentityChange(
     await change();
     // What the review worker's heartbeat does when it finds its claim revoked (src/cli/daemon/review-worker.ts).
     expect(w.repositories.heartbeatReviewJob(running.id, running.claim_token!)).toBe("revoked");
-    w.worker.abortReviewJob?.(running.id, "review claim revoked");
+    w.worker.abortReviewJob?.(running.claim_token!, "review claim revoked");
     aborted = true;
   };
   expect(await w.work()).toBe(true);

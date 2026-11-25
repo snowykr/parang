@@ -46,6 +46,8 @@ export type PublicationOutcome =
         | "head_changed"
         | "base_changed"
         | "request_not_active"
+        | "pull_request_closed"
+        | "pull_request_draft"
         | "review_config_changed"
         | "controller_policy_changed"
         | "publication_marker_absent"

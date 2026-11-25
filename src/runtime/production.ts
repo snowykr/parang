@@ -996,7 +996,7 @@ async function createProductionRoleRuntime(
       // The review signal is wired before the first review-path read, and every
       // read below - admission, remote poll, post-race confirmation, publication
       // preflight - is issued through this one gateway.
-      const jobSignal = activeJobAborters.get(job.id)?.signal;
+      const jobSignal = job.claimToken === undefined ? undefined : activeJobAborters.get(job.claimToken)?.signal;
       const reviewAborter = new AbortController();
       const abortReview = (): void =>
         reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
@@ -1013,6 +1013,38 @@ async function createProductionRoleRuntime(
         owner: repository.owner,
         repo: repository.name,
         number: job.pullRequestNumber,
+      };
+      // A GitHub read the review cannot go on without, outside the publication,
+      // is classified as the publisher classifies its own: a rate limit waits
+      // out the gate, uncounted; another transient GitHub failure is deferred
+      // under the bounded pre-intent budget (three runs, 60 seconds apart).
+      // Anything else, and a read of an aborted review, propagates.
+      const deferredGitHubRead = (error: unknown): import("../workers/scheduler.js").ReviewExecution | undefined => {
+        if (reviewAborter.signal.aborted) return undefined;
+        const classified = classifyGhError(error);
+        if (classified === undefined && !isTransientGhError(error)) return undefined;
+        const code = classified === undefined ? "github_unavailable" : "github_rate_limited";
+        if (classified !== undefined && !startupGate.isBlocked())
+          startupGate.recordBlocked(classified.kind, rateLimitDeadline(classified));
+        const retryAt = classified === undefined ? undefined : (startupGate.blockedUntil() ?? Date.now() + 60_000);
+        const detail = {
+          phase: "controller",
+          code,
+          error: error instanceof Error ? error.message : String(error),
+          preset,
+        } as const;
+        return {
+          detail,
+          completion: executionCompletion(
+            job,
+            "runtime_failure",
+            code,
+            detail,
+            "defer",
+            "controller",
+            ...(retryAt === undefined ? [] : [new Date(retryAt).toISOString()]),
+          ),
+        };
       };
       const admitLatestHead = async (): Promise<void> => {
         try {
@@ -1070,10 +1102,17 @@ async function createProductionRoleRuntime(
             new StructuredLogger().error("unable to admit replacement review head", { error, jobId: job.id });
         }
       };
-      const pr = await gateway.getPullRequest(reviewRef);
+      let pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
+      try {
+        pr = await gateway.getPullRequest(reviewRef);
+      } catch (error) {
+        const deferred = deferredGitHubRead(error);
+        if (deferred !== undefined) return deferred;
+        throw error;
+      }
       if (pr.state !== "OPEN") {
         await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, pr);
-        return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+        return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
       }
       if (pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) {
         await admitLatestHead();
@@ -1086,11 +1125,9 @@ async function createProductionRoleRuntime(
           "Self-review comments are disabled for this repository.",
           "stale_request",
         );
-      if (
-        pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() ||
-        pr.state !== "OPEN" ||
-        (pr.isDraft && job.requestAuthority !== "manual")
-      )
+      if (pr.isDraft && job.requestAuthority !== "manual")
+        return detailFailure("pull_request_draft", "Pull request is a draft.", "stale_request");
+      if (pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
         return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
       if (
         job.requestAuthority !== "manual" &&
@@ -1117,11 +1154,12 @@ async function createProductionRoleRuntime(
           throw error;
         });
       } catch (error) {
-        if (
-          !(error instanceof CoherentPullRequestObservationError) ||
-          (error.kind !== "expected_head_mismatch" && error.kind !== "head_drift")
-        )
+        if (!(error instanceof CoherentPullRequestObservationError)) {
+          const deferred = deferredGitHubRead(error);
+          if (deferred !== undefined) return deferred;
           throw error;
+        }
+        if (error.kind !== "expected_head_mismatch" && error.kind !== "head_drift") throw error;
         await admitLatestHead();
         return detailFailure("head_changed", "Pull request head changed during admission.", "stale_head");
       }
@@ -1131,13 +1169,12 @@ async function createProductionRoleRuntime(
       }
       if (coherent.pullRequest.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
         return detailFailure("base_changed", "Pull request base changed during admission.", "stale_base");
-      if (
-        coherent.pullRequest.state !== "OPEN" ||
-        (coherent.pullRequest.isDraft && job.requestAuthority !== "manual")
-      ) {
+      if (coherent.pullRequest.state !== "OPEN") {
         await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, coherent.pullRequest);
-        return detailFailure("request_not_active", "Pull request is no longer eligible for review.", "stale_request");
+        return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
       }
+      if (coherent.pullRequest.isDraft && job.requestAuthority !== "manual")
+        return detailFailure("pull_request_draft", "Pull request is a draft.", "stale_request");
       if (
         coherent.pullRequest.authorLogin.toLowerCase() === viewer.login.toLowerCase() &&
         repository.commentOnSelfReview === false
@@ -1293,6 +1330,7 @@ async function createProductionRoleRuntime(
               baseSha: job.baseSha,
               runner: worktreeRunner,
               credential,
+              signal: reviewAborter.signal,
             });
           } catch (error) {
             if (options.seams?.createWorktree === undefined) {
@@ -1459,14 +1497,14 @@ async function createProductionRoleRuntime(
               );
               if (first.kind === "closed") {
                 await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, first.pullRequest);
-                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
               // Closure the poll observed OPEN is caught here rather than by an
               // unbounded post-abort `gh pr view`.
               const afterTimeout = await terminalProbe.getPullRequest(reviewRef).catch(() => undefined);
               if (afterTimeout !== undefined && afterTimeout.state !== "OPEN") {
                 await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, afterTimeout);
-                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
               const detail = {
                 phase: "controller",
@@ -1490,11 +1528,23 @@ async function createProductionRoleRuntime(
             pollingAborter.abort();
             if (first.kind === "ended" || first.kind === "failed") {
               if (jobSignal?.aborted) throw jobSignal.reason;
-              const current = await gateway.getPullRequest(reviewRef);
+              // A failed session reports its own error, never a read after it.
+              // After a finished analysis a GitHub read failure defers the
+              // review: the analysis is not sealed yet, so the next run
+              // analyses again, but the review is not failed.
+              let current: Awaited<ReturnType<GhGateway["getPullRequest"]>> | undefined;
+              try {
+                current = await gateway.getPullRequest(reviewRef);
+              } catch (error) {
+                if (first.kind === "failed") throw first.error;
+                const deferred = deferredGitHubRead(error);
+                if (deferred !== undefined) return deferred;
+                throw error;
+              }
               if (current.state !== "OPEN") {
                 diagnosticOutcome = "closed";
                 await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, current);
-                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
             }
             if (first.kind === "failed") {
@@ -1605,10 +1655,11 @@ async function createProductionRoleRuntime(
             const target = await gateway.getPullRequest(reviewRef);
             if (target.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
             if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
-            if (target.state !== "OPEN" || (target.isDraft && job.requestAuthority !== "manual")) {
+            if (target.state !== "OPEN") {
               await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, target);
-              return reject("request_not_active");
+              return reject("pull_request_closed");
             }
+            if (target.isDraft && job.requestAuthority !== "manual") return reject("pull_request_draft");
             if (
               job.requestAuthority !== "manual" &&
               options.repositories.hasEffectiveFormalReview(
@@ -1687,6 +1738,8 @@ async function createProductionRoleRuntime(
                   head_changed: "head changed",
                   base_changed: "base changed",
                   request_not_active: "request no longer active",
+                  pull_request_closed: "pull request closed",
+                  pull_request_draft: "pull request is a draft",
                   review_config_changed: "configuration changed",
                   controller_policy_changed: "policy changed",
                   publication_marker_absent: "request no longer active",
@@ -1867,12 +1920,16 @@ async function createProductionRoleRuntime(
         for (const aborter of activeJobAborters.values())
           aborter.abort(new DOMException(REVIEW_WORKER_SHUTDOWN, "AbortError"));
       },
-      abortReviewJob(jobId, reason): void {
-        activeJobAborters.get(jobId)?.abort(new DOMException(reason, "AbortError"));
+      abortReviewJob(claimToken, reason): void {
+        activeJobAborters.get(claimToken)?.abort(new DOMException(reason, "AbortError"));
       },
       executeReview: async (job) => {
+        // Keyed by the claim, not the job: the same job claimed again while
+        // its previous run drains is a different run with its own abort.
+        if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
+        const claimToken = job.claimToken;
         const reviewAborter = new AbortController();
-        activeJobAborters.set(job.id, reviewAborter);
+        activeJobAborters.set(claimToken, reviewAborter);
         try {
           if (viewer.id === undefined) {
             const detail = {
@@ -1910,7 +1967,7 @@ async function createProductionRoleRuntime(
           }
           return await executeGjcReview(job);
         } finally {
-          activeJobAborters.delete(job.id);
+          activeJobAborters.delete(claimToken);
         }
       },
       diagnose: ({ component, error }) =>

@@ -2110,6 +2110,8 @@ export class Repositories extends RepositoryWork {
           )`)
         .all(...(leaseParameters as [string]));
       for (const job of superseded) this.cancelLiveReviewJob(job.id, "superseded_live_job", "head_changed");
+      // Not notified: the fenced POST may still turn out published. Reconciliation
+      // notifies once if it settles the POST absent.
       this.database.sqlite
         .query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ?, completion_code = 'publication_reconciliation' WHERE state = 'RUNNING' AND EXISTS (
         SELECT 1 FROM action_reservations AS actions WHERE actions.owner_job_id = review_jobs.id

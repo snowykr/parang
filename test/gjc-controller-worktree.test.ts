@@ -703,3 +703,46 @@ test("an unavailable workspace is a retryable failure rather than proof that its
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a failed git command reports git's own error, without credentials", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-git-error-"));
+  try {
+    const token = "ghp_secretToken123";
+    const auth = Buffer.from(`x-access-token:${token}`).toString("base64");
+    const runner: CommandRunner = async (request) =>
+      request.args[0] === "fetch"
+        ? {
+            exitCode: 128,
+            stdout: "",
+            stderr: `${"warning: noise\n".repeat(200)}remote: Repository not found.\u001b[0m\nfatal: unable to access 'https://x-access-token:${token}@github.com/acme/widget.git/': The requested URL returned error: 403 (${token}, ${auth})\n`,
+          }
+        : { exitCode: 0, stdout: "", stderr: "" };
+    let failure: unknown;
+    try {
+      await createControllerWorktree({
+        workspaceRoot: join(root, "workspaces"),
+        repository: { owner: "acme", name: "widget" },
+        pullRequestNumber: 7,
+        attemptId: "claim-1",
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+        runner,
+        credential: { kind: "github_user", token },
+      });
+    } catch (error) {
+      failure = error;
+    }
+    const message = failure instanceof Error ? failure.message : String(failure);
+    expect(message).toStartWith("git fetch failed (exit 128): ");
+    expect(message).toContain("remote: Repository not found.");
+    expect(message).toContain(
+      "fatal: unable to access 'https://***@github.com/acme/widget.git/': The requested URL returned error: 403",
+    );
+    expect(message).not.toContain(token);
+    expect(message).not.toContain(auth);
+    expect(message).not.toContain("\u001b");
+    expect(message.length).toBeLessThan(1_200);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

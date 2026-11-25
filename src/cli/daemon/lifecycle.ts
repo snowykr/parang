@@ -1085,7 +1085,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
               : draftJob !== undefined && draftJob.requestAuthority !== "manual"
                 ? [draftJob.id]
                 : [];
-          const reason = webhookAction === "closed" ? "pull_request_closed" : "request_not_active";
+          const reason = webhookAction === "closed" ? "pull_request_closed" : "pull_request_draft";
           for (const jobId of jobIds) repositories.cancelReviewJobById(jobId, reason);
         }
         if (runtime.rateLimitGate?.isBlocked()) {

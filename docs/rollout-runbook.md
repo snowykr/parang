@@ -750,7 +750,8 @@ not. `repo update <id> --enabled false` and `repo remove` therefore stop only
 future automatic admission: queued and running reviews continue (use the review's
 Stop), manual reviews still work, and neither changes the review identity. A
 closed pull request still ends its queued and running reviews as
-`request_not_active`, as it does for a repository that is on. `repo
+`pull_request_closed` (or `request_not_active` when CI polling sees the
+closure first), as it does for a repository that is on. `repo
 remove` keeps history and requests known webhook cleanup; webhook intent can
 remain pending until the normal reconciliation loop succeeds. `repo add` (or the
 dashboard add form) lists a removed repository again with the same id, settings,
@@ -813,8 +814,8 @@ intact; repeated clicks cannot admit duplicate attempts.
 **Retry** is not limited to stopped reviews. It applies to every review that is
 neither live nor published: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
-cancelled one (`claim_cancelled`, `request_not_active`, `review_config_changed`,
-`controller_policy_changed`), and a queued one still waiting out a deferral.
+cancelled one (`claim_cancelled`, `request_not_active`, `pull_request_draft`,
+`review_config_changed`, `controller_policy_changed`), and a queued one still waiting out a deferral.
 `parang review retry <job-id>` works for any of them, manual or automatic. The
 dashboard's Retry button is on the review's card, and a failed or cancelled
 review keeps a card when it is manual, or when it is automatic and its GitHub
@@ -826,7 +827,9 @@ fresh manual-authority attempt at its current head, which the worker claims at
 once. Required CI is recorded but not waited for, because the attempt is the
 operator's own request. A retry is refused, queuing nothing, when a review of the
 pull request is queued or running (`terminal`), when it was already published for that head and
-request (`blocked_publication_committed`), while a review POST for the head it
+request (`blocked_publication_committed`), when a rollback cancelled it because
+its head was published before the rollback (`blocked_published_before_rollback`;
+use **Queue review**), while a review POST for the head it
 would review is unresolved (`blocked_publication_unresolved`), or when the pull
 request is closed or merged (`blocked_closed`); the dashboard answers 409 with
 the reason as `error` and the code as `code`, and the CLI exits 4 (`CONFLICT`)
@@ -896,13 +899,17 @@ requested anew. Apart from this explicit operator action, failed model
 executions are not retried automatically, with bounded exceptions: a review
 that exceeds its deadline, or whose publication check fails before a publication
 intent exists (for example a configured login pin that no longer matches the
-token's account, `publication_prepost_transient`), is deferred and run again
+token's account, `publication_prepost_transient`), or whose read of the pull
+request at admission or after the analysis fails with a transient GitHub error
+such as a 502 or a timeout (`github_unavailable`), is deferred and run again
 until its evidence has had three such runs, and then fails visibly with that
 code and the Retry button. A deadline deferral is retried after a short
-backoff; a failed publication check waits 60 seconds, so its three runs span a
-few minutes. A failure before the intent counts against this bound even when an
+backoff; a failed publication check or GitHub read waits 60 seconds, so its
+three runs span a few minutes. A finished analysis is not kept across such a
+deferral: the next run analyses again. A failed analysis is reported with its
+own error, never with a GitHub read error after it. A failure before the intent counts against this bound even when an
 earlier run of the same evidence deferred its publication intent; only an
-intent deferred by the current run takes the deferral under its own budget. A GitHub rate limit or an unavailable GitHub identity
+intent deferred by the current run takes the deferral under its own budget. A GitHub rate limit (`github_rate_limited`, on any of these reads) or an unavailable GitHub identity
 waits out its gate instead, and a publication deferred after its intent exists
 has its own budget of three (`publication_retry_exhausted`).
 
@@ -1090,7 +1097,9 @@ line. After
 restoring the database it cancels every `QUEUED` or `RUNNING`
 job of those heads, manual or automatic, with the code
 `published_before_rollback` (shown on the card as the reason), and lists each one
-in its result. A job of those heads that a worker stop cancelled as
+in its result. Such a review is treated as published: the card offers no Retry,
+and a retry is refused (`blocked_published_before_rollback`, dashboard 409, CLI
+exit 4); **Queue review** is a new manual request and reviews the head again. A job of those heads that a worker stop cancelled as
 `claim_cancelled` is re-coded the same way, because the 0.1.0 worker replays
 such jobs at its start. Heads of jobs an earlier rollback cancelled count as
 published too, so a second rollback does not run them either. Its runner runs from the tree of the CLI you started it with;
@@ -1331,7 +1340,11 @@ review stays queued until the head's CI passes again. An edit to a queued review
 is admitted into that queued review. A manual request while a review of the same
 head and base is queued or running is answered by that review. A new head, a closed pull request
 (or, for an automatic review, a draft) or a base change still stops the running
-review; a policy change stops it and queues it again under the new policy, or
+review. A review stopped because its pull request was closed
+(`pull_request_closed`) or became a draft (`pull_request_draft`) is not lost:
+when the pull request is open and ready again on the same head and its review
+request is still open, the next observation (polling or webhook, with Require
+passed CI on or off) queues it again; a policy change stops it and queues it again under the new policy, or
 cancels it as `review_config_changed` if the new policy does not admit it. If a
 posted review turns out wrong, the operator presses Retry.
 Immediately before fencing the POST, a fresh authenticated PR
