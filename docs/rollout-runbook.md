@@ -1015,19 +1015,25 @@ so in its changelog.
 
 ### One at a time, cancel, and a runner that dies
 
+The runner and every error print a remote URL without the credentials in it
+(`https://user:token@…`).
+
 One lock, `~/.local/state/parang/update/update.lock`, serialises every update
 and rollback of the deployment. A command holds it from reading the unfinished
 updates through its preflight and confirmation until it has recorded its own;
-the runner holds it for its whole life. A second command or runner is refused
-at once with `Another update or rollback is running (<holder>)`. When the
+the runner holds it for its whole life (it waits up to 10 seconds for it at
+start). A second command or runner is refused at once with `Another update or rollback is running (<holder>)`. When the
 runner starts it also checks that `PARANG_SOURCE_ROOT`, that tree's commit and
 the database schema are still what the preflight saw; if not, it ends `failed`
 before changing anything, and you run `parang update` again. The backup records
 the schema of the copy it took.
 
 `--cancel` works until the services stop: the runner restores concurrency and
-ends `cancelled` with nothing changed. A cancel before the runner has started
-ends the update `cancelled` too. After the stop it is refused; the update ends
+ends `cancelled` with nothing changed. A cancel before the runner has started,
+or after it died during the drain, ends the update `cancelled` too. If
+`systemd-run` itself fails, the update ends `failed` with its error at once.
+With `--foreground`, a runner that exits before it finished is recovered by the
+command, which then fails with the runner's exit code. After the stop it is refused; the update ends
 on the new version or rolls back.
 
 If the runner dies (killed, host reboot), its lock is released, and the next
@@ -1040,11 +1046,14 @@ such a recovery stops after reporting it; run it again to update.
 
 ### Rollback
 
-`parang update --rollback` returns to the version and the database of the newest
-backup that no rollback has restored yet (or `--backup <id>`, which may name any
-backup); the backup's source tree must still exist. So a second `--rollback`
-goes one update further back, and with no older backup it is refused and names
-the backup already restored. Like an
+`parang update --rollback` returns to the version and the database of a backup
+of a completed update; the backup's source tree must still exist. By default it
+is the newest backup that no rollback has restored and that no rollback left
+behind: a backup taken by an update after an older backup was restored belongs
+to the timeline that rollback discarded, and returning to it would jump forward.
+So a second `--rollback` goes one update further back, and when no such backup
+is left it is refused and names the backup that runs now. `--backup <id>` picks
+any backup, also one of a discarded timeline. Like an
 update it holds concurrency at 0, drains (or `--now`), stops both units and
 proves the worker is gone. Then it keeps the current database as
 `backups/<backup>/pre-rollback-<id>.sqlite`, restores the backup's database,
@@ -1054,7 +1063,9 @@ concurrency target you had before the rollback.
 Everything recorded since the backup is replaced, including reviews published
 by the newer version. So that none is posted twice, the rollback first collects
 every pull request head with a review POST that was confirmed or fenced after
-the backup. After restoring the database it cancels every `QUEUED` or `RUNNING`
+the backup, together with the heads every earlier rollback since that backup
+collected (the database it replaced knew them; the current one may not). After
+restoring the database it cancels every `QUEUED` or `RUNNING`
 job of those heads, manual or automatic, with the code
 `published_before_rollback` (shown on the card as the reason), and lists each one
 in its result. A job of those heads that a worker stop cancelled as

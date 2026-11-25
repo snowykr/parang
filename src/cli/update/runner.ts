@@ -23,13 +23,14 @@ import {
   classifyStoppedJobs,
   concurrencyTarget,
   liveRunningJobs,
+  type PublishedHead,
   publishedHeadsSince,
   schemaVersion,
   setConcurrencyTarget,
   vacuumInto,
   withDatabase,
 } from "./live-db.js";
-import { cancelPath, type UpdateOutcome, type UpdatePhase, type UpdateState, writeState } from "./state.js";
+import { cancelPath, listStates, type UpdateOutcome, type UpdatePhase, type UpdateState, writeState } from "./state.js";
 import { type Exec, type ServiceManager, UpdateError } from "./system.js";
 
 export interface RunnerDeps {
@@ -173,11 +174,16 @@ async function deploymentChanged(run: Run): Promise<string | undefined> {
   return `The deployment changed since this ${run.state.kind} was scheduled: it runs ${sourceRoot} (${revision?.slice(0, 12) ?? "unknown revision"}, schema ${schema}), not ${current.sourceRoot} (${current.revision.slice(0, 12)}, schema ${current.schemaVersion}). Nothing was changed; run parang update again`;
 }
 
-/** Before anything changes: a cancel request or a changed deployment ends the runner at once. */
+/** Before anything changes: a cancel request, a changed deployment or a failed check ends the runner at once. */
 async function startChecks(run: Run): Promise<UpdateState | undefined> {
   if (existsSync(cancelPath(run.deps.stateDir, run.state.id)))
     return run.finish("cancelled", new CancelRequested().message);
-  const changed = await deploymentChanged(run);
+  let changed: string | undefined;
+  try {
+    changed = await deploymentChanged(run);
+  } catch (error) {
+    return run.finish("failed", message(error));
+  }
   return changed === undefined ? undefined : run.finish("failed", changed);
 }
 
@@ -291,11 +297,7 @@ async function restoreBackup(run: Run, backup: BackupMeta): Promise<void> {
   const { settings } = run;
   await stopBoth(run);
   if (run.state.publishedHeads === undefined)
-    await run.save({
-      publishedHeads: withDatabase(settings.databasePath, (database) =>
-        publishedHeadsSince(database, backup.createdAt),
-      ),
-    });
+    await run.save({ publishedHeads: await headsPublishedSince(run, backup.createdAt) });
   for (const head of run.state.publishedHeads ?? [])
     run.deps.log(
       `published after the backup: ${head.repositoryId}#${head.pullRequestNumber} ${head.headSha} (${head.state})`,
@@ -328,6 +330,28 @@ async function restoreBackup(run: Run, backup: BackupMeta): Promise<void> {
   await run.deps.services.daemonReload();
   await run.step("restore:reload");
   await startServices(run, backup.previous.schemaVersion);
+}
+
+/**
+ * Heads published after `since`: those the current database knows, and those an earlier rollback
+ * after `since` collected. That rollback replaced the database that knew them, so every publication
+ * the current database has forgotten was collected by some rollback.
+ */
+async function headsPublishedSince(run: Run, since: string): Promise<PublishedHead[]> {
+  const heads = new Map<string, PublishedHead>();
+  const add = (head: PublishedHead): void => {
+    const key = `${head.repositoryId}:${head.pullRequestNumber}:${head.headSha}`;
+    if (!heads.has(key)) heads.set(key, head);
+  };
+  for (const head of withDatabase(run.settings.databasePath, (database) => publishedHeadsSince(database, since)))
+    add(head);
+  for (const state of await listStates(run.deps.stateDir))
+    if (state.id !== run.state.id && state.createdAt > since) for (const head of state.publishedHeads ?? []) add(head);
+  return [...heads.values()].sort((left, right) =>
+    `${left.repositoryId}:${left.pullRequestNumber}:${left.headSha}`.localeCompare(
+      `${right.repositoryId}:${right.pullRequestNumber}:${right.headSha}`,
+    ),
+  );
 }
 
 /** Automatic rollback of an update whose backup, switch or start failed. */

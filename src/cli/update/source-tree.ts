@@ -37,6 +37,11 @@ export async function describeSource(root: string): Promise<SourceInfo> {
   return { sourceRoot: root, version: await sourceVersion(root), revision: await sourceRevision(root) };
 }
 
+/** Removes credentials (`https://user:token@host/…`) from every URL in `text`, before it is logged or shown. */
+export function withoutCredentials(text: string): string {
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@'"]+@/gi, "$1");
+}
+
 /** `owner/name` of a GitHub remote URL (https, ssh or scp form), or undefined for any other remote. */
 export function repositorySlug(remoteUrl: string): string | undefined {
   const match =
@@ -86,7 +91,7 @@ export async function prepareSourceTree(
     await mkdir(options.sourcesDir, { recursive: true });
     const partial = join(options.sourcesDir, `.${options.tag}.partial-${process.pid}`);
     await rm(partial, { recursive: true, force: true });
-    options.log(`Cloning ${options.tag} from ${options.remote} into ${root}`);
+    options.log(`Cloning ${options.tag} from ${withoutCredentials(options.remote)} into ${root}`);
     try {
       await runChecked(
         exec,
@@ -107,7 +112,8 @@ export async function prepareSourceTree(
       await rename(partial, root);
     } catch (error) {
       await rm(partial, { recursive: true, force: true });
-      throw error;
+      // git repeats the remote URL in its errors, with any credentials in it.
+      throw error instanceof Error ? new UpdateError(withoutCredentials(error.message)) : error;
     }
     return root;
   }

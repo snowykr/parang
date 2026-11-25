@@ -1,7 +1,7 @@
 // `parang update` runner: the failure matrix (a runner killed after each step, then `update --status`
 // or `update`) and the invariants of issue #106, on a schema-82 deployment with fake units.
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
@@ -581,7 +581,7 @@ test(
       // A second rollback to the same backup: the database it replaces no longer has the publication,
       // but it has the jobs the first rollback cancelled, so their head is still never run again.
       await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
-        `There is no backup in ${d.backupsDir} to roll back to: backup ${updated.backupId} (0.1.0) was already restored by a rollback; pass --backup ${updated.backupId} to restore it again`,
+        `There is no backup in ${d.backupsDir} to roll back to: the deployment runs what rollback restored from backup ${updated.backupId} (0.1.0), and no older backup is left; pass --backup <id> to choose one`,
       );
       const again = await update(d, { rollback: true, backup: updated.backupId! });
       expect(again.outcome).toBe("completed");
@@ -783,6 +783,179 @@ test(
       const cancelling = runUpdateCommand({ cancel: true }, deps);
       await expect(scheduling).rejects.toThrow("The runner did not start");
       expect(stateOf(await cancelling).outcome).toBe("cancelled");
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+/** 0.1.0 -> 0.2.0 (B1) -> 0.3.0 (B2) -> 0.4.0 (B3), with a manual review of head H queued in B2 and published on 0.4.0. */
+async function threeUpdates(d: Deployment): Promise<{ head: string; backups: string[] }> {
+  const head = "d".repeat(40);
+  for (const version of ["0.2.0", "0.3.0", "0.4.0"])
+    d.services.schemas.set(join(d.sourcesDir, `v${version}`), SCHEMA_VERSION);
+  const backups: string[] = [];
+  backups.push((await update(d, { to: "v0.2.0" })).backupId!);
+  insertJob(d.databasePath, { id: "manual-j", head, state: "QUEUED", authority: "manual" });
+  backups.push((await update(d, { to: "v0.3.0" })).backupId!);
+  // On 0.3.0 the review ends without publishing.
+  withDatabase(d.databasePath, (database) =>
+    database.query("UPDATE review_jobs SET state = 'COMPLETED' WHERE id = 'manual-j'").run(),
+  );
+  backups.push((await update(d, { to: "v0.4.0" })).backupId!);
+  // On 0.4.0 a review of H is published.
+  withDatabase(d.databasePath, (database) => {
+    const at = new Date().toISOString();
+    database.exec("PRAGMA foreign_keys = OFF");
+    database
+      .query(`INSERT INTO action_reservations (id, publication_intent_id, identity_digest, repository_id, pull_request_number,
+        head_sha, action_key, state, publication_target, post_fenced_at, confirmed_at, created_at, updated_at)
+        VALUES ('action-h', 'intent-h', ?, 'repo-1', 7, ?, 'key-h', 'CONFIRMED', 'formal_review', ?, ?, ?, ?)`)
+      .run("3".repeat(64), head, at, at, at, at);
+  });
+  return { head, backups };
+}
+
+const liveJobsOf = (d: Deployment, head: string) =>
+  withDatabase(d.databasePath, (database) =>
+    database.query("SELECT id, state FROM review_jobs WHERE head_sha = ? AND state IN ('QUEUED', 'RUNNING')").all(head),
+  );
+
+test(
+  "two rollback hops never run a review of a head published two versions later (invariant 9)",
+  async () => {
+    const d = await makeDeployment({ versions: ["0.1.0", "0.2.0", "0.3.0", "0.4.0"] });
+    try {
+      const { head, backups } = await threeUpdates(d);
+      const first = await update(d, { rollback: true });
+      expect(first).toMatchObject({ outcome: "completed", backupId: backups[2] });
+      expect(first.publishedHeads?.map((published) => published.headSha)).toEqual([head]);
+      expect(first.cancelledJobs).toEqual([]);
+      // The next hop goes one update further back, to B2, where manual-j is still queued.
+      const second = await update(d, { rollback: true });
+      expect(second).toMatchObject({ outcome: "completed", backupId: backups[1] });
+      expect(second.publishedHeads?.map((published) => published.headSha)).toEqual([head]);
+      expect(second.cancelledJobs?.map((job) => job.id)).toEqual(["manual-j"]);
+      expect(liveJobsOf(d, head)).toEqual([]);
+      expect(d.services.sourceRoot()).toBe(join(d.sourcesDir, "v0.2.0"));
+    } finally {
+      d.cleanup();
+    }
+  },
+  T * 2,
+);
+
+test(
+  "after a rollback to an old backup, the default never jumps forward into the discarded timeline",
+  async () => {
+    const d = await makeDeployment({ versions: ["0.1.0", "0.2.0", "0.3.0", "0.4.0"] });
+    try {
+      const { head, backups } = await threeUpdates(d);
+      const toFirst = await update(d, { rollback: true, backup: backups[0]! });
+      expect(toFirst.outcome).toBe("completed");
+      expect(toFirst.publishedHeads?.map((published) => published.headSha)).toEqual([head]);
+      expectSettled(d, "old");
+      // B2 and B3 were taken by updates the rollback to B1 discarded.
+      await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
+        `the deployment runs what rollback restored from backup ${backups[0]} (0.1.0), and no older backup is left`,
+      );
+      // An explicit forward jump to B2 still never runs the published head.
+      const forward = await update(d, { rollback: true, backup: backups[1]! });
+      expect(forward.outcome).toBe("completed");
+      expect(forward.cancelledJobs?.map((job) => job.id)).toEqual(["manual-j"]);
+      expect(liveJobsOf(d, head)).toEqual([]);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T * 2,
+);
+
+test(
+  "a runner whose environment file cannot be read ends failed with that error",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      d.services.onDetached = (_unit, argv) => {
+        renameSync(d.envFile, `${d.envFile}.away`);
+        void runUpdateCommand({ run: argv.at(-1)! }, d.deps())
+          .catch(() => {})
+          .finally(() => renameSync(`${d.envFile}.away`, d.envFile));
+      };
+      let state = stateOf(await runUpdateCommand({ yes: true }, d.deps()));
+      for (let attempt = 0; state.outcome === undefined && attempt < 200; attempt += 1) {
+        await Bun.sleep(5);
+        state = await readState(d.stateDir, state.id);
+      }
+      expect(state.outcome).toBe("failed");
+      expect(state.error).toContain(`Cannot read the environment file ${d.envFile}`);
+      for (let attempt = 0; !existsSync(d.envFile) && attempt < 200; attempt += 1) await Bun.sleep(5);
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a failed systemd-run marks the update failed at once, and the next update is not refused",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      d.services.onDetached = () => {
+        throw new Error("systemd-run --user --unit parang-update-x failed (exit 1): Failed to connect to bus");
+      };
+      await expect(runUpdateCommand({ yes: true }, d.deps())).rejects.toThrow(
+        "Failed to connect to bus. Nothing was changed",
+      );
+      expect((await listStates(d.stateDir))[0]).toMatchObject({ outcome: "failed", phase: "done" });
+      expect((await update(d)).outcome).toBe("completed");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "--cancel of a runner that died before the request ends the update cancelled",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const { checkpoint, killed } = killAt("hold:zero");
+      const { result } = await schedule(d, {}, d.deps({ checkpoint }));
+      await killed;
+      kill(d, stateOf(result).id);
+      expect(stateOf(await runUpdateCommand({ cancel: true }, d.deps())).outcome).toBe("cancelled");
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "--foreground fails when the runner exits early, after finishing its work",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      // The attached runner dies right after it saved the target and wrote 0.
+      const { checkpoint, killed } = killAt("hold:zero");
+      const deps = d.deps({
+        runAttached: async (argv) => {
+          void runUpdateCommand({ run: argv.at(-1)! }, d.deps({ checkpoint }));
+          await killed;
+          kill(d);
+          return 137;
+        },
+      });
+      await expect(runUpdateCommand({ yes: true, foreground: true }, deps)).rejects.toThrow(
+        /ended failed: The runner exited with code 137; The runner stopped during holding/,
+      );
       expectSettled(d, "old");
     } finally {
       d.cleanup();

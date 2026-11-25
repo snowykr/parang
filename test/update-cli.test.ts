@@ -20,6 +20,7 @@ import { runCli } from "../src/cli/commands.js";
 import { runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
 import { parseEnvFile, setSourceRoot } from "../src/cli/update/env-file.js";
 import { concurrencyTarget, schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
+import { withoutCredentials } from "../src/cli/update/source-tree.js";
 import { realExec } from "../src/cli/update/system.js";
 import { SCHEMA_VERSION } from "../src/storage/schema.js";
 import {
@@ -304,3 +305,31 @@ test("the PARANG_SOURCE_ROOT line the switch writes reads back as written; the f
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test(
+  "credentials in the remote URL never reach the log or an error",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const remote = "https://operator:ghp_SECRETTOKEN@github.com/acme/parang.git";
+      d.environment.PARANG_UPDATE_REMOTE = remote;
+      // git repeats the URL it was given in its own error.
+      d.execOverride = async (argv) =>
+        argv[0] === "git" && argv.includes("clone")
+          ? { exitCode: 128, stdout: "", stderr: `fatal: unable to access '${remote}/': Could not resolve host` }
+          : undefined;
+      const logged: string[] = [];
+      const result = await cli(["update", "--dry-run"], { ...d.deps(), log: (line) => logged.push(line) });
+      expect(result.exit).toBe(1);
+      expect(result.stderr).toContain("fatal: unable to access 'https://github.com/acme/parang.git/'");
+      expect(logged.join("\n")).toContain("from https://github.com/acme/parang.git into");
+      expect(`${result.stdout}${result.stderr}${logged.join("\n")}`).not.toContain("SECRETTOKEN");
+      expect(withoutCredentials("ssh://git@github.com/a/b and https://x:y@h/p")).toBe(
+        "ssh://github.com/a/b and https://h/p",
+      );
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);

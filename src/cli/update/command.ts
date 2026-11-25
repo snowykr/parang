@@ -17,6 +17,7 @@ import {
   type SourceInfo,
   sourceBunRange,
   sourceVersion,
+  withoutCredentials,
 } from "./source-tree.js";
 import {
   cancelPath,
@@ -223,7 +224,7 @@ async function findRelease(deps: UpdateDeps, deployment: Deployment, tag?: strin
   const slug = deps.environment.PARANG_UPDATE_REPOSITORY || repositorySlug(remote);
   if (slug === undefined)
     throw new UpdateError(
-      `The origin of ${deployment.sourceRoot} (${remote}) is not a GitHub repository; set PARANG_UPDATE_REPOSITORY=owner/name`,
+      `The origin of ${deployment.sourceRoot} (${withoutCredentials(remote)}) is not a GitHub repository; set PARANG_UPDATE_REPOSITORY=owner/name`,
     );
   return { remote, slug, release: await lookupRelease(deps.exec, slug, tag) };
 }
@@ -361,9 +362,14 @@ async function tryUpdateLock(deps: UpdateDeps, stateDir: string, holder: string)
   return release;
 }
 
-async function takeUpdateLock(deps: UpdateDeps, stateDir: string, holder: string): Promise<() => void> {
-  const release = await tryUpdateLock(deps, stateDir, holder);
-  if (release !== undefined) return release;
+async function takeUpdateLock(deps: UpdateDeps, stateDir: string, holder: string, waitMs = 0): Promise<() => void> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const release = await tryUpdateLock(deps, stateDir, holder);
+    if (release !== undefined) return release;
+    if (Date.now() >= deadline) break;
+    await deps.sleep(250);
+  }
   const current = (await readFile(updateLockPath(stateDir), "utf8")).trim() || "unknown";
   throw new UpdateError(`Another update or rollback is running (${current}); follow it with parang update --status`);
 }
@@ -424,13 +430,38 @@ async function launch(
   const argv = [deployment.bun, "run", "src/cli/bin.ts", "update", "--run", state.id];
   const env = { PATH: deps.environment.PATH ?? "/usr/bin:/bin", PARANG_UPDATE_STATE_DIR: deployment.stateDir };
   if (foreground) {
-    await deps.runAttached(argv, {
+    const exitCode = await deps.runAttached(argv, {
       cwd: state.runnerRoot,
       env: { ...deps.environment, ...env } as Record<string, string>,
     });
-    return readState(deployment.stateDir, state.id);
+    const ended = await readState(deployment.stateDir, state.id);
+    if (isTerminal(ended)) return ended;
+    // The runner exited before it finished: finish its work now, while nothing else holds the lock.
+    const release = await takeUpdateLock(deps, deployment.stateDir, `recovery of ${state.id} (pid ${process.pid})`);
+    try {
+      const recovered = await recoverUpdate(runnerDeps(deps, deployment.stateDir), ended);
+      return {
+        ...recovered,
+        error: `The runner exited with code ${exitCode}; ${recovered.error ?? recovered.outcome}`,
+      };
+    } finally {
+      release();
+    }
   }
-  await deps.services.runDetached(runnerUnit(state.id), argv, { cwd: state.runnerRoot, env });
+  try {
+    await deps.services.runDetached(runnerUnit(state.id), argv, { cwd: state.runnerRoot, env });
+  } catch (error) {
+    // No runner exists; the update must not count as starting.
+    const reason = error instanceof Error ? error.message : String(error);
+    await writeState(deployment.stateDir, {
+      ...state,
+      phase: "done",
+      outcome: "failed",
+      error: reason,
+      updatedAt: new Date().toISOString(),
+    });
+    throw new UpdateError(`${reason}. Nothing was changed`);
+  }
   const deadline = Date.now() + (deps.handOffTimeoutMs ?? 30_000);
   for (;;) {
     const current = await readState(deployment.stateDir, state.id);
@@ -543,6 +574,24 @@ async function prepareUpdate(
   return { state };
 }
 
+/**
+ * The backup a plain `--rollback` returns to: the newest one no rollback restored and no rollback
+ * left behind. A backup taken by an update after an older backup was restored belongs to the
+ * timeline that rollback discarded; returning to it would jump forward, not back.
+ */
+export function defaultRollbackTarget(backups: readonly BackupMeta[]): BackupMeta | undefined {
+  return backups.find(
+    (candidate) =>
+      candidate.restoredAt === undefined &&
+      !backups.some(
+        (older) =>
+          older.createdAt < candidate.createdAt &&
+          older.restoredAt !== undefined &&
+          older.restoredAt > (candidate.completedAt ?? candidate.createdAt),
+      ),
+  );
+}
+
 async function prepareRollback(
   deps: UpdateDeps,
   deployment: Deployment,
@@ -554,15 +603,18 @@ async function prepareRollback(
       "Linger is off for this user, so the rollback runner would stop at logout; run loginctl enable-linger, or use --foreground",
     );
   const backups = await listBackups(deployment.backupsDir);
-  // A backup a rollback already restored is what runs now: the default is the next older one.
   const backup =
     options.backup === undefined
-      ? backups.find((candidate) => candidate.restoredAt === undefined)
+      ? defaultRollbackTarget(backups)
       : await readBackup(deployment.backupsDir, options.backup);
-  if (backup === undefined)
+  if (backup === undefined) {
+    const restored = backups
+      .filter((candidate) => candidate.restoredAt !== undefined)
+      .sort((left, right) => right.restoredAt!.localeCompare(left.restoredAt!))[0];
     throw new UpdateError(
-      `There is no backup in ${deployment.backupsDir} to roll back to${backups[0] === undefined ? "" : `: backup ${backups[0].id} (${backups[0].previous.version}) was already restored by a rollback; pass --backup ${backups[0].id} to restore it again`}`,
+      `There is no backup in ${deployment.backupsDir} to roll back to${restored === undefined ? "" : `: the deployment runs what rollback restored from backup ${restored.id} (${restored.previous.version}), and no older backup is left; pass --backup <id> to choose one`}`,
     );
+  }
   if (!existsSync(join(backup.previous.sourceRoot, "package.json")))
     throw new UpdateError(`The source tree of backup ${backup.id}, ${backup.previous.sourceRoot}, no longer exists`);
   const current = await currentSource(deployment);
@@ -592,16 +644,17 @@ async function prepareRollback(
 
 /** The runner, and a --foreground command, fail unless the update or rollback completed. */
 function requireCompleted(state: UpdateState): UpdateState {
-  if (state.outcome === undefined || state.outcome === "completed") return state;
+  if (state.outcome === "completed") return state;
   throw new UpdateError(
-    `${state.kind === "update" ? "Update" : "Rollback"} ${state.id} ended ${state.outcome}${state.error === undefined ? "" : `: ${state.error}`}. See parang update --status ${state.id}`,
+    `${state.kind === "update" ? "Update" : "Rollback"} ${state.id} ${state.outcome === undefined ? `has not ended (${state.phase})` : `ended ${state.outcome}`}${state.error === undefined ? "" : `: ${state.error}`}. See parang update --status ${state.id}`,
   );
 }
 
 async function runScheduled(deps: UpdateDeps, stateDir: string, id: string): Promise<UpdateState> {
   const state = await readState(stateDir, id);
   if (isTerminal(state)) return state;
-  const release = await takeUpdateLock(deps, stateDir, `${state.kind} ${id} (runner pid ${process.pid})`);
+  // A command or a --status recovery may hold the lock for a moment (the command until just before it starts this runner).
+  const release = await takeUpdateLock(deps, stateDir, `${state.kind} ${id} (runner pid ${process.pid})`, 10_000);
   try {
     const current = await readState(stateDir, id);
     const runner = runnerDeps(deps, stateDir);
@@ -632,13 +685,14 @@ async function cancel(deps: UpdateDeps, stateDir: string, id?: string): Promise<
   const state = id === undefined ? await newestUnfinished(stateDir) : await readState(stateDir, id);
   if (state === undefined) throw new UpdateError("There is no unfinished update to cancel");
   if (isTerminal(state)) throw new UpdateError(`${state.kind} ${state.id} already ended: ${state.outcome}`);
+  // The request comes first, so that a runner that died before it ends cancelled when it is recovered.
+  if (CANCELLABLE.has(state.phase)) await writeFile(cancelPath(stateDir, state.id), "");
   const recovered = await recoverIfOrphaned(deps, stateDir, state);
   if (recovered !== undefined) return recovered;
   if (!CANCELLABLE.has(state.phase))
     throw new UpdateError(
       `${state.kind} ${state.id} is past the drain (${state.phase}) and can no longer be cancelled: it ends on the new version or rolls back. Follow it with parang update --status`,
     );
-  await writeFile(cancelPath(stateDir, state.id), "");
   for (;;) {
     const current = await readState(stateDir, state.id);
     if (isTerminal(current) || !CANCELLABLE.has(current.phase)) return current;
