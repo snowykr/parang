@@ -621,10 +621,10 @@ const localCommands: readonly LocalCommand[] = [
     summary: "Update the user-unit deployment to the latest release, or roll it back.",
     details: [
       "Reads the deployment from the environment file (default ~/.config/parang/parang.env), not from this shell.",
-      "Default: preflight (units, linger, gh, release, source tree under --source-root-dir, Bun, disk, config validate and a migration dry run with the target code), then a runner in the transient unit parang-update-<id> sets concurrency to 0, waits until no review runs, stops the worker and the control plane, backs up the database, points PARANG_SOURCE_ROOT at the new tree, reinstalls the stager, starts both units and restores concurrency. A failure after the stop rolls back automatically.",
+      "Default: preflight (units, linger, gh, release, source tree under --source-root-dir, Bun, disk, config validate and a migration dry run with the target code), then a runner in the transient unit parang-update-<id> sets concurrency to 0, waits until no review runs, stops the worker and the control plane, backs up the database, points PARANG_SOURCE_ROOT at the new tree, reinstalls the stager, starts both units and restores concurrency. A failed backup removes the partial backup and starts the old version again; a failure at the switch or the start rolls back to the backup automatically.",
       "--now stops without waiting and reports what the stop did to each running review, and which need Retry: a review running under 0.1.0 fails at the stop. --to picks a release newer than the running version instead of the latest.",
-      "--status and --cancel act on the newest unfinished update (or <id>); both finish an update whose runner died. A cancel before the stop restores concurrency.",
-      "--rollback restores the backup that made the running deployment, one step back along its history (or --backup <id>), with its version and database. Queued or running reviews of heads published since the backup are cancelled as published_before_rollback, so no review is posted twice.",
+      "--status and --cancel act on the newest unfinished update (or <id>); both finish an update whose runner died. --cancel is accepted while the update is scheduled, holding or draining and restores concurrency; from the start of the stop it is refused.",
+      "--rollback restores the backup that made the running deployment, one step back along its history (or --backup <id>), with its version and database. Queued, running and claim_cancelled reviews of heads published since the backup are cancelled as published_before_rollback, so no review is posted twice.",
       "System-unit deployments are refused; upgrade them as docs/rollout-runbook.md describes.",
     ],
     positionals: [positional("id", "Update id for --status or --cancel", stringValue)].map((definition) => ({
@@ -650,7 +650,7 @@ const localCommands: readonly LocalCommand[] = [
       option("wait-timeout", "Longest wait for running reviews (default 2h)", durationValue, "duration"),
       flag("yes", "Do not ask for confirmation"),
       flag("status", "Show the newest or the given update"),
-      flag("cancel", "Cancel the newest or the given update before its services stop"),
+      flag("cancel", "Cancel the newest or the given update before its stop starts"),
       flag("rollback", "Return to the version and database of a backup"),
       option(
         "backup",
