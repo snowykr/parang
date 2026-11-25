@@ -15,12 +15,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { runCli } from "../src/cli/commands.js";
 import { runnerPath, runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
 import { parseEnvFile, setSourceRoot } from "../src/cli/update/env-file.js";
 import { concurrencyTarget, schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
 import { withoutCredentials } from "../src/cli/update/source-tree.js";
+import { readState } from "../src/cli/update/state.js";
 import { realExec, systemdServices } from "../src/cli/update/system.js";
 import { SCHEMA_VERSION } from "../src/storage/schema.js";
 import {
@@ -376,6 +377,42 @@ test(
       } finally {
         d.cleanup();
       }
+    }
+  },
+  T,
+);
+
+test(
+  "relative --env-file and --source-root-dir are saved as absolute paths for the runner, which runs elsewhere",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const result = await cli(
+        [
+          "update",
+          "--yes",
+          "--foreground",
+          "--env-file",
+          relative(process.cwd(), d.envFile),
+          "--source-root-dir",
+          relative(process.cwd(), d.sourcesDir),
+        ],
+        {
+          ...d.deps(),
+          runAttached: async (argv) => {
+            const state = await readState(d.stateDir, argv.at(-1)!);
+            expect(state.settings.envFile).toBe(d.envFile);
+            expect(state.target.sourceRoot).toBe(d.newRoot);
+            await runUpdateCommand({ run: argv.at(-1)! }, d.deps());
+            return 0;
+          },
+        },
+      );
+      expect(result.stderr).toBe("");
+      expect(result.exit).toBe(0);
+      expectSettled(d, "new");
+    } finally {
+      d.cleanup();
     }
   },
   T,

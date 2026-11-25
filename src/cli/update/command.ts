@@ -585,7 +585,8 @@ export async function runUpdateCommand(options: UpdateOptions, deps: UpdateDeps)
   }
   if ("mode" in prepared) return prepared;
   const launched = await launch(deps, deployment, prepared.state, options.foreground === true);
-  if (options.foreground) requireCompleted(launched);
+  // A scheduled runner may already have ended, failed or cancelled at its start checks.
+  if (options.foreground || isTerminal(launched)) requireCompleted(launched);
   if (prepared.backup !== undefined) return { mode: "rollback", state: launched, backup: prepared.backup };
   return { mode: options.foreground ? "foreground" : "scheduled", state: launched };
 }

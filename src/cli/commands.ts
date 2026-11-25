@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { GjcPresetError } from "../config/gjc-preset.js";
 import { ConfigError, loadConfigFile } from "../config/load.js";
 import {
@@ -136,6 +137,8 @@ const pathValue: ValueParser = (raw, label) => {
   if (raw.length === 0) throw new CliUsageError(`${label} must not be empty`);
   return raw;
 };
+/** A path the update runner reads later from another directory: made absolute against this shell's directory. */
+const absolutePathValue: ValueParser = (raw, label) => resolve(pathValue(raw, label) as string);
 function timestampValue(raw: string, label: string): string {
   const match =
     /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(
@@ -638,7 +641,12 @@ const localCommands: readonly LocalCommand[] = [
         tagValue,
         "tag",
       ),
-      option("env-file", "Environment file of the units (default ~/.config/parang/parang.env)", pathValue, "path"),
+      option(
+        "env-file",
+        "Environment file of the units (default ~/.config/parang/parang.env)",
+        absolutePathValue,
+        "path",
+      ),
       option("wait-timeout", "Longest wait for running reviews (default 2h)", durationValue, "duration"),
       flag("yes", "Do not ask for confirmation"),
       flag("status", "Show the newest or the given update"),
@@ -654,7 +662,7 @@ const localCommands: readonly LocalCommand[] = [
       option(
         "source-root-dir",
         "Where release source trees are kept (default ~/.local/share/parang/sources)",
-        pathValue,
+        absolutePathValue,
         "path",
       ),
       option("run", "Internal: run the runner of a scheduled update", stringValue, "id"),

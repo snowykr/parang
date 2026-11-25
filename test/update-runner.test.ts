@@ -4,6 +4,7 @@ import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runCli } from "../src/cli/commands.js";
 import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
 import { runUpdateCommand, type UpdateDeps, type UpdateResult } from "../src/cli/update/command.js";
@@ -14,7 +15,7 @@ import {
   setConcurrencyTarget,
   withDatabase,
 } from "../src/cli/update/live-db.js";
-import { renderState } from "../src/cli/update/render.js";
+import { renderState, renderUpdateResult } from "../src/cli/update/render.js";
 import { listStates, readState, readUpdateHold, type UpdateState, updateLockPath } from "../src/cli/update/state.js";
 import { systemdServices } from "../src/cli/update/system.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -290,15 +291,17 @@ test(
         `start ${WORKER} ${d.newRoot}`,
       ]);
       expect(d.services.starts.map((start) => start.concurrency)).toEqual([0, 0]);
-      expect(state.history.map((entry) => entry.phase)).toEqual([
-        "scheduled",
-        "holding",
-        "draining",
-        "stopping",
-        "backing_up",
-        "switching",
-        "starting",
-        "restoring_concurrency",
+      expect(state.history.map((entry) => [entry.phase, entry.note])).toEqual([
+        ["scheduled", undefined],
+        ["holding", undefined],
+        ["draining", undefined],
+        ["stopping", undefined],
+        ["stopping", `${WORKER} stopped; stopping ${CONTROL}`],
+        ["backing_up", undefined],
+        ["switching", undefined],
+        ["starting", undefined],
+        ["starting", `${CONTROL} is up at schema ${SCHEMA_VERSION}; starting ${WORKER}`],
+        ["restoring_concurrency", undefined],
       ]);
       // The environment file changed only in its PARANG_SOURCE_ROOT line and kept the previous file.
       const before = readFileSync(`${d.envFile}.bak`, "utf8");
@@ -816,12 +819,11 @@ test(
         );
         void runUpdateCommand({ run: argv.at(-1)! }, d.deps()).catch(() => {});
       };
-      const result = await runUpdateCommand({ yes: true }, d.deps());
-      let state = stateOf(result);
-      for (let attempt = 0; state.outcome === undefined && attempt < 200; attempt += 1) {
-        await Bun.sleep(5);
-        state = await readState(d.stateDir, state.id);
-      }
+      // The command waits for the runner to start, sees it ended, and fails with its error.
+      await expect(runUpdateCommand({ yes: true }, d.deps())).rejects.toThrow(
+        /^Update \S+ ended failed: The deployment changed since this update was scheduled/,
+      );
+      const state = (await listStates(d.stateDir))[0]!;
       expect(state.outcome).toBe("failed");
       expect(state.error).toContain("The deployment changed since this update was scheduled");
       expect(state.error).toContain("schema 83), not");
@@ -977,6 +979,72 @@ test(
 );
 
 test(
+  "--status during a long stop shows the latest step: the worker was killed, the control plane is stopping",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      d.services.workerStopResult = "timeout";
+      let resume!: () => void;
+      let reached!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      const checkpoint = async (step: string) => {
+        if (step !== "stop:worker") return;
+        reached();
+        await new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+      };
+      const { runner } = await schedule(d, {}, d.deps({ checkpoint }));
+      await paused;
+      const status = renderUpdateResult(await runUpdateCommand({ status: true }, d.deps()));
+      expect(status).toContain(": stopping (runner active)");
+      expect(status).toContain("  the worker was killed by its stop timeout");
+      expect(status).toMatch(
+        new RegExp(
+          `  last step: stopping \\(${WORKER} was killed by its stop timeout; stopping ${CONTROL}\\) at \\S+\n`,
+        ),
+      );
+      resume();
+      expect((await runner()).outcome).toBe("completed");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a scheduled update that ends at its start checks fails the command, which does not say the runner continues",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      d.services.onDetached = (_unit, argv) => {
+        withDatabase(d.databasePath, (database) =>
+          database.query("INSERT INTO schema_migrations (version, applied_at) VALUES (83, 'x')").run(),
+        );
+        void runUpdateCommand({ run: argv.at(-1)! }, d.deps()).catch(() => {});
+      };
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const exit = await runCli(["update", "--yes"], {
+        io: { writeStdout: (value) => stdout.push(value), writeStderr: (value) => stderr.push(value) },
+        update: d.deps(),
+      });
+      expect(exit).toBe(1);
+      expect(stdout.join("")).toBe("");
+      expect(stderr.join("")).toMatch(
+        /^FAILED: Update \S+ ended failed: The deployment changed since this update was scheduled: .*\. See parang update --status \S+\n$/,
+      );
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
   "a runner whose environment file cannot be read ends failed with that error",
   async () => {
     const d = await makeDeployment();
@@ -987,11 +1055,10 @@ test(
           .catch(() => {})
           .finally(() => renameSync(`${d.envFile}.away`, d.envFile));
       };
-      let state = stateOf(await runUpdateCommand({ yes: true }, d.deps()));
-      for (let attempt = 0; state.outcome === undefined && attempt < 200; attempt += 1) {
-        await Bun.sleep(5);
-        state = await readState(d.stateDir, state.id);
-      }
+      await expect(runUpdateCommand({ yes: true }, d.deps())).rejects.toThrow(
+        `ended failed: Cannot read the environment file ${d.envFile}`,
+      );
+      const state = (await listStates(d.stateDir))[0]!;
       expect(state.outcome).toBe("failed");
       expect(state.error).toContain(`Cannot read the environment file ${d.envFile}`);
       for (let attempt = 0; !existsSync(d.envFile) && attempt < 200; attempt += 1) await Bun.sleep(5);
