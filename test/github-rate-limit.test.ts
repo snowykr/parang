@@ -30,6 +30,33 @@ test("classifies GraphQL and REST rate-limit responses", () => {
   expect(classifyGhError(new Error("bad credentials"))).toBeUndefined();
 });
 
+test("a repository or branch name with rate-limit words in it is no rate limit; GitHub's own phrases are", () => {
+  for (const name of ["acme/express-rate-limit", "acme/abuse-rate-limit", "acme/rate-limit-exceeded"]) {
+    const notFound = `GraphQL: Could not resolve to a Repository with the name '${name}'. (repository)`;
+    expect(classifyGhError(new GhApiError(1, notFound))).toBeUndefined();
+    expect(
+      classifyGhError(
+        new GhApiError(1, notFound, JSON.stringify({ errors: [{ type: "NOT_FOUND", message: notFound }] })),
+      ),
+    ).toBeUndefined();
+    expect(
+      classifyGhError(new GhApiError(1, `HTTP 404: Not Found (https://api.github.com/repos/${name}/pulls/7)`)),
+    ).toBeUndefined();
+  }
+  expect(classifyGhError(new GhApiError(1, "GraphQL: API rate limit exceeded for user ID 123."))).toMatchObject({
+    kind: "graphql_primary",
+  });
+  expect(classifyGhError({ errors: [{ type: "RATE_LIMITED", message: "rate limited" }] })).toMatchObject({
+    kind: "graphql_primary",
+  });
+  expect(
+    classifyGhError(
+      new GhApiError(1, "HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes."),
+    ),
+  ).toMatchObject({ kind: "secondary" });
+  expect(classifyGhError(new GhApiError(1, "HTTP 429: Too Many Requests"))).toMatchObject({ kind: "rest_primary" });
+});
+
 test("rate-limit gate fails fast and resets after a successful probe", () => {
   const gate = new RateLimitGate();
   const failure = new GhRateLimitedError("graphql_primary");

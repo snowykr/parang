@@ -214,6 +214,10 @@ test("update --help says what --rollback, --to and --now do", async () => {
   );
   expect(help).toContain("--to picks a release newer than the running version instead of the latest");
   expect(help).toContain("a review running under 0.1.0 fails at the stop");
+  expect(help).toContain("a failure at the switch or the start rolls back to the backup automatically");
+  expect(help).toContain("--cancel is accepted while the update is scheduled, holding or draining");
+  expect(help).toContain("Queued, running and claim_cancelled reviews of heads published since the backup");
+  expect(help).not.toContain("A failure after the stop rolls back");
   expect(help).not.toContain("newest backup");
   expect(help).not.toContain("requeues them");
   const review = (await cli(["review", "request", "--help"], {})).stdout;

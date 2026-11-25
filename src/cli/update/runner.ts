@@ -104,7 +104,15 @@ class Run {
     this.deps.log(`${outcome}${error === undefined ? "" : `: ${error}`}`);
     await this.save({ phase: "done", outcome, ...(error === undefined ? {} : { error }) });
     await rm(cancelPath(this.deps.stateDir, this.state.id), { force: true });
-    await rm(heldConcurrencyPath(this.deps.stateDir, this.state.id), { force: true });
+    // A target saved during the hold after concurrency was restored, before the outcome above ended the hold.
+    const held = heldConcurrencyPath(this.deps.stateDir, this.state.id);
+    if (existsSync(held)) {
+      const value = JSON.parse(await readFile(held, "utf8")) as number;
+      withDatabase(this.settings.databasePath, (database) => setConcurrencyTarget(database, value));
+      await rm(held, { force: true });
+      this.deps.log(`concurrency set to ${value}, saved during the hold`);
+      if (value !== this.state.savedConcurrency) await this.save({ savedConcurrency: value });
+    }
     return this.state;
   }
 }

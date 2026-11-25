@@ -47,12 +47,12 @@ const noUnknownKeys = (record: UnknownRecord, allowed: readonly string[], path: 
   for (const key of Object.keys(record)) if (!allowed.includes(key)) format(`${path}.${key}`, "is not supported");
 };
 
-export function githubApiHost(value: string): string {
+export function githubApiHost(value: string, key = "providers.github.apiUrl"): string {
   let url: URL;
   try {
     url = new URL(value);
   } catch {
-    format("github.apiUrl", "must be an absolute HTTPS origin");
+    format(key, "must be an absolute HTTPS origin");
   }
   if (
     url.protocol !== "https:" ||
@@ -62,7 +62,7 @@ export function githubApiHost(value: string): string {
     url.search !== "" ||
     url.hash !== ""
   ) {
-    format("github.apiUrl", "must be an HTTPS origin");
+    format(key, "must be an HTTPS origin");
   }
   return url.host === "api.github.com" ? "github.com" : url.host;
 }
@@ -90,7 +90,7 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
   if (!isRecord(value)) format(path, "must be an object");
   noUnknownKeys(value, ["apiUrl"], path);
   const apiUrl = optionalStringAt(value, "apiUrl", path);
-  if (apiUrl !== undefined) githubApiHost(apiUrl);
+  if (apiUrl !== undefined) githubApiHost(apiUrl, `${path}.apiUrl`);
   return apiUrl === undefined ? {} : { apiUrl };
 }
 
