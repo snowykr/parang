@@ -12,8 +12,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 ## [0.2.0] - 2026-11-25
 
 Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
-to schema 93. On the user units, clone `v0.2.0` into `~/.local/share/parang/sources/v0.2.0`
-and run `parang update --to v0.2.0` from there (`docs/rollout-runbook.md`, "Updating");
+to schema 93. On the user units, clone `v0.2.0` from GitHub into `~/.local/share/parang/sources/v0.2.0`
+and run `bun run src/cli/bin.ts update --to v0.2.0` from there (`docs/rollout-runbook.md`, "Updating");
 it backs up the database and rolls back by itself. The manual steps remain in
 "Upgrading a schema-82 deployment by hand".
 
@@ -21,14 +21,14 @@ it backs up the database and rolls back by itself. The manual steps remain in
 
 - `parang --version` (and `parang version`) prints the version and source revision.
 - A local release process: `bun scripts/release.ts prepare <X.Y.Z>` and `publish`, with this changelog.
-- `parang update` upgrades a user-unit deployment to the latest release (or `--to vX.Y.Z`) by itself: preflight with a migration dry run, then a detached runner that holds concurrency at 0, drains, stops both units, backs up the database, switches `PARANG_SOURCE_ROOT` to a new source tree, reinstalls the stager, starts both units and restores concurrency, rolling back automatically on failure. `--status`, `--cancel`, `--now`, `--dry-run`, `--check` and `--rollback` (which never posts a review twice) (#106).
+- `parang update` upgrades a user-unit deployment to the latest release (or `--to vX.Y.Z`) by itself: preflight with a migration dry run, then a detached runner that holds concurrency at 0, drains, stops both units, backs up the database, switches `PARANG_SOURCE_ROOT` to a new source tree, reinstalls the stager, starts both units and restores concurrency, rolling back automatically on failure. `--status`, `--cancel`, `--now`, `--dry-run`, `--check` and `--rollback` (which never posts a review twice). The release repository comes from the GitHub `origin` of the running tree or of the tree `update` runs from, or its `package.json`; a concurrency target set during the update's hold is saved and applied when it ends (#106).
 - Retry for any failed or cancelled review: `parang review retry <id>`, and Retry on the card for manual reviews and for automatic ones while the request is open (#81).
 - Manual review of any repository the account can read, from the dashboard, the CLI and chat; Remove takes a repository off the list and a toggle switches automatic reviews (#84, #102).
 - Custom providers with `credential: store` work in the review sandbox (#99).
 - `PARANG_REVIEW_DEADLINE_MINUTES` sets the review deadline (default 60) (#93).
 - Check and pull request webhooks queue reviews directly (#101).
 - An unresolved review POST can be settled by the operator after checking GitHub: Retry with confirmation on the card, or `review retry <id> --unresolved-post` (#100).
-- Chat `status` and `cancel <job-id>` work on review jobs (#102).
+- Chat `status` and `cancel <job-id>` work on review jobs (#102); Slack accepts a pasted pull request link (`<url>` or `<url|label>`), and chat replies show the command's result.
 
 ### Changed
 
@@ -53,6 +53,7 @@ it backs up the database and rolls back by itself. The manual steps remain in
 - One CI fingerprint, so a failed review is never re-run by itself when Required checks are set (#100).
 - Notifications for failed reviews are sent, per target; before, they never fired (#102).
 - Startup failures print and log their real cause, and the worker refuses an unknown `gjc.preset` at start (#102).
+- Local commands print the real message of a configuration error (the setting, line or file at fault), and a failed control request says why (connection refused, TLS, DNS).
 - `bun audit` findings reduced from 37 to 2; the two left are in extract-zip, which has no fix and which the review cannot reach (#95, #99).
 
 ### Removed
