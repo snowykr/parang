@@ -142,12 +142,18 @@ export async function recordPublishedHeads(
   heads: readonly PublishedHead[],
   rollbackId: string,
 ): Promise<void> {
-  if (heads.length === 0) return;
+  const recorded = await readPublishedHeads(backupsDir);
+  const known = new Set(recorded.heads.map(headKey));
+  const fresh = heads.filter((head) => !known.has(headKey(head)));
+  if (fresh.length === 0 && recorded.intactBytes === recorded.bytes) return;
   await mkdir(backupsDir, { recursive: true, mode: 0o700 });
   const collectedAt = new Date().toISOString();
-  const lines = heads.map((head) => `${JSON.stringify({ ...head, collectedAt, rollbackId })}\n`).join("");
+  const lines = `${recorded.endsWithNewline ? "" : "\n"}${fresh.map((head) => `${JSON.stringify({ ...head, collectedAt, rollbackId })}\n`).join("")}`;
   const handle = await open(join(backupsDir, PUBLISHED_HEADS), "a", 0o600);
   try {
+    // A torn last line is cut off: its rollback died before it replaced the database, so whoever
+    // runs next collects those heads again.
+    if (recorded.intactBytes < recorded.bytes) await handle.truncate(recorded.intactBytes);
     await handle.appendFile(lines);
     await handle.sync();
   } finally {
@@ -155,16 +161,45 @@ export async function recordPublishedHeads(
   }
 }
 
-export async function readPublishedHeads(backupsDir: string): Promise<PublishedHead[]> {
+const headKey = (head: PublishedHead): string => `${head.repositoryId}:${head.pullRequestNumber}:${head.headSha}`;
+
+/**
+ * The heads earlier rollbacks collected. A last line that does not parse is a torn append and is
+ * left out; any other line that does not parse makes this refuse, naming the file and the line.
+ */
+export async function readPublishedHeads(backupsDir: string): Promise<{
+  readonly heads: PublishedHead[];
+  readonly bytes: number;
+  readonly intactBytes: number;
+  readonly endsWithNewline: boolean;
+}> {
   const path = join(backupsDir, PUBLISHED_HEADS);
-  if (!existsSync(path)) return [];
-  return (await readFile(path, "utf8"))
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => {
-      const { repositoryId, pullRequestNumber, headSha, publishedAt, state } = JSON.parse(line) as PublishedHead;
-      return { repositoryId, pullRequestNumber, headSha, publishedAt, state };
-    });
+  if (!existsSync(path)) return { heads: [], bytes: 0, intactBytes: 0, endsWithNewline: true };
+  const text = await readFile(path, "utf8");
+  const bytes = Buffer.byteLength(text);
+  const lines = text.split("\n");
+  const heads: PublishedHead[] = [];
+  let intactBytes = 0;
+  for (const [index, line] of lines.entries()) {
+    const last = index === lines.length - 1;
+    if (line.trim() === "") {
+      if (!last) intactBytes += Buffer.byteLength(line) + 1;
+      continue;
+    }
+    let head: PublishedHead;
+    try {
+      head = JSON.parse(line) as PublishedHead;
+    } catch {
+      if (last) break;
+      throw new UpdateError(
+        `${path} line ${index + 1} is not a JSON record; repair or remove that line (it lists heads already published on GitHub)`,
+      );
+    }
+    const { repositoryId, pullRequestNumber, headSha, publishedAt, state } = head;
+    heads.push({ repositoryId, pullRequestNumber, headSha, publishedAt, state });
+    intactBytes += Buffer.byteLength(line) + (last ? 0 : 1);
+  }
+  return { heads, bytes, intactBytes, endsWithNewline: intactBytes === 0 || text.slice(0, intactBytes).endsWith("\n") };
 }
 
 /** Removes the backup of an update that did not complete: what it holds is what runs again. */
@@ -190,9 +225,25 @@ export async function readBackup(backupsDir: string, id: string): Promise<Backup
 }
 
 /** Keeps the backups of the newest `keep` completed updates. */
+/**
+ * Keeps the steps a plain `--rollback` takes back first, the head and its `parent` chain (at most
+ * `keep` of them, so a long straight history still ages out), then the newest other backups of
+ * completed updates up to `keep` in all.
+ */
 export async function pruneBackups(backupsDir: string, keep = KEEP_BACKUPS): Promise<string[]> {
+  const backups = await listBackups(backupsDir);
+  const byId = new Map(backups.map((meta) => [meta.id, meta]));
+  const kept = new Set<string>();
+  for (
+    let id = await readHead(backupsDir);
+    id !== null && byId.has(id) && !kept.has(id) && kept.size < keep;
+    id = byId.get(id)!.parent
+  )
+    kept.add(id);
+  for (const meta of backups) if (kept.size < keep) kept.add(meta.id);
   const removed: string[] = [];
-  for (const meta of (await listBackups(backupsDir)).slice(keep)) {
+  for (const meta of backups) {
+    if (kept.has(meta.id)) continue;
     await rm(join(backupsDir, meta.id), { recursive: true, force: true });
     removed.push(meta.id);
   }

@@ -4,7 +4,7 @@ import { mkdir, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { acquireNativeFileLock } from "../../runtime/native-child-process.js";
 import { parangRevision } from "../../version.js";
-import { type BackupMeta, readBackup, readHead } from "./backups.js";
+import { type BackupMeta, readBackup, readHead, readPublishedHeads } from "./backups.js";
 import { readEnvFile } from "./env-file.js";
 import { schemaVersion, vacuumInto, withDatabase } from "./live-db.js";
 import { type RunnerDeps, recoverUpdate, runRollback, runUpdate } from "./runner.js";
@@ -243,6 +243,8 @@ async function preflight(
   const { exec, log } = deps;
   const checks: string[] = [`environment file ${deployment.envFile}`];
   checks.push(...(await checkUnits(deps.services, deployment)));
+  // A rollback of this update reads it; refuse now if it cannot be read.
+  await readPublishedHeads(deployment.backupsDir);
   if (!options.foreground) {
     if (!(await deps.services.lingerEnabled()))
       throw new UpdateError(
@@ -618,6 +620,7 @@ async function prepareRollback(
     throw new UpdateError(
       "Linger is off for this user, so the rollback runner would stop at logout; run loginctl enable-linger, or use --foreground",
     );
+  await readPublishedHeads(deployment.backupsDir);
   const backup = await rollbackTarget(deployment.backupsDir, options.backup);
   if (!existsSync(join(backup.previous.sourceRoot, "package.json")))
     throw new UpdateError(`The source tree of backup ${backup.id}, ${backup.previous.sourceRoot}, no longer exists`);

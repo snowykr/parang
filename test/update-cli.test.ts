@@ -395,4 +395,17 @@ test("systemctl and systemd-run calls wait out a user manager that is briefly un
   calls.length = 0;
   await services.runDetached("parang-update-x.service", ["bun"], { cwd: "/", env: {} });
   expect(calls).toEqual(["systemd-run --user --unit", "systemd-run --user --unit"]);
+  // A reset connection may have reached the manager: systemd-run is not repeated.
+  calls.length = 0;
+  const reset = systemdServices(
+    async (argv) => {
+      calls.push(argv[0]!);
+      return { exitCode: 1, stdout: "", stderr: "Failed to start transient service unit: Connection reset by peer" };
+    },
+    async () => {},
+  );
+  await expect(reset.runDetached("parang-update-x.service", ["bun"], { cwd: "/", env: {} })).rejects.toThrow(
+    "Connection reset by peer",
+  );
+  expect(calls).toEqual(["systemd-run"]);
 });

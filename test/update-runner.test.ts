@@ -2,7 +2,7 @@
 // or `update`) and the invariants of issue #106, on a schema-82 deployment with fake units.
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
@@ -1164,3 +1164,80 @@ test("a rollback's stop report describes the database it replaced and leaves out
   expect(report).toContain("needs Retry: j2");
   expect(report).not.toContain("needs Retry: j1");
 });
+
+const publishedHeadsFile = (d: Deployment): string => join(d.backupsDir, "published-heads.jsonl");
+
+test(
+  "pruning keeps the running deployment's whole parent chain, so 0.1.0 stays reachable",
+  async () => {
+    const d = await makeDeployment({ versions: ["0.1.0", "0.2.0", "0.3.0"] });
+    try {
+      for (const version of ["0.2.0", "0.3.0"])
+        d.services.schemas.set(join(d.sourcesDir, `v${version}`), SCHEMA_VERSION);
+      const first = (await update(d, { to: "v0.2.0" })).backupId!;
+      expect((await update(d, { to: "v0.3.0" })).outcome).toBe("completed");
+      expect((await update(d, { rollback: true })).outcome).toBe("completed");
+      expect((await update(d, { to: "v0.3.0" })).outcome).toBe("completed");
+      expect((await update(d, { rollback: true })).outcome).toBe("completed");
+      const fourth = (await update(d, { to: "v0.3.0" })).backupId!;
+      expect((await readBackup(d.backupsDir, fourth)).parent).toBe(first);
+      expect((await listBackups(d.backupsDir)).map((backup) => backup.id)).toContain(first);
+      expect((await update(d, { rollback: true })).backupId).toBe(fourth);
+      expect((await update(d, { rollback: true })).backupId).toBe(first);
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T * 2,
+);
+
+test(
+  "a torn last line of the published-heads file is cut off; a corrupt earlier line refuses before anything stops",
+  async () => {
+    const d = await makeDeployment({ versions: ["0.1.0", "0.2.0", "0.3.0", "0.4.0"] });
+    try {
+      const { head, backups } = await threeUpdates(d);
+      writeFileSync(publishedHeadsFile(d), '{"repositoryId":"repo-1","pullRe');
+      const first = await update(d, { rollback: true });
+      expect(first.outcome).toBe("completed");
+      const lines = () => readFileSync(publishedHeadsFile(d), "utf8").split("\n").filter(Boolean);
+      expect(lines().map((line) => (JSON.parse(line) as { headSha: string }).headSha)).toEqual([head]);
+      // A second rollback that collects the same head does not append it again.
+      expect((await update(d, { rollback: true })).outcome).toBe("completed");
+      expect(lines()).toHaveLength(1);
+      writeFileSync(publishedHeadsFile(d), `garbage\n${lines()[0]}\n`);
+      const before = [...d.services.events];
+      for (const options of [{ rollback: true, backup: backups[0]! }, {}])
+        await expect(runUpdateCommand({ yes: true, ...options }, d.deps())).rejects.toThrow(
+          `${publishedHeadsFile(d)} line 1 is not a JSON record`,
+        );
+      expect(d.services.events).toEqual(before);
+      expect(d.services.units.get(CONTROL)!.active).toBe(true);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T * 2,
+);
+
+test(
+  "after an update whose automatic rollback failed, a plain --rollback returns to that update's backup",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      // The new control plane fails, and so does the old one when the rollback starts it.
+      d.services.failStart = (unit) => unit === CONTROL;
+      const failed = await update(d);
+      expect(failed.outcome).toBe("rollback_failed");
+      d.services.failStart = () => false;
+      const back = await update(d, { rollback: true, foreground: false });
+      expect(back.backupId).toBe(failed.backupId);
+      expect(back.outcome).toBe("completed");
+      expectSettled(d, "old");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);

@@ -99,20 +99,22 @@ function parseShow(text: string): Map<string, string> {
 /** The user manager or its bus is briefly gone, as while it re-executes after a systemd package update. */
 const BUS_UNAVAILABLE =
   /Failed to connect to (the )?bus|Failed to get D-Bus connection|Transport endpoint is not connected|Connection reset by peer|printed no unit state/i;
+/** Only these prove the call never reached the manager, so a systemd-run is retried only on them. */
+const BUS_NOT_REACHED = /Failed to connect to (the )?bus|Failed to get D-Bus connection/i;
 const BUS_RETRY_MS = 10_000;
 
 /** Retries `call` for up to ten seconds while it fails because the user manager is unreachable; any other failure is final. */
 async function whileBusUnavailable<T>(
   pause: (milliseconds: number) => Promise<void>,
   call: () => Promise<T>,
+  retryOn: RegExp = BUS_UNAVAILABLE,
 ): Promise<T> {
   const deadline = Date.now() + BUS_RETRY_MS;
   for (;;) {
     try {
       return await call();
     } catch (error) {
-      if (!(error instanceof UpdateError) || !BUS_UNAVAILABLE.test(error.message) || Date.now() >= deadline)
-        throw error;
+      if (!(error instanceof UpdateError) || !retryOn.test(error.message) || Date.now() >= deadline) throw error;
       await pause(500);
     }
   }
@@ -122,8 +124,8 @@ export function systemdServices(
   exec: Exec,
   pause: (milliseconds: number) => Promise<void> = (milliseconds) => sleep(milliseconds),
 ): ServiceManager {
-  const checked = (argv: readonly string[], what: string) =>
-    whileBusUnavailable(pause, () => runChecked(exec, argv, what));
+  const checked = (argv: readonly string[], what: string, retryOn?: RegExp) =>
+    whileBusUnavailable(pause, () => runChecked(exec, argv, what), retryOn);
   const systemctl = (args: readonly string[], what: string) => checked(["systemctl", "--user", ...args], what);
   return {
     async status(unit) {
@@ -189,6 +191,8 @@ export function systemdServices(
           ...argv,
         ],
         `systemd-run --user --unit ${unit}`,
+        // A reset connection may have started the unit already; retrying would fail with "already exists".
+        BUS_NOT_REACHED,
       );
     },
   };

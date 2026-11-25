@@ -299,9 +299,11 @@ async function abort(run: Run, error: unknown): Promise<UpdateState> {
  */
 async function restoreBackup(run: Run, backup: BackupMeta): Promise<void> {
   const { settings } = run;
+  // Read before anything stops: an unreadable file must refuse while the deployment still runs.
+  const recorded = (await readPublishedHeads(settings.backupsDir)).heads;
   await stopBoth(run);
   if (run.state.publishedHeads === undefined) {
-    const heads = await headsPublishedSince(run, backup.createdAt);
+    const heads = headsPublishedSince(run, backup.createdAt, recorded);
     // Kept outside the state file and the backups, before the database that knows them is replaced.
     await recordPublishedHeads(settings.backupsDir, heads, run.state.id);
     await run.save({ publishedHeads: heads });
@@ -347,7 +349,7 @@ async function restoreBackup(run: Run, backup: BackupMeta): Promise<void> {
  * replaced the database that knew them, so each publication the current database has forgotten is
  * in the published-heads file.
  */
-async function headsPublishedSince(run: Run, since: string): Promise<PublishedHead[]> {
+function headsPublishedSince(run: Run, since: string, recorded: readonly PublishedHead[]): PublishedHead[] {
   const heads = new Map<string, PublishedHead>();
   const add = (head: PublishedHead): void => {
     const key = `${head.repositoryId}:${head.pullRequestNumber}:${head.headSha}`;
@@ -355,7 +357,7 @@ async function headsPublishedSince(run: Run, since: string): Promise<PublishedHe
   };
   for (const head of withDatabase(run.settings.databasePath, (database) => publishedHeadsSince(database, since)))
     add(head);
-  for (const head of await readPublishedHeads(run.settings.backupsDir)) add(head);
+  for (const head of recorded) add(head);
   return [...heads.values()].sort((left, right) =>
     `${left.repositoryId}:${left.pullRequestNumber}:${left.headSha}`.localeCompare(
       `${right.repositoryId}:${right.pullRequestNumber}:${right.headSha}`,
@@ -373,6 +375,8 @@ async function rollBack(run: Run, reason: string): Promise<UpdateState> {
     await restoreBackup(run, await readBackup(run.settings.backupsDir, run.state.backupId!));
   } catch (error) {
     await restoreConcurrency(run);
+    // Whatever runs now came from this update's attempt: a plain --rollback returns to its backup.
+    await writeHead(run.settings.backupsDir, run.state.backupId!);
     return run.finish("rollback_failed", `${reason}; the rollback failed too: ${message(error)}`);
   }
   await restoreConcurrency(run);

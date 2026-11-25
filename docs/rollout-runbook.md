@@ -995,9 +995,11 @@ or `journalctl --user -u parang-update-<id>`. Its state is in
 4. **Backup:** `VACUUM INTO ~/.local/share/parang/backups/<id>/parang.sqlite`,
    checked with `integrity_check`, with copies of the stager and `parang.env`.
    `meta.json` records the previous source root, version, commit, schema, stager
-   hash, the saved concurrency and the target. The backups of the newest three
-   completed updates are kept; the backup of an update that failed or rolled
-   back is removed, since what it holds is what runs again.
+   hash, the saved concurrency and the target. Three backups of completed
+   updates are kept: first the ones a plain `--rollback` steps back through
+   (the backup that made the running deployment and its parents), then the
+   newest others. The backup of an update that failed or rolled back is
+   removed, since what it holds is what runs again.
 5. **Switch:** only the `PARANG_SOURCE_ROOT=` line of `parang.env` changes (the
    previous file is kept as `parang.env.bak`), the stager is reinstalled from the
    release, and `systemctl --user daemon-reload` runs.
@@ -1013,7 +1015,8 @@ been posted, because concurrency was 0. A failure before step 4 starts the
 units again and restores concurrency. The state ends `completed`,
 `rolled_back`, `cancelled`, `failed` or, if the rollback itself fails,
 `rollback_failed` with both errors (concurrency is restored in every case, and
-a `rollback_failed` backup is kept for `--rollback --backup <id>`). The runner,
+a `rollback_failed` backup is kept and becomes what a plain `--rollback`
+restores). The runner,
 and `update --foreground`, exit non-zero unless the outcome is `completed`.
 
 The unit files themselves are not reinstalled. A release that changes them says
@@ -1076,10 +1079,14 @@ Everything recorded since the backup is replaced, including reviews published
 by the newer version. So that none is posted twice, the rollback first collects
 every pull request head with a review POST that was confirmed or fenced after
 the backup, together with every head an earlier rollback collected. Each
-rollback appends what it collects to `backups/published-heads.jsonl` before it
-replaces the database that knew it; the file is never pruned, because GitHub has
-one history and a head published once must not run again from any restored
-database. After
+rollback appends the heads it collects that are not in it yet to
+`backups/published-heads.jsonl` before it replaces the database that knew them;
+the file is never pruned, because GitHub has one history and a head published
+once must not run again from any restored database. The file is read before
+anything stops. A torn last line (a rollback that died while appending, before
+it replaced anything) is cut off and collected again; any other line that is
+not a JSON record makes `update` and `--rollback` refuse, naming the file and
+line. After
 restoring the database it cancels every `QUEUED` or `RUNNING`
 job of those heads, manual or automatic, with the code
 `published_before_rollback` (shown on the card as the reason), and lists each one
