@@ -456,6 +456,8 @@ export async function createControllerWorktree(input: {
   readonly baseSha: string;
   readonly runner: CommandRunner;
   readonly credential: GitHubUserCredential;
+  /** The review's abort signal: a shutdown or cancellation stops a running git command. */
+  readonly signal?: AbortSignal;
 }): Promise<ControllerWorktreeLease> {
   const root = normalizedRoot(input.workspaceRoot);
   const name = controllerWorktreeName(input);
@@ -501,7 +503,13 @@ export async function createControllerWorktree(input: {
     GIT_CONFIG_VALUE_0: `Authorization: Basic ${auth}`,
   };
   const git = async (...args: string[]): Promise<string> => {
-    const result = await input.runner({ command: "git", args, cwd: path, env });
+    const result = await input.runner({
+      command: "git",
+      args,
+      cwd: path,
+      env,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
     if (result.exitCode !== 0) throw new Error(`git ${args[0]} failed`);
     return result.stdout.trim();
   };
@@ -511,11 +519,13 @@ export async function createControllerWorktree(input: {
     try {
       await git("fetch", "--no-tags", "origin", input.headSha);
     } catch {
+      input.signal?.throwIfAborted();
       await git("fetch", "--no-tags", "origin", `refs/pull/${input.pullRequestNumber}/head`);
     }
     try {
       await git("fetch", "--no-tags", "origin", input.baseSha);
     } catch {
+      input.signal?.throwIfAborted();
       await git("fetch", "--no-tags", "origin", "HEAD");
     }
     if (

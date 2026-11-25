@@ -6920,3 +6920,85 @@ test("#73: a description-edit successor is not run while the prior POST is unres
     database.close();
   }
 });
+
+test("a worker shutdown during the checkout's git fetch stops the fetch and requeues the review", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-fetch-shutdown-"));
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    let fetchStarted = false;
+    // A fetch of a large repository: it takes far longer than the 90 seconds a shutdown is given.
+    const runner = createSupervisedCommandRunner(release.fd, (request) => {
+      if (request.command !== "git" || request.args[0] !== "fetch") return request;
+      fetchStarted = true;
+      return { ...request, command: "sleep", args: ["30"] };
+    });
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      executionDatabasePath: databasePath,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+        } as unknown as GhGateway),
+        runReviewSession: async () => {
+          throw new Error("the review must not reach its analysis");
+        },
+      },
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      headSha,
+      { ...reviewJob(description), requestEpoch: new Date().toISOString() },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    if (queued === null) throw new Error("expected a queued review");
+    const work = runOneReview(repositories, runtime.executeReview);
+    const deadline = Date.now() + 10_000;
+    while (!fetchStarted && Date.now() < deadline) await Bun.sleep(5);
+    expect(fetchStarted).toBeTrue();
+    await Bun.sleep(100);
+    const stoppedAt = Date.now();
+    await runtime.stopReviewRuntime!();
+    expect(await work).toBeTrue();
+    expect(Date.now() - stoppedAt).toBeLessThan(5_000);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(
+      { state: "QUEUED", completion_code: null },
+    );
+    // The interrupted run is in the history as cancelled; it is not an attempt.
+    expect(
+      database.sqlite.query("SELECT state, outcome_code FROM review_runs WHERE job_id = ?").all(queued.id),
+    ).toEqual([{ state: "CANCELLED", outcome_code: "claim_cancelled" }]);
+  } finally {
+    release();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);

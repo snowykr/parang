@@ -1330,6 +1330,7 @@ async function createProductionRoleRuntime(
               baseSha: job.baseSha,
               runner: worktreeRunner,
               credential,
+              signal: reviewAborter.signal,
             });
           } catch (error) {
             if (options.seams?.createWorktree === undefined) {
