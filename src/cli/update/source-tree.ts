@@ -52,10 +52,25 @@ export function repositorySlug(remoteUrl: string): string | undefined {
   return match === null ? undefined : `${match[1]}/${match[2]}`;
 }
 
-export async function remoteUrl(exec: Exec, root: string): Promise<string> {
-  return (
-    await runChecked(exec, ["git", "-C", root, "remote", "get-url", "origin"], `git remote get-url origin in ${root}`)
-  ).trim();
+/** The `origin` URL of a checkout, or undefined for a tree without `.git` (a staged or installed copy) or without an origin. */
+export async function originUrl(exec: Exec, root: string): Promise<string | undefined> {
+  if (!existsSync(join(root, ".git"))) return undefined;
+  const result = await exec(["git", "-C", root, "remote", "get-url", "origin"]);
+  return result.exitCode === 0 && result.stdout.trim() !== "" ? result.stdout.trim() : undefined;
+}
+
+/** The `repository` URL in a tree's package.json (a string or `{ url }`), or undefined. */
+export async function manifestRepository(root: string): Promise<string | undefined> {
+  let manifest: { repository?: unknown };
+  try {
+    manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { repository?: unknown };
+  } catch {
+    return undefined;
+  }
+  const repository = manifest.repository;
+  if (typeof repository === "string") return repository;
+  const url = (repository as { url?: unknown } | null | undefined)?.url;
+  return typeof url === "string" ? url : undefined;
 }
 
 /**

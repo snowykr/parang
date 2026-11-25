@@ -917,9 +917,11 @@ has its own budget of three (`publication_retry_exhausted`).
 
 `parang update` upgrades the user-unit deployment ("User-service installation")
 to a GitHub release by itself. It is refused on the system units, which are
-upgraded by hand (see the appendix). Run it as the service user, from an
-installed CLI (`parang update`) or from any Parang source tree
-(`<PARANG_BUN_SOURCE> run src/cli/bin.ts update`). It reads the deployment from
+upgraded by hand (see the appendix). Run it as the service user from the
+current source tree, the one `PARANG_SOURCE_ROOT` names
+(`<PARANG_BUN_SOURCE> run src/cli/bin.ts update`): a `parang` installed from
+0.1.0 has no `update`, and `update` does not reinstall the CLI. The examples
+below write `parang update` for short. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
 shell, and uses `gh` with that user's login, since the repository is private.
 
@@ -949,13 +951,17 @@ cause:
 - linger is on (`loginctl enable-linger`), unless `--foreground`;
 - `gh auth status` succeeds, and the release is read with
   `gh api repos/<owner>/<repo>/releases/latest` (or `.../releases/tags/<tag>` for
-  `--to`). The repository is the GitHub `origin` of `PARANG_SOURCE_ROOT`;
-  `PARANG_UPDATE_REPOSITORY=owner/name` overrides it;
+  `--to`). The repository is the first GitHub URL of the `origin` of
+  `PARANG_SOURCE_ROOT`, the `origin` of the tree `update` runs from, and the
+  `repository` in that tree's `package.json`, so a 0.1.0 tree cloned from a
+  local directory needs no setting. `PARANG_UPDATE_REPOSITORY=owner/name`
+  overrides it;
 - the release is newer than the running `package.json` version (going back is
   `--rollback`);
 - `~/.local/share/parang/sources/<tag>` (`--source-root-dir` for another
-  directory) is a checkout of the tag: cloned from that `origin` when missing
-  (`PARANG_UPDATE_REMOTE` overrides the URL), reused when its HEAD is the tag's
+  directory) is a checkout of the tag: cloned from that GitHub URL when missing
+  (`PARANG_UPDATE_REMOTE` overrides the URL; with only `PARANG_UPDATE_REPOSITORY`
+  set, the `origin` of `PARANG_SOURCE_ROOT`), reused when its HEAD is the tag's
   commit, refused when it is at another commit. Then
   `<PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts` runs in it;
 - `PARANG_BUN_SOURCE --version` satisfies the release's `engines.bun`;
@@ -983,6 +989,13 @@ or `journalctl --user -u parang-update-<id>`. Its state is in
 1. **Hold:** it saves the concurrency target in the state file, then writes 0.
    The dashboard shows "Update <id> … holds concurrency at 0" while it holds
    (only from this version on: the 0.1.0 dashboard just shows concurrency 0).
+   A target set on the dashboard or with `runtime concurrency set` while it
+   holds is answered "Saved <n>; applied when update <id> finishes": it
+   replaces the saved target (in `<id>.concurrency` next to the state file),
+   concurrency stays 0, and the update restores the new value when it ends.
+   Only a 0.2.0 or later control plane answers so: while a 0.1.0 one serves
+   (the drain of the first upgrade, or of a rollback to 0.1.0), a target set
+   then goes live and is overwritten when the update restores its saved one.
 2. **Drain:** it waits until no `RUNNING` job holds a live lease (a row whose
    lease has expired does not count), at most `--wait-timeout` (default `2h`).
    On a timeout it restores concurrency and stops. `--now` skips the wait.
@@ -1024,7 +1037,11 @@ units again and restores concurrency. The state ends `completed`,
 `rollback_failed` with both errors (concurrency is restored in every case, and
 a `rollback_failed` backup is kept and becomes what a plain `--rollback`
 restores). The runner,
-and `update --foreground`, exit non-zero unless the outcome is `completed`.
+and `update --foreground`, exit non-zero unless the outcome is `completed`; a
+scheduled `parang update` whose runner ends at its start checks (a changed
+deployment, a cancel) fails with that error too. `--status` shows the last
+step, also within a phase (for example, the worker stopped or was killed and
+the control plane is stopping).
 
 The unit files themselves are not reinstalled. A release that changes them says
 so in its changelog.
@@ -1107,19 +1124,26 @@ neither tree is changed by the rollback.
 
 ### First upgrade from 0.1.0
 
-0.1.0 has no `update`. Clone the release next to the current source tree,
-install it, and run `update` from there; the runner then runs from that tree as
-usual. Use the URL of `git -C <PARANG_SOURCE_ROOT> remote get-url origin` when
-that is GitHub:
+0.1.0 has no `update`. Clone the release from GitHub next to the current source
+tree, install it, and run `update` from there; the runner then runs from that
+tree as usual. The 0.1.0 tree's `origin` may be a local directory: `update`
+then takes the repository from the `origin` of this clone, so no
+`PARANG_UPDATE_REPOSITORY` is needed:
 
 ```sh
 git clone --branch v0.2.0 https://github.com/<owner>/parang.git ~/.local/share/parang/sources/v0.2.0
 cd ~/.local/share/parang/sources/v0.2.0
 <PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts
+<PARANG_BUN_SOURCE> run src/cli/bin.ts update --check
 <PARANG_BUN_SOURCE> run src/cli/bin.ts update --dry-run --to v0.2.0
 <PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.0
 <PARANG_BUN_SOURCE> run src/cli/bin.ts update --status
 ```
+
+After the upgrade, `PARANG_SOURCE_ROOT` is that tree. Run `--status`,
+`--rollback` and later updates the same way, with
+`<PARANG_BUN_SOURCE> run src/cli/bin.ts update …` from the current source tree:
+the installed `parang` is still the 0.1.0 CLI, which has no `update`.
 
 The 0.1.0 units do not exit on SIGTERM: systemd stops each of them only at its
 90-second stop timeout, with SIGKILL (seen on every stop, in production too). So
@@ -1148,7 +1172,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 | `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update` (the daemon reads the hold from here too) |
 | `PARANG_UPDATE_STAGER` | `~/.local/bin/parang-stage-runtime` |
 | `PARANG_UPDATE_CONTROL_UNIT`, `PARANG_UPDATE_WORKER_UNIT` | `parang.service`, `parang-review-worker.service` |
-| `PARANG_UPDATE_REPOSITORY`, `PARANG_UPDATE_REMOTE` | from the `origin` of `PARANG_SOURCE_ROOT` |
+| `PARANG_UPDATE_REPOSITORY`, `PARANG_UPDATE_REMOTE` | the first GitHub URL of the `origin` of `PARANG_SOURCE_ROOT`, the `origin` of the tree `update` runs from, and its `package.json` `repository` |
 | `PARANG_UPDATE_STABLE_SECONDS` | `20` |
 | `PARANG_UPDATE_START_TIMEOUT_SECONDS` | `600` |
 | `PARANG_UPDATE_POLL_SECONDS` | `2` |

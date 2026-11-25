@@ -33,7 +33,15 @@ import {
   vacuumInto,
   withDatabase,
 } from "./live-db.js";
-import { cancelPath, type UpdateOutcome, type UpdatePhase, type UpdateState, writeState } from "./state.js";
+import {
+  cancelPath,
+  heldConcurrencyPath,
+  readState,
+  type UpdateOutcome,
+  type UpdatePhase,
+  type UpdateState,
+  writeState,
+} from "./state.js";
 import { type Exec, type ServiceManager, UpdateError } from "./system.js";
 
 export interface RunnerDeps {
@@ -80,6 +88,14 @@ class Run {
     });
   }
 
+  /** Records progress within the current phase, which `--status` shows as the last step. */
+  async note(note: string): Promise<void> {
+    this.deps.log(note);
+    await this.save({
+      history: [...this.state.history, { at: new Date().toISOString(), phase: this.state.phase, note }],
+    });
+  }
+
   step(name: string): Promise<void> {
     return this.deps.checkpoint?.(name) ?? Promise.resolve();
   }
@@ -88,6 +104,15 @@ class Run {
     this.deps.log(`${outcome}${error === undefined ? "" : `: ${error}`}`);
     await this.save({ phase: "done", outcome, ...(error === undefined ? {} : { error }) });
     await rm(cancelPath(this.deps.stateDir, this.state.id), { force: true });
+    // A target saved during the hold after concurrency was restored, before the outcome above ended the hold.
+    const held = heldConcurrencyPath(this.deps.stateDir, this.state.id);
+    if (existsSync(held)) {
+      const value = JSON.parse(await readFile(held, "utf8")) as number;
+      withDatabase(this.settings.databasePath, (database) => setConcurrencyTarget(database, value));
+      await rm(held, { force: true });
+      this.deps.log(`concurrency set to ${value}, saved during the hold`);
+      if (value !== this.state.savedConcurrency) await this.save({ savedConcurrency: value });
+    }
     return this.state;
   }
 }
@@ -102,6 +127,9 @@ async function holdConcurrency(run: Run): Promise<void> {
 }
 
 async function restoreConcurrency(run: Run): Promise<void> {
+  // The operator may have saved another target during the hold (saveHeldConcurrency).
+  const held = (await readState(run.deps.stateDir, run.state.id)).savedConcurrency;
+  if (held !== undefined && held !== run.state.savedConcurrency) await run.save({ savedConcurrency: held });
   const saved = run.state.savedConcurrency;
   if (saved === undefined) return;
   withDatabase(run.settings.databasePath, (database) => setConcurrencyTarget(database, saved));
@@ -124,7 +152,7 @@ async function drain(run: Run): Promise<void> {
     );
     if (running.length === 0) return;
     if (running.length !== reported) {
-      run.deps.log(`waiting for ${running.length} running review(s): ${running.map((job) => job.id).join(", ")}`);
+      await run.note(`waiting for ${running.length} running review(s): ${running.map((job) => job.id).join(", ")}`);
       reported = running.length;
     }
     if (Date.now() >= deadline)
@@ -193,6 +221,7 @@ async function startChecks(run: Run): Promise<UpdateState | undefined> {
 async function stopBoth(run: Run): Promise<void> {
   await run.deps.services.stop(run.settings.workerUnit);
   await proveWorkerGone(run);
+  await run.note(`${run.settings.workerUnit} stopped; stopping ${run.settings.controlUnit}`);
   await run.step("stop:worker");
   await run.deps.services.stop(run.settings.controlUnit);
   await run.step("stop:control");
@@ -210,6 +239,9 @@ async function stopServices(run: Run): Promise<void> {
   const stoppedJobs = withDatabase(run.settings.databasePath, (database) => classifyStoppedJobs(database, before));
   await run.save({ stoppedJobs, workerKilled });
   for (const job of stoppedJobs) run.deps.log(`stopped review ${job.id}: ${job.outcome} (${job.state})`);
+  await run.note(
+    `${run.settings.workerUnit} ${workerKilled ? "was killed by its stop timeout" : "stopped"}; stopping ${run.settings.controlUnit}`,
+  );
   await run.step("stop:worker");
   await run.deps.services.stop(run.settings.controlUnit);
   await run.save({ controlKilled: (await run.deps.services.status(run.settings.controlUnit)).result === "timeout" });
@@ -261,6 +293,7 @@ async function startServices(run: Run, schema: number): Promise<void> {
     async () => withDatabase(databasePath, schemaVersion) === schema,
     `the database schema is not ${schema}`,
   );
+  await run.note(`${controlUnit} is up at schema ${schema}; starting ${workerUnit}`);
   await run.step("start:control");
   await startUnit(run, workerUnit, () => workerHoldsLock(run), "the worker does not hold the database lock");
   await run.step("start:worker");

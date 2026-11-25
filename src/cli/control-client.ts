@@ -82,8 +82,11 @@ export function createControlClient(options: ControlClientOptions = {}): Control
             });
             response = await requestControl(client, init);
           }
-        } catch {
-          throw new ControlError("UNAVAILABLE", "Control service request failed or timed out");
+        } catch (error) {
+          throw new ControlError(
+            "UNAVAILABLE",
+            `Control service request failed or timed out: ${redactToken(transportCause(error), token)}`,
+          );
         }
 
         const responseText = await readBoundedResponse(response);
@@ -238,6 +241,14 @@ function hasExactlyKeys(value: Record<string, unknown>, keys: readonly string[])
 
 function isControlErrorCode(value: unknown): value is ControlErrorCode {
   return typeof value === "string" && Object.hasOwn(statusesByErrorCode, value);
+}
+
+/** What the connection reported: its message and the system or TLS error code (ECONNREFUSED, ENOTFOUND, DEPTH_ZERO_SELF_SIGNED_CERT…). */
+function transportCause(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const failure = error as { readonly code?: unknown; readonly cause?: { readonly code?: unknown } } | null;
+  const code = failure?.cause?.code ?? failure?.code;
+  return typeof code === "string" && !message.includes(code) ? `${message} (${code})` : message;
 }
 
 function redactToken(message: string, token: string): string {

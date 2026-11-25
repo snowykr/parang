@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { GjcPresetError } from "../config/gjc-preset.js";
 import { ConfigError, loadConfigFile } from "../config/load.js";
 import {
@@ -136,6 +137,8 @@ const pathValue: ValueParser = (raw, label) => {
   if (raw.length === 0) throw new CliUsageError(`${label} must not be empty`);
   return raw;
 };
+/** A path the update runner reads later from another directory: made absolute against this shell's directory. */
+const absolutePathValue: ValueParser = (raw, label) => resolve(pathValue(raw, label) as string);
 function timestampValue(raw: string, label: string): string {
   const match =
     /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(
@@ -248,7 +251,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "Every request starts a new review, even of a head that was already reviewed, unless a review of the current head and base is queued or running.",
       "Returns {outcome, jobId, message, jobs}: accepted queued a new review (admitted, not completed), or took over a queued automatic review of the head as jobId; live means the queued or running review jobId already answers the request and nothing new was queued.",
       "Fails with CONFLICT, queuing nothing, when the pull request is closed or merged (closed), a review POST for its current head is unresolved (publication_unresolved), or it changed while being read (stale).",
-      "Inspect returned jobs with review show. Deferred webhook outcomes may remain queued; mutations are not retried automatically.",
+      "Inspect returned jobs with review show.",
     ],
     operation: "review.request",
     positionals: [positional("url", "HTTPS GitHub pull-request URL", urlValue)],
@@ -618,10 +621,10 @@ const localCommands: readonly LocalCommand[] = [
     summary: "Update the user-unit deployment to the latest release, or roll it back.",
     details: [
       "Reads the deployment from the environment file (default ~/.config/parang/parang.env), not from this shell.",
-      "Default: preflight (units, linger, gh, release, source tree under --source-root-dir, Bun, disk, config validate and a migration dry run with the target code), then a runner in the transient unit parang-update-<id> sets concurrency to 0, waits until no review runs, stops the worker and the control plane, backs up the database, points PARANG_SOURCE_ROOT at the new tree, reinstalls the stager, starts both units and restores concurrency. A failure after the stop rolls back automatically.",
-      "--now stops without waiting and reports what the stop did to each running review. --to picks a newer release than the latest.",
-      "--status and --cancel act on the newest unfinished update (or <id>); both finish an update whose runner died. A cancel before the stop restores concurrency.",
-      "--rollback returns to the version and database of the newest backup (or --backup <id>). Queued or running reviews of heads published since the backup are cancelled as published_before_rollback, so no review is posted twice.",
+      "Default: preflight (units, linger, gh, release, source tree under --source-root-dir, Bun, disk, config validate and a migration dry run with the target code), then a runner in the transient unit parang-update-<id> sets concurrency to 0, waits until no review runs, stops the worker and the control plane, backs up the database, points PARANG_SOURCE_ROOT at the new tree, reinstalls the stager, starts both units and restores concurrency. A failed backup removes the partial backup and starts the old version again; a failure at the switch or the start rolls back to the backup automatically.",
+      "--now stops without waiting and reports what the stop did to each running review, and which need Retry: a review running under 0.1.0 fails at the stop. --to picks a release newer than the running version instead of the latest.",
+      "--status and --cancel act on the newest unfinished update (or <id>); both finish an update whose runner died. --cancel is accepted while the update is scheduled, holding or draining and restores concurrency; from the start of the stop it is refused.",
+      "--rollback restores the backup that made the running deployment, one step back along its history (or --backup <id>), with its version and database. Queued, running and claim_cancelled reviews of heads published since the backup are cancelled as published_before_rollback, so no review is posted twice.",
       "System-unit deployments are refused; upgrade them as docs/rollout-runbook.md describes.",
     ],
     positionals: [positional("id", "Update id for --status or --cancel", stringValue)].map((definition) => ({
@@ -631,20 +634,35 @@ const localCommands: readonly LocalCommand[] = [
     options: [
       flag("check", "Show the running version and the latest release; change nothing"),
       flag("dry-run", "Run the whole preflight, including the migration of a copy; change nothing"),
-      flag("now", "Do not wait for running reviews; stopping the worker requeues them"),
-      option("to", "Update to this release tag instead of the latest", tagValue, "tag"),
-      option("env-file", "Environment file of the units (default ~/.config/parang/parang.env)", pathValue, "path"),
+      flag("now", "Do not wait for running reviews; the report says which the stop requeued and which need Retry"),
+      option(
+        "to",
+        "Update to this release tag, newer than the running version, instead of the latest",
+        tagValue,
+        "tag",
+      ),
+      option(
+        "env-file",
+        "Environment file of the units (default ~/.config/parang/parang.env)",
+        absolutePathValue,
+        "path",
+      ),
       option("wait-timeout", "Longest wait for running reviews (default 2h)", durationValue, "duration"),
       flag("yes", "Do not ask for confirmation"),
       flag("status", "Show the newest or the given update"),
-      flag("cancel", "Cancel the newest or the given update before its services stop"),
+      flag("cancel", "Cancel the newest or the given update before its stop starts"),
       flag("rollback", "Return to the version and database of a backup"),
-      option("backup", "Backup id for --rollback (default: the newest)", stringValue, "id"),
+      option(
+        "backup",
+        "Backup id for --rollback (default: the one that made the running deployment)",
+        stringValue,
+        "id",
+      ),
       flag("foreground", "Run the runner attached to this terminal instead of a transient unit"),
       option(
         "source-root-dir",
         "Where release source trees are kept (default ~/.local/share/parang/sources)",
-        pathValue,
+        absolutePathValue,
         "path",
       ),
       option("run", "Internal: run the runner of a scheduled update", stringValue, "id"),
@@ -787,25 +805,6 @@ const localStorageRefusals: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
-// The daemon and the review worker report their own failures (serviceFailureMessage);
-// these are the configuration errors `config validate` and the `repo` storage commands can raise.
-const safeConfigMessages = new Set(["config is empty", "PARANG_DATABASE_PATH must be set"]);
-const configReasons = new Set([
-  "must be an object",
-  "must be a non-empty string",
-  "must be an absolute HTTPS origin",
-  "must be an HTTPS origin",
-  "must configure at least one provider",
-]);
-const safeConfigPath =
-  /^(?:config|providers|providers\.github(?:\.apiUrl)?|github\.apiUrl|gjc(?:\.preset)?|ingress(?:\.(?:discord|slack)(?:\.(?:guildId|workspaceId|channelId|actorId))?)?)$/;
-const safeTomlReasons = new Set([
-  "array table conflicts with a non-array",
-  "table conflicts with a scalar or array",
-  "must be a table or scalar assignment",
-  "must be a quoted string, boolean, or string array",
-]);
-
 /**
  * Why a service process stopped. The error's own message is logged and printed:
  * it names the setting, file or account at fault, never a credential value, and
@@ -822,35 +821,12 @@ function serviceFailureMessage(error: unknown, service: "daemon" | "review-worke
 }
 
 function localErrorMessage(error: unknown, path: readonly string[]): string {
-  if (error instanceof ConfigError) {
-    if (safeConfigMessages.has(error.message)) return error.message;
-    if (error.message.startsWith("cannot read config "))
-      return "Cannot read the configuration file; check its path and permissions";
-    const separator = error.message.indexOf(": ");
-    if (separator !== -1) {
-      const field = error.message.slice(0, separator);
-      const reason = error.message.slice(separator + 2);
-      if (safeConfigPath.test(field) && configReasons.has(reason)) return `${field}: ${reason}`;
-      if (/^line [1-9]\d{0,8}$/.test(field)) {
-        if (safeTomlReasons.has(reason)) return `${field}: ${reason}`;
-        if (reason.startsWith("duplicates ")) return `${field}: duplicate configuration key`;
-      }
-    }
-    if (
-      path.join(" ") === "repo bind-host" &&
-      error.message.startsWith("--host must exactly match configured GitHub host ")
-    )
-      return "Target host does not match the configured GitHub host";
-    if (
-      path.join(" ") === "repo attest-publication" &&
-      error.message.startsWith("--publisher-host must exactly match configured GitHub host ")
-    )
-      return "Publisher host does not match the configured GitHub host";
-    return "Local configuration is invalid; check the configuration file and settings";
-  }
-  if (error instanceof GjcPresetError || error instanceof UpdateError) return error.message;
-  // `update` reports the real cause of any failure: files, units and commands (remote URLs without credentials).
-  if (path[0] === "update" && error instanceof Error) return error.message;
+  // A configuration error names the setting, line or file at fault, never a value.
+  if (error instanceof ConfigError || error instanceof GjcPresetError || error instanceof UpdateError)
+    return error.message;
+  // `update` and the `db` command it runs report the real cause of any failure: files, units and
+  // commands (remote URLs without credentials).
+  if ((path[0] === "update" || path[0] === "db") && error instanceof Error) return error.message;
   if (error instanceof Error) {
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
     if (known !== undefined) return known;

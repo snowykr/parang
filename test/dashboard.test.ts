@@ -2608,6 +2608,7 @@ test("dashboard repository form submits only the URL creation contract", async (
   };
   let resets = 0;
   const message = { textContent: "", classList: { toggle: () => {} } };
+  const event: { preventDefault(): void; currentTarget: unknown } = { preventDefault: () => {}, currentTarget: form };
   const refresh = { onclick: undefined as undefined | (() => Promise<void>) };
   const requests: Array<{ path: string; body: unknown }> = [];
   let refreshes = 0;
@@ -2629,6 +2630,8 @@ test("dashboard repository form submits only the URL creation contract", async (
     FakeFormData,
     async (path: string, options: { body: string }) => {
       requests.push({ path, body: JSON.parse(options.body) });
+      // As in a browser: once the handler awaits, the event has been dispatched and currentTarget is null.
+      event.currentTarget = null;
     },
     (body: unknown) => ({ body: JSON.stringify(body) }),
     (node: { textContent: string }, text: string) => {
@@ -2640,7 +2643,7 @@ test("dashboard repository form submits only the URL creation contract", async (
   );
   const submit = form.onsubmit;
   if (submit === undefined) throw new Error("dashboard repository form submit handler is missing");
-  await submit({ preventDefault: () => {}, currentTarget: form });
+  await submit(event);
 
   expect(requests).toEqual([
     {

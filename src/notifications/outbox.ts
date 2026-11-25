@@ -421,6 +421,11 @@ function replyTarget(message: NotificationMessage):
 
 function renderMessage(message: NotificationMessage): string {
   const payload = message.payload as Readonly<Record<string, unknown>> | null;
+  // A chat reply is the command's answer; its payload holds the reply target (a Discord interaction token).
+  if (message.topic === "chat.command.result") {
+    const result = typeof payload?.result === "string" ? payload.result : "The command returned no result";
+    return payload?.outcome === "error" ? `Error: ${result}` : result;
+  }
   if (message.topic === "review.failed" && typeof payload?.pullRequestUrl === "string")
     return `Review failed: ${payload.pullRequestUrl} (job ${String(payload.jobId)}, ${String(payload.code)})`;
   return `[${message.topic}] ${JSON.stringify(message.payload)}`;

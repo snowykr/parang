@@ -48,6 +48,24 @@ test("Slack accepts only signed authorized closed commands", () => {
   expect(verifySlackEvent(unknown, unknownHeaders, slackConfig, now)).toBeUndefined();
 });
 
+test("Slack review accepts a pasted URL as Slack sends it: <url> or <url|label>", () => {
+  for (const [index, text] of [
+    "review <https://github.com/acme/widget/pull/7>",
+    "review <https://github.com/acme/widget/pull/7|github.com/acme/widget/pull/7>",
+    "review https://github.com/acme/widget/pull/7",
+  ].entries()) {
+    const [raw, headers] = slack({
+      team_id: "T1",
+      event_id: `E-link-${index}`,
+      event: { user: "U1", channel: "C1", text },
+    });
+    expect(verifySlackEvent(raw, headers, slackConfig, now)?.command).toEqual({
+      kind: "review",
+      pullRequestUrl: "https://github.com/acme/widget/pull/7",
+    });
+  }
+});
+
 test("Discord verifies Ed25519 before admitting an authorized command", () => {
   const keys = generateKeyPairSync("ed25519");
   const publicKey = keys.publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");

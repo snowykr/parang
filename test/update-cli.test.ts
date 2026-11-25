@@ -15,12 +15,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { runCli } from "../src/cli/commands.js";
 import { runnerPath, runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
 import { parseEnvFile, setSourceRoot } from "../src/cli/update/env-file.js";
 import { concurrencyTarget, schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
 import { withoutCredentials } from "../src/cli/update/source-tree.js";
+import { readState } from "../src/cli/update/state.js";
 import { realExec, systemdServices } from "../src/cli/update/system.js";
 import { SCHEMA_VERSION } from "../src/storage/schema.js";
 import {
@@ -206,6 +207,24 @@ test(
   T,
 );
 
+test("update --help says what --rollback, --to and --now do", async () => {
+  const help = (await cli(["update", "--help"], {})).stdout.replace(/\s+/g, " ");
+  expect(help).toContain(
+    "--rollback restores the backup that made the running deployment, one step back along its history (or --backup <id>)",
+  );
+  expect(help).toContain("--to picks a release newer than the running version instead of the latest");
+  expect(help).toContain("a review running under 0.1.0 fails at the stop");
+  expect(help).toContain("a failure at the switch or the start rolls back to the backup automatically");
+  expect(help).toContain("--cancel is accepted while the update is scheduled, holding or draining");
+  expect(help).toContain("Queued, running and claim_cancelled reviews of heads published since the backup");
+  expect(help).not.toContain("A failure after the stop rolls back");
+  expect(help).not.toContain("newest backup");
+  expect(help).not.toContain("requeues them");
+  const review = (await cli(["review", "request", "--help"], {})).stdout;
+  expect(review).toContain("Inspect returned jobs with review show.");
+  expect(review).not.toContain("Deferred webhook outcomes");
+});
+
 /** sources/v0.2.0 as the operator clones it for the bootstrap: this checkout's code, tagged. */
 function cloneThisCodeAsRelease(d: Deployment): void {
   const root = d.newRoot;
@@ -253,6 +272,148 @@ test(
         ["config validate", d.newRoot],
         ["db migrate-copy", d.newRoot],
       ]);
+      expectSettled(d, "new");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+/** The fixture's v0.2.0 cloned by hand from GitHub, as the bootstrap does: its origin is the GitHub URL. */
+function handCloneRelease(d: Deployment, root: string): void {
+  execFileSync("git", ["-c", "advice.detachedHead=false", "clone", "--quiet", "--branch", "v0.2.0", d.remote, root], {
+    stdio: "ignore",
+  });
+  execFileSync("git", ["-C", root, "remote", "set-url", "origin", GITHUB_URL], { stdio: "ignore" });
+}
+const GITHUB_URL = "https://github.com/acme/parang.git";
+
+test(
+  "production layout: a dirty 0.1.0 tree whose origin is a local directory, without PARANG_UPDATE_REPOSITORY: check, dry run, update, rollback, update again",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      delete d.environment.PARANG_UPDATE_REPOSITORY;
+      // The running tree was cloned from a local directory and has local changes.
+      expect(execFileSync("git", ["-C", d.oldRoot, "remote", "get-url", "origin"], { encoding: "utf8" }).trim()).toBe(
+        d.remote,
+      );
+      writeFileSync(join(d.oldRoot, "package.json"), `${readFileSync(join(d.oldRoot, "package.json"), "utf8")}\n`);
+      writeFileSync(join(d.oldRoot, "local-notes.txt"), "edited on the server\n");
+      handCloneRelease(d, d.newRoot);
+      const deps: UpdateDeps = {
+        ...d.deps(),
+        runAttached: async (argv) => {
+          await runUpdateCommand({ run: argv.at(-1)! }, d.deps()).catch(() => {});
+          return 0;
+        },
+      };
+      const check = await cli(["update", "--check"], deps);
+      expect(check).toMatchObject({ exit: 0, stderr: "" });
+      expect(check.stdout).toContain("Latest release v0.2.0 (2026-11-20T00:00:00Z): update available");
+      const dryRun = await cli(["update", "--dry-run", "--to", "v0.2.0"], deps);
+      expect(dryRun).toMatchObject({ exit: 0, stderr: "" });
+      expect(dryRun.stdout).toContain("ok: release v0.2.0 of acme/parang");
+      expect(dryRun.stdout).toContain("Dry run passed: 0.1.0 -> v0.2.0; nothing was changed");
+      for (const [argv, settled] of [
+        [["update", "--yes", "--foreground"], "new"],
+        [["update", "--rollback", "--yes", "--foreground"], "old"],
+        [["update", "--yes", "--foreground"], "new"],
+      ] as const) {
+        const run = await cli(argv, deps);
+        expect(run.stderr).toBe("");
+        expect(run.exit).toBe(0);
+        expect(run.stdout).toContain(": completed");
+        expectSettled(d, settled);
+      }
+      const releases = d.execCalls.filter((call) => call.argv[0] === "gh" && call.argv[1] === "api");
+      expect(releases.length).toBeGreaterThan(0);
+      for (const call of releases) expect(call.argv[2]).toStartWith("repos/acme/parang/releases/");
+      // The hand-cloned tree is used as it is; nothing was cloned.
+      expect(d.execCalls.some((call) => call.argv[0] === "git" && call.argv.includes("clone"))).toBe(false);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "without a hand clone, the release is cloned from the GitHub origin of the CLI's own tree, or its package.json repository",
+  async () => {
+    for (const source of ["origin", "package.json", "nothing"] as const) {
+      const d = await makeDeployment();
+      try {
+        delete d.environment.PARANG_UPDATE_REPOSITORY;
+        const cliRoot = join(d.root, "cli");
+        if (source === "origin") handCloneRelease(d, cliRoot);
+        if (source === "package.json") {
+          mkdirSync(cliRoot);
+          writeFileSync(
+            join(cliRoot, "package.json"),
+            JSON.stringify({ name: "parang", version: "0.2.0", repository: { type: "git", url: GITHUB_URL } }),
+          );
+        }
+        const clones: string[] = [];
+        d.execOverride = async (argv, options) => {
+          if (argv[0] !== "git" || !argv.includes("clone")) return undefined;
+          clones.push(argv.at(-2)!);
+          // The fixture's "GitHub" is a local repository.
+          return realExec(
+            argv.map((arg) => (arg === GITHUB_URL ? d.remote : arg)),
+            options,
+          );
+        };
+        const dryRun = await cli(["update", "--dry-run"], d.deps({ codeRoot: cliRoot }));
+        if (source === "nothing") {
+          expect(dryRun.exit).toBe(1);
+          expect(dryRun.stderr).toBe(
+            `FAILED: No GitHub repository to update from: the origin of ${d.oldRoot} (${d.remote}), the origin of ${cliRoot} (none), the repository in ${join(cliRoot, "package.json")} (none); set PARANG_UPDATE_REPOSITORY=owner/name\n`,
+          );
+          expect(clones).toEqual([]);
+          continue;
+        }
+        expect(dryRun).toMatchObject({ exit: 0, stderr: "" });
+        expect(dryRun.stdout).toContain("ok: release v0.2.0 of acme/parang");
+        expect(clones).toEqual([GITHUB_URL]);
+        expect(existsSync(join(d.newRoot, "package.json"))).toBe(true);
+      } finally {
+        d.cleanup();
+      }
+    }
+  },
+  T,
+);
+
+test(
+  "relative --env-file and --source-root-dir are saved as absolute paths for the runner, which runs elsewhere",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const result = await cli(
+        [
+          "update",
+          "--yes",
+          "--foreground",
+          "--env-file",
+          relative(process.cwd(), d.envFile),
+          "--source-root-dir",
+          relative(process.cwd(), d.sourcesDir),
+        ],
+        {
+          ...d.deps(),
+          runAttached: async (argv) => {
+            const state = await readState(d.stateDir, argv.at(-1)!);
+            expect(state.settings.envFile).toBe(d.envFile);
+            expect(state.target.sourceRoot).toBe(d.newRoot);
+            await runUpdateCommand({ run: argv.at(-1)! }, d.deps());
+            return 0;
+          },
+        },
+      );
+      expect(result.stderr).toBe("");
+      expect(result.exit).toBe(0);
       expectSettled(d, "new");
     } finally {
       d.cleanup();

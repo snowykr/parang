@@ -88,7 +88,44 @@ test("control client sends the protocol request once with dedicated bearer auth"
   expect(requestInit?.signal).toBeInstanceOf(AbortSignal);
 });
 
-test("control client maps redirects and timeout failures without exposing fetch errors or retrying", async () => {
+test("control client reports a transport failure with its cause and never the token", async () => {
+  const refused = createControlClient({
+    endpoint,
+    token,
+    fetch: async () => {
+      throw Object.assign(new TypeError(`fetch failed for Bearer ${token}`), { cause: { code: "ECONNREFUSED" } });
+    },
+  });
+  const error = await rejectedError(refused.execute("status", {}));
+  expect(error.code).toBe("UNAVAILABLE");
+  expect(error.message).toBe(
+    "Control service request failed or timed out: fetch failed for Bearer [REDACTED] (ECONNREFUSED)",
+  );
+
+  // The real transport: nothing listens on the port.
+  const closed = await localServer(() => {});
+  await closed.close();
+  const real = await rejectedError(
+    createControlClient({ endpoint: closed.endpoint, token, ca: testTls.cert }).execute("status", {}),
+  );
+  expect(real.code).toBe("UNAVAILABLE");
+  expect(real.message).toStartWith("Control service request failed or timed out: ");
+  expect(real.message).toContain("ECONNREFUSED");
+  expect(real.message).not.toContain(token);
+
+  // A certificate the client does not trust.
+  const untrusted = await localServer((_request, response) => response.end());
+  try {
+    const tls = await rejectedError(createControlClient({ endpoint: untrusted.endpoint, token }).execute("status", {}));
+    expect(tls.code).toBe("UNAVAILABLE");
+    expect(tls.message).toMatch(/^Control service request failed or timed out: .*(certificate|CERT)/i);
+    expect(tls.message).not.toContain(token);
+  } finally {
+    await untrusted.close();
+  }
+});
+
+test("control client maps redirects and timeout failures, with the token redacted, without retrying", async () => {
   let callCount = 0;
   const redirected = createControlClient({
     endpoint,
@@ -101,6 +138,7 @@ test("control client maps redirects and timeout failures without exposing fetch 
   });
   const redirectError = await rejectedError(redirected.execute("status", {}));
   expect(redirectError.code).toBe("UNAVAILABLE");
+  expect(redirectError.message).toBe("Control service request failed or timed out: redirected with [REDACTED]");
   expect(redirectError.message).not.toContain(token);
   expect(callCount).toBe(1);
 

@@ -4,6 +4,7 @@ import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runCli } from "../src/cli/commands.js";
 import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
 import { runUpdateCommand, type UpdateDeps, type UpdateResult } from "../src/cli/update/command.js";
@@ -14,7 +15,7 @@ import {
   setConcurrencyTarget,
   withDatabase,
 } from "../src/cli/update/live-db.js";
-import { renderState } from "../src/cli/update/render.js";
+import { renderState, renderUpdateResult } from "../src/cli/update/render.js";
 import { listStates, readState, readUpdateHold, type UpdateState, updateLockPath } from "../src/cli/update/state.js";
 import { systemdServices } from "../src/cli/update/system.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -290,15 +291,17 @@ test(
         `start ${WORKER} ${d.newRoot}`,
       ]);
       expect(d.services.starts.map((start) => start.concurrency)).toEqual([0, 0]);
-      expect(state.history.map((entry) => entry.phase)).toEqual([
-        "scheduled",
-        "holding",
-        "draining",
-        "stopping",
-        "backing_up",
-        "switching",
-        "starting",
-        "restoring_concurrency",
+      expect(state.history.map((entry) => [entry.phase, entry.note])).toEqual([
+        ["scheduled", undefined],
+        ["holding", undefined],
+        ["draining", undefined],
+        ["stopping", undefined],
+        ["stopping", `${WORKER} stopped; stopping ${CONTROL}`],
+        ["backing_up", undefined],
+        ["switching", undefined],
+        ["starting", undefined],
+        ["starting", `${CONTROL} is up at schema ${SCHEMA_VERSION}; starting ${WORKER}`],
+        ["restoring_concurrency", undefined],
       ]);
       // The environment file changed only in its PARANG_SOURCE_ROOT line and kept the previous file.
       const before = readFileSync(`${d.envFile}.bak`, "utf8");
@@ -429,7 +432,7 @@ test(
         repositories,
         {} as Parameters<typeof createDashboardControls>[1],
         {} as Parameters<typeof createDashboardControls>[2],
-        () => readUpdateHold(d.stateDir),
+        d.stateDir,
       );
       expect(controls.status().updateHold).toMatchObject({ id, savedConcurrency: 4 });
       const cancelled = stateOf(await runUpdateCommand({ cancel: true }, d.deps()));
@@ -438,6 +441,87 @@ test(
       expect(controls.status().updateHold).toBeUndefined();
       expectSettled(d, "old");
       expect(d.services.events).toEqual([]);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a concurrency target written during the hold is saved for the update, which applies it when it ends",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      insertJob(d.databasePath, {
+        id: "running-1",
+        head: "a".repeat(40),
+        state: "RUNNING",
+        leaseExpiresAt: new Date(Date.now() + 600_000).toISOString(),
+      });
+      const { result, runner } = await schedule(d, {});
+      const id = stateOf(result).id;
+      for (let attempt = 0; readUpdateHold(d.stateDir)?.phase !== "draining" && attempt < 200; attempt += 1)
+        await Bun.sleep(5);
+      // The control plane's own database; the deployment's (schema 82) must not be migrated here.
+      const repositories = new Repositories(new ParangDatabase(":memory:"));
+      const controls = createDashboardControls(
+        repositories,
+        {} as Parameters<typeof createDashboardControls>[1],
+        {} as Parameters<typeof createDashboardControls>[2],
+        d.stateDir,
+      );
+      // The dashboard and `runtime concurrency set` both call setConcurrency.
+      expect(controls.setConcurrency(6)).toEqual({
+        target: 3,
+        active: 0,
+        heldByUpdate: `Saved 6; applied when update ${id} finishes (it holds concurrency at 0 until then)`,
+      });
+      expect(repositories.getDashboardConcurrencyTarget()).toBeUndefined();
+      expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(0);
+      expect(controls.status().updateHold).toMatchObject({ id, savedConcurrency: 6 });
+      // The review's lease lapses (as if it ended); the runner stops, backs up, switches and starts, saving its state at each step.
+      withDatabase(d.databasePath, (database) =>
+        database
+          .query("UPDATE review_jobs SET lease_expires_at = '2026-01-01T00:00:00.000Z' WHERE id = 'running-1'")
+          .run(),
+      );
+      const ended = await runner();
+      expect(ended.outcome).toBe("completed");
+      expect(ended.savedConcurrency).toBe(6);
+      expect(d.services.starts.map((start) => start.concurrency)).toEqual([0, 0]);
+      expectSettled(d, "new", 6);
+      // With no hold, a write is live again.
+      expect(controls.setConcurrency(5)).toEqual({ target: 5, active: 0 });
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a concurrency target written after the restore but before the update ends is applied, not dropped",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const controls = createDashboardControls(
+        new Repositories(new ParangDatabase(":memory:")),
+        {} as Parameters<typeof createDashboardControls>[1],
+        {} as Parameters<typeof createDashboardControls>[2],
+        d.stateDir,
+      );
+      let answer: ReturnType<typeof controls.setConcurrency> | undefined;
+      // Between restoring concurrency and the outcome, the update still holds.
+      const checkpoint = async (step: string) => {
+        if (step === "concurrency") answer = controls.setConcurrency(9);
+      };
+      const state = await update(d, {}, d.deps({ checkpoint }));
+      expect(answer?.heldByUpdate).toStartWith("Saved 9; applied when update ");
+      expect(state.outcome).toBe("completed");
+      expect(state.savedConcurrency).toBe(9);
+      expectSettled(d, "new", 9);
+      expect(existsSync(join(d.stateDir, `${state.id}.concurrency`))).toBe(false);
     } finally {
       d.cleanup();
     }
@@ -764,12 +848,11 @@ test(
         );
         void runUpdateCommand({ run: argv.at(-1)! }, d.deps()).catch(() => {});
       };
-      const result = await runUpdateCommand({ yes: true }, d.deps());
-      let state = stateOf(result);
-      for (let attempt = 0; state.outcome === undefined && attempt < 200; attempt += 1) {
-        await Bun.sleep(5);
-        state = await readState(d.stateDir, state.id);
-      }
+      // The command waits for the runner to start, sees it ended, and fails with its error.
+      await expect(runUpdateCommand({ yes: true }, d.deps())).rejects.toThrow(
+        /^Update \S+ ended failed: The deployment changed since this update was scheduled/,
+      );
+      const state = (await listStates(d.stateDir))[0]!;
       expect(state.outcome).toBe("failed");
       expect(state.error).toContain("The deployment changed since this update was scheduled");
       expect(state.error).toContain("schema 83), not");
@@ -925,6 +1008,72 @@ test(
 );
 
 test(
+  "--status during a long stop shows the latest step: the worker was killed, the control plane is stopping",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      d.services.workerStopResult = "timeout";
+      let resume!: () => void;
+      let reached!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      const checkpoint = async (step: string) => {
+        if (step !== "stop:worker") return;
+        reached();
+        await new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+      };
+      const { runner } = await schedule(d, {}, d.deps({ checkpoint }));
+      await paused;
+      const status = renderUpdateResult(await runUpdateCommand({ status: true }, d.deps()));
+      expect(status).toContain(": stopping (runner active)");
+      expect(status).toContain("  the worker was killed by its stop timeout");
+      expect(status).toMatch(
+        new RegExp(
+          `  last step: stopping \\(${WORKER} was killed by its stop timeout; stopping ${CONTROL}\\) at \\S+\n`,
+        ),
+      );
+      resume();
+      expect((await runner()).outcome).toBe("completed");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a scheduled update that ends at its start checks fails the command, which does not say the runner continues",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      d.services.onDetached = (_unit, argv) => {
+        withDatabase(d.databasePath, (database) =>
+          database.query("INSERT INTO schema_migrations (version, applied_at) VALUES (83, 'x')").run(),
+        );
+        void runUpdateCommand({ run: argv.at(-1)! }, d.deps()).catch(() => {});
+      };
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const exit = await runCli(["update", "--yes"], {
+        io: { writeStdout: (value) => stdout.push(value), writeStderr: (value) => stderr.push(value) },
+        update: d.deps(),
+      });
+      expect(exit).toBe(1);
+      expect(stdout.join("")).toBe("");
+      expect(stderr.join("")).toMatch(
+        /^FAILED: Update \S+ ended failed: The deployment changed since this update was scheduled: .*\. See parang update --status \S+\n$/,
+      );
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
   "a runner whose environment file cannot be read ends failed with that error",
   async () => {
     const d = await makeDeployment();
@@ -935,11 +1084,10 @@ test(
           .catch(() => {})
           .finally(() => renameSync(`${d.envFile}.away`, d.envFile));
       };
-      let state = stateOf(await runUpdateCommand({ yes: true }, d.deps()));
-      for (let attempt = 0; state.outcome === undefined && attempt < 200; attempt += 1) {
-        await Bun.sleep(5);
-        state = await readState(d.stateDir, state.id);
-      }
+      await expect(runUpdateCommand({ yes: true }, d.deps())).rejects.toThrow(
+        `ended failed: Cannot read the environment file ${d.envFile}`,
+      );
+      const state = (await listStates(d.stateDir))[0]!;
       expect(state.outcome).toBe("failed");
       expect(state.error).toContain(`Cannot read the environment file ${d.envFile}`);
       for (let attempt = 0; !existsSync(d.envFile) && attempt < 200; attempt += 1) await Bun.sleep(5);

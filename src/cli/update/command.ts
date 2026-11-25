@@ -11,9 +11,10 @@ import { type RunnerDeps, recoverUpdate, runRollback, runUpdate } from "./runner
 import {
   describeSource,
   lookupRelease,
+  manifestRepository,
+  originUrl,
   prepareSourceTree,
   type Release,
-  remoteUrl,
   repositorySlug,
   type SourceInfo,
   sourceBunRange,
@@ -220,13 +221,43 @@ async function currentSource(deployment: Deployment) {
   };
 }
 
+/**
+ * Where releases come from: PARANG_UPDATE_REPOSITORY and PARANG_UPDATE_REMOTE when set (the remote
+ * defaults to the origin of the running tree); otherwise the first GitHub URL of the origin of the
+ * running tree, the origin of the tree this CLI runs from, and the `repository` of its package.json.
+ * A 0.1.0 tree was often cloned from a local directory, while the tree `update` runs from was cloned
+ * from GitHub.
+ */
+async function releaseRepository(deps: UpdateDeps, deployment: Deployment): Promise<{ remote: string; slug: string }> {
+  const environment = deps.environment;
+  const runningOrigin = await originUrl(deps.exec, deployment.sourceRoot);
+  if (environment.PARANG_UPDATE_REPOSITORY || environment.PARANG_UPDATE_REMOTE) {
+    const slug = environment.PARANG_UPDATE_REPOSITORY || repositorySlug(environment.PARANG_UPDATE_REMOTE ?? "");
+    if (slug === undefined)
+      throw new UpdateError(
+        `PARANG_UPDATE_REMOTE (${withoutCredentials(environment.PARANG_UPDATE_REMOTE ?? "")}) is not a GitHub repository; set PARANG_UPDATE_REPOSITORY=owner/name`,
+      );
+    return {
+      remote: environment.PARANG_UPDATE_REMOTE || runningOrigin || `https://github.com/${slug}.git`,
+      slug,
+    };
+  }
+  const candidates: [string, string | undefined][] = [
+    [`the origin of ${deployment.sourceRoot}`, runningOrigin],
+    [`the origin of ${deps.codeRoot}`, await originUrl(deps.exec, deps.codeRoot)],
+    [`the repository in ${join(deps.codeRoot, "package.json")}`, await manifestRepository(deps.codeRoot)],
+  ];
+  for (const [, remote] of candidates) {
+    const slug = remote === undefined ? undefined : repositorySlug(remote);
+    if (remote !== undefined && slug !== undefined) return { remote, slug };
+  }
+  throw new UpdateError(
+    `No GitHub repository to update from: ${candidates.map(([what, remote]) => `${what} (${remote === undefined ? "none" : withoutCredentials(remote)})`).join(", ")}; set PARANG_UPDATE_REPOSITORY=owner/name`,
+  );
+}
+
 async function findRelease(deps: UpdateDeps, deployment: Deployment, tag?: string) {
-  const remote = deps.environment.PARANG_UPDATE_REMOTE || (await remoteUrl(deps.exec, deployment.sourceRoot));
-  const slug = deps.environment.PARANG_UPDATE_REPOSITORY || repositorySlug(remote);
-  if (slug === undefined)
-    throw new UpdateError(
-      `The origin of ${deployment.sourceRoot} (${withoutCredentials(remote)}) is not a GitHub repository; set PARANG_UPDATE_REPOSITORY=owner/name`,
-    );
+  const { remote, slug } = await releaseRepository(deps, deployment);
   return { remote, slug, release: await lookupRelease(deps.exec, slug, tag) };
 }
 
@@ -554,7 +585,8 @@ export async function runUpdateCommand(options: UpdateOptions, deps: UpdateDeps)
   }
   if ("mode" in prepared) return prepared;
   const launched = await launch(deps, deployment, prepared.state, options.foreground === true);
-  if (options.foreground) requireCompleted(launched);
+  // A scheduled runner may already have ended, failed or cancelled at its start checks.
+  if (options.foreground || isTerminal(launched)) requireCompleted(launched);
   if (prepared.backup !== undefined) return { mode: "rollback", state: launched, backup: prepared.backup };
   return { mode: options.foreground ? "foreground" : "scheduled", state: launched };
 }

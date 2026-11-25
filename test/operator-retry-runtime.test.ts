@@ -3476,7 +3476,7 @@ test(
       expect(await w.http("/dashboard/api/retry", { jobId, unresolvedPost: true, headSha: HEAD_A })).toEqual({
         status: 409,
         body: {
-          error: `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Use Retry (or Queue review) without the confirmation to review the new head (blocked_head_changed)`,
+          error: `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Queue review, or run parang review retry ${jobId}, to review the new head (blocked_head_changed)`,
           code: "blocked_head_changed",
         },
       });
@@ -3797,6 +3797,28 @@ for (const failure of ["rate limit", "502"] as const)
     },
     T,
   );
+
+test(
+  "a pull request read refused as not found fails the review at once and leaves the rate-limit gate open, whatever the repository is called",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { notify: true });
+    try {
+      w.live.failPullRequestReads.push(
+        new GhApiError(
+          1,
+          "GraphQL: Could not resolve to a Repository with the name 'acme/express-rate-limit'. (repository)",
+        ),
+      );
+      expect(await w.work()).toMatchObject({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", runs: 1 });
+      expect(w.worker.rateLimitGate?.isBlocked()).toBeFalse();
+      expect(failureNotices(w)).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
 
 test(
   "a failed analysis reports its own error, not a GitHub read error after it",

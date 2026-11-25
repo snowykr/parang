@@ -55,7 +55,8 @@ export function renderState(state: UpdateState, running?: boolean): string {
     );
   if (state.error !== undefined) lines.push(`  error: ${state.error}`);
   const last = state.history.at(-1);
-  if (last !== undefined) lines.push(`  last step: ${last.phase} at ${last.at}`);
+  if (last !== undefined)
+    lines.push(`  last step: ${last.phase}${last.note === undefined ? "" : ` (${last.note})`} at ${last.at}`);
   return lines.join("\n");
 }
 
@@ -80,7 +81,9 @@ export function renderUpdateResult(result: UpdateResult): string {
     case "scheduled":
       return result.state === null
         ? "\n"
-        : `${renderState(result.state)}\nThe runner continues in ${runnerUnit(result.state.id)}. Follow it with parang update --status or journalctl --user -u ${runnerUnit(result.state.id)}\n`;
+        : result.state.outcome !== undefined
+          ? `${renderState(result.state)}\n`
+          : `${renderState(result.state)}\nThe runner continues in ${runnerUnit(result.state.id)}. Follow it with parang update --status or journalctl --user -u ${runnerUnit(result.state.id)}\n`;
     case "rollback":
       return `${renderState(result.state)}\nBackup ${result.backup.id} of ${result.backup.createdAt}. Follow it with parang update --status\n`;
     case "foreground":
