@@ -206,6 +206,20 @@ test(
   T,
 );
 
+test("update --help says what --rollback, --to and --now do", async () => {
+  const help = (await cli(["update", "--help"], {})).stdout.replace(/\s+/g, " ");
+  expect(help).toContain(
+    "--rollback restores the backup that made the running deployment, one step back along its history (or --backup <id>)",
+  );
+  expect(help).toContain("--to picks a release newer than the running version instead of the latest");
+  expect(help).toContain("a review running under 0.1.0 fails at the stop");
+  expect(help).not.toContain("newest backup");
+  expect(help).not.toContain("requeues them");
+  const review = (await cli(["review", "request", "--help"], {})).stdout;
+  expect(review).toContain("Inspect returned jobs with review show.");
+  expect(review).not.toContain("Deferred webhook outcomes");
+});
+
 /** sources/v0.2.0 as the operator clones it for the bootstrap: this checkout's code, tagged. */
 function cloneThisCodeAsRelease(d: Deployment): void {
   const root = d.newRoot;
