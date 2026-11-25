@@ -896,13 +896,17 @@ requested anew. Apart from this explicit operator action, failed model
 executions are not retried automatically, with bounded exceptions: a review
 that exceeds its deadline, or whose publication check fails before a publication
 intent exists (for example a configured login pin that no longer matches the
-token's account, `publication_prepost_transient`), is deferred and run again
+token's account, `publication_prepost_transient`), or whose read of the pull
+request at admission or after the analysis fails with a transient GitHub error
+such as a 502 or a timeout (`github_unavailable`), is deferred and run again
 until its evidence has had three such runs, and then fails visibly with that
 code and the Retry button. A deadline deferral is retried after a short
-backoff; a failed publication check waits 60 seconds, so its three runs span a
-few minutes. A failure before the intent counts against this bound even when an
+backoff; a failed publication check or GitHub read waits 60 seconds, so its
+three runs span a few minutes. A finished analysis is not kept across such a
+deferral: the next run analyses again. A failed analysis is reported with its
+own error, never with a GitHub read error after it. A failure before the intent counts against this bound even when an
 earlier run of the same evidence deferred its publication intent; only an
-intent deferred by the current run takes the deferral under its own budget. A GitHub rate limit or an unavailable GitHub identity
+intent deferred by the current run takes the deferral under its own budget. A GitHub rate limit (`github_rate_limited`, on any of these reads) or an unavailable GitHub identity
 waits out its gate instead, and a publication deferred after its intent exists
 has its own budget of three (`publication_retry_exhausted`).
 

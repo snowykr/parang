@@ -1014,6 +1014,38 @@ async function createProductionRoleRuntime(
         repo: repository.name,
         number: job.pullRequestNumber,
       };
+      // A GitHub read the review cannot go on without, outside the publication,
+      // is classified as the publisher classifies its own: a rate limit waits
+      // out the gate, uncounted; another transient GitHub failure is deferred
+      // under the bounded pre-intent budget (three runs, 60 seconds apart).
+      // Anything else, and a read of an aborted review, propagates.
+      const deferredGitHubRead = (error: unknown): import("../workers/scheduler.js").ReviewExecution | undefined => {
+        if (reviewAborter.signal.aborted) return undefined;
+        const classified = classifyGhError(error);
+        if (classified === undefined && !isTransientGhError(error)) return undefined;
+        const code = classified === undefined ? "github_unavailable" : "github_rate_limited";
+        if (classified !== undefined && !startupGate.isBlocked())
+          startupGate.recordBlocked(classified.kind, rateLimitDeadline(classified));
+        const retryAt = classified === undefined ? undefined : (startupGate.blockedUntil() ?? Date.now() + 60_000);
+        const detail = {
+          phase: "controller",
+          code,
+          error: error instanceof Error ? error.message : String(error),
+          preset,
+        } as const;
+        return {
+          detail,
+          completion: executionCompletion(
+            job,
+            "runtime_failure",
+            code,
+            detail,
+            "defer",
+            "controller",
+            ...(retryAt === undefined ? [] : [new Date(retryAt).toISOString()]),
+          ),
+        };
+      };
       const admitLatestHead = async (): Promise<void> => {
         try {
           const signal = reviewAborter.signal;
@@ -1070,7 +1102,14 @@ async function createProductionRoleRuntime(
             new StructuredLogger().error("unable to admit replacement review head", { error, jobId: job.id });
         }
       };
-      const pr = await gateway.getPullRequest(reviewRef);
+      let pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
+      try {
+        pr = await gateway.getPullRequest(reviewRef);
+      } catch (error) {
+        const deferred = deferredGitHubRead(error);
+        if (deferred !== undefined) return deferred;
+        throw error;
+      }
       if (pr.state !== "OPEN") {
         await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, pr);
         return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
@@ -1117,11 +1156,12 @@ async function createProductionRoleRuntime(
           throw error;
         });
       } catch (error) {
-        if (
-          !(error instanceof CoherentPullRequestObservationError) ||
-          (error.kind !== "expected_head_mismatch" && error.kind !== "head_drift")
-        )
+        if (!(error instanceof CoherentPullRequestObservationError)) {
+          const deferred = deferredGitHubRead(error);
+          if (deferred !== undefined) return deferred;
           throw error;
+        }
+        if (error.kind !== "expected_head_mismatch" && error.kind !== "head_drift") throw error;
         await admitLatestHead();
         return detailFailure("head_changed", "Pull request head changed during admission.", "stale_head");
       }
@@ -1490,7 +1530,19 @@ async function createProductionRoleRuntime(
             pollingAborter.abort();
             if (first.kind === "ended" || first.kind === "failed") {
               if (jobSignal?.aborted) throw jobSignal.reason;
-              const current = await gateway.getPullRequest(reviewRef);
+              // A failed session reports its own error, never a read after it.
+              // After a finished analysis a GitHub read failure defers the
+              // review: the analysis is not sealed yet, so the next run
+              // analyses again, but the review is not failed.
+              let current: Awaited<ReturnType<GhGateway["getPullRequest"]>> | undefined;
+              try {
+                current = await gateway.getPullRequest(reviewRef);
+              } catch (error) {
+                if (first.kind === "failed") throw first.error;
+                const deferred = deferredGitHubRead(error);
+                if (deferred !== undefined) return deferred;
+                throw error;
+              }
               if (current.state !== "OPEN") {
                 diagnosticOutcome = "closed";
                 await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, current);

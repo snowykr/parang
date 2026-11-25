@@ -53,6 +53,7 @@ it backs up the database and rolls back by itself. The manual steps remain in
 - One CI fingerprint, so a failed review is never re-run by itself when Required checks are set (#100).
 - Notifications for failed reviews are sent, per target; before, they never fired (#102).
 - Startup failures print and log their real cause, and the worker refuses an unknown `gjc.preset` at start (#102).
+- A transient GitHub error (a 502, a timeout) on the worker's pull request reads at admission or after the analysis defers the review under the bound of three (`github_unavailable`) instead of failing it, and a rate limit there waits out the gate uncounted; a failed analysis reports its own error rather than a GitHub read error after it.
 - `bun audit` findings reduced from 37 to 2; the two left are in extract-zip, which has no fix and which the review cannot reach (#95, #99).
 
 ### Removed

@@ -19,7 +19,9 @@ import { cancelJobsOfHeads, publishedHeadsSince, ROLLBACK_CANCEL_CODE } from "..
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
+import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { GhRateLimitedError } from "../src/github-user/rate-limit.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
@@ -112,6 +114,10 @@ interface Live {
   account: { login: string; id: string };
   /** The pull request also carries a review by a deleted account (`user: null`). */
   deletedAccountReview: boolean;
+  /** Errors the next pull request reads throw, one per read, in order. */
+  failPullRequestReads: Error[];
+  /** Errors the next coherent pull request and checks observations throw, one per read, in order. */
+  failCoherentReads: Error[];
 }
 
 /** A review GitHub lists with `user: null`: its author's account was deleted. */
@@ -221,6 +227,8 @@ async function makeWorld(
     reviews: [],
     account: { login: "reviewer", id: "101" },
     deletedAccountReview: false,
+    failPullRequestReads: [],
+    failCoherentReads: [],
   };
   const counts = { launches: 0, pullRequestReads: 0 };
   const posts: string[] = [];
@@ -254,10 +262,14 @@ async function makeWorld(
     },
     getPullRequest: async () => {
       counts.pullRequestReads += 1;
+      const failure = live.failPullRequestReads.shift();
+      if (failure !== undefined) throw failure;
       return livePullRequest();
     },
     getCoherentPullRequestObservation: async () => {
       counts.pullRequestReads += 1;
+      const failure = live.failCoherentReads.shift();
+      if (failure !== undefined) throw failure;
       const pullRequest = livePullRequest();
       return {
         pullRequest,
@@ -3653,3 +3665,130 @@ for (const sequence of ["Stop then Retry", "a setting changed and changed back"]
     },
     T,
   );
+
+// GitHub reads the worker cannot do without, outside the publication: a rate limit waits out its gate and is not
+// counted; another transient GitHub failure is deferred 60 seconds and fails visibly on its third run.
+const badGateway = () => new GhApiError(1, "HTTP 502: Bad Gateway");
+const rateLimited = () => new GhRateLimitedError("rest_primary", Date.now() + 120_000);
+const jobError = (w: World, jobId: string) =>
+  w.database.sqlite.query<{ error: string | null }, [string]>("SELECT error FROM review_jobs WHERE id = ?").get(jobId)
+    ?.error;
+const failureNotices = (w: World) =>
+  w.database.sqlite
+    .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'")
+    .get()?.count;
+
+for (const read of ["admission", "coherent observation"] as const)
+  test(
+    `a transient GitHub error on the ${read} read is deferred, three times at most, and then fails visibly`,
+    async () => {
+      const { w, jobId } = await assigned("passed-only", { notify: true });
+      try {
+        const failures = read === "admission" ? w.live.failPullRequestReads : w.live.failCoherentReads;
+        for (let run = 1; run <= 2; run += 1) {
+          failures.push(badGateway());
+          expect(await w.work()).toEqual({ ran: true });
+          const job = w.job(jobId)!;
+          expect(job).toMatchObject({ state: "QUEUED", completion_code: "github_unavailable", runs: run });
+          // It waits about a minute, as a pre-intent publication failure does.
+          expect(Date.parse(job.retry_not_before!) - Date.now()).toBeGreaterThan(50_000);
+          expect(await w.work()).toEqual({ ran: false });
+          elapseDeferral(w);
+        }
+        failures.push(badGateway());
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "github_unavailable", runs: 3 });
+        // The card names the code; each run keeps GitHub's own error.
+        expect(await w.card()).toMatchObject({ tag: "FAILED", reason: "github_unavailable", retryable: true });
+        expect(
+          w.database.sqlite
+            .query<{ detail_json: string }, []>("SELECT detail_json FROM review_runs")
+            .all()
+            .map((run) => JSON.parse(run.detail_json).error),
+        ).toEqual(Array(3).fill("gh failed (1): HTTP 502: Bad Gateway"));
+        expect(failureNotices(w)).toBe(1);
+        expect(w.counts.launches).toBe(0);
+        expect(offersRetry(await w.card())).toBeTrue();
+        expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a rate limit on the admission read waits out the gate and is not counted against the bound",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { notify: true });
+    try {
+      for (let run = 1; run <= 4; run += 1) {
+        w.live.failPullRequestReads.push(rateLimited());
+        expect(await w.work()).toEqual({ ran: true });
+        const job = w.job(jobId)!;
+        expect(job).toMatchObject({ state: "QUEUED", completion_code: "github_rate_limited", runs: run });
+        expect(Date.parse(job.retry_not_before!) - Date.now()).toBeGreaterThan(100_000);
+        expect(w.worker.rateLimitGate?.isBlocked()).toBeTrue();
+        elapseDeferral(w);
+      }
+      expect(failureNotices(w)).toBe(0);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const failure of ["rate limit", "502"] as const)
+  test(
+    `a ${failure} on the read after a finished analysis defers the review instead of failing it`,
+    async () => {
+      const { w, jobId } = await assigned("passed-only", { notify: true });
+      try {
+        w.session.hook = async () => {
+          // The remote observation's first read has happened; the next read is the one after the analysis.
+          await Bun.sleep(20);
+          w.live.failPullRequestReads.push(failure === "502" ? badGateway() : rateLimited());
+        };
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.counts.launches).toBe(1);
+        expect(w.job(jobId)).toMatchObject({
+          state: "QUEUED",
+          completion_code: failure === "502" ? "github_unavailable" : "github_rate_limited",
+        });
+        expect(failureNotices(w)).toBe(0);
+        elapseDeferral(w);
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a failed analysis reports its own error, not a GitHub read error after it",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { notify: true });
+    try {
+      w.session.mode = "throw";
+      w.session.hook = async () => {
+        await Bun.sleep(20);
+        w.live.failPullRequestReads.push(new Error("GitHub read failed after the analysis"));
+      };
+      expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
+      expect(jobError(w, jobId)).toBe("model backend exploded");
+      expect(failureNotices(w)).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

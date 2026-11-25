@@ -98,6 +98,7 @@ const safeCompletionCodes = new Set([
   "description_changed",
   "github_identity_unavailable",
   "github_rate_limited",
+  "github_unavailable",
   "gjc_formal_review_submitted",
   "head_changed",
   "legacy_custody_unknown",

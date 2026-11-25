@@ -5672,11 +5672,11 @@ test("a 403 through the review-path gateway blocks the worker startup gate", asy
       },
     });
     expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
-    const settlement = await runtime.executeReview(job).then(
-      () => "resolved",
-      (error: unknown) => error,
-    );
-    expect(settlement).toBeInstanceOf(Error);
+    // The review waits out the gate instead of failing.
+    expect((await runtime.executeReview(job)).completion).toMatchObject({
+      code: "github_rate_limited",
+      retry: "defer",
+    });
     expect(reviewPathReads.length).toBeGreaterThan(0);
     expect(reviewPathReads[0]).toContain("pr view");
     expect(runtime.rateLimitGate?.isBlocked()).toBeTrue();

@@ -471,6 +471,7 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["review_session_stale", "Review execution exceeded its deadline."],
   ["timeout", "Review execution timed out."],
   ["rate_limited", "Rate limiting interrupted review execution."],
+  ["github_unavailable", "GitHub could not be read."],
   ["cancelled_by_dashboard", "Stopped from the dashboard."],
   ["cancelled_by_chat", "Stopped from chat."],
   ["operator_stopped", "Stopped by the operator."],
