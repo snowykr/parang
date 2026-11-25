@@ -342,6 +342,21 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 
 </details>
 
+## Releases
+
+`version` in `package.json` is the release version; `parang --version` prints it with the source revision (`parang 0.2.0 (725310b)`; `--json` for `{version, revision, commit}`). A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release, with no build artifact, and `parang update` follows the latest GitHub release. Changes are recorded under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md). Both steps run locally:
+
+```bash
+# On a branch from develop: set the version and move [Unreleased] into [X.Y.Z] - <today>.
+bun scripts/release.ts prepare 0.3.0
+git commit -am "Prepare release 0.3.0"   # then a PR to develop and the promotion PR to main
+# On main after the promotion, equal to origin/main:
+bun scripts/release.ts publish --dry-run
+bun scripts/release.ts publish           # tag vX.Y.Z, push it, create the GitHub release
+```
+
+`prepare` refuses a dirty tree, `main` and a version not newer than `package.json` and the latest `v*` tag; an empty `[Unreleased]` needs `--allow-empty`. It commits nothing. `publish` refuses unless `main` is clean and equal to `origin/main`, the version is newer than the latest tag, the tag exists neither locally nor on origin, and `CHANGELOG.md` has a section for the version; that section becomes the release notes. Exit codes: `0` done, `1` refused (nothing changed), `2` usage, `3` failed partway (the message gives the command that finishes it).
+
 ## Development
 
 ```bash

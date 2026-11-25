@@ -342,6 +342,21 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 
 </details>
 
+## 릴리스
+
+`package.json`의 `version`이 릴리스 버전입니다. `parang --version`은 이 버전을 소스 리비전과 함께 출력합니다(`parang 0.2.0 (725310b)`, `--json`이면 `{version, revision, commit}`). 릴리스는 `main`에 붙인 annotated tag `vX.Y.Z`와 그 GitHub release이며 빌드 산출물은 없습니다. `parang update`는 최신 GitHub release를 따라갑니다. 변경 사항은 [CHANGELOG.md](CHANGELOG.md)의 `## [Unreleased]` 아래에 적습니다. 두 단계 모두 로컬에서 실행합니다.
+
+```bash
+# develop에서 딴 브랜치에서: 버전을 올리고 [Unreleased]를 [X.Y.Z] - <오늘>로 옮깁니다.
+bun scripts/release.ts prepare 0.3.0
+git commit -am "Prepare release 0.3.0"   # 이어서 develop으로 PR, 그다음 main 승격 PR
+# 승격 후 origin/main과 같은 main에서:
+bun scripts/release.ts publish --dry-run
+bun scripts/release.ts publish           # vX.Y.Z 태그 생성·push, GitHub release 생성
+```
+
+`prepare`는 작업 트리가 깨끗하지 않거나, `main`이거나, 버전이 `package.json`과 최신 `v*` 태그보다 새롭지 않으면 거부합니다. `[Unreleased]`가 비어 있으면 `--allow-empty`가 필요하고, 커밋은 하지 않습니다. `publish`는 `main`이 깨끗하고 `origin/main`과 같으며, 버전이 최신 태그보다 새롭고, 태그가 로컬과 origin 어디에도 없으며, `CHANGELOG.md`에 그 버전 섹션이 있을 때만 진행합니다. 그 섹션이 릴리스 노트가 됩니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리할 명령을 메시지에 출력).
+
 ## 개발
 
 ```bash
