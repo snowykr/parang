@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -111,6 +111,11 @@ export const updateLockPath = (stateDir: string): string => join(stateDir, "upda
 /** A cancel request: the runner honours it until the services are stopped. */
 export const cancelPath = (stateDir: string, id: string): string => join(stateDir, `${id}.cancel`);
 export const runnerUnit = (id: string): string => `parang-update-${id}.service`;
+/**
+ * A concurrency target the operator saved during the hold (saveHeldConcurrency). Only the control
+ * plane writes it, so the runner, which rewrites the state file from memory, never loses it.
+ */
+export const heldConcurrencyPath = (stateDir: string, id: string): string => join(stateDir, `${id}.concurrency`);
 
 export const isTerminal = (state: UpdateState): boolean => state.outcome !== undefined;
 
@@ -122,7 +127,14 @@ export async function writeState(stateDir: string, state: UpdateState): Promise<
 export async function readState(stateDir: string, id: string): Promise<UpdateState> {
   const path = statePath(stateDir, id);
   if (!existsSync(path)) throw new UpdateError(`No update ${id} in ${stateDir}`);
-  return JSON.parse(await readFile(path, "utf8")) as UpdateState;
+  return withHeldConcurrency(stateDir, JSON.parse(await readFile(path, "utf8")) as UpdateState);
+}
+
+/** An unfinished update's saved target is the one the operator saved during the hold, if any. */
+function withHeldConcurrency(stateDir: string, state: UpdateState): UpdateState {
+  const path = heldConcurrencyPath(stateDir, state.id);
+  if (state.outcome !== undefined || state.savedConcurrency === undefined || !existsSync(path)) return state;
+  return { ...state, savedConcurrency: JSON.parse(readFileSync(path, "utf8")) as number };
 }
 
 /** All updates and rollbacks, newest first (ids sort by their start time). */
@@ -146,20 +158,20 @@ export interface UpdateHold {
   readonly since: string;
 }
 
-/**
- * The daemon's view of an unfinished update that has saved the concurrency target, from the newest
- * state file. It reads the same file the runner writes, so nothing extra needs cleaning up after a
- * crash: the hold shows until a runner or `parang update --status` finishes that update.
- */
-export function readUpdateHold(stateDir: string): UpdateHold | undefined {
+/** The newest update or rollback (ids sort by their start time), read synchronously for the daemon. */
+function newestState(stateDir: string): UpdateState | undefined {
   if (!existsSync(stateDir)) return undefined;
   const newest = readdirSync(stateDir)
     .filter((name) => name.endsWith(".json"))
     .sort()
     .at(-1);
-  if (newest === undefined) return undefined;
-  const state = JSON.parse(readFileSync(join(stateDir, newest), "utf8")) as UpdateState;
-  if (state.outcome !== undefined || state.savedConcurrency === undefined) return undefined;
+  return newest === undefined
+    ? undefined
+    : withHeldConcurrency(stateDir, JSON.parse(readFileSync(join(stateDir, newest), "utf8")) as UpdateState);
+}
+
+function holdOf(state: UpdateState | undefined): UpdateHold | undefined {
+  if (state === undefined || state.outcome !== undefined || state.savedConcurrency === undefined) return undefined;
   return {
     id: state.id,
     kind: state.kind,
@@ -168,4 +180,29 @@ export function readUpdateHold(stateDir: string): UpdateHold | undefined {
     target: state.target.tag ?? state.target.version,
     since: state.history.find((entry) => entry.phase === "holding")?.at ?? state.createdAt,
   };
+}
+
+/**
+ * The daemon's view of an unfinished update that has saved the concurrency target, from the newest
+ * state file. It reads the same file the runner writes, so nothing extra needs cleaning up after a
+ * crash: the hold shows until a runner or `parang update --status` finishes that update.
+ */
+export function readUpdateHold(stateDir: string): UpdateHold | undefined {
+  return holdOf(newestState(stateDir));
+}
+
+/**
+ * A concurrency target written while an update holds concurrency at 0 (the dashboard or `runtime
+ * concurrency set`): it replaces the target the update saved, which the runner restores when it
+ * ends, and the live target stays 0. Returns the hold it changed, or undefined when no update holds
+ * concurrency and the caller writes the live target.
+ */
+export function saveHeldConcurrency(stateDir: string, value: number): UpdateHold | undefined {
+  const hold = holdOf(newestState(stateDir));
+  if (hold === undefined) return undefined;
+  const path = heldConcurrencyPath(stateDir, hold.id);
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${value}\n`, { mode: 0o600 });
+  renameSync(temporary, path);
+  return { ...hold, savedConcurrency: value };
 }

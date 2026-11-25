@@ -33,7 +33,15 @@ import {
   vacuumInto,
   withDatabase,
 } from "./live-db.js";
-import { cancelPath, type UpdateOutcome, type UpdatePhase, type UpdateState, writeState } from "./state.js";
+import {
+  cancelPath,
+  heldConcurrencyPath,
+  readState,
+  type UpdateOutcome,
+  type UpdatePhase,
+  type UpdateState,
+  writeState,
+} from "./state.js";
 import { type Exec, type ServiceManager, UpdateError } from "./system.js";
 
 export interface RunnerDeps {
@@ -88,6 +96,7 @@ class Run {
     this.deps.log(`${outcome}${error === undefined ? "" : `: ${error}`}`);
     await this.save({ phase: "done", outcome, ...(error === undefined ? {} : { error }) });
     await rm(cancelPath(this.deps.stateDir, this.state.id), { force: true });
+    await rm(heldConcurrencyPath(this.deps.stateDir, this.state.id), { force: true });
     return this.state;
   }
 }
@@ -102,6 +111,9 @@ async function holdConcurrency(run: Run): Promise<void> {
 }
 
 async function restoreConcurrency(run: Run): Promise<void> {
+  // The operator may have saved another target during the hold (saveHeldConcurrency).
+  const held = (await readState(run.deps.stateDir, run.state.id)).savedConcurrency;
+  if (held !== undefined && held !== run.state.savedConcurrency) await run.save({ savedConcurrency: held });
   const saved = run.state.savedConcurrency;
   if (saved === undefined) return;
   withDatabase(run.settings.databasePath, (database) => setConcurrencyTarget(database, saved));

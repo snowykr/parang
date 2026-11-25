@@ -429,7 +429,7 @@ test(
         repositories,
         {} as Parameters<typeof createDashboardControls>[1],
         {} as Parameters<typeof createDashboardControls>[2],
-        () => readUpdateHold(d.stateDir),
+        d.stateDir,
       );
       expect(controls.status().updateHold).toMatchObject({ id, savedConcurrency: 4 });
       const cancelled = stateOf(await runUpdateCommand({ cancel: true }, d.deps()));
@@ -438,6 +438,58 @@ test(
       expect(controls.status().updateHold).toBeUndefined();
       expectSettled(d, "old");
       expect(d.services.events).toEqual([]);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "a concurrency target written during the hold is saved for the update, which applies it when it ends",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      insertJob(d.databasePath, {
+        id: "running-1",
+        head: "a".repeat(40),
+        state: "RUNNING",
+        leaseExpiresAt: new Date(Date.now() + 600_000).toISOString(),
+      });
+      const { result, runner } = await schedule(d, {});
+      const id = stateOf(result).id;
+      for (let attempt = 0; readUpdateHold(d.stateDir)?.phase !== "draining" && attempt < 200; attempt += 1)
+        await Bun.sleep(5);
+      // The control plane's own database; the deployment's (schema 82) must not be migrated here.
+      const repositories = new Repositories(new ParangDatabase(":memory:"));
+      const controls = createDashboardControls(
+        repositories,
+        {} as Parameters<typeof createDashboardControls>[1],
+        {} as Parameters<typeof createDashboardControls>[2],
+        d.stateDir,
+      );
+      // The dashboard and `runtime concurrency set` both call setConcurrency.
+      expect(controls.setConcurrency(6)).toEqual({
+        target: 3,
+        active: 0,
+        heldByUpdate: `Saved 6; applied when update ${id} finishes (it holds concurrency at 0 until then)`,
+      });
+      expect(repositories.getDashboardConcurrencyTarget()).toBeUndefined();
+      expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(0);
+      expect(controls.status().updateHold).toMatchObject({ id, savedConcurrency: 6 });
+      // The review's lease lapses (as if it ended); the runner stops, backs up, switches and starts, saving its state at each step.
+      withDatabase(d.databasePath, (database) =>
+        database
+          .query("UPDATE review_jobs SET lease_expires_at = '2026-01-01T00:00:00.000Z' WHERE id = 'running-1'")
+          .run(),
+      );
+      const ended = await runner();
+      expect(ended.outcome).toBe("completed");
+      expect(ended.savedConcurrency).toBe(6);
+      expect(d.services.starts.map((start) => start.concurrency)).toEqual([0, 0]);
+      expectSettled(d, "new", 6);
+      // With no hold, a write is live again.
+      expect(controls.setConcurrency(5)).toEqual({ target: 5, active: 0 });
     } finally {
       d.cleanup();
     }

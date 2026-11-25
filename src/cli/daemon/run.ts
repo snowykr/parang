@@ -51,7 +51,7 @@ import {
   policyRepository,
   type RepositoryCliApi,
 } from "../repository-api.js";
-import { readUpdateHold, type UpdateHold, updateDirectories } from "../update/state.js";
+import { readUpdateHold, saveHeldConcurrency, updateDirectories } from "../update/state.js";
 import {
   type ControlPlaneRuntime,
   type DaemonLifecycleStop,
@@ -133,9 +133,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
       const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
       const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
       const updateStateDir = updateDirectories().stateDir;
-      const controls = createDashboardControls(repositories, repositoryLifecycle, ingress, () =>
-        readUpdateHold(updateStateDir),
-      );
+      const controls = createDashboardControls(repositories, repositoryLifecycle, ingress, updateStateDir);
       const control =
         controlToken === undefined
           ? undefined
@@ -220,12 +218,12 @@ export function createDashboardControls(
   repositories: Repositories,
   repositoryLifecycle: RepositoryCliApi,
   ingress: ReviewIngress,
-  /** An unfinished `parang update` that holds the concurrency target at 0. */
-  updateHold: () => UpdateHold | undefined = () => undefined,
+  /** The state directory of `parang update`, whose unfinished update may hold the concurrency target at 0. */
+  updateStateDir?: string,
 ): DashboardControl {
   // The saved dashboard target, or three when none has been saved.
   const status = (): DashboardStatus => {
-    const hold = updateHold();
+    const hold = updateStateDir === undefined ? undefined : readUpdateHold(updateStateDir);
     return { ...repositories.dashboardStatus(), ...(hold === undefined ? {} : { updateHold: hold }) };
   };
   const setPriority = (jobId: string, priority: number): "updated" | "not_found" | "conflict" => {
@@ -250,6 +248,13 @@ export function createDashboardControls(
     dismissStopped: (jobId, stopToken) => repositories.dismissStoppedCard(jobId, stopToken),
     concurrency: () => repositories.dashboardStatus().concurrency,
     setConcurrency: (value: number) => {
+      // An update holding concurrency at 0 restores its saved target when it ends: the new value replaces that one.
+      const hold = updateStateDir === undefined ? undefined : saveHeldConcurrency(updateStateDir, value);
+      if (hold !== undefined)
+        return {
+          ...repositories.dashboardStatus().concurrency,
+          heldByUpdate: `Saved ${value}; applied when ${hold.kind} ${hold.id} finishes (it holds concurrency at 0 until then)`,
+        };
       repositories.setDashboardConcurrencyTarget(value);
       return repositories.dashboardStatus().concurrency;
     },
