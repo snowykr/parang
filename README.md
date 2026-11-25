@@ -314,7 +314,7 @@ Use HTTPS and authentication when exposing it. `PARANG_DASHBOARD_TRUST_TAILNET=t
 
 After configuring credentials, save the environment above in `~/.config/parang/parang.env` using `KEY=value` syntax. Use **literal values and absolute paths**: no `export`, command substitution, or `~`. Restrict the file to mode `0600`.
 
-The stager defaults to `~/coding/parang` as its source checkout. If you cloned elsewhere, set `PARANG_SOURCE_ROOT` in the environment file. Set `PARANG_BUN_SOURCE` too if Bun is not at `~/.bun/bin/bun`. Each service start copies that checkout's sources and `node_modules` into the role's runtime but never installs dependencies: after updating the checkout, run `bun install --frozen-lockfile --ignore-scripts` in it before restarting (see the runbook's upgrade section).
+The stager defaults to `~/coding/parang` as its source checkout. If you cloned elsewhere, set `PARANG_SOURCE_ROOT` in the environment file. Set `PARANG_BUN_SOURCE` too if Bun is not at `~/.bun/bin/bun`. Each service start copies that checkout's sources and `node_modules` into the role's runtime but never installs dependencies: after updating the checkout, run `bun install --frozen-lockfile --ignore-scripts` in it before restarting, or let `parang update` (below) do the whole upgrade.
 
 ```bash
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
@@ -341,6 +341,21 @@ journalctl --user -u parang.service -u parang-review-worker.service -f
 See the [operations runbook](docs/rollout-runbook.md) for database backups, role-specific deployment, and recovery procedures.
 
 </details>
+
+### Updating
+
+`parang update` upgrades the user-unit deployment above to the latest GitHub release; system units are refused. It reads `~/.config/parang/parang.env` itself (`--env-file` for another file), uses `gh` with your login, and keeps each release's source tree in `~/.local/share/parang/sources/<tag>`. Run it from an installed CLI or as `bun run src/cli/bin.ts update` in any Parang source tree.
+
+```bash
+parang update --check      # the running version and the latest release
+parang update --dry-run    # the whole preflight, including a migration of a copy of the database; changes nothing
+parang update              # schedule the update and return
+parang update --status     # follow it (or journalctl --user -u parang-update-<id>)
+parang update --cancel     # before the services stop: restores concurrency, changes nothing
+parang update --rollback   # back to the version and database of the newest backup
+```
+
+The runner runs in a transient user unit from the new source tree, so it survives logging out (linger must be on; `--foreground` keeps it in the terminal). It holds concurrency at 0, which the dashboard shows, and waits until no review runs (`--now` does not wait and reports what the stop did to each running review). Then it stops the worker and the control plane, backs up the database to `~/.local/share/parang/backups/<id>` (the newest three are kept), points `PARANG_SOURCE_ROOT` at the new tree, reinstalls the stager, starts the control plane (which migrates) and the worker, and restores concurrency last. A failure after the stop puts the previous tree, stager and database back and starts the old version. If the runner dies, the next `parang update --status` or `parang update` finishes or undoes its work. A rollback replaces everything recorded since the backup and cancels the queued reviews of heads published since then (`published_before_rollback`), so no review is posted twice. The first upgrade from 0.1.0, which has no `update`, runs it from a hand-cloned release tree, with the default drain rather than `--now` (the 0.1.0 units ignore SIGTERM, take 90 seconds each to stop, and a review running at the stop fails); see [Updating](docs/rollout-runbook.md#updating) in the runbook.
 
 ## Releases
 

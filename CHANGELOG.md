@@ -12,13 +12,16 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 ## [0.2.0] - 2026-11-25
 
 Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
-to schema 93: follow `docs/rollout-runbook.md`, section "Upgrading a schema-82
-deployment". Copy the database first; a rollback needs that copy.
+to schema 93. On the user units, clone `v0.2.0` into `~/.local/share/parang/sources/v0.2.0`
+and run `parang update --to v0.2.0` from there (`docs/rollout-runbook.md`, "Updating");
+it backs up the database and rolls back by itself. The manual steps remain in
+"Upgrading a schema-82 deployment by hand".
 
 ### Added
 
 - `parang --version` (and `parang version`) prints the version and source revision.
 - A local release process: `bun scripts/release.ts prepare <X.Y.Z>` and `publish`, with this changelog.
+- `parang update` upgrades a user-unit deployment to the latest release (or `--to vX.Y.Z`) by itself: preflight with a migration dry run, then a detached runner that holds concurrency at 0, drains, stops both units, backs up the database, switches `PARANG_SOURCE_ROOT` to a new source tree, reinstalls the stager, starts both units and restores concurrency, rolling back automatically on failure. `--status`, `--cancel`, `--now`, `--dry-run`, `--check` and `--rollback` (which never posts a review twice) (#106).
 - Retry for any failed or cancelled review: `parang review retry <id>`, and Retry on the card for manual reviews and for automatic ones while the request is open (#81).
 - Manual review of any repository the account can read, from the dashboard, the CLI and chat; Remove takes a repository off the list and a toggle switches automatic reviews (#84, #102).
 - Custom providers with `credential: store` work in the review sandbox (#99).

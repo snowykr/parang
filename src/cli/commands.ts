@@ -14,6 +14,10 @@ import { parangRevision, parangVersion, shortRevision } from "../version.js";
 import { runDaemon } from "./daemon/run.js";
 import type { RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
+import { defaultUpdateDeps, runUpdateCommand, type UpdateDeps, type UpdateResult } from "./update/command.js";
+import { migrateDatabaseCopy } from "./update/migrate-copy.js";
+import { renderUpdateResult } from "./update/render.js";
+import { UpdateError } from "./update/system.js";
 
 export interface CliIo {
   writeStdout(value: string): void;
@@ -32,6 +36,8 @@ export interface CliDependencies {
   readonly io?: CliIo;
   /** Where `daemon` and `review-worker` record why they stopped; the journal under systemd. */
   readonly logger?: StructuredLogger;
+  /** Replaces parts of what `update` uses to reach systemd, git, gh and bun (tests). */
+  readonly update?: Partial<UpdateDeps>;
 }
 
 interface ParsedArguments {
@@ -44,6 +50,8 @@ interface ValueDefinition {
   readonly name: string;
   readonly description: string;
   readonly parse: ValueParser;
+  /** An optional positional may be left out; it comes after the required ones. */
+  readonly optional?: true;
 }
 interface OptionDefinition extends ValueDefinition {
   readonly valueName: string;
@@ -57,6 +65,8 @@ interface CommandBase {
   readonly details: readonly string[];
   readonly positionals: readonly ValueDefinition[];
   readonly options: readonly OptionDefinition[];
+  /** Left out of the top-level help: an internal command another Parang version calls. */
+  readonly hidden?: true;
 }
 interface OperationalCommand extends CommandBase {
   readonly kind: "control";
@@ -66,7 +76,7 @@ interface OperationalCommand extends CommandBase {
 }
 interface LocalCommand extends CommandBase {
   readonly kind: "local";
-  readonly run: (parsed: ParsedArguments, dependencies: CliDependencies) => Promise<unknown>;
+  readonly run: (parsed: ParsedArguments, dependencies: CliDependencies, io: CliIo) => Promise<unknown>;
   readonly writesOutput: boolean;
   /** Text-mode rendering of the result; without it the result is printed as JSON. */
   readonly text?: (result: unknown) => string;
@@ -99,6 +109,15 @@ function integerValue(min: number, max: number): ValueParser {
 }
 const positiveIntegerValue = integerValue(1, Number.MAX_SAFE_INTEGER);
 const nonnegativeIntegerValue = integerValue(0, Number.MAX_SAFE_INTEGER);
+function durationValue(raw: string, label: string): number {
+  const match = /^([1-9]\d*)(s|m|h)$/.exec(raw);
+  if (match === null) throw new CliUsageError(`${label} must be a duration such as 90s, 30m or 2h`);
+  return Number(match[1]) * { s: 1_000, m: 60_000, h: 3_600_000 }[match[2] as "s" | "m" | "h"];
+}
+function tagValue(raw: string, label: string): string {
+  if (!/^v\d+\.\d+\.\d+$/.test(raw)) throw new CliUsageError(`${label} must be a release tag such as v0.2.0`);
+  return raw;
+}
 function urlValue(raw: string, label: string): string {
   if (raw.length > 2_048 || raw !== raw.trim())
     throw new CliUsageError(`${label} must be a bounded HTTPS GitHub pull-request URL`);
@@ -591,6 +610,92 @@ const localCommands: readonly LocalCommand[] = [
       };
     },
   },
+  {
+    kind: "local",
+    path: ["update"],
+    usage:
+      "update [--check | --dry-run | --status [id] | --cancel [id] | --rollback [--backup <id>]] [--now] [--to <tag>] [--yes] [--foreground]",
+    summary: "Update the user-unit deployment to the latest release, or roll it back.",
+    details: [
+      "Reads the deployment from the environment file (default ~/.config/parang/parang.env), not from this shell.",
+      "Default: preflight (units, linger, gh, release, source tree under --source-root-dir, Bun, disk, config validate and a migration dry run with the target code), then a runner in the transient unit parang-update-<id> sets concurrency to 0, waits until no review runs, stops the worker and the control plane, backs up the database, points PARANG_SOURCE_ROOT at the new tree, reinstalls the stager, starts both units and restores concurrency. A failure after the stop rolls back automatically.",
+      "--now stops without waiting and reports what the stop did to each running review. --to picks a newer release than the latest.",
+      "--status and --cancel act on the newest unfinished update (or <id>); both finish an update whose runner died. A cancel before the stop restores concurrency.",
+      "--rollback returns to the version and database of the newest backup (or --backup <id>). Queued or running reviews of heads published since the backup are cancelled as published_before_rollback, so no review is posted twice.",
+      "System-unit deployments are refused; upgrade them as docs/rollout-runbook.md describes.",
+    ],
+    positionals: [positional("id", "Update id for --status or --cancel", stringValue)].map((definition) => ({
+      ...definition,
+      optional: true as const,
+    })),
+    options: [
+      flag("check", "Show the running version and the latest release; change nothing"),
+      flag("dry-run", "Run the whole preflight, including the migration of a copy; change nothing"),
+      flag("now", "Do not wait for running reviews; stopping the worker requeues them"),
+      option("to", "Update to this release tag instead of the latest", tagValue, "tag"),
+      option("env-file", "Environment file of the units (default ~/.config/parang/parang.env)", pathValue, "path"),
+      option("wait-timeout", "Longest wait for running reviews (default 2h)", durationValue, "duration"),
+      flag("yes", "Do not ask for confirmation"),
+      flag("status", "Show the newest or the given update"),
+      flag("cancel", "Cancel the newest or the given update before its services stop"),
+      flag("rollback", "Return to the version and database of a backup"),
+      option("backup", "Backup id for --rollback (default: the newest)", stringValue, "id"),
+      flag("foreground", "Run the runner attached to this terminal instead of a transient unit"),
+      option(
+        "source-root-dir",
+        "Where release source trees are kept (default ~/.local/share/parang/sources)",
+        pathValue,
+        "path",
+      ),
+      option("run", "Internal: run the runner of a scheduled update", stringValue, "id"),
+    ],
+    writesOutput: true,
+    text: (result) => renderUpdateResult(result as UpdateResult),
+    run: async ({ positionals, options }, dependencies, io) => {
+      const modes = ["check", "dry-run", "status", "cancel", "rollback", "run"].filter(
+        (name) => options[name] !== undefined,
+      );
+      if (modes.length > 1) throw new CliUsageError(`update takes one of --${modes.join(", --")}`);
+      if (positionals[0] !== undefined && !options.status && !options.cancel)
+        throw new CliUsageError("An update id is accepted only with --status or --cancel");
+      if (options.backup !== undefined && !options.rollback) throw new CliUsageError("--backup needs --rollback");
+      const deps = { ...defaultUpdateDeps((line) => io.writeStderr(`${line}\n`)), ...dependencies.update };
+      return runUpdateCommand(
+        {
+          ...(options.check ? { check: true } : {}),
+          ...(options["dry-run"] ? { dryRun: true } : {}),
+          ...(options.now ? { now: true } : {}),
+          ...(options.yes ? { yes: true } : {}),
+          ...(options.status ? { status: true } : {}),
+          ...(options.cancel ? { cancel: true } : {}),
+          ...(options.rollback ? { rollback: true } : {}),
+          ...(options.foreground ? { foreground: true } : {}),
+          ...(options.to === undefined ? {} : { to: options.to as string }),
+          ...(options["env-file"] === undefined ? {} : { envFile: options["env-file"] as string }),
+          ...(options["wait-timeout"] === undefined ? {} : { waitTimeoutMs: options["wait-timeout"] as number }),
+          ...(options.backup === undefined ? {} : { backup: options.backup as string }),
+          ...(options["source-root-dir"] === undefined ? {} : { sourceRootDir: options["source-root-dir"] as string }),
+          ...(options.run === undefined ? {} : { run: options.run as string }),
+          ...(positionals[0] === undefined ? {} : { id: positionals[0] as string }),
+        },
+        deps,
+      );
+    },
+  },
+  {
+    kind: "local",
+    path: ["db", "migrate-copy"],
+    usage: "db migrate-copy <path>",
+    summary: "Internal: migrate a copy of a database with this code and check it.",
+    details: [
+      "parang update runs this from the target source tree on a VACUUM INTO copy of the live database. Never point it at a live database: it migrates what it opens.",
+    ],
+    positionals: [positional("path", "Database copy", pathValue)],
+    options: noOptions,
+    hidden: true,
+    writesOutput: true,
+    run: async ({ positionals }) => migrateDatabaseCopy(positionals[0] as string),
+  },
 ];
 const commandDefinitions: readonly CommandDefinition[] = [...controlCommands, ...localCommands];
 
@@ -626,7 +731,7 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
     if (command.kind === "local") {
       let result: unknown;
       try {
-        result = await command.run(parsed, dependencies);
+        result = await command.run(parsed, dependencies, io);
       } catch (error) {
         if (error instanceof CliUsageError) throw error;
         const message =
@@ -743,7 +848,9 @@ function localErrorMessage(error: unknown, path: readonly string[]): string {
       return "Publisher host does not match the configured GitHub host";
     return "Local configuration is invalid; check the configuration file and settings";
   }
-  if (error instanceof GjcPresetError) return error.message;
+  if (error instanceof GjcPresetError || error instanceof UpdateError) return error.message;
+  // `update` reports the real cause of any failure: files, units and commands (remote URLs without credentials).
+  if (path[0] === "update" && error instanceof Error) return error.message;
   if (error instanceof Error) {
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
     if (known !== undefined) return known;
@@ -854,13 +961,14 @@ function parseValues(
   rawPositionals: readonly string[],
   rawOptions: ReadonlyMap<string, string>,
 ): ParsedArguments {
-  if (rawPositionals.length !== command.positionals.length) {
+  const required = command.positionals.filter((definition) => definition.optional !== true).length;
+  if (rawPositionals.length < required || rawPositionals.length > command.positionals.length) {
     throw new CliUsageError(
-      `${command.usage}: expected ${command.positionals.length} positional argument(s), got ${rawPositionals.length}`,
+      `${command.usage}: expected ${required === command.positionals.length ? required : `${required} to ${command.positionals.length}`} positional argument(s), got ${rawPositionals.length}`,
     );
   }
-  const parsedPositionals = command.positionals.map((definition, index) =>
-    definition.parse(rawPositionals[index] as string, `<${definition.name}>`),
+  const parsedPositionals = rawPositionals.map((raw, index) =>
+    command.positionals[index]!.parse(raw, `<${command.positionals[index]!.name}>`),
   );
   const parsedOptions: Record<string, unknown> = {};
   for (const definition of command.options) {
@@ -909,6 +1017,7 @@ function renderHelp(target: readonly string[], allowTrailing: boolean): string {
 
 function renderTopLevelHelp(): string {
   return `Usage: parang <command> [arguments]\n\nCommands:\n${commandDefinitions
+    .filter((command) => command.hidden !== true)
     .map((command) => `  ${command.usage.padEnd(92)} ${command.summary}`)
     .join(
       "\n",
@@ -920,7 +1029,10 @@ function renderCommandHelp(command: CommandDefinition): string {
   lines.push(...command.details);
   if (command.positionals.length > 0) {
     lines.push("", "Arguments:");
-    for (const definition of command.positionals) lines.push(`  <${definition.name}>  ${definition.description}`);
+    for (const definition of command.positionals)
+      lines.push(
+        `  ${definition.optional ? `[${definition.name}]` : `<${definition.name}>`}  ${definition.description}`,
+      );
   }
   if (command.options.length > 0) {
     lines.push("", "Options:");

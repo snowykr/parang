@@ -407,7 +407,8 @@ restart an already-running process. Each start runs `parang-stage-runtime` first
 `tsconfig.json` and `biome.json` from the checkout at `PARANG_SOURCE_ROOT`
 (default `~/coding/parang`) and the Bun binary at `PARANG_BUN_SOURCE` (default
 `~/.bun/bin/bun`) into the role's runtime. It does not run `bun install`: install
-the dependencies in that checkout yourself after every update. The stager uses separate disk-backed
+the dependencies in that checkout yourself after every update, or let
+`parang update` (see "Updating") prepare a new checkout and switch to it. The stager uses separate disk-backed
 `~/.local/share/parang/runtime/control/current` and `worker/current` roots.
 Restarting one role replaces only its own files, never the sibling's runtime.
 Do not reuse the former shared tmpfs staging root: it cannot safely be replaced
@@ -905,6 +906,244 @@ intent deferred by the current run takes the deferral under its own budget. A Gi
 waits out its gate instead, and a publication deferred after its intent exists
 has its own budget of three (`publication_retry_exhausted`).
 
+## Updating
+
+`parang update` upgrades the user-unit deployment ("User-service installation")
+to a GitHub release by itself. It is refused on the system units, which are
+upgraded by hand (see the appendix). Run it as the service user, from an
+installed CLI (`parang update`) or from any Parang source tree
+(`<PARANG_BUN_SOURCE> run src/cli/bin.ts update`). It reads the deployment from
+`~/.config/parang/parang.env` (`--env-file` for another file), not from the
+shell, and uses `gh` with that user's login, since the repository is private.
+
+```sh
+parang update --check               # running version and revision, latest release
+parang update --dry-run             # the whole preflight; changes nothing
+parang update                       # schedule the update to the latest release
+parang update --to v0.3.0           # a specific release, newer than the running one
+parang update --now                 # do not wait for running reviews
+parang update --status [<id>]       # where it stands (finishes an update whose runner died)
+parang update --cancel [<id>]       # before the services stop: restores concurrency
+parang update --rollback [--backup <id>] [--now]
+```
+
+Without `--yes` it asks for confirmation. `--json` prints the result as JSON.
+
+### Preflight
+
+Nothing stops during the preflight, and any failure ends the command with its
+cause:
+
+- the environment file sets `PARANG_DATABASE_PATH` and `PARANG_GJC_AGENT_DIR`;
+  `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` default as in the stager;
+- `parang.service` and `parang-review-worker.service` are user units; an
+  inactive one is reported as such and started by the update (a system
+  unit of that name is refused with a pointer to the appendix);
+- linger is on (`loginctl enable-linger`), unless `--foreground`;
+- `gh auth status` succeeds, and the release is read with
+  `gh api repos/<owner>/<repo>/releases/latest` (or `.../releases/tags/<tag>` for
+  `--to`). The repository is the GitHub `origin` of `PARANG_SOURCE_ROOT`;
+  `PARANG_UPDATE_REPOSITORY=owner/name` overrides it;
+- the release is newer than the running `package.json` version (going back is
+  `--rollback`);
+- `~/.local/share/parang/sources/<tag>` (`--source-root-dir` for another
+  directory) is a checkout of the tag: cloned from that `origin` when missing
+  (`PARANG_UPDATE_REMOTE` overrides the URL), reused when its HEAD is the tag's
+  commit, refused when it is at another commit. Then
+  `<PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts` runs in it;
+- `PARANG_BUN_SOURCE --version` satisfies the release's `engines.bun`;
+- the backup directory has room for two copies of the database plus 256 MiB;
+- `config validate` runs with the release's code and `PARANG_GJC_AGENT_DIR`, so
+  the preset is checked against the worker's profiles;
+- the live database is copied with `VACUUM INTO` and the copy is migrated by the
+  release's code (`db migrate-copy`), which reports the schema before and after,
+  the time, `integrity_check` and `foreign_key_check`. A migration that adds
+  foreign key violations is refused; violations already in the copy are
+  reported, not refused.
+
+Until both units are stopped, the live database is opened only with raw SQLite,
+never with Parang's storage layer, which migrates on open.
+
+### The runner
+
+The update itself runs in the transient user unit `parang-update-<id>`
+(`systemd-run --user --collect`), from the release's source tree. It survives
+an SSH disconnect and never runs from the code it replaces. `--foreground` runs
+the same runner attached to the terminal. Follow it with `parang update --status`
+or `journalctl --user -u parang-update-<id>`. Its state is in
+`~/.local/state/parang/update/<id>.json`.
+
+1. **Hold:** it saves the concurrency target in the state file, then writes 0.
+   The dashboard shows "Update <id> … holds concurrency at 0" while it holds
+   (only from this version on: the 0.1.0 dashboard just shows concurrency 0).
+2. **Drain:** it waits until no `RUNNING` job holds a live lease (a row whose
+   lease has expired does not count), at most `--wait-timeout` (default `2h`).
+   On a timeout it restores concurrency and stops. `--now` skips the wait.
+3. **Stop:** it stops the worker, proves that the worker and all its sandbox
+   processes are gone by taking the database `flock` the worker holds for its
+   lifetime, then stops the control plane. The result says when the 90-second
+   stop timeout killed the worker or the control plane. With `--now`, it lists
+   each review that was running and what the stop did to it: requeued (this
+   version's worker), cancelled `claim_cancelled`, ended `FAILED` during the
+   stop (the 0.1.0 worker: the stop's SIGTERM kills the review's processes,
+   typically `runtime_failure`), its review POST fenced and left to publication
+   reconciliation, or killed at the 90-second stop timeout (it fails as
+   `runtime_recovery` when its lease expires). The cancelled, failed and killed
+   ones are listed again under "needs Retry". In a rollback the list describes
+   the database the rollback replaced, and a job the rollback cancelled is not
+   listed under "needs Retry".
+4. **Backup:** `VACUUM INTO ~/.local/share/parang/backups/<id>/parang.sqlite`,
+   checked with `integrity_check`, with copies of the stager and `parang.env`.
+   `meta.json` records the previous source root, version, commit, schema, stager
+   hash, the saved concurrency and the target. Three backups of completed
+   updates are kept: first the ones a plain `--rollback` steps back through
+   (the backup that made the running deployment and its parents), then the
+   newest others. The backup of an update that failed or rolled back is
+   removed, since what it holds is what runs again.
+5. **Switch:** only the `PARANG_SOURCE_ROOT=` line of `parang.env` changes (the
+   previous file is kept as `parang.env.bak`), the stager is reinstalled from the
+   release, and `systemctl --user daemon-reload` runs.
+6. **Start:** the control plane starts and migrates; it must reach the release's
+   schema and then stay active without a restart for 20 seconds. Then the
+   worker must hold the database lock and stay active for 20 seconds. Only then
+   is the concurrency target restored.
+
+A failure in steps 4 to 6 rolls back by itself: both units are stopped, the
+database backup, the previous `PARANG_SOURCE_ROOT` and the previous stager come
+back, and the old version starts with concurrency restored. Nothing can have
+been posted, because concurrency was 0. A failure before step 4 starts the
+units again and restores concurrency. The state ends `completed`,
+`rolled_back`, `cancelled`, `failed` or, if the rollback itself fails,
+`rollback_failed` with both errors (concurrency is restored in every case, and
+a `rollback_failed` backup is kept and becomes what a plain `--rollback`
+restores). The runner,
+and `update --foreground`, exit non-zero unless the outcome is `completed`.
+
+The unit files themselves are not reinstalled. A release that changes them says
+so in its changelog.
+
+### One at a time, cancel, and a runner that dies
+
+The runner and every error print a remote URL without the credentials in it
+(`https://user:token@…`).
+
+One lock, `~/.local/state/parang/update/update.lock`, serialises every update
+and rollback of the deployment. A command holds it from reading the unfinished
+updates through its preflight and confirmation until it has recorded its own;
+the runner holds it for its whole life (it waits up to 10 seconds for it at
+start). A second command or runner is refused at once with `Another update or rollback is running (<holder>)`. When the
+runner starts it also checks that `PARANG_SOURCE_ROOT`, that tree's commit and
+the database schema are still what the preflight saw; if not, it ends `failed`
+before changing anything, and you run `parang update` again. The backup records
+the schema of the copy it took.
+
+`--cancel` works until the services stop: the runner restores concurrency and
+ends `cancelled` with nothing changed. A cancel before the runner has started,
+or after it died during the drain, ends the update `cancelled` too. If
+`systemd-run` itself fails, the update ends `failed` with its error at once.
+With `--foreground`, a runner that exits before it finished is recovered by the
+command, which then fails with the runner's exit code. After the stop it is refused; the update ends
+on the new version or rolls back.
+
+If the runner dies (killed, host reboot), its lock is released, and the next
+`parang update --status`, `--cancel` or `parang update` takes it and finishes
+the work by the step the runner had reached (a cancel that was requested ends
+`cancelled`): before the stop it restores concurrency and makes sure both units run;
+after the switch it rolls back to the backup; once both units were healthy on
+the new version it only restores concurrency. That recovery runs in the command
+itself, attached to the terminal, and can take minutes (stopping the 0.1.0 units
+alone takes three); it says so when it starts. If it is interrupted, run
+`parang update --status` again: it resumes from the step the recovery reached.
+A plain `parang update` that did such a recovery stops after reporting it; run
+it again to update.
+
+### Rollback
+
+`parang update --rollback` returns to the version and the database of a backup
+of a completed update; the backup's source tree must still exist at the commit
+the backup recorded (a rollback is refused if it moved). By default it is the
+backup whose update made the running deployment, recorded in
+`backups/head.json`: each backup records the backup the deployment it was taken
+from came from, so a rollback that restores a backup moves the head to that
+one. A second `--rollback` therefore goes one update further back along the
+deployment's own history, never forward into updates a rollback discarded; when
+no recorded update made the running deployment (or its backup was pruned), it
+is refused. `--backup <id>` picks any backup, also one of a discarded timeline. Like an
+update it holds concurrency at 0, drains (or `--now`), stops both units and
+proves the worker is gone. Then it keeps the current database as
+`backups/<backup>/pre-rollback-<id>.sqlite`, restores the backup's database,
+`PARANG_SOURCE_ROOT` and stager, starts the old version and restores the
+concurrency target you had before the rollback.
+
+Everything recorded since the backup is replaced, including reviews published
+by the newer version. So that none is posted twice, the rollback first collects
+every pull request head with a review POST that was confirmed or fenced after
+the backup, together with every head an earlier rollback collected. Each
+rollback appends the heads it collects that are not in it yet to
+`backups/published-heads.jsonl` before it replaces the database that knew them;
+the file is never pruned, because GitHub has one history and a head published
+once must not run again from any restored database. The file is read before
+anything stops. A torn last line (a rollback that died while appending, before
+it replaced anything) is cut off and collected again; any other line that is
+not a JSON record makes `update` and `--rollback` refuse, naming the file and
+line. After
+restoring the database it cancels every `QUEUED` or `RUNNING`
+job of those heads, manual or automatic, with the code
+`published_before_rollback` (shown on the card as the reason), and lists each one
+in its result. A job of those heads that a worker stop cancelled as
+`claim_cancelled` is re-coded the same way, because the 0.1.0 worker replays
+such jobs at its start. Heads of jobs an earlier rollback cancelled count as
+published too, so a second rollback does not run them either. Its runner runs from the tree of the CLI you started it with;
+neither tree is changed by the rollback.
+
+### First upgrade from 0.1.0
+
+0.1.0 has no `update`. Clone the release next to the current source tree,
+install it, and run `update` from there; the runner then runs from that tree as
+usual. Use the URL of `git -C <PARANG_SOURCE_ROOT> remote get-url origin` when
+that is GitHub:
+
+```sh
+git clone --branch v0.2.0 https://github.com/<owner>/parang.git ~/.local/share/parang/sources/v0.2.0
+cd ~/.local/share/parang/sources/v0.2.0
+<PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts
+<PARANG_BUN_SOURCE> run src/cli/bin.ts update --dry-run --to v0.2.0
+<PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.0
+<PARANG_BUN_SOURCE> run src/cli/bin.ts update --status
+```
+
+The 0.1.0 units do not exit on SIGTERM: systemd stops each of them only at its
+90-second stop timeout, with SIGKILL (seen on every stop, in production too). So
+the stop takes about three minutes, and the result says both units were killed.
+Use the default drain, not `--now`: a review still running when the 0.1.0 worker
+is stopped ends `FAILED` (its processes are killed by the SIGTERM) and needs
+Retry. With the drain no review runs at the stop, and nothing is lost but those
+three minutes.
+
+The checks 1 and 3 to 5 under "Upgrading a schema-82 deployment" still come
+first; `update` does what steps 6 to 8 of the manual procedure did. It restores
+the saved concurrency at once. To run one review alone first (step 9 of the
+appendix), set concurrency to 0 on the dashboard before `update`: it then saves
+and restores 0, and you raise it after that review has published.
+
+### Settings
+
+These variables, in the shell that runs `parang update`, override its defaults
+(the rehearsal uses them):
+
+| Variable | Default |
+| --- | --- |
+| `PARANG_ENV_FILE` | `~/.config/parang/parang.env` (`--env-file` wins) |
+| `PARANG_UPDATE_SOURCES_DIR` | `~/.local/share/parang/sources` (`--source-root-dir` wins) |
+| `PARANG_UPDATE_BACKUP_DIR` | `~/.local/share/parang/backups` |
+| `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update` (the daemon reads the hold from here too) |
+| `PARANG_UPDATE_STAGER` | `~/.local/bin/parang-stage-runtime` |
+| `PARANG_UPDATE_CONTROL_UNIT`, `PARANG_UPDATE_WORKER_UNIT` | `parang.service`, `parang-review-worker.service` |
+| `PARANG_UPDATE_REPOSITORY`, `PARANG_UPDATE_REMOTE` | from the `origin` of `PARANG_SOURCE_ROOT` |
+| `PARANG_UPDATE_STABLE_SECONDS` | `20` |
+| `PARANG_UPDATE_START_TIMEOUT_SECONDS` | `600` |
+| `PARANG_UPDATE_POLL_SECONDS` | `2` |
+
 ## Upgrading a schema-82 deployment
 
 This moves a deployment of the previous release (0.1.0: schema 82, engine
@@ -954,9 +1193,11 @@ What the upgrade does to existing state:
   `review_config_changed` and can be retried. Later restarts keep the identities.
   No log line or audit row records this; step 8 checks it with a query.
 - **A review the previous worker was running when it stopped is not resumed.**
-  That worker records it `CANCELLED` `claim_cancelled` and, if its request was
-  still active, replayed it at its own next start; this release does not, and
-  discovery does not admit it again either. It stays cancelled, manual or
+  That worker does not exit on SIGTERM; the stop's SIGTERM kills the review's
+  processes, the review ends `FAILED` (for example `runtime_failure`), or
+  `CANCELLED` `claim_cancelled`, and systemd kills the worker at 90 seconds. The
+  previous worker replayed `claim_cancelled` reviews at its own next start; this
+  release does not, and discovery does not admit them again either. It stays cancelled, manual or
   automatic, and runs again only through Retry: the button on its card (an
   automatic review keeps a card while its review request is open) or
   `parang review retry <job-id>`; without a card or the CLI, request the pull
@@ -1039,8 +1280,8 @@ Before stopping anything, on the running deployment:
    and head (a new job id), unless admission refuses it (for example an automatic
    review whose CI is running or has not passed), in which case it is cancelled
    `review_config_changed`. A `RUNNING` row that is still running when the
-   worker stops in step 6 is cancelled `claim_cancelled` and needs Retry (or
-   **Queue review**), manual or automatic alike.
+   worker stops in step 6 ends `FAILED` (or `CANCELLED` `claim_cancelled`) and
+   needs Retry (or **Queue review**), manual or automatic alike.
 3. Check the provider credential. The review no longer reads the provider
    directory; the host auth broker serves stored credentials only. A key that
    exists only as a variable in `<PARANG_GJC_AGENT_DIR>/.env`, a literal `apiKey`,
@@ -1062,118 +1303,9 @@ Before stopping anything, on the running deployment:
 5. If `config.toml` has a `[notifications]` table, copy its targets into
    `parang.env` under the variable names above.
 
-Then:
-
-6. Let running reviews finish, then stop both roles. Set concurrency to **0** on
-   the dashboard and wait until no card is **In progress**: the previous release
-   lets claimed reviews finish at 0, so none is cancelled by the stop. Then stop
-   the review worker, then the control plane:
-
-   ```sh
-   systemctl --user stop parang-review-worker.service
-   systemctl --user stop parang.service
-   # System units:
-   sudo systemctl stop parang-review-worker
-   sudo systemctl stop parang
-   ```
-
-   Do not restart one role on the new code while the other still runs the old
-   code: a running process has no schema check, and jobs admitted across that
-   window can be stranded until a new head, a new request or a manual retry.
-7. Copy the database file together with its `-wal` and `-shm` files, the provider
-   directory, `config.toml` and `parang.env`. Then update the code.
-
-   User units: update the checkout at `PARANG_SOURCE_ROOT` to this release and
-   install its dependencies there with the Bun the services use. The stager copies
-   that checkout's `src` and `node_modules` at every start but never installs
-   anything, so a skipped install starts the new code on the old dependencies.
-   Reinstall the stager, which changed:
-
-   ```sh
-   cd <PARANG_SOURCE_ROOT>
-   git fetch --tags && git checkout v0.2.0    # the release tag (or git pull --ff-only on main)
-   <PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts
-   install -m 0755 systemd/user/parang-stage-runtime ~/.local/bin/parang-stage-runtime
-   <PARANG_BUN_SOURCE> run src/cli/bin.ts --version    # parang 0.2.0 (<revision>)
-   ```
-
-   System units: update the checkout at `/opt/parang`, run
-   `bun install --frozen-lockfile --ignore-scripts` there, and reinstall both unit
-   files; the old ones break this release's reviews (see above):
-
-   ```sh
-   sudo install -m 0644 systemd/parang.service /etc/systemd/system/parang.service
-   sudo install -m 0644 systemd/parang-review-worker.service /etc/systemd/system/parang-review-worker.service
-   sudo systemctl daemon-reload
-   ```
-
-   Validate the configuration with the new code, with `PARANG_GJC_AGENT_DIR` set
-   so the preset is checked against the same directory the worker uses. Without
-   that variable the check is skipped (the output then warns
-   `gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set`). Take the
-   values from `parang.env`; `parang config validate` does the same where the CLI
-   is installed:
-
-   ```sh
-   cd <PARANG_SOURCE_ROOT>
-   PARANG_GJC_AGENT_DIR=<PARANG_GJC_AGENT_DIR> <PARANG_BUN_SOURCE> run src/cli/bin.ts config validate <PARANG_CONFIG_PATH>
-   # System units:
-   cd /opt/parang
-   sudo -u parang env PARANG_GJC_AGENT_DIR=/var/lib/parang/gjc-agent /usr/bin/bun run src/cli/bin.ts config validate /etc/parang/config.toml
-   ```
-
-   It prints `"valid": true` and lists the ignored keys as warnings. An unknown
-   preset exits 1 with `GJC model profile is unavailable: <preset>; the profiles
-   in <dir> are …`, which is what the worker would refuse at start: fix
-   `gjc.preset` or the directory's `models.yml` before going on. Remove the
-   ignored keys from the file once the upgrade is accepted.
-8. Start the control plane and wait until it stays up:
-
-   ```sh
-   systemctl --user start parang.service
-   systemctl --user status parang.service
-   # System units:
-   sudo systemctl start parang
-   sudo systemctl status parang
-   ```
-
-   Starting both roles at once makes one of them fail its first start while the
-   other migrates; `Restart=on-failure` recovers it, but the order avoids it.
-   Check the requeue against the list from step 2:
-   `SELECT id, repository_id, pull_request_number, head_sha, request_authority, state, completion_code FROM review_jobs WHERE state IN ('QUEUED','RUNNING') OR completion_code IN ('superseded_evidence_epoch','review_config_changed');`
-   Each `QUEUED` row from step 2 should now be an old row ended
-   `superseded_evidence_epoch` next to a new `QUEUED` row for the same pull
-   request and head, or a row ended `review_config_changed`. (Rows from earlier
-   identity changes match too; compare by pull request and head.)
-   Make sure concurrency is still **0** on the dashboard (set it now if step 6
-   was skipped), then start the review worker:
-
-   ```sh
-   systemctl --user start parang-review-worker.service
-   # System units:
-   sudo systemctl start parang-review-worker
-   ```
-
-   Its journal must not show `review-worker failed`; at 0 it claims nothing.
-9. Run one review alone. Set concurrency to **1**; as soon as one review shows
-   **In progress**, set it back to **0**, and leave it at 0 until that review
-   publishes (its card moves to **Completed** with the GitHub review link). At 1
-   the worker claims the next queued review the moment the first one ends, so a
-   fault that fails reviews quickly (a sandbox or credential problem) would run
-   through the whole queue and leave every review failed, each needing Retry. If
-   nothing is queued, request a review with **Queue review**. If the review goes
-   back to **Queued** (a deferral after the deadline or a publication check; the
-   latter waits a minute), set 1 again until it runs. Once it has published, set concurrency back to the
-   value noted in step 2. With the control endpoint configured,
-   `parang runtime concurrency set <n>` does the same as the dashboard.
-   Abort and investigate if either unit restarts, the worker journal shows
-   `review-worker failed` (a refused start) or `production review worker failed`,
-   or that review ends `FAILED`. A failure of the review process keeps
-   only an exit code and a stderr size and digest in the job; the worker journal
-   also logs `GJC review session failed` with the same digest and up to the last
-   4,000 characters of its stderr (stdout when stderr is empty),
-   credential-redacted, in `outputTail`. Read that line, then check the
-   credential and sandbox prerequisites above.
+Then run `parang update` as "First upgrade from 0.1.0" under "Updating"
+describes. On the system units, or when `update` is not an option, follow
+"Appendix: upgrading a schema-82 deployment by hand" instead.
 
 ## Recovery and rollback
 
@@ -1488,3 +1620,120 @@ sudo systemctl start parang.service &&
 
 After rollback or roll-forward, verify that new claims and publications remain
 bound to those current heads and epochs; stop again on any mismatch.
+
+## Appendix: upgrading a schema-82 deployment by hand
+
+The fallback for "Upgrading a schema-82 deployment": the steps `parang update`
+performs on the user units, and the only way on the system units. Steps 1 to 5
+are in that section.
+
+6. Let running reviews finish, then stop both roles. Set concurrency to **0** on
+   the dashboard and wait until no card is **In progress**: the previous release
+   lets claimed reviews finish at 0, so none is cancelled by the stop. Then stop
+   the review worker, then the control plane:
+
+   ```sh
+   systemctl --user stop parang-review-worker.service
+   systemctl --user stop parang.service
+   # System units:
+   sudo systemctl stop parang-review-worker
+   sudo systemctl stop parang
+   ```
+
+   Do not restart one role on the new code while the other still runs the old
+   code: a running process has no schema check, and jobs admitted across that
+   window can be stranded until a new head, a new request or a manual retry.
+7. Copy the database file together with its `-wal` and `-shm` files, the provider
+   directory, `config.toml` and `parang.env`. Then update the code.
+
+   User units: update the checkout at `PARANG_SOURCE_ROOT` to this release and
+   install its dependencies there with the Bun the services use. The stager copies
+   that checkout's `src` and `node_modules` at every start but never installs
+   anything, so a skipped install starts the new code on the old dependencies.
+   Reinstall the stager, which changed:
+
+   ```sh
+   cd <PARANG_SOURCE_ROOT>
+   git fetch --tags && git checkout v0.2.0    # the release tag (or git pull --ff-only on main)
+   <PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts
+   install -m 0755 systemd/user/parang-stage-runtime ~/.local/bin/parang-stage-runtime
+   <PARANG_BUN_SOURCE> run src/cli/bin.ts --version    # parang 0.2.0 (<revision>)
+   ```
+
+   System units: update the checkout at `/opt/parang`, run
+   `bun install --frozen-lockfile --ignore-scripts` there, and reinstall both unit
+   files; the old ones break this release's reviews (see above):
+
+   ```sh
+   sudo install -m 0644 systemd/parang.service /etc/systemd/system/parang.service
+   sudo install -m 0644 systemd/parang-review-worker.service /etc/systemd/system/parang-review-worker.service
+   sudo systemctl daemon-reload
+   ```
+
+   Validate the configuration with the new code, with `PARANG_GJC_AGENT_DIR` set
+   so the preset is checked against the same directory the worker uses. Without
+   that variable the check is skipped (the output then warns
+   `gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set`). Take the
+   values from `parang.env`; `parang config validate` does the same where the CLI
+   is installed:
+
+   ```sh
+   cd <PARANG_SOURCE_ROOT>
+   PARANG_GJC_AGENT_DIR=<PARANG_GJC_AGENT_DIR> <PARANG_BUN_SOURCE> run src/cli/bin.ts config validate <PARANG_CONFIG_PATH>
+   # System units:
+   cd /opt/parang
+   sudo -u parang env PARANG_GJC_AGENT_DIR=/var/lib/parang/gjc-agent /usr/bin/bun run src/cli/bin.ts config validate /etc/parang/config.toml
+   ```
+
+   It prints `"valid": true` and lists the ignored keys as warnings. An unknown
+   preset exits 1 with `GJC model profile is unavailable: <preset>; the profiles
+   in <dir> are …`, which is what the worker would refuse at start: fix
+   `gjc.preset` or the directory's `models.yml` before going on. Remove the
+   ignored keys from the file once the upgrade is accepted.
+8. Start the control plane and wait until it stays up:
+
+   ```sh
+   systemctl --user start parang.service
+   systemctl --user status parang.service
+   # System units:
+   sudo systemctl start parang
+   sudo systemctl status parang
+   ```
+
+   Starting both roles at once makes one of them fail its first start while the
+   other migrates; `Restart=on-failure` recovers it, but the order avoids it.
+   Check the requeue against the list from step 2:
+   `SELECT id, repository_id, pull_request_number, head_sha, request_authority, state, completion_code FROM review_jobs WHERE state IN ('QUEUED','RUNNING') OR completion_code IN ('superseded_evidence_epoch','review_config_changed');`
+   Each `QUEUED` row from step 2 should now be an old row ended
+   `superseded_evidence_epoch` next to a new `QUEUED` row for the same pull
+   request and head, or a row ended `review_config_changed`. (Rows from earlier
+   identity changes match too; compare by pull request and head.)
+   Make sure concurrency is still **0** on the dashboard (set it now if step 6
+   was skipped), then start the review worker:
+
+   ```sh
+   systemctl --user start parang-review-worker.service
+   # System units:
+   sudo systemctl start parang-review-worker
+   ```
+
+   Its journal must not show `review-worker failed`; at 0 it claims nothing.
+9. Run one review alone. Set concurrency to **1**; as soon as one review shows
+   **In progress**, set it back to **0**, and leave it at 0 until that review
+   publishes (its card moves to **Completed** with the GitHub review link). At 1
+   the worker claims the next queued review the moment the first one ends, so a
+   fault that fails reviews quickly (a sandbox or credential problem) would run
+   through the whole queue and leave every review failed, each needing Retry. If
+   nothing is queued, request a review with **Queue review**. If the review goes
+   back to **Queued** (a deferral after the deadline or a publication check; the
+   latter waits a minute), set 1 again until it runs. Once it has published, set concurrency back to the
+   value noted in step 2. With the control endpoint configured,
+   `parang runtime concurrency set <n>` does the same as the dashboard.
+   Abort and investigate if either unit restarts, the worker journal shows
+   `review-worker failed` (a refused start) or `production review worker failed`,
+   or that review ends `FAILED`. A failure of the review process keeps
+   only an exit code and a stderr size and digest in the job; the worker journal
+   also logs `GJC review session failed` with the same digest and up to the last
+   4,000 characters of its stderr (stdout when stderr is empty),
+   credential-redacted, in `outputTail`. Read that line, then check the
+   credential and sandbox prerequisites above.

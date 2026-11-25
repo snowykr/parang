@@ -2,6 +2,7 @@
 // review runs, through the real control and worker runtimes, the dashboard handler and the CLI.
 // The GitHub gateway and the model session are the only fakes.
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { copyFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ import {
 } from "../src/cli/daemon/run.js";
 import { runCli } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { cancelJobsOfHeads, publishedHeadsSince, ROLLBACK_CANCEL_CODE } from "../src/cli/update/live-db.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
@@ -187,6 +189,8 @@ async function makeWorld(
     loginPin?: string;
     /** A notification target is configured: failed reviews enqueue `review.failed`. */
     notify?: boolean;
+    /** An existing database, such as one a rollback restored, instead of a new in-memory one. */
+    database?: ParangDatabase;
   } = {},
 ): Promise<World> {
   const configured = {
@@ -194,7 +198,7 @@ async function makeWorld(
     requirePassedCi: options.requirePassedCi ?? repository.requirePassedCi,
     ...(options.requiredCiChecks === undefined ? {} : { requiredCiChecks: options.requiredCiChecks }),
   };
-  const database = new ParangDatabase(":memory:");
+  const database = options.database ?? new ParangDatabase(":memory:");
   const repositories = new Repositories(database, { notifyReviewFailures: options.notify === true });
   const live: Live = {
     headSha: HEAD_A,
@@ -3520,3 +3524,71 @@ test(
   },
   T,
 );
+
+// Issue #106, invariant 9: `parang update --rollback` restores a database from before reviews the
+// new version published. The restored database queues those reviews again and knows nothing of the
+// posts; for a manual review GitHub does not stop a second one either.
+for (const kind of ["manual", "automatic"] as const)
+  test(
+    `a rollback after ${kind === "manual" ? "a manual" : "an automatic"} review was published never posts it again`,
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), "parang-rollback-"));
+      const { w, jobId } = kind === "manual" ? await manualSubmitted() : await assigned();
+      const restoredWorlds: World[] = [];
+      try {
+        // The update's backup, taken while the review was still queued.
+        const backup = join(directory, "backup.sqlite");
+        w.database.sqlite.exec(`VACUUM INTO '${backup}'`);
+        const backupAt = new Date().toISOString();
+        await Bun.sleep(5);
+        // The new version runs the review and publishes it.
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toHaveLength(1);
+        expect(w.actions()).toEqual(["CONFIRMED"]);
+        const heads = publishedHeadsSince(w.database.sqlite, backupAt);
+        expect(heads).toEqual([
+          {
+            repositoryId: "repo-1",
+            pullRequestNumber: 7,
+            headSha: HEAD_A,
+            publishedAt: expect.any(String),
+            state: "CONFIRMED",
+          },
+        ]);
+        const restore = async (cancel: boolean): Promise<World> => {
+          const path = join(directory, `restored-${cancel}.sqlite`);
+          copyFileSync(backup, path);
+          const database = new ParangDatabase(path);
+          if (cancel)
+            expect(cancelJobsOfHeads(database.sqlite, heads).map((job) => [job.id, job.requestAuthority])).toEqual([
+              [jobId, kind === "manual" ? "manual" : "assignment"],
+            ]);
+          const restored = await makeWorld({ database, requested: kind !== "manual" });
+          restoredWorlds.push(restored);
+          // GitHub is as the new version left it: the review is posted.
+          Object.assign(restored.live, structuredClone({ ...w.live, onPost: undefined, onReserved: undefined }));
+          return restored;
+        };
+        const rolledBack = await restore(true);
+        expect(rolledBack.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: ROLLBACK_CANCEL_CODE });
+        for (let pass = 0; pass < 2; pass += 1) {
+          await rolledBack.controlPass();
+          await rolledBack.poll();
+          await rolledBack.work();
+        }
+        expect(rolledBack.posts).toEqual([]);
+        expect(rolledBack.jobs().filter((job) => job.state === "QUEUED" || job.state === "RUNNING")).toEqual([]);
+        // Without the cancellation the restored manual review runs and posts a second review.
+        if (kind === "manual") {
+          const unprotected = await restore(false);
+          expect(await unprotected.work()).toEqual({ ran: true });
+          expect(unprotected.posts).toHaveLength(1);
+        }
+      } finally {
+        for (const restored of restoredWorlds) restored.close();
+        w.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+    T,
+  );
