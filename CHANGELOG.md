@@ -12,16 +12,20 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 ## [0.2.0] - 2026-11-25
 
 Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
-to schema 93. On the user units, clone `v0.2.0` from GitHub into `~/.local/share/parang/sources/v0.2.0`
-and run `bun run src/cli/bin.ts update --to v0.2.0` from there (`docs/rollout-runbook.md`, "Updating");
-it backs up the database and rolls back by itself. The manual steps remain in
-"Upgrading a schema-82 deployment by hand".
+to schema 93. The installed 0.1.0 `parang` has no `update`. On the user units,
+clone `v0.2.0` from GitHub into `~/.local/share/parang/sources/v0.2.0`, install its
+dependencies there (`<PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts`)
+and run `<PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.0` in that tree,
+where `<PARANG_BUN_SOURCE>` is the Bun the units use (default `~/.bun/bin/bun`).
+See `docs/rollout-runbook.md`, "Updating" > "First upgrade from 0.1.0". The update
+backs up the database and rolls back by itself. The system units, and the manual steps,
+are in "Appendix: upgrading a schema-82 deployment by hand".
 
 ### Added
 
-- `parang --version` (and `parang version`) prints the version and source revision.
-- A local release process: `bun scripts/release.ts prepare <X.Y.Z>` and `publish`, with this changelog.
-- `parang update` upgrades a user-unit deployment to the latest release (or `--to vX.Y.Z`) by itself: preflight with a migration dry run, then a detached runner that holds concurrency at 0, drains, stops both units, backs up the database, switches `PARANG_SOURCE_ROOT` to a new source tree, reinstalls the stager, starts both units and restores concurrency, rolling back automatically on failure. `--status`, `--cancel`, `--now`, `--dry-run`, `--check` and `--rollback` (which never posts a review twice). The release repository comes from the GitHub `origin` of the running tree or of the tree `update` runs from, or its `package.json`; a concurrency target set during the update's hold is saved and applied when it ends (#106).
+- `parang --version` (and `parang version`) prints the version and source revision (#107).
+- A local release process: `bun scripts/release.ts prepare <X.Y.Z>` and `publish`, with this changelog (#107).
+- `parang update` upgrades a user-unit deployment to the latest release (or `--to vX.Y.Z`) by itself: preflight with a migration dry run, then a detached runner that holds concurrency at 0, drains, stops both units, backs up the database, switches `PARANG_SOURCE_ROOT` to a new source tree, reinstalls the stager, starts both units and restores concurrency, rolling back automatically on failure. `--status`, `--cancel`, `--now`, `--dry-run`, `--check` and `--rollback` (which never posts a review twice). The release repository comes from the GitHub `origin` of the running tree or of the tree `update` runs from, or its `package.json`; a concurrency target set during the update's hold is saved and applied when it ends (#108).
 - Retry for any failed or cancelled review: `parang review retry <id>`, and Retry on the card for manual reviews and for automatic ones while the request is open (#81).
 - Manual review of any repository the account can read, from the dashboard, the CLI and chat; Remove takes a repository off the list and a toggle switches automatic reviews (#84, #102).
 - Custom providers with `credential: store` work in the review sandbox (#99).
@@ -35,7 +39,7 @@ it backs up the database and rolls back by itself. The manual steps remain in
 - Gajae Code 0.16.x to 0.22.0 for the control plane and the review worker (#68, #99).
 - Repositories, their settings and concurrency live only in the database (dashboard, or `parang repo` with the control endpoint). `[[repositories]]`, `maxConcurrentReviews` and `[notifications]` in `config.toml` are warned about and ignored; notification targets come from `parang.env` (#89).
 - The publication mode is chosen from the live exact-head state. An unrequested review is posted formally while the account's own undismissed CHANGES_REQUESTED still blocks the pull request, so an approve verdict clears the block (#76, #97).
-- Reviewer authority, evidence-epoch and request-epoch handling reworked (#61, #62, #67, #68, #72).
+- Reviewer authority, evidence-epoch and request-epoch handling reworked (#61, #62, #67, #68).
 - Deadline runs and failed publication checks stop after three attempts on the same evidence and show Retry; a publication check waits a minute between attempts (#93, #100, #102).
 - A worker shutdown requeues its running review; description edits and CI changes no longer stop a running review; Stop applies per head (#82, #83, #85).
 - A change to a repository's review identity queues live reviews again instead of cancelling them (#90).

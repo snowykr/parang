@@ -63,7 +63,7 @@ flowchart LR
 
 정책은 초기 critic을 정확히 다섯 명으로 정하고, 결론을 공유하기 전에 독립적인 초기 분석을 제출하도록 요구합니다. 담당 축은 최소 책임이지 조사 범위의 상한이 아닙니다. SDK 호스트는 ID A1–A5와 명시적인 `inheritContext: none`을 사용하는 단일 초기 배치, 서로 다른 다섯 critic의 성공한 yield 제출과 완료, 최종 메시지 및 인계 시 미완료 자식 작업이 없음을 기계적으로 확인합니다. 초기 분석 완료 전 추가 배치나 critic 조작·재개는 실행을 무효화하며, 초기 작업이 실패하면 새로운 호스트 시도가 필요합니다. 초기 성공 후 사실 확인은 기존 critic 문맥을 재사용할 수 있습니다. 이 검사는 배정·제출·완료의 증거이지 의미상 독립성, 충분한 조사나 누락 방지를 보장하지 않습니다. 조정은 다수결이나 중복 조사 대신 범위가 명확한 사실 확인과 중요한 충돌·고영향 후보 기각에 대한 독립 반증을 사용합니다. 영속 데이터가 바뀌는 경우 base가 남긴 상태를 head의 시작·복구 경로에 대입하고 중단 시점과 guard 실행 순서를 확인합니다. 구조화된 결과와 불변 소스 인용 검증은 계속 코드가 강제합니다.
 
-각 레인은 `critic` 모델 역할을 사용합니다. Parang은 실행하는 동안 일회성 리뷰 체크아웃의 `.gjc/agents/critic.md`에 읽기 전용 [PR 코드 리뷰 critic 계약](src/runtime/gjc-review-critic.txt)을 두어, 프로젝트 에이전트 탐색을 통해 GJC에 내장된 계획 검토용 critic 계약을 대신합니다. 이 파일은 실행이 끝나면 지우며, 공유 프로바이더 상태와 프리셋 매핑은 바꾸지 않습니다. 기존 critic 파일, `name: critic`을 선언한 Markdown 역할 파일, 심볼릭 링크인 에이전트 디렉터리나 Markdown 파일이 있으면 덮어쓰지 않고 실행을 실패시킵니다. 이 역할에서는 내용을 바꾸는 LSP 도구를 빼고, 셸은 읽기 전용 Git 명령으로만 제한합니다. 부모 프롬프트와 critic 계약은 모두 리뷰 정책 식별자에 반영됩니다.
+각 레인은 `critic` 모델 역할을 사용합니다. Parang은 실행하는 동안 일회성 리뷰 체크아웃의 `.gjc/agents/critic.md`에 읽기 전용 [PR 코드 리뷰 critic 계약](src/runtime/gjc-review-critic.txt)을 두어, 프로젝트 에이전트 탐색을 통해 GJC에 내장된 계획 검토용 critic 계약을 대신합니다. 이 파일은 실행이 끝나면 지우며, 공유 프로바이더 상태와 프리셋 매핑은 바꾸지 않습니다. 체크아웃이 가져온 커스터마이징이 있으면 아무것도 덮어쓰거나 실행하거나 지우지 않고 실행을 실패시킵니다. 대상은 `.gjc/` 안의 `agents` 외 항목, 실제 디렉터리가 아닌(예: 심볼릭 링크) `.gjc`나 `.gjc/agents`, `.agent/SYSTEM.md`, `.agents/SYSTEM.md`, `.gemini/system.md`, 이미 있는 `.gjc/agents/critic.md`, `.gjc/agents` 안의 심볼릭 링크 Markdown 파일, 그리고 그 안에서 `name: critic`을 선언한 Markdown 역할 파일입니다. 이 역할에서는 내용을 바꾸는 LSP 도구를 빼고, 셸은 읽기 전용 Git 명령으로만 제한합니다. 부모 프롬프트와 critic 계약은 모두 리뷰 정책 식별자에 반영됩니다.
 
 | 축 | 확인하는 것 |
 | :--- | :--- |
@@ -139,7 +139,7 @@ parang config validate "$HOME/.config/parang/config.toml"
 
 이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다. 고급 설정은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가합니다. 채팅의 `review <PR URL>`은 대시보드의 **Queue review**와 같은 수동 요청입니다(읽을 수 있는 PR이면 무엇이든, CI를 기다리지 않음). `status [job-id]`는 대기·실행 중인 리뷰 작업을 보여 주고, `cancel <job-id>`는 대시보드의 Stop처럼 그 작업을 멈춥니다(이미 GitHub에 리뷰를 게시하고 있는 작업은 멈출 수 없으며, 채팅이 그렇게 알려 줍니다).
 
-저장소와 저장소 설정, 동시 실행 수는 DB에 저장되며 대시보드나 `parang repo ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패하면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`.
+저장소와 저장소 설정, 동시 실행 수는 DB에 저장되며 대시보드나 `parang repo ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패로 끝나면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`. 예외는 POST 결과가 아직 확정되지 않은 리뷰(`publication_reconciliation`)입니다. 나중에 게시된 것으로 밝혀질 수 있기 때문이며, reconciliation이 POST가 없었다고 확인하면 그때의 `publication_absent` 실패를 알립니다. 취소된 리뷰는 알리지 않습니다.
 
 ### 3. 인증과 실행 환경
 
@@ -351,15 +351,15 @@ parang update --check      # 실행 중인 버전과 최신 release
 parang update --dry-run    # DB 사본 마이그레이션까지 포함한 전체 사전 점검. 아무것도 바꾸지 않음
 parang update              # 업데이트를 예약하고 바로 반환
 parang update --status     # 진행 확인 (또는 journalctl --user -u parang-update-<id>)
-parang update --cancel     # 서비스를 멈추기 전이라면 동시 실행 수를 되돌리고 아무것도 바꾸지 않음
+parang update --cancel     # 중지 단계가 시작되기 전이라면 동시 실행 수를 되돌리고 아무것도 바꾸지 않음
 parang update --rollback   # 실행 중인 배포를 만든 백업으로, 한 단계 되돌림
 ```
 
-러너는 새 소스 트리에서 transient user unit으로 실행되므로 로그아웃해도 계속됩니다(linger가 켜져 있어야 하며, `--foreground`면 터미널에 붙어 실행). 동시 실행 수를 0으로 묶고(대시보드에 표시됨. 그동안 바꾼 값은 저장해 두었다가 업데이트가 끝날 때 적용) 실행 중인 리뷰가 없을 때까지 기다립니다. `--now`는 기다리지 않고, 중지가 실행 중이던 각 리뷰에 무엇을 했는지 보고합니다. 그다음 워커와 control plane을 멈추고, DB를 `~/.local/share/parang/backups/<id>`에 백업하고(최근 3개 보관), `PARANG_SOURCE_ROOT`를 새 트리로 바꾸고, stager를 다시 설치하고, control plane(마이그레이션 수행)과 워커를 시작한 뒤 마지막으로 동시 실행 수를 되돌립니다. 중지 이후 단계가 실패하면 이전 트리, stager, DB를 되돌려 이전 버전을 시작합니다. 러너가 죽으면 다음 `parang update --status`나 `parang update`가 그 작업을 마치거나 되돌립니다. 롤백은 백업 이후 기록된 모든 것을 대체하고, 그 이후 게시된 head의 대기 중 리뷰를 취소하므로(`published_before_rollback`) 같은 리뷰가 두 번 게시되지 않습니다. 이렇게 취소된 리뷰에는 Retry를 제공하지 않고, 요청해도 거부합니다(`blocked_published_before_rollback`). 그 head를 다시 리뷰하려면 **Queue review**를 사용하세요. `update`가 없는 0.1.0에서의 첫 업그레이드는 GitHub에서 직접 clone한 release 트리에서 실행하며(`PARANG_UPDATE_REPOSITORY`는 필요 없음), `--now` 대신 기본 drain을 씁니다(0.1.0 유닛은 SIGTERM을 무시해 각각 90초 뒤에야 멈추고, 중지 시점에 실행 중인 리뷰는 실패합니다). 운영 문서의 [Updating](docs/rollout-runbook.md#updating)을 참고하세요.
+러너는 새 소스 트리에서 transient user unit으로 실행되므로 로그아웃해도 계속됩니다(linger가 켜져 있어야 하며, `--foreground`면 터미널에 붙어 실행). 동시 실행 수를 0으로 묶고(대시보드에 표시됨. 그동안 바꾼 값은 저장해 두었다가 업데이트가 끝날 때 적용) 실행 중인 리뷰가 없을 때까지 기다립니다. `--now`는 기다리지 않고, 중지가 실행 중이던 각 리뷰에 무엇을 했는지 보고합니다. 그다음 워커와 control plane을 멈추고, DB를 `~/.local/share/parang/backups/<id>`에 백업하고(3개 보관. 실행 중인 배포를 만든 백업과 그 이전 백업들, 즉 `--rollback`이 거슬러 올라가는 것을 먼저 남기고, 나머지는 최근 것으로 채움), `PARANG_SOURCE_ROOT`를 새 트리로 바꾸고, stager를 다시 설치하고, control plane(마이그레이션 수행)과 워커를 시작한 뒤 마지막으로 동시 실행 수를 되돌립니다. 중지 이후 단계가 실패하면 이전 버전을 다시 시작합니다. 백업이 실패했다면 아직 바뀐 것이 없고, 그 뒤의 실패라면 이전 트리, stager, DB를 먼저 되돌립니다. 러너가 죽으면 다음 `parang update --status`나 `parang update`가 그 작업을 마치거나 되돌립니다. 롤백은 백업 이후 기록된 모든 것을 대체하고, 그 이후 게시된 head의 대기 중이거나 실행 중인 리뷰와, 그중 워커 중지로 취소된 리뷰(`claim_cancelled`)를 `published_before_rollback`으로 취소하므로 같은 리뷰가 두 번 게시되지 않습니다. 이렇게 취소된 리뷰에는 Retry를 제공하지 않고, 요청해도 거부합니다(`blocked_published_before_rollback`). 그 head를 다시 리뷰하려면 **Queue review**를 사용하세요. `update`가 없는 0.1.0에서의 첫 업그레이드는 GitHub에서 직접 clone한 release 트리에서 실행하며(`PARANG_UPDATE_REPOSITORY`는 필요 없음), `--now` 대신 기본 drain을 씁니다(0.1.0 유닛은 SIGTERM을 무시해 각각 90초 뒤에야 멈추고, 중지 시점에 실행 중인 리뷰는 실패합니다). 운영 문서의 [Updating](docs/rollout-runbook.md#updating)을 참고하세요.
 
 ## 릴리스
 
-`package.json`의 `version`이 릴리스 버전입니다. `parang --version`은 이 버전을 소스 리비전과 함께 출력합니다(`parang 0.2.0 (725310b)`, `--json`이면 `{version, revision, commit}`). 릴리스는 `main`에 붙인 annotated tag `vX.Y.Z`와 그 GitHub release이며 빌드 산출물은 없습니다. `parang update`는 최신 GitHub release를 따라갑니다. 변경 사항은 [CHANGELOG.md](CHANGELOG.md)의 `## [Unreleased]` 아래에 적습니다. 두 단계 모두 로컬에서 실행합니다.
+`package.json`의 `version`이 릴리스 버전입니다. `parang --version`은 이 버전을 소스 리비전과 함께 출력합니다(`parang 0.2.0 (725310b)`, `--json`이면 `{version, revision, commit}`). 리비전은 체크아웃의 커밋이거나, staged runtime이면 stager가 기록한 커밋입니다. `install:local`로 설치한 사본은 `(unknown)`을 출력합니다. 릴리스는 `main`에 붙인 annotated tag `vX.Y.Z`와 그 GitHub release이며 빌드 산출물은 없습니다. `parang update`는 최신 GitHub release를 따라갑니다. 변경 사항은 [CHANGELOG.md](CHANGELOG.md)의 `## [Unreleased]` 아래에 적습니다. 두 단계 모두 로컬에서 실행합니다.
 
 ```bash
 # develop에서 딴 브랜치에서: 버전을 올리고 [Unreleased]를 [X.Y.Z] - <오늘>로 옮깁니다.

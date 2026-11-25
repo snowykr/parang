@@ -2,7 +2,14 @@
 
 ## Service setup
 
-Create the dedicated `parang` account and install the unit and environment file:
+Create the dedicated `parang` account (not covered here), then install the unit
+and environment file. The units run `/usr/bin/bun run src/cli/bin.ts` in
+`/opt/parang` with `PARANG_CONFIG_PATH=/etc/parang/config.toml`, so before the
+first start also put a checkout of the release at `/opt/parang`, run
+`/usr/bin/bun install --frozen-lockfile --ignore-scripts` in it, and write
+`/etc/parang/config.toml` (`root:parang`, mode `0640`): the minimal
+`[providers.github]` file of the README, or `config/parang.example.toml` without
+the chat tables you do not use (its `[ingress.*]` tables are live settings):
 
 ```sh
 sudo install -d -m 0750 -o parang -g parang /etc/parang
@@ -38,9 +45,12 @@ crash (`runtime_recovery`), or a review POST proven absent), one `review.failed`
 message, `Review failed: <PR URL> (job <id>, <code>)`, is enqueued, only if one of
 these targets is set in the environment of the process that failed it; the daemon
 delivers it to each configured target independently and logs each failed
-delivery with its cause. A fenced review POST that reconciliation is still
-settling (`publication_reconciliation`) is not notified, since it may yet turn
-out published. Omit `[gjc]` for the
+delivery with its cause. A review whose POST is unresolved is not notified, since
+it may yet turn out published: lease recovery fails it as
+`publication_reconciliation` and the worker that lost the POST response cancels
+it as `publication_ambiguous`, and neither sends a message. If reconciliation
+then proves the POST absent, that `publication_absent` failure is notified once.
+Cancelled reviews are not notified. Omit `[gjc]` for the
 service default preset (`review-luna`), which must then be a profile of the GJC
 directory as well. An explicit `gjc.preset`
 must name a valid profile in the service-owned GJC state directory. The review
@@ -391,6 +401,7 @@ For the user-service deployment, install the templates under `systemd/user` only
 after the old unified daemon's reviews have drained (or interruption is authorized):
 
 ```sh
+install -d -m 700 ~/.local/bin ~/.config/systemd/user
 install -m 0755 systemd/user/parang-stage-runtime ~/.local/bin/parang-stage-runtime
 install -m 0644 systemd/user/parang.service ~/.config/systemd/user/parang.service
 install -m 0644 systemd/user/parang-review-worker.service ~/.config/systemd/user/parang-review-worker.service
@@ -525,8 +536,12 @@ separate read-only correlation; no production storage deletion is implied.
 
 ## Credentials
 
-Set `PARANG_GITHUB_USER_TOKEN` and `PARANG_GITHUB_WEBHOOK_SECRET` in
-`/etc/parang/parang.env`. Provision the selected GJC profile's provider
+Set `PARANG_GITHUB_USER_TOKEN` in `/etc/parang/parang.env`. Repository webhooks
+also need `PARANG_GITHUB_WEBHOOK_URL` (the public HTTPS URL of `/webhook`, which
+GitHub posts to) and `PARANG_GITHUB_WEBHOOK_SECRET`: without both, turning a
+repository's webhook on records the error (under the dashboard's **Webhook**
+control and as `webhookLastError` in `parang repo show`) and creates no hook;
+polling goes on as before. Provision the selected GJC profile's provider
 credential in the service-owned registry at `/var/lib/parang/gjc-agent`, as the
 `parang` service user. The registry supports either an OAuth session or a
 provider API key; do not put either credential in the environment file or an
@@ -540,7 +555,11 @@ random password, keep the environment file mode `0640` and owned by
 `root:parang`, and never put these credentials in a repository or a reverse
 proxy configuration committed to source. Basic authentication protects the
 HTML page and every `/dashboard/api/*` request; it is not a substitute for
-TLS.
+TLS. `PARANG_DASHBOARD_TRUST_TAILNET=true` instead serves the dashboard without
+Basic authentication, whether or not those two are set: set it only with
+`PARANG_HTTP_HOST` on the host's Tailscale address, since the network is then
+the only access boundary. The same-origin checks still apply, and the mode never
+authorizes `/control/v1`.
 
 ## Ingress
 
@@ -660,7 +679,8 @@ monitoring network. Publish `/dashboard` only through that HTTPS proxy, with
 the proxy forwarding the original host and origin. The dashboard is an
 inline, dependency-free board; it polls bounded status data and provides
 priority, cancellation, and hot concurrency controls. Leave both dashboard
-variables unset when the operator UI is not required.
+variables unset, and `PARANG_DASHBOARD_TRUST_TAILNET` off, when the operator UI
+is not required.
 
 The Reviews tab's **Review executions** table reads durable `review_runs`, not
 the legacy controller-session store. It lists up to 200 worker attempts with
@@ -749,9 +769,12 @@ them; claim, worker, publication preflight and fence, retry and reconciliation d
 not. `repo update <id> --enabled false` and `repo remove` therefore stop only
 future automatic admission: queued and running reviews continue (use the review's
 Stop), manual reviews still work, and neither changes the review identity. A
-closed pull request still ends its queued and running reviews as
-`pull_request_closed` (or `request_not_active` when CI polling sees the
-closure first), as it does for a repository that is on. `repo
+closed pull request still ends its queued and running reviews:
+`request_not_active` when the CI refresh sees the closure (with **Require passed
+CI** on), `pull_request_closed` when the worker running the review sees it first.
+Completed-review discovery and webhooks, which also end them as
+`pull_request_closed` in a repository that is on, do not read a repository that
+is off or removed. `repo
 remove` keeps history and requests known webhook cleanup; webhook intent can
 remain pending until the normal reconciliation loop succeeds. `repo add` (or the
 dashboard add form) lists a removed repository again with the same id, settings,
@@ -780,8 +803,7 @@ POST `{"value":0}` to `/dashboard/api/concurrency` with the dashboard's normal
 authentication and same-origin requirements. Eligible queued PRs, manual
 requests, and Retry attempts remain queued; priority does not bypass the pause.
 Review executions already in progress retain their leases and finish normally;
-this is not a publication kill switch. Worker-driven recovery of expired
-`FINALIZING` reviews waits until the target is positive. A claim committed before
+this is not a publication kill switch. A claim committed before
 the zero-setting write belongs to that draining population. Set **1–32** to
 resume on the next worker poll (normally within one second, subject to rate
 limits and admission gates), without a restart. Discovery, CI observation,
@@ -815,7 +837,8 @@ intact; repeated clicks cannot admit duplicate attempts.
 neither live nor published: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
 cancelled one (`claim_cancelled`, `request_not_active`, `pull_request_draft`,
-`review_config_changed`, `controller_policy_changed`), and a queued one still waiting out a deferral.
+`pull_request_closed` once the pull request is open again, `review_config_changed`,
+`controller_policy_changed`), and a queued one still waiting out a deferral.
 `parang review retry <job-id>` works for any of them, manual or automatic. The
 dashboard's Retry button is on the review's card, and a failed or cancelled
 review keeps a card when it is manual, or when it is automatic and its GitHub
@@ -891,9 +914,13 @@ unresolved (`publication_unresolved`), as for a retry. A pull request that
 changed while it was being read is `stale`. Each refusal is dashboard 409 with
 `{status, code, error}` and CLI exit 4 (`CONFLICT`) with the same message. Whether
 the repository is listed or has automatic reviews on does not matter to a retry.
-When GitHub cannot be read the dashboard answers 502 `retry_validation_failed`
-and the CLI fails; nothing is queued and a stop stays in place. An unknown job
-is 404 / `NOT_FOUND`. A retried run that fails again stays failed with the Retry
+When GitHub cannot be read the dashboard answers as above: 502
+`{error, diagnosticId}`, 429 on a rate limit, 400 when the pull request is
+missing or not accessible, 503 when local storage is busy; the CLI exits 1
+(`FAILED`) with a `diagnosticId`. Nothing is queued and a stop stays in place. A
+refusal is 409 `{error, code}` (CLI exit 4, `CONFLICT`), a malformed request 400,
+and a failure to record an unresolved-POST confirmation 500 with its cause. An
+unknown job is 404 / `NOT_FOUND`. A retried run that fails again stays failed with the Retry
 button; nothing runs it again until the operator retries it or the reviewer is
 requested anew. Apart from this explicit operator action, failed model
 executions are not retried automatically, with bounded exceptions: a review
@@ -903,9 +930,12 @@ token's account, `publication_prepost_transient`), or whose read of the pull
 request at admission or after the analysis fails with a transient GitHub error
 such as a 502 or a timeout (`github_unavailable`), is deferred and run again
 until its evidence has had three such runs, and then fails visibly with that
-code and the Retry button. A deadline deferral is retried after a short
-backoff; a failed publication check or GitHub read waits 60 seconds, so its
-three runs span a few minutes. A finished analysis is not kept across such a
+code and the Retry button. A run stopped by its deadline waits 60 seconds
+before it runs again, except when the deadline fires in the publication step and
+that step returns without posting: then it is queued again after about a second
+(or at the retry time of the publication intent the run deferred). A
+failed publication check or GitHub read waits 60 seconds, so its three runs span
+a few minutes. A finished analysis is not kept across such a
 deferral: the next run analyses again. A failed analysis is reported with its
 own error, never with a GitHub read error after it. A failure before the intent counts against this bound even when an
 earlier run of the same evidence deferred its publication intent; only an
@@ -932,7 +962,7 @@ parang update                       # schedule the update to the latest release
 parang update --to v0.3.0           # a specific release, newer than the running one
 parang update --now                 # do not wait for running reviews
 parang update --status [<id>]       # where it stands (finishes an update whose runner died)
-parang update --cancel [<id>]       # before the services stop: restores concurrency
+parang update --cancel [<id>]       # before the stop begins: restores concurrency
 parang update --rollback [--backup <id>] [--now]
 ```
 
@@ -1028,16 +1058,18 @@ or `journalctl --user -u parang-update-<id>`. Its state is in
    worker must hold the database lock and stay active for 20 seconds. Only then
    is the concurrency target restored.
 
-A failure in steps 4 to 6 rolls back by itself: both units are stopped, the
+A failure in step 5 or 6 rolls back by itself: both units are stopped, the
 database backup, the previous `PARANG_SOURCE_ROOT` and the previous stager come
 back, and the old version starts with concurrency restored. Nothing can have
-been posted, because concurrency was 0. A failure before step 4 starts the
-units again and restores concurrency. The state ends `completed`,
+been posted, because concurrency was 0. A failure before that, including a
+backup that fails in step 4, changed nothing yet: the partial backup is removed,
+the units start again on the old version and concurrency is restored (the
+update ends `failed`). The state ends `completed`,
 `rolled_back`, `cancelled`, `failed` or, if the rollback itself fails,
 `rollback_failed` with both errors (concurrency is restored in every case, and
 a `rollback_failed` backup is kept and becomes what a plain `--rollback`
 restores). The runner,
-and `update --foreground`, exit non-zero unless the outcome is `completed`; a
+and `update --foreground`, exit 1 unless the outcome is `completed`; a
 scheduled `parang update` whose runner ends at its start checks (a changed
 deployment, a cancel) fails with that error too. `--status` shows the last
 step, also within a phase (for example, the worker stopped or was killed and
@@ -1061,19 +1093,23 @@ the database schema are still what the preflight saw; if not, it ends `failed`
 before changing anything, and you run `parang update` again. The backup records
 the schema of the copy it took.
 
-`--cancel` works until the services stop: the runner restores concurrency and
-ends `cancelled` with nothing changed. A cancel before the runner has started,
+`--cancel` works while the update is scheduled, holding or draining: the runner
+restores concurrency and ends `cancelled` with nothing changed. From the start
+of the stop phase it is refused; the update then ends on the new version, rolls
+back, or, when the stop or the backup fails, ends `failed` on the old version.
+A cancel before the runner has started,
 or after it died during the drain, ends the update `cancelled` too. If
 `systemd-run` itself fails, the update ends `failed` with its error at once.
 With `--foreground`, a runner that exits before it finished is recovered by the
-command, which then fails with the runner's exit code. After the stop it is refused; the update ends
-on the new version or rolls back.
+command, which names the runner's exit code in its error and exits 1 unless the
+recovery completes the update.
 
 If the runner dies (killed, host reboot), its lock is released, and the next
 `parang update --status`, `--cancel` or `parang update` takes it and finishes
 the work by the step the runner had reached (a cancel that was requested ends
-`cancelled`): before the stop it restores concurrency and makes sure both units run;
-after the switch it rolls back to the backup; once both units were healthy on
+`cancelled`): up to the backup (the stop included) it restores concurrency and
+makes sure both units run on the old version; from the switch on it rolls back
+to the backup; once both units were healthy on
 the new version it only restores concurrency. That recovery runs in the command
 itself, attached to the terminal, and can take minutes (stopping the 0.1.0 units
 alone takes three); it says so when it starts. If it is interrupted, run
@@ -1169,7 +1205,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 | `PARANG_ENV_FILE` | `~/.config/parang/parang.env` (`--env-file` wins) |
 | `PARANG_UPDATE_SOURCES_DIR` | `~/.local/share/parang/sources` (`--source-root-dir` wins) |
 | `PARANG_UPDATE_BACKUP_DIR` | `~/.local/share/parang/backups` |
-| `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update` (the daemon reads the hold from here too) |
+| `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update`. The control plane reads the hold from here too, with the value in its own environment, so an override must also be in `parang.env` |
 | `PARANG_UPDATE_STAGER` | `~/.local/bin/parang-stage-runtime` |
 | `PARANG_UPDATE_CONTROL_UNIT`, `PARANG_UPDATE_WORKER_UNIT` | `parang.service`, `parang-review-worker.service` |
 | `PARANG_UPDATE_REPOSITORY`, `PARANG_UPDATE_REMOTE` | the first GitHub URL of the `origin` of `PARANG_SOURCE_ROOT`, the `origin` of the tree `update` runs from, and its `package.json` `repository` |
@@ -1207,8 +1243,9 @@ configured: `PARANG_CONTROL_TOKEN` in the daemon's environment, HTTPS on the
 control plane (`PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE`, or an HTTPS
 reverse proxy), and `PARANG_CONTROL_URL` (with `PARANG_CONTROL_CA_FILE` for a
 private CA) and the same token for the CLI, which refuses plain HTTP even on
-loopback. Without them, only `config validate` and the offline recovery commands
-(`repo bind-host`, `repo recovery-list`, `repo attest-publication`) run.
+loopback. Without them, only the local commands run: `version` (`--version`),
+`update`, `config validate`, `daemon`, `review-worker` and the offline recovery
+commands (`repo bind-host`, `repo recovery-list`, `repo attest-publication`).
 
 What the upgrade does to existing state:
 
@@ -1350,9 +1387,13 @@ process exit alone does not prove a formal review was absent. GitHub completion
 observation remains authoritative, and runtime failures are not automatically
 retried. Do not delete stop records, claims or publication evidence to force a run.
 
-For a code rollback or shared database/schema change, first stop the worker,
-then stop the control plane, retain the database and GJC state, and deploy a
-compatible build of both roles. Start the control plane first, then the worker.
+On the user units, go back to the previous version with `parang update
+--rollback` ("Updating" > "Rollback"): it restores the database backup and the
+source tree of the update that made the running deployment, and an update that
+fails after the stop rolls back by itself. On the system units, for a code
+rollback or shared database/schema change, first stop the worker, then stop the
+control plane, retain the database and GJC state, and deploy a compatible build
+of both roles. Start the control plane first, then the worker.
 Parang's code-owned publisher is the sole external review writer; neither role merges pull requests.
 
 For otherwise eligible work, assignment changes, title/body edits and CI
@@ -1364,8 +1405,12 @@ review stays queued until the head's CI passes again. An edit to a queued review
 is admitted into that queued review. A manual request while a review of the same
 head and base is queued or running is answered by that review. A new head, a closed pull request
 (or, for an automatic review, a draft) or a base change still stops the running
-review. A review stopped because its pull request was closed
-(`pull_request_closed`) or became a draft (`pull_request_draft`) is not lost:
+review. A closure ends it as `pull_request_closed` when the worker, completed-review
+discovery or the `closed` webhook sees it, or as `request_not_active` when the CI
+refresh sees it first (with **Require passed CI** on); a draft ends an automatic
+review as `pull_request_draft` (seen by the worker or the `converted_to_draft`
+webhook). A review stopped because its pull request was closed or became a draft
+is not lost:
 when the pull request is open and ready again on the same head and its review
 request is still open, the next observation (polling or webhook, with Require
 passed CI on or off) queues it again; a policy change stops it and queues it again under the new policy, or
@@ -1403,8 +1448,11 @@ cited line range, rather than imposing a 1 MiB limit on the entire source file.
 The selected range remains bounded to 101 lines and 1 MiB; missing ranges, invalid
 quotes, range overflow, and reader failures fail closed before publication.
 Checkout-owned SDK customization is rejected before starting the coordinator or
-critics, including `.gjc` hooks/settings and `.agent/SYSTEM.md`, `.agents/SYSTEM.md`
-and `.gemini/system.md`. These files are preserved, not executed or deleted.
+critics: any `.gjc/` entry other than `agents`, a `.gjc` or `.gjc/agents` that is
+not a real directory (a symlink, say), `.agent/SYSTEM.md`, `.agents/SYSTEM.md`,
+`.gemini/system.md`, a `.gjc/agents/critic.md`, a symlinked `.md` file in
+`.gjc/agents` and any `.md` role there that declares `name: critic`. These files
+are preserved, not executed or deleted.
 The historical durable target token `pr_comment` now denotes native review event
 `COMMENT`, never an issue-comment endpoint. Its textual verdict remains independent
 of GitHub approval state. A post-fence failure is publication-only reconciliation;
@@ -1601,7 +1649,9 @@ sudo systemctl stop parang-review-worker.service &&
   sudo systemctl stop parang.service
 ```
 
-**Do not blindly deploy the pre-upgrade runtime against this retained database.**
+**Do not blindly deploy the pre-upgrade runtime against this retained database**
+(on the user units, `parang update --rollback` restores the database together
+with the runtime; see "Updating" > "Rollback").
 PR #44 upgrades schema 83 to 85. A v83 runtime, or the intermediate v84 runtime,
 rejects the retained v85 database before startup. There is no supported schema
 downgrade; never delete migration rows or execution receipts to force acceptance.
@@ -1636,11 +1686,14 @@ sudo -u parang /usr/bin/bun -e 'import { Database } from "bun:sqlite"; const db 
 
 If no qualified schema-compatible artifact is available, or that baseline is
 itself failing, leave both roles stopped and roll forward with a tested
-schema-85-compatible correction. Do not substitute an older binary or restore
-a pre-upgrade snapshot as an automatic fallback: that can discard newer request,
-publication and custody/drain evidence. Database restoration requires a separate,
-explicitly authorized offline recovery plan with all execution quiesced; this
-runbook does not authorize it.
+schema-85-compatible correction. In this historical example, and on the system
+units, do not substitute an older binary or restore a pre-upgrade snapshot as an
+automatic fallback: that can discard newer request, publication and
+custody/drain evidence, and database restoration there requires a separate,
+explicitly authorized offline recovery plan with all execution quiesced. A
+user-unit deployment updated by `parang update` rolls back with `parang update
+--rollback` instead ("Updating" > "Rollback"), which restores the backup of that
+update and cancels the queued and running reviews of every head published since.
 
 Before permitting another review execution, compare GitHub heads and direct
 assignments with durable request, job, publication-intent and execution-receipt
@@ -1762,8 +1815,8 @@ are in that section.
    fault that fails reviews quickly (a sandbox or credential problem) would run
    through the whole queue and leave every review failed, each needing Retry. If
    nothing is queued, request a review with **Queue review**. If the review goes
-   back to **Queued** (a deferral after the deadline or a publication check; the
-   latter waits a minute), set 1 again until it runs. Once it has published, set concurrency back to the
+   back to **Queued** (a deferral after the deadline, a publication check or a
+   GitHub read, which waits up to a minute), set 1 again until it runs. Once it has published, set concurrency back to the
    value noted in step 2. With the control endpoint configured,
    `parang runtime concurrency set <n>` does the same as the dashboard.
    Abort and investigate if either unit restarts, the worker journal shows
