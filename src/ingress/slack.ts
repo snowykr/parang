@@ -89,11 +89,16 @@ function verifySlackSignature(rawBody: string, headers: Headers, config: SlackIn
 
 function parseText(text: string | undefined): ChatCommand | undefined {
   const parts = text?.trim().split(/\s+/) ?? [];
-  if (parts[0] === "review" && parts.length === 2) return { kind: "review" as const, pullRequestUrl: parts[1]! };
+  if (parts[0] === "review" && parts.length === 2)
+    return { kind: "review" as const, pullRequestUrl: unwrapLink(parts[1]!) };
   if (parts[0] === "status" && parts.length <= 2)
     return parts[1] === undefined ? { kind: "status" } : { kind: "status", id: parts[1] };
   if (parts[0] === "cancel" && parts.length === 2) return { kind: "cancel" as const, id: parts[1]! };
   return undefined;
+}
+/** Slack sends a pasted URL as `<https://…>`, or `<https://…|label>` when it shows a label. */
+function unwrapLink(text: string): string {
+  return /^<([^|>]+)(\|[^>]*)?>$/.exec(text)?.[1] ?? text;
 }
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import {
   type ClaimedOutboxMessage,
+  DiscordInteractionReplyTransport,
   DiscordTransport,
   notificationTargetsConfigured,
   OutboxDispatcher,
@@ -174,6 +175,66 @@ test("Slack Events API reply uses authenticated channel/thread delivery and requ
   expect(request?.headers.get("authorization")).toBe("Bearer xoxb-token");
   expect(await request?.json()).toMatchObject({ channel: "C1", thread_ts: "7.1" });
   expect(store.sent).toEqual(["chat"]);
+});
+
+test("a chat reply carries the command's result, prefixed Error: when it failed, and never the reply target", async () => {
+  const interactionToken = "aW50ZXJhY3Rpb24tdG9rZW4tc2VjcmV0";
+  const claim = (id: string, payload: unknown): ClaimedOutboxMessage => ({
+    id,
+    topic: "chat.command.result",
+    payloadJson: JSON.stringify(payload),
+    attempts: 1,
+    claimToken: "claim",
+  });
+  const requests: Request[] = [];
+  const fetchImpl = (async (input, init) => {
+    requests.push(new Request(input, init));
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+  const store = new FakeOutboxStore([
+    claim("discord", {
+      provider: "discord",
+      eventId: "D1",
+      channelId: "C1",
+      replyTarget: { provider: "discord", applicationId: "app-1", interactionToken },
+      outcome: "success",
+      result: "Accepted review job job-1",
+    }),
+    claim("slack-thread", {
+      provider: "slack",
+      eventId: "E1",
+      channelId: "C1",
+      replyTarget: { provider: "slack", channelId: "C1", threadTs: "7.1" },
+      outcome: "error",
+      result: "pull request URL must be an HTTPS GitHub pull-request URL",
+    }),
+    claim("slack-response", {
+      provider: "slack",
+      eventId: "E2",
+      channelId: "C1",
+      replyTarget: { provider: "slack", channelId: "C1", responseUrl: "https://hooks.slack.com/actions/T1/1/abc" },
+      outcome: "success",
+      result: "No review is running",
+    }),
+  ]);
+  const dispatcher = new OutboxDispatcher(store, [
+    new DiscordInteractionReplyTransport(fetchImpl),
+    new SlackReplyTransport("xoxb-token", fetchImpl),
+  ]);
+  for (let index = 0; index < 3; index += 1) expect((await dispatcher.dispatchOne()).state).toBe("sent");
+  const bodies = await Promise.all(requests.map((request) => request.text()));
+  expect(requests[0]!.url).toBe(`https://discord.com/api/v10/webhooks/app-1/${interactionToken}`);
+  expect(JSON.parse(bodies[0]!)).toEqual({ content: "Accepted review job job-1" });
+  expect(JSON.parse(bodies[1]!)).toEqual({
+    channel: "C1",
+    text: "Error: pull request URL must be an HTTPS GitHub pull-request URL",
+    thread_ts: "7.1",
+  });
+  expect(JSON.parse(bodies[2]!)).toEqual({ response_type: "ephemeral", text: "No review is running" });
+  for (const body of bodies) {
+    expect(body).not.toContain(interactionToken);
+    expect(body).not.toContain("replyTarget");
+  }
 });
 
 test("outbox without an accepting transport is retried rather than marked sent", async () => {
