@@ -96,16 +96,55 @@ function parseShow(text: string): Map<string, string> {
   return values;
 }
 
-export function systemdServices(exec: Exec): ServiceManager {
-  const systemctl = (args: readonly string[], what: string) => runChecked(exec, ["systemctl", "--user", ...args], what);
+/** The user manager or its bus is briefly gone, as while it re-executes after a systemd package update. */
+const BUS_UNAVAILABLE =
+  /Failed to connect to (the )?bus|Failed to get D-Bus connection|Transport endpoint is not connected|Connection reset by peer|printed no unit state/i;
+const BUS_RETRY_MS = 10_000;
+
+/** Retries `call` for up to ten seconds while it fails because the user manager is unreachable; any other failure is final. */
+async function whileBusUnavailable<T>(
+  pause: (milliseconds: number) => Promise<void>,
+  call: () => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + BUS_RETRY_MS;
+  for (;;) {
+    try {
+      return await call();
+    } catch (error) {
+      if (!(error instanceof UpdateError) || !BUS_UNAVAILABLE.test(error.message) || Date.now() >= deadline)
+        throw error;
+      await pause(500);
+    }
+  }
+}
+
+export function systemdServices(
+  exec: Exec,
+  pause: (milliseconds: number) => Promise<void> = (milliseconds) => sleep(milliseconds),
+): ServiceManager {
+  const checked = (argv: readonly string[], what: string) =>
+    whileBusUnavailable(pause, () => runChecked(exec, argv, what));
+  const systemctl = (args: readonly string[], what: string) => checked(["systemctl", "--user", ...args], what);
   return {
     async status(unit) {
-      const values = parseShow(
-        await systemctl(
-          ["show", unit, "-p", "LoadState", "-p", "ActiveState", "-p", "NRestarts", "-p", "Result", "-p", "MainPID"],
-          `systemctl --user show ${unit}`,
-        ),
-      );
+      const what = `systemctl --user show ${unit}`;
+      const values = await whileBusUnavailable(pause, async () => {
+        const shown = parseShow(
+          await runChecked(
+            exec,
+            [
+              "systemctl",
+              "--user",
+              "show",
+              unit,
+              ...["LoadState", "ActiveState", "NRestarts", "Result", "MainPID"].flatMap((name) => ["-p", name]),
+            ],
+            what,
+          ),
+        );
+        if (!shown.has("LoadState")) throw new UpdateError(`${what} printed no unit state`);
+        return shown;
+      });
       return {
         loadState: values.get("LoadState") ?? "",
         activeState: values.get("ActiveState") ?? "",
@@ -129,16 +168,14 @@ export function systemdServices(exec: Exec): ServiceManager {
     },
     async lingerEnabled() {
       const user = userInfo().username;
-      const output = await runChecked(
-        exec,
+      const output = await checked(
         ["loginctl", "show-user", user, "-p", "Linger", "--value"],
         `loginctl show-user ${user}`,
       );
       return output.trim() === "yes";
     },
     async runDetached(unit, argv, options) {
-      await runChecked(
-        exec,
+      await checked(
         [
           "systemd-run",
           "--user",

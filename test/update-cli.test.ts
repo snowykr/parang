@@ -21,7 +21,7 @@ import { runnerPath, runUpdateCommand, type UpdateDeps } from "../src/cli/update
 import { parseEnvFile, setSourceRoot } from "../src/cli/update/env-file.js";
 import { concurrencyTarget, schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
 import { withoutCredentials } from "../src/cli/update/source-tree.js";
-import { realExec } from "../src/cli/update/system.js";
+import { realExec, systemdServices } from "../src/cli/update/system.js";
 import { SCHEMA_VERSION } from "../src/storage/schema.js";
 import {
   CONTROL,
@@ -351,4 +351,48 @@ test("the runner's PATH drops what `bun run` added to it", () => {
     ),
   ).toBe("/home/u/.bun/bin:/usr/local/bin:/usr/bin:/bin");
   expect(runnerPath(undefined)).toBe("/usr/local/bin:/usr/bin:/bin");
+});
+
+test("systemctl and systemd-run calls wait out a user manager that is briefly unreachable, not other failures", async () => {
+  const calls: string[] = [];
+  let unreachable = 2;
+  const services = systemdServices(
+    async (argv) => {
+      calls.push(argv.slice(0, 3).join(" "));
+      if (unreachable > 0) {
+        unreachable -= 1;
+        return { exitCode: 1, stdout: "", stderr: "Failed to connect to bus: No such file or directory" };
+      }
+      if (argv[2] === "stop")
+        return { exitCode: 5, stdout: "", stderr: "Failed to stop x.service: Unit x.service not loaded." };
+      if (argv[2] === "show")
+        return { exitCode: 0, stdout: "LoadState=loaded\nActiveState=active\nNRestarts=0\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    async () => {},
+  );
+  await services.start("parang.service");
+  expect(calls).toEqual(["systemctl --user start", "systemctl --user start", "systemctl --user start"]);
+  // A show that answers without any unit state is the manager re-executing too.
+  calls.length = 0;
+  unreachable = 0;
+  let empty = 1;
+  const show = systemdServices(
+    async (argv) => {
+      calls.push(argv[2]!);
+      if (empty-- > 0) return { exitCode: 0, stdout: "", stderr: "" };
+      return { exitCode: 0, stdout: "LoadState=loaded\nActiveState=active\n", stderr: "" };
+    },
+    async () => {},
+  );
+  expect((await show.status("parang.service")).activeState).toBe("active");
+  expect(calls).toEqual(["show", "show"]);
+  // An ordinary failure is reported at once.
+  calls.length = 0;
+  await expect(services.stop("x.service")).rejects.toThrow("Unit x.service not loaded");
+  expect(calls).toEqual(["systemctl --user stop"]);
+  unreachable = 1;
+  calls.length = 0;
+  await services.runDetached("parang-update-x.service", ["bun"], { cwd: "/", env: {} });
+  expect(calls).toEqual(["systemd-run --user --unit", "systemd-run --user --unit"]);
 });
