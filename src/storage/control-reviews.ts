@@ -119,6 +119,7 @@ const safeCompletionCodes = new Set([
   "publication_reconciliation",
   "publication_retry_exhausted",
   "pull_request_closed",
+  "pull_request_draft",
   "remote_review_verified",
   "request_not_active",
   "review_config_changed",

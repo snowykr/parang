@@ -1753,7 +1753,7 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
       if (scenario === "cancel") await expect(runtime.executeReview(job)).rejects.toThrow();
       else
         expect((await runtime.executeReview(job)).completion).toMatchObject({
-          code: scenario === "closed" ? "review_request_removed" : "review_session_stale",
+          code: scenario === "closed" ? "pull_request_closed" : "review_session_stale",
         });
       expect(posts).toBe(0);
       expect(cleaned).toBeTrue();
@@ -2762,7 +2762,7 @@ test("the post-deadline closure probe starts live and through the review gateway
       live: true,
       notReviewSignal: true,
       isPullRequestView: true,
-      completion: expect.objectContaining({ kind: "stale_request", code: "review_request_removed" }),
+      completion: expect.objectContaining({ kind: "stale_request", code: "pull_request_closed" }),
     });
   } finally {
     database.close();
@@ -4247,7 +4247,7 @@ test.each([
       expect(Date.parse(result.completion!.retryNotBefore!)).toBeGreaterThanOrEqual(started + 60_000);
     } else {
       expect(result).toMatchObject({
-        completion: { kind: "stale_request", code: "review_request_removed", retry: "none" },
+        completion: { kind: "stale_request", code: "pull_request_closed", retry: "none" },
       });
       expect(result.completion!.retryNotBefore).toBeUndefined();
       expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
@@ -6558,7 +6558,7 @@ test.each([
         .all(headSha),
     ).toMatchObject([
       posts.length === 0
-        ? { state: "CANCELLED", completion_code: "review_request_removed", request_epoch: sealedEpoch }
+        ? { state: "CANCELLED", completion_code: "pull_request_closed", request_epoch: sealedEpoch }
         : { state: "COMPLETED", completion_code: "completed_publication", request_epoch: sealedEpoch },
     ]);
     expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual(

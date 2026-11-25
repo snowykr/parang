@@ -669,7 +669,7 @@ const retryable: Record<string, { build: () => Promise<Built>; state: string; co
     code: "publication_absent",
     event: "APPROVE",
   },
-  "request_not_active after a draft flip": {
+  "pull_request_draft after a draft flip": {
     build: async () => {
       const built = await assigned();
       built.w.session.hook = () => {
@@ -680,7 +680,7 @@ const retryable: Record<string, { build: () => Promise<Built>; state: string; co
       return built;
     },
     state: "CANCELLED",
-    code: "request_not_active",
+    code: "pull_request_draft",
     event: "APPROVE",
   },
   "operator_stopped without a stop event": {
@@ -1469,7 +1469,7 @@ test(
 // A queued review that is claimed after these changes ends with the same code, before any analysis.
 for (const [change, code] of [
   ["the head moved", "head_changed"],
-  ["the pull request closed", "review_request_removed"],
+  ["the pull request closed", "pull_request_closed"],
 ] as const)
   test(
     `a review requeued by a worker shutdown after ${change} is claimed and ends ${code} without posting`,
@@ -3821,3 +3821,81 @@ for (const code of ["claim_cancelled", "publication_authority_mismatch"] as cons
     },
     T,
   );
+
+// Never drop work: a review cancelled because its pull request became a draft or was closed runs again once the
+// pull request is ready and open again on the same head with the request still open, on every path and setting.
+/** A pull_request webhook of `action` for the head GitHub shows now. */
+async function deliverPullRequestWebhook(w: World, action: string, deliveryId: string): Promise<void> {
+  await dispatchDaemonWebhook(
+    w.repositories,
+    w.control,
+    {
+      deliveryId,
+      event: "pull_request",
+      payload: {
+        action,
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        pull_request: {
+          number: 7,
+          head: { sha: w.live.headSha },
+          base: { sha: BASE },
+          state: w.live.state === "OPEN" ? "open" : "closed",
+          draft: w.live.isDraft,
+        },
+        sender: { login: "contributor" },
+      },
+    },
+    createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+  );
+}
+
+for (const via of ["polling", "webhook"] as const)
+  for (const requirePassedCi of [true, false])
+    for (const change of ["draft then ready", "closed then reopened"] as const)
+      test(
+        `${change}, observed by ${via}, Require passed CI ${requirePassedCi ? "on" : "off"}: the review is posted once`,
+        async () => {
+          const { w, jobId } = await assigned("passed-only", { requirePassedCi });
+          try {
+            if (via === "webhook")
+              w.repositories.upsertRepository({ ...w.configured, githubHost: "github.com", useWebhook: true });
+            const away = async () => {
+              if (change === "draft then ready") w.live.isDraft = true;
+              else w.live.state = "CLOSED";
+              if (via === "webhook")
+                await deliverPullRequestWebhook(
+                  w,
+                  change === "draft then ready" ? "converted_to_draft" : "closed",
+                  "away",
+                );
+              else await w.controlPass();
+              await w.work();
+            };
+            await away();
+            expect(w.job(jobId)?.state).toBe("CANCELLED");
+            // Nothing runs it while the pull request is a draft or closed.
+            await w.controlPass();
+            await w.poll();
+            expect(await w.work()).toEqual({ ran: false });
+            expect(w.counts.launches).toBe(0);
+
+            if (change === "draft then ready") w.live.isDraft = false;
+            else w.live.state = "OPEN";
+            if (via === "webhook")
+              await deliverPullRequestWebhook(
+                w,
+                change === "draft then ready" ? "ready_for_review" : "reopened",
+                "back",
+              );
+            else await w.controlPass();
+            expect(await w.work()).toEqual({ ran: true });
+            expect(w.posts).toEqual(["APPROVE"]);
+            expect(w.jobs().filter((job) => job.state === "COMPLETED")).toHaveLength(1);
+            await expectSettled(w, ["APPROVE"], 1);
+          } finally {
+            w.close();
+          }
+        },
+        T,
+      );

@@ -511,6 +511,7 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["request_not_active", "Review request is no longer active."],
   ["review_request_removed", "Pull request closed, merged, or no longer requests this review."],
   ["pull_request_closed", "Pull request was closed or merged."],
+  ["pull_request_draft", "Pull request was converted to a draft."],
   ["ci_not_authorized", "CI no longer authorizes this review."],
   ["self_review_unpublishable", "Self-review comments are disabled for this repository."],
   ["owner_confirmation_required", "Review requires owner confirmation."],
@@ -4945,9 +4946,16 @@ export class RepositoryWork extends RepositoryLifecycle {
         Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)
           ? existing.request_epoch
           : undefined;
+      // A review cancelled because its pull request became a draft or was
+      // closed owns nothing: the same request observed on the ready, open
+      // head runs it again.
       const ownsEvidenceEpoch =
         existing !== null &&
         existing !== undefined &&
+        !(
+          existing.state === "CANCELLED" &&
+          (existing.completion_code === "pull_request_draft" || existing.completion_code === "pull_request_closed")
+        ) &&
         [
           epoch,
           ...(endedRetryRequestEpoch === undefined ? [] : [{ ...epoch, requestEpoch: endedRetryRequestEpoch }]),

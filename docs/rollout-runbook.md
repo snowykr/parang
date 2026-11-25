@@ -750,7 +750,8 @@ not. `repo update <id> --enabled false` and `repo remove` therefore stop only
 future automatic admission: queued and running reviews continue (use the review's
 Stop), manual reviews still work, and neither changes the review identity. A
 closed pull request still ends its queued and running reviews as
-`request_not_active`, as it does for a repository that is on. `repo
+`pull_request_closed` (or `request_not_active` when CI polling sees the
+closure first), as it does for a repository that is on. `repo
 remove` keeps history and requests known webhook cleanup; webhook intent can
 remain pending until the normal reconciliation loop succeeds. `repo add` (or the
 dashboard add form) lists a removed repository again with the same id, settings,
@@ -813,8 +814,8 @@ intact; repeated clicks cannot admit duplicate attempts.
 **Retry** is not limited to stopped reviews. It applies to every review that is
 neither live nor published: a failed review (any completion code,
 including `runtime_failure`, `publication_absent` and a deadline failure), a
-cancelled one (`claim_cancelled`, `request_not_active`, `review_config_changed`,
-`controller_policy_changed`), and a queued one still waiting out a deferral.
+cancelled one (`claim_cancelled`, `request_not_active`, `pull_request_draft`,
+`review_config_changed`, `controller_policy_changed`), and a queued one still waiting out a deferral.
 `parang review retry <job-id>` works for any of them, manual or automatic. The
 dashboard's Retry button is on the review's card, and a failed or cancelled
 review keeps a card when it is manual, or when it is automatic and its GitHub
@@ -1335,7 +1336,11 @@ review stays queued until the head's CI passes again. An edit to a queued review
 is admitted into that queued review. A manual request while a review of the same
 head and base is queued or running is answered by that review. A new head, a closed pull request
 (or, for an automatic review, a draft) or a base change still stops the running
-review; a policy change stops it and queues it again under the new policy, or
+review. A review stopped because its pull request was closed
+(`pull_request_closed`) or became a draft (`pull_request_draft`) is not lost:
+when the pull request is open and ready again on the same head and its review
+request is still open, the next observation (polling or webhook, with Require
+passed CI on or off) queues it again; a policy change stops it and queues it again under the new policy, or
 cancels it as `review_config_changed` if the new policy does not admit it. If a
 posted review turns out wrong, the operator presses Retry.
 Immediately before fencing the POST, a fresh authenticated PR

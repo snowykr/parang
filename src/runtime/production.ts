@@ -1112,7 +1112,7 @@ async function createProductionRoleRuntime(
       }
       if (pr.state !== "OPEN") {
         await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, pr);
-        return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+        return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
       }
       if (pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) {
         await admitLatestHead();
@@ -1125,11 +1125,9 @@ async function createProductionRoleRuntime(
           "Self-review comments are disabled for this repository.",
           "stale_request",
         );
-      if (
-        pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() ||
-        pr.state !== "OPEN" ||
-        (pr.isDraft && job.requestAuthority !== "manual")
-      )
+      if (pr.isDraft && job.requestAuthority !== "manual")
+        return detailFailure("pull_request_draft", "Pull request is a draft.", "stale_request");
+      if (pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
         return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
       if (
         job.requestAuthority !== "manual" &&
@@ -1171,13 +1169,12 @@ async function createProductionRoleRuntime(
       }
       if (coherent.pullRequest.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
         return detailFailure("base_changed", "Pull request base changed during admission.", "stale_base");
-      if (
-        coherent.pullRequest.state !== "OPEN" ||
-        (coherent.pullRequest.isDraft && job.requestAuthority !== "manual")
-      ) {
+      if (coherent.pullRequest.state !== "OPEN") {
         await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, coherent.pullRequest);
-        return detailFailure("request_not_active", "Pull request is no longer eligible for review.", "stale_request");
+        return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
       }
+      if (coherent.pullRequest.isDraft && job.requestAuthority !== "manual")
+        return detailFailure("pull_request_draft", "Pull request is a draft.", "stale_request");
       if (
         coherent.pullRequest.authorLogin.toLowerCase() === viewer.login.toLowerCase() &&
         repository.commentOnSelfReview === false
@@ -1499,14 +1496,14 @@ async function createProductionRoleRuntime(
               );
               if (first.kind === "closed") {
                 await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, first.pullRequest);
-                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
               // Closure the poll observed OPEN is caught here rather than by an
               // unbounded post-abort `gh pr view`.
               const afterTimeout = await terminalProbe.getPullRequest(reviewRef).catch(() => undefined);
               if (afterTimeout !== undefined && afterTimeout.state !== "OPEN") {
                 await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, afterTimeout);
-                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
               const detail = {
                 phase: "controller",
@@ -1546,7 +1543,7 @@ async function createProductionRoleRuntime(
               if (current.state !== "OPEN") {
                 diagnosticOutcome = "closed";
                 await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, current);
-                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+                return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
               }
             }
             if (first.kind === "failed") {
@@ -1657,10 +1654,11 @@ async function createProductionRoleRuntime(
             const target = await gateway.getPullRequest(reviewRef);
             if (target.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) return reject("head_changed");
             if (target.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) return reject("base_changed");
-            if (target.state !== "OPEN" || (target.isDraft && job.requestAuthority !== "manual")) {
+            if (target.state !== "OPEN") {
               await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, target);
-              return reject("request_not_active");
+              return reject("pull_request_closed");
             }
+            if (target.isDraft && job.requestAuthority !== "manual") return reject("pull_request_draft");
             if (
               job.requestAuthority !== "manual" &&
               options.repositories.hasEffectiveFormalReview(
@@ -1739,6 +1737,8 @@ async function createProductionRoleRuntime(
                   head_changed: "head changed",
                   base_changed: "base changed",
                   request_not_active: "request no longer active",
+                  pull_request_closed: "pull request closed",
+                  pull_request_draft: "pull request is a draft",
                   review_config_changed: "configuration changed",
                   controller_policy_changed: "policy changed",
                   publication_marker_absent: "request no longer active",
