@@ -787,25 +787,6 @@ const localStorageRefusals: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
-// The daemon and the review worker report their own failures (serviceFailureMessage);
-// these are the configuration errors `config validate` and the `repo` storage commands can raise.
-const safeConfigMessages = new Set(["config is empty", "PARANG_DATABASE_PATH must be set"]);
-const configReasons = new Set([
-  "must be an object",
-  "must be a non-empty string",
-  "must be an absolute HTTPS origin",
-  "must be an HTTPS origin",
-  "must configure at least one provider",
-]);
-const safeConfigPath =
-  /^(?:config|providers|providers\.github(?:\.apiUrl)?|github\.apiUrl|gjc(?:\.preset)?|ingress(?:\.(?:discord|slack)(?:\.(?:guildId|workspaceId|channelId|actorId))?)?)$/;
-const safeTomlReasons = new Set([
-  "array table conflicts with a non-array",
-  "table conflicts with a scalar or array",
-  "must be a table or scalar assignment",
-  "must be a quoted string, boolean, or string array",
-]);
-
 /**
  * Why a service process stopped. The error's own message is logged and printed:
  * it names the setting, file or account at fault, never a credential value, and
@@ -822,35 +803,12 @@ function serviceFailureMessage(error: unknown, service: "daemon" | "review-worke
 }
 
 function localErrorMessage(error: unknown, path: readonly string[]): string {
-  if (error instanceof ConfigError) {
-    if (safeConfigMessages.has(error.message)) return error.message;
-    if (error.message.startsWith("cannot read config "))
-      return "Cannot read the configuration file; check its path and permissions";
-    const separator = error.message.indexOf(": ");
-    if (separator !== -1) {
-      const field = error.message.slice(0, separator);
-      const reason = error.message.slice(separator + 2);
-      if (safeConfigPath.test(field) && configReasons.has(reason)) return `${field}: ${reason}`;
-      if (/^line [1-9]\d{0,8}$/.test(field)) {
-        if (safeTomlReasons.has(reason)) return `${field}: ${reason}`;
-        if (reason.startsWith("duplicates ")) return `${field}: duplicate configuration key`;
-      }
-    }
-    if (
-      path.join(" ") === "repo bind-host" &&
-      error.message.startsWith("--host must exactly match configured GitHub host ")
-    )
-      return "Target host does not match the configured GitHub host";
-    if (
-      path.join(" ") === "repo attest-publication" &&
-      error.message.startsWith("--publisher-host must exactly match configured GitHub host ")
-    )
-      return "Publisher host does not match the configured GitHub host";
-    return "Local configuration is invalid; check the configuration file and settings";
-  }
-  if (error instanceof GjcPresetError || error instanceof UpdateError) return error.message;
-  // `update` reports the real cause of any failure: files, units and commands (remote URLs without credentials).
-  if (path[0] === "update" && error instanceof Error) return error.message;
+  // A configuration error names the setting, line or file at fault, never a value.
+  if (error instanceof ConfigError || error instanceof GjcPresetError || error instanceof UpdateError)
+    return error.message;
+  // `update` and the `db` command it runs report the real cause of any failure: files, units and
+  // commands (remote URLs without credentials).
+  if ((path[0] === "update" || path[0] === "db") && error instanceof Error) return error.message;
   if (error instanceof Error) {
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
     if (known !== undefined) return known;

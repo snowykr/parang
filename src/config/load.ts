@@ -254,7 +254,9 @@ export async function loadConfigFile(path: string): Promise<ParangConfig> {
   try {
     text = await Bun.file(path).text();
   } catch (error) {
-    throw new ConfigError(`cannot read config ${path}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new ConfigError(
+      `Cannot read the configuration file ${path}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
   return loadConfigText(text);
 }

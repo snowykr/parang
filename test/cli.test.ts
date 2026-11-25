@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { portFromEnvironment, requiredEnvironment } from "../src/cli/daemon/process.js";
@@ -465,7 +465,7 @@ test("local daemon, worker, and config validation remain independent from contro
   ).toBe(2);
   expect(jsonError(invalidConfig)).toEqual({
     ok: false,
-    error: { code: "USAGE", message: "Local configuration is invalid; check the configuration file and settings" },
+    error: { code: "USAGE", message: "invalid config" },
   });
 });
 
@@ -902,10 +902,10 @@ test("offline recovery surfaces real storage refusals", async () => {
       }
     }
     for (const [args, expected] of [
-      [bindHostArguments("ghe.example"), "Target host does not match the configured GitHub host"],
+      [bindHostArguments("ghe.example"), "--host must exactly match configured GitHub host github.com"],
       [
         attestPublicationArguments({ ...publisherAttestation, publisherHost: "ghe.example" }),
-        "Publisher host does not match the configured GitHub host",
+        "--publisher-host must exactly match configured GitHub host github.com",
       ],
     ] as const) {
       const output = fakeIo();
@@ -917,7 +917,7 @@ test("offline recovery surfaces real storage refusals", async () => {
   }
 });
 
-test("local configuration diagnostics expose only known fields and fixed reasons", async () => {
+test("local configuration errors report their real message, which names the setting or file but no value", async () => {
   for (const json of [false, true]) {
     for (const [load, expected] of [
       [
@@ -931,16 +931,16 @@ test("local configuration diagnostics expose only known fields and fixed reasons
           ),
         "github.apiUrl: must be an HTTPS origin",
       ],
-      [() => parseConfig({ providers: {}, unlabelledOpaqueCredential: true }), "Local configuration is invalid"],
+      [() => parseConfig({ providers: {}, gjc: { presets: "team" } }), "gjc.presets: is not supported"],
       [() => parseConfig({ providers: {}, gjc: { preset: " " } }), "gjc.preset: must be a non-empty string"],
       [() => loadConfigText("repositories = bad"), "line 1: must be a quoted string, boolean, or string array"],
       [() => loadConfigText("not a valid assignment"), "line 1: must be a table or scalar assignment"],
-      [() => loadConfigText("opaqueValue = 1\nopaqueValue = 2"), "line 2: duplicate configuration key"],
+      [() => loadConfigText('token = "opaqueValue"\ntoken = "opaqueValue"'), "line 2: duplicates token"],
       [
         () => {
-          throw new ConfigError("PARANG_UNKNOWN_SECRET must be set");
+          throw new ConfigError("PARANG_DISCORD_PUBLIC_KEY must be set");
         },
-        "Local configuration is invalid",
+        "PARANG_DISCORD_PUBLIC_KEY must be set",
       ],
     ] as const) {
       const output = fakeIo();
@@ -950,22 +950,31 @@ test("local configuration diagnostics expose only known fields and fixed reasons
           loadConfig: async () => load(),
         }),
       ).toBe(2);
-      expect(output.stderr[0]).toContain(expected);
+      expect(json ? jsonError(output).error.message : output.stderr[0]).toBe(json ? expected : `USAGE: ${expected}\n`);
       expect(output.stderr[0]).not.toContain("opaqueValue");
-      expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
-      expect(output.stderr[0]).not.toContain("PARANG_UNKNOWN_SECRET");
     }
   }
 });
 
-test("local config file read failure reports a safe category without disclosing the path", async () => {
+test("a configuration file that cannot be read names the path that was tried", async () => {
   for (const json of [false, true]) {
     const output = fakeIo();
-    const missing = join(tmpdir(), "unlabelledOpaqueCredential", "missing.toml");
+    const missing = join(tmpdir(), "parang-absent", "missing.toml");
     expect(await runCli(["config", "validate", missing, ...(json ? ["--json"] : [])], { io: output.io })).toBe(2);
-    expect(output.stderr[0]).toContain("Cannot read the configuration file; check its path and permissions");
-    expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
-    expect(output.stderr[0]).not.toContain(missing);
+    expect(output.stderr[0]).toContain(`Cannot read the configuration file ${missing}: `);
+  }
+});
+
+test("db migrate-copy reports the real cause of a failure", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-migrate-copy-"));
+  try {
+    const notDatabase = join(directory, "copy.sqlite");
+    await writeFile(notDatabase, "not sqlite\n".repeat(200));
+    const output = fakeIo();
+    expect(await runCli(["db", "migrate-copy", notDatabase, "--json"], { io: output.io })).toBe(1);
+    expect(jsonError(output).error).toEqual({ code: "FAILED", message: "file is not a database" });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 });
 
