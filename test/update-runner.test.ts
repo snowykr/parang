@@ -501,6 +501,35 @@ test(
 );
 
 test(
+  "a concurrency target written after the restore but before the update ends is applied, not dropped",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const controls = createDashboardControls(
+        new Repositories(new ParangDatabase(":memory:")),
+        {} as Parameters<typeof createDashboardControls>[1],
+        {} as Parameters<typeof createDashboardControls>[2],
+        d.stateDir,
+      );
+      let answer: ReturnType<typeof controls.setConcurrency> | undefined;
+      // Between restoring concurrency and the outcome, the update still holds.
+      const checkpoint = async (step: string) => {
+        if (step === "concurrency") answer = controls.setConcurrency(9);
+      };
+      const state = await update(d, {}, d.deps({ checkpoint }));
+      expect(answer?.heldByUpdate).toStartWith("Saved 9; applied when update ");
+      expect(state.outcome).toBe("completed");
+      expect(state.savedConcurrency).toBe(9);
+      expectSettled(d, "new", 9);
+      expect(existsSync(join(d.stateDir, `${state.id}.concurrency`))).toBe(false);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
   "a drain that times out restores concurrency; a stale RUNNING row never blocks the drain (invariants 4 and 5)",
   async () => {
     const d = await makeDeployment({ concurrency: null });

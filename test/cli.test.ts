@@ -929,7 +929,7 @@ test("local configuration errors report their real message, which names the sett
           loadConfigText(
             '{"providers":{"github":{"apiUrl":"https://hooks.slack.com/services/T000/B000/opaqueValue"}}}',
           ),
-        "github.apiUrl: must be an HTTPS origin",
+        "providers.github.apiUrl: must be an HTTPS origin",
       ],
       [() => parseConfig({ providers: {}, gjc: { presets: "team" } }), "gjc.presets: is not supported"],
       [() => parseConfig({ providers: {}, gjc: { preset: " " } }), "gjc.preset: must be a non-empty string"],

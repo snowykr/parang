@@ -17,6 +17,7 @@ import {
   type PullRequestReviewRequest,
 } from "../github-user/gh-gateway.js";
 import type { CoherentPullRequestObservation } from "../github-user/gh-gateway-pr.js";
+import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { type MutationTarget, PublicationFailure, reconcilePublishedVerdict } from "../github-user/publisher.js";
 import { classifyGhError, isTransientGhError, RateLimitGate, rateLimitDeadline } from "../github-user/rate-limit.js";
@@ -1021,6 +1022,8 @@ async function createProductionRoleRuntime(
       // Anything else, and a read of an aborted review, propagates.
       const deferredGitHubRead = (error: unknown): import("../workers/scheduler.js").ReviewExecution | undefined => {
         if (reviewAborter.signal.aborted) return undefined;
+        // A pull request or repository the account cannot read fails the review; it is no rate limit or outage.
+        if (isGhPullRequestNotFound(error)) return undefined;
         const classified = classifyGhError(error);
         if (classified === undefined && !isTransientGhError(error)) return undefined;
         const code = classified === undefined ? "github_unavailable" : "github_rate_limited";

@@ -37,6 +37,13 @@ function parsedGraphQlErrors(value: unknown): readonly Record<string, unknown>[]
   );
 }
 
+/**
+ * GitHub's own rate-limit wording. Each phrase has spaces, which no repository, owner or branch
+ * name has, so an error that quotes such a name (`Could not resolve to a Repository with the name
+ * 'acme/express-rate-limit'`) never matches.
+ */
+const RATE_LIMIT_TEXT = /api rate limit exceeded|rate limit exceeded|secondary rate limit|too many requests/i;
+
 /** Classifies only the GitHub rate/abuse-limit shapes; ordinary API failures
  * deliberately remain ordinary errors so callers retain their existing
  * fail-closed behaviour. */
@@ -62,17 +69,16 @@ export function classifyGhError(error: unknown): GhRateLimitedError | undefined 
   const errors = parsedGraphQlErrors(payload ?? error);
   const graphqlRate = errors.some(
     (entry) =>
-      String(entry.type ?? "").toUpperCase() === "RATE_LIMITED" ||
-      /rate limit|rate-limit|too many requests/i.test(String(entry.message ?? "")),
+      String(entry.type ?? "").toUpperCase() === "RATE_LIMITED" || RATE_LIMIT_TEXT.test(String(entry.message ?? "")),
   );
-  if (graphqlRate || (/graphql/i.test(message) && /rate limit|rate-limit|too many requests/i.test(message))) {
+  if (graphqlRate || (/graphql/i.test(message) && RATE_LIMIT_TEXT.test(message))) {
     return new GhRateLimitedError("graphql_primary", retryAfterMs(stderr) ?? retryAfterMs(message), message);
   }
   const combined = `${stderr}\n${message}`;
-  if (/secondary rate limit|abuse detection|abuse-rate-limit/i.test(combined)) {
+  if (/secondary rate limit|abuse detection/i.test(combined)) {
     return new GhRateLimitedError("secondary", retryAfterMs(combined), message);
   }
-  if (/api rate limit exceeded|rate limit exceeded|rate-limit exceeded|too many requests/i.test(combined)) {
+  if (RATE_LIMIT_TEXT.test(combined)) {
     return new GhRateLimitedError("rest_primary", retryAfterMs(combined), message);
   }
   return undefined;
