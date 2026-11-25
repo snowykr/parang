@@ -986,6 +986,9 @@ or `journalctl --user -u parang-update-<id>`. Its state is in
    holds is answered "Saved <n>; applied when update <id> finishes": it
    replaces the saved target (in `<id>.concurrency` next to the state file),
    concurrency stays 0, and the update restores the new value when it ends.
+   Only a 0.2.0 or later control plane answers so: while a 0.1.0 one serves
+   (the drain of the first upgrade, or of a rollback to 0.1.0), a target set
+   then goes live and is overwritten when the update restores its saved one.
 2. **Drain:** it waits until no `RUNNING` job holds a live lease (a row whose
    lease has expired does not count), at most `--wait-timeout` (default `2h`).
    On a timeout it restores concurrency and stops. `--now` skips the wait.
