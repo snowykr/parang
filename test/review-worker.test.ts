@@ -1614,7 +1614,7 @@ test.each([
   const queued = enqueue(f.control);
   const started = Promise.withResolvers<ReviewJob>();
   const execution = Promise.withResolvers<ReviewExecution>();
-  const aborted = Promise.withResolvers<{ id: string; reason: string }>();
+  const aborted = Promise.withResolvers<{ claimToken: string; reason: string }>();
   let executions = 0;
   const stop = startReviewWorkerLifecycle(f.worker, {
     executeReview: async (job) => {
@@ -1622,8 +1622,8 @@ test.each([
       started.resolve(job);
       return execution.promise;
     },
-    abortReviewJob: (id, reason) => {
-      aborted.resolve({ id, reason });
+    abortReviewJob: (claimToken, reason) => {
+      aborted.resolve({ claimToken, reason });
       execution.reject(new DOMException(reason, "AbortError"));
     },
     reviewPollIntervalMs: 2,
@@ -1632,7 +1632,10 @@ test.each([
   try {
     const claimed = await barrier(started.promise);
     expect(f.control.cancelDashboardJob(queued.id, reason).outcome).toBe("cancelled");
-    expect(await barrier(aborted.promise)).toEqual({ id: queued.id, reason: "review claim revoked" });
+    expect(await barrier(aborted.promise)).toEqual({
+      claimToken: claimed.claimToken!,
+      reason: "review claim revoked",
+    });
     expect(f.worker.hasLiveReviewClaim(claimed.id, claimed.claimToken!)).toBe(false);
     await stop();
     const restarted = startReviewWorkerLifecycle(f.worker, {

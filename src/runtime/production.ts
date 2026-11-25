@@ -996,7 +996,7 @@ async function createProductionRoleRuntime(
       // The review signal is wired before the first review-path read, and every
       // read below - admission, remote poll, post-race confirmation, publication
       // preflight - is issued through this one gateway.
-      const jobSignal = activeJobAborters.get(job.id)?.signal;
+      const jobSignal = job.claimToken === undefined ? undefined : activeJobAborters.get(job.claimToken)?.signal;
       const reviewAborter = new AbortController();
       const abortReview = (): void =>
         reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
@@ -1867,12 +1867,16 @@ async function createProductionRoleRuntime(
         for (const aborter of activeJobAborters.values())
           aborter.abort(new DOMException(REVIEW_WORKER_SHUTDOWN, "AbortError"));
       },
-      abortReviewJob(jobId, reason): void {
-        activeJobAborters.get(jobId)?.abort(new DOMException(reason, "AbortError"));
+      abortReviewJob(claimToken, reason): void {
+        activeJobAborters.get(claimToken)?.abort(new DOMException(reason, "AbortError"));
       },
       executeReview: async (job) => {
+        // Keyed by the claim, not the job: the same job claimed again while
+        // its previous run drains is a different run with its own abort.
+        if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
+        const claimToken = job.claimToken;
         const reviewAborter = new AbortController();
-        activeJobAborters.set(job.id, reviewAborter);
+        activeJobAborters.set(claimToken, reviewAborter);
         try {
           if (viewer.id === undefined) {
             const detail = {
@@ -1910,7 +1914,7 @@ async function createProductionRoleRuntime(
           }
           return await executeGjcReview(job);
         } finally {
-          activeJobAborters.delete(job.id);
+          activeJobAborters.delete(claimToken);
         }
       },
       diagnose: ({ component, error }) =>

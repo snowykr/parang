@@ -7,6 +7,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
@@ -174,6 +175,12 @@ interface World {
   actions(): string[];
   close(): void;
 }
+
+/** The claim token of the job's latest run: what the review worker aborts a run by. */
+const latestClaim = (w: World, jobId: string): string =>
+  w.database.sqlite
+    .query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1")
+    .get(jobId)!.id;
 
 /** The client's rule for drawing the Retry button (src/http/dashboard.ts). */
 const offersRetry = (card: CardView | undefined): boolean =>
@@ -635,7 +642,7 @@ const retryable: Record<string, { build: () => Promise<Built>; state: string; co
       const built = await assigned("passed-only");
       const { w } = built;
       w.session.hook = () => {
-        w.worker.abortReviewJob?.(built.jobId, "review claim revoked");
+        w.worker.abortReviewJob?.(latestClaim(w, built.jobId), "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
       return built;
@@ -941,7 +948,7 @@ test(
       // ... and that attempt is cancelled: its claim is revoked mid-run.
       w.session.mode = "ok";
       w.session.hook = () => {
-        w.worker.abortReviewJob?.(jobId, "review claim revoked");
+        w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
       expect(w.job(jobId)).toMatchObject({
@@ -1180,7 +1187,7 @@ for (const history of ["passed-only", "pending-then-passed"] as const)
         expect(await w.http("/dashboard/api/retry", { jobId })).toMatchObject({ status: 202 });
         w.session.mode = "ok";
         w.session.hook = () => {
-          w.worker.abortReviewJob?.(jobId, "review claim revoked");
+          w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
         };
         expect(await w.work()).toEqual({ ran: true });
         const cancelled = {
@@ -2057,7 +2064,7 @@ test(
         ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
         // What the review worker's heartbeat does when it finds its claim revoked (src/cli/daemon/review-worker.ts).
         expect(w.repositories.heartbeatReviewJob(jobId, claim.claim_token)).toBe("revoked");
-        w.worker.abortReviewJob?.(jobId, "review claim revoked");
+        w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
       expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "superseded_evidence_epoch" });
@@ -2513,7 +2520,7 @@ test(
         await changeSettingAndBack(w);
         // What the review worker's heartbeat does when it finds its claim revoked (src/cli/daemon/review-worker.ts).
         expect(w.repositories.heartbeatReviewJob(jobId, claim.claim_token)).toBe("revoked");
-        w.worker.abortReviewJob?.(jobId, "review claim revoked");
+        w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
       };
       expect(await w.work()).toEqual({ ran: true });
       expect(w.posts).toEqual([]);
@@ -3588,6 +3595,60 @@ for (const kind of ["manual", "automatic"] as const)
         for (const restored of restoredWorlds) restored.close();
         w.close();
         await rm(directory, { recursive: true, force: true });
+      }
+    },
+    T,
+  );
+
+// The same job row claimed again while its previous run is still draining: the previous run's heartbeat finds
+// its own claim revoked and must abort that run only, never the run of the new claim.
+async function until(condition: () => boolean, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not reached");
+    await Bun.sleep(5);
+  }
+}
+
+for (const sequence of ["Stop then Retry", "a setting changed and changed back"] as const)
+  test(
+    `${sequence} within one heartbeat: the earlier run is aborted, the new run of the same job publishes once`,
+    async () => {
+      const { w, jobId } = await assigned();
+      // The first run's analysis hangs until it is aborted; the next one returns at once.
+      w.session.mode = "hang";
+      const stop = startReviewWorkerLifecycle(w.repositories, {
+        ...w.worker,
+        reviewHeartbeatIntervalMs: 200,
+        reviewPollIntervalMs: 5,
+      });
+      try {
+        await stop.startupReady;
+        await until(() => w.counts.launches === 1);
+        w.session.mode = "ok";
+        if (sequence === "Stop then Retry") {
+          const attempt = (await w.card())?.cancellation?.attempt;
+          expect(await w.http("/dashboard/api/cancel", { jobId, attempt })).toMatchObject({ status: 200 });
+          expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+            status: 202,
+            body: { status: "requeued", jobId },
+          });
+        } else {
+          expect(w.repositories.reconcileRepositoryPolicy(repository.id, "d".repeat(64), true)).toBeTrue();
+          expect(w.repositories.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId, true)).toBeTrue();
+        }
+        await until(() => w.posts.length === 1);
+        // Several heartbeats of both runs pass.
+        await Bun.sleep(800);
+        expect(w.counts.launches).toBe(2);
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+        expect(
+          w.jobs().filter((job) => job.state === "QUEUED" || job.state === "RUNNING" || job.state === "FAILED"),
+        ).toEqual([]);
+      } finally {
+        await stop();
+        w.close();
       }
     },
     T,

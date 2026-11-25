@@ -9,7 +9,8 @@ import type { DaemonDiagnostic, DaemonLifecycleStop } from "./lifecycle.js";
 
 export interface ReviewWorkerRuntime {
   readonly executeReview: (job: ReviewJob) => Promise<ReviewExecution>;
-  readonly abortReviewJob?: (jobId: string, reason: string) => void;
+  /** Aborts the run of one claim; a later claim of the same job is another run. */
+  readonly abortReviewJob?: (claimToken: string, reason: string) => void;
   readonly stopReviewRuntime?: () => Promise<void>;
   readonly isWorktreeReclaimable?: (name: string) => boolean;
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
@@ -79,7 +80,7 @@ export function startReviewWorkerLifecycle(
                     reportClaim(true);
                     if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
                     if (repositories.heartbeatReviewJob(job.id, job.claimToken) !== "renewed") {
-                      runtime.abortReviewJob?.(job.id, "review claim revoked");
+                      runtime.abortReviewJob?.(job.claimToken, "review claim revoked");
                       throw new Error(`Review job ${job.id} could not start with a live claim`);
                     }
                     const heartbeat = setInterval(() => {
@@ -88,14 +89,14 @@ export function startReviewWorkerLifecycle(
                         if (outcome === "renewed") return;
                         clearInterval(heartbeat);
                         runtime.abortReviewJob?.(
-                          job.id,
+                          job.claimToken!,
                           outcome === "expired" ? "review lease expired" : "review claim revoked",
                         );
                         if (outcome === "expired")
                           diagnose("review-worker", new Error(`Review job ${job.id} lease expired`));
                       } catch (error) {
                         clearInterval(heartbeat);
-                        runtime.abortReviewJob?.(job.id, "review lease lost");
+                        runtime.abortReviewJob?.(job.claimToken!, "review lease lost");
                         diagnose("review-worker", error);
                       }
                     }, heartbeatIntervalMs);

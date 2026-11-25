@@ -1735,7 +1735,8 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
           }),
           runReviewSession: async ({ signal }) => {
             running = true;
-            if (scenario === "cancel") queueMicrotask(() => runtime.abortReviewJob!(job.id, "cancelled by test"));
+            if (scenario === "cancel")
+              queueMicrotask(() => runtime.abortReviewJob!(job.claimToken!, "cancelled by test"));
             await new Promise<void>((resolve) => {
               const finish = () =>
                 setTimeout(() => {
@@ -2933,7 +2934,7 @@ for (const scenario of ["budget", "shutdown"] as const) {
       while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
       const children = fixture.children();
       const probeLiveAtStart = probeSignal !== undefined && !probeSignal.aborted;
-      if (scenario === "shutdown") runtime.abortReviewJob!(job.id, "closure probe shutdown");
+      if (scenario === "shutdown") runtime.abortReviewJob!(job.claimToken!, "closure probe shutdown");
       const outcome = await Promise.race([
         pending.then((execution) => ({ settled: "resolved" as const, completion: execution.completion })),
         Bun.sleep(3_000).then(() => ({ settled: "hung" as const, completion: undefined })),
@@ -3343,7 +3344,7 @@ test("an aborted review's stalled remote-state read no longer holds the worker s
     // holds the inherited open file description that carries the singleton lock.
     release();
     const abortAt = Date.now();
-    runtime.abortReviewJob!(job.id, "review cancelled");
+    runtime.abortReviewJob!(job.claimToken!, "review cancelled");
     let reacquired = false;
     try {
       const reused = await acquireNativeFileLock(lockPath, 1_000);
@@ -3408,10 +3409,7 @@ test.each([
     const { claimToken: _fixtureClaim, ...unclaimedJob } = reviewJob(description);
     const job = claimToken === undefined ? unclaimedJob : { ...unclaimedJob, claimToken };
     if (claimToken === undefined)
-      expect((await runtime.executeReview(job)).completion).toMatchObject({
-        code: "publication_authority_mismatch",
-        retry: "none",
-      });
+      await expect(runtime.executeReview(job)).rejects.toThrow(`Review job ${job.id} is missing a claim token`);
     else await expect(runtime.executeReview(job)).rejects.toThrow();
     await expect(access(workspaceRoot)).rejects.toThrow();
     expect(
@@ -3977,7 +3975,7 @@ test.each([
         } as unknown as GhGateway),
         createWorktree: async () => {
           expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
-          if (scenario === "cancelled") runtime.abortReviewJob!(job.id, "cancelled during preparation");
+          if (scenario === "cancelled") runtime.abortReviewJob!(job.claimToken!, "cancelled during preparation");
           throw new Error("preparation failed");
         },
       },
@@ -5577,7 +5575,7 @@ test("an abort inside the final PR read terminates its supervised child and star
     expect(sessionStarted).toBeTrue();
     expect(fixture.children().length).toBeGreaterThan(0);
     abortedAt = Date.now();
-    runtime.abortReviewJob!(claimed!.id, "test abort");
+    runtime.abortReviewJob!(claimed!.claimToken!, "test abort");
     const settled = await pending.then(
       () => "resolved",
       () => "rejected",
