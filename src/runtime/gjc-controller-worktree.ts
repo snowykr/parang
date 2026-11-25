@@ -446,6 +446,22 @@ export async function reclaimAuthorizedControllerWorktree(input: {
   }
 }
 
+/**
+ * The end of git's stderr, for a failure's message: the credential and any
+ * user information in a URL are removed, and control characters collapsed.
+ */
+function gitErrorTail(stderr: string, secrets: readonly string[]): string {
+  let text = stderr;
+  for (const secret of secrets) if (secret.length > 0) text = text.split(secret).join("***");
+  text = text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@'"]*@/gi, "$1***@")
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  return text.length > 1_000 ? `...${text.slice(-1_000)}` : text;
+}
+
 /** Creates one writable exact-head review checkout for a single repo/PR/execution claim. */
 export async function createControllerWorktree(input: {
   readonly workspaceRoot: string;
@@ -510,7 +526,10 @@ export async function createControllerWorktree(input: {
       env,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
-    if (result.exitCode !== 0) throw new Error(`git ${args[0]} failed`);
+    if (result.exitCode !== 0) {
+      const tail = gitErrorTail(result.stderr, [input.credential.token, auth]);
+      throw new Error(`git ${args[0]} failed (exit ${result.exitCode})${tail.length === 0 ? "" : `: ${tail}`}`);
+    }
     return result.stdout.trim();
   };
   try {
