@@ -261,6 +261,112 @@ test(
   T,
 );
 
+/** The fixture's v0.2.0 cloned by hand from GitHub, as the bootstrap does: its origin is the GitHub URL. */
+function handCloneRelease(d: Deployment, root: string): void {
+  execFileSync("git", ["-c", "advice.detachedHead=false", "clone", "--quiet", "--branch", "v0.2.0", d.remote, root], {
+    stdio: "ignore",
+  });
+  execFileSync("git", ["-C", root, "remote", "set-url", "origin", GITHUB_URL], { stdio: "ignore" });
+}
+const GITHUB_URL = "https://github.com/acme/parang.git";
+
+test(
+  "production layout: a dirty 0.1.0 tree whose origin is a local directory, without PARANG_UPDATE_REPOSITORY: check, dry run, update, rollback, update again",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      delete d.environment.PARANG_UPDATE_REPOSITORY;
+      // The running tree was cloned from a local directory and has local changes.
+      expect(execFileSync("git", ["-C", d.oldRoot, "remote", "get-url", "origin"], { encoding: "utf8" }).trim()).toBe(
+        d.remote,
+      );
+      writeFileSync(join(d.oldRoot, "package.json"), `${readFileSync(join(d.oldRoot, "package.json"), "utf8")}\n`);
+      writeFileSync(join(d.oldRoot, "local-notes.txt"), "edited on the server\n");
+      handCloneRelease(d, d.newRoot);
+      const deps: UpdateDeps = {
+        ...d.deps(),
+        runAttached: async (argv) => {
+          await runUpdateCommand({ run: argv.at(-1)! }, d.deps()).catch(() => {});
+          return 0;
+        },
+      };
+      const check = await cli(["update", "--check"], deps);
+      expect(check).toMatchObject({ exit: 0, stderr: "" });
+      expect(check.stdout).toContain("Latest release v0.2.0 (2026-11-20T00:00:00Z): update available");
+      const dryRun = await cli(["update", "--dry-run", "--to", "v0.2.0"], deps);
+      expect(dryRun).toMatchObject({ exit: 0, stderr: "" });
+      expect(dryRun.stdout).toContain("ok: release v0.2.0 of acme/parang");
+      expect(dryRun.stdout).toContain("Dry run passed: 0.1.0 -> v0.2.0; nothing was changed");
+      for (const [argv, settled] of [
+        [["update", "--yes", "--foreground"], "new"],
+        [["update", "--rollback", "--yes", "--foreground"], "old"],
+        [["update", "--yes", "--foreground"], "new"],
+      ] as const) {
+        const run = await cli(argv, deps);
+        expect(run.stderr).toBe("");
+        expect(run.exit).toBe(0);
+        expect(run.stdout).toContain(": completed");
+        expectSettled(d, settled);
+      }
+      const releases = d.execCalls.filter((call) => call.argv[0] === "gh" && call.argv[1] === "api");
+      expect(releases.length).toBeGreaterThan(0);
+      for (const call of releases) expect(call.argv[2]).toStartWith("repos/acme/parang/releases/");
+      // The hand-cloned tree is used as it is; nothing was cloned.
+      expect(d.execCalls.some((call) => call.argv[0] === "git" && call.argv.includes("clone"))).toBe(false);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "without a hand clone, the release is cloned from the GitHub origin of the CLI's own tree, or its package.json repository",
+  async () => {
+    for (const source of ["origin", "package.json", "nothing"] as const) {
+      const d = await makeDeployment();
+      try {
+        delete d.environment.PARANG_UPDATE_REPOSITORY;
+        const cliRoot = join(d.root, "cli");
+        if (source === "origin") handCloneRelease(d, cliRoot);
+        if (source === "package.json") {
+          mkdirSync(cliRoot);
+          writeFileSync(
+            join(cliRoot, "package.json"),
+            JSON.stringify({ name: "parang", version: "0.2.0", repository: { type: "git", url: GITHUB_URL } }),
+          );
+        }
+        const clones: string[] = [];
+        d.execOverride = async (argv, options) => {
+          if (argv[0] !== "git" || !argv.includes("clone")) return undefined;
+          clones.push(argv.at(-2)!);
+          // The fixture's "GitHub" is a local repository.
+          return realExec(
+            argv.map((arg) => (arg === GITHUB_URL ? d.remote : arg)),
+            options,
+          );
+        };
+        const dryRun = await cli(["update", "--dry-run"], d.deps({ codeRoot: cliRoot }));
+        if (source === "nothing") {
+          expect(dryRun.exit).toBe(1);
+          expect(dryRun.stderr).toBe(
+            `FAILED: No GitHub repository to update from: the origin of ${d.oldRoot} (${d.remote}), the origin of ${cliRoot} (none), the repository in ${join(cliRoot, "package.json")} (none); set PARANG_UPDATE_REPOSITORY=owner/name\n`,
+          );
+          expect(clones).toEqual([]);
+          continue;
+        }
+        expect(dryRun).toMatchObject({ exit: 0, stderr: "" });
+        expect(dryRun.stdout).toContain("ok: release v0.2.0 of acme/parang");
+        expect(clones).toEqual([GITHUB_URL]);
+        expect(existsSync(join(d.newRoot, "package.json"))).toBe(true);
+      } finally {
+        d.cleanup();
+      }
+    }
+  },
+  T,
+);
+
 test(
   "update reports the real cause of any error: a database file that is not SQLite, a release tag that is not vX.Y.Z",
   async () => {

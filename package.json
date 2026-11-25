@@ -2,6 +2,10 @@
   "name": "parang",
   "version": "0.2.0",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/snowykr/parang.git"
+  },
   "type": "module",
   "engines": {
     "bun": ">=1.4.0"
