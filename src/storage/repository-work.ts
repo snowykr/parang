@@ -5665,7 +5665,10 @@ export class RepositoryWork extends RepositoryLifecycle {
   /**
    * Enqueues the `review.failed` notification of a review that has just ended
    * FAILED, in the caller's transaction; only where a notification target is
-   * configured. Every FAILED transition calls it once.
+   * configured. Every FAILED transition calls it once, except lease recovery
+   * of a review whose POST is fenced (`publication_reconciliation`): that
+   * review may still turn out published, so it is notified only when
+   * reconciliation settles its POST absent (`publication_absent`).
    */
   protected notifyReviewFailed(jobId: string, code: string, timestamp: string): void {
     if (this.options.notifyReviewFailures !== true) return;

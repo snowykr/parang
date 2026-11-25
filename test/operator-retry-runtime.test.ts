@@ -3917,3 +3917,38 @@ for (const via of ["polling", "webhook"] as const)
         },
         T,
       );
+
+test(
+  "a review whose lease expires during its POST waits for reconciliation without a notice, and is notified once when the POST proves absent",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { notify: true });
+    try {
+      w.live.failPost = true;
+      w.live.onPost = () => {
+        // The worker stalls past its lease while the POST is in flight; lease recovery runs.
+        w.database.sqlite.exec(
+          "UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE state = 'RUNNING'",
+        );
+        w.repositories.reconcileExpiredLeases();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      w.live.failPost = false;
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "publication_reconciliation" });
+      // It may still turn out published: no failure notice yet.
+      expect(failureNotices(w)).toBe(0);
+      for (let pass = 0; pass < 4 && w.job(jobId)?.completion_code !== "publication_absent"; pass += 1) {
+        w.database.sqlite.exec(
+          "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')",
+        );
+        await w.controlPass();
+      }
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "publication_absent" });
+      expect(failureNotices(w)).toBe(1);
+      await w.controlPass();
+      expect(failureNotices(w)).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
