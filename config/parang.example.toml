@@ -9,19 +9,24 @@
 # Omit [gjc] to use the service default preset ("review-luna"), which must then
 # be a profile of the GJC agent directory as well. Set gjc.preset
 # only to an exact profile name already present in the service-owned GJC agent
-# directory. Each review execution rereads this file and captures the preset;
-# edits apply to subsequent executions without a daemon restart, including
-# queued reviews. Running reviews keep their captured preset. Use atomic file
+# directory. The review worker rereads this file at the start of each review
+# execution and captures the preset, so an edit applies to the next executions,
+# including queued reviews, without restarting the worker. Running reviews keep
+# their captured preset. Use atomic file
 # replacement: unreadable/invalid configuration fails execution rather than
 # silently using the previous preset. GJC rejects unavailable profile names.
 # The review worker refuses to start when gjc.preset is not a profile of
 # PARANG_GJC_AGENT_DIR; `parang config validate` checks it too when that
 # variable is set.
 # Preset-only changes do not change admission policy or reopen completed work.
-# This reloads only the execution preset, not other daemon configuration.
-# Operate one daemon per durable database. On restart, recovery replays only
-# current exact-head work and observes ambiguous publication attempts before it
-# permits another action.
+# Only the preset is reread; other settings apply when the process that reads
+# them restarts.
+# Operate one daemon and one review worker per durable database. Nothing is
+# replayed on restart: a worker that is stopped puts its running reviews back in
+# the queue (unless their review POST is fenced), and a review left running by a
+# worker that was killed or crashed fails as runtime_recovery, with Retry. A
+# review POST whose result is unknown is reconciled against GitHub before
+# another review of that head can be posted.
 # The verified GitHub login is cached (never the token) in this database. If
 # startup lands inside a GitHub rate-limit window, that cache allows the HTTP
 # dashboard and durable queue to remain available while reconciliation waits.
