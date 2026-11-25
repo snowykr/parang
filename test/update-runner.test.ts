@@ -7,6 +7,7 @@ import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
 import { runUpdateCommand, type UpdateDeps, type UpdateResult } from "../src/cli/update/command.js";
 import { concurrencyTarget, schemaVersion, setConcurrencyTarget, withDatabase } from "../src/cli/update/live-db.js";
+import { renderState } from "../src/cli/update/render.js";
 import { listStates, readState, readUpdateHold, type UpdateState, updateLockPath } from "../src/cli/update/state.js";
 import { systemdServices } from "../src/cli/update/system.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -72,6 +73,17 @@ async function update(d: Deployment, options: Parameters<typeof runUpdateCommand
   return runner();
 }
 
+/** The phase a runner killed at `step` had reached. */
+function recoveredPhase(step: string): string {
+  if (step.startsWith("hold")) return "holding";
+  if (step === "drained") return "draining";
+  if (step.startsWith("stop")) return "stopping";
+  if (step.startsWith("backup")) return "backing_up";
+  if (step.startsWith("switch")) return "switching";
+  if (step.startsWith("start")) return "starting";
+  return "restoring_concurrency";
+}
+
 /** Kills the runner (or recovery) holding the update lock: its process and so its flock are gone. */
 function kill(d: Deployment, _id?: string): void {
   d.locks.get(updateLockPath(d.stateDir))!();
@@ -107,7 +119,14 @@ for (const [step, settled] of UPDATE_STEPS)
         kill(d, id);
         // Until it is recovered, the dead runner's update still shows its hold on the dashboard.
         expect(readUpdateHold(d.stateDir)?.id).toBe(id);
-        const recovered = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+        const logged: string[] = [];
+        const recovered = stateOf(
+          await runUpdateCommand({ status: true }, d.deps({ log: (line) => logged.push(line) })),
+        );
+        // The recovery runs attached; the operator learns how to resume it.
+        expect(logged[0]).toBe(
+          `Recovering update ${id}, whose runner stopped during ${recoveredPhase(step)}; this can take minutes. If it is interrupted, run parang update --status again to resume it.`,
+        );
         expect(recovered.id).toBe(id);
         expect(recovered.outcome).toBe(
           settled === "new"
@@ -248,6 +267,7 @@ test(
       expect(backup.target).toMatchObject({ tag: "v0.2.0", sourceRoot: d.newRoot, schemaVersion: SCHEMA_VERSION });
       const copy = join(d.backupsDir, backup.id, "parang.sqlite");
       expect(withDatabase(copy, schemaVersion)).toBe(OLD_SCHEMA);
+      expect(statSync(copy).mode & 0o777).toBe(0o600);
       expect(
         withDatabase(copy, (database) =>
           database.query("SELECT id FROM review_jobs WHERE id = 'job-after-preflight'").get(),
@@ -347,6 +367,7 @@ test(
       );
       // Its backup holds what runs now: it is gone, and no rollback returns to it.
       expect(existsSync(join(d.backupsDir, state.id))).toBe(false);
+      expect(renderState(state)).toContain(`backup: ${state.id} (removed: it held the version that runs again)`);
       await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(/There is no backup/);
     } finally {
       d.cleanup();
@@ -485,6 +506,7 @@ test(
         ["requeue-1", "a", 7],
         ["cancel-1", "b", 8],
         ["killed-1", "c", 9],
+        ["failed-1", "f", 11],
         ["fenced-1", "e", 10],
       ] as const)
         insertJob(d.databasePath, { id, head: head.repeat(40), pr, state: "RUNNING", leaseExpiresAt: live });
@@ -498,7 +520,9 @@ test(
             VALUES ('action-fenced', 'intent-fenced', ?, 'repo-1', 10, ?, 'key-fenced', 'POST_FENCED', 'formal_review', ?, 'fenced-1', ?, ?)`)
           .run("2".repeat(64), "e".repeat(40), at, at, at);
       });
+      // The 0.1.0 units ignore SIGTERM: systemd kills both after 90 s.
       d.services.workerStopResult = "timeout";
+      d.services.controlStopResult = "timeout";
       d.services.onWorkerStop = () =>
         withDatabase(d.databasePath, (database) => {
           database
@@ -511,16 +535,27 @@ test(
               "UPDATE review_jobs SET state = 'CANCELLED', completion_code = 'claim_cancelled' WHERE id = 'cancel-1'",
             )
             .run();
+          // The control-group SIGTERM killed the review's gh child: the 0.1.0 worker records a runtime failure.
+          database
+            .query("UPDATE review_jobs SET state = 'FAILED', completion_code = 'runtime_failure' WHERE id = 'failed-1'")
+            .run();
         });
       const state = await update(d, { now: true });
       expect(state.outcome).toBe("completed");
       expect(state.workerKilled).toBe(true);
+      expect(state.controlKilled).toBe(true);
       expect(state.stoppedJobs?.map((job) => [job.id, job.outcome])).toEqual([
         ["cancel-1", "cancelled_needs_retry"],
+        ["failed-1", "failed_during_stop"],
         ["fenced-1", "fenced_post_reconciliation"],
         ["killed-1", "killed_runtime_recovery"],
         ["requeue-1", "requeued"],
       ]);
+      const report = renderState(state);
+      expect(report).toContain("stopped failed-1 (repo-1#11): failed during the stop (runtime_failure); press Retry");
+      expect(report).toContain("the worker was killed by its stop timeout");
+      expect(report).toContain("the control plane was killed by its stop timeout");
+      expect(report).toContain("needs Retry: cancel-1, failed-1, killed-1");
       expectSettled(d, "new");
     } finally {
       d.cleanup();
@@ -577,7 +612,9 @@ test(
       ];
       expect(jobs()).toEqual(expected);
       expectSettled(d, "old");
-      expect(existsSync(join(d.backupsDir, updated.backupId!, `pre-rollback-${rolledBack.id}.sqlite`))).toBe(true);
+      expect(statSync(join(d.backupsDir, updated.backupId!, `pre-rollback-${rolledBack.id}.sqlite`)).mode & 0o777).toBe(
+        0o600,
+      );
       // A second rollback to the same backup: the database it replaces no longer has the publication,
       // but it has the jobs the first rollback cancelled, so their head is still never run again.
       await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(

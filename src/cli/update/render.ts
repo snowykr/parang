@@ -1,15 +1,20 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { UpdateResult } from "./command.js";
-import type { StopOutcome } from "./live-db.js";
+import type { StopOutcome, StoppedJob } from "./live-db.js";
 import { runnerUnit, type UpdateState } from "./state.js";
 
-const stopOutcomes: Readonly<Record<StopOutcome, string>> = {
-  requeued: "requeued; the next worker runs it again",
-  fenced_post_reconciliation: "its review POST is fenced; publication reconciliation settles it",
-  cancelled_needs_retry: "cancelled by the stop (claim_cancelled); press Retry to run it again",
-  killed_runtime_recovery:
+const stopOutcomes: Readonly<Record<StopOutcome, (job: StoppedJob) => string>> = {
+  requeued: () => "requeued; the next worker runs it again",
+  fenced_post_reconciliation: () => "its review POST is fenced; publication reconciliation settles it",
+  cancelled_needs_retry: () => "cancelled by the stop (claim_cancelled); press Retry to run it again",
+  failed_during_stop: (job) =>
+    `failed during the stop (${job.completionCode ?? "no code"}); press Retry to run it again`,
+  killed_runtime_recovery: () =>
     "killed by the stop timeout; it fails as runtime_recovery when its lease expires, then Retry runs it",
-  finished: "ended on its own during the stop",
+  finished: (job) => `ended ${job.state} during the stop`,
 };
+const needsRetry = new Set<StopOutcome>(["cancelled_needs_retry", "failed_during_stop", "killed_runtime_recovery"]);
 
 const short = (revision: string): string => revision.slice(0, 12);
 
@@ -23,10 +28,18 @@ export function renderState(state: UpdateState, running?: boolean): string {
     lines.push(
       `  concurrency: ${state.savedConcurrency ?? "default"} saved${state.outcome === undefined ? ", held at 0" : ", restored"}`,
     );
-  if (state.backupId !== undefined) lines.push(`  backup: ${state.backupId}`);
+  if (state.backupId !== undefined)
+    lines.push(
+      existsSync(join(state.settings.backupsDir, state.backupId))
+        ? `  backup: ${state.backupId}`
+        : `  backup: ${state.backupId} (removed: it held the version that runs again)`,
+    );
   if (state.workerKilled) lines.push("  the worker was killed by its stop timeout");
+  if (state.controlKilled) lines.push("  the control plane was killed by its stop timeout");
   for (const job of state.stoppedJobs ?? [])
-    lines.push(`  stopped ${job.id} (${job.repositoryId}#${job.pullRequestNumber}): ${stopOutcomes[job.outcome]}`);
+    lines.push(`  stopped ${job.id} (${job.repositoryId}#${job.pullRequestNumber}): ${stopOutcomes[job.outcome](job)}`);
+  const retry = (state.stoppedJobs ?? []).filter((job) => needsRetry.has(job.outcome)).map((job) => job.id);
+  if (retry.length > 0) lines.push(`  needs Retry: ${retry.join(", ")}`);
   for (const head of state.publishedHeads ?? [])
     lines.push(
       `  published after the backup: ${head.repositoryId}#${head.pullRequestNumber} ${short(head.headSha)} (${head.state})`,

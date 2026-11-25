@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runCli } from "../src/cli/commands.js";
-import { runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
+import { runnerPath, runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
 import { parseEnvFile, setSourceRoot } from "../src/cli/update/env-file.js";
 import { concurrencyTarget, schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
 import { withoutCredentials } from "../src/cli/update/source-tree.js";
@@ -30,6 +30,7 @@ import {
   FAKE_BUN,
   makeDeployment,
   OLD_SCHEMA,
+  WORKER,
 } from "./fixtures/update-deployment.js";
 
 const T = 60_000;
@@ -125,8 +126,13 @@ test(
   async () => {
     const d = await makeDeployment();
     try {
+      // An inactive unit does not stop the update, which starts it; the preflight says so.
+      d.services.units.get(WORKER)!.active = false;
       const dryRun = await cli(["update", "--dry-run"], d.deps());
       expect(dryRun.exit).toBe(0);
+      expect(dryRun.stdout).toContain(`ok: ${WORKER}: inactive (the update starts it)`);
+      expect(dryRun.stdout).toContain(`ok: ${CONTROL}: active`);
+      d.services.units.get(WORKER)!.active = true;
       expect(dryRun.stdout).toContain(`ok: config validate ${d.configPath} with v0.2.0`);
       expect(dryRun.stdout).toContain(`ok: migration dry run: schema ${OLD_SCHEMA} -> ${SCHEMA_VERSION} in `);
       expect(dryRun.stdout).toContain("integrity ok, 0 foreign key violation(s)");
@@ -333,3 +339,12 @@ test(
   },
   T,
 );
+
+test("the runner's PATH drops what `bun run` added to it", () => {
+  expect(
+    runnerPath(
+      "/home/u/sources/v0.2.0/node_modules/.bin:/tmp/bun-node-1a2b3c:/home/u/.bun/bin:/usr/local/bin:/usr/bin:/bin",
+    ),
+  ).toBe("/home/u/.bun/bin:/usr/local/bin:/usr/bin:/bin");
+  expect(runnerPath(undefined)).toBe("/usr/local/bin:/usr/bin:/bin");
+});

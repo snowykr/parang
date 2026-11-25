@@ -175,7 +175,7 @@ async function checkUnits(services: ServiceManager, deployment: Deployment): Pro
         `There is no user unit ${unit} (LoadState=${status.loadState || "unknown"}). parang update upgrades the user-unit deployment described under "User-service installation" in docs/rollout-runbook.md`,
       );
     }
-    lines.push(`${unit}: ${status.activeState}`);
+    lines.push(`${unit}: ${status.activeState}${status.activeState === "active" ? "" : " (the update starts it)"}`);
   }
   return lines;
 }
@@ -392,7 +392,12 @@ async function recoverIfOrphaned(
   const release = await tryUpdateLock(deps, stateDir, `recovery of ${state.id} (pid ${process.pid})`);
   if (release === undefined) return undefined;
   try {
-    return await recoverUpdate(runnerDeps(deps, stateDir), await readState(stateDir, state.id));
+    const orphan = await readState(stateDir, state.id);
+    if (isTerminal(orphan)) return orphan;
+    deps.log(
+      `Recovering ${orphan.kind} ${orphan.id}, whose runner stopped during ${orphan.phase}; this can take minutes. If it is interrupted, run parang update --status again to resume it.`,
+    );
+    return await recoverUpdate(runnerDeps(deps, stateDir), orphan);
   } finally {
     release();
   }
@@ -420,6 +425,14 @@ async function confirmOrRefuse(deps: UpdateDeps, options: UpdateOptions, questio
   if (!(await deps.confirm(question))) throw new UpdateError("Not confirmed; nothing was changed");
 }
 
+/** The operator's PATH for the runner, without the entries `bun run` adds (node_modules/.bin, /tmp/bun-node-*). */
+export function runnerPath(path: string | undefined): string {
+  const entries = (path ?? "")
+    .split(":")
+    .filter((entry) => entry !== "" && !entry.endsWith("/node_modules/.bin") && !/\/bun-node-[^/]*$/.test(entry));
+  return entries.length > 0 ? entries.join(":") : "/usr/local/bin:/usr/bin:/bin";
+}
+
 /** Starts the runner from `state.runnerRoot`: a transient user unit, or attached with --foreground. */
 async function launch(
   deps: UpdateDeps,
@@ -428,7 +441,7 @@ async function launch(
   foreground: boolean,
 ): Promise<UpdateState> {
   const argv = [deployment.bun, "run", "src/cli/bin.ts", "update", "--run", state.id];
-  const env = { PATH: deps.environment.PATH ?? "/usr/bin:/bin", PARANG_UPDATE_STATE_DIR: deployment.stateDir };
+  const env = { PATH: runnerPath(deps.environment.PATH), PARANG_UPDATE_STATE_DIR: deployment.stateDir };
   if (foreground) {
     const exitCode = await deps.runAttached(argv, {
       cwd: state.runnerRoot,

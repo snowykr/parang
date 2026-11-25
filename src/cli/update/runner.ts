@@ -209,6 +209,7 @@ async function stopServices(run: Run): Promise<void> {
   for (const job of stoppedJobs) run.deps.log(`stopped review ${job.id}: ${job.outcome} (${job.state})`);
   await run.step("stop:worker");
   await run.deps.services.stop(run.settings.controlUnit);
+  await run.save({ controlKilled: (await run.deps.services.status(run.settings.controlUnit)).result === "timeout" });
   await run.step("stop:control");
 }
 
@@ -309,6 +310,7 @@ async function restoreBackup(run: Run, backup: BackupMeta): Promise<void> {
     const copy = join(directory, `pre-rollback-${run.state.id}.sqlite`);
     if (!existsSync(copy)) {
       await vacuumInto(settings.databasePath, `${copy}.partial`);
+      await chmod(`${copy}.partial`, 0o600);
       await rename(`${copy}.partial`, copy);
     }
   }

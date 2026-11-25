@@ -67,6 +67,7 @@ export async function createBackup(
   const check = checkDatabase(partial);
   if (check.integrity !== "ok") throw new UpdateError(`The backup failed integrity_check: ${check.integrity}`);
   await syncFile(partial);
+  await chmod(partial, 0o600);
   await rename(partial, database);
   // The schema of the copy itself, not of the preflight: that is what a rollback must start.
   const backupSchema = withDatabase(database, schemaVersion);

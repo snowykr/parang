@@ -69,6 +69,8 @@ export interface UpdateState {
   readonly stoppedJobs?: readonly StoppedJob[];
   /** The stop timeout killed the worker. */
   readonly workerKilled?: boolean;
+  /** The stop timeout killed the control plane. */
+  readonly controlKilled?: boolean;
   readonly publishedHeads?: readonly PublishedHead[];
   readonly cancelledJobs?: readonly CancelledJob[];
   readonly createdAt: string;

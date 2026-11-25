@@ -88,8 +88,10 @@ export type StopOutcome =
   | "requeued"
   /** Its review POST is fenced: publication reconciliation settles it, nothing reruns it. */
   | "fenced_post_reconciliation"
-  /** Cancelled by the stop (the previous release's worker does this); it needs Retry. */
+  /** Cancelled by the stop as claim_cancelled; it needs Retry. */
   | "cancelled_needs_retry"
+  /** Failed during the stop: the stop's SIGTERM killed what the review ran (the 0.1.0 worker does this); it needs Retry. */
+  | "failed_during_stop"
   /** Still RUNNING: the stop timeout killed the worker; when the lease expires it fails as runtime_recovery. */
   | "killed_runtime_recovery"
   /** It ended on its own during the stop. */
@@ -123,7 +125,9 @@ export function classifyStoppedJobs(database: Database, before: readonly Running
             ? "killed_runtime_recovery"
             : state === "CANCELLED" && completionCode === "claim_cancelled"
               ? "cancelled_needs_retry"
-              : "finished";
+              : state === "FAILED"
+                ? "failed_during_stop"
+                : "finished";
     return { ...job, outcome, state, completionCode };
   });
 }

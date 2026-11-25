@@ -936,7 +936,8 @@ cause:
 
 - the environment file sets `PARANG_DATABASE_PATH` and `PARANG_GJC_AGENT_DIR`;
   `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` default as in the stager;
-- `parang.service` and `parang-review-worker.service` are user units (a system
+- `parang.service` and `parang-review-worker.service` are user units; an
+  inactive one is reported as such and started by the update (a system
   unit of that name is refused with a pointer to the appendix);
 - linger is on (`loginctl enable-linger`), unless `--foreground`;
 - `gh auth status` succeeds, and the release is read with
@@ -980,12 +981,15 @@ or `journalctl --user -u parang-update-<id>`. Its state is in
    On a timeout it restores concurrency and stops. `--now` skips the wait.
 3. **Stop:** it stops the worker, proves that the worker and all its sandbox
    processes are gone by taking the database `flock` the worker holds for its
-   lifetime, then stops the control plane. With `--now`, the result lists each
-   review that was running and what the stop did to it: requeued (this
-   version's worker), cancelled `claim_cancelled` and needing Retry (the 0.1.0
-   worker), its review POST fenced and left to publication reconciliation, or
-   killed at the 90-second stop timeout (it fails as `runtime_recovery` when its
-   lease expires; Retry runs it again).
+   lifetime, then stops the control plane. The result says when the 90-second
+   stop timeout killed the worker or the control plane. With `--now`, it lists
+   each review that was running and what the stop did to it: requeued (this
+   version's worker), cancelled `claim_cancelled`, failed during the stop (the
+   0.1.0 worker: the stop's SIGTERM kills the review's processes and the review
+   ends `FAILED`, typically `runtime_failure`), its review POST fenced and left
+   to publication reconciliation, or killed at the 90-second stop timeout (it
+   fails as `runtime_recovery` when its lease expires). The cancelled, failed
+   and killed ones are listed again under "needs Retry".
 4. **Backup:** `VACUUM INTO ~/.local/share/parang/backups/<id>/parang.sqlite`,
    checked with `integrity_check`, with copies of the stager and `parang.env`.
    `meta.json` records the previous source root, version, commit, schema, stager
@@ -1041,8 +1045,12 @@ If the runner dies (killed, host reboot), its lock is released, and the next
 the work by the step the runner had reached (a cancel that was requested ends
 `cancelled`): before the stop it restores concurrency and makes sure both units run;
 after the switch it rolls back to the backup; once both units were healthy on
-the new version it only restores concurrency. A plain `parang update` that did
-such a recovery stops after reporting it; run it again to update.
+the new version it only restores concurrency. That recovery runs in the command
+itself, attached to the terminal, and can take minutes (stopping the 0.1.0 units
+alone takes three); it says so when it starts. If it is interrupted, run
+`parang update --status` again: it resumes from the step the recovery reached.
+A plain `parang update` that did such a recovery stops after reporting it; run
+it again to update.
 
 ### Rollback
 
@@ -1089,6 +1097,14 @@ cd ~/.local/share/parang/sources/v0.2.0
 <PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.0
 <PARANG_BUN_SOURCE> run src/cli/bin.ts update --status
 ```
+
+The 0.1.0 units do not exit on SIGTERM: systemd stops each of them only at its
+90-second stop timeout, with SIGKILL (seen on every stop, in production too). So
+the stop takes about three minutes, and the result says both units were killed.
+Use the default drain, not `--now`: a review still running when the 0.1.0 worker
+is stopped ends `FAILED` (its processes are killed by the SIGTERM) and needs
+Retry. With the drain no review runs at the stop, and nothing is lost but those
+three minutes.
 
 The checks 1 and 3 to 5 under "Upgrading a schema-82 deployment" still come
 first; `update` does what steps 6 to 8 of the manual procedure did. It restores
@@ -1163,9 +1179,11 @@ What the upgrade does to existing state:
   `review_config_changed` and can be retried. Later restarts keep the identities.
   No log line or audit row records this; step 8 checks it with a query.
 - **A review the previous worker was running when it stopped is not resumed.**
-  That worker records it `CANCELLED` `claim_cancelled` and, if its request was
-  still active, replayed it at its own next start; this release does not, and
-  discovery does not admit it again either. It stays cancelled, manual or
+  That worker does not exit on SIGTERM; the stop's SIGTERM kills the review's
+  processes, the review ends `FAILED` (for example `runtime_failure`), or
+  `CANCELLED` `claim_cancelled`, and systemd kills the worker at 90 seconds. The
+  previous worker replayed `claim_cancelled` reviews at its own next start; this
+  release does not, and discovery does not admit them again either. It stays cancelled, manual or
   automatic, and runs again only through Retry: the button on its card (an
   automatic review keeps a card while its review request is open) or
   `parang review retry <job-id>`; without a card or the CLI, request the pull
@@ -1248,8 +1266,8 @@ Before stopping anything, on the running deployment:
    and head (a new job id), unless admission refuses it (for example an automatic
    review whose CI is running or has not passed), in which case it is cancelled
    `review_config_changed`. A `RUNNING` row that is still running when the
-   worker stops in step 6 is cancelled `claim_cancelled` and needs Retry (or
-   **Queue review**), manual or automatic alike.
+   worker stops in step 6 ends `FAILED` (or `CANCELLED` `claim_cancelled`) and
+   needs Retry (or **Queue review**), manual or automatic alike.
 3. Check the provider credential. The review no longer reads the provider
    directory; the host auth broker serves stored credentials only. A key that
    exists only as a variable in `<PARANG_GJC_AGENT_DIR>/.env`, a literal `apiKey`,

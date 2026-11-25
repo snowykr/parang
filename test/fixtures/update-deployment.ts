@@ -156,6 +156,7 @@ export class FakeServices implements ServiceManager {
   /** What a worker stop does to running jobs (the worker's own SIGTERM handling). */
   onWorkerStop: () => void = () => {};
   workerStopResult = "success";
+  controlStopResult = "success";
   /** The worker leaves a process holding the database lock behind. */
   leakWorkerLock = false;
   onDetached: (unit: string, argv: readonly string[]) => void = () => {};
@@ -234,6 +235,7 @@ export class FakeServices implements ServiceManager {
       state.result = this.workerStopResult;
       if (!this.leakWorkerLock) state.releaseLock?.();
     }
+    if (unit === CONTROL && state.active) state.result = this.controlStopResult;
     if (!this.leakWorkerLock || unit !== WORKER) state.releaseLock = undefined;
     state.active = false;
     state.failed = false;
