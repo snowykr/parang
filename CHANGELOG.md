@@ -54,7 +54,7 @@ it backs up the database and rolls back by itself. The manual steps remain in
 - Notifications for failed reviews are sent, per target; before, they never fired (#102).
 - Startup failures print and log their real cause, and the worker refuses an unknown `gjc.preset` at start (#102).
 - An automatic review stopped because its pull request was closed (`pull_request_closed`) or became a draft (`pull_request_draft`, before `head_changed` or `request_not_active`) runs again once the pull request is reopened or ready on the same head with the request still open, on polling and webhooks and with Require passed CI on or off; before, it sometimes stayed cancelled.
-- A review cancelled with `claim_cancelled` or `publication_authority_mismatch` stays in the stopped-jobs list with Retry.
+- A review cancelled with `claim_cancelled`, `publication_authority_mismatch`, `pull_request_draft` or `pull_request_closed` stays in the stopped-jobs list with Retry.
 - A worker shutdown during the review checkout's `git fetch` stops the fetch and requeues the review, instead of waiting for the fetch until the service is killed and the review fails as `runtime_recovery`.
 - A failed git command of the review checkout reports its exit code and the end of git's error output, with the token and URL credentials removed, instead of only `git <command> failed`.
 - Retry of a review a rollback cancelled as `published_before_rollback` is refused (`blocked_published_before_rollback`) and not offered on the card, so it cannot post a second review before discovery records the first; Queue review still reviews the head again.

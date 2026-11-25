@@ -160,6 +160,8 @@ interface World {
   /** Review sessions launched, and GitHub reads of pull request 7. */
   readonly counts: { launches: number; pullRequestReads: number };
   readonly posts: string[];
+  /** The abort signal of each review session launched, in order. */
+  readonly sessionSignals: (AbortSignal | undefined)[];
   control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
   worker: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
   handler: ReturnType<typeof createDashboardHandler>;
@@ -232,6 +234,7 @@ async function makeWorld(
   };
   const counts = { launches: 0, pullRequestReads: 0 };
   const posts: string[] = [];
+  const sessionSignals: (AbortSignal | undefined)[] = [];
   const session: World["session"] = { mode: "ok" };
   const livePullRequest = () => ({
     number: 7,
@@ -357,6 +360,7 @@ async function makeWorld(
     session,
     counts,
     posts,
+    sessionSignals,
     jobs,
     job: (jobId: string) => jobs().find((job) => job.id === jobId),
     actions: () =>
@@ -393,6 +397,7 @@ async function makeWorld(
         createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-retry", cleanup: async () => {} }),
         runReviewSession: async (input) => {
           counts.launches += 1;
+          sessionSignals.push(input.signal);
           const hook = session.hook;
           session.hook = undefined;
           if (hook !== undefined) await hook();
@@ -3671,6 +3676,9 @@ for (const sequence of ["Stop then Retry", "a setting changed and changed back"]
         // Several heartbeats of both runs pass.
         await Bun.sleep(800);
         expect(w.counts.launches).toBe(2);
+        // The earlier run was aborted by its own heartbeat, before the worker stops.
+        expect(w.sessionSignals.map((signal) => signal?.aborted)).toEqual([true, false]);
+        expect(w.repositories.dashboardStatus().concurrency.active).toBe(0);
         expect(w.posts).toEqual(["APPROVE"]);
         expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
         expect(
@@ -3811,7 +3819,12 @@ test(
   T,
 );
 
-for (const code of ["claim_cancelled", "publication_authority_mismatch"] as const)
+for (const code of [
+  "claim_cancelled",
+  "publication_authority_mismatch",
+  "pull_request_draft",
+  "pull_request_closed",
+] as const)
   test(
     `an automatic review ended ${code} is listed with Retry`,
     async () => {
@@ -3823,13 +3836,14 @@ for (const code of ["claim_cancelled", "publication_authority_mismatch"] as cons
           };
           expect(await w.work()).toEqual({ ran: true });
         } else {
-          // As the worker ends a review whose admitted publication authority no longer matches.
+          // As the worker ends a review for that reason; the request is still open.
           w.database.sqlite
             .query("UPDATE review_jobs SET state = 'CANCELLED', completion_code = ?, error = ? WHERE id = ?")
             .run(code, code, jobId);
         }
         expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: code });
         expect(w.repositories.dashboardStatus().jobs).toMatchObject([{ id: jobId, retryable: true }]);
+        expect(await w.card()).toMatchObject({ kind: "INACTIVE", jobId, reason: code, retryable: true });
         expect((await w.cli(["status"])).out).toMatchObject({
           data: { jobs: [{ id: jobId, completionCode: code, retryable: true }] },
         });
@@ -3952,3 +3966,55 @@ test(
   },
   T,
 );
+
+// The same, for a review the pull request's change cancels while it runs: once it is ready and open again, the
+// review is posted once and its earlier run leaves no publication behind.
+for (const change of [
+  "closed during the analysis",
+  "made a draft after the publication was reserved",
+  "made a draft by webhook during the analysis",
+] as const)
+  test(
+    `a running review ${change} is posted once after the pull request is open and ready again`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        if (change === "closed during the analysis")
+          w.session.hook = () => {
+            w.live.state = "CLOSED";
+          };
+        else if (change === "made a draft after the publication was reserved")
+          w.live.onReserved = () => {
+            w.live.isDraft = true;
+          };
+        else {
+          w.repositories.upsertRepository({ ...w.configured, githubHost: "github.com", useWebhook: true });
+          w.session.hook = async () => {
+            w.live.isDraft = true;
+            await deliverPullRequestWebhook(w, "converted_to_draft", "draft-mid-run");
+          };
+        }
+        await w.work();
+        expect(w.job(jobId)?.state).toBe("CANCELLED");
+        expect(w.posts).toEqual([]);
+        await w.controlPass();
+        expect(await w.work()).toEqual({ ran: false });
+
+        w.live.state = "OPEN";
+        w.live.isDraft = false;
+        if (change === "made a draft by webhook during the analysis")
+          await deliverPullRequestWebhook(w, "ready_for_review", "ready");
+        else await w.controlPass();
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.actions().filter((state) => state !== "RELEASED")).toEqual(["CONFIRMED"]);
+        // A run cancelled after its publication was sealed leaves the analysis for the next run to publish.
+        const launches = change === "made a draft after the publication was reserved" ? 1 : 2;
+        expect(w.counts.launches).toBe(launches);
+        await expectSettled(w, ["APPROVE"], launches);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );

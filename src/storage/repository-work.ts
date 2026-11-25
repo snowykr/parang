@@ -469,6 +469,8 @@ function detailRecord(value: JsonValue | undefined): Readonly<Record<string, Jso
 const INACTIVE_JOB_CODES_SQL = `(${[
   "request_not_active",
   "review_request_removed",
+  "pull_request_draft",
+  "pull_request_closed",
   "claim_cancelled",
   "publication_authority_mismatch",
   "publication_prepost_transient",
