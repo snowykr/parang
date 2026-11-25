@@ -464,6 +464,31 @@ function detailRecord(value: JsonValue | undefined): Readonly<Record<string, Jso
     : undefined;
 }
 
+/** The codes of a cancelled review that the stopped-jobs list keeps, with Retry; every failed review is kept too. */
+const INACTIVE_JOB_CODES_SQL = `(${[
+  "request_not_active",
+  "review_request_removed",
+  "claim_cancelled",
+  "publication_authority_mismatch",
+  "publication_prepost_transient",
+  "publication_ambiguous",
+  "publication_duplicate_active",
+  "publication_reconciliation",
+  "publication_retry_exhausted",
+  "self_review_unpublishable",
+  "publication_reconciled",
+  "legacy_publication_unprovable",
+  "head_changed",
+  "base_changed",
+  "description_changed",
+  "review_config_changed",
+  "controller_policy_changed",
+  "ci_running",
+  "ci_not_authorized",
+]
+  .map((code) => `'${code}'`)
+  .join(", ")})`;
+
 const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["runtime_failure", "Review execution failed."],
   ["retryable_lane_runtime_failure", "Review execution failed."],
@@ -3215,7 +3240,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('FAILED', 'CANCELLED')
-      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'description_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
+      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ${INACTIVE_JOB_CODES_SQL} OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
       AND (review_jobs.completion_code IS NULL OR review_jobs.completion_code <> 'request_not_active' OR EXISTS (
         SELECT 1 FROM review_requests AS active_request
         WHERE active_request.repository_id = review_jobs.repository_id
@@ -3274,7 +3299,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       JOIN review_requests ON review_requests.repository_id = review_jobs.repository_id AND review_requests.pull_request_number = review_jobs.pull_request_number AND review_requests.head_sha = review_jobs.head_sha
       WHERE review_requests.cleared_at IS NULL AND review_jobs.state IN ('FAILED', 'CANCELLED')
-      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'description_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
+      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ${INACTIVE_JOB_CODES_SQL} OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`)
       .all(LEGACY_PUBLICATION_STALE_ERROR);

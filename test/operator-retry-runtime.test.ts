@@ -3792,3 +3792,32 @@ test(
   },
   T,
 );
+
+for (const code of ["claim_cancelled", "publication_authority_mismatch"] as const)
+  test(
+    `an automatic review ended ${code} is listed with Retry`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        if (code === "claim_cancelled") {
+          w.session.hook = () => {
+            w.worker.abortReviewJob?.(latestClaim(w, jobId), "review claim revoked");
+          };
+          expect(await w.work()).toEqual({ ran: true });
+        } else {
+          // As the worker ends a review whose admitted publication authority no longer matches.
+          w.database.sqlite
+            .query("UPDATE review_jobs SET state = 'CANCELLED', completion_code = ?, error = ? WHERE id = ?")
+            .run(code, code, jobId);
+        }
+        expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: code });
+        expect(w.repositories.dashboardStatus().jobs).toMatchObject([{ id: jobId, retryable: true }]);
+        expect((await w.cli(["status"])).out).toMatchObject({
+          data: { jobs: [{ id: jobId, completionCode: code, retryable: true }] },
+        });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
