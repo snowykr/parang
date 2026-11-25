@@ -95,6 +95,8 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
     "description_changed",
     "request_not_active",
     "review_request_removed",
+    "pull_request_closed",
+    "pull_request_draft",
     "review_config_changed",
     "controller_policy_changed",
     "ci_not_authorized",
@@ -782,6 +784,8 @@ export type RetryReviewOutcome =
   | "terminal"
   /** The review was already published for that head and request. */
   | "blocked_publication_committed"
+  /** A rollback cancelled the review because its head was published before the rollback. */
+  | "blocked_published_before_rollback"
   /** A review POST for the head it would review is still being reconciled. */
   | "blocked_publication_unresolved"
   /** The pull request is closed or merged. */

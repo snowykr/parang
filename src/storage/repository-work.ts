@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { ROLLBACK_CANCEL_CODE } from "../cli/update/live-db.js";
 import { requiresPassedCi } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { isGitHubRepositoryName, isGitHubRepositoryOwner, isGitHubUserLogin } from "../github-user/types.js";
@@ -464,6 +465,33 @@ function detailRecord(value: JsonValue | undefined): Readonly<Record<string, Jso
     : undefined;
 }
 
+/** The codes of a cancelled review that the stopped-jobs list keeps, with Retry; every failed review is kept too. */
+const INACTIVE_JOB_CODES_SQL = `(${[
+  "request_not_active",
+  "review_request_removed",
+  "pull_request_draft",
+  "pull_request_closed",
+  "claim_cancelled",
+  "publication_authority_mismatch",
+  "publication_prepost_transient",
+  "publication_ambiguous",
+  "publication_duplicate_active",
+  "publication_reconciliation",
+  "publication_retry_exhausted",
+  "self_review_unpublishable",
+  "publication_reconciled",
+  "legacy_publication_unprovable",
+  "head_changed",
+  "base_changed",
+  "description_changed",
+  "review_config_changed",
+  "controller_policy_changed",
+  "ci_running",
+  "ci_not_authorized",
+]
+  .map((code) => `'${code}'`)
+  .join(", ")})`;
+
 const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["runtime_failure", "Review execution failed."],
   ["retryable_lane_runtime_failure", "Review execution failed."],
@@ -471,6 +499,7 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["review_session_stale", "Review execution exceeded its deadline."],
   ["timeout", "Review execution timed out."],
   ["rate_limited", "Rate limiting interrupted review execution."],
+  ["github_unavailable", "GitHub could not be read."],
   ["cancelled_by_dashboard", "Stopped from the dashboard."],
   ["cancelled_by_chat", "Stopped from chat."],
   ["operator_stopped", "Stopped by the operator."],
@@ -485,6 +514,7 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["request_not_active", "Review request is no longer active."],
   ["review_request_removed", "Pull request closed, merged, or no longer requests this review."],
   ["pull_request_closed", "Pull request was closed or merged."],
+  ["pull_request_draft", "Pull request was converted to a draft."],
   ["ci_not_authorized", "CI no longer authorizes this review."],
   ["self_review_unpublishable", "Self-review comments are disabled for this repository."],
   ["owner_confirmation_required", "Review requires owner confirmation."],
@@ -1062,8 +1092,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     // formal review answers it - the same exact-head evidence that keeps a
     // queued job from being claimed.
     const attempt = this.database.sqlite
-      .query<{ state: JobState; head_sha: string; answered: number }, [string, number]>(
-        `SELECT attempt.state, attempt.head_sha, EXISTS (
+      .query<{ state: JobState; head_sha: string; completion_code: string | null; answered: number }, [string, number]>(
+        `SELECT attempt.state, attempt.head_sha, attempt.completion_code, EXISTS (
             SELECT 1 FROM completed_review_snapshots AS completed
             WHERE completed.repository_id = attempt.repository_id
               AND completed.pull_request_number = attempt.pull_request_number
@@ -1092,6 +1122,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       .get(job.repository_id, job.pull_request_number);
     if (attempt === null || attempt === undefined) return { outcome: "not_found" };
     if (attempt.state === "COMPLETED" || attempt.answered === 1) return { outcome: "blocked_publication_committed" };
+    // The restored database does not know of the review published before the
+    // rollback until discovery records it; a retry would post a second one.
+    if (attempt.state === "CANCELLED" && attempt.completion_code === ROLLBACK_CANCEL_CODE)
+      return { outcome: "blocked_published_before_rollback" };
     if (
       headSha !== null &&
       !unresolvedPost &&
@@ -3214,7 +3248,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('FAILED', 'CANCELLED')
-      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'description_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
+      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ${INACTIVE_JOB_CODES_SQL} OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
       AND (review_jobs.completion_code IS NULL OR review_jobs.completion_code <> 'request_not_active' OR EXISTS (
         SELECT 1 FROM review_requests AS active_request
         WHERE active_request.repository_id = review_jobs.repository_id
@@ -3273,7 +3307,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       JOIN review_requests ON review_requests.repository_id = review_jobs.repository_id AND review_requests.pull_request_number = review_jobs.pull_request_number AND review_requests.head_sha = review_jobs.head_sha
       WHERE review_requests.cleared_at IS NULL AND review_jobs.state IN ('FAILED', 'CANCELLED')
-      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'description_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
+      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ${INACTIVE_JOB_CODES_SQL} OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`)
       .all(LEGACY_PUBLICATION_STALE_ERROR);
@@ -4919,9 +4953,16 @@ export class RepositoryWork extends RepositoryLifecycle {
         Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)
           ? existing.request_epoch
           : undefined;
+      // A review cancelled because its pull request became a draft or was
+      // closed owns nothing: the same request observed on the ready, open
+      // head runs it again.
       const ownsEvidenceEpoch =
         existing !== null &&
         existing !== undefined &&
+        !(
+          existing.state === "CANCELLED" &&
+          (existing.completion_code === "pull_request_draft" || existing.completion_code === "pull_request_closed")
+        ) &&
         [
           epoch,
           ...(endedRetryRequestEpoch === undefined ? [] : [{ ...epoch, requestEpoch: endedRetryRequestEpoch }]),
@@ -5626,7 +5667,10 @@ export class RepositoryWork extends RepositoryLifecycle {
   /**
    * Enqueues the `review.failed` notification of a review that has just ended
    * FAILED, in the caller's transaction; only where a notification target is
-   * configured. Every FAILED transition calls it once.
+   * configured. Every FAILED transition calls it once, except lease recovery
+   * of a review whose POST is fenced (`publication_reconciliation`): that
+   * review may still turn out published, so it is notified only when
+   * reconciliation settles its POST absent (`publication_absent`).
    */
   protected notifyReviewFailed(jobId: string, code: string, timestamp: string): void {
     if (this.options.notifyReviewFailures !== true) return;
