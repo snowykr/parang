@@ -9,6 +9,17 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Changed
+
+- Gajae Code 0.22.0 to 0.22.2 for the control plane and the review worker. For
+  the `openai-codex` provider this brings the 0.22.1 fixes: a pooled Codex
+  WebSocket that reconnects no longer sends a delta input that drops the turn's
+  context, the default stream idle and first-event timeouts are 900 s instead of
+  120 s/100 s, and the legacy `conversation_id` header is no longer sent. 0.22.2
+  stores each ChatGPT workspace of one Codex login as its own credential, in the
+  organization fields `agent.db` already has; the auth schema is unchanged, so a
+  rollback to a release on 0.20 or 0.22.0 still reads it.
+
 ## [0.2.0] - 2026-11-25
 
 Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
