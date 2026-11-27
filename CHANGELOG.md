@@ -9,6 +9,11 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-11-28
+
+A queued manual review now runs after a deploy that changes the review policy, even
+when four or more requested reviews wait ahead of it. Update from 0.2.3 with `parang update`.
+
 ### Fixed
 
 - After a deploy with another review policy, a queued manual review of a repository that is not listed (a pull request reviewed without registering its repository) or that has automatic reviews off runs again by its priority within one CI pass. The deploy queues each queued or running review again under the new review identity, and a review is claimed only once CI of its head has been read under that identity. That read came only from the pending-CI pass, which reads four heads per pass and puts requested heads first: a manual review has no review request, so while four or more requested heads were waiting it was never read. In production, a critical manual review of an unregistered repository stayed queued for more than ten minutes while lower-priority reviews ran, on the 0.2.2 and 0.2.3 deploys, until it was stopped and retried from the dashboard. Each CI pass now first reads, up to 25, the queued heads that have no CI observation under the current review identity, highest priority first; the same holds after a repository setting change queues reviews again. Only heads with queued work are read: a repository that is not listed or is switched off still gets no review-request discovery (#137).
