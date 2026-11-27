@@ -9,6 +9,13 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-11-28
+
+The first review on 0.2.2 ran into its one-hour deadline: one critic's model response
+was held back by the openai-codex provider for about 38 minutes and then delivered in
+a burst that blocked the review process. The host now cancels a critic that stalls or
+runs too long and recovers the axis or moves on. Update from 0.2.2 with `parang update`.
+
 ### Added
 
 - `parang review priority <job-id|url> <level>` changes a queued review's priority from the CLI, as the dashboard's priority menu does: `critical`, `high`, `normal` or `low` (100, 50, 0, -50, in any case) or an integer from -100 to 100. A pull-request URL names that pull request's queued review, in a listed repository or one reviewed only manually. It returns `{status: updated, jobId, priority}`, and fails with `NOT_FOUND` when nothing is queued and `CONFLICT` when the review is running or finished (control operation `review.priority`) (#133).
@@ -26,7 +33,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
   (`github-<sha256>` for a manually reviewed repository, the 0.1.0 slug for a
   registered one). This holds for running, completed, failed, and cancelled
   attempts, including those of a removed repository or of one reviewed without
-  being registered. The stop and dismiss dialogs name the repository the same way.
+  being registered. The stop and dismiss dialogs name the repository the same way (#132).
 
 ## [0.2.2] - 2026-11-28
 
