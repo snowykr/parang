@@ -2,10 +2,18 @@ import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-s
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import { sha256Hex } from "../contracts/canonical.js";
 import {
+  REVIEW_CRITIC_FAILURE_CAUSES,
   REVIEW_CRITIC_REJECTIONS,
+  REVIEW_PROVIDER_FAILURE_CLASSES,
   REVIEW_TASK_REFUSALS,
   type ReviewCriticEvidenceSummary,
 } from "./gjc-review-evidence.js";
+import {
+  emptySteeringSummary,
+  REVIEW_STEERING_REASONS,
+  REVIEW_STEERING_TURN_LIMIT,
+  type ReviewSteeringSummary,
+} from "./gjc-review-steering.js";
 
 const ROLES = ["coordinator", "critic", "executor", "planner", "architect", "researcher", "other"] as const;
 const STAGES = [
@@ -113,6 +121,11 @@ export interface ReviewExecutionDiagnostics {
    * before the field existed.
    */
   criticEvidence?: ReviewCriticEvidenceSummary;
+  /**
+   * Follow-up turns the review process sent the coordinator, by fixed reason.
+   * Absent in files written before the field existed.
+   */
+  steering?: ReviewSteeringSummary;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -171,7 +184,24 @@ export class ReviewDiagnosticsObserver {
     elapsedMs: 0,
     abortRequested: false,
     terminalAssistantAccepted: false,
-    criticEvidence: { rejection: null, unscheduledInitialCalls: 0, lastRefusal: null },
+    criticEvidence: {
+      rejection: null,
+      unscheduledInitialCalls: 0,
+      lastRefusal: null,
+      criticFailures: {
+        total: 0,
+        replacements: 0,
+        byCause: Object.fromEntries(REVIEW_CRITIC_FAILURE_CAUSES.map((cause) => [cause, 0])) as Record<
+          (typeof REVIEW_CRITIC_FAILURE_CAUSES)[number],
+          number
+        >,
+        byFailureClass: Object.fromEntries(REVIEW_PROVIDER_FAILURE_CLASSES.map((name) => [name, 0])) as Record<
+          (typeof REVIEW_PROVIDER_FAILURE_CLASSES)[number],
+          number
+        >,
+      },
+    },
+    steering: emptySteeringSummary(),
     observedEvents: 0,
     counterLimit: MAX_NUMBER,
     eventNames: EVENTS,
@@ -205,16 +235,24 @@ export class ReviewDiagnosticsObserver {
     this.dirty = true;
   }
 
-  /** Copies only the gate's fixed rule code and counter. */
+  /** Copies only the gate's fixed rule codes and counters. */
   setCriticEvidence(summary: ReviewCriticEvidenceSummary): void {
     const current = this.data.criticEvidence;
     if (
       current?.rejection === summary.rejection &&
       current.unscheduledInitialCalls === summary.unscheduledInitialCalls &&
-      current.lastRefusal === summary.lastRefusal
+      current.lastRefusal === summary.lastRefusal &&
+      JSON.stringify(current.criticFailures) === JSON.stringify(summary.criticFailures)
     )
       return;
-    this.data.criticEvidence = { ...summary };
+    this.data.criticEvidence = JSON.parse(JSON.stringify(summary)) as ReviewCriticEvidenceSummary;
+    this.dirty = true;
+  }
+
+  /** Copies only the fixed steering counters. */
+  setSteering(summary: ReviewSteeringSummary): void {
+    if (JSON.stringify(this.data.steering) === JSON.stringify(summary)) return;
+    this.data.steering = JSON.parse(JSON.stringify(summary)) as ReviewSteeringSummary;
     this.dirty = true;
   }
 
@@ -506,13 +544,36 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "aggregates",
     "childLifecycle",
   ] as const;
-  const root = objectWithOptional(value, requiredRootKeys, ["hardening", "criticEvidence"]);
+  const root = objectWithOptional(value, requiredRootKeys, ["hardening", "criticEvidence", "steering"]);
+  if (Object.hasOwn(root, "steering")) {
+    const steering = object(root.steering, ["turns", "byReason", "unresolved"]);
+    number(steering.turns, REVIEW_STEERING_TURN_LIMIT);
+    counters(steering.byReason, REVIEW_STEERING_REASONS);
+    if (sumCounters(Object.values(steering.byReason as Record<string, number>)) !== steering.turns) invalid();
+    if (steering.unresolved !== null) enumeration(steering.unresolved, REVIEW_STEERING_REASONS);
+  }
   if (Object.hasOwn(root, "hardening")) enumeration(root.hardening, REVIEW_HARDENING_RESULTS);
   if (Object.hasOwn(root, "criticEvidence")) {
-    const evidence = object(root.criticEvidence, ["rejection", "unscheduledInitialCalls", "lastRefusal"]);
+    // `criticFailures` is absent in files written before the field existed.
+    const evidence = objectWithOptional(
+      root.criticEvidence,
+      ["rejection", "unscheduledInitialCalls", "lastRefusal"],
+      ["criticFailures"],
+    );
     if (evidence.rejection !== null) enumeration(evidence.rejection, REVIEW_CRITIC_REJECTIONS);
     number(evidence.unscheduledInitialCalls);
     if (evidence.lastRefusal !== null) enumeration(evidence.lastRefusal, REVIEW_TASK_REFUSALS);
+    if (Object.hasOwn(evidence, "criticFailures")) {
+      const failures = object(evidence.criticFailures, ["total", "replacements", "byCause", "byFailureClass"]);
+      number(failures.total);
+      number(failures.replacements);
+      counters(failures.byCause, REVIEW_CRITIC_FAILURE_CAUSES);
+      counters(failures.byFailureClass, REVIEW_PROVIDER_FAILURE_CLASSES);
+      const byCause = failures.byCause as Record<string, number>;
+      const byClass = failures.byFailureClass as Record<string, number>;
+      if (sumCounters(Object.values(byCause)) !== failures.total) invalid();
+      if (sumCounters(Object.values(byClass)) > byCause.retry_exhausted!) invalid();
+    }
   }
   if (root.schema !== "parang.review-execution-diagnostics.v2") invalid();
   if (

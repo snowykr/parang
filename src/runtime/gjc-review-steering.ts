@@ -1,0 +1,234 @@
+import { fileURLToPath } from "node:url";
+import {
+  type NativeReviewAnalysis,
+  type ReviewResultError,
+  resultJsonCandidates,
+  validateNativeReviewEvidence,
+} from "../review/analysis.js";
+import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
+import type { ReviewCriticAxis } from "./gjc-review-evidence.js";
+
+/**
+ * In-session steering: when the coordinator ends its turn with a run the host
+ * would reject, the review process sends it one more user message saying what to
+ * fix, at most this many times in a run. The host's own checks stay authoritative;
+ * steering only avoids discarding a run that one more turn can repair.
+ */
+export const REVIEW_STEERING_TURN_LIMIT = 3;
+/** Why a steering turn was sent, as fixed codes for retained diagnostics. */
+export const REVIEW_STEERING_REASONS = [
+  /** No critic was ever scheduled: launch the initial five. */
+  "critic_launch",
+  /** An axis has no completed critic and none running: relaunch it. */
+  "critic_replacement",
+  /** Critic work was unfinished, or finished after the last final message. */
+  "critic_await",
+  /** The last assistant message was missing, empty, had tool calls or stopped on an error. */
+  "final_message",
+  /** The final text failed the host result check. */
+  "result_check",
+  /** A finding quotes text its file does not hold at the cited revision. */
+  "evidence",
+  /** A repaired result changed the findings or verdict of an earlier one. */
+  "substance",
+] as const;
+export type ReviewSteeringReason = (typeof REVIEW_STEERING_REASONS)[number];
+/** Counts only: no message, result text, path or rule detail is retained. */
+export interface ReviewSteeringSummary {
+  turns: number;
+  byReason: Record<ReviewSteeringReason, number>;
+  /** The reason still failing when the run ended unaccepted, or null. */
+  unresolved: ReviewSteeringReason | null;
+}
+
+export function emptySteeringSummary(): ReviewSteeringSummary {
+  return {
+    turns: 0,
+    byReason: Object.fromEntries(REVIEW_STEERING_REASONS.map((reason) => [reason, 0])) as Record<
+      ReviewSteeringReason,
+      number
+    >,
+    unresolved: null,
+  };
+}
+
+/**
+ * The commits the host admitted, from the lines it writes ahead of the prompt.
+ * The first occurrence is host-owned; untrusted context follows the prompt.
+ */
+export function admittedCommits(prompt: string): { headSha: string; baseSha: string } | undefined {
+  const head = /^Admitted head: ([0-9a-f]{40}|[0-9a-f]{64})$/m.exec(prompt)?.[1];
+  const base = /^Admitted base: ([0-9a-f]{40}|[0-9a-f]{64})$/m.exec(prompt)?.[1];
+  return head && base ? { headSha: head, baseSha: base } : undefined;
+}
+
+type ReadEvidence = (selection: readonly string[]) => Promise<string>;
+
+/**
+ * Runs the host's git evidence helper the way the host does, here inside the
+ * review sandbox: Bun ignores the checkout's bunfig and dotenv, git gets no
+ * system or global configuration, and the read is bounded and abortable.
+ */
+export function reviewEvidenceReader(checkout: string, signal: AbortSignal): ReadEvidence {
+  const helper = fileURLToPath(new URL("./git-evidence-process.ts", import.meta.url));
+  return async (selection) => {
+    signal.throwIfAborted();
+    const child = Bun.spawn([process.execPath, ...BUN_UNTRUSTED_CWD_ARGS, helper, ...selection], {
+      cwd: checkout,
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_SYSTEM: "/dev/null",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_TERMINAL_PROMPT: "0",
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: 30_000,
+      signal,
+    });
+    const [bytes, code] = await Promise.all([new Response(child.stdout).bytes(), child.exited]);
+    if (code !== 0) throw new Error("Unable to read immutable finding evidence bytes");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  };
+}
+
+/**
+ * Indices of findings the host's evidence check would reject after re-anchoring:
+ * the cited file does not exist at that revision or does not hold the quote.
+ */
+export async function rejectedEvidence(analysis: NativeReviewAnalysis, read: ReadEvidence): Promise<number[]> {
+  const rejected: number[] = [];
+  for (const [index, finding] of analysis.findings.entries()) {
+    try {
+      await validateNativeReviewEvidence(
+        { ...analysis, findings: [finding] },
+        (revision, path, startLine, endLine) => read([revision, path, String(startLine), String(endLine)]),
+        (revision, path) => read([revision, path]),
+      );
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      rejected.push(index);
+    }
+  }
+  return rejected;
+}
+
+/** What a repair turn may not change: the findings' count and dispositions, and the verdict. */
+export interface ReviewSubstance {
+  /** True when every finding and the verdict were read from a result that passed the result check. */
+  readonly checked: boolean;
+  /** The verdict a checked result states; null for an unchecked one. */
+  readonly verdict: string | null;
+  /** Whether the result states a verdict other than exactly APPROVED (`null` included). */
+  readonly nonApproval: boolean;
+  readonly count: number;
+  /**
+   * Blocking findings; a repair may not lower it. For an unchecked result, a P0
+   * or P1 finding counts unless it says exactly `blocking: false`.
+   */
+  readonly blocking: number;
+  /** Whether any finding has severity P0 or P1. */
+  readonly severe: boolean;
+  /** Each finding's severity, blocking flag and axes, sorted: the findings as a multiset. */
+  readonly dispositions: readonly string[];
+}
+
+type FindingLike = { severity?: unknown; blocking?: unknown; axes?: unknown } | null;
+const isSevere = (finding: FindingLike) => finding?.severity === "P0" || finding?.severity === "P1";
+
+export function analysisSubstance(analysis: NativeReviewAnalysis): ReviewSubstance {
+  return {
+    checked: true,
+    verdict: analysis.verdict,
+    nonApproval: analysis.verdict !== "APPROVED",
+    count: analysis.findings.length,
+    blocking: analysis.findings.filter((finding) => finding.blocking).length,
+    severe: analysis.findings.some(isSevere),
+    dispositions: analysis.findings
+      .map((finding) => JSON.stringify([finding.severity, finding.blocking, [...new Set(finding.axes)].sort()]))
+      .sort(),
+  };
+}
+
+/**
+ * What a result that fails the result check still states, read from every JSON
+ * object the host check could read in it (the whole text, or each top-level
+ * `{…}` span, so two objects are not a way around it): the largest finding and
+ * blocking counts any of them states, whether any has a P0 or P1 finding, and
+ * whether any states a verdict other than APPROVED. Undefined when none has a
+ * findings list.
+ */
+export function rawSubstance(text: string): ReviewSubstance | undefined {
+  const results = resultJsonCandidates(text)
+    .map((value) => value as { findings?: unknown; verdict?: unknown } | null)
+    .filter((result) => Array.isArray(result?.findings));
+  if (results.length === 0) return undefined;
+  const findings = results.map((result) => result!.findings as FindingLike[]);
+  return {
+    checked: false,
+    verdict: null,
+    nonApproval: results.some((result) => Object.hasOwn(result as object, "verdict") && result!.verdict !== "APPROVED"),
+    count: Math.max(...findings.map((list) => list.length)),
+    blocking: Math.max(
+      ...findings.map(
+        (list) =>
+          list.filter((finding) => finding?.blocking === true || (isSevere(finding) && finding?.blocking !== false))
+            .length,
+      ),
+    ),
+    severe: findings.some((list) => list.some(isSevere)),
+    dispositions: [],
+  };
+}
+
+/** Whether `next`, a result that passed the result check, keeps everything `baseline` established. */
+export function sameSubstance(baseline: ReviewSubstance, next: ReviewSubstance): boolean {
+  if (baseline.count !== next.count || next.blocking < baseline.blocking) return false;
+  if (baseline.checked)
+    return (
+      baseline.verdict === next.verdict &&
+      baseline.dispositions.every((disposition, index) => disposition === next.dispositions[index])
+    );
+  // An unchecked result's own verdict is not authoritative, but one that did not
+  // approve with a P0 or P1 finding may not become an approval: a verdict
+  // mismatch there is cleared only by marking the finding blocking.
+  return !(baseline.severe && baseline.nonApproval && !next.nonApproval);
+}
+
+const HOST = "[Parang review host]";
+const RETURN = "then return the final JSON object as your final message.";
+
+export const steeringMessages = {
+  critic_launch: (): string =>
+    `${HOST} No critic was scheduled. Launch the five initial critics in ONE task call: agent critic, task ids exactly A1, A2, A3, A4 and A5, explicit inheritContext none on every task, and the SDK-required spawnPlan. Await them, ${RETURN}`,
+  critic_replacement: (axes: readonly ReviewCriticAxis[]): string =>
+    `${HOST} ${axes.length === 1 ? "Axis" : "Axes"} ${axes.join(", ")} still ${axes.length === 1 ? "needs" : "need"} a completed critic: the critic failed or finished without submitting through yield. Relaunch ${axes.length === 1 ? "it" : "each"} in one task call: agent critic, task id exactly the axis id, explicit inheritContext none, and that axis's original review context only, never other critics' conclusions. Await ${axes.length === 1 ? "it" : "them"}, ${RETURN}`,
+  critic_await: (settled: boolean): string =>
+    settled
+      ? `${HOST} Critic work finished after your last message. Collect any critic results you have not read and reconcile them, ${RETURN}`
+      : `${HOST} Critic work is still running. Use subagent await until every critic has finished, ${RETURN}`,
+  final_message: (): string =>
+    `${HOST} Your last message is not a final result. Return exactly one JSON object per the schema as your final message, with no tool calls and no other text.`,
+  /** `severe`: the failing result has a P0 or P1 finding, so a verdict mismatch must not become an approval. */
+  result_check: (error: ReviewResultError, severe: boolean): string =>
+    `${HOST} Your result failed the host result check \`${error.code}\`${error.path === undefined ? "" : ` at \`${error.path}\``} (${error.message}).${
+      error.code !== "verdict_mismatch"
+        ? ""
+        : severe
+          ? " A verdict other than APPROVED needs a blocking finding, and a P0 or P1 defect is blocking: mark it blocking and keep the verdict."
+          : " A verdict other than APPROVED needs a blocking finding: mark the defect it stands for blocking, or state APPROVED."
+    } Return the full corrected JSON object as your final message; change only what that rule requires.`,
+  evidence: (analysis: NativeReviewAnalysis, indices: readonly number[]): string =>
+    `${HOST} ${indices
+      .map((index) => {
+        const evidence = analysis.findings[index]!.evidence;
+        return `findings[${index}] quotes text not present in ${evidence.path} at ${evidence.revision}.`;
+      })
+      .join(
+        " ",
+      )} Re-read the file at that admitted revision and quote it exactly, or correct the path or revision. Change only those findings' evidence and return the full JSON object as your final message.`,
+  substance: (baseline: ReviewSubstance): string =>
+    `${HOST} Your corrected result changed the findings or verdict of your earlier result (${baseline.count} findings, ${baseline.blocking} blocking${baseline.checked && baseline.verdict ? `, verdict ${baseline.verdict}` : ""}). Restore every earlier finding with its severity, blocking and axes${baseline.checked ? " and the earlier verdict" : ""}, keep only the requested corrections, and return the full JSON object as your final message.`,
+};

@@ -11,7 +11,31 @@ import {
   ReviewDiagnosticsObserver,
   type ReviewExecutionDiagnostics,
 } from "../src/runtime/gjc-review-diagnostics.js";
+import {
+  REVIEW_CRITIC_FAILURE_CAUSES,
+  REVIEW_PROVIDER_FAILURE_CLASSES,
+  type ReviewCriticFailureCause,
+  type ReviewCriticFailures,
+} from "../src/runtime/gjc-review-evidence.js";
+import { emptySteeringSummary, REVIEW_STEERING_TURN_LIMIT } from "../src/runtime/gjc-review-steering.js";
 import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
+
+/** The fixed failure counters, all zero except the entries given. */
+function failures(
+  byCause: Partial<Record<ReviewCriticFailureCause, number>> = {},
+  replacements = 0,
+  byFailureClass: Record<string, number> = {},
+): ReviewCriticFailures {
+  return {
+    total: Object.values(byCause).reduce((sum, n) => sum + n, 0),
+    replacements,
+    byCause: { ...Object.fromEntries(REVIEW_CRITIC_FAILURE_CAUSES.map((cause) => [cause, 0])), ...byCause },
+    byFailureClass: {
+      ...Object.fromEntries(REVIEW_PROVIDER_FAILURE_CLASSES.map((name) => [name, 0])),
+      ...byFailureClass,
+    },
+  } as ReviewCriticFailures;
+}
 
 const secret = "credential-secret-prose-DO-NOT-RETAIN";
 const sessionId = "df5311b2-3a0e-4e3b-bc34-a1d2e3f45678";
@@ -614,9 +638,20 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     subscribe: (fn) => { listener = fn; return () => { listener = undefined; }; },
     getSubagentLifecycleStatuses: () => statuses,
     activateModelProfileForControl: async () => true,
+    waitForIdle: async () => {},
+    getAsyncJobSnapshot: () => null,
+    formatCompactContext: () => "",
     prompt: async () => {
       listener({ type: "agent_start" });
+      // A steering turn answers with the same final message and no new critic work.
+      const repeat = session.prompted;
+      session.prompted = true;
       const final = { role: "assistant", stopReason: ${JSON.stringify(mode === "error" ? "error" : mode === "aborted" ? "aborted" : "stop")}, content: [{ type: "text", text: ${JSON.stringify(mode === "ok" && critics === "complete" ? "terminal-only-result" : JSON.stringify({ schemaVersion: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), verdict: "APPROVED", summary: secret, findings: [], verification: [], limitations: [], axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }])) }))} }, ...(${JSON.stringify(mode)} === "tool" ? [{ type: "toolCall", id: "call", name: "read", arguments: {} }] : [])] };
+      if (repeat) {
+        session.state.messages.push(final);
+        listener({ type: "message_end", message: final });
+        return;
+      }
       if (${JSON.stringify(critics)} === "late") {
         session.state.messages.push(final);
         listener({ type: "message_end", message: final });
@@ -722,20 +757,43 @@ test.each([
 });
 
 test.each([
-  ["none", "incomplete"],
-  ["missing", "incomplete"],
-  ["failed", "child_failed"],
-  ["no_yield", "child_yield"],
-  ["late", "incomplete"],
-] as const)("schema-valid APPROVED synthesis with %s critic evidence never reaches handoff or stdout", async (critics, rule) => {
+  ["none", {}, "critic_launch"],
+  ["missing", {}, "critic_await"],
+  // A failed critic leaves its axis pending; the fixture's carries a successful yield.
+  ["failed", { yield_rejected: 1 }, "critic_replacement"],
+  // Every critic of that fixture completes without a submission.
+  ["no_yield", { no_submission: 5 }, "critic_replacement"],
+] as const)("schema-valid APPROVED synthesis with %s critic evidence never reaches handoff or stdout", async (critics, byCause, reason) => {
+  // The fixture answers every steering turn with the same final message and no critic work.
   const result = await runAdapter(false, false, "ok", critics);
-  expect(result.snapshot?.criticEvidence).toEqual({ rejection: rule, unscheduledInitialCalls: 0, lastRefusal: null });
+  expect(result.snapshot?.criticEvidence).toEqual({
+    rejection: "incomplete",
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures: failures(byCause),
+  });
+  expect(result.snapshot?.steering).toEqual({
+    turns: REVIEW_STEERING_TURN_LIMIT,
+    byReason: { ...emptySteeringSummary().byReason, [reason]: REVIEW_STEERING_TURN_LIMIT },
+    unresolved: reason,
+  });
   expect(result.exitCode).not.toBe(0);
   expect(result.stdout).toBe("");
   expect(result.stderr).toContain("Review required critic evidence is incomplete or invalid");
   expect(result.terminalResults).toEqual([]);
   expect(result.snapshot?.outcome).toBe("error");
   expect(result.snapshot?.terminalAssistantAccepted).toBeFalse();
+});
+
+test("a final message emitted before the critics finished is steered to a fresh one, which is admitted", async () => {
+  const result = await runAdapter(false, false, "ok", "late");
+  expect(result.exitCode).toBe(0);
+  expect(result.terminalResults).toHaveLength(1);
+  expect(result.snapshot?.steering).toEqual({
+    turns: 1,
+    byReason: { ...emptySteeringSummary().byReason, critic_await: 1 },
+    unresolved: null,
+  });
 });
 
 test("mandatory critic gate remains active with diagnostics disabled", async () => {
@@ -764,31 +822,83 @@ test("records the review process /proc hardening result and still parses earlier
   );
 });
 
-test("records the critic evidence rule and still parses earlier artifacts", () => {
+test("records the critic evidence rule and failure counts and still parses earlier artifacts", () => {
   const { observer } = fixture();
   expect(observer.snapshot().criticEvidence).toEqual({
     rejection: null,
     unscheduledInitialCalls: 0,
     lastRefusal: null,
+    criticFailures: failures(),
   });
-  observer.setCriticEvidence({ rejection: "task_repeat", unscheduledInitialCalls: 2, lastRefusal: "spawn_gate" });
-  const snapshot = observer.snapshot();
-  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).criticEvidence).toEqual({
-    rejection: "task_repeat",
+  const counted = {
+    rejection: "replacement_limit",
     unscheduledInitialCalls: 2,
     lastRefusal: "spawn_gate",
-  });
+    criticFailures: failures({ retry_exhausted: 2, yield_aborted: 1 }, 3, { rate_limit: 1 }),
+  } as const;
+  observer.setCriticEvidence(counted);
+  const snapshot = observer.snapshot();
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).criticEvidence).toEqual(counted);
   const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
   delete legacy.criticEvidence;
   expect(parseReviewExecutionDiagnostics(legacy).criticEvidence).toBeUndefined();
+  // A file written before `criticFailures` existed stays readable.
+  const older = { rejection: "child_failed", unscheduledInitialCalls: 0, lastRefusal: null };
+  expect(parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence: older }).criticEvidence as unknown).toEqual(
+    older,
+  );
+  const base = failures({ no_yield: 1 });
+  const withFailures = (criticFailures: unknown) => ({
+    rejection: null,
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures,
+  });
   for (const criticEvidence of [
     { rejection: "secret text", unscheduledInitialCalls: 0, lastRefusal: null },
     { rejection: null, unscheduledInitialCalls: -1, lastRefusal: null },
     { rejection: null, unscheduledInitialCalls: 0, lastRefusal: "secret text" },
     { rejection: null, unscheduledInitialCalls: 0 },
     { rejection: null, unscheduledInitialCalls: 0, lastRefusal: null, extra: 1 },
+    withFailures(undefined),
+    withFailures(null),
+    withFailures({ ...base, total: 2 }),
+    withFailures({ ...base, replacements: -1 }),
+    withFailures({ ...base, extra: 1 }),
+    withFailures({ ...base, byCause: { ...base.byCause, "secret text": 0 } }),
+    withFailures({ ...base, byCause: { ...base.byCause, no_yield: "1" } }),
+    withFailures({ ...base, byFailureClass: { ...base.byFailureClass, rate_limit: 1 } }),
   ])
     expect(() => parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence })).toThrow(
+      "Invalid review execution diagnostics",
+    );
+});
+
+test("records steering counts and still parses artifacts written before the field existed", () => {
+  const { observer } = fixture();
+  expect(observer.snapshot().steering).toEqual(emptySteeringSummary());
+  const summary = emptySteeringSummary();
+  summary.turns = 2;
+  summary.byReason.critic_replacement = 1;
+  summary.byReason.evidence = 1;
+  summary.unresolved = "evidence";
+  observer.setSteering(summary);
+  // The observer keeps its own copy.
+  summary.turns = 3;
+  const snapshot = observer.snapshot();
+  expect(snapshot.steering).toEqual({ ...summary, turns: 2 });
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).steering).toEqual(snapshot.steering!);
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  delete legacy.steering;
+  expect(parseReviewExecutionDiagnostics(legacy).steering).toBeUndefined();
+  for (const steering of [
+    { ...snapshot.steering!, turns: 1 },
+    { ...snapshot.steering!, turns: REVIEW_STEERING_TURN_LIMIT + 1 },
+    { ...snapshot.steering!, unresolved: "model text" },
+    { ...snapshot.steering!, byReason: { ...snapshot.steering!.byReason, other: 0 } },
+    { turns: 0, byReason: emptySteeringSummary().byReason },
+  ])
+    expect(() => parseReviewExecutionDiagnostics({ ...snapshot, steering })).toThrow(
       "Invalid review execution diagnostics",
     );
 });
