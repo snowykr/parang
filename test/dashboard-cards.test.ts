@@ -302,7 +302,7 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       jobId: queued.id,
       cancellable: true,
       retryNotBefore,
-      gate: { kind: "RATE_LIMITED", retryNotBefore },
+      gate: { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore },
       ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: false },
     });
     repositories.recordCiSnapshot(repository.id, 623, sha, "PASSED", undefined, false, undefined, {
@@ -313,7 +313,7 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       kind: "QUEUED",
       jobId: queued.id,
       retryNotBefore,
-      gate: { kind: "RATE_LIMITED", retryNotBefore },
+      gate: { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore },
       ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: true },
     });
     expect(
@@ -321,6 +321,51 @@ test("late old-policy CI keeps queued controls and deferral history without clai
         .query<{ completion_code: string }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?")
         .get(queued.id)?.completion_code,
     ).toBe("review_session_stale");
+  } finally {
+    database.close();
+  }
+});
+
+test("only a deferral that waits out a GitHub rate limit reads RATE LIMITED; any other re-run reads RETRYING", () => {
+  const { database, repositories } = fixture();
+  try {
+    const retryNotBefore = "2999-01-01T00:00:00.000Z";
+    const deferrals: Array<[string, Record<string, unknown>]> = [
+      [
+        "github_rate_limited",
+        { kind: "RATE_LIMITED", tag: "RATE LIMITED", copy: "Retry deferred by the controller.", retryNotBefore },
+      ],
+      [
+        "github_identity_unavailable",
+        { kind: "RATE_LIMITED", tag: "RATE LIMITED", copy: "Retry deferred by the controller.", retryNotBefore },
+      ],
+      [
+        "review_session_stale",
+        { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore },
+      ],
+      [
+        "review_analysis_failed",
+        { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore },
+      ],
+      [
+        "github_unavailable",
+        { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore },
+      ],
+    ];
+    for (const [index, [code, gate]] of deferrals.entries()) {
+      const pullRequestNumber = 640 + index;
+      const { queued, claimed } = queueAutomaticClaim(database, repositories, pullRequestNumber, head(String(index)));
+      expect(repositories.deferReviewJob(queued.id, claimed.claimToken!, completion(code), retryNotBefore)).toBeTrue();
+      expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)).toMatchObject({
+        kind: "QUEUED",
+        lane: "Queued",
+        jobId: queued.id,
+        gate,
+        tag: gate.tag,
+        copy: gate.copy,
+        retryNotBefore,
+      });
+    }
   } finally {
     database.close();
   }

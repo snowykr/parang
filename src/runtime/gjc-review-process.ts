@@ -29,6 +29,11 @@ import {
   sameSubstance,
   steeringMessages,
 } from "./gjc-review-steering.js";
+import {
+  REVIEW_CRITIC_WATCHDOG_LIMITS,
+  ReviewCriticWatchdog,
+  type ReviewCriticWatchdogLimits,
+} from "./gjc-review-watchdog.js";
 import { disableProcessDumpable } from "./process-hardening.js";
 import { writeReviewExecutionDiagnostics } from "./review-diagnostic-store.js";
 import { sendReviewTerminalAnalysis } from "./review-terminal-handoff.js";
@@ -132,7 +137,17 @@ export function enterReviewCheckout(checkout: string): void {
   setProjectDir(checkout);
 }
 
-export async function runReviewProcess(preset: string, prompt: string, credentials?: string): Promise<void> {
+export interface ReviewProcessOptions {
+  /** Critic watchdog limits; production uses `REVIEW_CRITIC_WATCHDOG_LIMITS`. */
+  readonly watchdog?: Partial<ReviewCriticWatchdogLimits>;
+}
+
+export async function runReviewProcess(
+  preset: string,
+  prompt: string,
+  credentials?: string,
+  options: ReviewProcessOptions = {},
+): Promise<void> {
   // Defense in depth for the credential-holding review process: a model-invoked
   // tool is a same-uid descendant and must not read this process's memory. The
   // module-scope call above already closed the window before the SDK loaded;
@@ -199,6 +214,7 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
     messages: [{ role: "user", content: prompt, timestamp: 0 }],
   } as unknown as typeof session);
   session.formatCompactContext = () => frozenContext;
+  const watchdogLimits = { ...REVIEW_CRITIC_WATCHDOG_LIMITS, ...options.watchdog };
   let observationFailure: Error | undefined;
   const criticEvidence = new ReviewCriticEvidence(() => session.getSubagentLifecycleStatuses());
   let aborted = false;
@@ -246,6 +262,7 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
   let lastAssistant: Extract<AgentSessionEvent, { type: "message_end" }>["message"] | undefined;
   const unsubscribers: Array<() => void> = [];
   let checkpointTimer: ReturnType<typeof setInterval> | undefined;
+  let watchdogTimer: ReturnType<typeof setInterval> | undefined;
   const abort = () => {
     aborted = true;
     abortSession();
@@ -266,24 +283,46 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
         observe(() => diagnostics?.observeSession(event));
       }),
     );
-    const channels = await import("@gajae-code/coding-agent/task/types");
+    const [channels, { AsyncJobManager }] = await Promise.all([
+      import("@gajae-code/coding-agent/task/types"),
+      import("@gajae-code/coding-agent/async/job-manager"),
+    ]);
+    // The session's job manager is the process-global one: this process runs one top-level session.
+    const watchdog = new ReviewCriticWatchdog(
+      (id) => AsyncJobManager.instance()?.cancelSubagent(id) ?? false,
+      watchdogLimits,
+      () => observe(() => diagnostics?.setCriticWatchdog(watchdog.counts())),
+    );
+    // The watchdog observes after the gate and diagnostics, so a cancel it makes
+    // from inside a listener never precedes the event that listener carries.
     unsubscribers.push(
       eventBus.on(channels.TASK_SUBAGENT_LIFECYCLE_CHANNEL, (event) => {
         gate(() => criticEvidence.observeLifecycle(event));
         observe(() => diagnostics?.observeLifecycle(event));
+        watchdog.observeLifecycle(event);
       }),
       eventBus.on(channels.TASK_SUBAGENT_PROGRESS_CHANNEL, (event) => {
         gate(() => criticEvidence.observeProgress(event));
         observe(() => diagnostics?.observeProgress(event));
+        watchdog.observeProgress(event);
+      }),
+      // A critic's buffered events can arrive in one burst that runs no timer
+      // until it ends; this listener runs on each of them.
+      eventBus.on(channels.TASK_SUBAGENT_EVENT_CHANNEL, (event) => {
+        if (diagnostics) observe(() => diagnostics.observeChildEvent(event));
+        watchdog.observeChildEvent();
       }),
     );
+    // The SDK's own per-critic wall clock, a backstop for the watchdog. The host's
+    // provider view drops `task.*` from the mounted configuration, so it is set
+    // here; the task executor reads the coordinator's settings for every critic.
+    if (watchdogLimits.sdkRuntimeMs > 0) session.settings.override("task.maxRuntimeMs", watchdogLimits.sdkRuntimeMs);
+    if (Number.isFinite(watchdogLimits.intervalMs)) {
+      watchdogTimer = setInterval(() => watchdog.tick(), watchdogLimits.intervalMs);
+      watchdogTimer.unref();
+    }
     if (diagnostics) {
       diagnostics.setSessionId(session.sessionId);
-      unsubscribers.push(
-        eventBus.on(channels.TASK_SUBAGENT_EVENT_CHANNEL, (event) =>
-          observe(() => diagnostics.observeChildEvent(event)),
-        ),
-      );
       checkpointTimer = setInterval(() => observe(() => diagnostics.checkpoint()), 1_000);
       checkpointTimer.unref();
       diagnostics.stage("activation");
@@ -446,6 +485,7 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
     throw observationFailure ?? error;
   } finally {
     if (checkpointTimer) clearInterval(checkpointTimer);
+    if (watchdogTimer) clearInterval(watchdogTimer);
     for (const unsubscribe of unsubscribers) unsubscribe();
     process.removeListener("SIGTERM", abort);
     process.removeListener("SIGINT", abort);
@@ -461,7 +501,8 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
   }
 }
 
-if (import.meta.main) {
+/** The entrypoint: argv is the preset and checkout, stdin the credential envelope and prompt. */
+export async function reviewProcessMain(options: ReviewProcessOptions = {}): Promise<void> {
   try {
     const [preset, checkout, ...extra] = process.argv.slice(2);
     if (!preset || !checkout || !isAbsolute(checkout) || extra.length)
@@ -469,7 +510,7 @@ if (import.meta.main) {
     enterReviewCheckout(checkout);
     const input = splitReviewStdin(await Bun.stdin.text());
     if (!input.prompt.trim()) throw new ReviewConfigurationError("Expected host prompt on stdin");
-    await runReviewProcess(preset, input.prompt, input.credentials);
+    await runReviewProcess(preset, input.prompt, input.credentials, options);
   } catch (error) {
     if (!(error instanceof ReviewConfigurationError)) throw error;
     // The host does not run a review again that exits with this status.
@@ -477,3 +518,5 @@ if (import.meta.main) {
     process.exit(REVIEW_CONFIG_EXIT_CODE);
   }
 }
+
+if (import.meta.main) await reviewProcessMain();

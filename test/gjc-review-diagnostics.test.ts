@@ -641,6 +641,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     waitForIdle: async () => {},
     getAsyncJobSnapshot: () => null,
     formatCompactContext: () => "",
+    settings: { override: () => {} },
     prompt: async () => {
       listener({ type: "agent_start" });
       // A steering turn answers with the same final message and no new critic work.
@@ -870,6 +871,34 @@ test("records the critic evidence rule and failure counts and still parses earli
     withFailures({ ...base, byFailureClass: { ...base.byFailureClass, rate_limit: 1 } }),
   ])
     expect(() => parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence })).toThrow(
+      "Invalid review execution diagnostics",
+    );
+});
+
+test("records watchdog cancellations by reason and still parses artifacts written before the field existed", () => {
+  const { observer } = fixture();
+  expect(observer.snapshot().criticWatchdog).toEqual({ stall: 0, runtime: 0 });
+  observer.setCriticWatchdog({ stall: 1, runtime: 2 });
+  const snapshot = observer.snapshot();
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).criticWatchdog).toEqual({
+    stall: 1,
+    runtime: 2,
+  });
+  // A 0.2.2 file has no such field.
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  delete legacy.criticWatchdog;
+  expect(parseReviewExecutionDiagnostics(legacy).criticWatchdog).toBeUndefined();
+  for (const criticWatchdog of [
+    undefined,
+    null,
+    {},
+    { stall: 1 },
+    { stall: 1, runtime: 0, idle: 0 },
+    { stall: -1, runtime: 0 },
+    { stall: "1", runtime: 0 },
+    { stall: 1.5, runtime: 0 },
+  ])
+    expect(() => parseReviewExecutionDiagnostics({ ...snapshot, criticWatchdog })).toThrow(
       "Invalid review execution diagnostics",
     );
 });

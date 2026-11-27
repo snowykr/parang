@@ -645,9 +645,17 @@ export type DashboardQueuedGate =
       readonly retryNotBefore?: string;
     }
   | {
+      /** Deferred until a GitHub rate limit (or the identity read it blocked) clears. */
       readonly kind: "RATE_LIMITED";
       readonly tag: "RATE LIMITED";
       readonly copy: "Retry deferred by the controller.";
+      readonly retryNotBefore: string;
+    }
+  | {
+      /** Deferred for another run for any other reason, such as a deadline overrun or a failed analysis. */
+      readonly kind: "RETRYING";
+      readonly tag: "RETRYING";
+      readonly copy: "Runs again after its retry time.";
       readonly retryNotBefore: string;
     }
   | {

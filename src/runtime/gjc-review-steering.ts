@@ -204,7 +204,7 @@ export const steeringMessages = {
   critic_launch: (): string =>
     `${HOST} No critic was scheduled. Launch the five initial critics in ONE task call: agent critic, task ids exactly A1, A2, A3, A4 and A5, explicit inheritContext none on every task, and the SDK-required spawnPlan. Await them, ${RETURN}`,
   critic_replacement: (axes: readonly ReviewCriticAxis[]): string =>
-    `${HOST} ${axes.length === 1 ? "Axis" : "Axes"} ${axes.join(", ")} still ${axes.length === 1 ? "needs" : "need"} a completed critic: the critic failed or finished without submitting through yield. Relaunch ${axes.length === 1 ? "it" : "each"} in one task call: agent critic, task id exactly the axis id, explicit inheritContext none, and that axis's original review context only, never other critics' conclusions. Await ${axes.length === 1 ? "it" : "them"}, ${RETURN}`,
+    `${HOST} ${axes.length === 1 ? "Axis" : "Axes"} ${axes.join(", ")} still ${axes.length === 1 ? "needs" : "need"} a completed critic: the critic failed, was cancelled by the host for running too long, or finished without submitting through yield. Relaunch ${axes.length === 1 ? "it" : "each"} in one task call: agent critic, task id exactly the axis id, explicit inheritContext none, and that axis's original review context only, never other critics' conclusions; ask for a compact yield. Await ${axes.length === 1 ? "it" : "them"}, ${RETURN}`,
   critic_await: (settled: boolean): string =>
     settled
       ? `${HOST} Critic work finished after your last message. Collect any critic results you have not read and reconcile them, ${RETURN}`
