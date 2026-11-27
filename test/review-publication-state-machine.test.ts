@@ -2134,6 +2134,11 @@ test("pre-intent deferrals after an earlier run deferred the intent are bounded 
       phase: "publication",
     } as const;
     expect(repositories.deferReviewJob(owner.jobId, owner.jobClaimToken, transient, past)).toBeTrue();
+    // The earlier run deferred the intent before any later run started; a later run
+    // started in the same millisecond would otherwise own that deferral.
+    database.sqlite
+      .query("UPDATE review_publication_intents SET updated_at = ? WHERE id = ?")
+      .run(past, action.intentId);
     // Later runs fail before the intent (a login pin mismatch): bounded at three, each at least a minute apart.
     const preIntent = { ...transient, code: "github_login_mismatch" } as const;
     const job = () =>
