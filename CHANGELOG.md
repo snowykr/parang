@@ -11,7 +11,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Fixed
 
-- A review no longer fails its critic evidence check when the SDK refuses the first `task` call without starting any critic and the coordinator retries it corrected, and the retained diagnostics now name the rule that rejected a review.
+- A review no longer fails its critic evidence check when the SDK refuses the first `task` call without starting any critic and the coordinator retries it corrected, and the retained diagnostics now name the rule that rejected a review and why the SDK refused an initial `task` call (`lastRefusal`, a fixed code such as `spawn_gate`).
 - Cards of merged or closed pull requests now leave the dashboard (a "merged without fix" card still shows) however long the review history is, because completed-review discovery reads pull requests with an Inactive card first and then the least recently observed ones, instead of always the newest.
 
 ## [0.2.0] - 2026-11-27
