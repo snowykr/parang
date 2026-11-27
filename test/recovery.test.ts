@@ -430,6 +430,7 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     expect(packageManifest.dependencies?.[`@gajae-code/${name}`]).toBe("0.22.2");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
   expect(documentedNames).toEqual([
+    "PARANG_CONFIG_PATH",
     "PARANG_DATABASE_PATH",
     "PARANG_WORKSPACE_ROOT",
     "PARANG_CLEANUP_MAX_AGE_MS",
@@ -458,6 +459,8 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_TLS_CERT_FILE",
     "PARANG_TLS_KEY_FILE",
     "PARANG_CONTROL_CA_FILE",
+    "PARANG_SOURCE_ROOT",
+    "PARANG_BUN_SOURCE",
   ]);
   expect(environment).toContain("PARANG_CONTROL_URL=https://localhost:8787");
   expect(environment).toContain("CLI transport requires authenticated HTTPS, including loopback");

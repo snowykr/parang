@@ -19,8 +19,10 @@
 # PARANG_GJC_AGENT_DIR; `parang config validate` checks it too when that
 # variable is set.
 # Preset-only changes do not change admission policy or reopen completed work.
-# Only the preset is reread; other settings apply when the process that reads
-# them restarts.
+# The preset is the only setting reread for a new execution. The worker also
+# rereads the file just before posting: a changed providers.github.apiUrl then
+# stops the review as review_config_changed, and an unreadable file fails it.
+# Other settings apply when the process that reads them restarts.
 # Operate one daemon and one review worker per durable database. Nothing is
 # replayed on restart: a worker that is stopped puts its running reviews back in
 # the queue (unless their review POST is fenced), and a review left running by a
@@ -30,6 +32,8 @@
 # The verified GitHub login is cached (never the token) in this database. If
 # startup lands inside a GitHub rate-limit window, that cache allows the HTTP
 # dashboard and durable queue to remain available while reconciliation waits.
+# Comments go on their own lines; a comment after a value is rejected.
+# [providers.github] is required; apiUrl defaults to https://api.github.com.
 [providers.github]
 apiUrl = "https://api.github.com"
 
@@ -37,21 +41,26 @@ apiUrl = "https://api.github.com"
 # [gjc]
 # preset = "your-service-profile"
 
-# Chat ingress is optional and accepts only `review <PR URL>`, `status [job-id]`,
-# and `cancel <job-id>`, from the one allowlisted actor and channel below.
+# Chat ingress is optional and off unless its table is present. An uncommented
+# table is live: the daemon then requires its credentials in parang.env
+# (Discord: PARANG_DISCORD_PUBLIC_KEY; Slack: PARANG_SLACK_SIGNING_SECRET and
+# PARANG_SLACK_BOT_TOKEN) and refuses to start without them. It accepts only
+# `review <PR URL>`, `status [job-id]` and `cancel <job-id>`, from the one
+# allowlisted actor and channel below.
 # `review` is a manual request, as the dashboard's Queue review: any pull
 # request the GitHub account can read, without waiting for CI. `status` lists
 # queued and running review jobs (job id, repository#PR, head, state);
 # `cancel` stops one as the dashboard's Stop does, except a review already
-# posting to GitHub, which cannot be stopped. The daemon exposes fixed signed endpoints
-# /ingress/discord and /ingress/slack; credentials stay in
-# /etc/parang/parang.env, never here.
-[ingress.discord]
-guildId = "discord-guild-id"
-channelId = "discord-channel-id"
-actorId = "discord-user-id"
+# posting to GitHub, which cannot be stopped. The daemon exposes fixed signed
+# endpoints /ingress/discord and /ingress/slack; credentials stay in parang.env
+# (/etc/parang/parang.env or, for the user units, ~/.config/parang/parang.env),
+# never here.
+# [ingress.discord]
+# guildId = "discord-guild-id"
+# channelId = "discord-channel-id"
+# actorId = "discord-user-id"
 
-[ingress.slack]
-workspaceId = "slack-workspace-id"
-channelId = "slack-channel-id"
-actorId = "slack-user-id"
+# [ingress.slack]
+# workspaceId = "slack-workspace-id"
+# channelId = "slack-channel-id"
+# actorId = "slack-user-id"

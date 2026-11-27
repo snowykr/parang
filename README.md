@@ -15,6 +15,8 @@ A self-hosted review service that watches GitHub pull requests, runs GJC, and tr
 
 [Why Parang](#why-parang) · [How it works](#how-it-works) · [Getting started](#getting-started) · [Operations](#operations) · [Development](#development)
 
+More: [How a review runs](docs/architecture.md) · [Dashboard](docs/dashboard.md) · [CLI](docs/cli.md) · [Operations runbook](docs/rollout-runbook.md) · [Changelog](CHANGELOG.md)
+
 </div>
 
 ---
@@ -44,8 +46,8 @@ flowchart LR
     IN[Dashboard · CLI · Chat] --> CP
     CP <--> DB[(SQLite · WAL)]
     DB <--> WK[Review worker]
-    WK --> GJC[GJC · Review and synthesis]
-    GJC --> RV[GitHub native review]
+    WK <--> GJC[GJC · Analysis only]
+    WK --> RV[GitHub native review]
     RV --> CP
     CP --> OUT[Dashboard · Metrics · Notifications]
 ```
@@ -69,9 +71,9 @@ The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes.
 | **Verification & CI** | Meaningful tests, edge cases, and CI for the reviewed head |
 | **Context & Platform** | Integration with the surrounding system, deployment, and platform assumptions |
 
-### Publication mode is selected before execution
+### Publication mode is decided just before posting
 
-| Freshly observed PR state | Publication mode |
+| PR state at the final read before the POST | Publication mode |
 | :--- | :--- |
 | Another author's PR with a current review request to the authenticated viewer | `APPROVE` or `REQUEST_CHANGES` |
 | The viewer's own PR with `commentOnSelfReview = true` | A `COMMENT` review with a textual verdict |
@@ -94,7 +96,7 @@ The walkthrough below starts with no repositories configured, so you can open th
 - **Bun 1.4.0 or newer** — required by the pinned GJC SDK; CI uses Bun 1.4.2.
 - **Git and GitHub CLI (`gh`)**
 - **Linux `setsid` (util-linux)** on PATH for native child-process supervision; development TLS tests also require OpenSSL.
-- **Bubblewrap (`bwrap`)** with unprivileged user/mount namespaces permitted — install `bubblewrap` on Ubuntu. Missing or unusable isolation fails closed, including under the worker service's `NoNewPrivileges` setting.
+- **Bubblewrap at `/usr/bin/bwrap`** with unprivileged user/mount namespaces permitted — install `bubblewrap` on Ubuntu. Where AppArmor restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`, the Ubuntu 24.04 default), allow them for the worker with an AppArmor profile, as CI does. Missing or unusable isolation fails closed, including under the worker service's `NoNewPrivileges` setting.
 - A **GitHub user token** that can access the target repositories and publish reviews
 - A **dedicated GJC state directory** with provider credentials and the selected model preset configured
 
@@ -111,7 +113,7 @@ export PATH="$HOME/.local/bin:$PATH"
 parang --help
 ```
 
-The user-prefix installer copies the complete runtime sources/assets and installs production dependencies under `<prefix>/lib/parang`; `<prefix>/bin/parang` is a real executable, not an alias or a link to this checkout. Keep Bun **1.4.0 or newer** on PATH (CI pins 1.4.2), matching the bundled GJC engine minimum. Commands work from any directory after installation; Node alone is insufficient. No registry publication, administrator access, services or global runtime configuration are involved. Existing installations are never overwritten: use a fresh prefix for an upgrade, switch your PATH, then remove only the old owned prefix. To uninstall the default installation, remove `$HOME/.local/bin/parang` and `$HOME/.local/lib/parang`. Developer-only source invocation remains `bun run cli -- <command>`.
+The user-prefix installer copies the complete runtime sources/assets and installs production dependencies under `<prefix>/lib/parang`; `<prefix>/bin/parang` links into that installed copy, not into this checkout. Keep Bun **1.4.0 or newer** on PATH (CI pins 1.4.2), matching the bundled GJC engine minimum. Commands work from any directory after installation; Node alone is insufficient. No registry publication, administrator access, services or global runtime configuration are involved. Existing installations are never overwritten: use a fresh prefix for an upgrade, switch your PATH, then remove only the old owned prefix. To uninstall the default installation, remove `$HOME/.local/bin/parang` and `$HOME/.local/lib/parang`. Developer-only source invocation remains `bun run cli -- <command>`.
 
 ### 2. Create the service configuration
 
@@ -127,13 +129,13 @@ TOML
 parang config validate "$HOME/.config/parang/config.toml"
 ```
 
-This setup needs no chat or webhook secrets. Repositories added through the dashboard use polling by default. See the [example configuration](config/parang.example.toml) for advanced settings. Add its Slack or Discord sections only when you intend to use those integrations. In chat, `review <PR URL>` is a manual request, as **Queue review** on the dashboard (any readable pull request, no CI wait); `status [job-id]` lists queued and running review jobs; `cancel <job-id>` stops one as the dashboard's Stop does (a review that is already posting to GitHub cannot be stopped, and chat says so).
+This setup needs no chat or webhook secrets. Repositories added through the dashboard use polling by default (every two minutes; `PARANG_POLL_INTERVAL_MS`, at least 30 seconds). See the [example configuration](config/parang.example.toml) for advanced settings. Uncomment its Slack or Discord table only when you use that integration: a table that is present is live, and the daemon refuses to start without its secrets in `parang.env` (`PARANG_DISCORD_PUBLIC_KEY`, or `PARANG_SLACK_SIGNING_SECRET` and `PARANG_SLACK_BOT_TOKEN`). The signed endpoints are `/ingress/discord` and `/ingress/slack`. A repository's GitHub webhook needs `PARANG_GITHUB_WEBHOOK_URL` and `PARANG_GITHUB_WEBHOOK_SECRET`. In chat, `review <PR URL>` is a manual request, as **Queue review** on the dashboard (any readable pull request, no CI wait); `status [job-id]` lists queued and running review jobs; `cancel <job-id>` stops one as the dashboard's Stop does (a review that is already posting to GitHub cannot be stopped, and chat says so).
 
 Repositories, their settings and review concurrency are saved in the database and managed only through the dashboard or `parang repo ...`; `config.toml` holds process wiring (`providers.github.apiUrl`, `gjc.preset`, chat ingress allowlists). `[[repositories]]` or `maxConcurrentReviews` left in an older file are ignored with a warning. Notification targets go in `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with `PARANG_TELEGRAM_CHAT_ID`), not in a `[notifications]` table. Each configured target gets one message per review that ends failed: `Review failed: <PR URL> (job <id>, <code>)`. The exception is a review whose POST is unresolved (`publication_reconciliation`), since it may still turn out published; if reconciliation proves the POST absent, that `publication_absent` failure is notified. Cancelled reviews are not notified.
 
 ### 3. Set up credentials and the environment
 
-Apply the same environment in **both execution terminals**. For production, use a dedicated service account and a protected environment file.
+Apply the same environment in **both execution terminals**. For production, use a dedicated service account and a protected environment file. [`systemd/parang.env.example`](systemd/parang.env.example) lists every setting with its default. Without `PARANG_HTTP_HOST` the daemon listens on all interfaces, so keep it set. `PARANG_GITHUB_USER_LOGIN` optionally pins the account the token must belong to.
 
 ```bash
 export PARANG_CONFIG_PATH="$HOME/.config/parang/config.toml"
@@ -190,7 +192,7 @@ The address above is local to the Parang host. For remote access, use an authent
 
 ### 5. Add a repository and manage reviews in the browser
 
-1. Open **Settings → Add repository** and enter one canonical public GitHub repository URL, for example `https://github.com/Yeachan-Heo/gajae-code`. The dashboard derives the local ID, external ID, owner, and repository name from the URL. **Default branch** defaults to `main`; change it when the repository uses a different default branch.
+1. Open **Settings → Add repository** and enter one canonical repository URL on the configured host, for example `https://github.com/Yeachan-Heo/gajae-code`; any repository the account can read works, private ones included. The dashboard derives the local ID, external ID, owner, and repository name from the URL without reading GitHub, so enter the repository's real **Default branch** (the form starts with `main`): turning on its webhook later checks it against GitHub. `parang repo add` reads the default branch from GitHub instead.
 
    Keep **Automatic reviews** checked. **Require passed CI** and **Comment on self review** are enabled by default; choose the policy you need, then click **Add repository**.
 
@@ -218,13 +220,13 @@ The CLI is a client of the daemon's control API, for scripts and agents. Set a s
 ### Four things to remember
 
 **1. Stop and Hide are different.**\
-Stop is durable state for the head that was stopped: that head is not run again until Retry or a new manual request, and restarts, polling and CI changes do not release it. A new head of the same pull request (a new commit or force-push) is reviewed as usual. Hide only removes the card; the stop and review history remain intact. Only an explicit Retry or a manual review request (**Queue review**, `review request`, chat `review`) validates fresh evidence and releases the Stop. Retry is also offered on the card of a failed or cancelled manual review, and of a failed or cancelled automatic review while its GitHub review request is still open; `review retry <job-id>` works for any failed or cancelled review. It runs at once without waiting for required CI. On the card of a review whose POST is unresolved, Retry first asks you to check the pull request on GitHub: confirm only if no Parang review was posted for that head, since otherwise a second one is posted. The confirmation applies to the head on the card: if the pull request has a new head by then, nothing is settled or queued, so look at the pull request again.
+Stop is durable state for the head that was stopped: that head is not run again until Retry or a new manual request, and restarts, polling and CI changes do not release it. A new head of the same pull request (a new commit or force-push) is reviewed as usual. Hide only removes the card; the stop and review history remain intact. Only an explicit Retry or a manual review request (**Queue review**, `review request`, chat `review`) validates fresh evidence and releases the Stop. Retry is also offered on the card of a failed or cancelled manual review, and of a failed or cancelled automatic review while its GitHub review request is still open; `review retry <job-id>` works for any failed or cancelled review, except one whose head was already published, one a rollback cancelled (`blocked_published_before_rollback`; use **Queue review**), and one whose POST is unresolved (see below). It runs at once without waiting for required CI. On the card of a review whose POST is unresolved, Retry first asks you to check the pull request on GitHub: confirm only if no Parang review was posted for that head, since otherwise a second one is posted. The confirmation applies to the head on the card: if the pull request has a new head by then, nothing is settled or queued, so look at the pull request again.
 
 **2. Changing the model preset does not require a worker restart.**\
 The worker rereads `gjc.preset` when an execution starts. Queued jobs use the new value; running jobs keep the value captured at launch. Replace the configuration file atomically. This behavior is limited to the preset, not a hot reload of the entire configuration.
 
 **3. A heartbeat is not a progress report.**\
-Each native review has its own host execution deadline, 60 minutes by default and set in whole minutes with `PARANG_REVIEW_DEADLINE_MINUTES` in the worker's environment (the worker refuses to start on 0, a non-integer, or a value above 35791); it is a safety ceiling rather than an investigation target. The worker has no aggregate execution deadline; the subordinate command uses `timeoutMs: null`, so the command runner's 10-minute default cannot truncate analysis. The SDK control prompt lease defaults to 60 minutes with a 6-hour maximum runtime; the native helper directly awaits `session.prompt`, not that control transport. Cleanup/drain is awaited separately and may extend total elapsed time beyond the deadline. On deadline, PR closure, claim revocation, or worker shutdown, cancellation aborts the review and drains its child processes before workspace cleanup; the supported system and user worker services allow 90 seconds on shutdown before forced cgroup termination. While analysis runs, PR closure is checked every minute by default; remote reviews do not substitute for a valid result or the host's publication fence. Closed or merged PRs are not retried. An automatic review stopped because its pull request was closed or became a draft runs again when the pull request is reopened or marked ready on the same head while its review request is still open. A review that exceeds the deadline, whose publication check fails before anything is posted (for example a configured login pin that no longer matches the token's account), or whose reads of the pull request fail with a transient GitHub error such as a 502 or a timeout (`github_unavailable`), gets at most three attempts for the same evidence and then fails visibly, with Retry offered; after a failed publication check or GitHub read the next attempt waits a minute. A GitHub rate limit on those reads waits out the limit and is not counted. A failed analysis reports its own error, even when a GitHub read after it fails too. A worker shutdown puts each interrupted review whose POST is not yet fenced back in the queue at once, as the same job, and the next worker start runs it; the interrupted run stays in the history as cancelled and does not count as an attempt. A worker killed at the 90-second boundary, or one that crashes, leaves its review to lease recovery, which fails it (`runtime_recovery`) for Retry. Other failures are not replayed automatically: use Retry on the card or `review retry`. Uncertain publication is never replayed. Actual termination time depends on cancellation handling and remote API responses.
+Each native review has its own host execution deadline, 60 minutes by default and set in whole minutes with `PARANG_REVIEW_DEADLINE_MINUTES` in the worker's environment (the worker refuses to start on 0, a non-integer, or a value above 35791); it is a safety ceiling rather than an investigation target. The worker has no aggregate execution deadline; the subordinate command uses `timeoutMs: null`, so the command runner's 10-minute default cannot truncate analysis. The SDK control prompt lease defaults to 60 minutes with a 6-hour maximum runtime; the native helper directly awaits `session.prompt`, not that control transport. Cleanup/drain is awaited separately and may extend total elapsed time beyond the deadline. On deadline, PR closure, claim revocation, or worker shutdown, cancellation aborts the review and drains its child processes before workspace cleanup; the supported system and user worker services allow 90 seconds on shutdown before forced cgroup termination. While analysis runs, PR closure is checked every minute by default; remote reviews do not substitute for a valid result or the host's publication fence. Closed or merged PRs are not retried. An automatic review stopped because its pull request was closed or became a draft runs again when the pull request is reopened or marked ready on the same head while its review request is still open. A review that exceeds the deadline, whose publication check fails before anything is posted (for example a configured login pin that no longer matches the token's account), or whose reads of the pull request fail with a transient GitHub error such as a 502 or a timeout (`github_unavailable`), gets at most three attempts for the same evidence and then fails visibly, with Retry offered; after a failed publication check or GitHub read the next attempt waits a minute, except a transient failure of the read just before the POST, which is retried at once within the same three attempts. A GitHub rate limit on those reads waits out the limit and is not counted. A failed analysis reports its own error, even when a GitHub read after it fails too. A worker shutdown puts each interrupted review whose POST is not yet fenced back in the queue at once, as the same job, and the next worker start runs it; the interrupted run stays in the history as cancelled and does not count as an attempt. A worker killed at the 90-second boundary, or one that crashes, leaves its review to lease recovery, which fails it (`runtime_recovery`) for Retry. Other failures are not replayed automatically: use Retry on the card or `review retry`. Uncertain publication is never replayed. Actual termination time depends on cancellation handling and remote API responses.
 
 **4. The dashboard is an administrative interface.**\
 Use HTTPS and authentication when exposing it. `PARANG_DASHBOARD_TRUST_TAILNET=true` removes Basic authentication. In this mode, **restrict listener binding and network access yourself**. Review execution handles untrusted code and model inputs, so isolate the host and account accordingly.
@@ -269,13 +271,16 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 ```bash
 parang update --check      # the running version and the latest release
 parang update --dry-run    # the whole preflight, including a migration of a copy of the database; changes nothing
-parang update              # schedule the update and return
+                           # in the deployment (it does clone and install the release tree under sources/)
+parang update              # ask, schedule the update and return (--yes without a terminal)
+parang update --to v0.3.0  # a specific release newer than the running one, instead of the latest
 parang update --status     # follow it (or journalctl --user -u parang-update-<id>)
 parang update --cancel     # before the stop begins: restores concurrency, changes nothing
 parang update --rollback   # back to the backup that made the running deployment, one step back
+                           # (--backup <id> for another backup)
 ```
 
-The runner runs in a transient user unit from the new source tree, so it survives logging out (linger must be on; `--foreground` keeps it in the terminal). It holds concurrency at 0, which the dashboard shows (a target set during the hold is saved and applied when the update ends), and waits until no review runs (`--now` does not wait and reports what the stop did to each running review). Then it stops the worker and the control plane, backs up the database to `~/.local/share/parang/backups/<id>` (three are kept: first the running deployment's own chain of backups, the ones `--rollback` steps back through, then the newest others), points `PARANG_SOURCE_ROOT` at the new tree, reinstalls the stager, starts the control plane (which migrates) and the worker, and restores concurrency last. A failure after the stop starts the old version again: a failed backup has changed nothing yet, and a later failure puts the previous tree, stager and database back first. If the runner dies, the next `parang update --status` or `parang update` finishes or undoes its work. A rollback replaces everything recorded since the backup and cancels the queued and running reviews of heads published since then, and those of them a worker stop cancelled (`claim_cancelled`), as `published_before_rollback`, so no review is posted twice. Retry is not offered for them and is refused (`blocked_published_before_rollback`); **Queue review** reviews such a head again. The first upgrade from 0.1.0, which has no `update`, runs it from a release tree cloned by hand from GitHub (no `PARANG_UPDATE_REPOSITORY` needed), with the default drain rather than `--now` (the 0.1.0 units ignore SIGTERM, take 90 seconds each to stop, and a review running at the stop fails); see [Updating](docs/rollout-runbook.md#updating) in the runbook.
+The runner runs in a transient user unit from the new source tree, so it survives logging out (linger must be on; `--foreground` keeps it in the terminal). It holds concurrency at 0, which the dashboard shows (a target set during the hold is saved and applied when the update ends), and waits until no review runs, for at most `--wait-timeout` (default 2h; `--now` does not wait and reports what the stop did to each running review). Then it stops the worker and the control plane, backs up the database to `~/.local/share/parang/backups/<id>` (three are kept: first the running deployment's own chain of backups, the ones `--rollback` steps back through, then the newest others), points `PARANG_SOURCE_ROOT` at the new tree, reinstalls the stager, starts the control plane (which migrates) and the worker, and restores concurrency last. A failure after the stop starts the old version again: a failed backup has changed nothing yet, and a later failure puts the previous tree, stager and database back first. If the runner dies, the next `parang update --status` or `parang update` finishes or undoes its work. A rollback replaces everything recorded since the backup and cancels the queued and running reviews of heads published since then, and those of them a worker stop cancelled (`claim_cancelled`), as `published_before_rollback`, so no review is posted twice. Retry is not offered for them and is refused (`blocked_published_before_rollback`); **Queue review** reviews such a head again. The first upgrade from 0.1.0, which has no `update`, runs it from a release tree cloned by hand from GitHub (no `PARANG_UPDATE_REPOSITORY` needed), with the default drain rather than `--now` (the 0.1.0 units ignore SIGTERM, take 90 seconds each to stop, and a review running at the stop fails); see [Updating](docs/rollout-runbook.md#updating) in the runbook.
 
 ## Releases
 
@@ -301,20 +306,28 @@ bun test        # Full test suite
 bun run cli -- config validate config/parang.example.toml
 ```
 
-The `CI` workflow runs `Check` and `Test` on every branch push and on pull requests targeting any branch, including draft and stacked PRs. PR creation, updates, reopening, and edits (including target changes) trigger validation. Tag pushes do not trigger CI; manual runs remain available. A push to an open PR can produce both push and PR runs; cancellation is scoped to the event and PR/ref. `Check` also validates workflow syntax and shell scripts with checksum-pinned actionlint and ShellCheck.
+The `CI` workflow runs `Check` and `Test` on every branch push and on pull requests targeting any branch, including draft and stacked PRs. PR creation, updates, reopening, and edits (including target changes) trigger validation. Tag pushes do not trigger CI; manual runs remain available. A push to an open PR can produce both push and PR runs; cancellation is scoped to the event and PR/ref. `Check` also validates the workflow, including its `run:` scripts, with checksum-pinned actionlint and the runner's ShellCheck.
 
 CI checks out and validates the PR's actual head SHA, not the simulated merge result. Existing branches must carry the updated workflow to use the new policy. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
 
 ```text
-src/cli/             CLI, control plane, and worker entrypoints
-src/github-user/     GitHub observation, authentication, and CI evidence
-src/runtime/         GJC execution, processes, and review workspaces
-src/storage/         SQLite, requests, claims, and publication state
-src/http/            Dashboard and HTTP API
+src/cli/             CLI, control plane, worker and update entrypoints
+src/config/          config.toml loading and validation
+src/control/         Control operations shared by the dashboard, CLI and chat
+src/contracts/       Shared contracts and identifiers
+src/github-user/     GitHub observation, authentication, CI evidence and publication
+src/http/            Dashboard, webhooks and the HTTP/control API
 src/ingress/         GitHub, Slack, and Discord ingress
 src/notifications/   Notification outbox and delivery
+src/observability/   Logging and metrics
+src/review/          Review results and rendering
+src/runtime/         GJC execution, sandbox, processes, and review workspaces
+src/storage/         SQLite schema, requests, claims, and publication state
 src/workers/         Scheduling, recovery, and cleanup
-systemd/             System and user service templates
+config/              Example configuration
+docs/                Internals, dashboard, CLI and the operations runbook
+scripts/             Local release script
+systemd/             System and user service templates and the stager
 test/                Behavioral, regression, and process integration tests
 ```
 
