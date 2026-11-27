@@ -85,6 +85,15 @@ export function gjcReviewPolicyDigest(): string {
 export const GJC_REVIEW_FAILURE_TAIL_CHARS = 4_000;
 
 /**
+ * The review process ran and exited non-zero. Unlike a refusal before it
+ * starts (checkout customization, sandbox or provider configuration), this
+ * is a failed attempt a fresh one can plausibly fix.
+ */
+export class GjcReviewSessionExitError extends Error {
+  override readonly name = "GjcReviewSessionExitError";
+}
+
+/**
  * The last part of a failed review's output, for the operator's journal only:
  * credential material is redacted over the whole output before the tail is cut,
  * so a key straddling the cut point cannot survive as an unrecognizable suffix.
@@ -224,7 +233,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
         outputTail: tail.text,
         outputTailTruncated: tail.truncated,
       });
-      throw new Error(
+      throw new GjcReviewSessionExitError(
         `GJC review session exited with code ${result.exitCode}: ${JSON.stringify({ stderrBytes, stderrDigest })}`,
       );
     }

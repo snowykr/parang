@@ -1229,5 +1229,16 @@ export class ReviewIngressPayloadConflictError extends Error {
   }
 }
 
-/** Attempts one evidence epoch gets before a review that exceeds its deadline fails instead of deferring again. */
+/**
+ * Runs one evidence epoch gets for a failure kind before it fails instead of
+ * deferring again: a deadline overrun or failed analysis, a failed GitHub read
+ * or a failed publication check before the intent exists.
+ */
 export const REVIEW_DEADLINE_MAX_ATTEMPTS = 3;
+
+/**
+ * Failures of the analysis itself, which share one budget: each spends a
+ * whole review session, so a review alternating between them still gets
+ * REVIEW_DEADLINE_MAX_ATTEMPTS runs in all.
+ */
+export const REVIEW_ANALYSIS_RETRY_CODES: readonly string[] = ["review_session_stale", "review_analysis_failed"];

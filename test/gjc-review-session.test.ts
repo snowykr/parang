@@ -18,6 +18,7 @@ import {
   GJC_REVIEW_PROMPT,
   GJC_REVIEW_PROMPT_DIGEST,
   GJC_REVIEW_PROTOCOL,
+  GjcReviewSessionExitError,
   type GjcReviewSessionInput,
   gjcReviewPolicyBinding,
   gjcReviewPolicyDigest,
@@ -1036,6 +1037,20 @@ test("propagates unsuccessful GJC execution", async () => {
         environment: {},
       }),
     ).rejects.toThrow("GJC review session exited with code 1");
+    // The worker runs a review again only for this error type.
+    await expect(
+      runGjcReviewSession({
+        runner: async () => ({ exitCode: 1, stdout: "", stderr: "failed" }),
+        cwd,
+        agentDir: join(dirname(cwd), "provider-state"),
+        preset: "all-astra",
+        pullRequestUrl: "https://github.com/acme/widget/pull/7",
+        headSha: head,
+        baseSha: base,
+        readonlyContext: "Host-observed CI: passed.",
+        environment: {},
+      }),
+    ).rejects.toBeInstanceOf(GjcReviewSessionExitError);
     expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBeFalse();
   });
 });

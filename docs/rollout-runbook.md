@@ -1435,9 +1435,19 @@ claims alone.
 After a crash, an unexpired claim remains protected until its lease expires;
 process exit alone does not prove a formal review was absent. GitHub completion
 observation remains authoritative. A thrown runtime failure and lease recovery
-(`runtime_recovery`) are not retried automatically. A deadline overrun or a
-failed pre-POST GitHub read or publication check gets at most three runs. A
-shutdown requeues an unfenced review. An uncertain POST is never replayed.
+(`runtime_recovery`) are not retried automatically. A failed analysis before
+the POST (`review_analysis_failed`: the review process exited non-zero or
+overran its output budget, or its result was malformed, cited source it does
+not hold or could not be rendered) runs again a minute later as a new claim
+with its own checkout and critics, sharing at most three runs with a deadline
+overrun (`review_session_stale`); the job then fails with the code of its last
+run. A failed pre-POST GitHub read, checkout fetch or publication check
+(`github_unavailable`, `publication_*`) gets at most three runs of its own.
+A pending re-run is a queued card with "Retry after", and Retry runs it at
+once with a new budget. A refusal before the review process starts (checkout
+customization, sandbox, provider or worker configuration) is a thrown runtime
+failure. A shutdown requeues an unfenced review. An uncertain POST is never
+replayed.
 Do not delete stop records, claims or publication evidence to force a run.
 
 On the user units, go back to the previous version with `parang update

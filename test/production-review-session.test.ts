@@ -22,7 +22,11 @@ import {
   controllerWorktreeName,
   readControllerWorktreeMarker,
 } from "../src/runtime/gjc-controller-worktree.js";
-import { gjcReviewPolicyDigest, runGjcReviewSession } from "../src/runtime/gjc-review-session.js";
+import {
+  GjcReviewSessionExitError,
+  gjcReviewPolicyDigest,
+  runGjcReviewSession,
+} from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
 import {
   createProductionControlRuntime,
@@ -1220,7 +1224,15 @@ for (const scenario of [
         },
       });
       if (scenario === "malformed" || scenario === "incomplete") {
-        await expect(runtime.executeReview(job)).rejects.toThrow();
+        // Nothing is posted; the review runs again, keeping only fixed text.
+        const execution = await runtime.executeReview(job);
+        expect(execution.completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_analysis_failed",
+          retry: "defer",
+          phase: "controller",
+        });
+        expect(JSON.stringify(execution)).not.toContain("Review submitted!");
         expect(posts).toBe(0);
       } else {
         const execution = await runtime.executeReview(job);
@@ -3823,29 +3835,33 @@ test.each([
     expect(queued).not.toBeNull();
 
     let checkoutName: string | undefined;
-    await expect(
-      runOneReview(repositories, async (job) => {
-        if (!job.claimToken) throw new Error("scheduler did not provide a review claim");
-        checkoutName = controllerWorktreeName({
-          repository: { owner: repository.owner, name: repository.name },
-          pullRequestNumber: 7,
-          attemptId: job.claimToken,
-        });
-        expectedMarker = controllerWorktreeMarker({
-          workspaceRoot,
-          checkoutName,
-          headSha: exactHead,
-          baseSha: exactHead,
-        });
-        return runtime.executeReview(job);
-      }),
-    ).rejects.toThrow(
-      failureMode === "pre-helper-failure"
-        ? "fixture pre-helper descriptor failure"
-        : failureMode === "pre-helper-spawn"
-          ? "native supervisor spawn failed with errno"
-          : "git fetch failed",
-    );
+    const work = runOneReview(repositories, async (job) => {
+      if (!job.claimToken) throw new Error("scheduler did not provide a review claim");
+      checkoutName = controllerWorktreeName({
+        repository: { owner: repository.owner, name: repository.name },
+        pullRequestNumber: 7,
+        attemptId: job.claimToken,
+      });
+      expectedMarker = controllerWorktreeMarker({
+        workspaceRoot,
+        checkoutName,
+        headSha: exactHead,
+        baseSha: exactHead,
+      });
+      return runtime.executeReview(job);
+    });
+    if (failureMode === "command-exit") {
+      // A fetch that ran and failed is deferred like a failed GitHub read, for a new claim and checkout.
+      expect(await work).toBeTrue();
+      expect(
+        database.sqlite.query("SELECT state, completion_code, error FROM review_jobs WHERE id = ?").get(queued!.id),
+      ).toEqual({ state: "QUEUED", completion_code: "github_unavailable", error: "github_unavailable" });
+    } else
+      await expect(work).rejects.toThrow(
+        failureMode === "pre-helper-failure"
+          ? "fixture pre-helper descriptor failure"
+          : "native supervisor spawn failed with errno",
+      );
     process.execPath = executable;
     openFailure?.mockRestore();
 
@@ -4293,7 +4309,9 @@ test("production rejects malformed analysis without reflecting model stdout into
         }),
       },
     });
-    await expect(runtime.executeReview(job)).rejects.toThrow();
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ code: "review_analysis_failed", retry: "defer" });
+    expect(JSON.stringify(execution)).not.toContain("untrusted");
     expect(posts).toBe(0);
   } finally {
     database.close();
@@ -5087,7 +5105,13 @@ for (const scenario of [
           kind: "completed_publication",
           code: "publication_confirmed",
         });
-      else await expect(runtime.executeReview(job)).rejects.toThrow();
+      // A citation the admitted source does not hold, or cannot be read, is not posted and runs again.
+      else
+        expect((await runtime.executeReview(job)).completion).toMatchObject({
+          kind: "runtime_failure",
+          code: "review_analysis_failed",
+          retry: "defer",
+        });
       expect(reads).toBe(scenario === "verified" || scenario === "bom" ? 1 : 2);
       expect(posts).toBe(publishes ? 1 : 0);
       if (scenario === "relocated") {
@@ -7053,3 +7077,118 @@ test("a worker shutdown during the checkout's git fetch stops the fetch and requ
     await rm(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+for (const failure of ["fetch", "exit"] as const)
+  test(`each automatic re-run of a ${failure === "fetch" ? "failed checkout fetch" : "failed review process"} gets its own checkout custody`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-retry-custody-"));
+    const databasePath = join(root, "parang.sqlite");
+    const database = new ParangDatabase(databasePath);
+    const release = await acquireNativeFileLock(databasePath, 0);
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      });
+      // git runs for real in each checkout, except that a fetch either fails (as when GitHub cannot be
+      // reached) or is skipped, and the exact commits the fixture names resolve to themselves.
+      const runner = createSupervisedCommandRunner(release.fd, (request) => {
+        if (request.command !== "git") return request;
+        const [subcommand, ...rest] = request.args;
+        if (subcommand === "fetch") return { ...request, command: failure === "fetch" ? "false" : "true", args: [] };
+        if (subcommand === "checkout") return { ...request, command: "true", args: [] };
+        if (subcommand === "merge-base") return { ...request, command: "echo", args: [baseSha] };
+        if (subcommand === "rev-parse") {
+          const revision = rest.at(-1)!.replace(/\^\{commit\}$/, "");
+          return { ...request, command: "echo", args: [revision === "HEAD" ? headSha : revision] };
+        }
+        return request;
+      });
+      const launches: string[] = [];
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        runner,
+        executionDatabasePath: databasePath,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "github-token",
+          PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+          PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        },
+        seams: {
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => pullRequest,
+            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getPullRequestReviews: async () => [],
+          } as unknown as GhGateway),
+          runReviewSession: async ({ cwd }) => {
+            launches.push(cwd);
+            throw new GjcReviewSessionExitError("GJC review session exited with code 1: {}");
+          },
+        },
+      });
+      await mkdir(join(root, "workspaces"), { recursive: true });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+      const queued = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        headSha,
+        { ...reviewJob(description), requestEpoch: new Date().toISOString() },
+        undefined,
+        true,
+        0,
+        "manual",
+      );
+      if (queued === null) throw new Error("expected a queued review");
+      const code = failure === "fetch" ? "github_unavailable" : "review_analysis_failed";
+      const states: unknown[] = [];
+      for (let run = 0; run < 3; run += 1) {
+        database.sqlite.exec("UPDATE review_jobs SET retry_not_before = NULL WHERE state = 'QUEUED'");
+        expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+        states.push(
+          database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
+        );
+      }
+      expect(states).toEqual([
+        { state: "QUEUED", completion_code: code },
+        { state: "QUEUED", completion_code: code },
+        { state: "FAILED", completion_code: code },
+      ]);
+      const claims = database.sqlite
+        .query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ? ORDER BY attempt")
+        .all(queued.id)
+        .map((run) => run.id);
+      const custody = database.sqlite
+        .query<{ checkout_name: string; claim_token: string; state: string }, []>(
+          "SELECT checkout_name, claim_token, state FROM controller_worktree_custody_v1 ORDER BY created_at",
+        )
+        .all();
+      // One checkout per claim, each named for it and none left held.
+      expect(custody.map((row) => row.claim_token).sort()).toEqual([...claims].sort());
+      expect(new Set(custody.map((row) => row.checkout_name)).size).toBe(3);
+      for (const row of custody) {
+        expect(row.checkout_name).toBe(
+          controllerWorktreeName({
+            repository: { owner: repository.owner, name: repository.name },
+            pullRequestNumber: 7,
+            attemptId: row.claim_token,
+          }),
+        );
+        expect(["RESERVED", "MATERIALIZING", "MATERIALIZED"]).not.toContain(row.state);
+      }
+      expect(launches).toHaveLength(failure === "fetch" ? 0 : 3);
+      expect(new Set(launches).size).toBe(launches.length);
+    } finally {
+      release();
+      database.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 60_000);

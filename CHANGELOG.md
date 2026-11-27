@@ -9,7 +9,9 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
-### Fixed
+### Changed
+
+- A review whose analysis fails before anything is posted now runs again by itself instead of failing as `runtime_failure`: when the review process exits non-zero or overruns its output budget, or its result is malformed, cites source the admitted commits do not hold or cannot be rendered, the review is queued again (`review_analysis_failed`) and the next run, a minute later, gets a new checkout and five new critics. It shares three runs per evidence epoch with a deadline overrun and then fails visibly with Retry offered, which runs it at once with three new runs. A failed fetch of the pull request's commits is deferred like a failed GitHub read (`github_unavailable`). A refusal before the review process starts (checkout customization, sandbox or provider configuration) still fails at once, and an uncertain POST is still never replayed.
 
 - A finding whose quote its cited lines miss by a miscounted line no longer fails the whole review with `quote_mismatch`: when the cited range does not hold the quote but the file at that revision does, the finding is published with the line range that holds it (the occurrence nearest the cited start line, at most 101 lines). A quote the file does not hold is still rejected with the same rule and digest-only diagnostics.
 
