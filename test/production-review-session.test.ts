@@ -5049,9 +5049,10 @@ for (const scenario of [
               checks: [],
               description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
             }),
-            run: async (args: readonly string[]) => {
+            run: async (args: readonly string[], stdin?: string | Uint8Array) => {
               posts += 1;
-              body = args.join("\n");
+              // The review payload reaches `gh api --input -` on stdin, not in argv.
+              if (args.includes("POST")) body = JSON.parse(String(stdin)).body;
               return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
             },
           } as unknown as GhGateway),
@@ -5089,7 +5090,10 @@ for (const scenario of [
       else await expect(runtime.executeReview(job)).rejects.toThrow();
       expect(reads).toBe(scenario === "verified" || scenario === "bom" ? 1 : 2);
       expect(posts).toBe(publishes ? 1 : 0);
-      if (scenario === "relocated") expect(body).toContain("src/index.ts:2-2");
+      if (scenario === "relocated") {
+        expect(body).toContain("`head:src/index.ts:2-2`");
+        expect(body).not.toContain("src/index.ts:1-1");
+      }
     } finally {
       database.close();
     }
