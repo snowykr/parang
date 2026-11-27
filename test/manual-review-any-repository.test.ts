@@ -1255,3 +1255,66 @@ test("a setting turned off and on again queues a manual review again each time; 
     w.database.close();
   }
 });
+
+test("a deploy with another review policy: a queued manual review of an unregistered repository gets CI under the new identity and runs by its priority", async () => {
+  const w = await makeWorld();
+  try {
+    // Four requested automatic reviews of the listed repository, queued at the default priority.
+    for (const number of [1, 2, 3, 4]) await w.automatic(number, String(number).repeat(40));
+    // A manual review of a repository nobody added, made critical.
+    w.pull(ONE_OFF, 7, "7".repeat(40), false);
+    expect((await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url(ONE_OFF, 7) } })).status).toBe(202);
+    expect(await w.cli(["review", "priority", url(ONE_OFF, 7), "critical"])).toMatchObject({
+      exit: 0,
+      out: { data: { priority: 100 } },
+    });
+    expect(stored(w, ONE_OFF_ID)).toMatchObject({ listed: false, enabled: false });
+    expect(w.jobs().map((job) => [job.pull_request_number, job.state])).toEqual([
+      [1, "QUEUED"],
+      [2, "QUEUED"],
+      [3, "QUEUED"],
+      [4, "QUEUED"],
+      [7, "QUEUED"],
+    ]);
+
+    // The previous build computed another review policy: rows, reviews and CI observations carry its identity.
+    for (const table of ["repositories", "review_jobs", "ci_snapshots"])
+      w.database.sqlite.run(
+        `UPDATE ${table} SET review_config_id = 'f' || substr(review_config_id, 2), policy_digest = '${"d".repeat(64)}' WHERE review_config_id IS NOT NULL`,
+      );
+    w.restart();
+    const live = w.database.sqlite
+      .query<{ pull_request_number: number; priority: number; review_config_id: string }, []>(
+        "SELECT pull_request_number, priority, review_config_id FROM review_jobs WHERE state = 'QUEUED' ORDER BY pull_request_number",
+      )
+      .all();
+    expect(live.map((job) => [job.pull_request_number, job.priority])).toEqual([
+      [1, 0],
+      [2, 0],
+      [3, 0],
+      [4, 0],
+      [7, 100],
+    ]);
+    expect(live.find((job) => job.pull_request_number === 7)!.review_config_id).toBe(
+      stored(w, ONE_OFF_ID)!.reviewConfigId!,
+    );
+
+    // The pending-CI window (four rows, requested heads first) is full of PRs 1-4.
+    expect(w.repositories.listPendingCiObservations(4, true).map((pending) => pending.pullRequestNumber)).toEqual([
+      1, 2, 3, 4,
+    ]);
+
+    // One control-plane pass reads CI under the new identity for every queued head, the unregistered one included:
+    // the critical manual review runs first, then the others.
+    await w.controlPass();
+    // Its pull request was read again, but its review requests were not listed: it stays manual-only.
+    expect(w.listedRequests).not.toContain(ONE_OFF);
+    expect(await w.work()).toBe(true);
+    expect(w.posts).toEqual([{ slug: ONE_OFF, number: 7, event: "COMMENT" }]);
+    for (let index = 0; index < 4; index += 1) expect(await w.work()).toBe(true);
+    expect(await w.work()).toBe(false);
+    expect(w.posts.map((post) => post.number)).toEqual([7, 1, 2, 3, 4]);
+  } finally {
+    w.database.close();
+  }
+});

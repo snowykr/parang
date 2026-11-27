@@ -325,6 +325,12 @@ export const MAX_DASHBOARD_CONCURRENCY = 32;
 export const DEFAULT_DASHBOARD_CONCURRENCY = 3;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
+/**
+ * Queued heads read per CI pass because no observation of their pull request is
+ * under the current review identity. A head that cannot be read (it moved) stays
+ * in the list, so the bound is generous rather than the pending-CI window's four.
+ */
+export const QUEUED_HEADS_AWAITING_CURRENT_IDENTITY_CI_LIMIT = 25;
 export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
 /** `not_found` is GitHub's answer for a deleted repository and for one the account can no longer see. */
 export type DiscoveryFailureKind = "not_found" | "rate_limited" | "transient" | "error";
@@ -4612,6 +4618,54 @@ export class RepositoryWork extends RepositoryLifecycle {
         headSha: row.head_sha,
         ...(row.review_request_at === null ? {} : { reviewRequestAt: row.review_request_at }),
         ...(row.request_authority === "manual" ? { requestAuthority: "manual" as const } : {}),
+      }));
+  }
+
+  /**
+   * Exact heads of queued reviews that the claim cannot take until CI is read
+   * under the repository's current review identity: a review identity change
+   * (a deploy with another review policy, a repository setting) queues them
+   * again under the new identity, while every CI observation of their pull
+   * request carries the previous one. The identity conditions are the claim's
+   * (`claimNextReviewJob`). Unlike `listPendingCiObservations`, requested heads
+   * do not come first, so a manual review of a repository that is not listed or
+   * is switched off is read as soon as one that is requested.
+   */
+  listQueuedHeadsAwaitingCurrentIdentityCi(
+    limit = QUEUED_HEADS_AWAITING_CURRENT_IDENTITY_CI_LIMIT,
+  ): readonly PendingCiObservation[] {
+    if (!Number.isSafeInteger(limit) || limit < 1)
+      throw new TypeError("queued head CI observation limit must be a positive safe integer");
+    const rows = this.database.sqlite
+      .query<
+        { repository_id: string; pull_request_number: number; head_sha: string; manual: number },
+        [number]
+      >(`SELECT jobs.repository_id, jobs.pull_request_number, MIN(jobs.head_sha) AS head_sha,
+        MAX(jobs.request_authority = 'manual') AS manual
+      FROM review_jobs AS jobs JOIN repositories ON repositories.id = jobs.repository_id
+      WHERE jobs.state = 'QUEUED'
+        AND (repositories.review_config_id IS NULL OR jobs.review_config_id = repositories.review_config_id)
+        AND (repositories.policy_digest IS NULL OR jobs.policy_digest IS NULL OR jobs.policy_digest = repositories.policy_digest)
+        AND NOT EXISTS (
+          SELECT 1 FROM ci_snapshots AS current
+          WHERE current.repository_id = jobs.repository_id
+            AND current.pull_request_number = jobs.pull_request_number
+            AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
+            AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
+        )
+      GROUP BY jobs.repository_id, jobs.pull_request_number, lower(jobs.head_sha)
+      ORDER BY MAX(jobs.priority) DESC, MIN(jobs.requested_at), jobs.repository_id, jobs.pull_request_number
+      LIMIT ?`)
+      .all(Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT));
+    return rows
+      .filter(
+        (row) => this.activeOperatorStopForHead(row.repository_id, row.pull_request_number, row.head_sha) === undefined,
+      )
+      .map((row) => ({
+        repositoryId: row.repository_id,
+        pullRequestNumber: row.pull_request_number,
+        headSha: row.head_sha,
+        ...(row.manual === 1 ? { requestAuthority: "manual" as const } : {}),
       }));
   }
 

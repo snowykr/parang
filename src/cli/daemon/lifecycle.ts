@@ -697,6 +697,20 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // pending list already holds only such heads for those repositories.
   // Admission itself still requires the repository to be listed and on.
   const pendingCiRepository = (pending: PendingCiObservation) => repositories.getRepository(pending.repositoryId);
+  // A queued review whose pull request has no CI observation under the current
+  // review identity (a deploy with another review policy, or a setting change,
+  // queued it again) is claimed only after one: it is read first, outside the
+  // window of four, where requested heads come before a manual review of any
+  // repository and could hold it back for as long as they stay requested. Only
+  // heads with queued work are read; nothing new is discovered.
+  const pendingCiHeads = (): readonly PendingCiObservation[] => {
+    const heads = new Map<string, PendingCiObservation>();
+    const key = (pending: PendingCiObservation) =>
+      `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
+    for (const pending of repositories.listQueuedHeadsAwaitingCurrentIdentityCi()) heads.set(key(pending), pending);
+    for (const pending of repositories.listPendingCiObservations(4, true)) heads.set(key(pending), pending);
+    return [...heads.values()];
+  };
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
     refreshingCi = true;
@@ -715,7 +729,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           string,
           { readonly repository: RepositoryConfig; readonly pending: PendingCiObservation }[]
         >();
-        for (const pending of repositories.listPendingCiObservations(4, true)) {
+        for (const pending of pendingCiHeads()) {
           const repository = pendingCiRepository(pending);
           if (!repository) continue;
           if (
@@ -777,7 +791,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         recordCiSuccess();
         return;
       }
-      for (const pending of repositories.listPendingCiObservations(4, true)) {
+      for (const pending of pendingCiHeads()) {
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
         const repository = pendingCiRepository(pending);
         if (!repository) continue;
