@@ -766,7 +766,11 @@ test("records the review process /proc hardening result and still parses earlier
 
 test("records the critic evidence rule and still parses earlier artifacts", () => {
   const { observer } = fixture();
-  expect(observer.snapshot().criticEvidence).toEqual({ rejection: null, unscheduledInitialCalls: 0, lastRefusal: null });
+  expect(observer.snapshot().criticEvidence).toEqual({
+    rejection: null,
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+  });
   observer.setCriticEvidence({ rejection: "task_repeat", unscheduledInitialCalls: 2, lastRefusal: "spawn_gate" });
   const snapshot = observer.snapshot();
   expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).criticEvidence).toEqual({
