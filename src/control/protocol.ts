@@ -11,6 +11,7 @@ export const controlOperations = [
   "review.show",
   "review.cancel",
   "review.retry",
+  "review.priority",
   "repo.list",
   "repo.show",
   "repo.add",
