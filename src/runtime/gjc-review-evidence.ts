@@ -17,6 +17,7 @@ export const REVIEW_CRITIC_REJECTIONS = [
   /** No longer produced: a failed critic now needs a replacement. Kept for earlier files. */
   "child_failed",
   "child_status",
+  /** No longer produced: a critic that completes without a submission now needs a replacement. Kept for earlier files. */
   "child_yield",
   "incomplete",
   /** A replacement task call named an axis that does not need one. */
@@ -82,6 +83,8 @@ export const REVIEW_CRITIC_FAILURE_CAUSES = [
   "yield_rejected",
   /** Failed with no yield and no other fact: a provider or local error, or an empty no-yield exit. */
   "no_yield",
+  /** Completed without a successful yield that carries data, such as prose only. */
+  "no_submission",
   /** Aborted without a yielded abort: the parent signal or an aborted provider stream. */
   "interrupted",
   /** The child paused. */
@@ -150,6 +153,22 @@ function failureCause(
 
 export const REVIEW_CRITIC_AXES = ["A1", "A2", "A3", "A4", "A5"] as const;
 export type ReviewCriticAxis = (typeof REVIEW_CRITIC_AXES)[number];
+/**
+ * Where the gate stands once the coordinator's turn has ended, without latching
+ * a rejection: what, if anything, the coordinator still has to do.
+ */
+export type ReviewCriticGateState =
+  | { kind: "accepted" }
+  /** A rule rejected; the review cannot recover in this session. */
+  | { kind: "rejected" }
+  /** No critic was ever scheduled: the initial five-task call is still due. */
+  | { kind: "launch" }
+  /** These axes have no completed critic and none running, and each may still be relaunched. */
+  | { kind: "relaunch"; axes: ReviewCriticAxis[] }
+  /** An axis needs a critic but its relaunch bound is spent. */
+  | { kind: "exhausted" }
+  /** Critics are still running or unsettled, or the last final message came before they finished. */
+  | { kind: "await"; settled: boolean };
 const AXES = REVIEW_CRITIC_AXES;
 type Axis = ReviewCriticAxis;
 /** Replacement critics allowed per axis after its initial critic. */
@@ -253,6 +272,17 @@ export class ReviewCriticEvidence {
 
   replacementsLeft(axis: Axis): number {
     return REVIEW_CRITIC_REPLACEMENT_LIMIT - this.critics.get(axis)!.replacements;
+  }
+
+  /** Reads the gate between coordinator turns; unlike `assertAccepted`, never rejects. */
+  state(): ReviewCriticGateState {
+    if (this.failed) return { kind: "rejected" };
+    const settled = this.initialComplete && this.settled();
+    if (settled && this.candidateReady) return { kind: "accepted" };
+    if (!this.admitted) return { kind: "launch" };
+    const axes = this.pendingAxes();
+    if (axes.length === 0) return { kind: "await", settled };
+    return axes.every((axis) => this.replacementsLeft(axis) > 0) ? { kind: "relaunch", axes } : { kind: "exhausted" };
   }
 
   private settled(): boolean {
@@ -376,9 +406,14 @@ export class ReviewCriticEvidence {
   }
 
   /** Counts a critic outcome once per identity and leaves its axis for a replacement. */
-  private fail(critic: AxisCritic, status: unknown, progress: Record<string, unknown> | undefined): void {
+  private fail(
+    critic: AxisCritic,
+    status: unknown,
+    progress: Record<string, unknown> | undefined,
+    known?: ReviewCriticFailureCause,
+  ): void {
     if (!critic.needsReplacement) {
-      const { cause, failureClass } = failureCause(status, progress);
+      const { cause, failureClass } = known ? { cause: known } : failureCause(status, progress);
       this.failures.total += 1;
       this.failures.byCause[cause] += 1;
       if (failureClass) this.failures.byFailureClass[failureClass] += 1;
@@ -424,8 +459,9 @@ export class ReviewCriticEvidence {
         last.data === undefined ||
         (last.error !== null && last.error !== undefined)
       )
-        this.reject("child_yield");
-      if (!critic.needsReplacement) {
+        // Like a failed critic, a completion without a submission leaves its axis for a relaunch.
+        this.fail(critic, status, progress, "no_submission");
+      else if (!critic.needsReplacement) {
         critic.submitted = true;
         critic.progressCompleted = true;
       }

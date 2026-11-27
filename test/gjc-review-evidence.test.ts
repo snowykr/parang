@@ -142,12 +142,86 @@ test.each([
   { yielded: [{ status: "aborted", data: {} }] },
   { yielded: [{ status: "success", data: null }] },
   { yielded: [{ status: "success", data: {}, error: "failed" }] },
-])("requires a successful non-null yielded submission, not prose completion", ({ yielded }) => {
+])("a completion without a successful non-null yield leaves its axis for a relaunch", ({ yielded }) => {
   const f = fixture();
   f.dispatch();
-  f.lifecycle("A1", "started");
+  taskEnd(f, scheduledResult);
+  for (const axis of axes) f.lifecycle(axis, "started");
   // Explicit null avoids this fixture helper's successful-yield default.
-  expect(() => f.progress("A1", "completed", yielded ?? null)).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(() => f.progress("A1", "completed", yielded ?? null)).not.toThrow();
+  f.lifecycle("A1", "completed");
+  for (const axis of axes.slice(1)) {
+    f.progress(axis);
+    f.lifecycle(axis, "completed");
+  }
+  f.statuses(axes.map(() => "completed"));
+  f.candidate();
+  expect(f.gate.pendingAxes()).toEqual(["A1"]);
+  expect(f.gate.state()).toEqual({ kind: "relaunch", axes: ["A1"] });
+  expect(f.gate.summary().criticFailures).toEqual(failures({ no_submission: 1 }));
+  expect(() => f.gate.assertAccepted()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+});
+
+test("the gate state names what the coordinator still has to do without latching a rejection", () => {
+  const f = fixture();
+  expect(f.gate.state()).toEqual({ kind: "launch" });
+  f.dispatch();
+  taskEnd(f, scheduledResult);
+  f.statuses(["running"]);
+  for (const axis of axes) f.lifecycle(axis, "started");
+  expect(f.gate.state()).toEqual({ kind: "await", settled: false });
+  f.progress("A1", "failed", []);
+  f.lifecycle("A1", "failed");
+  expect(f.gate.state()).toEqual({ kind: "relaunch", axes: ["A1"] });
+  for (const axis of axes.slice(1)) {
+    f.progress(axis);
+    f.lifecycle(axis, "completed");
+  }
+  // Relaunch A1 twice; both replacements fail, so its bound is spent.
+  for (const attempt of [1, 2]) {
+    f.event({
+      type: "tool_execution_start",
+      toolName: "task",
+      toolCallId: `relaunch-${attempt}`,
+      args: { agent: "critic", tasks: [{ id: "A1", inheritContext: "none" }] },
+    });
+    f.event({
+      type: "tool_execution_end",
+      toolName: "task",
+      toolCallId: `relaunch-${attempt}`,
+      result: scheduledResult,
+    });
+    const replacement = `0-Session123.${20 + attempt}-A1`;
+    f.lifecycle("A1", "started", replacement);
+    f.lifecycle("A1", "failed", replacement);
+  }
+  expect(f.gate.replacementsLeft("A1")).toBe(0);
+  expect(f.gate.state()).toEqual({ kind: "exhausted" });
+  // Reading the state never rejected: the summary still has no rule.
+  expect(f.gate.summary().rejection).toBeNull();
+});
+
+test("a final message emitted before the critics finished leaves the gate awaiting a fresh one", () => {
+  const f = fixture();
+  f.dispatch();
+  f.statuses(["running"]);
+  for (const axis of axes) f.lifecycle(axis, "started");
+  f.candidate();
+  for (const axis of axes) {
+    f.progress(axis);
+    f.lifecycle(axis, "completed");
+  }
+  f.statuses(["completed"]);
+  expect(f.gate.state()).toEqual({ kind: "await", settled: true });
+  f.candidate();
+  expect(f.gate.state()).toEqual({ kind: "accepted" });
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+});
+
+test("a rejected gate reports rejected", () => {
+  const f = fixture();
+  expect(() => f.dispatch(undefined, "architect")).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.state()).toEqual({ kind: "rejected" });
 });
 
 test("lifecycle completion counters alone do not prove submitted analysis", () => {

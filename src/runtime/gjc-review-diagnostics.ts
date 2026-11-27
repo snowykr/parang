@@ -8,6 +8,12 @@ import {
   REVIEW_TASK_REFUSALS,
   type ReviewCriticEvidenceSummary,
 } from "./gjc-review-evidence.js";
+import {
+  emptySteeringSummary,
+  REVIEW_STEERING_REASONS,
+  REVIEW_STEERING_TURN_LIMIT,
+  type ReviewSteeringSummary,
+} from "./gjc-review-steering.js";
 
 const ROLES = ["coordinator", "critic", "executor", "planner", "architect", "researcher", "other"] as const;
 const STAGES = [
@@ -115,6 +121,11 @@ export interface ReviewExecutionDiagnostics {
    * before the field existed.
    */
   criticEvidence?: ReviewCriticEvidenceSummary;
+  /**
+   * Follow-up turns the review process sent the coordinator, by fixed reason.
+   * Absent in files written before the field existed.
+   */
+  steering?: ReviewSteeringSummary;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -190,6 +201,7 @@ export class ReviewDiagnosticsObserver {
         >,
       },
     },
+    steering: emptySteeringSummary(),
     observedEvents: 0,
     counterLimit: MAX_NUMBER,
     eventNames: EVENTS,
@@ -234,6 +246,13 @@ export class ReviewDiagnosticsObserver {
     )
       return;
     this.data.criticEvidence = JSON.parse(JSON.stringify(summary)) as ReviewCriticEvidenceSummary;
+    this.dirty = true;
+  }
+
+  /** Copies only the fixed steering counters. */
+  setSteering(summary: ReviewSteeringSummary): void {
+    if (JSON.stringify(this.data.steering) === JSON.stringify(summary)) return;
+    this.data.steering = JSON.parse(JSON.stringify(summary)) as ReviewSteeringSummary;
     this.dirty = true;
   }
 
@@ -525,7 +544,14 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "aggregates",
     "childLifecycle",
   ] as const;
-  const root = objectWithOptional(value, requiredRootKeys, ["hardening", "criticEvidence"]);
+  const root = objectWithOptional(value, requiredRootKeys, ["hardening", "criticEvidence", "steering"]);
+  if (Object.hasOwn(root, "steering")) {
+    const steering = object(root.steering, ["turns", "byReason", "unresolved"]);
+    number(steering.turns, REVIEW_STEERING_TURN_LIMIT);
+    counters(steering.byReason, REVIEW_STEERING_REASONS);
+    if (sumCounters(Object.values(steering.byReason as Record<string, number>)) !== steering.turns) invalid();
+    if (steering.unresolved !== null) enumeration(steering.unresolved, REVIEW_STEERING_REASONS);
+  }
   if (Object.hasOwn(root, "hardening")) enumeration(root.hardening, REVIEW_HARDENING_RESULTS);
   if (Object.hasOwn(root, "criticEvidence")) {
     // `criticFailures` is absent in files written before the field existed.

@@ -23,6 +23,7 @@ import {
   readControllerWorktreeMarker,
 } from "../src/runtime/gjc-controller-worktree.js";
 import {
+  GjcReviewSessionConfigError,
   GjcReviewSessionExitError,
   gjcReviewPolicyDigest,
   runGjcReviewSession,
@@ -7192,3 +7193,85 @@ for (const failure of ["fetch", "exit"] as const)
       await rm(root, { recursive: true, force: true });
     }
   }, 60_000);
+
+test("a review process that refuses its configuration fails at once instead of running again", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-config-refusal-"));
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    // git runs for real in each checkout, except that a fetch either fails (as when GitHub cannot be
+    // reached) or is skipped, and the exact commits the fixture names resolve to themselves.
+    const runner = createSupervisedCommandRunner(release.fd, (request) => {
+      if (request.command !== "git") return request;
+      const [subcommand, ...rest] = request.args;
+      if (subcommand === "fetch") return { ...request, command: "true", args: [] };
+      if (subcommand === "checkout") return { ...request, command: "true", args: [] };
+      if (subcommand === "merge-base") return { ...request, command: "echo", args: [baseSha] };
+      if (subcommand === "rev-parse") {
+        const revision = rest.at(-1)!.replace(/\^\{commit\}$/, "");
+        return { ...request, command: "echo", args: [revision === "HEAD" ? headSha : revision] };
+      }
+      return request;
+    });
+    const launches: string[] = [];
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      executionDatabasePath: databasePath,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+        } as unknown as GhGateway),
+        runReviewSession: async ({ cwd }) => {
+          launches.push(cwd);
+          throw new GjcReviewSessionConfigError("GJC review session exited with code 78: {}");
+        },
+      },
+    });
+    await mkdir(join(root, "workspaces"), { recursive: true });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      headSha,
+      { ...reviewJob(description), requestEpoch: new Date().toISOString() },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    if (queued === null) throw new Error("expected a queued review");
+    database.sqlite.exec("UPDATE review_jobs SET retry_not_before = NULL WHERE state = 'QUEUED'");
+    await expect(runOneReview(repositories, runtime.executeReview)).rejects.toThrow("exited with code 78");
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+      state: "FAILED",
+    });
+    expect(launches).toHaveLength(1);
+  } finally {
+    release();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);

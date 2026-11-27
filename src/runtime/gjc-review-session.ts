@@ -9,7 +9,7 @@ import { assertHeadSha, type CommandRunner } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
 import { redactCredentialMaterial } from "../review/renderer.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
-import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
+import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
 import { acquireReviewAuthBroker } from "./review-auth-broker.js";
@@ -91,6 +91,14 @@ export const GJC_REVIEW_FAILURE_TAIL_CHARS = 4_000;
  */
 export class GjcReviewSessionExitError extends Error {
   override readonly name = "GjcReviewSessionExitError";
+}
+
+/**
+ * The review process refused its own configuration (exit `REVIEW_CONFIG_EXIT_CODE`):
+ * deterministic, so a fresh attempt would refuse it too and the review fails at once.
+ */
+export class GjcReviewSessionConfigError extends Error {
+  override readonly name = "GjcReviewSessionConfigError";
 }
 
 /**
@@ -233,9 +241,10 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
         outputTail: tail.text,
         outputTailTruncated: tail.truncated,
       });
-      throw new GjcReviewSessionExitError(
-        `GJC review session exited with code ${result.exitCode}: ${JSON.stringify({ stderrBytes, stderrDigest })}`,
-      );
+      const message = `GJC review session exited with code ${result.exitCode}: ${JSON.stringify({ stderrBytes, stderrDigest })}`;
+      throw result.exitCode === REVIEW_CONFIG_EXIT_CODE
+        ? new GjcReviewSessionConfigError(message)
+        : new GjcReviewSessionExitError(message);
     }
     handoff?.assertRetained();
     return { stdout: result.stdout, stderr: result.stderr };

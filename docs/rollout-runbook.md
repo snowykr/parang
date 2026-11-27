@@ -387,7 +387,8 @@ Separately, trusted in-memory SDK observations gate terminal acceptance: one ini
 root task batch must request critic IDs A1–A5 with explicit `inheritContext: none`;
 each axis must end with one actual critic identity that successfully yields non-null
 data and completes. Queued starts and provider retries within one task are allowed.
-A critic that fails, aborts or pauses leaves its axis pending: the coordinator
+A critic that fails, aborts, pauses or completes without a yield submission
+leaves its axis pending: the coordinator
 relaunches only those axes in a task batch with the axis ID and `inheritContext:
 none`, at most twice per axis, and a new identity binds only to an axis whose
 relaunch was requested. Before every axis has succeeded, any other task batch or
@@ -400,6 +401,32 @@ Late completion cannot qualify an earlier conclusion. These checks do not depend
 the diagnostic files, which never authorize acceptance. Public metadata cannot prove
 semantic independence, review adequacy or which followups are necessary, and does not
 attest that supplied result data is true. Those remain explicit reviewer obligations.
+
+When the coordinator ends its turn with a run the host would reject, the review
+process steers it in the same session instead of discarding the run: it waits for
+the session to go idle and sends one follow-up user message starting with
+`[Parang review host]`, at most three times in a run (`REVIEW_STEERING_TURN_LIMIT`).
+In order, it asks the coordinator to launch the initial cohort if none was
+scheduled, to relaunch pending axes that still have relaunches left, to await
+unfinished critic work (or reconcile critics that finished after its final
+message), to return one JSON object when the final message is missing, empty,
+has tool calls or stopped on an error, to fix the rule and field the host result
+check names (`checkNativeReviewAnalysis`), and to correct a finding whose quote its
+file does not hold at the cited revision. The quote check runs the host's
+evidence helper and `validateNativeReviewEvidence` inside the review sandbox, so
+a quote at a miscounted line is not steered: the host re-anchors it. Each turn is
+judged on the assistant message it produced. A repair may not change the finding
+count, any finding's severity, blocking or axes, or the verdict of the first result
+that passed the result check; the coordinator is asked once to restore them and the
+run fails if it does not. A result bound to other commits is not steered; it is
+handed to the host unchanged, which rejects it. A hard critic-gate rejection, an
+axis whose relaunch bound is spent, or a reason still failing after the third
+turn fails the run as before. The handed-off text is the model's final text
+unchanged, and the host repeats every check. The retained diagnostics record only
+`steering`: `turns`, `byReason` (`critic_launch`, `critic_replacement`,
+`critic_await`, `final_message`, `result_check`, `evidence`, `substance`) and the
+`unresolved` reason of a failed run; files written before the field existed still
+parse.
 
 The control-plane `/metrics` endpoint covers observation/ingress. Worker execution
 metrics are separate at `http://127.0.0.1:8788/metrics`; change the port with
@@ -1449,7 +1476,10 @@ run. A failed pre-POST GitHub read, checkout fetch or publication check
 A pending re-run is a queued card with "Retry after", and Retry runs it at
 once with a new budget. A refusal before the review process starts (checkout
 customization, sandbox, provider or worker configuration) is a thrown runtime
-failure. A shutdown requeues an unfenced review. An uncertain POST is never
+failure, and so is a review process that refuses its own configuration (a
+missing provider directory, a preset the SDK cannot activate, an incomplete
+credential envelope or handoff, malformed argv or stdin): it exits 78
+(`EX_CONFIG`) and is not run again. A shutdown requeues an unfenced review. An uncertain POST is never
 replayed.
 Do not delete stop records, claims or publication evidence to force a run.
 
