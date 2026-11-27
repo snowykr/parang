@@ -19,10 +19,12 @@ import {
   type ReviewSteeringReason,
   type ReviewSteeringSummary,
 } from "../src/runtime/gjc-review-steering.js";
+import type { ReviewCriticWatchdogCounts, ReviewCriticWatchdogLimits } from "../src/runtime/gjc-review-watchdog.js";
 import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 
 // These tests run the production review process on the real SDK, task executor
-// included, against a scripted OpenAI-compatible model on localhost.
+// included, against a scripted OpenAI-compatible model on localhost: chat
+// completions, or the openai-codex Responses protocol production uses.
 
 const AXES = ["A1", "A2", "A3", "A4", "A5"] as const;
 // Placeholders the harness replaces with the fixture checkout's real commits,
@@ -129,15 +131,174 @@ const a1Critic =
   (axis, toolResults, call) =>
     axis === "A1" ? a1(toolResults, call) : yieldingCritic(axis, toolResults, call);
 
+type Protocol = "completions" | "codex";
+type CodexEvent = Record<string, unknown>;
+
+/** A streamed response that sends `head`, then `next()` every `everyMs` until the client goes away. */
+function drip(head: string[], next: () => string, everyMs: number): Response {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const encoder = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of head) controller.enqueue(encoder.encode(chunk));
+      timer = setInterval(() => {
+        try {
+          controller.enqueue(encoder.encode(next()));
+        } catch {
+          clearInterval(timer);
+        }
+      }, everyMs);
+    },
+    cancel() {
+      clearInterval(timer);
+    },
+  });
+  return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+const sse = (event: CodexEvent) => `data: ${JSON.stringify(event)}\n\n`;
+function pieces(value: string, size: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i += size) out.push(value.slice(i, i + size));
+  return out;
+}
+
+let codexResponses = 0;
+/**
+ * One codex Responses stream: an optional reasoning item, then the turn's
+ * message or function calls, each streamed in deltas of `delta` characters.
+ */
+function codexEvents(turn: Turn, options: { reasoning?: string; delta?: number } = {}): CodexEvent[] {
+  const id = `resp_${++codexResponses}`;
+  const events: CodexEvent[] = [{ type: "response.created", response: { id } }];
+  let output = 0;
+  if (options.reasoning !== undefined) {
+    const item = { type: "reasoning", id: `rs_${id}`, summary: [] as unknown[] };
+    events.push({ type: "response.output_item.added", output_index: output, item });
+    events.push({
+      type: "response.reasoning_summary_part.added",
+      item_id: item.id,
+      output_index: output,
+      summary_index: 0,
+      part: { type: "summary_text", text: "" },
+    });
+    for (const delta of pieces(options.reasoning, options.delta ?? 64))
+      events.push({
+        type: "response.reasoning_summary_text.delta",
+        item_id: item.id,
+        output_index: output,
+        summary_index: 0,
+        delta,
+      });
+    events.push({
+      type: "response.reasoning_summary_part.done",
+      item_id: item.id,
+      output_index: output,
+      summary_index: 0,
+    });
+    events.push({
+      type: "response.output_item.done",
+      output_index: output,
+      item: { ...item, summary: [{ type: "summary_text", text: options.reasoning }], encrypted_content: "e" },
+    });
+    output += 1;
+  }
+  if ("text" in turn) {
+    const item = { type: "message", id: `msg_${id}`, role: "assistant", content: [] as unknown[] };
+    events.push({ type: "response.output_item.added", output_index: output, item });
+    events.push({
+      type: "response.content_part.added",
+      item_id: item.id,
+      output_index: output,
+      content_index: 0,
+      part: { type: "output_text", text: "" },
+    });
+    events.push({
+      type: "response.output_text.delta",
+      item_id: item.id,
+      output_index: output,
+      content_index: 0,
+      delta: turn.text,
+    });
+    events.push({
+      type: "response.output_item.done",
+      output_index: output,
+      item: { ...item, content: [{ type: "output_text", text: turn.text }] },
+    });
+  } else
+    for (const tool of turn.tools) {
+      const args = JSON.stringify(tool.arguments);
+      const item = {
+        type: "function_call",
+        id: `fc_${id}_${output}`,
+        call_id: `call_${id}_${output}`,
+        name: tool.name,
+        arguments: "",
+      };
+      events.push({ type: "response.output_item.added", output_index: output, item });
+      for (const delta of pieces(args, options.delta ?? (args.length || 1)))
+        events.push({ type: "response.function_call_arguments.delta", item_id: item.id, output_index: output, delta });
+      events.push({
+        type: "response.function_call_arguments.done",
+        item_id: item.id,
+        output_index: output,
+        arguments: args,
+      });
+      events.push({
+        type: "response.output_item.done",
+        output_index: output,
+        item: { ...item, arguments: args, status: "completed" },
+      });
+      output += 1;
+    }
+  events.push({
+    type: "response.completed",
+    response: {
+      id,
+      status: "completed",
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: { cached_tokens: 0 } },
+    },
+  });
+  return events;
+}
+const codexResponse = (events: CodexEvent[]) =>
+  new Response(events.map(sse).join(""), { headers: { "content-type": "text/event-stream" } });
+
+/** The parts of a request the script reads, from either protocol's body. */
+function scriptedRequest(protocol: Protocol, body: Record<string, unknown>) {
+  if (protocol === "codex") {
+    const input = (body.input ?? []) as Array<Record<string, unknown>>;
+    return {
+      system: [
+        text(body.instructions),
+        ...input
+          .filter((item) => item.role === "developer" || item.role === "system")
+          .map((item) => text(item.content)),
+      ].join("\n"),
+      users: input.filter((item) => item.role === "user").map((item) => text(item.content)),
+      toolResults: input.filter((item) => item.type === "function_call_output").map((item) => text(item.output)),
+    };
+  }
+  const messages = body.messages as ChatMessage[];
+  return {
+    system: messages
+      .filter((message) => message.role === "system" || message.role === "developer")
+      .map((message) => text(message.content))
+      .join("\n"),
+    users: messages.filter((message) => message.role === "user").map((message) => text(message.content)),
+    toolResults: messages.filter((message) => message.role === "tool").map((message) => text(message.content)),
+  };
+}
+
 /**
  * Serves the coordinator's turns in order, one per tool result it has received,
  * and answers each critic, identified by its axis, through `critic`. Streams
- * chat-completions chunks.
+ * chat-completions chunks or codex Responses events.
  */
 function startScriptedModel(
   coordinator: Turn[],
   critic: Critic = yieldingCritic,
   commits: { head: string; base: string } = { head: HEAD, base: BASE },
+  protocol: Protocol = "completions",
 ) {
   const requests: Array<{ critic: boolean; axis?: Axis; toolResults: string[]; steering: string[] }> = [];
   const criticCalls = new Map<Axis, number>();
@@ -147,26 +308,18 @@ function startScriptedModel(
     port: 0,
     idleTimeout: 0,
     async fetch(request) {
-      if (!new URL(request.url).pathname.endsWith("/chat/completions")) return new Response("{}", { status: 404 });
-      const { messages } = (await request.json()) as { messages: ChatMessage[] };
-      const system = messages
-        .filter((message) => message.role === "system" || message.role === "developer")
-        .map((message) => text(message.content))
-        .join("\n");
+      const path = new URL(request.url).pathname;
+      if (!path.endsWith(protocol === "codex" ? "/responses" : "/chat/completions"))
+        return new Response("{}", { status: 404 });
+      const { system, users, toolResults } = scriptedRequest(
+        protocol,
+        (await request.json()) as Record<string, unknown>,
+      );
       const isCritic = system.includes("You are Critic");
-      const user = messages
-        .filter((message) => message.role === "user")
-        .map((message) => text(message.content))
-        .join("\n");
+      const user = users.join("\n");
       const axis = isCritic ? AXES.find((id) => user.includes(`Review axis ${id}.`)) : undefined;
-      const toolResults = messages.filter((message) => message.role === "tool").map((message) => text(message.content));
       // Follow-up user messages the review process sent this coordinator.
-      const steering = isCritic
-        ? []
-        : messages
-            .filter((message) => message.role === "user")
-            .map((message) => text(message.content))
-            .filter((value) => value.startsWith("[Parang review host]"));
+      const steering = isCritic ? [] : users.filter((value) => value.startsWith("[Parang review host]"));
       requests.push({ critic: isCritic, ...(axis && { axis }), toolResults, steering });
       if (isCritic && !axis) throw new Error("Critic request without its axis");
       let turn: CriticReply;
@@ -178,6 +331,12 @@ function startScriptedModel(
       } else turn = coordinator[toolResults.length + steering.length] ?? final;
       turn = await turn;
       if (turn instanceof Response) return turn;
+      if (protocol === "codex")
+        return codexResponse(
+          codexEvents(
+            "text" in turn ? { text: turn.text.replaceAll(HEAD, commits.head).replaceAll(BASE, commits.base) } : turn,
+          ),
+        );
       const delta =
         "text" in turn
           ? { role: "assistant", content: turn.text.replaceAll(HEAD, commits.head).replaceAll(BASE, commits.base) }
@@ -236,16 +395,23 @@ async function runSlot(): Promise<() => void> {
   };
 }
 
+interface RunOptions {
+  readonly protocol?: Protocol;
+  /** Critic watchdog limits for this run; `Infinity` disables one. Unset: the production entrypoint and limits. */
+  readonly watchdog?: Partial<ReviewCriticWatchdogLimits>;
+}
+
 /** `terminate` sends SIGTERM to the review process once it holds for the requests so far. */
 async function runRealReview(
   coordinator: Turn[],
   critic?: Critic,
   terminate?: (requests: ReturnType<typeof startScriptedModel>["requests"]) => boolean,
   preset = "scripted-review",
+  options: RunOptions = {},
 ) {
   const release = await runSlot();
   try {
-    return await runRealReviewInSlot(coordinator, critic, terminate, preset);
+    return await runRealReviewInSlot(coordinator, critic, terminate, preset, options);
   } finally {
     release();
   }
@@ -256,6 +422,7 @@ async function runRealReviewInSlot(
   critic?: Critic,
   terminate?: (requests: ReturnType<typeof startScriptedModel>["requests"]) => boolean,
   preset = "scripted-review",
+  options: RunOptions = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "parang-real-sdk-"));
   const checkout = join(root, "checkout");
@@ -271,7 +438,8 @@ async function runRealReviewInSlot(
   await git(checkout, "commit", "-qm", "head");
   const head = await git(checkout, "rev-parse", "HEAD");
   const resolve = (value: string) => value.replaceAll(HEAD, head).replaceAll(BASE, base);
-  const { server, requests } = startScriptedModel(coordinator, critic, { head, base });
+  const protocol = options.protocol ?? "completions";
+  const { server, requests } = startScriptedModel(coordinator, critic, { head, base }, protocol);
   const terminalResults: string[] = [];
   const handoff = await startReviewTerminalHandoff(
     (value) => {
@@ -291,13 +459,26 @@ async function runRealReviewInSlot(
       [
         "providers:",
         "  scripted:",
-        "    api: openai-completions",
-        `    baseUrl: http://127.0.0.1:${server.port}/v1`,
-        "    apiKey: scripted-local-key",
-        "    models:",
-        "      - id: scripted-model",
-        "        contextWindow: 200000",
-        "        maxTokens: 8192",
+        ...(protocol === "codex"
+          ? [
+              "    api: openai-codex-responses",
+              `    baseUrl: http://127.0.0.1:${server.port}`,
+              "    apiKey: scripted-local-key",
+              "    models:",
+              "      - id: scripted-model",
+              "        reasoning: true",
+              "        contextWindow: 400000",
+              "        maxTokens: 64000",
+            ]
+          : [
+              "    api: openai-completions",
+              `    baseUrl: http://127.0.0.1:${server.port}/v1`,
+              "    apiKey: scripted-local-key",
+              "    models:",
+              "      - id: scripted-model",
+              "        contextWindow: 200000",
+              "        maxTokens: 8192",
+            ]),
         "profiles:",
         "  scripted-review:",
         "    required_providers: [scripted]",
@@ -311,7 +492,12 @@ async function runRealReviewInSlot(
     await mkdir(producer, { recursive: true, mode: 0o700 });
     const evidence = join(producer, "execution.json");
     await writeFile(evidence, "", { mode: 0o600 });
-    const processModule = fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url));
+    const processModule = fileURLToPath(
+      new URL(
+        options.watchdog === undefined ? "../src/runtime/gjc-review-process.ts" : "./fixtures/review-process-entry.ts",
+        import.meta.url,
+      ),
+    );
     const child = Bun.spawn([process.execPath, processModule, preset, checkout], {
       cwd: checkout,
       env: {
@@ -322,6 +508,13 @@ async function runRealReviewInSlot(
         GIT_CONFIG_GLOBAL: "/dev/null",
         PARANG_REVIEW_DIAGNOSTIC_PATH: evidence,
         PARANG_REVIEW_TERMINAL_SOCKET: handoff.path,
+        ...(options.watchdog === undefined
+          ? {}
+          : {
+              PARANG_TEST_REVIEW_WATCHDOG: JSON.stringify(options.watchdog, (_key, value: unknown) =>
+                value === Number.POSITIVE_INFINITY ? "Infinity" : value,
+              ),
+            }),
       },
       stdin: new Blob([`Admitted head: ${head}\nAdmitted base: ${base}\nReview this pull request.`]),
       stdout: "pipe",
@@ -919,6 +1112,223 @@ test.concurrent(
     expect(result.exitCode).toBe(143);
     expect(result.terminalResults).toEqual([]);
     expect(result.snapshot.outcome).toBe("aborted");
+  },
+  RUN_TIMEOUT,
+);
+
+// The critic watchdog, with small limits (production: REVIEW_CRITIC_WATCHDOG_LIMITS).
+const cancelled = (counts: Partial<ReviewCriticWatchdogCounts> = {}): ReviewCriticWatchdogCounts => ({
+  stall: 0,
+  runtime: 0,
+  ...counts,
+});
+/** A1's initial critic answers `first`; its replacement submits. */
+const a1Once = (first: () => CriticReply): Critic =>
+  a1Critic((toolResults, call) =>
+    call === 0 ? first() : toolResults.length === 0 ? submit({ findings: [] }) : submitted,
+  );
+/**
+ * A codex response that has only begun reasoning and keeps streaming it. The
+ * provider holds back every event of a response that is still replayable, so the
+ * critic shows no activity at all, as production's long critic responses did.
+ */
+function heldBackReasoning(): Response {
+  const id = `resp_${++codexResponses}`;
+  const item = { type: "reasoning", id: `rs_${id}`, summary: [] };
+  return drip(
+    [
+      sse({ type: "response.created", response: { id } }),
+      sse({ type: "response.output_item.added", output_index: 0, item }),
+      sse({
+        type: "response.reasoning_summary_part.added",
+        item_id: item.id,
+        output_index: 0,
+        summary_index: 0,
+        part: { type: "summary_text", text: "" },
+      }),
+    ],
+    () =>
+      sse({
+        type: "response.reasoning_summary_text.delta",
+        item_id: item.id,
+        output_index: 0,
+        summary_index: 0,
+        delta: "Still thinking. ",
+      }),
+    200,
+  );
+}
+/** Chat-completions text that keeps streaming: visible activity that never ends. */
+const endlessText = (): Response =>
+  drip(
+    [],
+    () =>
+      `data: ${JSON.stringify({ id: "scripted", object: "chat.completion.chunk", created: 0, model: "scripted", choices: [{ index: 0, delta: { role: "assistant", content: "Still reviewing. " }, finish_reason: null }] })}\n\n`,
+    100,
+  );
+const countercheck: Turn = {
+  tools: [
+    {
+      name: "task",
+      arguments: {
+        agent: "critic",
+        tasks: [{ id: "C1", description: "C1", assignment: "Review axis A2. Countercheck.", inheritContext: "none" }],
+      },
+    },
+  ],
+};
+
+test.concurrent(
+  "an initial critic whose held-back codex response shows no activity is cancelled for a stall, relaunched after steering and admitted",
+  async () => {
+    const result = await runRealReview(
+      [initialTask, awaitCritics, final, relaunch("A1"), awaitCritics, final],
+      a1Once(heldBackReasoning),
+      undefined,
+      undefined,
+      { protocol: "codex", watchdog: { stallMs: 3_000, runtimeMs: 600_000, intervalMs: 250 } },
+    );
+    // The gate sees an aborted critic without a yield and leaves its axis for #128's relaunch.
+    expectAdmitted(result, 0, null, failures({ interrupted: 1 }, 1), steered({ critic_replacement: 1 }));
+    expect(steeringSent(result)[0]).toContain("was cancelled by the host for running too long");
+    expect(result.snapshot.criticWatchdog).toEqual(cancelled({ stall: 1 }));
+    expect(criticStats(result).lifecycle.aborted).toBe(1);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a critic that keeps streaming is not stalled but is cancelled by the timer at its runtime limit",
+  async () => {
+    const result = await runRealReview(
+      [initialTask, awaitCritics, relaunch("A1"), awaitCritics, final],
+      a1Once(endlessText),
+      undefined,
+      undefined,
+      { watchdog: { stallMs: 2_000, runtimeMs: 6_000, intervalMs: 250 } },
+    );
+    expectAdmitted(result, 0, null, failures({ interrupted: 1 }, 1));
+    // Its progress kept it from being taken for stalled.
+    expect(result.snapshot.criticWatchdog).toEqual(cancelled({ runtime: 1 }));
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a large yield delivered in one burst is cancelled from the event listener while no timer can run",
+  async () => {
+    // A1 answers once the other critics were answered, so the burst blocks no
+    // other critic past the runtime limit. Its response streams reasoning and a
+    // ~60 KB yield in 4-character deltas; the provider holds all of them back
+    // until the tool call completes, then delivers them at once. The watchdog's
+    // timer is off, so only the listener check can cancel it. A1's events exist
+    // only inside the burst, and a cancel after it would find A1 completed, so
+    // `interrupted` shows a cancel during the burst. On the arm64 CI container the
+    // uncancelled burst kept A1 running for about 26 s; cancelled, it ended at about 5 s.
+    let othersAnswered = 0;
+    let releaseA1!: () => void;
+    const others = new Promise<void>((resolve) => {
+      releaseA1 = resolve;
+    });
+    const findings = Array.from({ length: 120 }, (_, index) => ({
+      severity: "P2",
+      title: `Finding ${index}`,
+      explanation: "The reviewed change does something that deserves a closer look because ".repeat(5),
+      evidence: { path: `src/file${index}.ts`, startLine: index + 1, endLine: index + 4, quote: "const x = y + z;" },
+    }));
+    const result = await runRealReview(
+      [initialTask, awaitCritics, relaunch("A1"), awaitCritics, final],
+      (axis, toolResults, call, user) => {
+        if (axis !== "A1") {
+          if (call === 0 && ++othersAnswered === 4) releaseA1();
+          return yieldingCritic(axis, toolResults, call, user);
+        }
+        if (call > 0) return toolResults.length === 0 ? submit({ findings: [] }) : submitted;
+        return others.then(async () => {
+          await Bun.sleep(1_000);
+          return codexResponse(
+            codexEvents(submit({ findings, coverage: "Scripted." }), {
+              reasoning: "Thinking about the diff. ".repeat(400),
+              delta: 4,
+            }),
+          );
+        });
+      },
+      undefined,
+      undefined,
+      {
+        protocol: "codex",
+        watchdog: {
+          stallMs: Number.POSITIVE_INFINITY,
+          runtimeMs: 4_000,
+          intervalMs: Number.POSITIVE_INFINITY,
+        },
+      },
+    );
+    expectAdmitted(result, 0, null, failures({ interrupted: 1 }, 1));
+    expect(result.snapshot.criticWatchdog).toEqual(cancelled({ runtime: 1 }));
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a countercheck critic that stalls after every axis completed is cancelled; the coordinator's await returns and the run is admitted",
+  async () => {
+    const result = await runRealReview(
+      [initialTask, awaitCritics, countercheck, awaitCritics, final],
+      (axis, toolResults, call, user) =>
+        user?.includes("Countercheck.")
+          ? new Promise<Response>(() => {})
+          : yieldingCritic(axis, toolResults, call, user),
+      undefined,
+      undefined,
+      { watchdog: { stallMs: 3_000, runtimeMs: 600_000, intervalMs: 250 } },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(result.resolve(FINAL));
+    expect(result.terminalResults).toEqual([result.resolve(FINAL)]);
+    expect(result.snapshot.outcome).toBe("completed");
+    // A critic after every axis completed is not one the gate counts or relaunches.
+    expect(result.snapshot.criticEvidence).toEqual({
+      rejection: null,
+      unscheduledInitialCalls: 0,
+      lastRefusal: null,
+      criticFailures: failures(),
+    });
+    expect(result.snapshot.steering).toEqual(steered());
+    expect(result.snapshot.criticWatchdog).toEqual(cancelled({ stall: 1 }));
+    expect(criticStats(result).lifecycle).toMatchObject({ started: 6, completed: 5, aborted: 1 });
+    // The coordinator's pending await returned with the cancelled countercheck,
+    // and its next turn was the final message.
+    const coordinator = result.requests.filter((request) => !request.critic);
+    const awaited = coordinator.at(-1)!.toolResults;
+    expect(awaited).toHaveLength(4);
+    expect(awaited[3]).toContain("C1");
+    expect(awaited[3]).toMatch(/cancel|abort/i);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "the SDK's own per-critic runtime limit, set in the review process, aborts a silent critic when the watchdog does not",
+  async () => {
+    const result = await runRealReview(
+      [initialTask, awaitCritics, relaunch("A1"), awaitCritics, final],
+      a1Once(() => new Promise<Response>(() => {})),
+      undefined,
+      undefined,
+      {
+        watchdog: {
+          stallMs: Number.POSITIVE_INFINITY,
+          runtimeMs: Number.POSITIVE_INFINITY,
+          intervalMs: Number.POSITIVE_INFINITY,
+          sdkRuntimeMs: 3_000,
+        },
+      },
+    );
+    expectAdmitted(result, 0, null, failures({ interrupted: 1 }, 1));
+    expect(result.snapshot.criticWatchdog).toEqual(cancelled());
   },
   RUN_TIMEOUT,
 );

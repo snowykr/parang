@@ -105,6 +105,11 @@ type DashboardReviewExecutionRow = {
   detail_json: string | null;
   cancellable: number;
 };
+/**
+ * Deferrals that wait out a GitHub rate limit: the limit itself, and the identity
+ * read a rate-limited startup left unavailable. Every other deferral is a re-run.
+ */
+const RATE_LIMIT_DEFERRAL_CODES: readonly string[] = ["github_rate_limited", "github_identity_unavailable"];
 type DashboardCardJobRow = {
   id: string;
   repository_id: string;
@@ -2447,12 +2452,19 @@ export class RepositoryWork extends RepositoryLifecycle {
             }
           : job.retry_not_before === null
             ? { kind: "NONE", tag: "QUEUED", copy: "Queued for review." }
-            : {
-                kind: "RATE_LIMITED",
-                tag: "RATE LIMITED",
-                copy: "Retry deferred by the controller.",
-                retryNotBefore: job.retry_not_before,
-              };
+            : job.completion_code !== null && RATE_LIMIT_DEFERRAL_CODES.includes(job.completion_code)
+              ? {
+                  kind: "RATE_LIMITED",
+                  tag: "RATE LIMITED",
+                  copy: "Retry deferred by the controller.",
+                  retryNotBefore: job.retry_not_before,
+                }
+              : {
+                  kind: "RETRYING",
+                  tag: "RETRYING",
+                  copy: "Runs again after its retry time.",
+                  retryNotBefore: job.retry_not_before,
+                };
       const ciObservation = job.request_authority === "manual" ? undefined : currentCiObservationForJob(job, ci);
       return {
         kind: "QUEUED",

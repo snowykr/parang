@@ -444,6 +444,40 @@ unchanged, and the host repeats every check. The retained diagnostics record onl
 `unresolved` reason of a failed run; files written before the field existed still
 parse.
 
+The review process also watches every running critic and cancels it through the
+SDK (`cancelSubagent`) when it has shown no subagent event for 10 minutes
+(`REVIEW_CRITIC_STALL_MS`, checked every 15 seconds) or has run for more than 30
+minutes (`REVIEW_CRITIC_RUNTIME_MS`, checked by the same timer and on every
+lifecycle, progress and child event). With the openai-codex provider a response
+that holds only reasoning and an unfinished tool call is buffered for a possible
+stream replay, so a working critic can look silent; when a large `yield`
+completes, the buffered events are processed in one burst that runs no timer in
+the review process (a 100 KB submission measured about a minute, 200 KB about
+five), which is why the runtime limit is also checked from the event listeners.
+Time the timer could not run is not counted as another critic's silence. A
+cancelled critic ends `aborted` (record `cancelled`). Before every axis has a
+completed critic, the gate counts it as `interrupted` and its axis is relaunched
+like a failed one, by the coordinator or after `critic_replacement` steering.
+Afterward, the coordinator's pending `subagent await` returns with the cancelled
+result; its prompt says not to wait for the critic, to relaunch it at most once
+with a narrower assignment or proceed, and to name the open question in
+`limitations` without treating it as confirmation or rebuttal. The SDK's own
+per-subagent wall clock (`task.maxRuntimeMs`) is set in the review process to 31
+minutes as a backstop, since the provider view drops `task.*` from the mounted
+configuration; it is a timer too and cannot fire during a burst. Critics are
+asked to keep their `yield` submission to about 20 KB. The retained diagnostics
+count cancellations by reason as `criticWatchdog` (`stall`, `runtime`); files
+written before the field existed still parse. A 10-minute stall can cancel a
+healthy critic whose single response stays buffered longer than that, and each
+axis allows two relaunches inside the one-hour review deadline.
+
+At the review deadline (or a cancel), the worker aborts the review command: for
+the supervised review process that closes the supervisor's control descriptor,
+and the supervisor sends SIGTERM to every descendant and SIGKILL 250 ms later,
+then waits until none is left (`command-supervisor.ts`). A review process that
+ignores SIGTERM, or is stuck in such a burst, is therefore killed at the
+deadline.
+
 The control-plane `/metrics` endpoint covers observation/ingress. Worker execution
 metrics are separate at `http://127.0.0.1:8788/metrics`; change the port with
 `PARANG_WORKER_METRICS_PORT`. Scrape both processes to retain execution counters.
