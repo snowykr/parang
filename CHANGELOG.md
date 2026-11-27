@@ -13,6 +13,15 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 - `parang review priority <job-id|url> <level>` changes a queued review's priority from the CLI, as the dashboard's priority menu does: `critical`, `high`, `normal` or `low` (100, 50, 0, -50, in any case) or an integer from -100 to 100. A pull-request URL names that pull request's queued review, in a listed repository or one reviewed only manually. It returns `{status: updated, jobId, priority}`, and fails with `NOT_FOUND` when nothing is queued and `CONFLICT` when the review is running or finished (control operation `review.priority`) (#133).
 
+### Fixed
+
+- The dashboard's Reviews tab names each pull request by its repository's
+  `owner/name`, as the Overview cards do, instead of the internal repository id
+  (`github-<sha256>` for a manually reviewed repository, the 0.1.0 slug for a
+  registered one). This holds for running, completed, failed, and cancelled
+  attempts, including those of a removed repository or of one reviewed without
+  being registered. The stop and dismiss dialogs name the repository the same way.
+
 ## [0.2.2] - 2026-11-28
 
 A review now recovers from the ways a nondeterministic run can go wrong instead of

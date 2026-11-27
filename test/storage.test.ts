@@ -3596,6 +3596,7 @@ test("dashboard review executions expose live runs without legacy sessions or cl
       {
         jobId: job.id,
         repositoryId: repository.id,
+        repositoryLabel: "acme/widget",
         pullRequestNumber: 7,
         pullRequestUrl: "https://github.com/acme/widget/pull/7",
         headSha: "a".repeat(40),
