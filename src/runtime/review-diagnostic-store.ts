@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { dirname, join, parse, resolve } from "node:path";
 import { sha256Hex } from "../contracts/canonical.js";
-import { type NativeReviewAnalysis, parseNativeReviewAnalysis } from "../review/analysis.js";
+import { type NativeReviewAnalysis, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
 import { parseReviewExecutionDiagnostics } from "./gjc-review-diagnostics.js";
 
 export const REVIEW_DIAGNOSTIC_MAX_BYTES = 131_072;
@@ -304,19 +304,22 @@ function captureAnalysis(
     record.analysis = redactAnalysis(parseNativeReviewAnalysis(stdout, headSha, baseSha), secrets);
   } catch (error) {
     record.resultRejected = true;
-    const message = error instanceof Error ? error.message : "";
+    const code = error instanceof ReviewResultError ? error.code : undefined;
     record.resultRejection =
-      message === "Review result exceeds its byte budget"
+      code === "byte_budget"
         ? "byte_budget"
-        : message === "Review result is not valid JSON"
+        : code === "not_json" || code === "ambiguous_json"
           ? "json"
-          : message === "Review result is not bound to the admitted commits"
+          : code === "commit_binding" || code === "schema_version"
             ? "commit_binding"
-            : message === "Review result has missing or unknown fields"
+            : code === "missing_field"
               ? "fields"
-              : message.includes("verdict")
-                ? "verdict"
-                : "schema";
+              : "schema";
+    // A fixed rule code and a location built from schema names and indices, never model text.
+    if (error instanceof ReviewResultError) {
+      record.resultRejectionRule = error.code;
+      if (error.path !== undefined) record.resultRejectionPath = error.path;
+    }
   }
 }
 

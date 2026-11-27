@@ -1,8 +1,13 @@
 import { expect, test } from "bun:test";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import {
+  checkNativeReviewAnalysis,
   nativeAnalysisDigest,
   parseNativeReviewAnalysis,
+  REVIEW_RESULT_ERROR_CODES,
+  REVIEW_RESULT_FAIL_CLOSED_CODES,
+  ReviewResultError,
+  type ReviewResultErrorCode,
   renderNativeReview,
   validateNativeReviewEvidence,
 } from "../src/review/analysis.js";
@@ -54,16 +59,174 @@ test("validates an explicit no-defect result without treating unavailable CI as 
   );
 });
 
-test.each([
-  "",
-  "Analysis complete",
-  "```json\n{}\n```",
-  "{}\nstdout noise",
-  "null",
-  "[]",
-  "{}",
-])("rejects missing/noisy/malformed final text %j", (stdout) => {
-  expect(() => parseNativeReviewAnalysis(stdout, head, base)).toThrow();
+const json = (value: unknown) => JSON.stringify(value);
+/** A result with one blocking A2 finding changed by `change`, its verdicts already consistent. */
+function withFinding(change: Record<string, unknown> = {}) {
+  const value = fixture();
+  value.findings = [{ ...finding(), ...change }];
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  return value;
+}
+const withEvidence = (change: Record<string, unknown>) =>
+  withFinding({ evidence: { ...finding().evidence, ...change } });
+function without(value: Record<string, unknown>, key: string) {
+  const { [key]: _removed, ...rest } = value;
+  return rest;
+}
+
+const MESSAGES: Record<ReviewResultErrorCode, string> = {
+  byte_budget: "Review result exceeds its byte budget",
+  not_json: "Review result is not valid JSON",
+  ambiguous_json: "Review result is not valid JSON",
+  not_object: "Review result requires an object",
+  missing_field: "Review result has missing or unknown fields",
+  commit_binding: "Review result is not bound to the admitted commits",
+  schema_version: "Review result is not bound to the admitted commits",
+  not_list: "Review result contains an invalid list",
+  list_too_long: "Review result contains an invalid list",
+  text_type: "Review result contains invalid or unbounded text",
+  text_empty: "Review result contains invalid or unbounded text",
+  text_control: "Review result contains invalid or unbounded text",
+  text_too_long: "Review result contains invalid or unbounded text",
+  severity: "Invalid finding disposition",
+  blocking: "Invalid finding disposition",
+  axes_empty: "Invalid finding axes",
+  axis_unknown: "Invalid finding axes",
+  evidence_revision: "Invalid finding evidence range",
+  evidence_path: "Finding evidence requires a repository-relative path",
+  evidence_line: "Invalid finding evidence range",
+  evidence_range: "Invalid finding evidence range",
+};
+
+/** Every rule with the final texts it rejects and the location it names. */
+const REJECTIONS: Record<ReviewResultErrorCode, readonly (readonly [stdout: string, path: string | undefined])[]> = {
+  byte_budget: [[`${" ".repeat(65_537)}${json(fixture())}`, undefined]],
+  not_json: [
+    ["", undefined],
+    ["Analysis complete", undefined],
+    ['{"summary":"private source"', undefined],
+    ['{"summary": private_source_identifier}', undefined],
+    [`\`\`\`json\n${json(fixture()).slice(0, -1)}\n\`\`\``, undefined],
+  ],
+  ambiguous_json: [
+    [`${json(fixture())}\n${json(fixture())}`, undefined],
+    [`Draft:\n${json({ ...fixture(), summary: "Draft." })}\nFinal:\n\`\`\`json\n${json(fixture())}\n\`\`\``, undefined],
+  ],
+  not_object: [
+    ["null", undefined],
+    ["[]", undefined],
+    [json([fixture()]), undefined],
+    [json({ ...fixture(), findings: ["finding"] }), "findings[0]"],
+    [json(withFinding({ evidence: null })), "findings[0].evidence"],
+    [json({ ...fixture(), axes: [] }), "axes"],
+    [json({ ...fixture(), axes: { ...fixture().axes, A3: "covered" } }), "axes.A3"],
+  ],
+  missing_field: [
+    [json(without(fixture(), "summary")), "summary"],
+    [json(without(fixture(), "limitations")), "limitations"],
+    [json({ ...fixture(), axes: {} }), "axes.A1"],
+    [json({ ...fixture(), axes: without(fixture().axes, "A4") }), "axes.A4"],
+    [json({ ...fixture(), axes: { ...fixture().axes, A1: { verdict: "APPROVED" } } }), "axes.A1.coverage"],
+    [json(withFinding({ title: undefined })), "findings[0].title"],
+    [json(withFinding({ evidence: without(finding().evidence, "quote") })), "findings[0].evidence.quote"],
+  ],
+  commit_binding: [
+    [json({ ...fixture(), headSha: "d".repeat(40) }), "headSha"],
+    [json({ ...fixture(), headSha: head.toUpperCase() }), "headSha"],
+    [json({ ...fixture(), baseSha: "d".repeat(40) }), "baseSha"],
+    [json(without(fixture(), "baseSha")), "baseSha"],
+    ["{}", "headSha"],
+    ["```json\n{}\n```", "headSha"],
+    ["{}\nstdout noise", "headSha"],
+    [json({ ...fixture(), headSha: "d".repeat(40), summary: undefined }), "headSha"],
+  ],
+  schema_version: [
+    [json({ ...fixture(), schemaVersion: 2 }), "schemaVersion"],
+    [json(without(fixture(), "schemaVersion")), "schemaVersion"],
+  ],
+  not_list: [
+    [json({ ...fixture(), findings: {} }), "findings"],
+    [json({ ...fixture(), verification: "Evidence" }), "verification"],
+    [json(withFinding({ axes: "A2" })), "findings[0].axes"],
+  ],
+  list_too_long: [
+    [json({ ...fixture(), findings: Array(31).fill({ ...finding(), blocking: false }) }), "findings"],
+    [json({ ...fixture(), verification: Array(26).fill("Evidence") }), "verification"],
+    [json({ ...fixture(), limitations: Array(26).fill("Limit.") }), "limitations"],
+  ],
+  text_type: [
+    [json({ ...fixture(), summary: 1 }), "summary"],
+    [json(withFinding({ title: ["Missing guard"] })), "findings[0].title"],
+    [json({ ...fixture(), verification: ["Evidence", null] }), "verification[1]"],
+  ],
+  text_empty: [
+    [json({ ...fixture(), summary: "" }), "summary"],
+    [json({ ...fixture(), limitations: [" \n"] }), "limitations[0]"],
+    [json(withEvidence({ quote: "" })), "findings[0].evidence.quote"],
+  ],
+  text_control: [
+    [json(withFinding({ title: "bad\u0000title" })), "findings[0].title"],
+    [json({ ...fixture(), summary: `${"a".repeat(2_000)}\r` }), "summary"],
+  ],
+  text_too_long: [
+    [json(withFinding({ title: "a".repeat(257) })), "findings[0].title"],
+    [json(withFinding({ action: "a".repeat(513) })), "findings[0].action"],
+    [json(withEvidence({ quote: "a".repeat(2_049) })), "findings[0].evidence.quote"],
+    [json(withEvidence({ path: `src/${"a".repeat(509)}` })), "findings[0].evidence.path"],
+  ],
+  severity: [
+    [json(withFinding({ severity: ["P2"] })), "findings[0].severity"],
+    [json(withFinding({ severity: "P4" })), "findings[0].severity"],
+  ],
+  blocking: [[json(withFinding({ blocking: "yes" })), "findings[0].blocking"]],
+  axes_empty: [[json(withFinding({ axes: [] })), "findings[0].axes"]],
+  axis_unknown: [
+    [json(withFinding({ axes: ["A6"] })), "findings[0].axes[0]"],
+    [json(withFinding({ axes: ["A2", "a3"] })), "findings[0].axes[1]"],
+  ],
+  evidence_revision: [[json(withEvidence({ revision: "HEAD" })), "findings[0].evidence.revision"]],
+  evidence_path: [
+    [json(withEvidence({ path: "../outside" })), "findings[0].evidence.path"],
+    [json(withEvidence({ path: "/outside" })), "findings[0].evidence.path"],
+    [json(withEvidence({ path: "src:file" })), "findings[0].evidence.path"],
+    [json(withEvidence({ path: "src//file" })), "findings[0].evidence.path"],
+    [json(withEvidence({ path: "./" })), "findings[0].evidence.path"],
+  ],
+  evidence_line: [
+    [json(withEvidence({ startLine: 0 })), "findings[0].evidence.startLine"],
+    [json(withEvidence({ startLine: 1.5 })), "findings[0].evidence.startLine"],
+    [json(withEvidence({ endLine: "2" })), "findings[0].evidence.endLine"],
+  ],
+  evidence_range: [
+    [json(withEvidence({ endLine: 1 })), "findings[0].evidence.endLine"],
+    [json(withEvidence({ endLine: 103 })), "findings[0].evidence.endLine"],
+  ],
+};
+
+test("every rule has a fixed code and rejection cases", () => {
+  expect(Object.keys(REJECTIONS).sort()).toEqual([...REVIEW_RESULT_ERROR_CODES].sort());
+  expect([...REVIEW_RESULT_FAIL_CLOSED_CODES]).toEqual(["commit_binding"]);
+});
+
+test.each(
+  Object.entries(REJECTIONS).flatMap(([code, cases]) =>
+    cases.map(([stdout, path], index) => ({ code: code as ReviewResultErrorCode, index, stdout, path })),
+  ),
+)("rejects with rule $code at its location (case $index)", ({ code, stdout, path }) => {
+  const checked = checkNativeReviewAnalysis(stdout, head, base);
+  if (!("error" in checked)) throw new Error("expected rejection");
+  const { error } = checked;
+  expect(error).toBeInstanceOf(ReviewResultError);
+  expect(error).toBeInstanceOf(TypeError);
+  expect({ code: error.code, path: error.path, message: error.message }).toEqual({
+    code,
+    path,
+    message: MESSAGES[code],
+  });
+  expect(error.repairable).toBe(code !== "commit_binding");
+  expect(error.cause).toBeUndefined();
+  expect(() => parseNativeReviewAnalysis(stdout, head, base)).toThrow(error);
 });
 
 test.each([
@@ -82,62 +245,109 @@ test.each([
   }
 });
 
-test.each([
-  { schemaVersion: 2 },
-  { headSha: "d".repeat(40) },
-  { baseSha: "d".repeat(40) },
-  { verdict: "approve" },
-  { body: "model-controlled review" },
-  { marker },
-  { summary: "" },
-  { summary: "a".repeat(1025) },
-  { verification: Array(26).fill("Evidence") },
-  { limitations: ["a".repeat(513)] },
-  { axes: {} },
-  { findings: [finding()] },
-  { findings: Array(31).fill(finding()) },
-])("rejects invalid final schema and inconsistent verdict %j", (change) => {
-  expect(() => parse({ ...fixture(), ...change })).toThrow();
+test("check returns the analysis a valid result parses to", () => {
+  expect(checkNativeReviewAnalysis(json(withFinding()), head, base)).toEqual({ analysis: parse(withFinding()) });
 });
 
-test.each([
-  { severity: ["P2"] },
-  { severity: "P4" },
-  { blocking: "yes" },
-  { axes: [] },
-  { axes: ["A2", "A2"] },
-  { axes: ["A6"] },
-  { title: "a".repeat(257) },
-  { title: "bad\u0000title" },
-  { publisher: "gh" },
-  { evidence: { ...finding().evidence, path: "../outside" } },
-  { evidence: { ...finding().evidence, path: "/outside" } },
-  { evidence: { ...finding().evidence, path: "src:file" } },
-  { evidence: { ...finding().evidence, startLine: 0 } },
-  { evidence: { ...finding().evidence, endLine: 1 } },
-  { evidence: { ...finding().evidence, endLine: 103 } },
-  { evidence: { ...finding().evidence, quote: "" } },
-  { evidence: { ...finding().evidence, revision: "HEAD" } },
-])("rejects invalid finding fields and evidence %j", (change) => {
-  const value = fixture();
-  value.findings = [{ ...finding(), ...change }];
-  value.verdict = "CHANGES_REQUESTED";
-  value.axes.A2!.verdict = "CHANGES_REQUESTED";
-  expect(() => parse(value)).toThrow();
+/**
+ * A normalized result is the analysis, digest and published body a
+ * model-perfect result gives, and the analysis it stores re-parses unchanged.
+ */
+function expectNormalizes(stdout: string, perfect: ReturnType<typeof fixture>) {
+  const expected = parse(perfect);
+  expect(expected).toEqual(perfect as never);
+  const normalized = parseNativeReviewAnalysis(stdout, head, base);
+  expect(normalized).toEqual(expected);
+  expect(nativeAnalysisDigest(normalized)).toBe(nativeAnalysisDigest(expected));
+  const ci = [{ name: "required", state: "SUCCESS", bucket: "pass" }];
+  expect(renderNativeReview(normalized, sha256Hex("evidence"), marker, ci)).toBe(
+    renderNativeReview(expected, sha256Hex("evidence"), marker, ci),
+  );
+  expect(parse(normalized)).toEqual(normalized);
+}
+
+test("derives every axis and the overall verdict from the blocking findings", () => {
+  const perfect = withFinding();
+  const stale = withFinding();
+  stale.verdict = "APPROVED";
+  stale.axes.A2!.verdict = "APPROVED";
+  stale.axes.A4!.verdict = "CHANGES_REQUESTED";
+  expectNormalizes(json(stale), perfect);
+  const malformed: Record<string, unknown> = { ...withFinding(), verdict: "approve" };
+  malformed.axes = {
+    ...perfect.axes,
+    A2: { coverage: perfect.axes.A2!.coverage },
+    A3: { ...perfect.axes.A3, verdict: 1 },
+  };
+  expectNormalizes(json(malformed), perfect);
+  expectNormalizes(json(without(withFinding(), "verdict")), perfect);
+  // Requesting changes without a blocking finding approves: the verdict follows the findings.
+  const nonBlocking = fixture();
+  nonBlocking.findings = [{ ...finding(), blocking: false }];
+  expectNormalizes(json({ ...nonBlocking, verdict: "CHANGES_REQUESTED" }), nonBlocking);
+  expectNormalizes(json({ ...fixture(), verdict: "CHANGES_REQUESTED" }), fixture());
 });
 
-test("requires every axis and overall verdict to agree with actual blocking findings", () => {
-  const value = fixture();
-  value.findings = [finding()];
-  value.verdict = "CHANGES_REQUESTED";
-  expect(() => parse(value)).toThrow("Axis verdict");
-  value.axes.A2!.verdict = "CHANGES_REQUESTED";
-  expect(parse(value).verdict).toBe("CHANGES_REQUESTED");
-  value.findings = [{ ...finding(), blocking: false }];
-  value.axes.A2!.verdict = "APPROVED";
-  expect(() => parse(value)).toThrow("Review verdict");
-  value.verdict = "APPROVED";
-  expect(parse(value).findings[0]!.blocking).toBeFalse();
+test("reads the one JSON object in fenced or prose-wrapped final text", () => {
+  const perfect = withFinding();
+  perfect.summary = 'Escapes "}" and "{" and \\" inside strings.';
+  perfect.findings = [{ ...finding(), explanation: "Calls f({ a }) before the guard." }];
+  const body = JSON.stringify(perfect, null, 2);
+  for (const stdout of [
+    `\`\`\`json\n${body}\n\`\`\``,
+    `\`\`\`\n${body}\n\`\`\`\n`,
+    `Here is the review result:\n\n${body}\n\nDone.`,
+    `I checked \`f({ a })\` and {braces} in prose.\n\`\`\`json\n${body}\n\`\`\`\nThat is all.`,
+    `﻿${json(perfect)}`,
+  ])
+    expectNormalizes(stdout, perfect);
+});
+
+test("ignores keys the schema does not name", () => {
+  const perfect = withFinding();
+  const extra = withFinding({
+    publisher: "gh",
+    confidence: 0.9,
+    evidence: { ...finding().evidence, language: "ts" },
+  });
+  expectNormalizes(
+    json({
+      ...extra,
+      body: "model-controlled review",
+      marker,
+      notes: [],
+      axes: { ...extra.axes, A2: { ...extra.axes.A2, notes: "x" }, A6: { verdict: "APPROVED", coverage: "x" } },
+    }),
+    perfect,
+  );
+});
+
+test("cuts over-long prose to its bound at a code point with an ellipsis", () => {
+  const perfect = withFinding({ explanation: `${"e".repeat(1_999)}…` });
+  perfect.summary = `${"a".repeat(1_022)}…`;
+  perfect.axes.A3!.coverage = `${"c".repeat(999)}…`;
+  perfect.verification = [`${"v".repeat(511)}…`];
+  perfect.limitations = [`${"l".repeat(511)}…`];
+  const long = withFinding({ explanation: `${"e".repeat(1_999)}${"f".repeat(500)}` });
+  // A cut that would split a surrogate pair drops the whole pair; trailing space before the ellipsis goes.
+  long.summary = `${"a".repeat(1_022)}😀${"b".repeat(10)}`;
+  long.axes.A3!.coverage = `${"c".repeat(999)} ${"d".repeat(10)}`;
+  long.verification = [`${"v".repeat(511)}${"w".repeat(100)}`];
+  long.limitations = [`${"l".repeat(511)}   ${"m".repeat(100)}`];
+  expectNormalizes(json(long), perfect);
+  expect(parse(long).summary).toHaveLength(1_023);
+  expect(parse(long).axes.A3.coverage).toHaveLength(1_000);
+});
+
+test("collapses duplicate finding axes and a leading ./ in an evidence path", () => {
+  const perfect = withFinding({ axes: ["A2", "A3"] });
+  perfect.axes.A3!.verdict = "CHANGES_REQUESTED";
+  const duplicated = withFinding({
+    axes: ["A2", "A3", "A2", "A3", "A2", "A2"],
+    evidence: { ...finding().evidence, path: "././src/handler.ts" },
+  });
+  duplicated.axes.A3!.verdict = "CHANGES_REQUESTED";
+  expectNormalizes(json(duplicated), perfect);
 });
 
 test("verifies source quotes at the admitted revision and rejects invented ranges", async () => {
