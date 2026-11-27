@@ -11,6 +11,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Changed
 
+- A review whose analysis fails before anything is posted now runs again by itself instead of failing as `runtime_failure`: when the review process exits non-zero or overruns its output budget, or its result is malformed, cites source the admitted commits do not hold or cannot be rendered, the review is queued again (`review_analysis_failed`) and the next run, a minute later, gets a new checkout and five new critics. It shares three runs per evidence epoch with a deadline overrun and then fails visibly with Retry offered, which runs it at once with three new runs. A failed fetch of the pull request's commits is deferred like a failed GitHub read (`github_unavailable`). A refusal before the review process starts (checkout customization, sandbox or provider configuration) still fails at once, and an uncertain POST is still never replayed.
 - A rejected review result now names the failed rule as a fixed code and where it failed, such as `evidence_range` at `findings[2].evidence.endLine`, without model text (`ReviewResultError`, `checkNativeReviewAnalysis`); the retained diagnostics record them as `resultRejectionRule` and `resultRejectionPath`.
 
 ### Fixed

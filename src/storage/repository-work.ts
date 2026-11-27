@@ -41,6 +41,7 @@ import {
   LEGACY_PUBLICATION_STALE_ERROR,
   MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES,
   makeDescriptionSnapshotKey,
+  REVIEW_ANALYSIS_RETRY_CODES,
   REVIEW_DEADLINE_MAX_ATTEMPTS,
   ReviewDescriptionSnapshotConflictError,
   UnresolvedPostSettleError,
@@ -497,6 +498,7 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["retryable_lane_runtime_failure", "Review execution failed."],
   ["gjc_no_review_submitted", "GJC ended without submitting a review."],
   ["review_session_stale", "Review execution exceeded its deadline."],
+  ["review_analysis_failed", "Review analysis failed."],
   ["timeout", "Review execution timed out."],
   ["rate_limited", "Rate limiting interrupted review execution."],
   ["github_unavailable", "GitHub could not be read."],
@@ -542,13 +544,18 @@ function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcom
   }
   // Runtime failures currently retain human diagnostics, not typed GJC codes.
   // Recognize only bounded known shapes and reconstruct all public text.
+  // A failed analysis keeps its bounded message in its detail, not its error.
+  const analysisError =
+    row.outcome_code === "review_analysis_failed" ? detailRecord(parsedDetail(row.detail_json))?.error : undefined;
+  const failure = typeof analysisError === "string" ? analysisError : undefined;
   if (
     row.outcome_code === null ||
     row.outcome_code === "runtime_failure" ||
     row.outcome_code === "retryable_lane_runtime_failure" ||
+    failure !== undefined ||
     !DASHBOARD_EXECUTION_DIAGNOSES.has(row.outcome_code)
   ) {
-    for (const value of [row.error, row.outcome_code]) {
+    for (const value of [failure ?? row.error, row.outcome_code]) {
       if (value === null) continue;
       const message = value.slice(0, TERMINAL_ERROR_LIMIT);
       const exit = /^GJC review session exited with code (-?[1-9][0-9]{0,2})(?::|$)/.exec(message);
@@ -5462,9 +5469,10 @@ export class RepositoryWork extends RepositoryLifecycle {
    * A deferral is bounded: once its evidence epoch has had
    * REVIEW_DEADLINE_MAX_ATTEMPTS runs deferred with the same code it fails,
    * visibly, instead (a review that exceeds its deadline, a publication
-   * preflight that keeps failing before the intent exists). Other runs of the
-   * epoch, such as other deferrals or one a worker shutdown interrupted, are
-   * not counted. A rate limit and an unavailable GitHub identity wait out
+   * preflight that keeps failing before the intent exists). A deadline overrun
+   * and a failed analysis count as one code (REVIEW_ANALYSIS_RETRY_CODES).
+   * Other runs of the epoch, such as other deferrals or one a worker shutdown
+   * interrupted, are not counted. A rate limit and an unavailable GitHub identity wait out
    * their gate instead, and a deferred publication intent carries its own
    * retry budget.
    */
@@ -5492,15 +5500,18 @@ export class RepositoryWork extends RepositoryLifecycle {
           completion.code !== "github_rate_limited" &&
           completion.code !== "github_identity_unavailable");
       if (bounded && this.hasLiveReviewClaim(jobId, claimToken)) {
+        const budget = REVIEW_ANALYSIS_RETRY_CODES.includes(completion.code)
+          ? REVIEW_ANALYSIS_RETRY_CODES
+          : [completion.code];
         const attempts =
           this.database.sqlite
             .query<{ count: number }, [string, string, string]>(
               `SELECT COUNT(*) AS count FROM review_runs AS runs
                JOIN review_runs AS current ON current.id = ? AND current.job_id = runs.job_id
                WHERE runs.job_id = ? AND runs.evidence_epoch IS current.evidence_epoch
-                 AND (runs.outcome_code = ? OR runs.id = current.id)`,
+                 AND (runs.outcome_code IN (SELECT value FROM json_each(?)) OR runs.id = current.id)`,
             )
-            .get(claimToken, jobId, completion.code)?.count ?? 0;
+            .get(claimToken, jobId, JSON.stringify(budget))?.count ?? 0;
         if (attempts >= REVIEW_DEADLINE_MAX_ATTEMPTS) {
           const { retryNotBefore: _deferral, ...terminal } = completion;
           this.failReviewJob(jobId, claimToken, completion.code, completion.detail, { ...terminal, retry: "none" });

@@ -124,6 +124,7 @@ const safeCompletionCodes = new Set([
   "request_not_active",
   "review_config_changed",
   "review_owner_confirmation_required",
+  "review_analysis_failed",
   "review_request_removed",
   "review_session_stale",
   "runtime_failure",
