@@ -393,7 +393,8 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       steering.byReason[step.reason] += 1;
       diagnostics?.setSteering(steering);
       turnStart = session.state.messages.length;
-      await session.prompt(step.message);
+      // A background completion may have started its own turn; the message then waits for it.
+      await session.prompt(step.message, { streamingBehavior: "followUp" });
     }
     if (observationFailure) throw observationFailure;
     if (abortRejected) throw new Error("Review abort cleanup failed");
