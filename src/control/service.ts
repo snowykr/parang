@@ -370,6 +370,59 @@ async function executeOperation(
       if (outcome !== "requeued") throw new ControlError("CONFLICT", retryRefusalMessage(input.jobId, outcome));
       return { outcome };
     }
+    case "review.priority": {
+      const byUrl = Object.hasOwn(input, "url");
+      if (
+        !exactKeys(input, [byUrl ? "url" : "jobId", "priority"]) ||
+        !(byUrl ? validText(input.url, 2_048) : validText(input.jobId, 256))
+      )
+        usage("jobId or url, and priority, are required");
+      const priority = input.priority;
+      // The bounds setReviewPriority enforces, refused here as a usage error rather than a server failure.
+      if (typeof priority !== "number" || !Number.isSafeInteger(priority) || priority < -100 || priority > 100)
+        usage("priority must be an integer between -100 and 100");
+      let jobId = input.jobId as string;
+      if (byUrl) {
+        let target: ReturnType<typeof parseGitHubPullRequestUrl>;
+        try {
+          target = parseGitHubPullRequestUrl(input.url as string);
+        } catch {
+          usage("url must be an HTTPS GitHub pull request URL");
+        }
+        // The repository row of the pull request, listed or recorded by a manual review of any repository.
+        const repository = reviews.repository(target.host, target.owner, target.name);
+        const pullRequest = `${target.owner}/${target.name}#${target.pullRequestNumber}`;
+        // At most one review of a pull request is queued or running (review_jobs_one_live_per_pull_request).
+        const live = (state: JobState) =>
+          repository === null
+            ? undefined
+            : reviews.list({
+                repositoryId: repository.id,
+                pullRequestNumber: target.pullRequestNumber,
+                state,
+                limit: 1,
+              })[0];
+        const queued = live("QUEUED");
+        if (queued === undefined) {
+          const running = live("RUNNING");
+          if (running !== undefined)
+            throw new ControlError(
+              "CONFLICT",
+              `The review of ${pullRequest} is already running (job ${running.id}); only a queued review's priority can be changed`,
+            );
+          notFound(`No review of ${pullRequest} is queued`);
+        }
+        jobId = queued.id;
+      }
+      const outcome = controls.setPriority(jobId, priority);
+      if (outcome === "not_found") notFound(`Review job ${jobId} was not found`);
+      if (outcome === "conflict")
+        throw new ControlError(
+          "CONFLICT",
+          `Review job ${jobId} is ${reviews.get(jobId)?.state ?? "not queued"}; only a queued review's priority can be changed`,
+        );
+      return { status: outcome, jobId, priority };
+    }
     case "repo.list": {
       if (!exactKeys(input, [])) usage("repo.list does not accept arguments");
       return repositories(lifecycle);

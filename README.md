@@ -197,7 +197,7 @@ The address above is local to the Parang host. For remote access, use an authent
    Keep **Automatic reviews** checked. **Require passed CI** and **Comment on self review** are enabled by default; choose the policy you need, then click **Add repository**.
 
 2. To request a review explicitly, open **Reviews → Manual review request**, paste the full PR URL, and click **Queue review**. Any pull request the configured GitHub account can read on the configured host works, whether or not its repository is in the list or has automatic reviews on. What a request does when a review of the head already exists is in [Dashboard](docs/dashboard.md#manual-review-requests).
-3. Return to **Overview** to follow **Queued**, **In progress**, **Completed**, and **Inactive** cards. Use the available card controls to stop or retry work, adjust queued-job priority, or hide completed and stopped cards. You can also adjust the concurrency target here.
+3. Return to **Overview** to follow **Queued**, **In progress**, **Completed**, and **Inactive** cards. Use the available card controls to stop or retry work, adjust queued-job priority (`parang review priority` from the CLI), or hide completed and stopped cards. You can also adjust the concurrency target here.
 
 Card order, the **Review executions** tab, the repository list controls and Stop safety are described in [Dashboard](docs/dashboard.md).
 

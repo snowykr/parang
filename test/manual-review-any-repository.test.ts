@@ -543,6 +543,77 @@ test("chat cancel of a review whose POST is in flight says it cannot be stopped"
   }
 });
 
+test("review priority reorders a queued review by job id or by the URL of any repository and refuses one that is not queued", async () => {
+  const w = await makeWorld();
+  try {
+    w.pull(ONE_OFF, 7, "1".repeat(40), false);
+    w.pull("acme/widget", 9, "3".repeat(40), false);
+    expect((await w.cli(["review", "request", url(ONE_OFF, 7)])).exit).toBe(0);
+    expect((await w.cli(["review", "request", url("acme/widget", 9)])).exit).toBe(0);
+    const [oneOff, listedJob] = w.jobs();
+    expect(oneOff).toMatchObject({ repository_id: ONE_OFF_ID, state: "QUEUED" });
+    expect(listedJob).toMatchObject({ repository_id: listed.id, state: "QUEUED" });
+    const priority = (id: string) =>
+      w.database.sqlite.query<{ priority: number }, [string]>("SELECT priority FROM review_jobs WHERE id = ?").get(id)
+        ?.priority;
+
+    // The unlisted repository's pull request, in any URL spelling, names its queued review; levels ignore case.
+    const byUrl = await w.cli(["review", "priority", "https://github.com/Other/TOOL/pull/7", "HIGH"]);
+    expect(byUrl).toMatchObject({ exit: 0, out: { data: { status: "updated", jobId: oneOff!.id, priority: 50 } } });
+    expect(priority(oneOff!.id)).toBe(50);
+    expect((await w.cli(["review", "show", oneOff!.id])).out?.data).toMatchObject({ priority: 50 });
+    // A negative integer is a value, not an option.
+    const byId = await w.cli(["review", "priority", oneOff!.id, "-20"]);
+    expect(byId).toMatchObject({ exit: 0, out: { data: { status: "updated", jobId: oneOff!.id, priority: -20 } } });
+    expect(await w.cli(["review", "priority", url("acme/widget", 9), "critical"])).toMatchObject({
+      exit: 0,
+      out: { data: { jobId: listedJob!.id, priority: 100 } },
+    });
+    const list = (await w.cli(["review", "list", "--state", "QUEUED"])).out?.data as { id: string; priority: number }[];
+    expect(list.map(({ id, priority }) => ({ id, priority }))).toEqual([
+      { id: listedJob!.id, priority: 100 },
+      { id: oneOff!.id, priority: -20 },
+    ]);
+
+    // The higher priority runs first although it was requested later.
+    expect(await w.work()).toBe(true);
+    expect(w.posts).toEqual([{ slug: "acme/widget", number: 9, event: "COMMENT" }]);
+    const finished = await w.cli(["review", "priority", listedJob!.id, "low"]);
+    expect(finished).toMatchObject({
+      exit: 4,
+      err: { error: { code: "CONFLICT", message: expect.stringContaining("is COMPLETED") } },
+    });
+    const noneQueued = await w.cli(["review", "priority", url("acme/widget", 9), "low"]);
+    expect(noneQueued).toMatchObject({
+      exit: 3,
+      err: { error: { code: "NOT_FOUND", message: "No review of acme/widget#9 is queued" } },
+    });
+
+    // A running review keeps its priority.
+    const whileRunning: Awaited<ReturnType<typeof w.cli>>[] = [];
+    w.session.hook = async () => {
+      whileRunning.push(
+        await w.cli(["review", "priority", url(ONE_OFF, 7), "low"]),
+        await w.cli(["review", "priority", oneOff!.id, "low"]),
+      );
+    };
+    expect(await w.work()).toBe(true);
+    expect(whileRunning).toMatchObject([
+      { exit: 4, err: { error: { code: "CONFLICT", message: expect.stringContaining("already running") } } },
+      { exit: 4, err: { error: { code: "CONFLICT", message: expect.stringContaining("is RUNNING") } } },
+    ]);
+    expect(priority(oneOff!.id)).toBe(-20);
+
+    for (const target of [url("ghost/private", 1), "no-such-job"])
+      expect(await w.cli(["review", "priority", target, "low"])).toMatchObject({
+        exit: 3,
+        err: { error: { code: "NOT_FOUND" } },
+      });
+  } finally {
+    w.database.close();
+  }
+});
+
 test("concurrent manual requests for one unknown repository create one row; a missing pull request is a 400", async () => {
   const w = await makeWorld();
   try {

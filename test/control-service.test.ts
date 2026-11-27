@@ -546,6 +546,88 @@ test("a refused retry is a CONFLICT that names its reason, never a successful re
   await expectControlError("review.retry", { jobId: "job-7" }, "NOT_FOUND", unknown.service);
 });
 
+test("review priority changes a queued job by id or pull-request URL and maps refusals", async () => {
+  const updates: Array<readonly [string, number]> = [];
+  const filters: ControlReviewFilter[] = [];
+  const jobs = [job(), job({ id: "job-8", pullRequestNumber: 8, state: "RUNNING", cancellable: false })];
+  const reviews: ControlReviewReader = {
+    repository: (host, owner, name) =>
+      host === "github.com" && `${owner}/${name}`.toLowerCase() === "acme/widget"
+        ? { id: repository.id, owner: "acme", name: "widget" }
+        : null,
+    observedHead: () => null,
+    list: (filter) => {
+      filters.push(filter);
+      return jobs
+        .filter(
+          (value) =>
+            value.repositoryId === filter.repositoryId &&
+            value.pullRequestNumber === filter.pullRequestNumber &&
+            value.state === filter.state,
+        )
+        .map((value) => reviewJobView(value, []));
+    },
+    get: (jobId) => {
+      const value = jobs.find((candidate) => candidate.id === jobId);
+      return value === undefined ? undefined : reviewJobView(value, []);
+    },
+  };
+  const { service } = fixture({
+    reviews,
+    controls: {
+      setPriority: (jobId, priority) => {
+        updates.push([jobId, priority]);
+        return jobId === "job-7" ? "updated" : jobId === "job-8" ? "conflict" : "not_found";
+      },
+    },
+  });
+
+  expect(await service.execute("review.priority", { jobId: "job-7", priority: -100 })).toEqual({
+    status: "updated",
+    jobId: "job-7",
+    priority: -100,
+  });
+  expect(
+    await service.execute("review.priority", { url: "https://github.com/ACME/Widget/pull/7", priority: 100 }),
+  ).toEqual({ status: "updated", jobId: "job-7", priority: 100 });
+  expect(filters).toEqual([{ repositoryId: repository.id, pullRequestNumber: 7, state: "QUEUED", limit: 1 }]);
+  expect(updates).toEqual([
+    ["job-7", -100],
+    ["job-7", 100],
+  ]);
+
+  await expect(service.execute("review.priority", { jobId: "job-8", priority: 0 })).rejects.toMatchObject({
+    code: "CONFLICT",
+    message: "Review job job-8 is RUNNING; only a queued review's priority can be changed",
+  });
+  await expect(
+    service.execute("review.priority", { url: "https://github.com/acme/widget/pull/8", priority: 0 }),
+  ).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("already running (job job-8)") });
+  await expect(service.execute("review.priority", { jobId: "missing", priority: 0 })).rejects.toMatchObject({
+    code: "NOT_FOUND",
+    message: "Review job missing was not found",
+  });
+  for (const unqueued of ["https://github.com/acme/widget/pull/9", "https://github.com/other/tool/pull/7"])
+    await expect(service.execute("review.priority", { url: unqueued, priority: 0 })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      message: expect.stringMatching(/^No review of .+#\d+ is queued$/),
+    });
+  const attempted = updates.length;
+  for (const invalid of [
+    { jobId: "job-7" },
+    { priority: 0 },
+    { jobId: "job-7", url: pullRequestUrl, priority: 0 },
+    { jobId: "job-7", priority: 101 },
+    { jobId: "job-7", priority: -101 },
+    { jobId: "job-7", priority: 1.5 },
+    { jobId: "job-7", priority: "50" },
+    { jobId: " job-7", priority: 0 },
+    { url: "https://github.com/acme/widget", priority: 0 },
+  ])
+    await expectControlError("review.priority", invalid, "USAGE", service);
+  expect(updates).toHaveLength(attempted);
+});
+
 test("repository operations validate before delegation and report removal as removed", async () => {
   const calls: string[] = [];
   const { service } = fixture({
