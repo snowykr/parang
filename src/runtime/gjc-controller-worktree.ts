@@ -463,6 +463,17 @@ function gitErrorTail(stderr: string, secrets: readonly string[]): string {
 }
 
 /** Creates one writable exact-head review checkout for a single repo/PR/execution claim. */
+/** A git command of the checkout ran and failed; `subcommand` is its first argument. */
+export class ControllerWorktreeGitError extends Error {
+  override readonly name = "ControllerWorktreeGitError";
+  constructor(
+    readonly subcommand: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export async function createControllerWorktree(input: {
   readonly workspaceRoot: string;
   readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
@@ -528,7 +539,10 @@ export async function createControllerWorktree(input: {
     });
     if (result.exitCode !== 0) {
       const tail = gitErrorTail(result.stderr, [input.credential.token, auth]);
-      throw new Error(`git ${args[0]} failed (exit ${result.exitCode})${tail.length === 0 ? "" : `: ${tail}`}`);
+      throw new ControllerWorktreeGitError(
+        args[0]!,
+        `git ${args[0]} failed (exit ${result.exitCode})${tail.length === 0 ? "" : `: ${tail}`}`,
+      );
     }
     return result.stdout.trim();
   };

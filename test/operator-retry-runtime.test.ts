@@ -23,8 +23,9 @@ import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { GhRateLimitedError } from "../src/github-user/rate-limit.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { GjcReviewSessionExitError, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
+import { CommandExecutionError } from "../src/runtime/production-command.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -156,7 +157,15 @@ interface World {
   readonly repositories: Repositories;
   readonly configured: typeof repository;
   readonly live: Live;
-  readonly session: { mode: "ok" | "throw" | "hang"; hook?: (() => Promise<void> | void) | undefined };
+  /**
+   * `throw` is a refusal before the review process starts (not retried); `exit` the process exiting
+   * non-zero, `overflow` it overrunning its output budget and `invalid` a malformed result run again,
+   * three runs at most.
+   */
+  readonly session: {
+    mode: "ok" | "throw" | "hang" | "exit" | "overflow" | "invalid";
+    hook?: (() => Promise<void> | void) | undefined;
+  };
   /** Review sessions launched, and GitHub reads of pull request 7. */
   readonly counts: { launches: number; pullRequestReads: number };
   readonly posts: string[];
@@ -402,6 +411,12 @@ async function makeWorld(
           session.hook = undefined;
           if (hook !== undefined) await hook();
           if (session.mode === "throw") throw new Error("model backend exploded");
+          if (session.mode === "exit")
+            throw new GjcReviewSessionExitError(
+              `GJC review session exited with code 1: ${JSON.stringify({ stderrBytes: 5, stderrDigest: "d".repeat(64) })}`,
+            );
+          if (session.mode === "overflow") throw new CommandExecutionError("stdout_overflow");
+          if (session.mode === "invalid") return { stdout: "not a review result", stderr: "" };
           if (session.mode === "hang")
             await new Promise<never>((_, reject) => {
               const signal = input.signal;
@@ -1080,6 +1095,232 @@ for (const history of ["passed-only", "pending-then-passed"] as const)
     },
     T,
   );
+
+const analysisRetryCount = (w: World, event: string): unknown =>
+  w.database.sqlite.query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?").get(event);
+
+for (const mode of ["exit", "overflow", "invalid"] as const)
+  test(
+    `a failed analysis (${mode}) runs again, three runs at most, then fails visibly; Retry starts a new series at once`,
+    async () => {
+      const { w, jobId } = await assigned();
+      try {
+        w.session.mode = mode;
+        for (const attempt of [1, 2]) {
+          expect(await w.work()).toEqual({ ran: true });
+          expect(w.job(jobId)).toMatchObject({
+            state: "QUEUED",
+            completion_code: "review_analysis_failed",
+            runs: attempt,
+          });
+          expect(Date.parse(w.job(jobId)?.retry_not_before ?? "")).toBeGreaterThan(Date.now() + 30_000);
+          // A pending re-run is a queued review, not a failure, and the operator can still retry it.
+          expect(await w.card()).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId, retryable: true });
+          // Not before its delay.
+          expect(await w.work()).toEqual({ ran: false });
+          await w.controlPass();
+          elapseDeferral(w);
+        }
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(jobId)).toMatchObject({
+          state: "FAILED",
+          completion_code: "review_analysis_failed",
+          retry_not_before: null,
+          runs: 3,
+        });
+        expect(runsOf(w, jobId)).toEqual([
+          { attempt: 1, state: "CANCELLED", outcome_code: "review_analysis_failed" },
+          { attempt: 2, state: "CANCELLED", outcome_code: "review_analysis_failed" },
+          { attempt: 3, state: "FAILED", outcome_code: "review_analysis_failed" },
+        ]);
+        expect(w.counts.launches).toBe(3);
+        expect(w.posts).toEqual([]);
+        expect(analysisRetryCount(w, "review.runtime_failure")).toEqual({ count: 1 });
+        const failed = await w.card();
+        expect(failed).toMatchObject({
+          kind: "INACTIVE",
+          tag: "FAILED",
+          reason: "review_analysis_failed",
+          jobId,
+          retryable: true,
+        });
+        expect(offersRetry(failed)).toBeTrue();
+        // Only fixed text and digests are durable; the process's exit code stays visible per attempt.
+        const executions = w.repositories.dashboardReviewExecutions().filter((run) => run.jobId === jobId);
+        expect(executions.map((run) => run.outcomeCode)).toEqual(
+          mode === "exit"
+            ? ["gjc_exit_1", "gjc_exit_1", "gjc_exit_1"]
+            : ["review_analysis_failed", "review_analysis_failed", "review_analysis_failed"],
+        );
+        expect(JSON.stringify(w.database.sqlite.query("SELECT * FROM review_runs").all())).not.toContain(
+          "not a review result",
+        );
+
+        for (let pass = 0; pass < 3; pass += 1) {
+          await w.controlPass();
+          elapseDeferral(w);
+          expect(await w.work()).toEqual({ ran: false });
+        }
+        expect(w.counts.launches).toBe(3);
+
+        // The operator's retry runs at once and gets three runs of its own.
+        expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+          status: 202,
+          body: { status: "requeued", jobId },
+        });
+        for (const attempt of [4, 5]) {
+          expect(await w.work()).toEqual({ ran: true });
+          expect(w.job(jobId)).toMatchObject({
+            state: "QUEUED",
+            completion_code: "review_analysis_failed",
+            runs: attempt,
+          });
+          elapseDeferral(w);
+        }
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "review_analysis_failed", runs: 6 });
+
+        w.session.mode = "ok";
+        expect(await w.cli(["review", "retry", jobId])).toMatchObject({ exit: 0 });
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.posts).toEqual(["APPROVE"]);
+        expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication", runs: 7 });
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+
+test(
+  "a failed analysis that succeeds on its next run publishes once, with no failure recorded",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { notify: true });
+    try {
+      w.session.mode = "exit";
+      expect(await w.work()).toEqual({ ran: true });
+      w.session.mode = "ok";
+      elapseDeferral(w);
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication", runs: 2 });
+      expect(runsOf(w, jobId)).toEqual([
+        { attempt: 1, state: "CANCELLED", outcome_code: "review_analysis_failed" },
+        { attempt: 2, state: "COMPLETED", outcome_code: "publication_confirmed" },
+      ]);
+      expect(analysisRetryCount(w, "review.runtime_failure")).toEqual({ count: 0 });
+      expect(
+        w.database.sqlite.query("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'").get(),
+      ).toEqual({ count: 0 });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a review process that fails after its head moved is not run again for the old head",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.session.mode = "exit";
+      w.session.hook = async () => {
+        w.live.headSha = HEAD_D;
+        w.observeRequest();
+        await w.poll();
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      w.session.mode = "ok";
+      for (let pass = 0; pass < 3; pass += 1) {
+        await w.controlPass();
+        elapseDeferral(w);
+        await w.work();
+      }
+      expect(w.counts.launches).toBe(2);
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.jobs()).toMatchObject([
+        { id: jobId, head_sha: HEAD_A, state: "CANCELLED", completion_code: "head_changed" },
+        { head_sha: HEAD_D, state: "COMPLETED", completion_code: "completed_publication" },
+      ]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a deadline overrun and a failed analysis share one budget of three runs",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { timeoutMs: 300 });
+    try {
+      for (const mode of ["hang", "exit"] as const) {
+        w.session.mode = mode;
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.job(jobId)).toMatchObject({ state: "QUEUED" });
+        elapseDeferral(w);
+      }
+      w.session.mode = "hang";
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "review_session_stale", runs: 3 });
+      expect(runsOf(w, jobId)).toEqual([
+        { attempt: 1, state: "CANCELLED", outcome_code: "review_session_stale" },
+        { attempt: 2, state: "CANCELLED", outcome_code: "review_analysis_failed" },
+        { attempt: 3, state: "FAILED", outcome_code: "review_session_stale" },
+      ]);
+      expect(w.counts.launches).toBe(3);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "Retry of a failed analysis still waiting out its delay runs at once",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.session.mode = "invalid";
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", completion_code: "review_analysis_failed" });
+      expect(await w.work()).toEqual({ ran: false });
+      w.session.mode = "ok";
+      expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
+        status: 202,
+        body: { status: "requeued", jobId },
+      });
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication", runs: 2 });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a review whose POST outcome is lost is not run again",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      w.live.failPost = true;
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.actions()).toEqual(["AMBIGUOUS"]);
+      for (let pass = 0; pass < 3; pass += 1) {
+        elapseDeferral(w);
+        expect(await w.work()).toEqual({ ran: false });
+      }
+      expect(w.counts.launches).toBe(1);
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "publication_ambiguous", runs: 1 });
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
 
 for (const history of ["passed-only", "pending-then-passed"] as const)
   for (const build of [failedRuntime, stoppedFromDashboard] as const)
@@ -3834,6 +4075,26 @@ test(
       expect(w.job(jobId)).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
       expect(jobError(w, jobId)).toBe("model backend exploded");
       expect(failureNotices(w)).toBe(1);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "a review process that exits non-zero runs again even when a GitHub read after it fails too",
+  async () => {
+    const { w, jobId } = await assigned("passed-only", { notify: true });
+    try {
+      w.session.mode = "exit";
+      w.session.hook = async () => {
+        await Bun.sleep(20);
+        w.live.failPullRequestReads.push(new Error("GitHub read failed after the analysis"));
+      };
+      expect(await w.work()).toEqual({ ran: true });
+      expect(w.job(jobId)).toMatchObject({ state: "QUEUED", completion_code: "review_analysis_failed" });
+      expect(failureNotices(w)).toBe(0);
     } finally {
       w.close();
     }

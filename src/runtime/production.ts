@@ -43,16 +43,23 @@ import { type PublicationOutcome, publishReview } from "../workers/publication.j
 import { REVIEW_WORKER_SHUTDOWN } from "../workers/scheduler.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import {
+  ControllerWorktreeGitError,
   controllerWorktreeMarker,
   controllerWorktreeName,
   createControllerWorktree,
   hasExpectedControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
 } from "./gjc-controller-worktree.js";
-import { gjcReviewPolicyDigest, isCommentReviewCompletion, runGjcReviewSession } from "./gjc-review-session.js";
+import {
+  GjcReviewSessionExitError,
+  gjcReviewPolicyDigest,
+  isCommentReviewCompletion,
+  runGjcReviewSession,
+} from "./gjc-review-session.js";
 import { CommandNotStartedError } from "./native-child-process.js";
 import {
   bunCommandRunner,
+  CommandExecutionError,
   ciAuthorizationFingerprint,
   ciStatus,
   isNeedsHuman,
@@ -1084,6 +1091,24 @@ async function createProductionRoleRuntime(
           ),
         };
       };
+      // An attempt whose analysis a fresh one can plausibly fix (the review
+      // process exited non-zero, or its result was malformed, cited source it
+      // does not hold or could not be rendered) is deferred under the bounded
+      // pre-intent budget it shares with a deadline overrun; the next run is a
+      // new claim with its own checkout and critics. Only the bounded message
+      // (fixed text and digests) is kept, as for a failed review.
+      const deferredAnalysis = (error: unknown): import("../workers/scheduler.js").ReviewExecution => {
+        const message = error instanceof Error ? error.message : String(error);
+        new StructuredLogger().warn("review analysis failed; the review runs again", {
+          jobId: job.id,
+          error: message,
+        });
+        const detail = { phase: "controller", code: "review_analysis_failed", error: message, preset } as const;
+        return {
+          detail,
+          completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "controller"),
+        };
+      };
       const admitLatestHead = async (): Promise<void> => {
         try {
           const signal = reviewAborter.signal;
@@ -1387,6 +1412,24 @@ async function createProductionRoleRuntime(
               )
                 throw new Error("controller worktree custody failure transition was lost", { cause: error });
             }
+            // A fetch from GitHub that failed is the outage a GitHub read
+            // defers for; a head that is gone is the next run's admission.
+            if (
+              !reviewAborter.signal.aborted &&
+              error instanceof ControllerWorktreeGitError &&
+              error.subcommand === "fetch"
+            ) {
+              diagnosticError = error;
+              new StructuredLogger().warn("review checkout fetch failed; the review runs again", {
+                jobId: job.id,
+                error: error.message,
+              });
+              const detail = { phase: "controller", code: "github_unavailable", error: error.message, preset } as const;
+              return {
+                detail,
+                completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "controller"),
+              };
+            }
             throw error;
           }
           if (options.seams?.createWorktree === undefined) {
@@ -1564,6 +1607,18 @@ async function createProductionRoleRuntime(
               };
             }
             pollingAborter.abort();
+            // Only a review process that ran and exited non-zero, or overran its
+            // output budget, is retried; a refusal before it started (checkout
+            // customization, sandbox or provider configuration) is not one a new
+            // run can fix.
+            const failedSession = (error: unknown): import("../workers/scheduler.js").ReviewExecution => {
+              const ran =
+                error instanceof GjcReviewSessionExitError ||
+                (error instanceof CommandExecutionError && error.kind !== "timeout");
+              if (!ran || reviewAborter.signal.aborted) throw error;
+              diagnosticError = error;
+              return deferredAnalysis(error);
+            };
             if (first.kind === "ended" || first.kind === "failed") {
               if (jobSignal?.aborted) throw jobSignal.reason;
               // A failed session reports its own error, never a read after it.
@@ -1574,7 +1629,7 @@ async function createProductionRoleRuntime(
               try {
                 current = await gateway.getPullRequest(reviewRef);
               } catch (error) {
-                if (first.kind === "failed") throw first.error;
+                if (first.kind === "failed") return failedSession(first.error);
                 const deferred = deferredGitHubRead(error);
                 if (deferred !== undefined) return deferred;
                 throw error;
@@ -1587,13 +1642,23 @@ async function createProductionRoleRuntime(
             }
             if (first.kind === "failed") {
               if (jobSignal?.aborted) throw jobSignal.reason;
-              throw first.error;
+              return failedSession(first.error);
             }
             if (first.kind !== "ended") throw new Error("review analysis monitor ended unexpectedly");
             reviewAborter.signal.throwIfAborted();
+            try {
+              return await analyzedPayload(first.result.stdout, worktree.path);
+            } catch (error) {
+              if (reviewAborter.signal.aborted) throw error;
+              diagnosticError = error;
+              return deferredAnalysis(error);
+            }
+          };
+          // Parsing, citation validation and rendering of a finished session's
+          // result: any failure here is the analysis's, never publication's.
+          const analyzedPayload = async (stdout: string, reviewWorktreePath: string) => {
             diagnostics?.stage("parse");
-            const parsedAnalysis = parseNativeReviewAnalysis(first.result.stdout, job.headSha, job.baseSha);
-            const reviewWorktreePath = worktree.path;
+            const parsedAnalysis = parseNativeReviewAnalysis(stdout, job.headSha, job.baseSha);
             diagnostics?.stage("citations");
             const readEvidence = async (selection: readonly string[]) => {
               reviewAborter.signal.throwIfAborted();
