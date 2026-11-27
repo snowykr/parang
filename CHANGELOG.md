@@ -16,7 +16,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
   (`github-<sha256>` for a manually reviewed repository, the 0.1.0 slug for a
   registered one). This holds for running, completed, failed, and cancelled
   attempts, including those of a removed repository or of one reviewed without
-  being registered. The stop dialog names the repository the same way.
+  being registered. The stop and dismiss dialogs name the repository the same way.
 
 ## [0.2.2] - 2026-11-28
 
