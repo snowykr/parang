@@ -195,7 +195,11 @@ async function runRealReview(coordinator: Turn[]) {
 
 type RealReview = Awaited<ReturnType<typeof runRealReview>>;
 
-function expectAdmitted(result: RealReview, unscheduledInitialCalls: number, lastRefusal: ReviewTaskRefusal | null = null): void {
+function expectAdmitted(
+  result: RealReview,
+  unscheduledInitialCalls: number,
+  lastRefusal: ReviewTaskRefusal | null = null,
+): void {
   expect(result.stderr).toBe("");
   expect(result.exitCode).toBe(0);
   expect(result.requests.filter((request) => request.critic)).toHaveLength(5);
