@@ -9,7 +9,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-11-25
+## [0.2.0] - 2026-11-27
 
 Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
 to schema 93. The installed 0.1.0 `parang` has no `update`. On the user units,
