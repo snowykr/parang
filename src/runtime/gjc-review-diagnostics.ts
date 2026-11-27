@@ -1,7 +1,11 @@
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import { sha256Hex } from "../contracts/canonical.js";
-import { REVIEW_CRITIC_REJECTIONS, type ReviewCriticEvidenceSummary } from "./gjc-review-evidence.js";
+import {
+  REVIEW_CRITIC_REJECTIONS,
+  REVIEW_TASK_REFUSALS,
+  type ReviewCriticEvidenceSummary,
+} from "./gjc-review-evidence.js";
 
 const ROLES = ["coordinator", "critic", "executor", "planner", "architect", "researcher", "other"] as const;
 const STAGES = [
@@ -167,7 +171,7 @@ export class ReviewDiagnosticsObserver {
     elapsedMs: 0,
     abortRequested: false,
     terminalAssistantAccepted: false,
-    criticEvidence: { rejection: null, unscheduledInitialCalls: 0 },
+    criticEvidence: { rejection: null, unscheduledInitialCalls: 0, lastRefusal: null },
     observedEvents: 0,
     counterLimit: MAX_NUMBER,
     eventNames: EVENTS,
@@ -204,7 +208,11 @@ export class ReviewDiagnosticsObserver {
   /** Copies only the gate's fixed rule code and counter. */
   setCriticEvidence(summary: ReviewCriticEvidenceSummary): void {
     const current = this.data.criticEvidence;
-    if (current?.rejection === summary.rejection && current.unscheduledInitialCalls === summary.unscheduledInitialCalls)
+    if (
+      current?.rejection === summary.rejection &&
+      current.unscheduledInitialCalls === summary.unscheduledInitialCalls &&
+      current.lastRefusal === summary.lastRefusal
+    )
       return;
     this.data.criticEvidence = { ...summary };
     this.dirty = true;
@@ -501,9 +509,10 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
   const root = objectWithOptional(value, requiredRootKeys, ["hardening", "criticEvidence"]);
   if (Object.hasOwn(root, "hardening")) enumeration(root.hardening, REVIEW_HARDENING_RESULTS);
   if (Object.hasOwn(root, "criticEvidence")) {
-    const evidence = object(root.criticEvidence, ["rejection", "unscheduledInitialCalls"]);
+    const evidence = object(root.criticEvidence, ["rejection", "unscheduledInitialCalls", "lastRefusal"]);
     if (evidence.rejection !== null) enumeration(evidence.rejection, REVIEW_CRITIC_REJECTIONS);
     number(evidence.unscheduledInitialCalls);
+    if (evidence.lastRefusal !== null) enumeration(evidence.lastRefusal, REVIEW_TASK_REFUSALS);
   }
   if (root.schema !== "parang.review-execution-diagnostics.v2") invalid();
   if (

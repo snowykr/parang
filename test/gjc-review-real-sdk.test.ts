@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseReviewExecutionDiagnostics } from "../src/runtime/gjc-review-diagnostics.js";
-import type { ReviewCriticRejection } from "../src/runtime/gjc-review-evidence.js";
+import type { ReviewCriticRejection, ReviewTaskRefusal } from "../src/runtime/gjc-review-evidence.js";
 import { GJC_REVIEW_CRITIC } from "../src/runtime/gjc-review-session.js";
 import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 
@@ -195,7 +195,11 @@ async function runRealReview(coordinator: Turn[]) {
 
 type RealReview = Awaited<ReturnType<typeof runRealReview>>;
 
-function expectAdmitted(result: RealReview, unscheduledInitialCalls: number): void {
+function expectAdmitted(
+  result: RealReview,
+  unscheduledInitialCalls: number,
+  lastRefusal: ReviewTaskRefusal | null = null,
+): void {
   expect(result.stderr).toBe("");
   expect(result.exitCode).toBe(0);
   expect(result.requests.filter((request) => request.critic)).toHaveLength(5);
@@ -203,16 +207,21 @@ function expectAdmitted(result: RealReview, unscheduledInitialCalls: number): vo
   expect(result.terminalResults).toEqual([FINAL]);
   expect(result.snapshot.outcome).toBe("completed");
   expect(result.snapshot.aggregates[1]?.lifecycle.completed).toBe(5);
-  expect(result.snapshot.criticEvidence).toEqual({ rejection: null, unscheduledInitialCalls });
+  expect(result.snapshot.criticEvidence).toEqual({ rejection: null, unscheduledInitialCalls, lastRefusal });
 }
 
-function expectRejected(result: RealReview, rejection: ReviewCriticRejection, unscheduledInitialCalls: number): void {
+function expectRejected(
+  result: RealReview,
+  rejection: ReviewCriticRejection,
+  unscheduledInitialCalls: number,
+  lastRefusal: ReviewTaskRefusal | null = null,
+): void {
   expect(result.exitCode).not.toBe(0);
   expect(result.stderr).toContain("Review required critic evidence is incomplete or invalid");
   expect(result.stdout).toBe("");
   expect(result.terminalResults).toEqual([]);
   expect(result.snapshot.outcome).toBe("error");
-  expect(result.snapshot.criticEvidence).toEqual({ rejection, unscheduledInitialCalls });
+  expect(result.snapshot.criticEvidence).toEqual({ rejection, unscheduledInitialCalls, lastRefusal });
 }
 
 // An admitted run takes about 30 s to exit after writing its result, so the runs go side by side.
@@ -225,7 +234,7 @@ test.concurrent("a task call the SDK refuses without scheduling a critic does no
   // The refusal is the SDK's own answer, not a scripted one.
   const coordinator = result.requests.filter((request) => !request.critic);
   expect(coordinator[1]?.toolResults[0]).toContain("Task spawn gate rejected this batch");
-  expectAdmitted(result, 1);
+  expectAdmitted(result, 1, "spawn_gate");
 }, 120_000);
 
 test.concurrent("a second initial cohort after a scheduled one is rejected with its rule", async () => {
@@ -235,5 +244,5 @@ test.concurrent("a second initial cohort after a scheduled one is rejected with 
 test.concurrent("a refused call that is never corrected leaves the cohort incomplete", async () => {
   const result = await runRealReview([unplannedTask, final]);
   expect(result.requests.filter((request) => request.critic)).toHaveLength(0);
-  expectRejected(result, "incomplete", 1);
+  expectRejected(result, "incomplete", 1, "spawn_gate");
 }, 120_000);
