@@ -4,6 +4,7 @@ import "./review-process-hardening.js";
 import { closeSync, ftruncateSync, openSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "@gajae-code/ai/core";
+import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { setProjectDir } from "@gajae-code/utils/dirs";
 import { checkNativeReviewAnalysis } from "../review/analysis.js";
@@ -187,6 +188,18 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
     diagnostics?.finish("error");
     throw error;
   });
+  // The coordinator has no `irc` tool, so every task call writes the session's
+  // compact context (its user, developer and assistant text) to the
+  // `local://subagents/context.md` every critic is told to read. Freeze it at
+  // its first use, the initial cohort's call: a relaunched critic or a later
+  // countercheck then reads what the initial critics read, never the
+  // coordinator's interim conclusions or the host's steering messages.
+  const compactContext = session.formatCompactContext.bind(session);
+  let frozenContext: string | undefined;
+  session.formatCompactContext = () => {
+    frozenContext ??= compactContext();
+    return frozenContext;
+  };
   let observationFailure: Error | undefined;
   const criticEvidence = new ReviewCriticEvidence(() => session.getSubagentLifecycleStatuses());
   let aborted = false;
@@ -227,6 +240,11 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       }
     }, REVIEW_CRITIC_EVIDENCE_ERROR);
   const steering = emptySteeringSummary();
+  /**
+   * The coordinator's latest finished assistant message since the last prompt.
+   * Taken from events, not a position in `state.messages`, which compaction rewrites.
+   */
+  let lastAssistant: Extract<AgentSessionEvent, { type: "message_end" }>["message"] | undefined;
   const unsubscribers: Array<() => void> = [];
   let checkpointTimer: ReturnType<typeof setInterval> | undefined;
   const abort = () => {
@@ -244,6 +262,7 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
   try {
     unsubscribers.push(
       session.subscribe((event) => {
+        if (event.type === "message_end" && event.message.role === "assistant") lastAssistant = event.message;
         gate(() => criticEvidence.observeSession(event));
         observe(() => diagnostics?.observeSession(event));
       }),
@@ -285,7 +304,19 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
     // result check. Before one does, only the finding count of the first readable
     // JSON is kept, unless the rule that failed was that list's own bound.
     let baseline: ReviewSubstance | undefined;
-    let parsedBaseline = false;
+    /**
+     * Idle, with no background completion still on its way to the coordinator:
+     * `waitForIdle` does not cover a critic result queued for delivery, which
+     * starts a turn of its own and may relaunch the axis the host would steer.
+     */
+    const settle = async (): Promise<void> => {
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        await session.waitForIdle();
+        if (!session.getAsyncJobSnapshot()?.delivery.queued || aborted || Date.now() > deadline) return;
+        await Bun.sleep(100);
+      }
+    };
     type Step = { text: string } | { reason: ReviewSteeringReason; message: string; fail: () => never };
     const failWith = (message: string) => (): never => {
       throw new Error(`${message} after ${steering.turns} steering turns`);
@@ -299,12 +330,9 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
         throw new Error(REVIEW_CRITIC_EVIDENCE_ERROR);
       },
     });
-    /** Judges only an assistant message produced in the latest turn. */
-    const evaluate = async (turnStart: number): Promise<Step> => {
-      const messages = session.state.messages;
-      let index = messages.length - 1;
-      while (index >= turnStart && messages[index]?.role !== "assistant") index -= 1;
-      const final = index >= turnStart ? messages[index] : undefined;
+    /** Judges only an assistant message produced since the latest prompt. */
+    const evaluate = async (): Promise<Step> => {
+      const final = lastAssistant;
       if (final?.role === "assistant" && final.stopReason === "aborted") aborted = true;
       if (aborted) throw new Error("Review session was aborted");
       const gate = criticEvidence.state();
@@ -337,11 +365,12 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       if ("error" in checked) {
         // No follow-up may clear this rule: hand the result over unchanged and let the host reject it.
         if (!checked.error.repairable) return { text };
-        if (!parsedBaseline)
-          baseline = checked.error.path === "findings" ? undefined : (baseline ?? rawSubstance(text));
+        const raw = rawSubstance(text);
+        // A findings list over its bound is no count to keep; an earlier baseline stays.
+        if (baseline === undefined && checked.error.path !== "findings") baseline = raw;
         return {
           reason: "result_check",
-          message: steeringMessages.result_check(checked.error),
+          message: steeringMessages.result_check(checked.error, raw?.severe ?? false),
           fail: failWith("Review analysis result failed the host result check"),
         };
       }
@@ -355,10 +384,7 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
         }
         return { reason: "substance", message: steeringMessages.substance(baseline), fail };
       }
-      if (!parsedBaseline) {
-        baseline = substance;
-        parsedBaseline = true;
-      }
+      if (!baseline?.checked) baseline = substance;
       const rejected = await rejectedEvidence(checked.analysis, readEvidence);
       if (rejected.length > 0)
         return {
@@ -368,7 +394,7 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
         };
       return { text };
     };
-    let turnStart = session.state.messages.length;
+    lastAssistant = undefined;
     await session.prompt(prompt);
     let text: string;
     for (;;) {
@@ -376,8 +402,8 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       if (observationFailure) throw observationFailure;
       if (aborted) throw new Error("Review session was aborted");
       // Background completions can start their own coordinator turn after `prompt` returns.
-      await session.waitForIdle();
-      const step = await evaluate(turnStart);
+      await settle();
+      const step = await evaluate();
       // An abort during the evidence check fails its reads; that is not a finding to steer.
       if (observationFailure) throw observationFailure;
       if (aborted) throw new Error("Review session was aborted");
@@ -392,7 +418,7 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       steering.turns += 1;
       steering.byReason[step.reason] += 1;
       diagnostics?.setSteering(steering);
-      turnStart = session.state.messages.length;
+      lastAssistant = undefined;
       // A background completion may have started its own turn; the message then waits for it.
       await session.prompt(step.message, { streamingBehavior: "followUp" });
     }

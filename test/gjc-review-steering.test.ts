@@ -82,27 +82,46 @@ test("a repair keeps the finding count, every disposition and the verdict", () =
     ]),
   ])
     expect(sameSubstance(baseline, analysisSubstance(parsed(changed)))).toBeFalse();
-  // The axis order is not a disposition.
+  // The axis order is not a disposition, and neither is the findings' order.
   const ordered = analysisSubstance(parsed(analysis([{ blocking: true, axes: ["A2", "A1"] }])));
   expect(
     sameSubstance(ordered, analysisSubstance(parsed(analysis([{ blocking: true, axes: ["A1", "A2"] }])))),
   ).toBeTrue();
+  const reordered = parsed(
+    analysis([
+      { blocking: false, severity: "P3" },
+      { blocking: true, quote: "changed quote" },
+    ]),
+  );
+  expect(sameSubstance(baseline, analysisSubstance(reordered))).toBeTrue();
 });
 
-test("before any result passes, only the finding count of readable JSON is kept", () => {
+test("before any result passes, the readable JSON's counts and a severe non-approval are kept", () => {
   const raw = rawSubstance(JSON.stringify({ ...analysis([{ blocking: true }]), schemaVersion: 2 }))!;
-  expect(raw).toEqual({ verdict: null, findings: null, count: 1, blocking: 1 });
+  expect(raw).toMatchObject({ checked: false, verdict: "CHANGES_REQUESTED", count: 1, blocking: 1, severe: true });
   expect(sameSubstance(raw, analysisSubstance(parsed(analysis([{ blocking: true, severity: "P2" }]))))).toBeTrue();
   expect(sameSubstance(raw, analysisSubstance(parsed(analysis([]))))).toBeFalse();
   // A repair may not turn a blocking finding into an approval.
   expect(sameSubstance(raw, analysisSubstance(parsed(analysis([{ blocking: false }]))))).toBeFalse();
-  // Clearing a verdict mismatch by marking the defect blocking raises the count, which is allowed.
-  const mismatch = rawSubstance(JSON.stringify({ ...analysis([{ blocking: false }]), verdict: "CHANGES_REQUESTED" }))!;
-  expect(mismatch.blocking).toBe(0);
-  expect(sameSubstance(mismatch, analysisSubstance(parsed(analysis([{ blocking: true }]))))).toBeTrue();
-  expect(sameSubstance(mismatch, analysisSubstance(parsed(analysis([{ blocking: false }]))))).toBeTrue();
+  // A verdict mismatch with a P0 or P1 finding is cleared only by marking it blocking.
+  const severe = rawSubstance(JSON.stringify({ ...analysis([{ blocking: false }]), verdict: "CHANGES_REQUESTED" }))!;
+  expect(severe).toMatchObject({ blocking: 0, severe: true });
+  expect(sameSubstance(severe, analysisSubstance(parsed(analysis([{ blocking: true }]))))).toBeTrue();
+  expect(sameSubstance(severe, analysisSubstance(parsed(analysis([{ blocking: false }]))))).toBeFalse();
+  // With only P2/P3 findings it may also become an approval.
+  const minor = rawSubstance(
+    JSON.stringify({ ...analysis([{ blocking: false, severity: "P3" }]), verdict: "CHANGES_REQUESTED" }),
+  )!;
+  expect(sameSubstance(minor, analysisSubstance(parsed(analysis([{ blocking: false, severity: "P3" }]))))).toBeTrue();
+  expect(sameSubstance(minor, analysisSubstance(parsed(analysis([{ blocking: true, severity: "P3" }]))))).toBeTrue();
   expect(rawSubstance("The review found no defects.")).toBeUndefined();
   expect(rawSubstance("[]")).toBeUndefined();
+});
+
+test("a fenced or prose-wrapped result is read the way the host check reads it", () => {
+  const body = JSON.stringify({ ...analysis([{ blocking: true }]), schemaVersion: 2 });
+  for (const text of [body, `\`\`\`json\n${body}\n\`\`\``, `Here is the result:\n${body}`])
+    expect(rawSubstance(text)).toMatchObject({ count: 1, blocking: 1, verdict: "CHANGES_REQUESTED" });
 });
 
 test("evidence steering names only findings whose file does not hold the quote", async () => {
@@ -146,7 +165,10 @@ test("steering messages are host-prefixed and name the axes or rule to fix", () 
     base,
   );
   if (!("error" in checked)) throw new Error("expected a verdict mismatch");
-  const message = steeringMessages.result_check(checked.error);
-  expect(message).toContain("`verdict_mismatch` at `verdict`");
-  expect(message).toContain("mark the defect it stands for blocking, or state APPROVED");
+  const minor = steeringMessages.result_check(checked.error, false);
+  expect(minor).toContain("`verdict_mismatch` at `verdict`");
+  expect(minor).toContain("mark the defect it stands for blocking, or state APPROVED");
+  const severe = steeringMessages.result_check(checked.error, true);
+  expect(severe).toContain("a P0 or P1 defect is blocking: mark it blocking and keep the verdict");
+  expect(severe).not.toContain("state APPROVED");
 });

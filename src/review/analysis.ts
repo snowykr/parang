@@ -164,7 +164,7 @@ function closingBrace(value: string, start: number): number | undefined {
  * parses (a fenced block or an object with prose around it). Spans are never
  * searched inside, so a nested object is not mistaken for the result.
  */
-function parseResultJson(stdout: string): unknown {
+export function parseResultJson(stdout: string): unknown {
   try {
     return JSON.parse(stdout);
   } catch {}

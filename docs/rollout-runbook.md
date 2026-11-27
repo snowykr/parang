@@ -387,13 +387,20 @@ Separately, trusted in-memory SDK observations gate terminal acceptance: one ini
 root task batch must request critic IDs A1–A5 with explicit `inheritContext: none`;
 each axis must end with one actual critic identity that successfully yields non-null
 data and completes. Queued starts and provider retries within one task are allowed.
-A critic that fails, aborts, pauses or completes without a yield submission
-leaves its axis pending: the coordinator
-relaunches only those axes in a task batch with the axis ID and `inheritContext:
-none`, at most twice per axis, and a new identity binds only to an axis whose
-relaunch was requested. Before every axis has succeeded, any other task batch or
-critic steering/resume is rejected because it can rewrite shared compact context for
-unfinished critics. The retained diagnostics count these failures by a fixed cause
+A critic that fails, aborts, pauses, completes without a yield submission or that
+the SDK could not start in a scheduled batch leaves its axis pending: the
+coordinator relaunches only those axes in a task batch with the axis ID and
+`inheritContext: none`, at most twice per axis, and a new identity binds only to an
+axis whose relaunch was requested. Before every axis has succeeded, any other task
+batch or critic steering/resume is rejected: resuming or steering a critic, or a
+new critic task beside the unfinished cohort, would let conclusions reach critics
+that have not submitted yet. The coordinator has no `irc` tool, so the SDK writes
+the session's compact context (its user, developer and assistant text) to the
+`local://subagents/context.md` every critic is told to read, on every task call.
+The review process freezes that context at its first use, the initial cohort's
+call, so a relaunched critic or a later countercheck reads exactly what the
+initial critics read, never the coordinator's interim text or the host's steering
+messages. The retained diagnostics count these failures by a fixed cause
 code (`criticEvidence.criticFailures`). Afterward factual resumes and new critic
 counterchecks remain available. The final message must be emitted after this
 barrier and with no pending/running/queued/paused child work, checked again at handoff.
@@ -404,7 +411,8 @@ attest that supplied result data is true. Those remain explicit reviewer obligat
 
 When the coordinator ends its turn with a run the host would reject, the review
 process steers it in the same session instead of discarding the run: it waits for
-the session to go idle and sends one follow-up user message starting with
+the session to go idle, and for any critic result still queued for delivery to
+the coordinator (at most 30 seconds), and sends one follow-up user message starting with
 `[Parang review host]`, at most three times in a run (`REVIEW_STEERING_TURN_LIMIT`).
 In order, it asks the coordinator to launch the initial cohort if none was
 scheduled, to relaunch pending axes that still have relaunches left, to await
@@ -415,10 +423,16 @@ check names (`checkNativeReviewAnalysis`), and to correct a finding whose quote 
 file does not hold at the cited revision. The quote check runs the host's
 evidence helper and `validateNativeReviewEvidence` inside the review sandbox, so
 a quote at a miscounted line is not steered: the host re-anchors it. Each turn is
-judged on the assistant message it produced. A repair may not change the finding
-count, any finding's severity, blocking or axes, or the verdict of the first result
-that passed the result check; the coordinator is asked once to restore them and the
-run fails if it does not. A result bound to other commits is not steered; it is
+judged on the last assistant message it produced, taken from the session's events
+(compaction rewrites the message list). A repair may not change the finding count,
+the multiset of findings' severity, blocking and axes, or the verdict of the first
+result that passed the result check. Before one does, the first readable result
+(fenced or prose-wrapped JSON included, as the host check reads it) fixes the
+finding count (unless the rule that failed was the findings list's own bound),
+a blocking count that may not drop, and, when it has a P0 or P1 finding and does
+not approve, that it may not become an approval: a `verdict_mismatch` there is
+cleared only by marking the finding blocking. The coordinator is asked once to
+restore them and the run fails if it does not. A result bound to other commits is not steered; it is
 handed to the host unchanged, which rejects it. A hard critic-gate rejection, an
 axis whose relaunch bound is spent, or a reason still failing after the third
 turn fails the run as before. The handed-off text is the model's final text

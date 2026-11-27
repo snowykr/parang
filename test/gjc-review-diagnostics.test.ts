@@ -639,6 +639,8 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     getSubagentLifecycleStatuses: () => statuses,
     activateModelProfileForControl: async () => true,
     waitForIdle: async () => {},
+    getAsyncJobSnapshot: () => null,
+    formatCompactContext: () => "",
     prompt: async () => {
       listener({ type: "agent_start" });
       // A steering turn answers with the same final message and no new critic work.

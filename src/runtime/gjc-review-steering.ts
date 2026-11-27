@@ -1,5 +1,10 @@
 import { fileURLToPath } from "node:url";
-import { type NativeReviewAnalysis, type ReviewResultError, validateNativeReviewEvidence } from "../review/analysis.js";
+import {
+  type NativeReviewAnalysis,
+  parseResultJson,
+  type ReviewResultError,
+  validateNativeReviewEvidence,
+} from "../review/analysis.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import type { ReviewCriticAxis } from "./gjc-review-evidence.js";
 
@@ -112,63 +117,76 @@ export async function rejectedEvidence(analysis: NativeReviewAnalysis, read: Rea
 
 /** What a repair turn may not change: the findings' count and dispositions, and the verdict. */
 export interface ReviewSubstance {
+  /** True when every finding and the verdict were read from a result that passed the result check. */
+  readonly checked: boolean;
+  /** The verdict the result states, or null when it states none. */
   readonly verdict: string | null;
-  /** Null when only the raw JSON was readable: then only the counts are compared. */
-  readonly findings: readonly { severity: unknown; blocking: unknown; axes: string }[] | null;
   readonly count: number;
   /** Findings that say `blocking: true`; a repair may not lower it. */
   readonly blocking: number;
+  /** Whether any finding has severity P0 or P1. */
+  readonly severe: boolean;
+  /** Each finding's severity, blocking flag and axes, sorted: the findings as a multiset. */
+  readonly dispositions: readonly string[];
 }
 
-export function analysisSubstance(analysis: NativeReviewAnalysis): ReviewSubstance {
+type FindingLike = { severity?: unknown; blocking?: unknown; axes?: unknown };
+function substance(checked: boolean, verdict: unknown, findings: readonly FindingLike[]): ReviewSubstance {
   return {
-    verdict: analysis.verdict,
-    findings: analysis.findings.map((finding) => ({
-      severity: finding.severity,
-      blocking: finding.blocking,
-      axes: [...finding.axes].sort().join(","),
-    })),
-    count: analysis.findings.length,
-    blocking: analysis.findings.filter((finding) => finding.blocking).length,
+    checked,
+    verdict: typeof verdict === "string" ? verdict : null,
+    count: findings.length,
+    blocking: findings.filter((finding) => finding?.blocking === true).length,
+    severe: findings.some((finding) => finding?.severity === "P0" || finding?.severity === "P1"),
+    dispositions: findings
+      .map((finding) =>
+        JSON.stringify([
+          finding?.severity,
+          finding?.blocking,
+          Array.isArray(finding?.axes) ? [...new Set(finding.axes)].sort() : finding?.axes,
+        ]),
+      )
+      .sort(),
   };
 }
 
+export function analysisSubstance(analysis: NativeReviewAnalysis): ReviewSubstance {
+  return substance(true, analysis.verdict, analysis.findings);
+}
+
 /**
- * The finding and blocking counts of a result that is JSON with a findings list
- * but fails the schema. Clearing a verdict mismatch never lowers the blocking count.
+ * What a result that fails the result check still states, read from the JSON
+ * the host check reads (fenced or prose-wrapped included), or undefined when
+ * that JSON has no findings list.
  */
 export function rawSubstance(text: string): ReviewSubstance | undefined {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = parseResultJson(text);
   } catch {
     return undefined;
   }
-  const findings = (parsed as { findings?: unknown } | null)?.findings;
-  return Array.isArray(findings)
-    ? {
-        verdict: null,
-        findings: null,
-        count: findings.length,
-        blocking: findings.filter((finding) => (finding as { blocking?: unknown } | null)?.blocking === true).length,
-      }
-    : undefined;
+  const result = parsed as { findings?: unknown; verdict?: unknown } | null;
+  return Array.isArray(result?.findings) ? substance(false, result.verdict, result.findings) : undefined;
 }
 
-/** Whether `next` keeps everything `baseline` established. */
+/** Whether `next`, a result that passed the result check, keeps everything `baseline` established. */
 export function sameSubstance(baseline: ReviewSubstance, next: ReviewSubstance): boolean {
   if (baseline.count !== next.count || next.blocking < baseline.blocking) return false;
-  if (baseline.verdict !== null && baseline.verdict !== next.verdict) return false;
-  if (baseline.findings === null) return true;
-  return baseline.findings.every((finding, index) => {
-    const other = next.findings?.[index];
+  if (baseline.checked)
     return (
-      other !== undefined &&
-      finding.severity === other.severity &&
-      finding.blocking === other.blocking &&
-      finding.axes === other.axes
+      baseline.verdict === next.verdict &&
+      baseline.dispositions.every((disposition, index) => disposition === next.dispositions[index])
     );
-  });
+  // An unchecked result's own verdict is not authoritative, but one that asked for
+  // changes with a P0 or P1 finding may not become an approval: a verdict mismatch
+  // there is cleared only by marking the finding blocking.
+  return !(
+    baseline.severe &&
+    baseline.verdict !== null &&
+    baseline.verdict !== "APPROVED" &&
+    next.verdict === "APPROVED"
+  );
 }
 
 const HOST = "[Parang review host]";
@@ -185,11 +203,14 @@ export const steeringMessages = {
       : `${HOST} Critic work is still running. Use subagent await until every critic has finished, ${RETURN}`,
   final_message: (): string =>
     `${HOST} Your last message is not a final result. Return exactly one JSON object per the schema as your final message, with no tool calls and no other text.`,
-  result_check: (error: ReviewResultError): string =>
+  /** `severe`: the failing result has a P0 or P1 finding, so a verdict mismatch must not become an approval. */
+  result_check: (error: ReviewResultError, severe: boolean): string =>
     `${HOST} Your result failed the host result check \`${error.code}\`${error.path === undefined ? "" : ` at \`${error.path}\``} (${error.message}).${
-      error.code === "verdict_mismatch"
-        ? " A verdict other than APPROVED needs a blocking finding: mark the defect it stands for blocking, or state APPROVED."
-        : ""
+      error.code !== "verdict_mismatch"
+        ? ""
+        : severe
+          ? " A verdict other than APPROVED needs a blocking finding, and a P0 or P1 defect is blocking: mark it blocking and keep the verdict."
+          : " A verdict other than APPROVED needs a blocking finding: mark the defect it stands for blocking, or state APPROVED."
     } Return the full corrected JSON object as your final message; change only what that rule requires.`,
   evidence: (analysis: NativeReviewAnalysis, indices: readonly number[]): string =>
     `${HOST} ${indices
@@ -201,5 +222,5 @@ export const steeringMessages = {
         " ",
       )} Re-read the file at that admitted revision and quote it exactly, or correct the path or revision. Change only those findings' evidence and return the full JSON object as your final message.`,
   substance: (baseline: ReviewSubstance): string =>
-    `${HOST} Your corrected result changed the findings or verdict of your earlier result (${baseline.count} findings${baseline.verdict ? `, verdict ${baseline.verdict}` : ""}). Restore every earlier finding with its severity, blocking and axes${baseline.verdict ? " and the earlier verdict" : ""}, keep only the requested corrections, and return the full JSON object as your final message.`,
+    `${HOST} Your corrected result changed the findings or verdict of your earlier result (${baseline.count} findings, ${baseline.blocking} blocking${baseline.checked && baseline.verdict ? `, verdict ${baseline.verdict}` : ""}). Restore every earlier finding with its severity, blocking and axes${baseline.checked ? " and the earlier verdict" : ""}, keep only the requested corrections, and return the full JSON object as your final message.`,
 };

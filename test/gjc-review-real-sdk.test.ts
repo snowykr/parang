@@ -608,6 +608,44 @@ test.concurrent(
 );
 
 test.concurrent(
+  "a relaunched critic reads the context the initial critics read, not the coordinator's conclusions or steering",
+  async () => {
+    // A1 reads the shared context file the SDK writes on every task call, then
+    // gives up; its replacement reads it again after the coordinator returned
+    // its result text and was steered to relaunch.
+    const readContext: Turn = { tools: [{ name: "read", arguments: { path: "local://subagents/context.md" } }] };
+    const contexts: { initial?: string; relaunched?: string } = {};
+    const result = await runRealReview(
+      [initialTask, awaitCritics, final, relaunch("A1"), awaitCritics, final],
+      (axis, toolResults, call, user) => {
+        if (axis !== "A1") return yieldingCritic(axis, toolResults, call, user);
+        const relaunched = user?.includes("Relaunched.") === true;
+        if (toolResults.length === 0) return readContext;
+        if (toolResults.length === 1) {
+          contexts[relaunched ? "relaunched" : "initial"] = toolResults[0]!;
+          return relaunched ? submit({ findings: [] }) : yieldError;
+        }
+        return submitted;
+      },
+    );
+    expectAdmitted(
+      result,
+      0,
+      null,
+      failures({ yield_aborted: 1 }, 1),
+      steered({ critic_replacement: 1 }),
+      FINAL,
+      false,
+    );
+    expect(contexts.initial).toContain("Review this pull request.");
+    expect(contexts.relaunched).toBe(contexts.initial!);
+    expect(contexts.relaunched).not.toContain("Scripted review.");
+    expect(contexts.relaunched).not.toContain("[Parang review host]");
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
   "a critic that finishes with prose only is relaunched after steering and admitted",
   async () => {
     // The first A1 critic answers prose only, however often the SDK reminds it to
@@ -826,7 +864,7 @@ test.concurrent(
 );
 
 test.concurrent(
-  "SIGTERM during a steering turn exits non-zero without a terminal handoff",
+  "SIGTERM during a steering turn exits 143 without a terminal handoff",
   async () => {
     // The steering turn relaunches A1, whose replacement waits on its provider forever.
     const result = await runRealReview(
@@ -836,7 +874,8 @@ test.concurrent(
       ),
       (requests) => requests.filter((request) => request.axis === "A1").length >= 2,
     );
-    expect(result.exitCode).not.toBe(0);
+    // The SDK's postmortem handler exits 128 + SIGTERM.
+    expect(result.exitCode).toBe(143);
     expect(result.stdout).toBe("");
     expect(result.terminalResults).toEqual([]);
     expect(result.snapshot.outcome).toBe("aborted");
@@ -847,14 +886,14 @@ test.concurrent(
 );
 
 test.concurrent(
-  "SIGTERM while a critic waits on its provider exits non-zero",
+  "SIGTERM while a critic waits on its provider exits 143",
   async () => {
     const result = await runRealReview(
       cohort,
       a1Critic(() => new Promise<Response>(() => {})),
       (requests) => requests.filter((request) => request.critic).length >= 5,
     );
-    expect(result.exitCode).not.toBe(0);
+    expect(result.exitCode).toBe(143);
     expect(result.terminalResults).toEqual([]);
     expect(result.snapshot.outcome).toBe("aborted");
   },

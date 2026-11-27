@@ -621,3 +621,35 @@ test("before the initial cohort is scheduled every axis is pending", () => {
   f.complete();
   expect(f.gate.pendingAxes()).toEqual([]);
 });
+
+test("an axis the SDK could not start in a scheduled batch is left for a relaunch", () => {
+  const f = fixture();
+  f.dispatch();
+  // The SDK answers a critic it could not start with a failed receipt under the task's id.
+  taskEnd(f, {
+    ...scheduledResult,
+    details: { ...scheduledResult.details, results: [{ index: 0, id: "A3", status: "failed", exitCode: 1 }] },
+  });
+  for (const axis of axes.filter((axis) => axis !== "A3")) {
+    f.lifecycle(axis, "started");
+    f.progress(axis);
+    f.lifecycle(axis, "completed");
+  }
+  f.statuses(["completed"]);
+  expect(f.gate.state()).toEqual({ kind: "relaunch", axes: ["A3"] });
+  expect(f.gate.summary().criticFailures).toEqual(failures({ not_scheduled: 1 }));
+  f.event({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: "relaunch",
+    args: { agent: "critic", tasks: [{ id: "A3", inheritContext: "none" }] },
+  });
+  f.event({ type: "tool_execution_end", toolName: "task", toolCallId: "relaunch", result: scheduledResult });
+  f.lifecycle("A3", "started", "0-Session123.20-A3");
+  f.progress("A3", "completed", undefined, "0-Session123.20-A3");
+  f.lifecycle("A3", "completed", "0-Session123.20-A3");
+  f.candidate();
+  expect(f.gate.state()).toEqual({ kind: "accepted" });
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+  expect(f.gate.summary().criticFailures).toEqual(failures({ not_scheduled: 1 }, 1));
+});

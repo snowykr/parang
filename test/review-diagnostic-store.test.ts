@@ -267,6 +267,8 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     getSubagentLifecycleStatuses: () => statuses,
     activateModelProfileForControl: async () => true,
     waitForIdle: async () => {},
+    getAsyncJobSnapshot: () => null,
+    formatCompactContext: () => "",
     prompt: async () => {
       const axes = ["A1", "A2", "A3", "A4", "A5"];
       listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {

@@ -85,6 +85,8 @@ export const REVIEW_CRITIC_FAILURE_CAUSES = [
   "no_yield",
   /** Completed without a successful yield that carries data, such as prose only. */
   "no_submission",
+  /** The SDK scheduled the rest of the task call but could not start this critic. */
+  "not_scheduled",
   /** Aborted without a yielded abort: the parent signal or an aborted provider stream. */
   "interrupted",
   /** The child paused. */
@@ -298,7 +300,8 @@ export class ReviewCriticEvidence {
       this.reject("replacement_limit");
     for (const axis of axes) {
       const critic = this.critics.get(axis)!;
-      critic.retired.add(critic.id!);
+      // An axis whose critic was never scheduled has no identity to retire.
+      if (critic.id !== null) critic.retired.add(critic.id);
       Object.assign(critic, {
         id: null,
         started: false,
@@ -342,10 +345,31 @@ export class ReviewCriticEvidence {
       // without one (spawn gate, unknown agent, binding refusal) launched nothing,
       // so it consumes neither the single initial cohort nor a replacement; a
       // corrected call may follow.
-      const scheduled = record(record(event.result)?.details)?.async !== undefined;
+      const details = record(record(event.result)?.details);
+      const scheduled = details?.async !== undefined;
       if (scheduled) this.admitted = true;
+      // A scheduled call may still fail to start some of its critics; the SDK
+      // answers each with a failed receipt under the task's id. Those axes need
+      // a relaunch like a failed critic.
+      const unstarted = new Set<Axis>();
+      if (scheduled && Array.isArray(details.results))
+        for (const receipt of details.results.map(record))
+          if (
+            receipt?.status === "failed" &&
+            AXES.includes(receipt.id as Axis) &&
+            (!axes || axes.includes(receipt.id as Axis))
+          )
+            unstarted.add(receipt.id as Axis);
+      for (const axis of unstarted) {
+        const critic = this.critics.get(axis)!;
+        if (critic.id === null && !critic.needsReplacement) {
+          this.failures.total += 1;
+          this.failures.byCause.not_scheduled += 1;
+          critic.needsReplacement = true;
+        }
+      }
       if (axes) {
-        if (scheduled) this.failures.replacements += axes.length;
+        if (scheduled) this.failures.replacements += axes.length - unstarted.size;
         else {
           for (const axis of axes) {
             const critic = this.critics.get(axis)!;
