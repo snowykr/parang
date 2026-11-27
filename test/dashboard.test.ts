@@ -2110,7 +2110,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("self.dataset.commentOnSelfReview='true'");
   expect(page).toContain("ci.dataset.ciSource='true'");
   expect(page).toContain("checks.dataset.requiredCiChecks='true'");
-  expect(page.match(/Saved in the database; config\.toml is not used for these settings\./g)).toHaveLength(2);
+  expect(page).not.toContain("config.toml is not used for these settings");
   expect(page).not.toContain(
     "Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.",
   );

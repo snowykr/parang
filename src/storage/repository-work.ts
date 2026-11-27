@@ -3990,13 +3990,37 @@ export class RepositoryWork extends RepositoryLifecycle {
    * its pull request is observed and hides the card. A job is no candidate
    * while its pull request's newest observation is terminal and was made
    * after the job was requested.
+   *
+   * One entry per pull request, named by its newest ended job: those with an
+   * Inactive card first, then the least recently observed (never observed
+   * first). A pass observes some of them and records each, so the next pass
+   * reaches the ones after it, however long the history.
    */
-  listTerminalReviewCandidates(
-    repositoryId: string,
-  ): readonly { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }[] {
+  listTerminalReviewCandidates(repositoryId: string): readonly {
+    readonly repositoryId: string;
+    readonly pullRequestNumber: number;
+    readonly headSha: string;
+    readonly inactiveCard: boolean;
+    /** When the pull request's newest ended job finished. */
+    readonly finishedAt: string;
+  }[] {
     return this.database.sqlite
-      .query<{ repository_id: string; pull_request_number: number; head_sha: string }, [string]>(
-        `SELECT jobs.repository_id, jobs.pull_request_number, jobs.head_sha
+      .query<
+        {
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+          inactive_card: number;
+          finished_at: string | null;
+        },
+        [string]
+      >(
+        `WITH candidates AS (
+       SELECT jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
+         ROW_NUMBER() OVER (PARTITION BY jobs.pull_request_number ORDER BY jobs.finished_at DESC, jobs.rowid DESC) AS newest,
+         MAX(${manualReviewWithInactiveCard("jobs")}) OVER (PARTITION BY jobs.pull_request_number) AS inactive_card,
+         MAX(jobs.finished_at) OVER (PARTITION BY jobs.pull_request_number) AS finished_at,
+         MAX(jobs.rowid) OVER (PARTITION BY jobs.pull_request_number) AS job_rowid
        FROM review_jobs AS jobs
        WHERE jobs.repository_id = ?
          AND (jobs.state = 'COMPLETED' OR jobs.state = 'FAILED' OR (jobs.state = 'CANCELLED' AND jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat'))
@@ -4016,13 +4040,24 @@ export class RepositoryWork extends RepositoryLifecycle {
                  AND newer.rowid > terminal.rowid
              )
          )
-       ORDER BY jobs.finished_at DESC, jobs.rowid DESC LIMIT 100`,
+       )
+       SELECT candidates.repository_id, candidates.pull_request_number, candidates.head_sha, candidates.inactive_card,
+         candidates.finished_at
+       FROM candidates
+       WHERE candidates.newest = 1
+       ORDER BY candidates.inactive_card DESC,
+         (SELECT MAX(observed.observed_at) FROM completed_review_snapshots AS observed
+           WHERE observed.repository_id = candidates.repository_id
+             AND observed.pull_request_number = candidates.pull_request_number),
+         candidates.finished_at DESC, candidates.job_rowid DESC`,
       )
       .all(repositoryId)
       .map((row) => ({
         repositoryId: row.repository_id,
         pullRequestNumber: row.pull_request_number,
         headSha: row.head_sha,
+        inactiveCard: row.inactive_card === 1,
+        finishedAt: row.finished_at ?? "",
       }));
   }
 

@@ -580,6 +580,41 @@ async function createProductionRoleRuntime(
       throw new Error("Authenticated GitHub completed-review evidence is unavailable");
     }
     const storedSnapshots = options.repositories.listOpenCompletedReviewSnapshots();
+    const terminalCandidates = options.repositories.listTerminalReviewCandidates(repository.id);
+    const candidates = new Map<number, string>();
+    // A pull request with an Inactive card is read first: its closure or merge hides the card.
+    for (const candidate of terminalCandidates.filter((terminal) => terminal.inactiveCard).slice(0, 100))
+      candidates.set(candidate.pullRequestNumber, candidate.headSha);
+    const repositorySnapshots = storedSnapshots.filter((snapshot) => snapshot.repositoryId === repository.id);
+    // Then every candidate that is no longer open, newest first: one listing of the
+    // open pull requests shows which merged or closed, so a fresh merge leaves the
+    // dashboard on the next pass however long the backlog behind it is.
+    if (gateway.listOpenPullRequestNumbers) {
+      const open = new Set(
+        await gateway.listOpenPullRequestNumbers({ owner: repository.owner, repo: repository.name }),
+      );
+      const ended = [
+        ...terminalCandidates.map((candidate) => ({
+          pullRequestNumber: candidate.pullRequestNumber,
+          headSha: candidate.headSha,
+          at: candidate.finishedAt,
+        })),
+        ...(scope === "all"
+          ? repositorySnapshots.map((snapshot) => ({
+              pullRequestNumber: snapshot.pullRequestNumber,
+              headSha: snapshot.headSha,
+              at: snapshot.observedAt ?? "",
+            }))
+          : []),
+      ]
+        .filter((candidate) => !open.has(candidate.pullRequestNumber))
+        .sort((left, right) => right.at.localeCompare(left.at));
+      for (const candidate of ended) {
+        if (candidates.size >= 100) break;
+        if (!candidates.has(candidate.pullRequestNumber))
+          candidates.set(candidate.pullRequestNumber, candidate.headSha);
+      }
+    }
     const candidateClasses: Array<Array<readonly [number, string]>> = [];
     if (scope === "all" && gateway.listReviewRequestedPullRequests) {
       candidateClasses.push(
@@ -589,15 +624,16 @@ async function createProductionRoleRuntime(
       );
     }
     candidateClasses.push(
-      options.repositories
-        .listTerminalReviewCandidates(repository.id)
+      terminalCandidates
+        .filter((candidate) => !candidate.inactiveCard)
         .map((candidate) => [candidate.pullRequestNumber, candidate.headSha] as const),
     );
+    // Least recently recorded first (they are listed newest first): each
+    // observation records a newer snapshot, so every pass moves on to the
+    // ones it did not reach.
     if (scope === "all")
       candidateClasses.push(
-        storedSnapshots
-          .filter((snapshot) => snapshot.repositoryId === repository.id)
-          .map((snapshot) => [snapshot.pullRequestNumber, snapshot.headSha] as const),
+        [...repositorySnapshots].reverse().map((snapshot) => [snapshot.pullRequestNumber, snapshot.headSha] as const),
       );
     if (scope === "all" && gateway.listReviewedByMePullRequests) {
       candidateClasses.push(
@@ -606,7 +642,6 @@ async function createProductionRoleRuntime(
         ),
       );
     }
-    const candidates = new Map<number, string>();
     for (
       let index = 0;
       candidates.size < 100 && candidateClasses.some((candidateClass) => index < candidateClass.length);

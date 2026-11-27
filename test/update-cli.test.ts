@@ -232,6 +232,9 @@ function cloneThisCodeAsRelease(d: Deployment): void {
   for (const entry of ["src", "systemd", "package.json", "bun.lock", "tsconfig.json", "biome.json", ".gitignore"])
     cpSync(resolve(entry), join(root, entry), { recursive: true });
   symlinkSync(resolve("node_modules"), join(root, "node_modules"));
+  // The fixture's release is v0.2.0 whatever version this checkout is at; preflight requires them to match.
+  const manifest = join(root, "package.json");
+  writeFileSync(manifest, readFileSync(manifest, "utf8").replace(/"version": "[^"]*"/, '"version": "0.2.0"'));
   const git = (...args: string[]) =>
     execFileSync("git", ["-c", "user.name=Parang Test", "-c", "user.email=test@example.com", ...args], {
       cwd: root,

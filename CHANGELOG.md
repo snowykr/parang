@@ -9,6 +9,23 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-27
+
+Upgrade from 0.1.0 straight to 0.2.1, not to 0.2.0. 0.2.0 fails a review whose
+first `task` call the SDK refuses, which happened on the first production
+review. The steps are those of 0.2.0 below, with `v0.2.1` in place of `v0.2.0`
+(`docs/rollout-runbook.md`, "Updating" > "First upgrade from 0.1.0").
+
+### Changed
+
+- The dashboard no longer shows the note "Saved in the database; config.toml is not used for these settings." (#118).
+
+### Fixed
+
+- A review no longer fails its critic evidence check when the SDK refuses the first `task` call without starting any critic and the coordinator retries it corrected, and the retained diagnostics now name the rule that rejected a review and why the SDK refused an initial `task` call (`lastRefusal`, a fixed code such as `spawn_gate`) (#119, #121).
+- Cards of merged or closed pull requests now leave the dashboard (a "merged without fix" card still shows) however long the review history is, because completed-review discovery reads pull requests with an Inactive card first and then the least recently observed ones, instead of always the newest (#120).
+- A pull request merged or closed since its last review leaves the dashboard on the next discovery pass: discovery lists the open pull requests once per pass and reads first the candidates that are no longer open, newest first, before working through the backlog (#123).
+
 ## [0.2.0] - 2026-11-27
 
 Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
