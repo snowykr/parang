@@ -1,6 +1,7 @@
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import { sha256Hex } from "../contracts/canonical.js";
+import { REVIEW_CRITIC_REJECTIONS, type ReviewCriticEvidenceSummary } from "./gjc-review-evidence.js";
 
 const ROLES = ["coordinator", "critic", "executor", "planner", "architect", "researcher", "other"] as const;
 const STAGES = [
@@ -102,6 +103,12 @@ export interface ReviewExecutionDiagnostics {
    * written before the field existed.
    */
   hardening?: Hardening;
+  /**
+   * The critic evidence rule that rejected, if any, and how many initial task
+   * calls the SDK answered without scheduling a critic. Absent in files written
+   * before the field existed.
+   */
+  criticEvidence?: ReviewCriticEvidenceSummary;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -160,6 +167,7 @@ export class ReviewDiagnosticsObserver {
     elapsedMs: 0,
     abortRequested: false,
     terminalAssistantAccepted: false,
+    criticEvidence: { rejection: null, unscheduledInitialCalls: 0 },
     observedEvents: 0,
     counterLimit: MAX_NUMBER,
     eventNames: EVENTS,
@@ -190,6 +198,15 @@ export class ReviewDiagnosticsObserver {
   /** Records the child's own `/proc` posture; the caller observes, the host decides. */
   setHardening(applied: boolean): void {
     this.data.hardening = applied ? "applied" : "failed";
+    this.dirty = true;
+  }
+
+  /** Copies only the gate's fixed rule code and counter. */
+  setCriticEvidence(summary: ReviewCriticEvidenceSummary): void {
+    const current = this.data.criticEvidence;
+    if (current?.rejection === summary.rejection && current.unscheduledInitialCalls === summary.unscheduledInitialCalls)
+      return;
+    this.data.criticEvidence = { ...summary };
     this.dirty = true;
   }
 
@@ -481,8 +498,13 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "aggregates",
     "childLifecycle",
   ] as const;
-  const root = objectWithOptional(value, requiredRootKeys, ["hardening"]);
+  const root = objectWithOptional(value, requiredRootKeys, ["hardening", "criticEvidence"]);
   if (Object.hasOwn(root, "hardening")) enumeration(root.hardening, REVIEW_HARDENING_RESULTS);
+  if (Object.hasOwn(root, "criticEvidence")) {
+    const evidence = object(root.criticEvidence, ["rejection", "unscheduledInitialCalls"]);
+    if (evidence.rejection !== null) enumeration(evidence.rejection, REVIEW_CRITIC_REJECTIONS);
+    number(evidence.unscheduledInitialCalls);
+  }
   if (root.schema !== "parang.review-execution-diagnostics.v2") invalid();
   if (
     root.sessionId !== null &&

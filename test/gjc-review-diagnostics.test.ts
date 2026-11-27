@@ -722,13 +722,14 @@ test.each([
 });
 
 test.each([
-  "none",
-  "missing",
-  "failed",
-  "no_yield",
-  "late",
-] as const)("schema-valid APPROVED synthesis with %s critic evidence never reaches handoff or stdout", async (critics) => {
+  ["none", "incomplete"],
+  ["missing", "incomplete"],
+  ["failed", "child_failed"],
+  ["no_yield", "child_yield"],
+  ["late", "incomplete"],
+] as const)("schema-valid APPROVED synthesis with %s critic evidence never reaches handoff or stdout", async (critics, rule) => {
   const result = await runAdapter(false, false, "ok", critics);
+  expect(result.snapshot?.criticEvidence).toEqual({ rejection: rule, unscheduledInitialCalls: 0 });
   expect(result.exitCode).not.toBe(0);
   expect(result.stdout).toBe("");
   expect(result.stderr).toContain("Review required critic evidence is incomplete or invalid");
@@ -761,4 +762,27 @@ test("records the review process /proc hardening result and still parses earlier
   expect(() => parseReviewExecutionDiagnostics({ ...snapshot, hardening: "maybe" })).toThrow(
     "Invalid review execution diagnostics",
   );
+});
+
+test("records the critic evidence rule and still parses earlier artifacts", () => {
+  const { observer } = fixture();
+  expect(observer.snapshot().criticEvidence).toEqual({ rejection: null, unscheduledInitialCalls: 0 });
+  observer.setCriticEvidence({ rejection: "task_repeat", unscheduledInitialCalls: 2 });
+  const snapshot = observer.snapshot();
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).criticEvidence).toEqual({
+    rejection: "task_repeat",
+    unscheduledInitialCalls: 2,
+  });
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  delete legacy.criticEvidence;
+  expect(parseReviewExecutionDiagnostics(legacy).criticEvidence).toBeUndefined();
+  for (const criticEvidence of [
+    { rejection: "secret text", unscheduledInitialCalls: 0 },
+    { rejection: null, unscheduledInitialCalls: -1 },
+    { rejection: null },
+    { rejection: null, unscheduledInitialCalls: 0, extra: 1 },
+  ])
+    expect(() => parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence })).toThrow(
+      "Invalid review execution diagnostics",
+    );
 });

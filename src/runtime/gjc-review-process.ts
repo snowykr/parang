@@ -190,6 +190,15 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       abortSession();
     }
   };
+  // The gate's rule code reaches the diagnostics before the abort checkpoint.
+  const gate = (action: () => void) =>
+    observe(() => {
+      try {
+        action();
+      } finally {
+        diagnostics?.setCriticEvidence(criticEvidence.summary());
+      }
+    }, REVIEW_CRITIC_EVIDENCE_ERROR);
   const unsubscribers: Array<() => void> = [];
   let checkpointTimer: ReturnType<typeof setInterval> | undefined;
   const abort = () => {
@@ -201,18 +210,18 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
   try {
     unsubscribers.push(
       session.subscribe((event) => {
-        observe(() => criticEvidence.observeSession(event), REVIEW_CRITIC_EVIDENCE_ERROR);
+        gate(() => criticEvidence.observeSession(event));
         observe(() => diagnostics?.observeSession(event));
       }),
     );
     const channels = await import("@gajae-code/coding-agent/task/types");
     unsubscribers.push(
       eventBus.on(channels.TASK_SUBAGENT_LIFECYCLE_CHANNEL, (event) => {
-        observe(() => criticEvidence.observeLifecycle(event), REVIEW_CRITIC_EVIDENCE_ERROR);
+        gate(() => criticEvidence.observeLifecycle(event));
         observe(() => diagnostics?.observeLifecycle(event));
       }),
       eventBus.on(channels.TASK_SUBAGENT_PROGRESS_CHANNEL, (event) => {
-        observe(() => criticEvidence.observeProgress(event), REVIEW_CRITIC_EVIDENCE_ERROR);
+        gate(() => criticEvidence.observeProgress(event));
         observe(() => diagnostics?.observeProgress(event));
       }),
     );
@@ -260,6 +269,8 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
     diagnostics?.finish("completed", true);
     process.stdout.write(text);
   } catch (error) {
+    // Includes a final assertAccepted rejection, which does not pass through observe.
+    diagnostics?.setCriticEvidence(criticEvidence.summary());
     abortSession();
     try {
       diagnostics?.finish(aborted ? "aborted" : "error");

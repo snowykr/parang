@@ -229,6 +229,71 @@ test("factual resumes preserve initial success but require a fresh settled concl
   expect(() => f.gate.assertAccepted()).not.toThrow();
 });
 
+// Shapes the SDK task tool returns: a refused batch carries no background job, a scheduled one does.
+const refusedResult = { content: [{ type: "text", text: secret }], details: { projectAgentsDir: null, results: [] } };
+const scheduledResult = {
+  content: [{ type: "text", text: secret }],
+  details: { projectAgentsDir: null, results: [], async: { state: "running", jobId: "0-A1", type: "task" } },
+};
+const taskEnd = (f: ReturnType<typeof fixture>, result: unknown) =>
+  f.event({ type: "tool_execution_end", toolName: "task", toolCallId: "initial", result, isError: false });
+
+test("a task call the SDK refuses before scheduling does not consume the initial cohort", () => {
+  const f = fixture();
+  f.dispatch();
+  taskEnd(f, refusedResult);
+  f.complete();
+  f.candidate();
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+  expect(f.gate.summary()).toEqual({ rejection: null, unscheduledInitialCalls: 1 });
+});
+
+test("a scheduled initial call admits the cohort, so another initial call is rejected", () => {
+  const f = fixture();
+  f.dispatch();
+  taskEnd(f, scheduledResult);
+  expect(() => f.dispatch()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.summary()).toEqual({ rejection: "task_repeat", unscheduledInitialCalls: 0 });
+});
+
+test("children reported before the call result admit it, even if its result looks refused", () => {
+  const f = fixture();
+  f.dispatch();
+  f.lifecycle("A1", "started");
+  taskEnd(f, refusedResult);
+  expect(() => f.dispatch()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.summary().unscheduledInitialCalls).toBe(0);
+});
+
+test("two cohorts cannot both bind an axis when a scheduled call was taken for refused", () => {
+  const f = fixture();
+  f.dispatch();
+  taskEnd(f, refusedResult);
+  f.dispatch();
+  f.lifecycle("A1", "started", "0-A1");
+  expect(() => f.lifecycle("A1", "started", "5-A1")).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.summary().rejection).toBe("child_id");
+});
+
+test("a rejection keeps its first rule and a refused-only run ends incomplete", () => {
+  const shape = fixture();
+  expect(() => shape.dispatch(axes.slice(1).map((axis) => ({ id: axis, inheritContext: "none" })))).toThrow();
+  expect(() => shape.gate.assertAccepted()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(shape.gate.summary().rejection).toBe("task_shape");
+  const refused = fixture();
+  refused.dispatch();
+  taskEnd(refused, refusedResult);
+  refused.candidate();
+  expect(() => refused.gate.assertAccepted()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(refused.gate.summary()).toEqual({ rejection: "incomplete", unscheduledInitialCalls: 1 });
+  const action = fixture();
+  action.dispatch();
+  expect(() => action.event({ type: "tool_execution_start", toolName: "subagent", args: { action: "steer" } })).toThrow(
+    REVIEW_CRITIC_EVIDENCE_ERROR,
+  );
+  expect(action.gate.summary().rejection).toBe("subagent_action");
+});
+
 test.each(["error", "aborted", "tool"])("nonterminal %s messages cannot authorize handoff", (kind) => {
   const f = fixture();
   f.complete();

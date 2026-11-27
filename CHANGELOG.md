@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- A review no longer fails its critic evidence check when the SDK refuses the first `task` call without starting any critic and the coordinator retries it corrected, and the retained diagnostics now name the rule that rejected a review.
+
 ## [0.2.0] - 2026-11-27
 
 Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
