@@ -4807,11 +4807,6 @@ test("supervised immutable range transport accepts late citations in large blobs
       if (result.exitCode !== 0 || result.stdoutBytes === undefined) throw new Error("Immutable range unavailable");
       return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdoutBytes);
     };
-    const readFile = async (sha: string, path: string) => {
-      const result = await read([sha, path]);
-      if (result.exitCode !== 0 || result.stdoutBytes === undefined) throw new Error("Immutable file unavailable");
-      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdoutBytes);
-    };
     const analysis = parseNativeReviewAnalysis(
       analysisOutput({
         headSha: revision,
@@ -4831,7 +4826,7 @@ test("supervised immutable range transport accepts late citations in large blobs
       revision,
       revision,
     );
-    await validateNativeReviewEvidence(analysis, readRange, readFile);
+    await validateNativeReviewEvidence(analysis, readRange);
     await expect(
       validateNativeReviewEvidence(
         {
@@ -4842,7 +4837,6 @@ test("supervised immutable range transport accepts late citations in large blobs
           })),
         },
         readRange,
-        readFile,
       ),
     ).rejects.toThrow("immutable source");
     expect(await readRange(revision, "large.ts", 3, 3)).toBe(unicode);
@@ -4861,25 +4855,9 @@ test("supervised immutable range transport accepts late citations in large blobs
       revision,
       revision,
     );
-    await validateNativeReviewEvidence(tabAnalysis, readRange, readFile);
+    await validateNativeReviewEvidence(tabAnalysis, readRange);
     expect(await readRange(revision, tabPath, 1, 1)).toBe("expected tab path");
     expect((await readRange(revision, "budget.ts", 1, 1)).length).toBe(1_048_576);
-    // Without a range the helper prints the whole file, terminal newline included, within the same budget.
-    expect(await readFile(revision, "newline.ts")).toBe("one\n\n");
-    expect(await readFile(revision, "empty.ts")).toBe("");
-    expect(await readFile(revision, tabPath)).toBe("expected tab path\n");
-    const moved = await validateNativeReviewEvidence(
-      {
-        ...analysis,
-        findings: analysis.findings.map((finding) => ({
-          ...finding,
-          evidence: { ...finding.evidence, path: "bom.ts", startLine: 1, endLine: 1, quote: "expected code" },
-        })),
-      },
-      readRange,
-      readFile,
-    );
-    expect(moved.findings[0]!.evidence).toMatchObject({ startLine: 2, endLine: 2 });
     for (const args of [
       [revision, "large.ts", "1", "1"], // Selected line itself exceeds the budget.
       [revision, "budget.ts", "1", "2"], // Newline and following line also count.
@@ -4896,11 +4874,6 @@ test("supervised immutable range transport accepts late citations in large blobs
       [revision, "large.ts", "2", "1"],
       [revision, "large.ts", "1", "102"],
       [revision, "large.ts", "1", "9007199254740992"],
-      [revision, "large.ts"], // The whole file exceeds the budget.
-      [revision, "budget.ts"],
-      [revision, "missing.ts"],
-      [revision],
-      [revision, "large.ts", "1"],
     ]) {
       const result = await read(args);
       expect(result.exitCode).not.toBe(0);
@@ -4973,15 +4946,7 @@ test("the host evidence reader never runs a checkout bunfig preload or loads its
   }
 }, 30_000);
 
-for (const scenario of [
-  "verified",
-  "bom",
-  "relocated",
-  "missing_bytes",
-  "quote_mismatch",
-  "read_failure",
-  "overflow",
-] as const) {
+for (const scenario of ["verified", "bom", "missing_bytes", "quote_mismatch", "read_failure", "overflow"] as const) {
   test(`host immutable evidence validation: ${scenario}`, async () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -4989,7 +4954,6 @@ for (const scenario of [
       const job = admitNativeJob(repositories);
       let posts = 0;
       let reads = 0;
-      let body = "";
       const runtime = await createProductionReviewWorkerRuntime({
         config: { providers: { github: {} } },
         repositories,
@@ -5000,15 +4964,14 @@ for (const scenario of [
         },
         runner: async (request) => {
           reads += 1;
-          // The cited range first; only when it does not hold the quote, the whole file.
-          const whole = reads === 2;
           expect(request.command).toBe(process.execPath);
           expect(request.args).toEqual([
             ...BUN_UNTRUSTED_CWD_ARGS,
             fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url)),
             headSha,
             "src/index.ts",
-            ...(whole ? [] : ["1", "1"]),
+            "1",
+            "1",
           ]);
           expect(request.maxStdoutBytes).toBe(1_048_576);
           expect(request.timeoutMs).toBe(30_000);
@@ -5016,13 +4979,6 @@ for (const scenario of [
           expect(request.truncateOutput).toBeFalse();
           expect(request.signal).toBeDefined();
           if (scenario === "overflow") throw new Error("stdout_overflow");
-          if (scenario === "relocated")
-            return {
-              exitCode: 0,
-              stdout: "",
-              stdoutBytes: new TextEncoder().encode(whole ? "first line\nexpected code\n" : "different code"),
-              stderr: "",
-            };
           return {
             exitCode: scenario === "read_failure" ? 1 : 0,
             stdout: scenario === "verified" || scenario === "bom" ? "expected code" : "different code",
@@ -5049,10 +5005,8 @@ for (const scenario of [
               checks: [],
               description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
             }),
-            run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+            run: async () => {
               posts += 1;
-              // The review payload reaches `gh api --input -` on stdin, not in argv.
-              if (args.includes("POST")) body = JSON.parse(String(stdin)).body;
               return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
             },
           } as unknown as GhGateway),
@@ -5081,19 +5035,14 @@ for (const scenario of [
           }),
         },
       });
-      const publishes = scenario === "verified" || scenario === "bom" || scenario === "relocated";
-      if (publishes)
+      if (scenario === "verified" || scenario === "bom")
         expect((await runtime.executeReview(job)).completion).toMatchObject({
           kind: "completed_publication",
           code: "publication_confirmed",
         });
       else await expect(runtime.executeReview(job)).rejects.toThrow();
-      expect(reads).toBe(scenario === "verified" || scenario === "bom" ? 1 : 2);
-      expect(posts).toBe(publishes ? 1 : 0);
-      if (scenario === "relocated") {
-        expect(body).toContain("`head:src/index.ts:2-2`");
-        expect(body).not.toContain("src/index.ts:1-1");
-      }
+      expect(reads).toBe(1);
+      expect(posts).toBe(scenario === "verified" || scenario === "bom" ? 1 : 0);
     } finally {
       database.close();
     }

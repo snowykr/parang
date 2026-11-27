@@ -11,7 +11,30 @@ import {
   ReviewDiagnosticsObserver,
   type ReviewExecutionDiagnostics,
 } from "../src/runtime/gjc-review-diagnostics.js";
+import {
+  REVIEW_CRITIC_FAILURE_CAUSES,
+  REVIEW_PROVIDER_FAILURE_CLASSES,
+  type ReviewCriticFailureCause,
+  type ReviewCriticFailures,
+} from "../src/runtime/gjc-review-evidence.js";
 import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
+
+/** The fixed failure counters, all zero except the entries given. */
+function failures(
+  byCause: Partial<Record<ReviewCriticFailureCause, number>> = {},
+  replacements = 0,
+  byFailureClass: Record<string, number> = {},
+): ReviewCriticFailures {
+  return {
+    total: Object.values(byCause).reduce((sum, n) => sum + n, 0),
+    replacements,
+    byCause: { ...Object.fromEntries(REVIEW_CRITIC_FAILURE_CAUSES.map((cause) => [cause, 0])), ...byCause },
+    byFailureClass: {
+      ...Object.fromEntries(REVIEW_PROVIDER_FAILURE_CLASSES.map((name) => [name, 0])),
+      ...byFailureClass,
+    },
+  } as ReviewCriticFailures;
+}
 
 const secret = "credential-secret-prose-DO-NOT-RETAIN";
 const sessionId = "df5311b2-3a0e-4e3b-bc34-a1d2e3f45678";
@@ -722,14 +745,20 @@ test.each([
 });
 
 test.each([
-  ["none", "incomplete"],
-  ["missing", "incomplete"],
-  ["failed", "child_failed"],
-  ["no_yield", "child_yield"],
-  ["late", "incomplete"],
-] as const)("schema-valid APPROVED synthesis with %s critic evidence never reaches handoff or stdout", async (critics, rule) => {
+  ["none", "incomplete", {}],
+  ["missing", "incomplete", {}],
+  // A failed critic leaves its axis pending; the fixture's carries a successful yield.
+  ["failed", "incomplete", { yield_rejected: 1 }],
+  ["no_yield", "child_yield", {}],
+  ["late", "incomplete", {}],
+] as const)("schema-valid APPROVED synthesis with %s critic evidence never reaches handoff or stdout", async (critics, rule, byCause) => {
   const result = await runAdapter(false, false, "ok", critics);
-  expect(result.snapshot?.criticEvidence).toEqual({ rejection: rule, unscheduledInitialCalls: 0, lastRefusal: null });
+  expect(result.snapshot?.criticEvidence).toEqual({
+    rejection: rule,
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures: failures(byCause),
+  });
   expect(result.exitCode).not.toBe(0);
   expect(result.stdout).toBe("");
   expect(result.stderr).toContain("Review required critic evidence is incomplete or invalid");
@@ -764,29 +793,52 @@ test("records the review process /proc hardening result and still parses earlier
   );
 });
 
-test("records the critic evidence rule and still parses earlier artifacts", () => {
+test("records the critic evidence rule and failure counts and still parses earlier artifacts", () => {
   const { observer } = fixture();
   expect(observer.snapshot().criticEvidence).toEqual({
     rejection: null,
     unscheduledInitialCalls: 0,
     lastRefusal: null,
+    criticFailures: failures(),
   });
-  observer.setCriticEvidence({ rejection: "task_repeat", unscheduledInitialCalls: 2, lastRefusal: "spawn_gate" });
-  const snapshot = observer.snapshot();
-  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).criticEvidence).toEqual({
-    rejection: "task_repeat",
+  const counted = {
+    rejection: "replacement_limit",
     unscheduledInitialCalls: 2,
     lastRefusal: "spawn_gate",
-  });
+    criticFailures: failures({ retry_exhausted: 2, yield_aborted: 1 }, 3, { rate_limit: 1 }),
+  } as const;
+  observer.setCriticEvidence(counted);
+  const snapshot = observer.snapshot();
+  expect(parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(snapshot))).criticEvidence).toEqual(counted);
   const legacy = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
   delete legacy.criticEvidence;
   expect(parseReviewExecutionDiagnostics(legacy).criticEvidence).toBeUndefined();
+  // A file written before `criticFailures` existed stays readable.
+  const older = { rejection: "child_failed", unscheduledInitialCalls: 0, lastRefusal: null };
+  expect(parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence: older }).criticEvidence as unknown).toEqual(
+    older,
+  );
+  const base = failures({ no_yield: 1 });
+  const withFailures = (criticFailures: unknown) => ({
+    rejection: null,
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures,
+  });
   for (const criticEvidence of [
     { rejection: "secret text", unscheduledInitialCalls: 0, lastRefusal: null },
     { rejection: null, unscheduledInitialCalls: -1, lastRefusal: null },
     { rejection: null, unscheduledInitialCalls: 0, lastRefusal: "secret text" },
     { rejection: null, unscheduledInitialCalls: 0 },
     { rejection: null, unscheduledInitialCalls: 0, lastRefusal: null, extra: 1 },
+    withFailures(undefined),
+    withFailures(null),
+    withFailures({ ...base, total: 2 }),
+    withFailures({ ...base, replacements: -1 }),
+    withFailures({ ...base, extra: 1 }),
+    withFailures({ ...base, byCause: { ...base.byCause, "secret text": 0 } }),
+    withFailures({ ...base, byCause: { ...base.byCause, no_yield: "1" } }),
+    withFailures({ ...base, byFailureClass: { ...base.byFailureClass, rate_limit: 1 } }),
   ])
     expect(() => parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence })).toThrow(
       "Invalid review execution diagnostics",

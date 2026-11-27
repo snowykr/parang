@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseReviewExecutionDiagnostics } from "../src/runtime/gjc-review-diagnostics.js";
-import type { ReviewCriticRejection, ReviewTaskRefusal } from "../src/runtime/gjc-review-evidence.js";
+import {
+  REVIEW_CRITIC_FAILURE_CAUSES,
+  REVIEW_PROVIDER_FAILURE_CLASSES,
+  type ReviewCriticFailureCause,
+  type ReviewCriticFailures,
+  type ReviewCriticRejection,
+  type ReviewTaskRefusal,
+} from "../src/runtime/gjc-review-evidence.js";
 import { GJC_REVIEW_CRITIC } from "../src/runtime/gjc-review-session.js";
 import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 
@@ -51,16 +58,35 @@ const unplannedTask: Turn = { tools: [{ name: "task", arguments: { agent: "criti
 const awaitCritics: Turn = { tools: [{ name: "subagent", arguments: { action: "await" } }] };
 const final: Turn = { text: FINAL };
 
+type Axis = (typeof AXES)[number];
+/** A critic turn, or a raw provider response for that request. */
+type CriticReply = Turn | Response | Promise<Response>;
+/** Answers one critic request; `call` counts that critic's requests from 0. */
+type Critic = (axis: Axis, toolResults: string[], call: number) => CriticReply;
+const submit = (data: unknown): Turn => ({ tools: [{ name: "yield", arguments: { result: { data } } }] });
+const submitted: Turn = { text: "Submitted." };
+/** Every critic submits through `yield` on its first request. */
+const yieldingCritic: Critic = (_axis, toolResults) =>
+  toolResults.length === 0 ? submit({ findings: [], coverage: "Scripted." }) : submitted;
+/** A1 follows `a1`; the other critics submit normally. */
+const a1Critic =
+  (a1: (toolResults: string[], call: number) => CriticReply): Critic =>
+  (axis, toolResults, call) =>
+    axis === "A1" ? a1(toolResults, call) : yieldingCritic(axis, toolResults, call);
+
 /**
  * Serves the coordinator's turns in order, one per tool result it has received,
- * and has every critic submit through `yield`. Streams chat-completions chunks.
+ * and answers each critic, identified by its axis, through `critic`. Streams
+ * chat-completions chunks.
  */
-function startScriptedModel(coordinator: Turn[]) {
-  const requests: Array<{ critic: boolean; toolResults: string[] }> = [];
+function startScriptedModel(coordinator: Turn[], critic: Critic = yieldingCritic) {
+  const requests: Array<{ critic: boolean; axis?: Axis; toolResults: string[] }> = [];
+  const criticCalls = new Map<Axis, number>();
   let calls = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    idleTimeout: 0,
     async fetch(request) {
       if (!new URL(request.url).pathname.endsWith("/chat/completions")) return new Response("{}", { status: 404 });
       const { messages } = (await request.json()) as { messages: ChatMessage[] };
@@ -68,14 +94,22 @@ function startScriptedModel(coordinator: Turn[]) {
         .filter((message) => message.role === "system" || message.role === "developer")
         .map((message) => text(message.content))
         .join("\n");
-      const critic = system.includes("You are Critic");
+      const isCritic = system.includes("You are Critic");
+      const user = messages
+        .filter((message) => message.role === "user")
+        .map((message) => text(message.content))
+        .join("\n");
+      const axis = isCritic ? AXES.find((id) => user.includes(`Review axis ${id}.`)) : undefined;
       const toolResults = messages.filter((message) => message.role === "tool").map((message) => text(message.content));
-      requests.push({ critic, toolResults });
-      const turn = critic
-        ? toolResults.length === 0
-          ? { tools: [{ name: "yield", arguments: { result: { data: { findings: [], coverage: "Scripted." } } } }] }
-          : { text: "Submitted." }
-        : (coordinator[toolResults.length] ?? final);
+      requests.push({ critic: isCritic, ...(axis && { axis }), toolResults });
+      if (isCritic && !axis) throw new Error("Critic request without its axis");
+      let turn: CriticReply;
+      if (axis) {
+        const call = criticCalls.get(axis) ?? 0;
+        criticCalls.set(axis, call + 1);
+        turn = critic(axis, toolResults, call);
+      } else turn = coordinator[toolResults.length] ?? final;
+      if (turn instanceof Response || turn instanceof Promise) return turn;
       const delta =
         "text" in turn
           ? { role: "assistant", content: turn.text }
@@ -115,9 +149,9 @@ async function git(cwd: string, ...args: string[]): Promise<void> {
   if ((await child.exited) !== 0) throw new Error(await new Response(child.stderr).text());
 }
 
-async function runRealReview(coordinator: Turn[]) {
+async function runRealReview(coordinator: Turn[], critic?: Critic) {
   const root = await mkdtemp(join(tmpdir(), "parang-real-sdk-"));
-  const { server, requests } = startScriptedModel(coordinator);
+  const { server, requests } = startScriptedModel(coordinator, critic);
   const terminalResults: string[] = [];
   const handoff = await startReviewTerminalHandoff(
     (value) => {
@@ -195,19 +229,35 @@ async function runRealReview(coordinator: Turn[]) {
 
 type RealReview = Awaited<ReturnType<typeof runRealReview>>;
 
+/** The fixed failure counters, all zero except the causes given. */
+function failures(byCause: Partial<Record<ReviewCriticFailureCause, number>> = {}, replacements = 0) {
+  return {
+    total: Object.values(byCause).reduce((sum, n) => sum + n, 0),
+    replacements,
+    byCause: { ...Object.fromEntries(REVIEW_CRITIC_FAILURE_CAUSES.map((cause) => [cause, 0])), ...byCause },
+    byFailureClass: Object.fromEntries(REVIEW_PROVIDER_FAILURE_CLASSES.map((name) => [name, 0])),
+  } as ReviewCriticFailures;
+}
+
 function expectAdmitted(
   result: RealReview,
   unscheduledInitialCalls: number,
   lastRefusal: ReviewTaskRefusal | null = null,
+  criticFailures = failures(),
 ): void {
   expect(result.stderr).toBe("");
   expect(result.exitCode).toBe(0);
-  expect(result.requests.filter((request) => request.critic)).toHaveLength(5);
+  expect(result.requests.filter((request) => request.critic)).toHaveLength(5 + criticFailures.replacements);
   expect(result.stdout).toBe(FINAL);
   expect(result.terminalResults).toEqual([FINAL]);
   expect(result.snapshot.outcome).toBe("completed");
   expect(result.snapshot.aggregates[1]?.lifecycle.completed).toBe(5);
-  expect(result.snapshot.criticEvidence).toEqual({ rejection: null, unscheduledInitialCalls, lastRefusal });
+  expect(result.snapshot.criticEvidence).toEqual({
+    rejection: null,
+    unscheduledInitialCalls,
+    lastRefusal,
+    criticFailures,
+  });
 }
 
 function expectRejected(
@@ -215,18 +265,27 @@ function expectRejected(
   rejection: ReviewCriticRejection,
   unscheduledInitialCalls: number,
   lastRefusal: ReviewTaskRefusal | null = null,
+  criticFailures = failures(),
 ): void {
   expect(result.exitCode).not.toBe(0);
   expect(result.stderr).toContain("Review required critic evidence is incomplete or invalid");
   expect(result.stdout).toBe("");
   expect(result.terminalResults).toEqual([]);
   expect(result.snapshot.outcome).toBe("error");
-  expect(result.snapshot.criticEvidence).toEqual({ rejection, unscheduledInitialCalls, lastRefusal });
+  expect(result.snapshot.criticEvidence).toEqual({ rejection, unscheduledInitialCalls, lastRefusal, criticFailures });
 }
 
 // An admitted run takes about 30 s to exit after writing its result, so the runs go side by side.
 test.concurrent("a correct five-critic run through the real SDK task executor is admitted", async () => {
-  expectAdmitted(await runRealReview([initialTask, awaitCritics, final]), 0);
+  const result = await runRealReview([initialTask, awaitCritics, final]);
+  expectAdmitted(result, 0);
+  // yield is not a named diagnostic tool: five yield calls count as five under other.
+  expect(result.snapshot.aggregates[1]?.tools.find((tool) => tool.name === "other")).toEqual({
+    name: "other",
+    started: 5,
+    ended: 5,
+    errors: 0,
+  });
 }, 120_000);
 
 test.concurrent("a task call the SDK refuses without scheduling a critic does not consume the initial cohort", async () => {
@@ -237,12 +296,113 @@ test.concurrent("a task call the SDK refuses without scheduling a critic does no
   expectAdmitted(result, 1, "spawn_gate");
 }, 120_000);
 
-test.concurrent("a second initial cohort after a scheduled one is rejected with its rule", async () => {
-  expectRejected(await runRealReview([initialTask, initialTask, awaitCritics, final]), "task_repeat", 0);
-}, 120_000);
-
 test.concurrent("a refused call that is never corrected leaves the cohort incomplete", async () => {
   const result = await runRealReview([unplannedTask, final]);
   expect(result.requests.filter((request) => request.critic)).toHaveLength(0);
   expectRejected(result, "incomplete", 1, "spawn_gate");
+}, 120_000);
+
+// How a critic can fail, through the real SDK executor. Only A1 misbehaves, and
+// the coordinator finishes without relaunching it, so the review is incomplete.
+const cohort = [initialTask, awaitCritics, final];
+const criticStats = (result: RealReview) => result.snapshot.aggregates[1]!;
+const yieldError: Turn = { tools: [{ name: "yield", arguments: { result: { error: "Cannot review." } } }] };
+
+test.concurrent("a critic that yields an error is counted and, without a relaunch, leaves the review incomplete", async () => {
+  const result = await runRealReview(
+    cohort,
+    a1Critic((toolResults) => (toolResults.length === 0 ? yieldError : submitted)),
+  );
+  expectRejected(result, "incomplete", 0, null, failures({ yield_aborted: 1 }));
+  expect(criticStats(result).lifecycle.aborted).toBe(1);
+}, 120_000);
+
+test.concurrent("a yield the SDK placeholder check flags is counted as yield_rejected", async () => {
+  // Only the markdown/plan field names and four phrases are checked; "TODO" or "..." are not.
+  const result = await runRealReview(
+    cohort,
+    a1Critic((toolResults) => (toolResults.length === 0 ? submit({ markdown: "See message body." }) : submitted)),
+  );
+  expectRejected(result, "incomplete", 0, null, failures({ yield_rejected: 1 }));
+  expect(criticStats(result).lifecycle.failed).toBe(1);
+}, 120_000);
+
+test.concurrent("a null yield is refused by the yield tool, so a critic that then stops with prose has no submission", async () => {
+  const result = await runRealReview(
+    cohort,
+    a1Critic((_results, call) => (call === 0 ? submit(null) : submitted)),
+  );
+  expectRejected(result, "child_yield", 0);
+  expect(criticStats(result).tools.find((tool) => tool.name === "other")?.errors).toBe(1);
+}, 180_000);
+
+test.concurrent("a critic that ends with empty text and never yields is counted as no_yield", async () => {
+  const result = await runRealReview(
+    cohort,
+    a1Critic(() => ({ text: "" })),
+  );
+  expectRejected(result, "incomplete", 0, null, failures({ no_yield: 1 }));
+  expect(criticStats(result).assistantStops.stop).toBeGreaterThan(0);
+}, 180_000);
+
+test.concurrent("a provider that keeps failing is counted as no_yield with a counted error stop", async () => {
+  const result = await runRealReview(
+    cohort,
+    a1Critic(
+      () =>
+        new Response(JSON.stringify({ error: { message: "scripted provider failure", type: "server_error" } }), {
+          status: 500,
+          headers: { "content-type": "application/json", "retry-after-ms": "0" },
+        }),
+    ),
+  );
+  expectRejected(result, "incomplete", 0, null, failures({ no_yield: 1 }));
+  expect(criticStats(result).assistantStops.error).toBeGreaterThan(0);
+}, 300_000);
+
+// Relaunching a failed axis. The SDK requires no spawnPlan for a batch this small.
+const relaunch = (...ids: string[]): Turn => ({
+  tools: [
+    {
+      name: "task",
+      arguments: {
+        agent: "critic",
+        tasks: ids.map((id) => ({ id, description: id, assignment: `Review axis ${id}.`, inheritContext: "none" })),
+      },
+    },
+  ],
+});
+
+test.concurrent("a failed axis relaunched with a fresh critic completes the review", async () => {
+  const result = await runRealReview(
+    [initialTask, awaitCritics, relaunch("A1"), awaitCritics, final],
+    // The initial A1 critic gives up; its replacement submits.
+    a1Critic((toolResults, call) =>
+      call === 0 ? yieldError : toolResults.length === 0 ? submit({ findings: [] }) : submitted,
+    ),
+  );
+  expectAdmitted(result, 0, null, failures({ yield_aborted: 1 }, 1));
+}, 180_000);
+
+test.concurrent("a relaunch that names an axis whose critic did not fail is rejected", async () => {
+  const result = await runRealReview(
+    [initialTask, awaitCritics, relaunch("A1", "A2"), awaitCritics, final],
+    a1Critic((toolResults) => (toolResults.length === 0 ? yieldError : submitted)),
+  );
+  expectRejected(result, "replacement_axis", 0, null, failures({ yield_aborted: 1 }));
+}, 180_000);
+
+test.concurrent("a third relaunch of the same axis exceeds the bound and is rejected", async () => {
+  const result = await runRealReview(
+    [initialTask, awaitCritics, relaunch("A1"), awaitCritics, relaunch("A1"), awaitCritics, relaunch("A1"), final],
+    a1Critic((toolResults) => (toolResults.length === 0 ? yieldError : submitted)),
+  );
+  expectRejected(result, "replacement_limit", 0, null, failures({ yield_aborted: 3 }, 2));
+}, 240_000);
+
+// Not concurrent: the rejected second cohort is still scheduled, so ten critics
+// are torn down at once, and under the load of the concurrent runs above the
+// SDK's bounded session disposal deadline can expire before the gate's error is written.
+test("a second full cohort after a scheduled one is rejected as a replacement no axis needs", async () => {
+  expectRejected(await runRealReview([initialTask, initialTask, awaitCritics, final]), "replacement_axis", 0);
 }, 120_000);

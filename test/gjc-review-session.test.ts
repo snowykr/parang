@@ -646,8 +646,11 @@ test("requires complete critic analysis and structured final JSON without extern
   expect(prompt).toContain("Use ONE initial task call with task IDs exactly A1, A2, A3, A4 and A5");
   expect(prompt).toContain("explicit inheritContext none on every task");
   expect(prompt).toContain("successful yield.result.data; prose-only completion is insufficient");
-  expect(prompt).toContain("An initial failed, aborted or paused task invalidates this cohort");
-  expect(prompt).toContain("do not synthesize or replace/resume that task within this run");
+  expect(prompt).toContain("A failed, aborted or paused critic task does not end the review");
+  expect(prompt).toContain("relaunch that axis with a fresh critic task");
+  expect(prompt).toContain("Put only the axes whose critic failed in one task call");
+  expect(prompt).toContain("Each axis may be relaunched at most twice");
+  expect(prompt).toContain("Never synthesize, replace or resume a missing axis yourself");
   expect(prompt).toContain("no unfinished child work at final-message emission and handoff");
   expect(prompt).toContain("do not prove semantic independence, actual review quality");
   expect(prompt).toContain("may not replace missing critic analysis");
@@ -700,7 +703,7 @@ test("bounds evidence followups without replacing independent adjudication or ap
     expect(instructions).toContain("incomplete mandatory evidence");
     expect(instructions).toContain("as approval or only an informational limitation");
   }
-  expect(GJC_REVIEW_PROMPT).toContain("successful initial analysis for all five axes");
+  expect(GJC_REVIEW_PROMPT).toContain("successful analysis for all five axes, by the initial or a relaunched critic");
   expect(GJC_REVIEW_PROMPT).toContain("any necessary followups or counterchecks");
   expect(GJC_REVIEW_PROMPT).toContain("no publishable structured result is available and the host must fail closed");
   expect(GJC_REVIEW_PROMPT).toContain("Unavailable optional evidence may be an honest limitation");

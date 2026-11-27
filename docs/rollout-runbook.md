@@ -385,13 +385,16 @@ model-quality improvement or guaranteed prevention of missed defects.
 
 Separately, trusted in-memory SDK observations gate terminal acceptance: one initial
 root task batch must request critic IDs A1–A5 with explicit `inheritContext: none`;
-five distinct actual critic identities must successfully yield non-null data and
-complete. Queued starts and provider retries within one task are allowed. Before
-initial success, another task batch or critic steering/resume is rejected because
-it can rewrite shared compact context for unfinished initial critics. An initial
-failure invalidates this run; a fresh host attempt must start the original cohort,
-not recycle conclusion-informed initial results. Afterward factual resumes and new
-critic counterchecks remain available. The final message must be emitted after this
+each axis must end with one actual critic identity that successfully yields non-null
+data and completes. Queued starts and provider retries within one task are allowed.
+A critic that fails, aborts or pauses leaves its axis pending: the coordinator
+relaunches only those axes in a task batch with the axis ID and `inheritContext:
+none`, at most twice per axis, and a new identity binds only to an axis whose
+relaunch was requested. Before every axis has succeeded, any other task batch or
+critic steering/resume is rejected because it can rewrite shared compact context for
+unfinished critics. The retained diagnostics count these failures by a fixed cause
+code (`criticEvidence.criticFailures`). Afterward factual resumes and new critic
+counterchecks remain available. The final message must be emitted after this
 barrier and with no pending/running/queued/paused child work, checked again at handoff.
 Late completion cannot qualify an earlier conclusion. These checks do not depend on
 the diagnostic files, which never authorize acceptance. Public metadata cannot prove

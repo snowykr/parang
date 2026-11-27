@@ -9,9 +9,13 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
-### Fixed
+### Changed
 
-- A finding whose quote its cited lines miss by a miscounted line no longer fails the whole review with `quote_mismatch`: when the cited range does not hold the quote but the file at that revision does, the finding is published with the line range that holds it (the occurrence nearest the cited start line, at most 101 lines). A quote the file does not hold is still rejected with the same rule and digest-only diagnostics.
+- A critic that fails, is aborted or pauses no longer fails the review. Its axis stays pending, and the coordinator relaunches only the failed axes with a fresh critic (task ID the axis ID, `inheritContext: none`, original context only), at most twice per axis. A relaunch that names an axis whose critic did not fail, or a third relaunch of an axis, is rejected; a review accepts once every axis has one successfully yielded and completed critic.
+
+### Added
+
+- The retained review diagnostics count critic failures by a fixed cause code read from the SDK's final progress (`criticEvidence.criticFailures`: `total`, `replacements`, `byCause` such as `yield_aborted`, `retry_exhausted`, `yield_rejected` or `no_yield`, and `byFailureClass` for provider retry exhaustion). No error text, yield data or assignment is kept, and files written before the field existed still parse.
 
 ## [0.2.1] - 2026-11-27
 

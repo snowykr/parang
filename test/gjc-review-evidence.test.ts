@@ -1,9 +1,32 @@
 import { expect, test } from "bun:test";
 import { inspect } from "node:util";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
-import { REVIEW_CRITIC_EVIDENCE_ERROR, ReviewCriticEvidence } from "../src/runtime/gjc-review-evidence.js";
+import {
+  REVIEW_CRITIC_EVIDENCE_ERROR,
+  REVIEW_CRITIC_FAILURE_CAUSES,
+  REVIEW_PROVIDER_FAILURE_CLASSES,
+  ReviewCriticEvidence,
+  type ReviewCriticFailureCause,
+  type ReviewCriticFailures,
+} from "../src/runtime/gjc-review-evidence.js";
 
 const axes = ["A1", "A2", "A3", "A4", "A5"];
+/** The fixed failure counters, all zero except `byCause`/`byFailureClass` entries given. */
+function failures(
+  byCause: Partial<Record<ReviewCriticFailureCause, number>> = {},
+  replacements = 0,
+  byFailureClass: Record<string, number> = {},
+): ReviewCriticFailures {
+  return {
+    total: Object.values(byCause).reduce((sum, n) => sum + n, 0),
+    replacements,
+    byCause: { ...Object.fromEntries(REVIEW_CRITIC_FAILURE_CAUSES.map((cause) => [cause, 0])), ...byCause },
+    byFailureClass: {
+      ...Object.fromEntries(REVIEW_PROVIDER_FAILURE_CLASSES.map((name) => [name, 0])),
+      ...byFailureClass,
+    },
+  } as ReviewCriticFailures;
+}
 const secret = "PRIVATE_ASSIGNMENT_RESULT_AND_MESSAGE_SENTINEL";
 function fixture() {
   let statuses: Array<"completed" | "running" | "queued" | "paused" | "failed" | "cancelled"> = [];
@@ -142,20 +165,26 @@ test.each([
   "failed",
   "aborted",
   "paused",
-])("an initial %s outcome invalidates the cohort and cannot be repaired by resume", (status) => {
+])("an initial %s outcome leaves its axis pending and cannot be repaired by resume or late completion", (status) => {
   const f = fixture();
   f.dispatch();
+  taskEnd(f, scheduledResult);
   f.lifecycle("A1", "started");
-  f.progress("A1");
-  expect(() => f.lifecycle("A1", status)).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(() => f.progress("A1", status, [])).not.toThrow();
+  f.lifecycle("A1", status);
   f.lifecycle("A1", "completed");
   for (const axis of axes.slice(1)) {
     f.lifecycle(axis, "started");
     f.progress(axis);
     f.lifecycle(axis, "completed");
   }
+  expect(f.gate.pendingAxes()).toEqual(["A1"]);
+  expect(() => f.event({ type: "tool_execution_start", toolName: "subagent", args: { action: "resume" } })).toThrow(
+    REVIEW_CRITIC_EVIDENCE_ERROR,
+  );
   f.candidate();
   expect(() => f.gate.assertAccepted()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.summary().criticFailures.total).toBe(1);
 });
 
 test("provider retries within one task identity do not add initial critics", () => {
@@ -245,7 +274,12 @@ test("a task call the SDK refuses before scheduling does not consume the initial
   f.complete();
   f.candidate();
   expect(() => f.gate.assertAccepted()).not.toThrow();
-  expect(f.gate.summary()).toEqual({ rejection: null, unscheduledInitialCalls: 1, lastRefusal: "other" });
+  expect(f.gate.summary()).toEqual({
+    rejection: null,
+    unscheduledInitialCalls: 1,
+    lastRefusal: "other",
+    criticFailures: failures(),
+  });
 });
 
 test("a scheduled initial call admits the cohort, so another initial call is rejected", () => {
@@ -253,7 +287,13 @@ test("a scheduled initial call admits the cohort, so another initial call is rej
   f.dispatch();
   taskEnd(f, scheduledResult);
   expect(() => f.dispatch()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
-  expect(f.gate.summary()).toEqual({ rejection: "task_repeat", unscheduledInitialCalls: 0, lastRefusal: null });
+  // After scheduling, a task call is a replacement, and no axis needs one.
+  expect(f.gate.summary()).toEqual({
+    rejection: "replacement_axis",
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures: failures(),
+  });
 });
 
 test("children reported before the call result admit it, even if its result looks refused", () => {
@@ -285,7 +325,12 @@ test("a rejection keeps its first rule and a refused-only run ends incomplete", 
   taskEnd(refused, refusedResult);
   refused.candidate();
   expect(() => refused.gate.assertAccepted()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
-  expect(refused.gate.summary()).toEqual({ rejection: "incomplete", unscheduledInitialCalls: 1, lastRefusal: "other" });
+  expect(refused.gate.summary()).toEqual({
+    rejection: "incomplete",
+    unscheduledInitialCalls: 1,
+    lastRefusal: "other",
+    criticFailures: failures(),
+  });
   const action = fixture();
   action.dispatch();
   expect(() => action.event({ type: "tool_execution_start", toolName: "subagent", args: { action: "steer" } })).toThrow(
@@ -316,4 +361,189 @@ test("the SDK's refusal is recorded as a fixed code, never its text", () => {
     expect(f.gate.summary().lastRefusal).toBe(code);
     expect(JSON.stringify(f.gate.summary())).not.toContain(secret);
   }
+});
+
+test.each([
+  ["failed", { setupFailure: { summary: secret } }, "setup_failure"],
+  ["aborted", { extractedToolData: { yield: [{ status: "aborted", error: secret }] } }, "yield_aborted"],
+  ["failed", { retryFailure: { attempt: 0, errorMessage: secret } }, "output_publication"],
+  ["failed", { extractedToolData: { yield: [{ status: "success", data: null }] } }, "null_yield"],
+  ["failed", { extractedToolData: { yield: [{ status: "success", data: { markdown: secret } }] } }, "yield_rejected"],
+  ["failed", {}, "no_yield"],
+  ["aborted", {}, "interrupted"],
+  ["aborted", { extractedToolData: { yield: [{ status: "success", data: { evidence: secret } }] } }, "interrupted"],
+  ["paused", {}, "paused"],
+] as const)("a %s critic is counted under a fixed cause only", (status, fields, cause) => {
+  const f = fixture();
+  f.dispatch();
+  f.lifecycle("A1", "started");
+  f.gate.observeProgress({
+    agent: "critic",
+    assignment: secret,
+    progress: { id: f.id("A1"), agent: "critic", status, task: secret, ...fields },
+  });
+  f.lifecycle("A1", status);
+  expect(f.gate.summary()).toEqual({
+    rejection: null,
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures: failures({ [cause]: 1 }),
+  });
+  expect(JSON.stringify(f.gate.summary())).not.toContain(secret);
+});
+
+test("provider retry exhaustion is counted with the SDK's typed class, and an unknown class is dropped", () => {
+  const f = fixture();
+  f.dispatch();
+  for (const [axis, failureClass] of [
+    ["A1", "rate_limit"],
+    ["A2", secret],
+  ] as const) {
+    f.lifecycle(axis, "started");
+    f.gate.observeProgress({
+      agent: "critic",
+      progress: {
+        id: f.id(axis),
+        agent: "critic",
+        status: "failed",
+        retryFailure: { attempt: 3, errorMessage: secret, failureClass },
+      },
+    });
+  }
+  expect(f.gate.summary().criticFailures).toEqual(failures({ retry_exhausted: 2 }, 0, { rate_limit: 1 }));
+  expect(JSON.stringify(f.gate.summary())).not.toContain(secret);
+});
+
+test("a lifecycle-only failure is counted once as unknown, and an unexpected status is rejected", () => {
+  const f = fixture();
+  f.dispatch();
+  f.lifecycle("A1", "started");
+  f.lifecycle("A1", "failed");
+  f.lifecycle("A1", "aborted");
+  expect(f.gate.summary().criticFailures).toEqual(failures({ unknown: 1 }));
+  f.lifecycle("A2", "started");
+  expect(() => f.lifecycle("A2", secret)).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.summary().rejection).toBe("child_status");
+});
+
+/** Five initial critics; `failing` axes fail, the rest complete. */
+function cohort(f: ReturnType<typeof fixture>, failing: string[]) {
+  f.dispatch();
+  taskEnd(f, scheduledResult);
+  for (const axis of axes) {
+    f.lifecycle(axis, "started");
+    if (failing.includes(axis)) {
+      f.progress(axis, "failed", []);
+      f.lifecycle(axis, "failed");
+    } else {
+      f.progress(axis);
+      f.lifecycle(axis, "completed");
+    }
+  }
+}
+const replace = (f: ReturnType<typeof fixture>, ids: string[], callId = `replace-${ids.join("")}`) =>
+  f.event({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: callId,
+    args: { agent: "critic", tasks: ids.map((id) => ({ id, inheritContext: "none", assignment: secret })) },
+  });
+const replaceEnd = (f: ReturnType<typeof fixture>, ids: string[], result: unknown = scheduledResult) =>
+  f.event({
+    type: "tool_execution_end",
+    toolName: "task",
+    toolCallId: `replace-${ids.join("")}`,
+    result,
+    isError: false,
+  });
+
+test("a failed axis relaunched by a fresh critic completes the review", () => {
+  const f = fixture();
+  cohort(f, ["A2", "A4"]);
+  expect(f.gate.pendingAxes()).toEqual(["A2", "A4"]);
+  replace(f, ["A2", "A4"]);
+  replaceEnd(f, ["A2", "A4"]);
+  expect(f.gate.pendingAxes()).toEqual([]);
+  for (const axis of ["A2", "A4"]) {
+    const id = `0-Session123.${20 + axes.indexOf(axis)}-${axis}`;
+    // The failed critic's late events neither count nor block its replacement.
+    f.lifecycle(axis, "failed");
+    f.lifecycle(axis, "started", id);
+    f.progress(axis, "completed", undefined, id);
+    f.lifecycle(axis, "completed", id);
+  }
+  f.statuses(["completed", "failed"]);
+  f.candidate();
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+  expect(f.gate.summary().criticFailures).toEqual(failures({ no_yield: 2 }, 2));
+  expect(f.gate.replacementsLeft("A2")).toBe(1);
+  expect(f.gate.replacementsLeft("A1")).toBe(2);
+});
+
+test("a replacement may name only axes whose critic failed", () => {
+  for (const ids of [["A1"], ["A2", "A1"], ["A2", "A2"], ["A6"]]) {
+    const f = fixture();
+    cohort(f, ["A2"]);
+    expect(() => replace(f, ids)).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+    expect(f.gate.summary().rejection).toBe(ids.includes("A1") ? "replacement_axis" : "task_shape");
+  }
+  // A second full cohort while critics run or completed is still refused.
+  const running = fixture();
+  running.dispatch();
+  taskEnd(running, scheduledResult);
+  expect(() => running.dispatch()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(running.gate.summary().rejection).toBe("replacement_axis");
+});
+
+test("a new identity binds only to an axis whose replacement was requested", () => {
+  const f = fixture();
+  cohort(f, ["A2"]);
+  expect(() => f.lifecycle("A2", "started", "9-A2")).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.summary().rejection).toBe("child_id");
+});
+
+test("each axis can be relaunched at most twice", () => {
+  const f = fixture();
+  cohort(f, ["A3"]);
+  for (const n of [1, 2]) {
+    replace(f, ["A3"], `r${n}`);
+    f.event({ type: "tool_execution_end", toolName: "task", toolCallId: `r${n}`, result: scheduledResult });
+    const id = `${n}-A3`;
+    f.lifecycle("A3", "started", id);
+    f.progress("A3", "aborted", [], id);
+    f.lifecycle("A3", "aborted", id);
+  }
+  expect(f.gate.pendingAxes()).toEqual(["A3"]);
+  expect(f.gate.replacementsLeft("A3")).toBe(0);
+  expect(() => replace(f, ["A3"], "r3")).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(f.gate.summary().rejection).toBe("replacement_limit");
+  expect(f.gate.summary().criticFailures).toEqual(failures({ no_yield: 1, interrupted: 2 }, 2));
+});
+
+test("a replacement the SDK refuses without scheduling is not consumed", () => {
+  const f = fixture();
+  cohort(f, ["A5"]);
+  replace(f, ["A5"]);
+  replaceEnd(f, ["A5"], refusedResult);
+  expect(f.gate.pendingAxes()).toEqual(["A5"]);
+  expect(f.gate.replacementsLeft("A5")).toBe(2);
+  expect(f.gate.summary()).toMatchObject({ unscheduledInitialCalls: 1, lastRefusal: "other" });
+  // The refused call restored the failed identity, so a stray new one still cannot bind.
+  expect(() => f.lifecycle("A5", "started", "7-A5")).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  const retried = fixture();
+  cohort(retried, ["A5"]);
+  replace(retried, ["A5"]);
+  replaceEnd(retried, ["A5"], refusedResult);
+  replace(retried, ["A5"], "again");
+  retried.event({ type: "tool_execution_end", toolName: "task", toolCallId: "again", result: scheduledResult });
+  retried.lifecycle("A5", "started", "7-A5");
+  expect(retried.gate.pendingAxes()).toEqual([]);
+  expect(retried.gate.summary().criticFailures.replacements).toBe(1);
+});
+
+test("before the initial cohort is scheduled every axis is pending", () => {
+  const f = fixture();
+  expect(f.gate.pendingAxes() as string[]).toEqual(axes);
+  f.complete();
+  expect(f.gate.pendingAxes()).toEqual([]);
 });

@@ -128,13 +128,7 @@ test("persists safe evidence rejection in existing job and attempt failure detai
     );
     await expect(
       runOneReview(f.worker, async () => {
-        await validateNativeReviewEvidence(
-          analysis,
-          async () => "sk-private-source",
-          async () => {
-            throw new Error("unavailable");
-          },
-        );
+        await validateNativeReviewEvidence(analysis, async () => "sk-private-source");
         throw new Error("must not reach publication");
       }),
     ).rejects.toThrow('"predicate":"quote_mismatch"');
