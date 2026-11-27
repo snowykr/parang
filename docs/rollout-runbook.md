@@ -799,7 +799,8 @@ is off or removed. `repo
 remove` keeps history and requests known webhook cleanup; webhook intent can
 remain pending until the normal reconciliation loop succeeds. `repo add` (or the
 dashboard add form) lists a removed repository again with the same id, settings,
-identity and history, with automatic reviews on; its webhook stays off until
+identity and history, with automatic reviews on (on the dashboard, as its
+**Automatic reviews** box says); its webhook stays off until
 `repo update <id> --use-webhook true`. A manual review (`review request`, dashboard **Queue
 review**) of a repository with no row creates one once from GitHub metadata with
 the `repo add` defaults, not listed and with automatic reviews off; a pull
@@ -1125,8 +1126,9 @@ the runner holds it for its whole life (it waits up to 10 seconds for it at
 start). A second command or runner is refused at once with `Another update or rollback is running (<holder>)`,
 and within 60 seconds of scheduling, before the runner can have taken the lock,
 a command is refused with `Update <id> is starting; follow it with parang update --status`.
-`--check` and `--dry-run` never take the lock, and `--status` and `--cancel`
-report a running update as `(runner active)` instead of being refused. When the
+`--check` and `--dry-run` never take the lock. `--status` reports a running
+update as `(runner active)`, and `--cancel` only asks the runner to stop: it is
+refused once the update is past the drain. When the
 runner starts it also checks that `PARANG_SOURCE_ROOT`, that tree's commit and
 the database schema are still what the preflight saw; if not, it ends `failed`
 before changing anything, and you run `parang update` again. The backup records
@@ -1446,9 +1448,13 @@ rollback or shared database/schema change, first stop the worker, then stop the
 control plane, retain the database and GJC state, and deploy a compatible build
 of both roles. Start the control plane first, then the worker.
 There is no schema downgrade: a build refuses a database whose schema is newer
-than its own, so a compatible build is one that supports the retained schema
-(or the database is restored from a copy taken before the upgrade); never delete
-migration rows or execution receipts to force an older build to open it.
+than its own, so a compatible build is one that supports the retained schema;
+never delete migration rows or execution receipts to force an older build to
+open it. On the system units, do not restore a pre-upgrade database copy as a
+fallback: it has no record of later requests, publications and checkout custody,
+so heads published since could be reviewed and posted again (`parang update
+--rollback` cancels those reviews; nothing does on the system units). Restoring
+a database there needs a separate offline recovery plan with both roles stopped.
 Parang's code-owned publisher is the sole external review writer; neither role merges pull requests.
 
 For otherwise eligible work, assignment changes, title/body edits and CI

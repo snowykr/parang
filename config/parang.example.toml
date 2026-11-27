@@ -19,10 +19,11 @@
 # PARANG_GJC_AGENT_DIR; `parang config validate` checks it too when that
 # variable is set.
 # Preset-only changes do not change admission policy or reopen completed work.
-# The preset is the only setting reread for a new execution. The worker also
-# rereads the file just before posting: a changed providers.github.apiUrl then
-# stops the review as review_config_changed, and an unreadable file fails it.
-# Other settings apply when the process that reads them restarts.
+# The preset is the only setting a new execution takes from the file. The
+# worker also rereads it at the start of each execution and again just before
+# posting, to check providers.github.apiUrl: when it no longer names the
+# repository's host the review stops as review_config_changed, and an unreadable
+# file fails it. Other settings apply when the process that reads them restarts.
 # Operate one daemon and one review worker per durable database. Nothing is
 # replayed on restart: a worker that is stopped puts its running reviews back in
 # the queue (unless their review POST is fenced), and a review left running by a
