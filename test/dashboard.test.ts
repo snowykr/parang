@@ -3199,6 +3199,7 @@ test("dashboard execution API allowlists results and timestamps without exposing
   const execution = {
     jobId: "job-1",
     repositoryId: "repo",
+    repositoryLabel: "acme/widget",
     pullRequestNumber: 7,
     pullRequestUrl: "https://github.com/acme/widget/pull/7",
     headSha: "a".repeat(40),

@@ -536,6 +536,8 @@ export type CompletedReviewState = "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED
 export interface DashboardReviewExecution {
   readonly jobId: string;
   readonly repositoryId: string;
+  /** Display-only owner/name from repository metadata, preserving casing; absent when unavailable or invalid. */
+  readonly repositoryLabel?: string;
   readonly pullRequestNumber: number;
   readonly pullRequestUrl: string;
   readonly headSha: string;

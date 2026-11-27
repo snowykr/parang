@@ -468,6 +468,7 @@ function projectDashboardExecution(session: DashboardReviewExecution): Dashboard
   return {
     jobId: session.jobId,
     repositoryId: session.repositoryId,
+    ...(session.repositoryLabel === undefined ? {} : { repositoryLabel: session.repositoryLabel }),
     pullRequestNumber: session.pullRequestNumber,
     pullRequestUrl: session.pullRequestUrl,
     headSha: session.headSha,
@@ -798,7 +799,7 @@ async function confirmStop(){
     say(fromReviews?$('review-message'):message,'Unable to stop this work: '+error.message,true);
   }
 }
-function openStop(job){state.dialogJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('stop-copy').textContent='Stop review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? '+(job.cancellation?.kind==='queued'?'Only this queued request will be cancelled. If it starts or is retried, refresh and try again.':'Only the displayed execution attempt will be stopped.');const dialog=$('stop-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('stop-close').focus(),0)}
+function openStop(job){state.dialogJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('stop-copy').textContent='Stop review '+(job.repositoryLabel??'Repository unavailable')+' #'+String(job.pullRequestNumber)+'? '+(job.cancellation?.kind==='queued'?'Only this queued request will be cancelled. If it starts or is retried, refresh and try again.':'Only the displayed execution attempt will be stopped.');const dialog=$('stop-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('stop-close').focus(),0)}
 function closeStop(){state.dialogJob=null;const dialog=$('stop-dialog');if(typeof dialog.close==='function')dialog.close();else dialog.removeAttribute('open');const focusReturn=state.focusReturn;state.focusReturn=null;if(focusReturn&&focusReturn.isConnected)focusReturn.focus();else document.querySelector('.tab[aria-selected="true"]')?.focus();if(state.refreshPending&&state.busy===0){state.refreshPending=false;void refresh()}}
 $('stop-close').onclick=closeStop;$('stop-dialog').addEventListener('cancel',event=>{event.preventDefault();closeStop()});$('stop-dialog').addEventListener('keydown',event=>{if(event.key!=='Tab')return;const focusables=Array.from($('stop-dialog').querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter(node=>!node.disabled);if(!focusables.length)return;const first=focusables[0],last=focusables[focusables.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}});$('stop-confirm').onclick=confirmStop;function openDismiss(job){state.dismissJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('dismiss-copy').textContent='Dismiss merged review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? This hides this exact merged evidence epoch until GitHub records new evidence.';const dialog=$('dismiss-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('dismiss-close').focus(),0)}
 function closeDismiss(){state.dismissJob=null;const dialog=$('dismiss-dialog');if(typeof dialog.close==='function')dialog.close();else dialog.removeAttribute('open');const focusReturn=state.focusReturn;state.focusReturn=null;if(focusReturn&&focusReturn.isConnected)focusReturn.focus();else document.querySelector('.tab[aria-selected="true"]')?.focus();if(state.refreshPending&&state.busy===0){state.refreshPending=false;void refresh()}}
@@ -829,8 +830,8 @@ function renderExecutionTable(sessions){
   table.innerHTML='<thead><tr><th scope="col">Pull request</th><th scope="col">Status / result</th><th scope="col">Started</th><th scope="col">Finished</th><th scope="col">Actions</th></tr></thead>';
   const body=document.createElement('tbody');
   sessions.forEach(session=>{
-    const row=document.createElement('tr'),pr=document.createElement('td');
-    pr.append(executionLink(String(session.repositoryId)+' #'+String(session.pullRequestNumber),session.pullRequestUrl,JSON.stringify([session.jobId,session.attempt,'pr'])));
+    const row=document.createElement('tr'),pr=document.createElement('td'),repositoryLabel=session.repositoryLabel??'Repository unavailable';
+    pr.append(executionLink(repositoryLabel+' #'+String(session.pullRequestNumber),session.pullRequestUrl,JSON.stringify([session.jobId,session.attempt,'pr'])));
     const meta=document.createElement('div');meta.className='execution-meta';meta.textContent='Attempt '+String(session.attempt)+' · '+String(session.headSha).slice(0,8);pr.append(meta);
     const status=document.createElement('td');status.className='execution-status';const chip=document.createElement('span');chip.className='chip';
     const result=session.state==='COMPLETED'?session.result:undefined;
@@ -849,7 +850,7 @@ function renderExecutionTable(sessions){
     const started=document.createElement('td');started.className='execution-time';const start=executionTime(session.startedAt);if(start)started.append(start);else started.textContent='Not recorded';
     const finished=document.createElement('td');finished.className='execution-time';const end=executionTime(session.finishedAt);if(end)finished.append(end);else finished.textContent=session.state==='RUNNING'?'In progress':'Not recorded';
     const action=document.createElement('td');
-    if(session.state==='RUNNING'&&session.cancellable===true){const stop=document.createElement('button');stop.type='button';stop.className='danger small-button';stop.textContent='Stop';stop.setAttribute('data-execution-focus',JSON.stringify([session.jobId,session.attempt,'stop']));stop.setAttribute('aria-label','Stop review '+String(session.repositoryId)+' #'+String(session.pullRequestNumber));stop.onclick=()=>openStop(session);action.append(stop)}
+    if(session.state==='RUNNING'&&session.cancellable===true){const stop=document.createElement('button');stop.type='button';stop.className='danger small-button';stop.textContent='Stop';stop.setAttribute('data-execution-focus',JSON.stringify([session.jobId,session.attempt,'stop']));stop.setAttribute('aria-label','Stop review '+repositoryLabel+' #'+String(session.pullRequestNumber));stop.onclick=()=>openStop(session);action.append(stop)}
     row.append(pr,status,started,finished,action);body.append(row);
   });table.append(body);return table;
 }

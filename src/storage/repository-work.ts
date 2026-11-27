@@ -528,6 +528,11 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["lane_exhausted", "Review execution exhausted its lane attempts."],
 ]);
 
+/** Display-only `owner/name` from the repository row, preserving casing; undefined when either part is invalid. */
+function dashboardRepositoryLabel(owner: string, name: string): string | undefined {
+  return isGitHubRepositoryOwner(owner) && isGitHubRepositoryName(name) ? `${owner}/${name}` : undefined;
+}
+
 function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcomeCode?: string; summary: string } {
   if (row.state === "RUNNING")
     return { summary: row.cancellable === 1 ? "Review is running." : "Running attempt no longer owns a live claim." };
@@ -3167,11 +3172,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         const authorLogin = authorByKey.get(keyOf(card.repositoryId, card.pullRequestNumber));
         const repository = repositoryById.get(card.repositoryId);
         const repositoryLabel =
-          repository !== undefined &&
-          isGitHubRepositoryOwner(repository.owner) &&
-          isGitHubRepositoryName(repository.name)
-            ? `${repository.owner}/${repository.name}`
-            : undefined;
+          repository === undefined ? undefined : dashboardRepositoryLabel(repository.owner, repository.name);
         return {
           ...card,
           ...(authorLogin === undefined ? {} : { authorLogin }),
@@ -3203,9 +3204,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       const detail = detailRecord(parsedDetail(row.detail_json));
       const result = dashboardExecutionResult(row, pullRequestUrl, detail);
       const admittedHeadSha = detail?.admittedHeadSha;
+      const repositoryLabel = dashboardRepositoryLabel(row.owner, row.name);
       return {
         jobId: row.job_id,
         repositoryId: row.repository_id,
+        ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         pullRequestNumber: row.pull_request_number,
         pullRequestUrl,
         headSha:
