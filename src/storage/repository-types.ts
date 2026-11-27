@@ -536,6 +536,8 @@ export type CompletedReviewState = "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED
 export interface DashboardReviewExecution {
   readonly jobId: string;
   readonly repositoryId: string;
+  /** Display-only owner/name from repository metadata, preserving casing; absent when unavailable or invalid. */
+  readonly repositoryLabel?: string;
   readonly pullRequestNumber: number;
   readonly pullRequestUrl: string;
   readonly headSha: string;
@@ -643,9 +645,17 @@ export type DashboardQueuedGate =
       readonly retryNotBefore?: string;
     }
   | {
+      /** Deferred until a GitHub rate limit (or the identity read it blocked) clears. */
       readonly kind: "RATE_LIMITED";
       readonly tag: "RATE LIMITED";
       readonly copy: "Retry deferred by the controller.";
+      readonly retryNotBefore: string;
+    }
+  | {
+      /** Deferred for another run for any other reason, such as a deadline overrun or a failed analysis. */
+      readonly kind: "RETRYING";
+      readonly tag: "RETRYING";
+      readonly copy: "Runs again after its retry time.";
       readonly retryNotBefore: string;
     }
   | {

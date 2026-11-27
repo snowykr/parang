@@ -1,10 +1,14 @@
 import { expect, test } from "bun:test";
+import { githubRepositoryId } from "../src/config/load.js";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
 import type { DashboardReviewExecution } from "../src/storage/repository-types.js";
 
 const execution: DashboardReviewExecution = {
   jobId: "job",
-  repositoryId: "acme/widget",
+  repositoryId: "acme-widget",
+  repositoryLabel: "acme/widget",
   pullRequestNumber: 7,
   pullRequestUrl: "https://github.com/acme/widget/pull/7",
   headSha: "a".repeat(40),
@@ -141,7 +145,7 @@ test("execution rendering contains hostile text and rejects unsafe URLs and inva
   const table = render([
     {
       ...execution,
-      repositoryId: "<img src=x onerror=alert(1)>",
+      repositoryLabel: "<img src=x onerror=alert(1)>",
       summary: "<script>alert(1)</script>",
       pullRequestUrl: "javascript:alert(1)",
       startedAt: "not-a-date",
@@ -473,5 +477,113 @@ test("both dashboard surfaces retain the displayed cancellation identity and sho
     await confirm();
     expect(sent).toHaveLength(2);
     expect(messages.at(-1)?.text).toContain("Cancellation identity is missing");
+  }
+});
+
+test("execution rows name the repository by owner/name, never by the internal repository id", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const reviewConfigId = "c".repeat(64);
+    const identity = {
+      baseSha: "b".repeat(40),
+      reviewConfigId,
+      observedDescriptionDigest: "d".repeat(64),
+      projectionDigest: "e".repeat(64),
+    };
+    // A manual any-repository review: hash id, never listed.
+    const manual = {
+      id: githubRepositoryId("snowykr/kadai-calendar"),
+      provider: "github" as const,
+      externalId: "snowykr/kadai-calendar",
+      owner: "snowykr",
+      name: "kadai-calendar",
+      defaultBranch: "main",
+      reviewConfigId,
+      listed: false,
+    };
+    // A registered repository with a 0.1.0-style slug id, removed from the list afterwards.
+    const registered = {
+      id: "yeachan-heo-gajae-code",
+      provider: "github" as const,
+      externalId: "Yeachan-Heo/gajae-code",
+      owner: "Yeachan-Heo",
+      name: "gajae-code",
+      defaultBranch: "main",
+      reviewConfigId,
+    };
+    repositories.upsertRepository(manual);
+    repositories.upsertRepository(registered);
+    const runs: Array<[string, number, DashboardReviewExecution["state"] | undefined]> = [
+      [manual.id, 95, "FAILED"],
+      [registered.id, 7047, "CANCELLED"],
+      [registered.id, 7048, "COMPLETED"],
+      [manual.id, 96, undefined],
+    ];
+    runs.forEach(([repositoryId, pullRequestNumber, finalState], index) => {
+      const queued = repositories.recordCiAndEnqueue(
+        repositoryId,
+        pullRequestNumber,
+        String(index + 1).repeat(40),
+        "PASSED",
+        undefined,
+        identity,
+      );
+      const job = repositories.claimNextReviewJob();
+      if (!queued || job?.id !== queued.id || !job.claimToken) throw new Error("expected a claimed execution");
+      database.sqlite
+        .query("UPDATE review_runs SET started_at = ? WHERE id = ?")
+        .run(`2026-11-28T00:0${index}:00.000Z`, job.claimToken);
+      if (finalState === undefined) return;
+      database.sqlite
+        .query("UPDATE review_runs SET state = ?, finished_at = ? WHERE id = ?")
+        .run(finalState, `2026-11-28T00:0${index}:30.000Z`, job.claimToken);
+      database.sqlite.query("UPDATE review_jobs SET state = ? WHERE id = ?").run(finalState, job.id);
+    });
+    expect(repositories.removeRepository(registered.id)).toBeTrue();
+
+    const handler = createDashboardHandler({
+      controls: { ...controls, sessions: { list: () => repositories.dashboardReviewExecutions() } },
+    });
+    const sessions = (await (
+      await handler(new Request("http://localhost/dashboard/api/sessions"))
+    ).json()) as DashboardReviewExecution[];
+    expect(sessions.map((session) => [session.state, session.repositoryLabel, session.pullRequestUrl])).toEqual([
+      ["RUNNING", "snowykr/kadai-calendar", "https://github.com/snowykr/kadai-calendar/pull/96"],
+      ["COMPLETED", "Yeachan-Heo/gajae-code", "https://github.com/Yeachan-Heo/gajae-code/pull/7048"],
+      ["CANCELLED", "Yeachan-Heo/gajae-code", "https://github.com/Yeachan-Heo/gajae-code/pull/7047"],
+      ["FAILED", "snowykr/kadai-calendar", "https://github.com/snowykr/kadai-calendar/pull/95"],
+    ]);
+    expect(sessions.map((session) => session.repositoryId)).toEqual([
+      manual.id,
+      registered.id,
+      registered.id,
+      manual.id,
+    ]);
+
+    const { render, stops } = await renderer();
+    const rows = render(sessions).children[0]!.children;
+    const links = rows.map((row) => row.children[0]!.children[0]!);
+    expect(links.map((link) => link.textContent)).toEqual([
+      "snowykr/kadai-calendar #96",
+      "Yeachan-Heo/gajae-code #7048",
+      "Yeachan-Heo/gajae-code #7047",
+      "snowykr/kadai-calendar #95",
+    ]);
+    expect(links.map((link) => link.href)).toEqual(sessions.map((session) => session.pullRequestUrl));
+    const stop = rows[0]!.children[4]!.children[0]!;
+    expect(stop.getAttribute("aria-label")).toBe("Stop review snowykr/kadai-calendar #96");
+    stop.onclick!();
+    expect(stops.map((session) => session.repositoryLabel)).toEqual(["snowykr/kadai-calendar"]);
+    const text = rows.map((row) => row.text()).join(" ");
+    expect(text).not.toContain(manual.id);
+    expect(text).not.toContain(registered.id);
+
+    const { repositoryLabel: _label, ...unlabelledExecution } = execution;
+    const unlabelled = render([unlabelledExecution]).children[0]!.children[0]!;
+    expect(unlabelled.children[0]!.children[0]!.textContent).toBe("Repository unavailable #7");
+    expect(unlabelled.text()).not.toContain(execution.repositoryId);
+  } finally {
+    database.close();
   }
 });

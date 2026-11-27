@@ -1382,7 +1382,8 @@ test(
       expect(card).toMatchObject({
         kind: "QUEUED",
         lane: "Queued",
-        tag: "RATE LIMITED",
+        tag: "RETRYING",
+        copy: "Runs again after its retry time.",
         jobId,
         cancellation: { kind: "queued" },
         retryable: true,

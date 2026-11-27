@@ -968,6 +968,24 @@ test("dashboard PR cards render four static queued status badges", async () => {
       retryAfter: "2999-01-01T00:00:00.000Z",
     },
     {
+      name: "deferred re-run gate after a deadline overrun or failed analysis",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "RETRYING",
+        copy: "Runs again after its retry time.",
+        gate: {
+          kind: "RETRYING",
+          tag: "RETRYING",
+          copy: "Runs again after its retry time.",
+          retryNotBefore: "2999-01-01T00:00:00.000Z",
+        },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+      retryAfter: "2999-01-01T00:00:00.000Z",
+    },
+    {
       name: "declared publication retry gate",
       item: {
         kind: "QUEUED",
@@ -3199,6 +3217,7 @@ test("dashboard execution API allowlists results and timestamps without exposing
   const execution = {
     jobId: "job-1",
     repositoryId: "repo",
+    repositoryLabel: "acme/widget",
     pullRequestNumber: 7,
     pullRequestUrl: "https://github.com/acme/widget/pull/7",
     headSha: "a".repeat(40),

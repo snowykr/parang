@@ -105,6 +105,11 @@ type DashboardReviewExecutionRow = {
   detail_json: string | null;
   cancellable: number;
 };
+/**
+ * Deferrals that wait out a GitHub rate limit: the limit itself, and the identity
+ * read a rate-limited startup left unavailable. Every other deferral is a re-run.
+ */
+const RATE_LIMIT_DEFERRAL_CODES: readonly string[] = ["github_rate_limited", "github_identity_unavailable"];
 type DashboardCardJobRow = {
   id: string;
   repository_id: string;
@@ -527,6 +532,11 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["publication_duplicate_active", "Another execution already owns this review publication."],
   ["lane_exhausted", "Review execution exhausted its lane attempts."],
 ]);
+
+/** Display-only `owner/name` from the repository row, preserving casing; undefined when either part is invalid. */
+function dashboardRepositoryLabel(owner: string, name: string): string | undefined {
+  return isGitHubRepositoryOwner(owner) && isGitHubRepositoryName(name) ? `${owner}/${name}` : undefined;
+}
 
 function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcomeCode?: string; summary: string } {
   if (row.state === "RUNNING")
@@ -2442,12 +2452,19 @@ export class RepositoryWork extends RepositoryLifecycle {
             }
           : job.retry_not_before === null
             ? { kind: "NONE", tag: "QUEUED", copy: "Queued for review." }
-            : {
-                kind: "RATE_LIMITED",
-                tag: "RATE LIMITED",
-                copy: "Retry deferred by the controller.",
-                retryNotBefore: job.retry_not_before,
-              };
+            : job.completion_code !== null && RATE_LIMIT_DEFERRAL_CODES.includes(job.completion_code)
+              ? {
+                  kind: "RATE_LIMITED",
+                  tag: "RATE LIMITED",
+                  copy: "Retry deferred by the controller.",
+                  retryNotBefore: job.retry_not_before,
+                }
+              : {
+                  kind: "RETRYING",
+                  tag: "RETRYING",
+                  copy: "Runs again after its retry time.",
+                  retryNotBefore: job.retry_not_before,
+                };
       const ciObservation = job.request_authority === "manual" ? undefined : currentCiObservationForJob(job, ci);
       return {
         kind: "QUEUED",
@@ -3167,11 +3184,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         const authorLogin = authorByKey.get(keyOf(card.repositoryId, card.pullRequestNumber));
         const repository = repositoryById.get(card.repositoryId);
         const repositoryLabel =
-          repository !== undefined &&
-          isGitHubRepositoryOwner(repository.owner) &&
-          isGitHubRepositoryName(repository.name)
-            ? `${repository.owner}/${repository.name}`
-            : undefined;
+          repository === undefined ? undefined : dashboardRepositoryLabel(repository.owner, repository.name);
         return {
           ...card,
           ...(authorLogin === undefined ? {} : { authorLogin }),
@@ -3203,9 +3216,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       const detail = detailRecord(parsedDetail(row.detail_json));
       const result = dashboardExecutionResult(row, pullRequestUrl, detail);
       const admittedHeadSha = detail?.admittedHeadSha;
+      const repositoryLabel = dashboardRepositoryLabel(row.owner, row.name);
       return {
         jobId: row.job_id,
         repositoryId: row.repository_id,
+        ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         pullRequestNumber: row.pull_request_number,
         pullRequestUrl,
         headSha:

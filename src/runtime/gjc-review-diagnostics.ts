@@ -14,6 +14,11 @@ import {
   REVIEW_STEERING_TURN_LIMIT,
   type ReviewSteeringSummary,
 } from "./gjc-review-steering.js";
+import {
+  emptyWatchdogCounts,
+  REVIEW_CRITIC_WATCHDOG_REASONS,
+  type ReviewCriticWatchdogCounts,
+} from "./gjc-review-watchdog.js";
 
 const ROLES = ["coordinator", "critic", "executor", "planner", "architect", "researcher", "other"] as const;
 const STAGES = [
@@ -126,6 +131,13 @@ export interface ReviewExecutionDiagnostics {
    * Absent in files written before the field existed.
    */
   steering?: ReviewSteeringSummary;
+  /**
+   * Critics the review process's watchdog cancelled, by reason (`stall`,
+   * `runtime`). The gate counts the same critic by its own cause, normally
+   * `interrupted`, when it was one of the five axes. Absent in files written
+   * before the field existed.
+   */
+  criticWatchdog?: ReviewCriticWatchdogCounts;
   observedEvents: number;
   counterLimit: number;
   eventNames: typeof EVENTS;
@@ -202,6 +214,7 @@ export class ReviewDiagnosticsObserver {
       },
     },
     steering: emptySteeringSummary(),
+    criticWatchdog: emptyWatchdogCounts(),
     observedEvents: 0,
     counterLimit: MAX_NUMBER,
     eventNames: EVENTS,
@@ -246,6 +259,13 @@ export class ReviewDiagnosticsObserver {
     )
       return;
     this.data.criticEvidence = JSON.parse(JSON.stringify(summary)) as ReviewCriticEvidenceSummary;
+    this.dirty = true;
+  }
+
+  /** Copies only the watchdog's fixed cancellation counters. */
+  setCriticWatchdog(counts: ReviewCriticWatchdogCounts): void {
+    if (JSON.stringify(this.data.criticWatchdog) === JSON.stringify(counts)) return;
+    this.data.criticWatchdog = { stall: counts.stall, runtime: counts.runtime };
     this.dirty = true;
   }
 
@@ -544,7 +564,13 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "aggregates",
     "childLifecycle",
   ] as const;
-  const root = objectWithOptional(value, requiredRootKeys, ["hardening", "criticEvidence", "steering"]);
+  const root = objectWithOptional(value, requiredRootKeys, [
+    "hardening",
+    "criticEvidence",
+    "steering",
+    "criticWatchdog",
+  ]);
+  if (Object.hasOwn(root, "criticWatchdog")) counters(root.criticWatchdog, REVIEW_CRITIC_WATCHDOG_REASONS);
   if (Object.hasOwn(root, "steering")) {
     const steering = object(root.steering, ["turns", "byReason", "unresolved"]);
     number(steering.turns, REVIEW_STEERING_TURN_LIMIT);

@@ -265,6 +265,21 @@ test("every operational command routes exact protocol operation and payload", as
       input: { jobId: "job-2", queuedAt: "2026-10-12T14:00:00.000Z", afterAttempt: 0 },
     },
     { argv: ["review", "retry", "job-3", "--json"], operation: "review.retry", input: { jobId: "job-3" } },
+    {
+      argv: ["review", "priority", "job-4", "High", "--json"],
+      operation: "review.priority",
+      input: { jobId: "job-4", priority: 50 },
+    },
+    {
+      argv: ["--json", "review", "priority", "https://github.com/acme/widget/pull/23", "-50"],
+      operation: "review.priority",
+      input: { url: "https://github.com/acme/widget/pull/23", priority: -50 },
+    },
+    {
+      argv: ["review", "priority", "job-5", "-100", "--json"],
+      operation: "review.priority",
+      input: { jobId: "job-5", priority: -100 },
+    },
     { argv: ["repo", "list", "--json"], operation: "repo.list", input: {} },
     { argv: ["--json", "repo", "show", "widget"], operation: "repo.show", input: { id: "widget" } },
     { argv: ["repo", "show", "help", "--json"], operation: "repo.show", input: { id: "help" } },
@@ -328,6 +343,32 @@ test("every operational command routes exact protocol operation and payload", as
   expect(output.stdout.every((line) => line.trim().split("\n").length === 1)).toBeTrue();
 });
 
+test("review priority takes the dashboard levels in any case and integers from -100 to 100", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  const values: readonly [string, number][] = [
+    ["critical", 100],
+    ["HIGH", 50],
+    ["Normal", 0],
+    ["low", -50],
+    ["100", 100],
+    ["0", 0],
+    ["-0", 0],
+    ["-1", -1],
+  ];
+  for (const [raw] of values)
+    expect(await runCli(["review", "priority", "job-1", raw], { control, io: output.io })).toBe(0);
+  expect(calls.map((call) => call.input)).toEqual(values.map(([, priority]) => ({ jobId: "job-1", priority })));
+  expect(Object.is((calls[6]!.input as { priority: number }).priority, 0)).toBeTrue();
+  expect(output.stderr).toEqual([]);
+
+  expect(await runCli(["help", "review", "priority"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("review priority <job-id|url> <critical|high|normal|low|integer>");
+  expect(output.stdout.at(-1)).toContain("critical 100, high 50, normal 0, low -50");
+  expect(await runCli(["--help"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("review priority");
+});
+
 test("syntax and value validation finish before control access", async () => {
   const invalid: readonly (readonly string[])[] = [
     ["repo", "list", "--unknown", "x"],
@@ -336,6 +377,18 @@ test("syntax and value validation finish before control access", async () => {
     ["review", "cancel", "job", "--queued-at", "not-a-time", "--after-attempt", "0"],
     ["review", "cancel", "job", "--queued-at", "2026-10-12T14:00:00Z"],
     ["review", "request", "not-a-url"],
+    ["review", "priority", "job"],
+    ["review", "priority", "job", "urgent"],
+    ["review", "priority", "job", "101"],
+    ["review", "priority", "job", "-101"],
+    ["review", "priority", "job", "1.5"],
+    ["review", "priority", "job", "+5"],
+    ["review", "priority", "job", "05"],
+    ["review", "priority", "job", "-5x"],
+    ["review", "priority", "job", "constructor"],
+    ["review", "priority", "https://github.com/acme/widget", "high"],
+    ["review", "priority", "http://github.com/acme/widget/pull/1", "high"],
+    ["review", "priority", "job", "high", "extra"],
     ["repo", "add", "owner-only"],
     ["repo", "update", "widget"],
     ["repo", "update", "widget", "--enabled", "yes"],

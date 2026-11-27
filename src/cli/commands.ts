@@ -182,6 +182,22 @@ function stringArrayValue(raw: string, label: string): readonly string[] {
     throw new CliUsageError(`${label} must be a JSON array of unique non-empty exact check names`);
   return value;
 }
+/** The dashboard's priority levels; any integer setReviewPriority accepts (-100..100) is valid too. */
+const priorityLevels: Readonly<Record<string, number>> = { critical: 100, high: 50, normal: 0, low: -50 };
+function priorityValue(raw: string, label: string): number {
+  const level = raw.toLowerCase();
+  if (Object.hasOwn(priorityLevels, level)) return priorityLevels[level] as number;
+  const message = `${label} must be critical, high, normal, low or an integer from -100 to 100`;
+  if (!/^-?(0|[1-9]\d*)$/.test(raw)) throw new CliUsageError(message);
+  const value = Number(raw);
+  if (value < -100 || value > 100) throw new CliUsageError(message);
+  return value === 0 ? 0 : value;
+}
+/** A review job id, or a pull-request URL the daemon resolves to that pull request's queued review. */
+function reviewTargetValue(raw: string, label: string): { readonly url: string } | { readonly jobId: string } {
+  if (/^https?:/i.test(raw)) return { url: urlValue(raw, label) };
+  return { jobId: stringValue(raw, label) as string };
+}
 const positional = (name: string, description: string, parse: ValueParser = stringValue): ValueDefinition => ({
   name,
   description,
@@ -357,6 +373,28 @@ const controlCommands: readonly OperationalCommand[] = [
     input: ({ positionals, options }) => ({
       jobId: positionals[0] as string,
       ...(options["unresolved-post"] === true ? { unresolvedPost: true } : {}),
+    }),
+  },
+  {
+    kind: "control",
+    path: ["review", "priority"],
+    usage: "review priority <job-id|url> <critical|high|normal|low|integer>",
+    summary: "Change the priority of a queued review.",
+    details: [
+      "Examples: parang review priority <job-id> high; parang review priority https://github.com/owner/repo/pull/123 -20",
+      "Levels are those of the dashboard: critical 100, high 50, normal 0, low -50 (any case); an integer from -100 to 100 sets it exactly. Higher runs first.",
+      "A pull-request URL names that pull request's queued review, in a listed repository or one reviewed only manually.",
+      "Returns {status: updated, jobId, priority}. Fails with NOT_FOUND when the job is unknown or the pull request has no queued review, and with CONFLICT when the review is running or finished.",
+    ],
+    operation: "review.priority",
+    positionals: [
+      positional("job-id|url", "Review job id or HTTPS GitHub pull-request URL", reviewTargetValue),
+      positional("priority", "critical, high, normal, low or an integer from -100 to 100", priorityValue),
+    ],
+    options: noOptions,
+    input: ({ positionals }) => ({
+      ...(positionals[0] as { readonly url: string } | { readonly jobId: string }),
+      priority: positionals[1] as number,
     }),
   },
   {
@@ -912,7 +950,8 @@ function parseInvocation(argv: readonly string[]) {
         args.push(rawValue);
         index += 1;
       }
-    } else if (token.startsWith("-")) {
+    } else if (token.startsWith("-") && !/^-\d+$/.test(token)) {
+      // A negative number, such as a priority, is a value rather than an option.
       fail(`Unknown option ${token}`);
     } else {
       rawPositionals.push(token);
