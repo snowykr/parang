@@ -1211,12 +1211,12 @@ then takes the repository from the `origin` of this clone, so no
 `PARANG_UPDATE_REPOSITORY` is needed:
 
 ```sh
-git clone --branch v0.2.0 https://github.com/<owner>/parang.git ~/.local/share/parang/sources/v0.2.0
-cd ~/.local/share/parang/sources/v0.2.0
+git clone --branch v0.2.1 https://github.com/<owner>/parang.git ~/.local/share/parang/sources/v0.2.1
+cd ~/.local/share/parang/sources/v0.2.1
 <PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts
 <PARANG_BUN_SOURCE> run src/cli/bin.ts update --check
-<PARANG_BUN_SOURCE> run src/cli/bin.ts update --dry-run --to v0.2.0
-<PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.0
+<PARANG_BUN_SOURCE> run src/cli/bin.ts update --dry-run --to v0.2.1
+<PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.1
 <PARANG_BUN_SOURCE> run src/cli/bin.ts update --status
 ```
 
@@ -1261,7 +1261,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 ## Upgrading a schema-82 deployment
 
 This moves a deployment of the previous release (0.1.0: schema 82, engine
-launched as the `gjc` CLI) to this one (0.2.0: schema 93, sandboxed SDK review
+launched as the `gjc` CLI) to this one (0.2.1: schema 93, sandboxed SDK review
 process). A release is the tag `vX.Y.Z` on `main`; `parang --version` prints the
 version and source revision (0.1.0 has no `--version`). Measured
 against a file-backed database written by the previous release's own storage
@@ -1622,10 +1622,10 @@ are in that section.
 
    ```sh
    cd <PARANG_SOURCE_ROOT>
-   git fetch --tags && git checkout v0.2.0    # the release tag (or git pull --ff-only on main)
+   git fetch --tags && git checkout v0.2.1    # the release tag (or git pull --ff-only on main)
    <PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts
    install -m 0755 systemd/user/parang-stage-runtime ~/.local/bin/parang-stage-runtime
-   <PARANG_BUN_SOURCE> run src/cli/bin.ts --version    # parang 0.2.0 (<revision>)
+   <PARANG_BUN_SOURCE> run src/cli/bin.ts --version    # parang 0.2.1 (<revision>)
    ```
 
    System units: update the checkout at `/opt/parang`, run
