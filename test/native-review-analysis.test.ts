@@ -10,6 +10,10 @@ import { redactCredentialMaterial, renderFormalReview } from "../src/review/rend
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
+/** A whole-file reader for checks where the cited range alone decides. */
+const noFile = async (): Promise<string> => {
+  throw new Error("whole file unavailable");
+};
 const marker = `<!-- parang:pub.v2:${"c".repeat(64)} -->`;
 const fixture = () => ({
   schemaVersion: 1,
@@ -143,25 +147,33 @@ test("verifies source quotes at the admitted revision and rejects invented range
   value.axes.A2!.verdict = "CHANGES_REQUESTED";
   const result = parse(value);
   const reads: string[] = [];
-  await validateNativeReviewEvidence(result, async (revision, path, startLine, endLine) => {
-    reads.push(`${revision}:${path}:${startLine}-${endLine}`);
-    return "update();";
-  });
+  await validateNativeReviewEvidence(
+    result,
+    async (revision, path, startLine, endLine) => {
+      reads.push(`${revision}:${path}:${startLine}-${endLine}`);
+      return "update();";
+    },
+    noFile,
+  );
   expect(reads).toEqual([`${head}:src/handler.ts:2-2`]);
-  await expect(validateNativeReviewEvidence(result, async () => "no matching source")).rejects.toThrow(
+  await expect(validateNativeReviewEvidence(result, async () => "no matching source", noFile)).rejects.toThrow(
     "immutable source",
   );
   await expect(
-    validateNativeReviewEvidence(result, async () => {
-      throw new Error("blob unavailable");
-    }),
+    validateNativeReviewEvidence(
+      result,
+      async () => {
+        throw new Error("blob unavailable");
+      },
+      noFile,
+    ),
   ).rejects.toThrow('"predicate":"source_unavailable"');
-  await expect(validateNativeReviewEvidence(result, async () => "update();\nextra line")).rejects.toThrow(
+  await expect(validateNativeReviewEvidence(result, async () => "update();\nextra line", noFile)).rejects.toThrow(
     "immutable source",
   );
-  await expect(validateNativeReviewEvidence(result, async () => `update();${"x".repeat(1_048_576)}`)).rejects.toThrow(
-    "immutable source",
-  );
+  await expect(
+    validateNativeReviewEvidence(result, async () => `update();${"x".repeat(1_048_576)}`, noFile),
+  ).rejects.toThrow("immutable source");
 });
 
 test("caches only identical immutable ranges, not other ranges of the same file", async () => {
@@ -172,10 +184,14 @@ test("caches only identical immutable ranges, not other ranges of the same file"
     { ...finding(), blocking: false },
   ];
   const reads: number[] = [];
-  await validateNativeReviewEvidence(parse(value), async (_revision, _path, startLine) => {
-    reads.push(startLine);
-    return "update();";
-  });
+  await validateNativeReviewEvidence(
+    parse(value),
+    async (_revision, _path, startLine) => {
+      reads.push(startLine);
+      return "update();";
+    },
+    noFile,
+  );
   expect(reads).toEqual([2, 3]);
 });
 
@@ -197,7 +213,7 @@ test.each([
   let reads = 0;
   let message = "";
   try {
-    await validateNativeReviewEvidence(parse(value), async () => (++reads === 1 ? "update();" : source));
+    await validateNativeReviewEvidence(parse(value), async () => (++reads === 1 ? "update();" : source), noFile);
   } catch (error) {
     expect(error).toBeInstanceOf(TypeError);
     message = (error as Error).message;
@@ -225,11 +241,122 @@ test.each([
 test("accepts exact inclusive ranges and the source byte budget boundary", async () => {
   const value = fixture();
   value.findings = [{ ...finding(), blocking: false }];
-  await validateNativeReviewEvidence(parse(value), async () => `update();${"x".repeat(1_048_576 - 9)}`);
+  await validateNativeReviewEvidence(parse(value), async () => `update();${"x".repeat(1_048_576 - 9)}`, noFile);
   value.findings = [
     { ...finding(), blocking: false, evidence: { ...finding().evidence, endLine: 3, quote: "update();\nnext();" } },
   ];
-  await validateNativeReviewEvidence(parse(value), async () => "update();\nnext();");
+  await validateNativeReviewEvidence(parse(value), async () => "update();\nnext();", noFile);
+});
+
+test("keeps a quote the cited range misses at the lines its file at that revision holds it", async () => {
+  // Production: the model quoted lines 1895-1904 and cited 1895-1903.
+  const file = ["one();", "update();", "next();", "other();", "update();", "next();", ""].join("\n");
+  const value = fixture();
+  value.findings = [
+    { ...finding(), blocking: false, evidence: { ...finding().evidence, quote: "update();\nnext();" } },
+    {
+      ...finding(),
+      blocking: false,
+      evidence: { ...finding().evidence, startLine: 5, endLine: 5, quote: "other();\nupdate();" },
+    },
+  ];
+  const files: string[] = [];
+  const result = await validateNativeReviewEvidence(
+    parse(value),
+    async (_revision, _path, startLine, endLine) =>
+      file
+        .split("\n")
+        .slice(startLine - 1, endLine)
+        .join("\n"),
+    async (revision, path) => {
+      files.push(`${revision}:${path}`);
+      return file;
+    },
+  );
+  expect(result.findings.map((entry) => [entry.evidence.startLine, entry.evidence.endLine])).toEqual([
+    [2, 3],
+    [4, 5],
+  ]);
+  // Everything but the line range is the model's own; the file is read once per revision and path.
+  expect(result.findings[0]).toEqual({
+    ...parse(value).findings[0]!,
+    evidence: { ...parse(value).findings[0]!.evidence, endLine: 3 },
+  });
+  expect(files).toEqual([`${head}:src/handler.ts`]);
+  expect(nativeAnalysisDigest(result)).not.toBe(nativeAnalysisDigest(parse(value)));
+});
+
+test("picks the occurrence nearest the cited lines and never a line past the end of the file", async () => {
+  const value = fixture();
+  value.findings = [
+    {
+      ...finding(),
+      blocking: false,
+      evidence: { ...finding().evidence, startLine: 6, endLine: 6, quote: "update();" },
+    },
+    {
+      ...finding(),
+      blocking: false,
+      evidence: { ...finding().evidence, startLine: 1, endLine: 1, quote: "tail();\n" },
+    },
+  ];
+  const file = "update();\nx\nx\nx\nx\nx\nx\nupdate();\ntail();\n";
+  const result = validateNativeReviewEvidence(
+    parse({ ...value, findings: [value.findings[0]] }),
+    async () => "x",
+    async () => file,
+  );
+  expect((await result).findings[0]!.evidence).toMatchObject({ startLine: 8, endLine: 8 });
+  // A quote ending in a newline needs the line after it, and the terminal newline ends no further line.
+  await expect(
+    validateNativeReviewEvidence(
+      parse({ ...value, findings: [value.findings[1]] }),
+      async () => "x",
+      async () => file,
+    ),
+  ).rejects.toThrow('"predicate":"quote_mismatch"');
+});
+
+test.each([
+  ["source_unavailable", null],
+  ["source_line_count", "update();\nextra"],
+  ["quote_mismatch", "different();"],
+] as const)("re-anchors after %s when the file holds the quote", async (_predicate, range) => {
+  const value = fixture();
+  value.findings = [{ ...finding(), blocking: false, evidence: { ...finding().evidence, startLine: 1, endLine: 1 } }];
+  const result = await validateNativeReviewEvidence(
+    parse(value),
+    async () => {
+      if (range === null) throw new Error("range past the end of the file");
+      return range;
+    },
+    async () => "first();\nupdate();",
+  );
+  expect(result.findings[0]!.evidence).toMatchObject({ startLine: 2, endLine: 2 });
+});
+
+test("rejects with the cited range's rule when the file does not hold the quote or cannot be read", async () => {
+  const value = fixture();
+  value.findings = [{ ...finding(), blocking: false }];
+  for (const readFile of [async () => "UPDATE();\nupdate( );", async () => `update();${"x".repeat(1_048_576)}`, noFile])
+    await expect(validateNativeReviewEvidence(parse(value), async () => "different();", readFile)).rejects.toThrow(
+      '"predicate":"quote_mismatch"',
+    );
+  // A file that holds the quote only across more than 101 lines cannot be cited.
+  value.findings = [
+    {
+      ...finding(),
+      blocking: false,
+      evidence: { ...finding().evidence, quote: Array(102).fill("l").join("\n") },
+    },
+  ];
+  await expect(
+    validateNativeReviewEvidence(
+      parse(value),
+      async () => "l",
+      async () => Array(102).fill("l").join("\n"),
+    ),
+  ).rejects.toThrow('"predicate":"quote_mismatch"');
 });
 
 test("does not retain reader errors or credential-shaped evidence in rejection diagnostics", async () => {
@@ -238,12 +365,16 @@ test("does not retain reader errors or credential-shaped evidence in rejection d
     { ...finding(), blocking: false, evidence: { ...finding().evidence, quote: "github_pat_private" } },
   ];
   await expect(
-    validateNativeReviewEvidence(parse(value), async () => {
-      throw new Error("ghp_private credential and unrestricted subprocess output");
-    }),
+    validateNativeReviewEvidence(
+      parse(value),
+      async () => {
+        throw new Error("ghp_private credential and unrestricted subprocess output");
+      },
+      noFile,
+    ),
   ).rejects.toThrow('"predicate":"source_unavailable"');
   try {
-    await validateNativeReviewEvidence(parse(value), async () => "sk-private-source");
+    await validateNativeReviewEvidence(parse(value), async () => "sk-private-source", noFile);
     throw new Error("expected rejection");
   } catch (error) {
     const message = (error as Error).message;
@@ -284,10 +415,14 @@ test("binds deleted-source citations to the admitted base, never a moving checko
   const value = fixture();
   value.findings = [{ ...finding(), blocking: false, evidence: { ...finding().evidence, revision: "base" } }];
   const reads: string[] = [];
-  await validateNativeReviewEvidence(parse(value), async (revision, path, startLine, endLine) => {
-    reads.push(`${revision}:${path}:${startLine}-${endLine}`);
-    return "update();";
-  });
+  await validateNativeReviewEvidence(
+    parse(value),
+    async (revision, path, startLine, endLine) => {
+      reads.push(`${revision}:${path}:${startLine}-${endLine}`);
+      return "update();";
+    },
+    noFile,
+  );
   expect(reads).toEqual([`${base}:src/handler.ts:2-2`]);
 });
 

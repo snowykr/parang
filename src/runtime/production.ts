@@ -1592,10 +1592,10 @@ async function createProductionRoleRuntime(
             if (first.kind !== "ended") throw new Error("review analysis monitor ended unexpectedly");
             reviewAborter.signal.throwIfAborted();
             diagnostics?.stage("parse");
-            const analysis = parseNativeReviewAnalysis(first.result.stdout, job.headSha, job.baseSha);
+            const parsedAnalysis = parseNativeReviewAnalysis(first.result.stdout, job.headSha, job.baseSha);
             const reviewWorktreePath = worktree.path;
             diagnostics?.stage("citations");
-            await validateNativeReviewEvidence(analysis, async (revision, path, startLine, endLine) => {
+            const readEvidence = async (selection: readonly string[]) => {
               reviewAborter.signal.throwIfAborted();
               const result = await worktreeRunner({
                 command: process.execPath,
@@ -1603,10 +1603,7 @@ async function createProductionRoleRuntime(
                   // The cwd is the reviewed checkout and this helper is not sandboxed.
                   ...BUN_UNTRUSTED_CWD_ARGS,
                   fileURLToPath(new URL("./git-evidence-process.ts", import.meta.url)),
-                  revision,
-                  path,
-                  String(startLine),
-                  String(endLine),
+                  ...selection,
                 ],
                 cwd: reviewWorktreePath,
                 env: {
@@ -1625,7 +1622,13 @@ async function createProductionRoleRuntime(
               if (result.exitCode !== 0 || result.stdoutBytes === undefined)
                 throw new Error("Unable to read immutable finding evidence bytes");
               return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdoutBytes);
-            });
+            };
+            const analysis = await validateNativeReviewEvidence(
+              parsedAnalysis,
+              (revision, path, startLine, endLine) =>
+                readEvidence([revision, path, String(startLine), String(endLine)]),
+              (revision, path) => readEvidence([revision, path]),
+            );
             const sourceSnapshotDigest = sha256Hex(
               canonicalizeJson({
                 headSha: job.headSha,
