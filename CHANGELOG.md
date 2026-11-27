@@ -9,17 +9,6 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
-### Changed
-
-- Gajae Code 0.22.0 to 0.22.2 for the control plane and the review worker. For
-  the `openai-codex` provider this brings the 0.22.1 fixes: a pooled Codex
-  WebSocket that reconnects no longer sends a delta input that drops the turn's
-  context, the default stream idle and first-event timeouts are 900 s instead of
-  120 s/100 s, and the legacy `conversation_id` header is no longer sent. 0.22.2
-  stores each ChatGPT workspace of one Codex login as its own credential, in the
-  organization fields `agent.db` already has; the auth schema is unchanged, so a
-  rollback to a release on 0.20 or 0.22.0 still reads it.
-
 ## [0.2.0] - 2026-11-25
 
 Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
@@ -47,7 +36,18 @@ are in "Appendix: upgrading a schema-82 deployment by hand".
 
 ### Changed
 
-- Gajae Code 0.16.x to 0.22.0 for the control plane and the review worker (#68, #99).
+- Gajae Code 0.16.x to 0.22.2 for the control plane and the review worker (#68, #99, #114).
+  For the `openai-codex` provider 0.22.1 fixes a pooled Codex WebSocket that
+  reconnected with a delta input that dropped the turn's context, raises the
+  default stream idle and first-event timeouts from 120 s/100 s to 900 s, and no
+  longer sends the legacy `conversation_id` header. 0.22.2 stores each ChatGPT
+  workspace of one Codex login as its own credential, in the organization fields
+  `agent.db` already has; its auth schema is the one GJC 0.20 and 0.22.0 use.
+- The README's review internals, dashboard details and CLI reference moved to
+  `docs/architecture.md`, `docs/dashboard.md` and `docs/cli.md` (Korean
+  alongside), and the README, runbook and example files were checked against
+  the code; the example `[ingress.*]` tables and chat secrets are commented out,
+  since a present table is live (#115).
 - Repositories, their settings and concurrency live only in the database (dashboard, or `parang repo` with the control endpoint). `[[repositories]]`, `maxConcurrentReviews` and `[notifications]` in `config.toml` are warned about and ignored; notification targets come from `parang.env` (#89).
 - The publication mode is chosen from the live exact-head state. An unrequested review is posted formally while the account's own undismissed CHANGES_REQUESTED still blocks the pull request, so an approve verdict clears the block (#76, #97).
 - Reviewer authority, evidence-epoch and request-epoch handling reworked (#61, #62, #67, #68).
