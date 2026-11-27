@@ -697,7 +697,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // pending list already holds only such heads for those repositories.
   // Admission itself still requires the repository to be listed and on.
   const pendingCiRepository = (pending: PendingCiObservation) => repositories.getRepository(pending.repositoryId);
-  // A queued review whose pull request has no CI observation under the current
+  // A queued review whose head has no CI observation under the current
   // review identity (a deploy with another review policy, or a setting change,
   // queued it again) is claimed only after one: it is read first, outside the
   // window of four, where requested heads come before a manual review of any

@@ -4625,9 +4625,11 @@ export class RepositoryWork extends RepositoryLifecycle {
    * Exact heads of queued reviews that the claim cannot take until CI is read
    * under the repository's current review identity: a review identity change
    * (a deploy with another review policy, a repository setting) queues them
-   * again under the new identity, while every CI observation of their pull
-   * request carries the previous one. The identity conditions are the claim's
-   * (`claimNextReviewJob`). Unlike `listPendingCiObservations`, requested heads
+   * again under the new identity, while every CI observation of their
+   * head carries the previous one. The identity conditions are the claim's
+   * (`claimNextReviewJob`): a head whose pull request was last observed under
+   * the current identity at another, newer head is left out, as that newer
+   * head is what the claim reads. Unlike `listPendingCiObservations`, requested heads
    * do not come first, so a manual review of a repository that is not listed or
    * is switched off is read as soon as one that is requested.
    */
@@ -4646,12 +4648,25 @@ export class RepositoryWork extends RepositoryLifecycle {
       WHERE jobs.state = 'QUEUED'
         AND (repositories.review_config_id IS NULL OR jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR jobs.policy_digest IS NULL OR jobs.policy_digest = repositories.policy_digest)
+        -- Not observed at its head under the current identity...
         AND NOT EXISTS (
           SELECT 1 FROM ci_snapshots AS current
           WHERE current.repository_id = jobs.repository_id
             AND current.pull_request_number = jobs.pull_request_number
+            AND lower(current.head_sha) = lower(jobs.head_sha)
             AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
             AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
+        )
+        -- ...and not left behind by a newer head observed under it, whose review this is not.
+        AND NOT EXISTS (
+          SELECT 1 FROM ci_snapshots AS newer
+          WHERE newer.repository_id = jobs.repository_id
+            AND newer.pull_request_number = jobs.pull_request_number
+            AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
+            AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest)
+            AND newer.rowid > COALESCE((SELECT MAX(at_head.rowid) FROM ci_snapshots AS at_head
+              WHERE at_head.repository_id = jobs.repository_id AND at_head.pull_request_number = jobs.pull_request_number
+                AND lower(at_head.head_sha) = lower(jobs.head_sha)), 0)
         )
       GROUP BY jobs.repository_id, jobs.pull_request_number, lower(jobs.head_sha)
       ORDER BY MAX(jobs.priority) DESC, MIN(jobs.requested_at), jobs.repository_id, jobs.pull_request_number

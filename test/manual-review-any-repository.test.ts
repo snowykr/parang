@@ -1261,7 +1261,14 @@ test("a deploy with another review policy: a queued manual review of an unregist
   try {
     // Four requested automatic reviews of the listed repository, queued at the default priority.
     for (const number of [1, 2, 3, 4]) await w.automatic(number, String(number).repeat(40));
-    // A manual review of a repository nobody added, made critical.
+    // A repository nobody added: a manual review of its PR 7 was stopped, the pull request was closed at that head
+    // (an observation recorded without a review identity) and reopened with a new head.
+    w.pull(ONE_OFF, 7, "6".repeat(40), false);
+    expect((await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url(ONE_OFF, 7) } })).status).toBe(202);
+    const stopped = w.jobs().find((job) => job.repository_id === ONE_OFF_ID)!;
+    expect(await w.chat({ kind: "cancel", id: stopped.id })).toBe(`Stopped review job ${stopped.id}.`);
+    w.repositories.recordCiSnapshot(ONE_OFF_ID, 7, "6".repeat(40), "CANCELLED");
+    // A manual review of the new head, made critical.
     w.pull(ONE_OFF, 7, "7".repeat(40), false);
     expect((await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url(ONE_OFF, 7) } })).status).toBe(202);
     expect(await w.cli(["review", "priority", url(ONE_OFF, 7), "critical"])).toMatchObject({
@@ -1274,13 +1281,14 @@ test("a deploy with another review policy: a queued manual review of an unregist
       [2, "QUEUED"],
       [3, "QUEUED"],
       [4, "QUEUED"],
+      [7, "CANCELLED"],
       [7, "QUEUED"],
     ]);
 
     // The previous build computed another review policy: rows, reviews and CI observations carry its identity.
     for (const table of ["repositories", "review_jobs", "ci_snapshots"])
       w.database.sqlite.run(
-        `UPDATE ${table} SET review_config_id = 'f' || substr(review_config_id, 2), policy_digest = '${"d".repeat(64)}' WHERE review_config_id IS NOT NULL`,
+        `UPDATE ${table} SET review_config_id = (CASE substr(review_config_id, 1, 1) WHEN 'f' THEN 'e' ELSE 'f' END) || substr(review_config_id, 2), policy_digest = '${"d".repeat(64)}' WHERE review_config_id IS NOT NULL`,
       );
     w.restart();
     const live = w.database.sqlite
