@@ -391,6 +391,7 @@ test("a reopened PR is eligible for terminal discovery after an older closed obs
       repositoryId: repository.id,
       pullRequestNumber: 12,
       headSha: oldHead,
+      inactiveCard: false,
     });
   } finally {
     database.close();
@@ -488,3 +489,211 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
     database.close();
   }
 }, 15_000);
+
+/** A finished job on `number`, as the database keeps one after its review ended. */
+function finishedJob(
+  repositories: Repositories,
+  database: ParangDatabase,
+  number: number,
+  sha: string,
+  finishedAt: string,
+  cancellation?: string,
+): void {
+  const job = repositories.recordCiAndEnqueue(repository.id, number, sha, "PASSED", undefined, {
+    baseSha: head("b"),
+    reviewConfigId: repository.reviewConfigId,
+  });
+  if (!job) throw new Error(`expected a queued review job for ${number}`);
+  database.sqlite
+    .query("UPDATE review_jobs SET state = ?, completion_code = ?, request_authority = ?, finished_at = ? WHERE id = ?")
+    .run(
+      cancellation === undefined ? "COMPLETED" : "CANCELLED",
+      cancellation ?? "completed_publication",
+      cancellation === undefined ? "assignment" : "manual",
+      finishedAt,
+      job.id,
+    );
+}
+
+/** Many open pull requests whose reviews finished after the old ones. */
+function busyHistory(
+  repositories: Repositories,
+  database: ParangDatabase,
+  pullRequests: Map<number, PullRequestData>,
+  requestTimes: Map<number, string | undefined>,
+): void {
+  for (let number = 1001; number <= 1150; number += 1) {
+    const open = pullRequest(number, "OPEN");
+    pullRequests.set(number, open);
+    requestTimes.set(number, undefined);
+    finishedJob(repositories, database, number, open.headRefOid, "2026-11-25T00:00:00.000Z");
+  }
+}
+
+/** The test gateway, listing only open pull requests as requested and noting each pull request it reads. */
+function countingGateway(
+  pullRequests: ReadonlyMap<number, PullRequestData>,
+  reviews: ReadonlyMap<number, readonly PullRequestReview[]>,
+  commits: ReadonlyMap<number, readonly string[]>,
+  requestTimes: ReadonlyMap<number, string | undefined>,
+  read: number[],
+): GhGateway {
+  const gateway = gatewayFor(pullRequests, reviews, commits, requestTimes);
+  return {
+    ...gateway,
+    listReviewRequestedPullRequests: async () =>
+      [...pullRequests.values()]
+        .filter((pull) => pull.state === "OPEN")
+        .map((pull) => ({ number: pull.number, headSha: pull.headRefOid, baseSha: pull.baseRefOid })),
+    getPullRequest: async (pr) => {
+      read.push(pr.number);
+      return gateway.getPullRequest(pr);
+    },
+  };
+}
+
+/** One discovery pass, recorded as the daemon records it; returns the pull requests it read. */
+async function discoveryPass(
+  runtime: Awaited<ReturnType<typeof createProductionControlRuntime>>,
+  repositories: Repositories,
+  read: number[],
+): Promise<readonly number[]> {
+  read.length = 0;
+  for (const observation of (await runtime.discoverCompletedReviews?.(repository)) ?? [])
+    repositories.recordCompletedReviewSnapshot(observation);
+  return [...read];
+}
+
+test("an old cancelled manual review's card leaves the dashboard once its pull request merged, behind a long history", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pullRequests = new Map<number, PullRequestData>();
+    const requestTimes = new Map<number, string | undefined>();
+    const merged = [7053, 7476, 7739];
+    for (const [index, number] of merged.entries()) {
+      const pull = pullRequest(number, "MERGED");
+      pullRequests.set(number, pull);
+      finishedJob(
+        repositories,
+        database,
+        number,
+        pull.headRefOid,
+        `2026-10-2${index}T00:00:00.000Z`,
+        index === 2 ? "head_changed" : "review_request_removed",
+      );
+    }
+    busyHistory(repositories, database, pullRequests, requestTimes);
+    const inactive = (): readonly number[] =>
+      (repositories.dashboardStatus().cards ?? [])
+        .filter((card) => card.kind === "INACTIVE")
+        .map((card) => card.pullRequestNumber)
+        .sort();
+    expect(inactive()).toEqual(merged);
+    const read: number[] = [];
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-old-card" },
+      seams: {
+        gateway: countingGateway(pullRequests, new Map(), new Map(), requestTimes, read),
+        runReviewSession: async () => {
+          throw new Error("discovery test must not launch review sessions");
+        },
+      },
+    });
+
+    const firstPass = await discoveryPass(runtime, repositories, read);
+    expect(firstPass.length).toBeLessThanOrEqual(100);
+    expect(firstPass).toEqual(expect.arrayContaining(merged));
+    expect(inactive()).toEqual([]);
+  } finally {
+    database.close();
+  }
+}, 30_000);
+
+test("every pull request discovery follows is read within a few passes, merged without fix included", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pullRequests = new Map<number, PullRequestData>();
+    const requestTimes = new Map<number, string | undefined>();
+    const reviews = new Map<number, readonly PullRequestReview[]>();
+    const commits = new Map<number, readonly string[]>();
+    // Merged with the account's requested changes on its final commit: the "merged without fix" card.
+    const unfixed = 2000;
+    pullRequests.set(unfixed, pullRequest(unfixed, "MERGED", head("a")));
+    reviews.set(unfixed, [review("CHANGES_REQUESTED", head("a"))]);
+    commits.set(unfixed, [head("a")]);
+    finishedJob(repositories, database, unfixed, head("a"), "2026-10-01T00:00:00.000Z");
+    // Merged after a fix: no card.
+    const fixed = 2001;
+    pullRequests.set(fixed, pullRequest(fixed, "MERGED", head("c")));
+    reviews.set(fixed, [review("CHANGES_REQUESTED", head("a"))]);
+    commits.set(fixed, [head("a"), head("c")]);
+    finishedJob(repositories, database, fixed, head("c"), "2026-10-02T00:00:00.000Z");
+    // GitHub cannot read this one: it records nothing and must not hold the others back.
+    const unreadable = 3000;
+    finishedJob(repositories, database, unreadable, head("d"), "2026-10-03T00:00:00.000Z");
+    // A merged pull request whose only trace is a completed review discovery found.
+    const remote = 4000;
+    pullRequests.set(remote, pullRequest(remote, "MERGED", head("e")));
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: remote,
+      headSha: head("e"),
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: reviewAt,
+      observedAt: "2026-10-01T00:00:00.000Z",
+    });
+    busyHistory(repositories, database, pullRequests, requestTimes);
+    // Open pull requests with newer completed reviews, read again on every pass.
+    for (let number = 5001; number <= 5080; number += 1) {
+      pullRequests.set(number, pullRequest(number, "OPEN", head("f")));
+      requestTimes.set(number, undefined);
+      reviews.set(number, [review("APPROVED", head("f"))]);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: head("f"),
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt: reviewAt,
+      });
+    }
+    const shown = (): readonly number[] =>
+      (repositories.dashboardStatus().cards ?? [])
+        .map((card) => card.pullRequestNumber)
+        .filter((number) => [unfixed, fixed, remote].includes(number));
+    expect(shown()).toEqual([remote]);
+    const read: number[] = [];
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-sweep" },
+      seams: {
+        gateway: countingGateway(pullRequests, reviews, commits, requestTimes, read),
+        runReviewSession: async () => {
+          throw new Error("discovery test must not launch review sessions");
+        },
+      },
+    });
+
+    const reached = new Set<number>();
+    for (let pass = 0; pass < 4; pass += 1) {
+      const passRead = await discoveryPass(runtime, repositories, read);
+      expect(passRead.length).toBeLessThanOrEqual(100);
+      for (const number of passRead) reached.add(number);
+    }
+    expect([...pullRequests.keys(), unreadable].filter((number) => !reached.has(number))).toEqual([]);
+    expect(shown()).toEqual([unfixed]);
+    expect(
+      (repositories.dashboardStatus().cards ?? []).find((card) => card.pullRequestNumber === unfixed),
+    ).toMatchObject({ kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX" });
+  } finally {
+    database.close();
+  }
+}, 60_000);

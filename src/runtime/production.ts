@@ -580,6 +580,11 @@ async function createProductionRoleRuntime(
       throw new Error("Authenticated GitHub completed-review evidence is unavailable");
     }
     const storedSnapshots = options.repositories.listOpenCompletedReviewSnapshots();
+    const terminalCandidates = options.repositories.listTerminalReviewCandidates(repository.id);
+    const candidates = new Map<number, string>();
+    // A pull request with an Inactive card is read first: its closure or merge hides the card.
+    for (const candidate of terminalCandidates.filter((terminal) => terminal.inactiveCard).slice(0, 100))
+      candidates.set(candidate.pullRequestNumber, candidate.headSha);
     const candidateClasses: Array<Array<readonly [number, string]>> = [];
     if (scope === "all" && gateway.listReviewRequestedPullRequests) {
       candidateClasses.push(
@@ -589,14 +594,18 @@ async function createProductionRoleRuntime(
       );
     }
     candidateClasses.push(
-      options.repositories
-        .listTerminalReviewCandidates(repository.id)
+      terminalCandidates
+        .filter((candidate) => !candidate.inactiveCard)
         .map((candidate) => [candidate.pullRequestNumber, candidate.headSha] as const),
     );
+    // Least recently recorded first (they are listed newest first): each
+    // observation records a newer snapshot, so every pass moves on to the
+    // ones it did not reach.
     if (scope === "all")
       candidateClasses.push(
         storedSnapshots
           .filter((snapshot) => snapshot.repositoryId === repository.id)
+          .reverse()
           .map((snapshot) => [snapshot.pullRequestNumber, snapshot.headSha] as const),
       );
     if (scope === "all" && gateway.listReviewedByMePullRequests) {
@@ -606,7 +615,6 @@ async function createProductionRoleRuntime(
         ),
       );
     }
-    const candidates = new Map<number, string>();
     for (
       let index = 0;
       candidates.size < 100 && candidateClasses.some((candidateClass) => index < candidateClass.length);
