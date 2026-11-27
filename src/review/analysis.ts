@@ -165,8 +165,16 @@ function closingBrace(value: string, start: number): number | undefined {
  * searched inside, so a nested object is not mistaken for the result.
  */
 export function parseResultJson(stdout: string): unknown {
+  const parsed = resultJsonCandidates(stdout);
+  if (parsed.length > 1) throw new ReviewResultError("ambiguous_json");
+  if (!parsed.length) throw new ReviewResultError("not_json");
+  return parsed[0];
+}
+
+/** The final text as JSON, or else every top-level `{…}` span in it that parses. */
+export function resultJsonCandidates(stdout: string): unknown[] {
   try {
-    return JSON.parse(stdout);
+    return [JSON.parse(stdout)];
   } catch {}
   const parsed: unknown[] = [];
   for (let start = stdout.indexOf("{"); start !== -1; ) {
@@ -177,9 +185,7 @@ export function parseResultJson(stdout: string): unknown {
     } catch {}
     start = stdout.indexOf("{", end + 1);
   }
-  if (parsed.length > 1) throw new ReviewResultError("ambiguous_json");
-  if (!parsed.length) throw new ReviewResultError("not_json");
-  return parsed[0];
+  return parsed;
 }
 
 /**

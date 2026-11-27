@@ -98,7 +98,7 @@ test("a repair keeps the finding count, every disposition and the verdict", () =
 
 test("before any result passes, the readable JSON's counts and a severe non-approval are kept", () => {
   const raw = rawSubstance(JSON.stringify({ ...analysis([{ blocking: true }]), schemaVersion: 2 }))!;
-  expect(raw).toMatchObject({ checked: false, verdict: "CHANGES_REQUESTED", count: 1, blocking: 1, severe: true });
+  expect(raw).toMatchObject({ checked: false, nonApproval: true, count: 1, blocking: 1, severe: true });
   expect(sameSubstance(raw, analysisSubstance(parsed(analysis([{ blocking: true, severity: "P2" }]))))).toBeTrue();
   expect(sameSubstance(raw, analysisSubstance(parsed(analysis([]))))).toBeFalse();
   // A repair may not turn a blocking finding into an approval.
@@ -121,7 +121,53 @@ test("before any result passes, the readable JSON's counts and a severe non-appr
 test("a fenced or prose-wrapped result is read the way the host check reads it", () => {
   const body = JSON.stringify({ ...analysis([{ blocking: true }]), schemaVersion: 2 });
   for (const text of [body, `\`\`\`json\n${body}\n\`\`\``, `Here is the result:\n${body}`])
-    expect(rawSubstance(text)).toMatchObject({ count: 1, blocking: 1, verdict: "CHANGES_REQUESTED" });
+    expect(rawSubstance(text)).toMatchObject({ count: 1, blocking: 1, nonApproval: true });
+});
+
+test("an unchecked result cannot shed a severe finding through ambiguity, a null verdict or a non-boolean flag", () => {
+  const approval = analysisSubstance(parsed(analysis([])));
+  const keptApproval = analysisSubstance(parsed(analysis([{ blocking: false, severity: "P0" }])));
+  // Two top-level objects (ambiguous_json): the baseline is the largest of them.
+  const blocking = JSON.stringify(analysis([{ blocking: true, severity: "P0" }]));
+  const ambiguous = rawSubstance(`${blocking}\n\nEarlier draft: ${blocking}`)!;
+  expect(checkNativeReviewAnalysis(`${blocking}\n\nEarlier draft: ${blocking}`, head, base)).toMatchObject({
+    error: { code: "ambiguous_json" },
+  });
+  expect(ambiguous).toMatchObject({ count: 1, blocking: 1, severe: true });
+  expect(sameSubstance(ambiguous, approval)).toBeFalse();
+  expect(sameSubstance(ambiguous, keptApproval)).toBeFalse();
+  expect(
+    rawSubstance(
+      `${JSON.stringify(analysis([]))} ${JSON.stringify(analysis([{ blocking: true }, { blocking: true }]))}`,
+    ),
+  ).toMatchObject({ count: 2, blocking: 2 });
+  // A present verdict other than exactly APPROVED, null included, is a non-approval.
+  const nullVerdict = rawSubstance(
+    JSON.stringify({ ...analysis([{ blocking: false, severity: "P0" }]), verdict: null }),
+  )!;
+  expect(nullVerdict.nonApproval).toBeTrue();
+  expect(sameSubstance(nullVerdict, keptApproval)).toBeFalse();
+  // A P0 or P1 that does not say exactly `blocking: false` counts as blocking.
+  const { verdict: _omitted, ...noVerdict } = analysis([{ blocking: true, severity: "P0" }]);
+  const stringFlag = rawSubstance(
+    JSON.stringify({ ...noVerdict, findings: noVerdict.findings.map((finding) => ({ ...finding, blocking: "true" })) }),
+  )!;
+  expect(stringFlag).toMatchObject({ nonApproval: false, blocking: 1 });
+  expect(sameSubstance(stringFlag, keptApproval)).toBeFalse();
+  expect(
+    sameSubstance(stringFlag, analysisSubstance(parsed(analysis([{ blocking: true, severity: "P0" }])))),
+  ).toBeTrue();
+  // A P2 or P3 with a non-boolean flag does not count.
+  const minorFlag = rawSubstance(
+    JSON.stringify({
+      ...noVerdict,
+      findings: analysis([{ blocking: true, severity: "P3" }]).findings.map((finding) => ({
+        ...finding,
+        blocking: "yes",
+      })),
+    }),
+  )!;
+  expect(minorFlag.blocking).toBe(0);
 });
 
 test("evidence steering names only findings whose file does not hold the quote", async () => {

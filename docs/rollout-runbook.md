@@ -397,10 +397,10 @@ new critic task beside the unfinished cohort, would let conclusions reach critic
 that have not submitted yet. The coordinator has no `irc` tool, so the SDK writes
 the session's compact context (its user, developer and assistant text) to the
 `local://subagents/context.md` every critic is told to read, on every task call.
-The review process freezes that context at its first use, the initial cohort's
-call, so a relaunched critic or a later countercheck reads exactly what the
-initial critics read, never the coordinator's interim text or the host's steering
-messages. The retained diagnostics count these failures by a fixed cause
+The review process renders that context only from the conversation through the
+host's prompt and keeps it, so every critic, initial or relaunched, and every
+countercheck reads the same context, never the coordinator's text (a review it
+wrote before launching any critic included) or the host's steering messages. The retained diagnostics count these failures by a fixed cause
 code (`criticEvidence.criticFailures`). Afterward factual resumes and new critic
 counterchecks remain available. The final message must be emitted after this
 barrier and with no pending/running/queued/paused child work, checked again at handoff.
@@ -427,11 +427,13 @@ judged on the last assistant message it produced, taken from the session's event
 (compaction rewrites the message list). A repair may not change the finding count,
 the multiset of findings' severity, blocking and axes, or the verdict of the first
 result that passed the result check. Before one does, the first readable result
-(fenced or prose-wrapped JSON included, as the host check reads it) fixes the
-finding count (unless the rule that failed was the findings list's own bound),
-a blocking count that may not drop, and, when it has a P0 or P1 finding and does
-not approve, that it may not become an approval: a `verdict_mismatch` there is
-cleared only by marking the finding blocking. The coordinator is asked once to
+(every JSON object the host check could read in it, fenced, prose-wrapped or
+several at once) fixes the largest finding count any states (unless the rule that
+failed was the findings list's own bound), the largest blocking count, which may
+not drop (a P0 or P1 counts unless it says exactly `blocking: false`), and, when
+one has a P0 or P1 finding and one states a verdict other than exactly APPROVED
+(`null` included), that it may not become an approval: a `verdict_mismatch` there
+is cleared only by marking the finding blocking. The coordinator is asked once to
 restore them and the run fails if it does not. A result bound to other commits is not steered; it is
 handed to the host unchanged, which rejects it. A hard critic-gate rejection, an
 axis whose relaunch bound is spent, or a reason still failing after the third

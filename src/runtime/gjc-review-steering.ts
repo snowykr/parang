@@ -1,8 +1,8 @@
 import { fileURLToPath } from "node:url";
 import {
   type NativeReviewAnalysis,
-  parseResultJson,
   type ReviewResultError,
+  resultJsonCandidates,
   validateNativeReviewEvidence,
 } from "../review/analysis.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
@@ -119,10 +119,15 @@ export async function rejectedEvidence(analysis: NativeReviewAnalysis, read: Rea
 export interface ReviewSubstance {
   /** True when every finding and the verdict were read from a result that passed the result check. */
   readonly checked: boolean;
-  /** The verdict the result states, or null when it states none. */
+  /** The verdict a checked result states; null for an unchecked one. */
   readonly verdict: string | null;
+  /** Whether the result states a verdict other than exactly APPROVED (`null` included). */
+  readonly nonApproval: boolean;
   readonly count: number;
-  /** Findings that say `blocking: true`; a repair may not lower it. */
+  /**
+   * Blocking findings; a repair may not lower it. For an unchecked result, a P0
+   * or P1 finding counts unless it says exactly `blocking: false`.
+   */
   readonly blocking: number;
   /** Whether any finding has severity P0 or P1. */
   readonly severe: boolean;
@@ -130,44 +135,52 @@ export interface ReviewSubstance {
   readonly dispositions: readonly string[];
 }
 
-type FindingLike = { severity?: unknown; blocking?: unknown; axes?: unknown };
-function substance(checked: boolean, verdict: unknown, findings: readonly FindingLike[]): ReviewSubstance {
+type FindingLike = { severity?: unknown; blocking?: unknown; axes?: unknown } | null;
+const isSevere = (finding: FindingLike) => finding?.severity === "P0" || finding?.severity === "P1";
+
+export function analysisSubstance(analysis: NativeReviewAnalysis): ReviewSubstance {
   return {
-    checked,
-    verdict: typeof verdict === "string" ? verdict : null,
-    count: findings.length,
-    blocking: findings.filter((finding) => finding?.blocking === true).length,
-    severe: findings.some((finding) => finding?.severity === "P0" || finding?.severity === "P1"),
-    dispositions: findings
-      .map((finding) =>
-        JSON.stringify([
-          finding?.severity,
-          finding?.blocking,
-          Array.isArray(finding?.axes) ? [...new Set(finding.axes)].sort() : finding?.axes,
-        ]),
-      )
+    checked: true,
+    verdict: analysis.verdict,
+    nonApproval: analysis.verdict !== "APPROVED",
+    count: analysis.findings.length,
+    blocking: analysis.findings.filter((finding) => finding.blocking).length,
+    severe: analysis.findings.some(isSevere),
+    dispositions: analysis.findings
+      .map((finding) => JSON.stringify([finding.severity, finding.blocking, [...new Set(finding.axes)].sort()]))
       .sort(),
   };
 }
 
-export function analysisSubstance(analysis: NativeReviewAnalysis): ReviewSubstance {
-  return substance(true, analysis.verdict, analysis.findings);
-}
-
 /**
- * What a result that fails the result check still states, read from the JSON
- * the host check reads (fenced or prose-wrapped included), or undefined when
- * that JSON has no findings list.
+ * What a result that fails the result check still states, read from every JSON
+ * object the host check could read in it (the whole text, or each top-level
+ * `{…}` span, so two objects are not a way around it): the largest finding and
+ * blocking counts any of them states, whether any has a P0 or P1 finding, and
+ * whether any states a verdict other than APPROVED. Undefined when none has a
+ * findings list.
  */
 export function rawSubstance(text: string): ReviewSubstance | undefined {
-  let parsed: unknown;
-  try {
-    parsed = parseResultJson(text);
-  } catch {
-    return undefined;
-  }
-  const result = parsed as { findings?: unknown; verdict?: unknown } | null;
-  return Array.isArray(result?.findings) ? substance(false, result.verdict, result.findings) : undefined;
+  const results = resultJsonCandidates(text)
+    .map((value) => value as { findings?: unknown; verdict?: unknown } | null)
+    .filter((result) => Array.isArray(result?.findings));
+  if (results.length === 0) return undefined;
+  const findings = results.map((result) => result!.findings as FindingLike[]);
+  return {
+    checked: false,
+    verdict: null,
+    nonApproval: results.some((result) => Object.hasOwn(result as object, "verdict") && result!.verdict !== "APPROVED"),
+    count: Math.max(...findings.map((list) => list.length)),
+    blocking: Math.max(
+      ...findings.map(
+        (list) =>
+          list.filter((finding) => finding?.blocking === true || (isSevere(finding) && finding?.blocking !== false))
+            .length,
+      ),
+    ),
+    severe: findings.some((list) => list.some(isSevere)),
+    dispositions: [],
+  };
 }
 
 /** Whether `next`, a result that passed the result check, keeps everything `baseline` established. */
@@ -178,15 +191,10 @@ export function sameSubstance(baseline: ReviewSubstance, next: ReviewSubstance):
       baseline.verdict === next.verdict &&
       baseline.dispositions.every((disposition, index) => disposition === next.dispositions[index])
     );
-  // An unchecked result's own verdict is not authoritative, but one that asked for
-  // changes with a P0 or P1 finding may not become an approval: a verdict mismatch
-  // there is cleared only by marking the finding blocking.
-  return !(
-    baseline.severe &&
-    baseline.verdict !== null &&
-    baseline.verdict !== "APPROVED" &&
-    next.verdict === "APPROVED"
-  );
+  // An unchecked result's own verdict is not authoritative, but one that did not
+  // approve with a P0 or P1 finding may not become an approval: a verdict
+  // mismatch there is cleared only by marking the finding blocking.
+  return !(baseline.severe && baseline.nonApproval && !next.nonApproval);
 }
 
 const HOST = "[Parang review host]";

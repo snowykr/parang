@@ -111,6 +111,18 @@ const submitted: Turn = { text: "Submitted." };
 /** Every critic submits through `yield` on its first request. */
 const yieldingCritic: Critic = (_axis, toolResults) =>
   toolResults.length === 0 ? submit({ findings: [], coverage: "Scripted." }) : submitted;
+const readContext: Turn = { tools: [{ name: "read", arguments: { path: "local://subagents/context.md" } }] };
+/** Each critic reads the shared context file the SDK writes on every task call, hands it to `seen`, then submits. */
+const readingCritic =
+  (seen: (axis: Axis, context: string) => void): Critic =>
+  (axis, toolResults) => {
+    if (toolResults.length === 0) return readContext;
+    if (toolResults.length === 1) {
+      seen(axis, toolResults[0]!);
+      return submit({ findings: [] });
+    }
+    return submitted;
+  };
 /** A1 follows `a1`; the other critics submit normally. */
 const a1Critic =
   (a1: (toolResults: string[], call: number) => CriticReply): Critic =>
@@ -445,11 +457,23 @@ test.concurrent(
 );
 
 test.concurrent(
-  "a coordinator that never schedules critics is steered to launch them",
+  "a coordinator that never schedules critics is steered to launch them, which read only the host's prompt as context",
   async () => {
-    const result = await runRealReview([unplannedTask, final, initialTask, awaitCritics, final]);
-    expectAdmitted(result, 1, "spawn_gate", failures(), steered({ critic_launch: 1 }));
+    // The coordinator returns its own review without any task call; the steered
+    // critics each read the shared context file before submitting.
+    const contexts = new Map<Axis, string>();
+    const result = await runRealReview(
+      [final, initialTask, awaitCritics, final],
+      readingCritic((axis, context) => contexts.set(axis, context)),
+    );
+    expectAdmitted(result, 0, null, failures(), steered({ critic_launch: 1 }), FINAL, false);
     expect(steeringSent(result)[0]).toContain("task ids exactly A1, A2, A3, A4 and A5");
+    expect([...contexts.keys()].sort()).toEqual([...AXES]);
+    for (const context of contexts.values()) {
+      expect(context).toContain("Review this pull request.");
+      expect(context).not.toContain("Scripted review.");
+      expect(context).not.toContain("[Parang review host]");
+    }
   },
   RUN_TIMEOUT,
 );
@@ -613,7 +637,6 @@ test.concurrent(
     // A1 reads the shared context file the SDK writes on every task call, then
     // gives up; its replacement reads it again after the coordinator returned
     // its result text and was steered to relaunch.
-    const readContext: Turn = { tools: [{ name: "read", arguments: { path: "local://subagents/context.md" } }] };
     const contexts: { initial?: string; relaunched?: string } = {};
     const result = await runRealReview(
       [initialTask, awaitCritics, final, relaunch("A1"), awaitCritics, final],

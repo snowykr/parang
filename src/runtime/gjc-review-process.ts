@@ -190,14 +190,19 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
   });
   // The coordinator has no `irc` tool, so every task call writes the session's
   // compact context (its user, developer and assistant text) to the
-  // `local://subagents/context.md` every critic is told to read. Freeze it at
-  // its first use, the initial cohort's call: a relaunched critic or a later
-  // countercheck then reads what the initial critics read, never the
-  // coordinator's interim conclusions or the host's steering messages.
-  const compactContext = session.formatCompactContext.bind(session);
+  // `local://subagents/context.md` every critic is told to read. Render it from
+  // the conversation only through the host's prompt, the first user message,
+  // and keep that: every critic, initial or relaunched, and every countercheck
+  // reads the same context, never the coordinator's text (a review it wrote
+  // before launching critics included) or the host's steering messages.
+  const renderCompactContext = session.formatCompactContext;
   let frozenContext: string | undefined;
   session.formatCompactContext = () => {
-    frozenContext ??= compactContext();
+    if (frozenContext === undefined) {
+      const messages = session.messages;
+      const prompt = messages.findIndex((message) => message.role === "user");
+      frozenContext = renderCompactContext.call({ messages: messages.slice(0, prompt + 1) } as typeof session);
+    }
     return frozenContext;
   };
   let observationFailure: Error | undefined;
