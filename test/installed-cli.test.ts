@@ -161,6 +161,7 @@ test("isolated user-prefix executable supports every command outside the checkou
       ["review", "show"],
       ["review", "cancel"],
       ["review", "retry"],
+      ["review", "priority"],
       ["repo", "list"],
       ["repo", "show"],
       ["repo", "add"],
