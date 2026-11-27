@@ -53,6 +53,7 @@ export const REVIEW_RESULT_ERROR_CODES = [
   "evidence_path",
   "evidence_line",
   "evidence_range",
+  "verdict_mismatch",
 ] as const;
 export type ReviewResultErrorCode = (typeof REVIEW_RESULT_ERROR_CODES)[number];
 /**
@@ -83,6 +84,7 @@ const MESSAGES: Readonly<Record<ReviewResultErrorCode, string>> = {
   evidence_path: "Finding evidence requires a repository-relative path",
   evidence_line: "Invalid finding evidence range",
   evidence_range: "Invalid finding evidence range",
+  verdict_mismatch: "Review verdict contradicts the findings",
 };
 
 /**
@@ -185,7 +187,10 @@ function parseResultJson(stdout: string): unknown {
  * unambiguous, else throws a `ReviewResultError`:
  * - the one JSON object in fenced or prose-wrapped text is the result;
  * - keys the schema does not name are ignored;
- * - every verdict is derived from the blocking findings, whatever the result says;
+ * - every verdict is derived from the blocking findings: one they request changes
+ *   for becomes CHANGES_REQUESTED whatever the result says, but one they approve
+ *   must say APPROVED or be absent, since a missing `blocking: true` must never
+ *   publish an approval;
  * - an over-long summary, explanation, axis coverage, verification or limitation
  *   entry is cut to its bound with an ellipsis;
  * - duplicate finding axes collapse and a leading `./` leaves an evidence path.
@@ -246,21 +251,40 @@ export function parseNativeReviewAnalysis(stdout: string, headSha: string, baseS
       },
     };
   });
+  /** A verdict the findings approve must not say otherwise; one they reject is corrected. */
+  const derive = (owner: Record<string, unknown>, blocked: boolean, path: string): Verdict => {
+    if (blocked) return "CHANGES_REQUESTED";
+    if (Object.hasOwn(owner, "verdict") && owner.verdict !== "APPROVED")
+      throw new ReviewResultError("verdict_mismatch", path);
+    return "APPROVED";
+  };
+  const verdict = derive(
+    result,
+    findings.some((finding) => finding.blocking),
+    "verdict",
+  );
   const axisObject = object(result.axes, REVIEW_AXES, "axes");
   const axes = Object.fromEntries(
     REVIEW_AXES.map((axis) => {
       const entry = object(axisObject[axis], ["coverage"], `axes.${axis}`);
-      const verdict = findings.some((finding) => finding.blocking && finding.axes.includes(axis))
-        ? "CHANGES_REQUESTED"
-        : "APPROVED";
-      return [axis, { verdict, coverage: text(entry.coverage, 1_000, `axes.${axis}.coverage`, true) }];
+      return [
+        axis,
+        {
+          verdict: derive(
+            entry,
+            findings.some((finding) => finding.blocking && finding.axes.includes(axis)),
+            `axes.${axis}.verdict`,
+          ),
+          coverage: text(entry.coverage, 1_000, `axes.${axis}.coverage`, true),
+        },
+      ];
     }),
   ) as NativeReviewAnalysis["axes"];
   return {
     schemaVersion: 1,
     headSha,
     baseSha,
-    verdict: findings.some((finding) => finding.blocking) ? "CHANGES_REQUESTED" : "APPROVED",
+    verdict,
     summary: text(result.summary, 1_024, "summary", true),
     findings,
     verification: list(result.verification, 25, "verification").map((entry, index) =>

@@ -97,6 +97,7 @@ const MESSAGES: Record<ReviewResultErrorCode, string> = {
   evidence_path: "Finding evidence requires a repository-relative path",
   evidence_line: "Invalid finding evidence range",
   evidence_range: "Invalid finding evidence range",
+  verdict_mismatch: "Review verdict contradicts the findings",
 };
 
 /** Every rule with the final texts it rejects and the location it names. */
@@ -202,6 +203,23 @@ const REJECTIONS: Record<ReviewResultErrorCode, readonly (readonly [stdout: stri
     [json(withEvidence({ endLine: 1 })), "findings[0].evidence.endLine"],
     [json(withEvidence({ endLine: 103 })), "findings[0].evidence.endLine"],
   ],
+  // Findings that approve never publish an approval the result does not state:
+  // the result may have left out a `blocking: true`.
+  verdict_mismatch: [
+    [json({ ...fixture(), verdict: "CHANGES_REQUESTED" }), "verdict"],
+    [json({ ...withFinding({ blocking: false }), axes: fixture().axes }), "verdict"],
+    [json({ ...fixture(), verdict: "approve" }), "verdict"],
+    [json({ ...fixture(), verdict: null }), "verdict"],
+    [
+      json({ ...fixture(), axes: { ...fixture().axes, A3: { verdict: "CHANGES_REQUESTED", coverage: "x" } } }),
+      "axes.A3.verdict",
+    ],
+    [
+      json({ ...withFinding(), axes: { ...withFinding().axes, A4: { verdict: "REQUEST_CHANGES", coverage: "x" } } }),
+      "axes.A4.verdict",
+    ],
+    [json({ ...withFinding({ blocking: false }), verdict: "APPROVED" }), "axes.A2.verdict"],
+  ],
 };
 
 test("every rule has a fixed code and rejection cases", () => {
@@ -266,26 +284,32 @@ function expectNormalizes(stdout: string, perfect: ReturnType<typeof fixture>) {
   expect(parse(normalized)).toEqual(normalized);
 }
 
-test("derives every axis and the overall verdict from the blocking findings", () => {
+test("derives a verdict the blocking findings request changes for, and an absent one", () => {
   const perfect = withFinding();
+  perfect.axes.A3!.coverage = "A3: covered.";
   const stale = withFinding();
   stale.verdict = "APPROVED";
   stale.axes.A2!.verdict = "APPROVED";
-  stale.axes.A4!.verdict = "CHANGES_REQUESTED";
+  stale.axes.A3!.coverage = "A3: covered.";
   expectNormalizes(json(stale), perfect);
   const malformed: Record<string, unknown> = { ...withFinding(), verdict: "approve" };
   malformed.axes = {
     ...perfect.axes,
-    A2: { coverage: perfect.axes.A2!.coverage },
-    A3: { ...perfect.axes.A3, verdict: 1 },
+    A2: { verdict: 1, coverage: perfect.axes.A2!.coverage },
+    A3: { coverage: perfect.axes.A3!.coverage },
   };
   expectNormalizes(json(malformed), perfect);
-  expectNormalizes(json(without(withFinding(), "verdict")), perfect);
-  // Requesting changes without a blocking finding approves: the verdict follows the findings.
-  const nonBlocking = fixture();
-  nonBlocking.findings = [{ ...finding(), blocking: false }];
-  expectNormalizes(json({ ...nonBlocking, verdict: "CHANGES_REQUESTED" }), nonBlocking);
-  expectNormalizes(json({ ...fixture(), verdict: "CHANGES_REQUESTED" }), fixture());
+  expectNormalizes(json(without(withFinding(), "verdict")), withFinding());
+  const absent = fixture();
+  expectNormalizes(
+    json({
+      ...without(absent, "verdict"),
+      axes: Object.fromEntries(
+        Object.entries(absent.axes).map(([axis, entry]) => [axis, { coverage: entry.coverage }]),
+      ),
+    }),
+    absent,
+  );
 });
 
 test("reads the one JSON object in fenced or prose-wrapped final text", () => {

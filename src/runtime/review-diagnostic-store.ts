@@ -314,7 +314,9 @@ function captureAnalysis(
             ? "commit_binding"
             : code === "missing_field"
               ? "fields"
-              : "schema";
+              : code === "verdict_mismatch"
+                ? "verdict"
+                : "schema";
     // A fixed rule code and a location built from schema names and indices, never model text.
     if (error instanceof ReviewResultError) {
       record.resultRejectionRule = error.code;
