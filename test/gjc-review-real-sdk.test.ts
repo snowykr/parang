@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseReviewExecutionDiagnostics } from "../src/runtime/gjc-review-diagnostics.js";
-import type { ReviewCriticRejection } from "../src/runtime/gjc-review-evidence.js";
+import type { ReviewCriticRejection, ReviewTaskRefusal } from "../src/runtime/gjc-review-evidence.js";
 import { GJC_REVIEW_CRITIC } from "../src/runtime/gjc-review-session.js";
 import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 
@@ -195,7 +195,7 @@ async function runRealReview(coordinator: Turn[]) {
 
 type RealReview = Awaited<ReturnType<typeof runRealReview>>;
 
-function expectAdmitted(result: RealReview, unscheduledInitialCalls: number, lastRefusal: string | null = null): void {
+function expectAdmitted(result: RealReview, unscheduledInitialCalls: number, lastRefusal: ReviewTaskRefusal | null = null): void {
   expect(result.stderr).toBe("");
   expect(result.exitCode).toBe(0);
   expect(result.requests.filter((request) => request.critic)).toHaveLength(5);
@@ -210,7 +210,7 @@ function expectRejected(
   result: RealReview,
   rejection: ReviewCriticRejection,
   unscheduledInitialCalls: number,
-  lastRefusal: string | null = null,
+  lastRefusal: ReviewTaskRefusal | null = null,
 ): void {
   expect(result.exitCode).not.toBe(0);
   expect(result.stderr).toContain("Review required critic evidence is incomplete or invalid");
