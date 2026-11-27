@@ -19,10 +19,49 @@ export const REVIEW_CRITIC_REJECTIONS = [
   "incomplete",
 ] as const;
 export type ReviewCriticRejection = (typeof REVIEW_CRITIC_REJECTIONS)[number];
+/**
+ * Why the SDK answered an initial task call without scheduling a critic, as a
+ * fixed code taken from the start of its answer; the answer text is not kept.
+ */
+export const REVIEW_TASK_REFUSALS = [
+  "spawn_gate",
+  "unknown_agent",
+  "agent_disabled",
+  "invalid_tasks",
+  "invalid_task_ids",
+  "repository_binding",
+  "isolation",
+  "spawn_denied",
+  "background_unavailable",
+  "execution_failed",
+  "other",
+] as const;
+export type ReviewTaskRefusal = (typeof REVIEW_TASK_REFUSALS)[number];
+const TASK_REFUSAL_PREFIXES: ReadonlyArray<readonly [string, ReviewTaskRefusal]> = [
+  ["Task spawn gate rejected", "spawn_gate"],
+  ["Unknown agent", "unknown_agent"],
+  ["Invalid task ids", "invalid_task_ids"],
+  ["Invalid tasks", "invalid_tasks"],
+  ["Session repository binding rejected", "repository_binding"],
+  ["Task isolation is disabled", "isolation"],
+  ["Isolated task execution requires", "isolation"],
+  ["Cannot spawn", "spawn_denied"],
+  ["Subagent background execution is unavailable", "background_unavailable"],
+  ["Task execution failed", "execution_failed"],
+];
+function taskRefusal(result: unknown): ReviewTaskRefusal {
+  const content = record(result)?.content;
+  const first = Array.isArray(content) ? record(content[0]) : undefined;
+  const text = typeof first?.text === "string" ? first.text : "";
+  if (/^Agent "[^"]*" is disabled in settings/.test(text)) return "agent_disabled";
+  return TASK_REFUSAL_PREFIXES.find(([prefix]) => text.startsWith(prefix))?.[1] ?? "other";
+}
 export interface ReviewCriticEvidenceSummary {
   rejection: ReviewCriticRejection | null;
   /** Initial task calls the SDK answered without scheduling any critic. */
   unscheduledInitialCalls: number;
+  /** Why the SDK answered the last of those calls so. */
+  lastRefusal: ReviewTaskRefusal | null;
 }
 const AXES = ["A1", "A2", "A3", "A4", "A5"] as const;
 type Axis = (typeof AXES)[number];
@@ -50,6 +89,7 @@ export class ReviewCriticEvidence {
   private pending: string | null = null;
   private validatedCalls = 0;
   private unscheduled = 0;
+  private lastRefusal: ReviewTaskRefusal | null = null;
   private rejection: ReviewCriticRejection | null = null;
   private failed = false;
   private initialComplete = false;
@@ -70,7 +110,7 @@ export class ReviewCriticEvidence {
   }
 
   summary(): ReviewCriticEvidenceSummary {
-    return { rejection: this.rejection, unscheduledInitialCalls: this.unscheduled };
+    return { rejection: this.rejection, unscheduledInitialCalls: this.unscheduled, lastRefusal: this.lastRefusal };
   }
 
   private settled(): boolean {
@@ -104,7 +144,10 @@ export class ReviewCriticEvidence {
       // without one (spawn gate, unknown agent, binding refusal) launched nothing,
       // so it does not consume the single initial cohort; a corrected call may follow.
       if (record(record(event.result)?.details)?.async !== undefined) this.admitted = true;
-      else if (!this.admitted) this.unscheduled += 1;
+      else if (!this.admitted) {
+        this.unscheduled += 1;
+        this.lastRefusal = taskRefusal(event.result);
+      }
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
       this.candidateReady =

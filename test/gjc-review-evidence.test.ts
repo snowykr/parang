@@ -245,7 +245,7 @@ test("a task call the SDK refuses before scheduling does not consume the initial
   f.complete();
   f.candidate();
   expect(() => f.gate.assertAccepted()).not.toThrow();
-  expect(f.gate.summary()).toEqual({ rejection: null, unscheduledInitialCalls: 1 });
+  expect(f.gate.summary()).toEqual({ rejection: null, unscheduledInitialCalls: 1, lastRefusal: "other" });
 });
 
 test("a scheduled initial call admits the cohort, so another initial call is rejected", () => {
@@ -253,7 +253,7 @@ test("a scheduled initial call admits the cohort, so another initial call is rej
   f.dispatch();
   taskEnd(f, scheduledResult);
   expect(() => f.dispatch()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
-  expect(f.gate.summary()).toEqual({ rejection: "task_repeat", unscheduledInitialCalls: 0 });
+  expect(f.gate.summary()).toEqual({ rejection: "task_repeat", unscheduledInitialCalls: 0, lastRefusal: null });
 });
 
 test("children reported before the call result admit it, even if its result looks refused", () => {
@@ -285,7 +285,7 @@ test("a rejection keeps its first rule and a refused-only run ends incomplete", 
   taskEnd(refused, refusedResult);
   refused.candidate();
   expect(() => refused.gate.assertAccepted()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
-  expect(refused.gate.summary()).toEqual({ rejection: "incomplete", unscheduledInitialCalls: 1 });
+  expect(refused.gate.summary()).toEqual({ rejection: "incomplete", unscheduledInitialCalls: 1, lastRefusal: "other" });
   const action = fixture();
   action.dispatch();
   expect(() => action.event({ type: "tool_execution_start", toolName: "subagent", args: { action: "steer" } })).toThrow(
@@ -299,4 +299,21 @@ test.each(["error", "aborted", "tool"])("nonterminal %s messages cannot authoriz
   f.complete();
   f.candidate(kind === "tool" ? "toolUse" : kind, kind === "tool");
   expect(() => f.gate.assertAccepted()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+});
+
+test("the SDK's refusal is recorded as a fixed code, never its text", () => {
+  for (const [text, code] of [
+    [`Task spawn gate rejected this batch: ${secret}`, "spawn_gate"],
+    [`Unknown agent "critic". Available: ${secret}`, "unknown_agent"],
+    [`Agent "critic" is disabled in settings. ${secret}`, "agent_disabled"],
+    [`Invalid task ids: ${secret}`, "invalid_task_ids"],
+    [`Session repository binding rejected before task discovery: ${secret}`, "repository_binding"],
+    [secret, "other"],
+  ] as const) {
+    const f = fixture();
+    f.dispatch();
+    taskEnd(f, { content: [{ type: "text", text }], details: { results: [] } });
+    expect(f.gate.summary().lastRefusal).toBe(code);
+    expect(JSON.stringify(f.gate.summary())).not.toContain(secret);
+  }
 });
