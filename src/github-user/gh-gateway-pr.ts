@@ -450,6 +450,39 @@ export async function listReviewRequestedPullRequests(
   return [...pullRequests.values()];
 }
 
+/** The numbers of every open pull request of the repository. */
+export async function listOpenPullRequestNumbers(run: Run, repository: RepositoryRef): Promise<readonly number[]> {
+  const numbers: number[] = [];
+  for (let page = 1; page <= OPEN_PULL_REQUEST_PAGE_LIMIT; page += 1) {
+    const pageValues = array(
+      parseJson(
+        (
+          await run([
+            "api",
+            `repos/${repositorySlug(repository)}/pulls?state=open&per_page=${OPEN_PULL_REQUEST_PAGE_SIZE}&page=${page}`,
+            "--method",
+            "GET",
+          ])
+        ).stdout,
+      ),
+      "gh REST open pull requests JSON must be an array",
+    );
+    if (pageValues.length > OPEN_PULL_REQUEST_PAGE_SIZE)
+      throw new Error("gh REST open pull requests page exceeds the supported page size");
+    if (numbers.length + pageValues.length > OPEN_PULL_REQUEST_ITEM_LIMIT)
+      throw new Error("gh REST open pull requests exceed the supported item limit");
+    for (const entry of pageValues) {
+      const value = number(object(entry).number, "number");
+      if (value < 1) throw new Error("gh JSON field number must be a positive integer");
+      numbers.push(value);
+    }
+    if (pageValues.length < OPEN_PULL_REQUEST_PAGE_SIZE) break;
+    if (page === OPEN_PULL_REQUEST_PAGE_LIMIT)
+      throw new Error("gh REST open pull requests pagination exceeded the supported page limit");
+  }
+  return numbers;
+}
+
 /** Lists open pull requests already reviewed by the authenticated account. */
 export async function listReviewedByMePullRequests(
   run: Run,

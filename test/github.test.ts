@@ -1500,3 +1500,20 @@ test("review-request discovery returns an empty result", async () => {
   }));
   await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([]);
 });
+
+test("open pull request numbers page through every open pull request, requested or not", async () => {
+  const calls: string[] = [];
+  const pageOne = Array.from({ length: 100 }, (_, index) => ({ number: index + 1, requested_reviewers: [] }));
+  const pageTwo = [{ number: 101 }, { number: 102 }];
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
+    calls.push(request.args[1]!);
+    return { exitCode: 0, stdout: JSON.stringify(calls.length === 1 ? pageOne : pageTwo), stderr: "" };
+  });
+  const numbers = await gateway.listOpenPullRequestNumbers!({ owner: "acme", repo: "widget" });
+  expect(numbers).toHaveLength(102);
+  expect(numbers.at(-1)).toBe(102);
+  expect(calls).toEqual([
+    "repos/acme/widget/pulls?state=open&per_page=100&page=1",
+    "repos/acme/widget/pulls?state=open&per_page=100&page=2",
+  ]);
+});
