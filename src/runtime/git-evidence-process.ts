@@ -1,12 +1,16 @@
 const MAX_RANGE_BYTES = 1_048_576;
 
-/** Host-only transport. Git inherits the supervisor's process group, never a detached group. */
+/**
+ * Host-only transport. Git inherits the supervisor's process group, never a detached group.
+ * With a start and end line it prints that inclusive range; without them, the whole file.
+ */
 async function readEvidenceRange(args: readonly string[]): Promise<string> {
   const [revision, path, startText, endText] = args;
-  const start = Number(startText);
-  const end = Number(endText);
+  const whole = args.length === 2;
+  const start = whole ? 1 : Number(startText);
+  const end = whole ? Number.POSITIVE_INFINITY : Number(endText);
   if (
-    args.length !== 4 ||
+    (args.length !== 4 && !whole) ||
     !revision ||
     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision) ||
     !path ||
@@ -14,12 +18,13 @@ async function readEvidenceRange(args: readonly string[]): Promise<string> {
     /[\u0000-\u0008\u000A-\u001F\u007F\\:]/.test(path) ||
     path.startsWith("/") ||
     path.split("/").some((part) => !part || part === "." || part === "..") ||
-    !/^[1-9][0-9]*$/.test(startText ?? "") ||
-    !/^[1-9][0-9]*$/.test(endText ?? "") ||
-    !Number.isSafeInteger(start) ||
-    !Number.isSafeInteger(end) ||
-    end < start ||
-    end - start > 100
+    (!whole &&
+      (!/^[1-9][0-9]*$/.test(startText ?? "") ||
+        !/^[1-9][0-9]*$/.test(endText ?? "") ||
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        end < start ||
+        end - start > 100))
   )
     throw new TypeError("Invalid immutable evidence range arguments");
 
@@ -84,7 +89,7 @@ async function readEvidenceRange(args: readonly string[]): Promise<string> {
       }
     }
     // A terminal newline does not invent an additional empty source line.
-    if (!complete) complete = line === end && hasBytes;
+    if (!complete) complete = whole || (line === end && hasBytes);
   } finally {
     // Await native exit directly, independently of Node-compatible pipe-close
     // events. The outer supervisor retains descendant custody on helper crash.

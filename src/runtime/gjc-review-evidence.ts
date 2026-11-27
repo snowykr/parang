@@ -1,3 +1,4 @@
+import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
 import type { AgentSession, AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 
 export const REVIEW_CRITIC_EVIDENCE_ERROR = "Review required critic evidence is incomplete or invalid";
@@ -13,10 +14,16 @@ export const REVIEW_CRITIC_REJECTIONS = [
   "child_id",
   "child_repeat",
   "child_order",
+  /** No longer produced: a failed critic now needs a replacement. Kept for earlier files. */
   "child_failed",
   "child_status",
+  /** No longer produced: a critic that completes without a submission now needs a replacement. Kept for earlier files. */
   "child_yield",
   "incomplete",
+  /** A replacement task call named an axis that does not need one. */
+  "replacement_axis",
+  /** A replacement task call exceeded the per-axis replacement bound. */
+  "replacement_limit",
 ] as const;
 export type ReviewCriticRejection = (typeof REVIEW_CRITIC_REJECTIONS)[number];
 /**
@@ -56,21 +63,130 @@ function taskRefusal(result: unknown): ReviewTaskRefusal {
   if (/^Agent "[^"]*" is disabled in settings/.test(text)) return "agent_disabled";
   return TASK_REFUSAL_PREFIXES.find(([prefix]) => text.startsWith(prefix))?.[1] ?? "other";
 }
+/**
+ * Why a critic failed, aborted or paused, read from the fields the SDK leaves
+ * on its final progress. The progress carries no error text, so each code names
+ * the SDK branch that is consistent with those fields, not a confirmed root cause.
+ */
+export const REVIEW_CRITIC_FAILURE_CAUSES = [
+  /** `setupFailure`: the child failed before its first provider request. */
+  "setup_failure",
+  /** The last yield is `{ error }`: the critic gave up on its own task. */
+  "yield_aborted",
+  /** `retryFailure` with an attempt: provider auto-retry gave up. */
+  "retry_exhausted",
+  /** `retryFailure` at attempt 0: the SDK could not publish the child output. */
+  "output_publication",
+  /** A successful yield without data. */
+  "null_yield",
+  /** A yield with data that still ended failed, such as the SDK placeholder check. */
+  "yield_rejected",
+  /** Failed with no yield and no other fact: a provider or local error, or an empty no-yield exit. */
+  "no_yield",
+  /** Completed without a successful yield that carries data, such as prose only. */
+  "no_submission",
+  /** The SDK scheduled the rest of the task call but could not start this critic. */
+  "not_scheduled",
+  /** Aborted without a yielded abort: the parent signal or an aborted provider stream. */
+  "interrupted",
+  /** The child paused. */
+  "paused",
+  /** Only a lifecycle status was seen, which carries no failure fields. */
+  "unknown",
+] as const;
+export type ReviewCriticFailureCause = (typeof REVIEW_CRITIC_FAILURE_CAUSES)[number];
+/** The SDK's typed provider failure classes, counted for `retry_exhausted`. */
+export const REVIEW_PROVIDER_FAILURE_CLASSES = [
+  "rate_limit",
+  "quota",
+  "auth",
+  "credential",
+  "server",
+  "unknown",
+  "other",
+] as const satisfies readonly FallbackTriggerClass[];
+type UnlistedProviderFailureClass = Exclude<FallbackTriggerClass, (typeof REVIEW_PROVIDER_FAILURE_CLASSES)[number]>;
+// Fails to compile if the pinned SDK adds a class this list does not name.
+export const REVIEW_PROVIDER_FAILURE_CLASSES_COMPLETE: [UnlistedProviderFailureClass] extends [never] ? true : never =
+  true;
+/** Counts only; every key is always present. */
+export interface ReviewCriticFailures {
+  /** Critics of the five axes that failed, aborted or paused before every axis completed. */
+  total: number;
+  /** Replacement critics the SDK scheduled. */
+  replacements: number;
+  byCause: Record<ReviewCriticFailureCause, number>;
+  /** `retry_exhausted` failures by the SDK's class of the last failed attempt, when it typed one. */
+  byFailureClass: Record<FallbackTriggerClass, number>;
+}
 export interface ReviewCriticEvidenceSummary {
   rejection: ReviewCriticRejection | null;
-  /** Initial task calls the SDK answered without scheduling any critic. */
+  /** Task calls before every axis completed (initial or replacement) that the SDK answered without scheduling a critic. */
   unscheduledInitialCalls: number;
   /** Why the SDK answered the last of those calls so. */
   lastRefusal: ReviewTaskRefusal | null;
+  criticFailures: ReviewCriticFailures;
 }
-const AXES = ["A1", "A2", "A3", "A4", "A5"] as const;
-type Axis = (typeof AXES)[number];
-interface InitialCritic {
+
+/** Fixed codes only: no error message, yield data or assignment is read. */
+function failureCause(
+  status: unknown,
+  progress: Record<string, unknown> | undefined,
+): { cause: ReviewCriticFailureCause; failureClass?: FallbackTriggerClass } {
+  if (!progress) return { cause: "unknown" };
+  if (progress.setupFailure !== undefined && progress.setupFailure !== null) return { cause: "setup_failure" };
+  const yielded = record(progress.extractedToolData)?.yield;
+  const last = Array.isArray(yielded) ? record(yielded.at(-1)) : undefined;
+  if (last?.status === "aborted") return { cause: "yield_aborted" };
+  const retry = record(progress.retryFailure);
+  if (retry) {
+    if (retry.attempt === 0) return { cause: "output_publication" };
+    const failureClass = REVIEW_PROVIDER_FAILURE_CLASSES.find((name) => name === retry.failureClass);
+    return { cause: "retry_exhausted", ...(failureClass && { failureClass }) };
+  }
+  if (last?.status === "success") {
+    if (last.data === null || last.data === undefined) return { cause: "null_yield" };
+    if (status === "failed") return { cause: "yield_rejected" };
+  }
+  if (status === "paused") return { cause: "paused" };
+  if (status === "aborted") return { cause: "interrupted" };
+  return { cause: status === "failed" && !last ? "no_yield" : "unknown" };
+}
+
+export const REVIEW_CRITIC_AXES = ["A1", "A2", "A3", "A4", "A5"] as const;
+export type ReviewCriticAxis = (typeof REVIEW_CRITIC_AXES)[number];
+/**
+ * Where the gate stands once the coordinator's turn has ended, without latching
+ * a rejection: what, if anything, the coordinator still has to do.
+ */
+export type ReviewCriticGateState =
+  | { kind: "accepted" }
+  /** A rule rejected; the review cannot recover in this session. */
+  | { kind: "rejected" }
+  /** No critic was ever scheduled: the initial five-task call is still due. */
+  | { kind: "launch" }
+  /** These axes have no completed critic and none running, and each may still be relaunched. */
+  | { kind: "relaunch"; axes: ReviewCriticAxis[] }
+  /** An axis needs a critic but its relaunch bound is spent. */
+  | { kind: "exhausted" }
+  /** Critics are still running or unsettled, or the last final message came before they finished. */
+  | { kind: "await"; settled: boolean };
+const AXES = REVIEW_CRITIC_AXES;
+type Axis = ReviewCriticAxis;
+/** Replacement critics allowed per axis after its initial critic. */
+export const REVIEW_CRITIC_REPLACEMENT_LIMIT = 2;
+interface AxisCritic {
+  /** The current critic of this axis; null until one is bound, and again once a replacement is requested. */
   id: string | null;
   started: boolean;
   submitted: boolean;
   progressCompleted: boolean;
   lifecycleCompleted: boolean;
+  /** The current critic failed and no replacement has been requested. */
+  needsReplacement: boolean;
+  replacements: number;
+  /** Earlier critics of this axis that failed; their late events are ignored. */
+  retired: Set<string>;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -80,24 +196,46 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** Trusted root-SDK observations, never checkpoint-file or model-text authority.
- * Only five identities and closed flags live in memory; no assignments, messages or result data are retained.
+ * Only critic identities, fixed counters and closed flags live in memory; no assignments, messages or result data are retained.
  * This proves dispatch/submission/completion, not semantic quality or independent reasoning.
  */
 export class ReviewCriticEvidence {
   private admitted = false;
-  /** The validated initial task call whose result has not arrived yet. */
-  private pending: string | null = null;
+  /** The validated task call before every axis completed whose result has not arrived yet; `axes` is set for a replacement. */
+  private pending: { id: string; axes: Axis[] | null } | null = null;
   private validatedCalls = 0;
   private unscheduled = 0;
   private lastRefusal: ReviewTaskRefusal | null = null;
+  private readonly failures: ReviewCriticFailures = {
+    total: 0,
+    replacements: 0,
+    byCause: Object.fromEntries(REVIEW_CRITIC_FAILURE_CAUSES.map((cause) => [cause, 0])) as Record<
+      ReviewCriticFailureCause,
+      number
+    >,
+    byFailureClass: Object.fromEntries(REVIEW_PROVIDER_FAILURE_CLASSES.map((name) => [name, 0])) as Record<
+      FallbackTriggerClass,
+      number
+    >,
+  };
   private rejection: ReviewCriticRejection | null = null;
   private failed = false;
+  /** Every axis has a completed, successfully yielded critic. */
   private initialComplete = false;
   private candidateReady = false;
-  private readonly critics = new Map<Axis, InitialCritic>(
+  private readonly critics = new Map<Axis, AxisCritic>(
     AXES.map((axis) => [
       axis,
-      { id: null, started: false, submitted: false, progressCompleted: false, lifecycleCompleted: false },
+      {
+        id: null,
+        started: false,
+        submitted: false,
+        progressCompleted: false,
+        lifecycleCompleted: false,
+        needsReplacement: false,
+        replacements: 0,
+        retired: new Set<string>(),
+      },
     ]),
   );
 
@@ -110,11 +248,71 @@ export class ReviewCriticEvidence {
   }
 
   summary(): ReviewCriticEvidenceSummary {
-    return { rejection: this.rejection, unscheduledInitialCalls: this.unscheduled, lastRefusal: this.lastRefusal };
+    return {
+      rejection: this.rejection,
+      unscheduledInitialCalls: this.unscheduled,
+      lastRefusal: this.lastRefusal,
+      criticFailures: {
+        ...this.failures,
+        byCause: { ...this.failures.byCause },
+        byFailureClass: { ...this.failures.byFailureClass },
+      },
+    };
+  }
+
+  /**
+   * Axes that have no completed critic and none running: every axis before the
+   * initial cohort is scheduled, then the axes whose critic failed and has not
+   * been relaunched. An axis whose replacement bound is spent stays listed;
+   * see `replacementsLeft`.
+   */
+  pendingAxes(): Axis[] {
+    if (this.initialComplete) return [];
+    if (!this.admitted) return [...AXES];
+    return AXES.filter((axis) => this.critics.get(axis)!.needsReplacement);
+  }
+
+  replacementsLeft(axis: Axis): number {
+    return REVIEW_CRITIC_REPLACEMENT_LIMIT - this.critics.get(axis)!.replacements;
+  }
+
+  /** Reads the gate between coordinator turns; unlike `assertAccepted`, never rejects. */
+  state(): ReviewCriticGateState {
+    if (this.failed) return { kind: "rejected" };
+    const settled = this.initialComplete && this.settled();
+    if (settled && this.candidateReady) return { kind: "accepted" };
+    if (!this.admitted) return { kind: "launch" };
+    const axes = this.pendingAxes();
+    if (axes.length === 0) return { kind: "await", settled };
+    return axes.every((axis) => this.replacementsLeft(axis) > 0) ? { kind: "relaunch", axes } : { kind: "exhausted" };
   }
 
   private settled(): boolean {
     return this.statuses().every((status) => status === "completed" || status === "failed" || status === "cancelled");
+  }
+
+  /** Validates a task call made after the initial cohort was scheduled and before every axis completed. */
+  private replacement(ids: unknown[]): Axis[] {
+    if (ids.some((id) => !AXES.includes(id as Axis)) || new Set(ids).size !== ids.length) this.reject("task_shape");
+    const axes = ids as Axis[];
+    if (axes.some((axis) => !this.critics.get(axis)!.needsReplacement)) this.reject("replacement_axis");
+    if (axes.some((axis) => this.critics.get(axis)!.replacements >= REVIEW_CRITIC_REPLACEMENT_LIMIT))
+      this.reject("replacement_limit");
+    for (const axis of axes) {
+      const critic = this.critics.get(axis)!;
+      // An axis whose critic was never scheduled has no identity to retire.
+      if (critic.id !== null) critic.retired.add(critic.id);
+      Object.assign(critic, {
+        id: null,
+        started: false,
+        submitted: false,
+        progressCompleted: false,
+        lifecycleCompleted: false,
+        needsReplacement: false,
+        replacements: critic.replacements + 1,
+      });
+    }
+    return axes;
   }
 
   observeSession(event: AgentSessionEvent): void {
@@ -126,11 +324,13 @@ export class ReviewCriticEvidence {
         if (args?.agent !== "critic" || !Array.isArray(tasks) || tasks.length === 0) this.reject("task_request");
         if (tasks.some((task) => record(task)?.inheritContext !== "none")) this.reject("task_context");
         if (!this.initialComplete) {
-          if (this.admitted || this.pending !== null) this.reject("task_repeat");
+          if (this.pending !== null) this.reject("task_repeat");
           const ids = tasks.map((task) => record(task)?.id);
-          if (tasks.length !== AXES.length || AXES.some((axis) => ids.filter((id) => id === axis).length !== 1))
+          let axes: Axis[] | null = null;
+          if (this.admitted) axes = this.replacement(ids);
+          else if (tasks.length !== AXES.length || AXES.some((axis) => ids.filter((id) => id === axis).length !== 1))
             this.reject("task_shape");
-          this.pending = event.toolCallId;
+          this.pending = { id: event.toolCallId, axes };
           this.validatedCalls += 1;
         }
       } else if (event.toolName === "subagent" && !this.initialComplete) {
@@ -138,13 +338,54 @@ export class ReviewCriticEvidence {
         if (action !== "list" && action !== "inspect" && action !== "await") this.reject("subagent_action");
       }
     }
-    if (event.type === "tool_execution_end" && this.pending !== null && event.toolCallId === this.pending) {
+    if (event.type === "tool_execution_end" && this.pending !== null && event.toolCallId === this.pending.id) {
+      const { axes } = this.pending;
       this.pending = null;
       // The SDK reports scheduled children as background jobs. A call it answers
       // without one (spawn gate, unknown agent, binding refusal) launched nothing,
-      // so it does not consume the single initial cohort; a corrected call may follow.
-      if (record(record(event.result)?.details)?.async !== undefined) this.admitted = true;
-      else if (!this.admitted) {
+      // so it consumes neither the single initial cohort nor a replacement; a
+      // corrected call may follow.
+      const details = record(record(event.result)?.details);
+      const scheduled = details?.async !== undefined;
+      if (scheduled) this.admitted = true;
+      // A scheduled call may still fail to start some of its critics; the SDK
+      // answers each with a failed receipt under the task's id. Those axes need
+      // a relaunch like a failed critic.
+      const unstarted = new Set<Axis>();
+      if (scheduled && Array.isArray(details.results))
+        for (const receipt of details.results.map(record))
+          if (
+            receipt?.status === "failed" &&
+            AXES.includes(receipt.id as Axis) &&
+            (!axes || axes.includes(receipt.id as Axis))
+          )
+            unstarted.add(receipt.id as Axis);
+      for (const axis of unstarted) {
+        const critic = this.critics.get(axis)!;
+        if (critic.id === null && !critic.needsReplacement) {
+          this.failures.total += 1;
+          this.failures.byCause.not_scheduled += 1;
+          critic.needsReplacement = true;
+        }
+      }
+      if (axes) {
+        if (scheduled) this.failures.replacements += axes.length - unstarted.size;
+        else {
+          for (const axis of axes) {
+            const critic = this.critics.get(axis)!;
+            // A child reported before the result proves that axis was scheduled.
+            if (critic.id !== null) {
+              this.failures.replacements += 1;
+              continue;
+            }
+            critic.needsReplacement = true;
+            critic.replacements -= 1;
+            critic.id = [...critic.retired].at(-1)!;
+            critic.retired.delete(critic.id);
+          }
+        }
+      }
+      if (!scheduled && (axes || !this.admitted)) {
         this.unscheduled += 1;
         this.lastRefusal = taskRefusal(event.result);
       }
@@ -159,11 +400,11 @@ export class ReviewCriticEvidence {
     }
   }
 
-  private initial(value: unknown, progress: boolean): InitialCritic | undefined {
+  private initial(value: unknown, progress: boolean): AxisCritic | undefined {
     const payload = record(value);
     if (!payload || payload.agent !== "critic") this.reject("child_agent");
     // A child of a validated initial call proves it was scheduled, even before its result arrives.
-    // Two cohorts still cannot both qualify: each axis binds to the first child identity seen.
+    // Two cohorts still cannot both qualify: each axis binds to one child identity at a time.
     if (!this.admitted && this.validatedCalls === 0) this.reject("child_unadmitted");
     this.admitted = true;
     if (this.initialComplete) return undefined;
@@ -174,6 +415,9 @@ export class ReviewCriticEvidence {
     const match = /(?:^|\.)[0-9]+-(A[1-5])$/.exec(id);
     if (!match) this.reject("child_id");
     const critic = this.critics.get(match[1] as Axis)!;
+    // A failed critic's late events neither count nor block its replacement.
+    if (critic.retired.has(id)) return undefined;
+    // A new identity binds only to an axis whose replacement was requested.
     if (critic.id !== null && critic.id !== id) this.reject("child_id");
     critic.id = id;
     return critic;
@@ -183,6 +427,25 @@ export class ReviewCriticEvidence {
     this.initialComplete = [...this.critics.values()].every(
       (critic) => critic.started && critic.submitted && critic.progressCompleted && critic.lifecycleCompleted,
     );
+  }
+
+  /** Counts a critic outcome once per identity and leaves its axis for a replacement. */
+  private fail(
+    critic: AxisCritic,
+    status: unknown,
+    progress: Record<string, unknown> | undefined,
+    known?: ReviewCriticFailureCause,
+  ): void {
+    if (!critic.needsReplacement) {
+      const { cause, failureClass } = known ? { cause: known } : failureCause(status, progress);
+      this.failures.total += 1;
+      this.failures.byCause[cause] += 1;
+      if (failureClass) this.failures.byFailureClass[failureClass] += 1;
+    }
+    critic.needsReplacement = true;
+    critic.submitted = false;
+    critic.progressCompleted = false;
+    critic.lifecycleCompleted = false;
   }
 
   observeLifecycle(value: unknown): void {
@@ -195,8 +458,9 @@ export class ReviewCriticEvidence {
       critic.started = true;
     } else if (status === "completed") {
       if (!critic.started) this.reject("child_order");
-      critic.lifecycleCompleted = true;
-    } else this.reject("child_failed"); // An initial failure requires a fresh cohort, not a conclusion-informed resume.
+      if (!critic.needsReplacement) critic.lifecycleCompleted = true;
+    } else if (status === "failed" || status === "aborted" || status === "paused") this.fail(critic, status, undefined);
+    else this.reject("child_status");
     this.complete();
   }
 
@@ -208,8 +472,8 @@ export class ReviewCriticEvidence {
     const progress = record(record(value)?.progress);
     if (progress?.agent !== "critic") this.reject("child_agent");
     const status = progress.status;
-    if (status === "failed" || status === "aborted" || status === "paused") this.reject("child_failed");
-    if (status === "completed") {
+    if (status === "failed" || status === "aborted" || status === "paused") this.fail(critic, status, progress);
+    else if (status === "completed") {
       if (!critic.started) this.reject("child_order");
       const yielded = record(progress.extractedToolData)?.yield;
       const last = Array.isArray(yielded) ? record(yielded.at(-1)) : undefined;
@@ -219,9 +483,12 @@ export class ReviewCriticEvidence {
         last.data === undefined ||
         (last.error !== null && last.error !== undefined)
       )
-        this.reject("child_yield");
-      critic.submitted = true;
-      critic.progressCompleted = true;
+        // Like a failed critic, a completion without a submission leaves its axis for a relaunch.
+        this.fail(critic, status, progress, "no_submission");
+      else if (!critic.needsReplacement) {
+        critic.submitted = true;
+        critic.progressCompleted = true;
+      }
     } else if (status !== "pending" && status !== "running") this.reject("child_status");
     this.complete();
   }

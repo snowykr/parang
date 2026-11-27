@@ -4,16 +4,31 @@ import "./review-process-hardening.js";
 import { closeSync, ftruncateSync, openSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "@gajae-code/ai/core";
+import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { setProjectDir } from "@gajae-code/utils/dirs";
+import { checkNativeReviewAnalysis } from "../review/analysis.js";
 import { ReviewDiagnosticsObserver } from "./gjc-review-diagnostics.js";
 import { REVIEW_CRITIC_EVIDENCE_ERROR, ReviewCriticEvidence } from "./gjc-review-evidence.js";
-import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
+import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
 import {
   REVIEW_CREDENTIAL_HEADER,
   type ReviewCredentialSnapshot,
   reviewConfigValueResolver,
 } from "./gjc-review-provider-view.js";
+import {
+  admittedCommits,
+  analysisSubstance,
+  emptySteeringSummary,
+  REVIEW_STEERING_TURN_LIMIT,
+  type ReviewSteeringReason,
+  type ReviewSubstance,
+  rawSubstance,
+  rejectedEvidence,
+  reviewEvidenceReader,
+  sameSubstance,
+  steeringMessages,
+} from "./gjc-review-steering.js";
 import { disableProcessDumpable } from "./process-hardening.js";
 import { writeReviewExecutionDiagnostics } from "./review-diagnostic-store.js";
 import { sendReviewTerminalAnalysis } from "./review-terminal-handoff.js";
@@ -54,11 +69,16 @@ export function detachReviewStdin(): void {
   } catch {}
 }
 
+/** A configuration the review process refuses; it exits with `REVIEW_CONFIG_EXIT_CODE`. */
+export class ReviewConfigurationError extends Error {
+  override readonly name = "ReviewConfigurationError";
+}
+
 /** The host prepends its credential envelope; the model prompt is the remainder. */
 export function splitReviewStdin(stdin: string): { credentials?: string; prompt: string } {
   if (!stdin.startsWith(REVIEW_CREDENTIAL_HEADER)) return { prompt: stdin };
   const end = stdin.indexOf("\n", REVIEW_CREDENTIAL_HEADER.length);
-  if (end === -1) throw new Error("Review credential envelope is incomplete");
+  if (end === -1) throw new ReviewConfigurationError("Review credential envelope is incomplete");
   return {
     credentials: stdin.slice(REVIEW_CREDENTIAL_HEADER.length, end),
     prompt: stdin.slice(end + 1),
@@ -81,10 +101,10 @@ interface ReviewCredentialState {
 export async function createReviewCredentialState(encoded: string): Promise<ReviewCredentialState> {
   const snapshot = JSON.parse(encoded) as ReviewCredentialSnapshot;
   if (snapshot.version !== 2 || snapshot.broker === null)
-    throw new Error("Review credential envelope requires a host auth broker");
+    throw new ReviewConfigurationError("Review credential envelope requires a host auth broker");
   const client = new AuthBrokerClient({ url: snapshot.broker.url, token: snapshot.broker.token });
   const initial = await client.fetchSnapshot();
-  if (initial.status !== 200) throw new Error("Review auth broker returned no initial snapshot");
+  if (initial.status !== 200) throw new ReviewConfigurationError("Review auth broker returned no initial snapshot");
   const store = new RemoteAuthCredentialStore({ client, initialSnapshot: initial.snapshot });
   const authStorage = new AuthStorage(store, {
     configValueResolver: reviewConfigValueResolver,
@@ -125,7 +145,7 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
   delete process.env.PARANG_REVIEW_DIAGNOSTIC_PATH;
   delete process.env.PARANG_REVIEW_TERMINAL_SOCKET;
   if ((diagnosticPath === undefined) !== (terminalSocket === undefined))
-    throw new Error("Review diagnostic handoff is incomplete");
+    throw new ReviewConfigurationError("Review diagnostic handoff is incomplete");
   const diagnostics = diagnosticPath
     ? new ReviewDiagnosticsObserver((snapshot) => writeReviewExecutionDiagnostics(diagnosticPath, snapshot))
     : undefined;
@@ -134,11 +154,16 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
   let credentialState: ReviewCredentialState | undefined;
   const { session, eventBus } = await (async () => {
     const agentDir = process.env.GJC_CODING_AGENT_DIR;
-    if (!agentDir) throw new TypeError("Review SDK requires its dedicated provider state directory");
-    const [{ SessionManager }, { createAgentSession }] = await Promise.all([
+    if (!agentDir) throw new ReviewConfigurationError("Review SDK requires its dedicated provider state directory");
+    const [{ SessionManager }, { createAgentSession }, { usePostmortemSignalExitAuthority }] = await Promise.all([
       import("@gajae-code/coding-agent"),
       import("@gajae-code/coding-agent/sdk"),
+      import("@gajae-code/coding-agent/lsp/client"),
     ]);
+    // The SDK's LSP module answers SIGTERM/SIGINT with `process.exit(0)` once its
+    // clients are shut down, which made a killed review exit 0 with no result.
+    // Leave the exit status to the SDK's postmortem handler (143/130).
+    usePostmortemSignalExitAuthority();
     credentialState = credentials === undefined ? undefined : await createReviewCredentialState(credentials);
     return createAgentSession({
       ...GJC_REVIEW_EXECUTION_POLICY,
@@ -163,12 +188,26 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
     diagnostics?.finish("error");
     throw error;
   });
+  // The coordinator has no `irc` tool, so every task call writes the session's
+  // compact context (its user, developer and assistant text) to the
+  // `local://subagents/context.md` every critic is told to read. Render it from
+  // the host's prompt alone, rendered once: every critic, initial or relaunched,
+  // and every countercheck reads the same context, never the coordinator's text
+  // (a review it wrote before launching critics included), a compaction summary
+  // of it, or the host's steering messages.
+  const frozenContext = session.formatCompactContext.call({
+    messages: [{ role: "user", content: prompt, timestamp: 0 }],
+  } as unknown as typeof session);
+  session.formatCompactContext = () => frozenContext;
   let observationFailure: Error | undefined;
   const criticEvidence = new ReviewCriticEvidence(() => session.getSubagentLifecycleStatuses());
   let aborted = false;
   let abortTask: Promise<void> | undefined;
   let abortRejected = false;
+  let completed = false;
+  const evidenceAborter = new AbortController();
   const abortSession = (): void => {
+    evidenceAborter.abort();
     if (!abortTask) {
       try {
         diagnostics?.abort();
@@ -199,17 +238,30 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
         diagnostics?.setCriticEvidence(criticEvidence.summary());
       }
     }, REVIEW_CRITIC_EVIDENCE_ERROR);
+  const steering = emptySteeringSummary();
+  /**
+   * The coordinator's latest finished assistant message since the last prompt.
+   * Taken from events, not a position in `state.messages`, which compaction rewrites.
+   */
+  let lastAssistant: Extract<AgentSessionEvent, { type: "message_end" }>["message"] | undefined;
   const unsubscribers: Array<() => void> = [];
   let checkpointTimer: ReturnType<typeof setInterval> | undefined;
   const abort = () => {
     aborted = true;
     abortSession();
+    // The SDK's postmortem handler exits the process after its bounded cleanup,
+    // possibly before the awaited session settles: record the outcome now.
+    if (!completed)
+      try {
+        diagnostics?.finish("aborted");
+      } catch {}
   };
   process.once("SIGTERM", abort);
   process.once("SIGINT", abort);
   try {
     unsubscribers.push(
       session.subscribe((event) => {
+        if (event.type === "message_end" && event.message.role === "assistant") lastAssistant = event.message;
         gate(() => criticEvidence.observeSession(event));
         observe(() => diagnostics?.observeSession(event));
       }),
@@ -236,41 +288,155 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
       checkpointTimer.unref();
       diagnostics.stage("activation");
     }
-    if (!(await session.activateModelProfileForControl(preset)))
-      throw new Error("Review model preset was not activated");
+    // The SDK refuses a profile it does not know as invalid input rather than answering false.
+    const activated = await session.activateModelProfileForControl(preset).catch((error: unknown) => {
+      if ((error as { code?: unknown } | null)?.code === "invalid_input") return false;
+      throw error;
+    });
+    if (!activated) throw new ReviewConfigurationError("Review model preset was not activated");
     if (observationFailure) throw observationFailure;
     diagnostics?.stage("prompt");
+    const commits = admittedCommits(prompt);
+    const readEvidence = reviewEvidenceReader(process.cwd(), evidenceAborter.signal);
+    // A repair may change only what it was asked to fix: the findings' count and
+    // dispositions and the verdict stay those of the first result that passed the
+    // result check. Before one does, only the finding count of the first readable
+    // JSON is kept, unless the rule that failed was that list's own bound.
+    let baseline: ReviewSubstance | undefined;
+    /**
+     * Idle, with no background completion still on its way to the coordinator:
+     * `waitForIdle` does not cover a critic result queued for delivery, which
+     * starts a turn of its own and may relaunch the axis the host would steer.
+     */
+    const settle = async (): Promise<void> => {
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        await session.waitForIdle();
+        if (!session.getAsyncJobSnapshot()?.delivery.queued || aborted || Date.now() > deadline) return;
+        await Bun.sleep(100);
+      }
+    };
+    type Step = { text: string } | { reason: ReviewSteeringReason; message: string; fail: () => never };
+    const failWith = (message: string) => (): never => {
+      throw new Error(`${message} after ${steering.turns} steering turns`);
+    };
+    const critic = (reason: ReviewSteeringReason, message: string): Step => ({
+      reason,
+      message,
+      // An unrecovered critic gate fails with its own rule, as without steering.
+      fail: () => {
+        criticEvidence.assertAccepted();
+        throw new Error(REVIEW_CRITIC_EVIDENCE_ERROR);
+      },
+    });
+    /** Judges only an assistant message produced since the latest prompt. */
+    const evaluate = async (): Promise<Step> => {
+      const final = lastAssistant;
+      if (final?.role === "assistant" && final.stopReason === "aborted") aborted = true;
+      if (aborted) throw new Error("Review session was aborted");
+      const gate = criticEvidence.state();
+      if (gate.kind === "rejected" || gate.kind === "exhausted") {
+        criticEvidence.assertAccepted();
+        throw new Error(REVIEW_CRITIC_EVIDENCE_ERROR);
+      }
+      if (gate.kind === "launch") return critic("critic_launch", steeringMessages.critic_launch());
+      if (gate.kind === "relaunch") return critic("critic_replacement", steeringMessages.critic_replacement(gate.axes));
+      if (gate.kind === "await" && !gate.settled) return critic("critic_await", steeringMessages.critic_await(false));
+      const text =
+        final?.role === "assistant" &&
+        final.stopReason !== "error" &&
+        !final.content.some((part) => part.type === "toolCall")
+          ? final.content
+              .filter((part) => part.type === "text")
+              .map((part) => part.text)
+              .join("")
+          : "";
+      if (!text.trim())
+        return {
+          reason: "final_message",
+          message: steeringMessages.final_message(),
+          fail: failWith("Review analysis did not produce a terminal assistant result"),
+        };
+      if (gate.kind === "await") return critic("critic_await", steeringMessages.critic_await(true));
+      // Without admitted commits there is nothing to check the result against; the host still checks.
+      if (!commits) return { text };
+      const checked = checkNativeReviewAnalysis(text, commits.headSha, commits.baseSha);
+      if ("error" in checked) {
+        // No follow-up may clear this rule: hand the result over unchanged and let the host reject it.
+        if (!checked.error.repairable) return { text };
+        const raw = rawSubstance(text);
+        // A findings list over its bound is no count to keep; an earlier baseline stays.
+        if (baseline === undefined && checked.error.path !== "findings") baseline = raw;
+        return {
+          reason: "result_check",
+          message: steeringMessages.result_check(checked.error, raw?.severe ?? false),
+          fail: failWith("Review analysis result failed the host result check"),
+        };
+      }
+      const substance = analysisSubstance(checked.analysis);
+      if (baseline && !sameSubstance(baseline, substance)) {
+        const fail = failWith("Review analysis repair changed its findings or verdict");
+        // One request to restore; a second change fails.
+        if (steering.byReason.substance > 0) {
+          steering.unresolved = "substance";
+          fail();
+        }
+        return { reason: "substance", message: steeringMessages.substance(baseline), fail };
+      }
+      if (!baseline?.checked) baseline = substance;
+      const rejected = await rejectedEvidence(checked.analysis, readEvidence);
+      if (rejected.length > 0)
+        return {
+          reason: "evidence",
+          message: steeringMessages.evidence(checked.analysis, rejected),
+          fail: failWith("Review analysis finding evidence does not match the admitted source"),
+        };
+      return { text };
+    };
+    lastAssistant = undefined;
     await session.prompt(prompt);
-    await abortTask;
-    const messages = session.state.messages;
-    let index = messages.length - 1;
-    while (index >= 0 && messages[index]?.role !== "assistant") index -= 1;
-    const final = messages[index];
-    if (final?.role === "assistant" && final.stopReason === "aborted") aborted = true;
-    if (
-      final?.role !== "assistant" ||
-      final.stopReason === "error" ||
-      final.stopReason === "aborted" ||
-      final.content.some((part) => part.type === "toolCall")
-    )
-      throw new Error("Review analysis did not produce a terminal assistant result");
-    const text = final.content
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join("");
-    if (!text.trim()) throw new Error("Review analysis result is empty");
+    let text: string;
+    for (;;) {
+      await abortTask;
+      if (observationFailure) throw observationFailure;
+      if (aborted) throw new Error("Review session was aborted");
+      // Background completions can start their own coordinator turn after `prompt` returns.
+      await settle();
+      const step = await evaluate();
+      // An abort during the evidence check fails its reads; that is not a finding to steer.
+      if (observationFailure) throw observationFailure;
+      if (aborted) throw new Error("Review session was aborted");
+      if ("text" in step) {
+        text = step.text;
+        break;
+      }
+      if (steering.turns >= REVIEW_STEERING_TURN_LIMIT) {
+        steering.unresolved = step.reason;
+        step.fail();
+      }
+      steering.turns += 1;
+      steering.byReason[step.reason] += 1;
+      diagnostics?.setSteering(steering);
+      lastAssistant = undefined;
+      // A background completion may have started its own turn; the message then waits for it.
+      await session.prompt(step.message, { streamingBehavior: "followUp" });
+    }
     if (observationFailure) throw observationFailure;
+    if (abortRejected) throw new Error("Review abort cleanup failed");
+    if (aborted) throw new Error("Review session was aborted");
     criticEvidence.assertAccepted();
     if (terminalSocket) await sendReviewTerminalAnalysis(terminalSocket, text);
     if (observationFailure) throw observationFailure;
     if (abortRejected) throw new Error("Review abort cleanup failed");
     if (aborted) throw new Error("Review session was aborted");
     criticEvidence.assertAccepted();
+    completed = true;
     diagnostics?.finish("completed", true);
     process.stdout.write(text);
   } catch (error) {
     // Includes a final assertAccepted rejection, which does not pass through observe.
     diagnostics?.setCriticEvidence(criticEvidence.summary());
+    diagnostics?.setSteering(steering);
     abortSession();
     try {
       diagnostics?.finish(aborted ? "aborted" : "error");
@@ -296,11 +462,18 @@ export async function runReviewProcess(preset: string, prompt: string, credentia
 }
 
 if (import.meta.main) {
-  const [preset, checkout, ...extra] = process.argv.slice(2);
-  if (!preset || !checkout || !isAbsolute(checkout) || extra.length)
-    throw new TypeError("Expected review preset and checkout only; host prompt must use stdin");
-  enterReviewCheckout(checkout);
-  const input = splitReviewStdin(await Bun.stdin.text());
-  if (!input.prompt.trim()) throw new TypeError("Expected host prompt on stdin");
-  await runReviewProcess(preset, input.prompt, input.credentials);
+  try {
+    const [preset, checkout, ...extra] = process.argv.slice(2);
+    if (!preset || !checkout || !isAbsolute(checkout) || extra.length)
+      throw new ReviewConfigurationError("Expected review preset and checkout only; host prompt must use stdin");
+    enterReviewCheckout(checkout);
+    const input = splitReviewStdin(await Bun.stdin.text());
+    if (!input.prompt.trim()) throw new ReviewConfigurationError("Expected host prompt on stdin");
+    await runReviewProcess(preset, input.prompt, input.credentials);
+  } catch (error) {
+    if (!(error instanceof ReviewConfigurationError)) throw error;
+    // The host does not run a review again that exits with this status.
+    process.stderr.write(`${error.name}: ${error.message}\n`);
+    process.exit(REVIEW_CONFIG_EXIT_CODE);
+  }
 }

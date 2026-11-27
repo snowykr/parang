@@ -685,3 +685,53 @@ test("actual bubblewrap mounts a fallback provider view created under the host t
     await chmod(parent, 0o700);
   }
 }, 30_000);
+
+test("the in-session evidence check reads immutable sources through git inside the sandbox of a worktree checkout", async () => {
+  // Production reviews a linked worktree: `.git` is a file naming a gitdir under the main repository.
+  const main = join(root, "repository");
+  await mkdir(join(main, "src"), { recursive: true });
+  const git = async (...args: string[]) => {
+    const child = Bun.spawn(
+      ["git", "-C", main, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(await child.exited).toBe(0);
+    return (await new Response(child.stdout).text()).trim();
+  };
+  await git("init", "--quiet");
+  await writeFile(join(main, "src", "app.ts"), "one\ntwo\nthree\n");
+  await git("add", "src/app.ts");
+  await git("commit", "--quiet", "-m", "fixture");
+  const head = await git("rev-parse", "HEAD");
+  const checkout = join(root, "worktree");
+  await git("worktree", "add", "--quiet", "--detach", checkout, head);
+  const sandbox = await buildGjcReviewSandbox({ cwd: checkout, agentDir, acquireAuthBroker: testBroker });
+  const steering = fileURLToPath(new URL("../src/runtime/gjc-review-steering.ts", import.meta.url));
+  const child = Bun.spawn(
+    [
+      sandbox.command,
+      ...sandbox.args,
+      "--",
+      process.execPath,
+      "-e",
+      `(async () => {
+        const { reviewEvidenceReader } = await import(${JSON.stringify(steering)});
+        const read = reviewEvidenceReader(${JSON.stringify(sandbox.checkout)}, new AbortController().signal);
+        const range = await read([${JSON.stringify(head)}, "src/app.ts", "2", "2"]);
+        const file = await read([${JSON.stringify(head)}, "src/app.ts"]);
+        let missing = "read";
+        try { await read([${JSON.stringify(head)}, "src/missing.ts"]); } catch { missing = "rejected"; }
+        console.log(JSON.stringify({ range, file, missing }));
+      })().catch((error) => { console.error(error); process.exit(1); });`,
+    ],
+    { cwd: checkout, env: { PATH: "/usr/bin:/bin", ...sandbox.environment }, stdout: "pipe", stderr: "pipe" },
+  );
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  await sandbox.provider.cleanup();
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+  expect(JSON.parse(stdout)).toEqual({ range: "two", file: "one\ntwo\nthree\n", missing: "rejected" });
+}, 30_000);

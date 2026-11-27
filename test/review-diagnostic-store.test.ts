@@ -177,6 +177,22 @@ test("incomplete and oversized structured results are not retained as approvals"
   }
 });
 
+test("a rejected structured result retains its rule and location, not the model text", async () => {
+  const evidence = create();
+  const value = JSON.parse(analysis());
+  value.findings = [{ severity: "P9", title: "private-title-text" }];
+  evidence.captureResult(JSON.stringify(value));
+  evidence.finish("failed");
+  const text = await readFile(evidence.path, "utf8");
+  expect(JSON.parse(text)).toMatchObject({
+    resultRejected: true,
+    resultRejection: "fields",
+    resultRejectionRule: "missing_field",
+    resultRejectionPath: "findings[0].explanation",
+  });
+  expect(text).not.toContain("private-title-text");
+});
+
 test("valid final analysis remains diagnostic evidence when execution later fails", async () => {
   const evidence = create();
   evidence.stage("session");
@@ -216,7 +232,13 @@ test("acknowledged handoff applies host-only secrets before its first durable wr
   malformed.finish("cancelled");
   const rejected = await readFile(malformed.path, "utf8");
   expect(JSON.parse(rejected).analysis).toBeUndefined();
-  expect(JSON.parse(rejected)).toMatchObject({ resultRejected: true, resultRejection: "json", resultBytes: 34 });
+  expect(JSON.parse(rejected)).toMatchObject({
+    resultRejected: true,
+    resultRejection: "json",
+    resultRejectionRule: "not_json",
+    resultBytes: 34,
+  });
+  expect(JSON.parse(rejected).resultRejectionPath).toBeUndefined();
   expect(JSON.parse(rejected).resultDigest).toMatch(/^[0-9a-f]{64}$/);
   expect(rejected).not.toContain("private tool prose");
 });
@@ -240,10 +262,13 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
   let statuses = [];
   const session = {
     sessionId: "11111111-1111-4111-8111-111111111111",
-    state: { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: ${JSON.stringify(analysis(hostSecret))} }] }] },
+    state: { messages: [] },
     subscribe: fn => { listener = fn; return () => { listener = undefined; }; },
     getSubagentLifecycleStatuses: () => statuses,
     activateModelProfileForControl: async () => true,
+    waitForIdle: async () => {},
+    getAsyncJobSnapshot: () => null,
+    formatCompactContext: () => "",
     prompt: async () => {
       const axes = ["A1", "A2", "A3", "A4", "A5"];
       listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
@@ -257,7 +282,10 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
         handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "completed", index: 0 });
       }
       statuses = axes.map(() => "completed");
-      listener({ type: "message_end", message: session.state.messages[0] });
+      // The final message of this turn, not one from before the prompt.
+      const final = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: ${JSON.stringify(analysis(hostSecret))} }] };
+      session.state.messages.push(final);
+      listener({ type: "message_end", message: final });
     }, abort: async () => {},
     dispose: async () => { writeFileSync(${JSON.stringify(marker)}, "disposing"); await new Promise(() => { setInterval(() => {}, 1_000); }); },
   };

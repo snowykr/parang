@@ -16,3 +16,10 @@ export const GJC_REVIEW_EXECUTION_POLICY = Object.freeze({
   promptTemplates: [],
   slashCommands: [],
 });
+
+/**
+ * Exit status of a review process that refused its own configuration (EX_CONFIG):
+ * a missing provider directory, an unactivated preset, an incomplete credential
+ * envelope or handoff, or malformed argv or stdin. Running it again cannot help.
+ */
+export const REVIEW_CONFIG_EXIT_CODE = 78;
