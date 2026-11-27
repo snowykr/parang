@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- A finding whose quote its cited lines miss by a miscounted line no longer fails the whole review with `quote_mismatch`: when the cited range does not hold the quote but the file at that revision does, the finding is published with the line range that holds it (the occurrence nearest the cited start line, at most 101 lines). A quote the file does not hold is still rejected with the same rule and digest-only diagnostics.
+
 ## [0.2.1] - 2026-11-27
 
 Upgrade from 0.1.0 straight to 0.2.1, not to 0.2.0. 0.2.0 fails a review whose

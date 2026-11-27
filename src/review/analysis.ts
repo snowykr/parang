@@ -157,12 +157,47 @@ export function nativeAnalysisDigest(analysis: NativeReviewAnalysis): string {
   return sha256Hex(canonicalizeJson(analysis as unknown as JsonValue));
 }
 
-/** Reads exact inclusive immutable ranges through host-owned git argv, never checkout code. */
+const SOURCE_BYTE_BUDGET = 1_048_576;
+
+/**
+ * Where an exact quote sits in a whole file, nearest to the cited start line:
+ * the smallest inclusive line range whose source contains it, or undefined.
+ */
+function locateQuote(
+  file: string,
+  quote: string,
+  citedStartLine: number,
+): { startLine: number; endLine: number } | undefined {
+  // A terminal newline does not end an additional empty source line.
+  const lineCount = (file.endsWith("\n") ? file.slice(0, -1) : file).split("\n").length;
+  const quoteNewlines = quote.split("\n").length - 1;
+  let best: { startLine: number; endLine: number } | undefined;
+  let line = 1;
+  let scanned = 0;
+  for (let index = file.indexOf(quote); index !== -1; index = file.indexOf(quote, index + 1)) {
+    for (; scanned < index; scanned += 1) if (file.charCodeAt(scanned) === 10) line += 1;
+    const range = { startLine: line, endLine: line + quoteNewlines };
+    if (range.endLine > lineCount || range.endLine - range.startLine > 100) continue;
+    if (best === undefined || Math.abs(range.startLine - citedStartLine) < Math.abs(best.startLine - citedStartLine))
+      best = range;
+  }
+  return best;
+}
+
+/**
+ * Reads exact inclusive immutable ranges through host-owned git argv, never checkout code.
+ * A quote the cited range does not contain but its file at that revision does is kept
+ * with the line range it actually occupies, so a miscounted line does not discard the
+ * review; a quote the file does not contain is rejected. Returns the analysis to publish.
+ */
 export async function validateNativeReviewEvidence(
   analysis: NativeReviewAnalysis,
   readRange: (revision: string, path: string, startLine: number, endLine: number) => Promise<string>,
-): Promise<void> {
-  const ranges = new Map<string, string>();
+  readFile: (revision: string, path: string) => Promise<string>,
+): Promise<NativeReviewAnalysis> {
+  const ranges = new Map<string, string | null>();
+  const files = new Map<string, string | null>();
+  const findings: NativeReviewAnalysis["findings"][number][] = [];
   for (const [findingIndex, finding] of analysis.findings.entries()) {
     const evidence = finding.evidence;
     const revision = evidence.revision === "head" ? analysis.headSha : analysis.baseSha;
@@ -186,18 +221,38 @@ export async function validateNativeReviewEvidence(
         })}`,
       );
     };
-    if (!ranges.has(key)) {
-      const source = await readRange(revision, evidence.path, evidence.startLine, evidence.endLine).catch(() => {
+    if (!ranges.has(key))
+      ranges.set(
+        key,
         // Reader errors can contain untrusted paths or subprocess output.
-        return reject("source_unavailable");
-      });
-      ranges.set(key, source);
-    }
+        await readRange(revision, evidence.path, evidence.startLine, evidence.endLine).catch(() => null),
+      );
     const source = ranges.get(key)!;
-    if (Buffer.byteLength(source, "utf8") > 1_048_576) reject("source_byte_budget", source);
-    if (source.split("\n").length !== evidence.endLine - evidence.startLine + 1) reject("source_line_count", source);
-    if (!source.includes(evidence.quote)) reject("quote_mismatch", source);
+    const failure =
+      source === null
+        ? "source_unavailable"
+        : Buffer.byteLength(source, "utf8") > SOURCE_BYTE_BUDGET
+          ? "source_byte_budget"
+          : source.split("\n").length !== evidence.endLine - evidence.startLine + 1
+            ? "source_line_count"
+            : !source.includes(evidence.quote)
+              ? "quote_mismatch"
+              : undefined;
+    if (failure === undefined) {
+      findings.push(finding);
+      continue;
+    }
+    const fileKey = `${revision}:${evidence.path}`;
+    if (!files.has(fileKey)) files.set(fileKey, await readFile(revision, evidence.path).catch(() => null));
+    const file = files.get(fileKey)!;
+    const located =
+      file === null || Buffer.byteLength(file, "utf8") > SOURCE_BYTE_BUDGET
+        ? undefined
+        : locateQuote(file, evidence.quote, evidence.startLine);
+    if (located === undefined) return reject(failure, source ?? undefined);
+    findings.push({ ...finding, evidence: { ...evidence, ...located } });
   }
+  return { ...analysis, findings };
 }
 
 export function renderNativeReview(
