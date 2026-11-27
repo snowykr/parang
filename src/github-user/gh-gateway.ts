@@ -11,6 +11,7 @@ import {
   getPullRequestRestChecks,
   getPullRequestReviewRequests,
   getPullRequestReviews,
+  listOpenPullRequestNumbers,
   listReviewedByMePullRequests,
   listReviewRequestedPullRequests,
   type ObservePullRequestChecks,
@@ -90,6 +91,8 @@ export interface GhGateway {
   verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity>;
   listReviewRequestedPullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   listReviewedByMePullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
+  /** Every open pull request's number, so discovery can read the ones that closed first. */
+  listOpenPullRequestNumbers?(repository: RepositoryRef): Promise<readonly number[]>;
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
   getPullRequestChecks(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
   getCoherentPullRequestObservation?(
@@ -308,6 +311,7 @@ export function createGhGateway(
       createPullRequestWebhook(run, runner, env, repository, url, secret),
     listReviewRequestedPullRequests: (repository) => listReviewRequestedPullRequests(run, repository),
     listReviewedByMePullRequests: (repository) => listReviewedByMePullRequests(run, repository),
+    listOpenPullRequestNumbers: (repository) => listOpenPullRequestNumbers(run, repository),
     async removePullRequestWebhooks(repository, hookId): Promise<void> {
       if (!Number.isSafeInteger(hookId) || hookId < 1)
         throw new TypeError("GitHub webhook ID must be a positive safe integer");

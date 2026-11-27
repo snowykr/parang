@@ -4001,9 +4001,20 @@ export class RepositoryWork extends RepositoryLifecycle {
     readonly pullRequestNumber: number;
     readonly headSha: string;
     readonly inactiveCard: boolean;
+    /** When the pull request's newest ended job finished. */
+    readonly finishedAt: string;
   }[] {
     return this.database.sqlite
-      .query<{ repository_id: string; pull_request_number: number; head_sha: string; inactive_card: number }, [string]>(
+      .query<
+        {
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+          inactive_card: number;
+          finished_at: string | null;
+        },
+        [string]
+      >(
         `WITH candidates AS (
        SELECT jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
          ROW_NUMBER() OVER (PARTITION BY jobs.pull_request_number ORDER BY jobs.finished_at DESC, jobs.rowid DESC) AS newest,
@@ -4030,7 +4041,8 @@ export class RepositoryWork extends RepositoryLifecycle {
              )
          )
        )
-       SELECT candidates.repository_id, candidates.pull_request_number, candidates.head_sha, candidates.inactive_card
+       SELECT candidates.repository_id, candidates.pull_request_number, candidates.head_sha, candidates.inactive_card,
+         candidates.finished_at
        FROM candidates
        WHERE candidates.newest = 1
        ORDER BY candidates.inactive_card DESC,
@@ -4045,6 +4057,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         pullRequestNumber: row.pull_request_number,
         headSha: row.head_sha,
         inactiveCard: row.inactive_card === 1,
+        finishedAt: row.finished_at ?? "",
       }));
   }
 

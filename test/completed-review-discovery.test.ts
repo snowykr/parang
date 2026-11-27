@@ -392,6 +392,7 @@ test("a reopened PR is eligible for terminal discovery after an older closed obs
       pullRequestNumber: 12,
       headSha: oldHead,
       inactiveCard: false,
+      finishedAt: expect.any(String),
     });
   } finally {
     database.close();
@@ -545,6 +546,8 @@ function countingGateway(
       [...pullRequests.values()]
         .filter((pull) => pull.state === "OPEN")
         .map((pull) => ({ number: pull.number, headSha: pull.headRefOid, baseSha: pull.baseRefOid })),
+    listOpenPullRequestNumbers: async () =>
+      [...pullRequests.values()].filter((pull) => pull.state === "OPEN").map((pull) => pull.number),
     getPullRequest: async (pr) => {
       read.push(pr.number);
       return gateway.getPullRequest(pr);
@@ -697,3 +700,61 @@ test("every pull request discovery follows is read within a few passes, merged w
     database.close();
   }
 }, 60_000);
+
+test("a pull request merged just after its review leaves the dashboard on the next pass, behind a long backlog", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pullRequests = new Map<number, PullRequestData>();
+    const requestTimes = new Map<number, string | undefined>();
+    const reviews = new Map<number, readonly PullRequestReview[]>();
+    busyHistory(repositories, database, pullRequests, requestTimes);
+    // The backlog was read once already, a while ago.
+    for (let number = 1001; number <= 1150; number += 1)
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: pullRequests.get(number)!.headRefOid,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt: reviewAt,
+        observedAt: "2026-11-26T00:00:00.000Z",
+      });
+    // Reviewed and observed a moment ago, then merged: the newest of all.
+    const fresh = 6000;
+    pullRequests.set(fresh, pullRequest(fresh, "MERGED", head("a")));
+    reviews.set(fresh, [review("APPROVED", head("a"))]);
+    finishedJob(repositories, database, fresh, head("a"), "2026-11-27T10:00:00.000Z");
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: fresh,
+      headSha: head("a"),
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: reviewAt,
+      observedAt: "2026-11-27T10:00:00.000Z",
+    });
+    const shown = () => (repositories.dashboardStatus().cards ?? []).some((card) => card.pullRequestNumber === fresh);
+    expect(shown()).toBeTrue();
+    const read: number[] = [];
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-fresh" },
+      seams: {
+        gateway: countingGateway(pullRequests, reviews, new Map(), requestTimes, read),
+        runReviewSession: async () => {
+          throw new Error("discovery test must not launch review sessions");
+        },
+      },
+    });
+
+    const firstPass = await discoveryPass(runtime, repositories, read);
+    expect(firstPass.length).toBeLessThanOrEqual(100);
+    expect(firstPass).toContain(fresh);
+    expect(shown()).toBeFalse();
+  } finally {
+    database.close();
+  }
+}, 30_000);
