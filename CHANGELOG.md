@@ -9,9 +9,14 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Changed
+
+- A rejected review result now names the failed rule as a fixed code and where it failed, such as `evidence_range` at `findings[2].evidence.endLine`, without model text (`ReviewResultError`, `checkNativeReviewAnalysis`); the retained diagnostics record them as `resultRejectionRule` and `resultRejectionPath`.
+
 ### Fixed
 
 - A finding whose quote its cited lines miss by a miscounted line no longer fails the whole review with `quote_mismatch`: when the cited range does not hold the quote but the file at that revision does, the finding is published with the line range that holds it (the occurrence nearest the cited start line, at most 101 lines). A quote the file does not hold is still rejected with the same rule and digest-only diagnostics.
+- A review whose final result deviates from its schema only where the intended meaning is unambiguous is no longer discarded as a `runtime_failure`: the host reads the one JSON object in fenced (```` ```json ````) or prose-wrapped text, ignores keys the schema does not name, requests changes overall and on each axis a blocking finding names even where the result approves, derives a verdict the result leaves out, cuts an over-long summary, finding explanation, axis coverage, verification or limitation entry to its bound with an ellipsis, collapses duplicate finding axes and drops a leading `./` from an evidence path. A result bound to other commits, a verdict other than `APPROVED` where no blocking finding requests changes (it may have left out a `blocking: true`, so it is never published as an approval), a list over its bound (such as more than 30 findings), or any other deviation is still rejected.
 
 ## [0.2.1] - 2026-11-27
 

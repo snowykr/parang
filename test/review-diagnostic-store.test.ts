@@ -177,6 +177,22 @@ test("incomplete and oversized structured results are not retained as approvals"
   }
 });
 
+test("a rejected structured result retains its rule and location, not the model text", async () => {
+  const evidence = create();
+  const value = JSON.parse(analysis());
+  value.findings = [{ severity: "P9", title: "private-title-text" }];
+  evidence.captureResult(JSON.stringify(value));
+  evidence.finish("failed");
+  const text = await readFile(evidence.path, "utf8");
+  expect(JSON.parse(text)).toMatchObject({
+    resultRejected: true,
+    resultRejection: "fields",
+    resultRejectionRule: "missing_field",
+    resultRejectionPath: "findings[0].explanation",
+  });
+  expect(text).not.toContain("private-title-text");
+});
+
 test("valid final analysis remains diagnostic evidence when execution later fails", async () => {
   const evidence = create();
   evidence.stage("session");
@@ -216,7 +232,13 @@ test("acknowledged handoff applies host-only secrets before its first durable wr
   malformed.finish("cancelled");
   const rejected = await readFile(malformed.path, "utf8");
   expect(JSON.parse(rejected).analysis).toBeUndefined();
-  expect(JSON.parse(rejected)).toMatchObject({ resultRejected: true, resultRejection: "json", resultBytes: 34 });
+  expect(JSON.parse(rejected)).toMatchObject({
+    resultRejected: true,
+    resultRejection: "json",
+    resultRejectionRule: "not_json",
+    resultBytes: 34,
+  });
+  expect(JSON.parse(rejected).resultRejectionPath).toBeUndefined();
   expect(JSON.parse(rejected).resultDigest).toMatch(/^[0-9a-f]{64}$/);
   expect(rejected).not.toContain("private tool prose");
 });
