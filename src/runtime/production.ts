@@ -594,7 +594,9 @@ async function createProductionRoleRuntime(
       );
     }
     candidateClasses.push(
-      terminalCandidates.map((candidate) => [candidate.pullRequestNumber, candidate.headSha] as const),
+      terminalCandidates
+        .filter((candidate) => !candidate.inactiveCard)
+        .map((candidate) => [candidate.pullRequestNumber, candidate.headSha] as const),
     );
     // Least recently recorded first (they are listed newest first): each
     // observation records a newer snapshot, so every pass moves on to the
