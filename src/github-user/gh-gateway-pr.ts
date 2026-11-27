@@ -16,6 +16,7 @@ import {
   assertHeadSha,
   assertPullRequestRef,
   type CommandResult,
+  isGitHubUserLogin,
   type PullRequestRef,
   type RepositoryRef,
   repositorySlug,
@@ -42,7 +43,6 @@ const CHECK_RUN_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
 const OPEN_PULL_REQUEST_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_ITEM_LIMIT = OPEN_PULL_REQUEST_PAGE_SIZE * OPEN_PULL_REQUEST_PAGE_LIMIT;
-const REVIEW_REQUEST_PROCESSING_LIMIT = 25;
 const REVIEW_AUTHORITY_HISTORY_LIMIT = 1_000;
 const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
@@ -436,6 +436,7 @@ export async function listReviewRequestedPullRequests(
       headSha: string(head.sha, "pull.head.sha"),
       baseSha: string(base.sha, "pull.base.sha"),
       requestedReviewers: requested.map((entry) => string(object(entry).login, "requested_reviewers.login")),
+      draft: pull.draft === true,
     };
     if (current.number < 1) throw new Error("gh JSON field number must be a positive integer");
     assertHeadSha(current.headSha);
@@ -446,7 +447,7 @@ export async function listReviewRequestedPullRequests(
     }
     pullRequests.set(current.number, current);
   }
-  return [...pullRequests.values()].slice(0, REVIEW_REQUEST_PROCESSING_LIMIT);
+  return [...pullRequests.values()];
 }
 
 /** Lists open pull requests already reviewed by the authenticated account. */
@@ -511,7 +512,7 @@ export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<Pull
     const typeName = string(reviewer.__typename, "reviewRequests.__typename");
     if (typeName === "User") {
       const login = string(reviewer.login, "reviewRequests.login");
-      if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login)) throw new Error("Invalid gh PR reviewRequests.login");
+      if (!isGitHubUserLogin(login)) throw new Error("Invalid gh PR reviewRequests.login");
       requestedReviewers.push(login);
     } else if (typeName === "Team") {
       const slug = string(reviewer.slug, "reviewRequests.slug");
@@ -672,7 +673,7 @@ export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promi
         id: number(review.id, "id"),
         state,
         commitId: string(review.commit_id, "commit_id"),
-        login: string(object(review.user).login, "user.login"),
+        login: review.user === null ? null : string(object(review.user).login, "user.login"),
         submittedAt: string(review.submitted_at, "submitted_at"),
         ...(typeof review.body === "string" ? { body: review.body } : {}),
       },

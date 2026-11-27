@@ -9,7 +9,6 @@ import {
 import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.js";
 import type { HeadPullRequestRef, Verdict } from "../github-user/types.js";
 import {
-  type AcceptedReviewTreePublicationAuthorityV1,
   type PublicationDescriptionIdentityInput,
   PublicationIdentityConflictError,
   type PublicationIntentV2Identity,
@@ -46,22 +45,16 @@ export type PublicationOutcome =
       readonly code:
         | "head_changed"
         | "base_changed"
-        | "description_changed"
         | "request_not_active"
+        | "pull_request_closed"
+        | "pull_request_draft"
         | "review_config_changed"
         | "controller_policy_changed"
-        | "ci_running"
-        | "ci_not_authorized"
         | "publication_marker_absent"
         | "publication_authority_mismatch"
         | "self_review_unpublishable";
       readonly detail?: JsonValue;
     };
-
-export type PublicationSourceAuthorityV1 = AcceptedReviewTreePublicationAuthorityV1 & {
-  readonly sourceTreeId: string;
-  readonly sourceSnapshotDigest: string;
-};
 
 class PublicationMutationDisabledError extends Error {}
 
@@ -69,6 +62,12 @@ interface PublicationDependenciesBase {
   readonly repositories: PublicationStoreV2;
   readonly repositoryId: string;
   readonly gateway: GhGateway;
+  readonly publisherUserId?: string;
+  /** Historical display identity, never ownership authority. */
+  readonly publisherLogin?: string;
+  /** Explicit configured login pin, not the historical display login. */
+  readonly publisherLoginPin?: string;
+  readonly publisherHost?: string;
   /** Final authority re-read before materialization. */
   readonly isCurrent: () => Promise<boolean>;
   readonly currentDisposition?: () => Promise<
@@ -98,18 +97,21 @@ export type PublicationDependencies = PublicationDependenciesBase &
   (
     | {
         readonly channel: "review";
-        /** Immutable host-derived authority for a native review publication. */
-        readonly sourceAuthority: PublicationSourceAuthorityV1;
-        readonly sourceTreeId: string;
         readonly sourceSnapshotDigest: string;
         readonly acceptedSynthesisDigest: string;
+        readonly nativeAuthority?: {
+          readonly jobId: string;
+          readonly jobClaimToken: string;
+          readonly sourceSnapshotDigest: string;
+          readonly acceptedSynthesisDigest: string;
+          readonly bodyDigest: string;
+        };
       }
     | {
         readonly channel: "ci_failure";
-        readonly sourceAuthority?: never;
-        readonly sourceTreeId?: never;
         readonly sourceSnapshotDigest?: never;
         readonly acceptedSynthesisDigest?: never;
+        readonly nativeAuthority?: never;
       }
   );
 
@@ -160,13 +162,12 @@ async function staleCode(
 function preflightStaleCode(
   error: unknown,
 ): Extract<PublicationOutcome, { readonly kind: "stale" }>["code"] | undefined {
-  if (!(error instanceof PublicationFailure) || error.phase !== "preflight") return undefined;
+  if (!(error instanceof PublicationFailure) || error.phase !== "preflight" || transientFailure(error))
+    return undefined;
   const message = error.message;
   if (/self-review issue comments cannot be bound/i.test(message)) return "self_review_unpublishable";
-  if (/description changed/i.test(message)) return "description_changed";
   if (/base(?:\s|$)/i.test(message)) return "base_changed";
   if (/request|no longer active|claim is no longer live/i.test(message)) return "request_not_active";
-  if (/CI authorization|CI .*current|ci .*changed|not authorized/i.test(message)) return "ci_not_authorized";
   if (/configuration changed/i.test(message)) return "review_config_changed";
   if (/policy changed/i.test(message)) return "controller_policy_changed";
   return /pull request changed|changed before|mutation target|\bclosed\b|\bdraft\b|\bhead(?:\s|$)/i.test(message)
@@ -202,38 +203,22 @@ export async function publishReview(
     };
   }
   if (dependencies.channel === "review") {
-    const authority = dependencies.sourceAuthority;
-    if (authority === undefined)
+    const native = dependencies.nativeAuthority;
+    if (native === undefined)
       return {
         kind: "stale",
         code: "publication_authority_mismatch",
         detail: { phase: "publication", code: "missing_source_authority" },
       };
     if (
-      String(verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
-      String(authority.verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
-      authority.verdict !== verdict ||
-      dependencies.sourceTreeId !== authority.sourceTreeId ||
-      authority.treeId !== authority.sourceTreeId ||
-      dependencies.sourceSnapshotDigest !== authority.sourceSnapshotDigest ||
-      dependencies.acceptedSynthesisDigest !== authority.acceptedSynthesisDigest
-    ) {
-      return {
-        kind: "stale",
-        code: "publication_authority_mismatch",
-        detail: {
-          phase: "publication",
-          code: "publication_authority_mismatch",
-          reason: "Native publication authority is incomplete or does not match its source.",
-        },
-      };
-    }
-  } else if (
-    dependencies.sourceTreeId !== undefined ||
-    dependencies.sourceSnapshotDigest !== undefined ||
-    dependencies.acceptedSynthesisDigest !== undefined ||
-    dependencies.sourceAuthority !== undefined
-  ) {
+      native.jobId !== dependencies.jobId ||
+      native.jobClaimToken !== dependencies.jobClaimToken ||
+      native.sourceSnapshotDigest !== dependencies.sourceSnapshotDigest ||
+      native.acceptedSynthesisDigest !== dependencies.acceptedSynthesisDigest ||
+      native.bodyDigest !== publicationBodyDigestV2(dependencies.body)
+    )
+      return { kind: "stale", code: "publication_authority_mismatch" };
+  } else if (dependencies.sourceSnapshotDigest !== undefined || dependencies.acceptedSynthesisDigest !== undefined) {
     return {
       kind: "stale",
       code: "publication_authority_mismatch",
@@ -267,11 +252,27 @@ export async function publishReview(
       },
     };
   }
+  let publisherLogin: string;
+  let publisherUserId: string;
+  let publisherHost: string;
   try {
     if (!(await dependencies.isCurrent())) {
       const code = await staleCode(dependencies, "request_not_active");
       return { kind: "stale", code, detail: { phase: "publication", code } };
     }
+    const authenticated = await dependencies.gateway.verifyUser(dependencies.publisherLoginPin);
+    if (
+      dependencies.publisherUserId === undefined ||
+      !/^[1-9][0-9]*$/.test(authenticated.id) ||
+      authenticated.id !== dependencies.publisherUserId
+    )
+      throw new Error("GitHub USER account ID does not match runtime publisher identity");
+    publisherUserId = authenticated.id;
+    publisherLogin = authenticated.login;
+    if (dependencies.publisherHost === undefined) throw new Error("GitHub publisher host is required");
+    publisherHost = dependencies.publisherHost;
+    if (publisherLogin.length === 0 || publisherLogin.trim() !== publisherLogin)
+      throw new Error("GitHub USER identity is incomplete");
   } catch (error) {
     return transientFailure(error)
       ? transientOutcome(error)
@@ -309,12 +310,14 @@ export async function publishReview(
     action = store.materializePublicationIntentV2({
       ...identity,
       body: dependencies.body,
+      publisherUserId,
+      publisherLogin,
+      publisherHost,
       ...(dependencies.channel === "review"
         ? {
-            sourceTreeId: dependencies.sourceAuthority.sourceTreeId,
-            sourceSnapshotDigest: dependencies.sourceAuthority.sourceSnapshotDigest,
-            acceptedSynthesisDigest: dependencies.sourceAuthority.acceptedSynthesisDigest,
-            sourceAuthority: dependencies.sourceAuthority,
+            sourceSnapshotDigest: dependencies.sourceSnapshotDigest,
+            acceptedSynthesisDigest: dependencies.acceptedSynthesisDigest,
+            ...(dependencies.nativeAuthority === undefined ? {} : { nativeAuthority: dependencies.nativeAuthority }),
           }
         : {}),
     });
@@ -363,7 +366,7 @@ export async function publishReview(
   let fencedTarget: PublicationTarget | undefined;
   const beforePost = (target: PublicationTarget): void => {
     if (dependencies.mutationAllowed?.() === false)
-      throw new PublicationMutationDisabledError("Publication disabled by native custody safe mode");
+      throw new PublicationMutationDisabledError("Publication stopped because the review was aborted");
     if (
       !store.fencePublicationV2({
         intentId: action.intentId,
@@ -372,6 +375,8 @@ export async function publishReview(
         actionKey,
         bodyDigest,
         claimToken: reservation.claimToken,
+        publisherUserId,
+        publisherHost,
         target,
       })
     )
@@ -385,7 +390,12 @@ export async function publishReview(
       dependencies.pr,
       effectiveBody,
       dependencies.allowCommentTarget ?? false,
-      verifyMutationTarget,
+      async () => {
+        const authenticated = await dependencies.gateway.verifyUser(dependencies.publisherLoginPin);
+        if (authenticated.id !== publisherUserId)
+          throw new Error("GitHub USER account ID does not match runtime publisher identity");
+        return verifyMutationTarget();
+      },
       beforePost,
     );
     if (
@@ -395,6 +405,7 @@ export async function publishReview(
         actionId: action.actionId,
         identityDigest: action.identityDigest,
         publicationTarget: fencedTarget,
+        review: publication,
       })
     )
       throw new Error("Unable to confirm fenced publication");
@@ -410,8 +421,17 @@ export async function publishReview(
       store.markPublicationPostAmbiguousV2(action.intentId, action.actionId, fencedTarget, detail);
       return { kind: "ambiguous", error, code: "publication_ambiguous", detail };
     }
-    if (error instanceof PublicationMutationDisabledError) {
-      store.releasePublicationReservationV2(action.intentId, action.actionId, reservation.claimToken);
+    if (
+      error instanceof PublicationMutationDisabledError ||
+      (error instanceof PublicationFailure && error.cause instanceof PublicationMutationDisabledError)
+    ) {
+      store.deferPublicationReservationV2(
+        action.intentId,
+        action.actionId,
+        reservation.claimToken,
+        new Date().toISOString(),
+        boundedError(error),
+      );
       return {
         kind: "deferred",
         error,

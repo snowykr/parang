@@ -213,7 +213,7 @@ test("slow passive polling stays single-flight and eventually applies its respon
   expect(harness.drawn).toEqual([slowStatus]);
 });
 
-test("deferred focus and dialog refreshes do not suppress valid status responses", async () => {
+test("deferred busy and dialog refreshes do not suppress valid status responses", async () => {
   const harness = await makeHarness();
   const initialStatus = { request: "initial", state: "QUEUED" };
   const initialRequest = harness.refresh();

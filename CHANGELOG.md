@@ -1,0 +1,87 @@
+# Changelog
+
+All notable changes to Parang are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
+"Releases" in the README.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-11-27
+
+Upgrading from 0.1.0 (schema 82) is an action-required, forward-only migration
+to schema 93. The installed 0.1.0 `parang` has no `update`. On the user units,
+clone `v0.2.0` from GitHub into `~/.local/share/parang/sources/v0.2.0`, install its
+dependencies there (`<PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts`)
+and run `<PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.0` in that tree,
+where `<PARANG_BUN_SOURCE>` is the Bun the units use (default `~/.bun/bin/bun`).
+See `docs/rollout-runbook.md`, "Updating" > "First upgrade from 0.1.0". The update
+backs up the database and rolls back by itself. The system units, and the manual steps,
+are in "Appendix: upgrading a schema-82 deployment by hand".
+
+### Added
+
+- `parang --version` (and `parang version`) prints the version and source revision (#107).
+- A local release process: `bun scripts/release.ts prepare <X.Y.Z>` and `publish`, with this changelog (#107).
+- `parang update` upgrades a user-unit deployment to the latest release (or `--to vX.Y.Z`) by itself: preflight with a migration dry run, then a detached runner that holds concurrency at 0, drains, stops both units, backs up the database, switches `PARANG_SOURCE_ROOT` to a new source tree, reinstalls the stager, starts both units and restores concurrency, rolling back automatically on failure. `--status`, `--cancel`, `--now`, `--dry-run`, `--check` and `--rollback` (which never posts a review twice). The release repository comes from the GitHub `origin` of the running tree or of the tree `update` runs from, or its `package.json`; a concurrency target set during the update's hold is saved and applied when it ends (#108).
+- Retry for any failed or cancelled review: `parang review retry <id>`, and Retry on the card for manual reviews and for automatic ones while the request is open (#81).
+- Manual review of any repository the account can read, from the dashboard, the CLI and chat; Remove takes a repository off the list and a toggle switches automatic reviews (#84, #102).
+- Custom providers with `credential: store` work in the review sandbox (#99).
+- `PARANG_REVIEW_DEADLINE_MINUTES` sets the review deadline (default 60) (#93).
+- Check and pull request webhooks queue reviews directly (#101).
+- An unresolved review POST can be settled by the operator after checking GitHub: Retry with confirmation on the card, or `review retry <id> --unresolved-post` (#100).
+- Chat `status` and `cancel <job-id>` work on review jobs (#102); Slack accepts a pasted pull request link (`<url>` or `<url|label>`), and chat replies show the command's result.
+
+### Changed
+
+- Gajae Code 0.16.x to 0.22.2 for the control plane and the review worker (#68, #99, #114).
+  For the `openai-codex` provider 0.22.1 fixes a pooled Codex WebSocket that
+  reconnected with a delta input that dropped the turn's context, raises the
+  default stream idle and first-event timeouts from 120 s/100 s to 900 s, and no
+  longer sends the legacy `conversation_id` header. 0.22.2 stores each ChatGPT
+  workspace of one Codex login as its own credential, in the organization fields
+  `agent.db` already has; its auth schema is the one GJC 0.20 and 0.22.0 use.
+- The README's review internals, dashboard details and CLI reference moved to
+  `docs/architecture.md`, `docs/dashboard.md` and `docs/cli.md` (Korean
+  alongside), and the README, runbook and example files were checked against
+  the code; the example `[ingress.*]` tables and chat secrets are commented out,
+  since a present table is live (#115).
+- Repositories, their settings and concurrency live only in the database (dashboard, or `parang repo` with the control endpoint). `[[repositories]]`, `maxConcurrentReviews` and `[notifications]` in `config.toml` are warned about and ignored; notification targets come from `parang.env` (#89).
+- The publication mode is chosen from the live exact-head state. An unrequested review is posted formally while the account's own undismissed CHANGES_REQUESTED still blocks the pull request, so an approve verdict clears the block (#76, #97).
+- Reviewer authority, evidence-epoch and request-epoch handling reworked (#61, #62, #67, #68).
+- Deadline runs and failed publication checks stop after three attempts on the same evidence and show Retry; a publication check waits a minute between attempts (#93, #100, #102).
+- A worker shutdown requeues its running review; description edits and CI changes no longer stop a running review; Stop applies per head (#82, #83, #85).
+- A change to a repository's review identity queues live reviews again instead of cancelling them (#90).
+- A closed or merged pull request's failed or cancelled manual reviews leave the dashboard (#90).
+- A manual request starts a review unless the same head and base are live, including a head already published, and every outcome is reported as it happened (#94).
+- New review requests are discovered on every polling cadence, with one list call per repository (#96).
+- A repository whose discovery fails no longer stops the others; its error shows on the dashboard (#101).
+- The systemd units can run the review sandbox (#77).
+- Retry checkouts are isolated per execution claim; the user-unit stager `parang-stage-runtime` changed and must be reinstalled (#23).
+
+### Fixed
+
+- Provider credentials stay out of the model-readable review sandbox (#75).
+- Publication reads are bound to the review's abort signal (#69).
+- One CI fingerprint, so a failed review is never re-run by itself when Required checks are set (#100).
+- Notifications for failed reviews are sent, per target; before, they never fired (#102).
+- Startup failures print and log their real cause, and the worker refuses an unknown `gjc.preset` at start (#102).
+- Local commands print the real message of a configuration error (the setting, line or file at fault), and a failed control request says why (connection refused, TLS, DNS).
+- An automatic review stopped because its pull request was closed (`pull_request_closed`) or became a draft (`pull_request_draft`, before `head_changed` or `request_not_active`) runs again once the pull request is reopened or ready on the same head with the request still open, on polling and webhooks and with Require passed CI on or off; before, it sometimes stayed cancelled.
+- A review cancelled with `claim_cancelled`, `publication_authority_mismatch`, `pull_request_draft` or `pull_request_closed` stays in the stopped-jobs list with Retry.
+- A worker shutdown during the review checkout's `git fetch` stops the fetch and requeues the review, instead of waiting for the fetch until the service is killed and the review fails as `runtime_recovery`.
+- A failed git command of the review checkout reports its exit code and the end of git's error output, with the token and URL credentials removed, instead of only `git <command> failed`.
+- Retry of a review a rollback cancelled as `published_before_rollback` is refused (`blocked_published_before_rollback`) and not offered on the card, so it cannot post a second review before discovery records the first; Queue review still reviews the head again.
+- A transient GitHub error (a 502, a timeout) on the worker's pull request reads at admission or after the analysis defers the review under the bound of three (`github_unavailable`) instead of failing it, and a rate limit there waits out the gate uncounted; a failed analysis reports its own error rather than a GitHub read error after it.
+- `bun audit` findings reduced from 37 to 2; the two left are in extract-zip, which has no fix and which the review cannot reach (#95, #99).
+
+### Removed
+
+- Deploy-time guards that cancelled, stopped or dropped ordinary work (#79).
+- Unused code, including the native review-tree machinery and the stranded-custody gate (#86, #105).
+
+## [0.1.0] - 2026-10-13
+
+Initial deployment.

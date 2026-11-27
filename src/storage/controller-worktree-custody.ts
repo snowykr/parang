@@ -33,6 +33,11 @@ export interface AuthorizedControllerWorktreeReclaim {
   readonly markerDigest: string;
 }
 
+export interface LiveControllerWorktreeCleanupCandidate {
+  readonly checkoutName: string;
+  readonly lifecycleObservationId?: string;
+}
+
 export interface IncompleteControllerWorktreeCustody {
   readonly checkoutName: string;
   readonly state: "MATERIALIZING" | "QUARANTINED" | "NEVER_MATERIALIZED";
@@ -146,8 +151,8 @@ export class ControllerWorktreeCustody {
       this.database.sqlite
         .query(
           `INSERT INTO controller_worktree_custody_v1
-           (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, marker_digest, claim_token, evidence_epoch, state, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)`,
+           (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, marker_digest, claim_token, evidence_epoch, state, created_at, updated_at, execution_protocol)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, 1)`,
         )
         .run(
           identity.workspaceRoot,
@@ -238,6 +243,94 @@ export class ControllerWorktreeCustody {
     return this.claim(workspaceRoot, checkoutName);
   }
 
+  listLiveCleanup(
+    workspaceRoot: string,
+    afterCheckoutName: string,
+    limit: number,
+  ): readonly LiveControllerWorktreeCleanupCandidate[] {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
+      throw new TypeError("live cleanup limit must be an integer between 1 and 500");
+    return this.database.sqlite
+      .query<{ checkout_name: string; repository_id: string; pull_request_number: number }, [string, string, number]>(
+        `SELECT custody.checkout_name, custody.repository_id, custody.pull_request_number
+         FROM controller_worktree_custody_v1 custody
+         JOIN review_jobs job ON job.id = custody.job_id
+         WHERE custody.workspace_root = ? AND custody.checkout_name > ?
+           AND custody.state IN ('REAPING', 'RESERVED', 'MATERIALIZING', 'MATERIALIZED')
+           AND job.state IN ('COMPLETED', 'FAILED', 'CANCELLED')
+         ORDER BY custody.checkout_name LIMIT ?`,
+      )
+      .all(workspaceRoot, afterCheckoutName, limit)
+      .map((row) => {
+        const lifecycleObservationId = this.lifecycleObservationId(row.repository_id, row.pull_request_number);
+        return {
+          checkoutName: row.checkout_name,
+          ...(lifecycleObservationId === undefined ? {} : { lifecycleObservationId }),
+        };
+      });
+  }
+
+  claimLiveCleanup(
+    workspaceRoot: string,
+    candidate: LiveControllerWorktreeCleanupCandidate,
+  ): AuthorizedControllerWorktreeReclaim | undefined {
+    return this.database.transaction(() => {
+      const row = this.database.sqlite
+        .query<
+          {
+            repository_id: string;
+            pull_request_number: number;
+            state: ControllerWorktreeCustodyState;
+            job_state: string;
+          },
+          [string, string]
+        >(
+          `SELECT custody.repository_id, custody.pull_request_number, custody.state, job.state AS job_state
+           FROM controller_worktree_custody_v1 custody
+           JOIN review_jobs job ON job.id = custody.job_id
+           WHERE custody.workspace_root = ? AND custody.checkout_name = ?`,
+        )
+        .get(workspaceRoot, candidate.checkoutName);
+      if (
+        row === null ||
+        row === undefined ||
+        !["REAPING", "RESERVED", "MATERIALIZING", "MATERIALIZED"].includes(row.state) ||
+        !["COMPLETED", "FAILED", "CANCELLED"].includes(row.job_state)
+      )
+        return undefined;
+
+      if (
+        candidate.lifecycleObservationId !== undefined &&
+        this.lifecycleObservationId(row.repository_id, row.pull_request_number) !== candidate.lifecycleObservationId
+      )
+        return undefined;
+
+      const liveJob = this.database.sqlite
+        .query<{ found: number }, [string, number]>(
+          "SELECT 1 AS found FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
+        )
+        .get(row.repository_id, row.pull_request_number);
+      if (liveJob !== null && liveJob !== undefined) return undefined;
+
+      const liveAction = this.database.sqlite
+        .query<{ found: number }, [string, number]>(
+          "SELECT 1 AS found FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND state IN ('PENDING','DEFERRED','RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING') LIMIT 1",
+        )
+        .get(row.repository_id, row.pull_request_number);
+      if (liveAction !== null && liveAction !== undefined) return undefined;
+
+      const livePublication = this.database.sqlite
+        .query<{ found: number }, [string, number]>(
+          "SELECT 1 AS found FROM review_publication_intents WHERE repository_id = ? AND pull_request_number = ? AND state IN ('PENDING','DEFERRED','ACTIVE') LIMIT 1",
+        )
+        .get(row.repository_id, row.pull_request_number);
+      if (livePublication !== null && livePublication !== undefined) return undefined;
+
+      if (row.state === "REAPING") return this.claimReapingCleanup(workspaceRoot, candidate.checkoutName);
+      return this.claim(workspaceRoot, candidate.checkoutName);
+    });
+  }
+
   claimReapingCleanup(workspaceRoot: string, pathName: string): AuthorizedControllerWorktreeReclaim | undefined {
     const row = this.database.sqlite
       .query<
@@ -254,7 +347,8 @@ export class ControllerWorktreeCustody {
          WHERE workspace_root = ? AND state = 'REAPING' AND (checkout_name = ? OR quarantine_name = ?)`,
       )
       .get(workspaceRoot, pathName, pathName);
-    if (row?.quarantine_name == null) return undefined;
+    if (row?.quarantine_name == null || !this.hasExecutionDrainProof(workspaceRoot, row.checkout_name))
+      return undefined;
     return {
       workspaceRoot,
       checkoutName: row.checkout_name,
@@ -274,6 +368,7 @@ export class ControllerWorktreeCustody {
         "SELECT checkout_name, quarantine_name, head_sha, base_sha, marker_digest FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND state = 'REAPING' AND quarantine_name IS NOT NULL",
       )
       .all(workspaceRoot)
+      .filter((row) => this.hasExecutionDrainProof(workspaceRoot, row.checkout_name))
       .map((row) => ({
         workspaceRoot,
         checkoutName: row.checkout_name,
@@ -329,6 +424,90 @@ export class ControllerWorktreeCustody {
     );
   }
 
+  /** Commit before launch; only the isolated subreaper may attest DRAINED. */
+  beginExecution(identity: ControllerWorktreeCustodyIdentity): string {
+    return this.database.transaction(() => {
+      const owner = this.database.sqlite
+        .query<
+          { found: number },
+          [string, string, string, string, number, string, string, string, string, string | null]
+        >(
+          `SELECT 1 AS found FROM controller_worktree_custody_v1 custody
+           JOIN review_jobs job ON job.id = custody.job_id
+           WHERE custody.workspace_root = ? AND custody.checkout_name = ?
+             AND custody.job_id = ? AND custody.repository_id = ? AND custody.pull_request_number = ?
+             AND lower(custody.head_sha) = lower(?) AND lower(custody.base_sha) = lower(?)
+             AND custody.marker_digest = ? AND custody.claim_token = ? AND custody.evidence_epoch IS ?
+             AND custody.execution_protocol = 1 AND custody.state IN ('RESERVED','MATERIALIZING','MATERIALIZED')
+             AND job.state = 'RUNNING' AND job.claim_token = custody.claim_token
+             AND job.evidence_epoch IS custody.evidence_epoch`,
+        )
+        .get(
+          identity.workspaceRoot,
+          identity.checkoutName,
+          identity.jobId,
+          identity.repositoryId,
+          identity.pullRequestNumber,
+          identity.headSha,
+          identity.baseSha,
+          identity.markerDigest,
+          identity.claimToken,
+          identity.evidenceEpoch ?? null,
+        );
+      if (!owner) throw new Error("controller worktree execution requires the exact live custody owner");
+      const id = randomUUID();
+      this.database.sqlite
+        .query(
+          "INSERT INTO controller_worktree_executions_v1 (id, workspace_root, checkout_name, claim_token, state) VALUES (?, ?, ?, ?, 'OPEN')",
+        )
+        .run(id, identity.workspaceRoot, identity.checkoutName, identity.claimToken);
+      return id;
+    });
+  }
+
+  /** Only a launcher's positive no-helper proof may settle this exact execution without a subreaper. */
+  recordExecutionNotStarted(
+    identity: Pick<ControllerWorktreeCustodyIdentity, "workspaceRoot" | "checkoutName" | "claimToken">,
+    executionId: string,
+  ): boolean {
+    return (
+      this.database.sqlite
+        .query(
+          `UPDATE controller_worktree_executions_v1 SET state = 'NOT_STARTED'
+         WHERE id = ? AND workspace_root = ? AND checkout_name = ? AND claim_token = ?
+           AND state IN ('OPEN', 'NOT_STARTED')`,
+        )
+        .run(executionId, identity.workspaceRoot, identity.checkoutName, identity.claimToken).changes === 1
+    );
+  }
+
+  /** No process-local absence, elapsed lease, or missing helper is a drain certificate. */
+  hasExecutionDrainProof(workspaceRoot: string, checkoutName: string): boolean {
+    return (
+      this.database.sqlite
+        .query<{ found: number }, [string, string]>(
+          `SELECT 1 AS found FROM controller_worktree_custody_v1 custody
+         WHERE custody.workspace_root = ? AND custody.checkout_name = ? AND custody.execution_protocol = 1
+           AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 execution
+             WHERE execution.workspace_root = custody.workspace_root AND execution.checkout_name = custody.checkout_name
+               AND execution.state NOT IN ('DRAINED', 'NOT_STARTED'))`,
+        )
+        .get(workspaceRoot, checkoutName)?.found === 1
+    );
+  }
+
+  /** Startup cannot infer materializer drain from protocol registration alone; require a persisted receipt. */
+  hasRecordedExecutionDrainProof(workspaceRoot: string, checkoutName: string): boolean {
+    return (
+      this.hasExecutionDrainProof(workspaceRoot, checkoutName) &&
+      this.database.sqlite
+        .query<{ found: number }, [string, string]>(
+          "SELECT 1 AS found FROM controller_worktree_executions_v1 WHERE workspace_root = ? AND checkout_name = ? LIMIT 1",
+        )
+        .get(workspaceRoot, checkoutName)?.found === 1
+    );
+  }
+
   private claim(
     workspaceRoot: string,
     checkoutName: string,
@@ -337,6 +516,7 @@ export class ControllerWorktreeCustody {
     claimToken?: string,
   ): AuthorizedControllerWorktreeReclaim | undefined {
     return this.database.transaction(() => {
+      if (!this.hasExecutionDrainProof(workspaceRoot, checkoutName)) return undefined;
       const row = this.database.sqlite
         .query<
           {
@@ -375,7 +555,7 @@ export class ControllerWorktreeCustody {
       if (
         row.state !== "MATERIALIZED" &&
         !(row.state === "RESERVED" && (ownerAuthorized || terminalAuthorized)) &&
-        !(row.state === "MATERIALIZING" && terminalAuthorized)
+        !(row.state === "MATERIALIZING" && (ownerAuthorized || terminalAuthorized))
       )
         return undefined;
       const quarantineName = `.reaping-${checkoutName}-${randomUUID()}`;
@@ -397,6 +577,53 @@ export class ControllerWorktreeCustody {
           }
         : undefined;
     });
+  }
+
+  private lifecycleObservationId(repositoryId: string, pullRequestNumber: number): string | undefined {
+    const row = this.database.sqlite
+      .query<{ id: string | null }, [string, number]>(
+        `SELECT CASE WHEN snapshot.status = 'STALE'
+             AND snapshot.stale_reason IN ('closed', 'merged', 'merged_with_fix')
+             AND julianday(snapshot.observed_at) IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM review_requests requests
+               WHERE requests.repository_id = snapshot.repository_id
+                 AND requests.pull_request_number = snapshot.pull_request_number
+                 AND (
+                   requests.cleared_at IS NULL
+                   OR julianday(requests.observed_at) IS NULL
+                   OR julianday(requests.observed_at) > julianday(snapshot.observed_at)
+                   OR (requests.request_epoch IS NOT NULL AND
+                     (julianday(requests.request_epoch) IS NULL OR julianday(requests.request_epoch) > julianday(snapshot.observed_at)))
+                   OR (requests.requested_at IS NOT NULL AND
+                     (julianday(requests.requested_at) IS NULL OR julianday(requests.requested_at) > julianday(snapshot.observed_at)))
+                 )
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM ci_snapshots ci
+               WHERE ci.repository_id = snapshot.repository_id
+                 AND ci.pull_request_number = snapshot.pull_request_number
+                 AND (julianday(ci.observed_at) IS NULL OR julianday(ci.observed_at) > julianday(snapshot.observed_at))
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM review_jobs requested
+               WHERE requested.repository_id = snapshot.repository_id
+                 AND requested.pull_request_number = snapshot.pull_request_number
+                 AND (julianday(requested.requested_at) IS NULL OR julianday(requested.requested_at) > julianday(snapshot.observed_at))
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM review_jobs active
+               WHERE active.repository_id = snapshot.repository_id
+                 AND active.pull_request_number = snapshot.pull_request_number
+                 AND active.state IN ('QUEUED', 'RUNNING')
+             )
+           THEN snapshot.id END AS id
+         FROM completed_review_snapshots snapshot
+         WHERE snapshot.repository_id = ? AND snapshot.pull_request_number = ?
+         ORDER BY snapshot.rowid DESC LIMIT 1`,
+      )
+      .get(repositoryId, pullRequestNumber);
+    return row?.id ?? undefined;
   }
 
   markReclaimed(workspaceRoot: string, checkoutName: string, quarantineName: string): boolean {

@@ -9,11 +9,13 @@ GitHub PR을 관찰하고, GJC로 검토하고, 실제 게시 결과까지 추�
 [English](README.md) · **한국어**
 
 [![CI](https://github.com/snowykr/parang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/snowykr/parang/actions/workflows/ci.yml)
-[![Bun](https://img.shields.io/badge/Bun-1.3.14-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
+[![Bun](https://img.shields.io/badge/Bun-%3E%3D1.4.0-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-5E6AD2?style=flat-square)](LICENSE)
 
 [왜 Parang인가](#왜-parang인가) · [동작 구조](#동작-구조) · [시작하기](#시작하기) · [운영](#운영) · [개발](#개발)
+
+더 보기: [리뷰 실행 구조](docs/architecture.ko.md) · [대시보드](docs/dashboard.ko.md) · [CLI](docs/cli.ko.md) · [운영 가이드(영문)](docs/rollout-runbook.md) · [변경 기록](CHANGELOG.md)
 
 </div>
 
@@ -28,7 +30,7 @@ Parang은 그 운영 상태를 SQLite에 보관합니다. 모델의 “리뷰를
 | 기능 | 실제로 하는 일 |
 | :--- | :--- |
 | **요청부터 게시까지** | 리뷰 요청·PR head·CI를 관찰하고, 실행 가능한 작업을 큐에 넣습니다. |
-| **다각도 GJC 리뷰** | 서브에이전트가 다섯 검토 축을 나눠 살펴보고, GJC가 하나의 리뷰로 종합해 게시합니다. |
+| **다각도 GJC 리뷰** | Critic들이 다섯 축을 검토하고, GJC가 구조화된 분석을 반환하면 Parang이 통합 리뷰를 렌더링하고 게시합니다. |
 | **커밋에 묶인 판단** | 요청·정책·CI·게시 결과를 head와 함께 검증합니다. 오래된 관찰로 새 작업을 승인하지 않습니다. |
 | **독립적인 두 프로세스** | 웹과 관찰은 control plane, 모델 실행은 worker가 맡습니다. 한쪽의 재시작이 다른 쪽의 재시작을 요구하지 않습니다. |
 | **운영자가 잡는 브레이크** | Stop, 명시적 Retry, 우선순위, 동시성 조정, 완료·중단 카드 숨기기를 제공합니다. |
@@ -44,22 +46,22 @@ flowchart LR
     IN[Dashboard · CLI · Chat] --> CP
     CP <--> DB[(SQLite · WAL)]
     DB <--> WK[Review worker]
-    WK --> GJC[GJC · 검토 및 종합]
-    GJC --> RV[GitHub native review]
+    WK <--> GJC[GJC · 분석만]
+    WK --> RV[GitHub native review]
     RV --> CP
     CP --> OUT[Dashboard · Metrics · 알림]
 ```
 
 | 프로세스 | 책임 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Control plane** | PR/CI/게시 관찰, 접수, dashboard, ingress, 알림 | `bun run cli -- daemon` |
-| **Review worker** | durable claim, GJC 실행, heartbeat, workspace 정리 | `bun run cli -- review-worker` |
+| **Control plane** | PR/CI/게시 관찰, 접수, dashboard, ingress, 알림 | `parang daemon` |
+| **Review worker** | durable claim, GJC 실행, heartbeat, workspace 정리 | `parang review-worker` |
 
 두 프로세스는 같은 DB와 설정을 사용합니다. DB 하나당 control plane 하나와 worker 하나를 운영하며, 중복 worker는 파일 잠금으로 차단합니다.
 
 ### 검토 범위
 
-기본 [리뷰 프롬프트](src/runtime/gjc-review-prompt.txt)는 다음 다섯 축을 다룹니다. 축마다 지적을 만들어 내는 방식이 아니라, **근거가 있는 실제 결함만** 최종 finding으로 남기도록 지시합니다.
+기본 [리뷰 프롬프트](src/runtime/gjc-review-prompt.txt)는 다음 다섯 축을 다룹니다. 축은 꼭 살펴야 할 범위이지 지적 할당량이 아닙니다. 축마다 지적을 만들어 내는 방식이 아니라, **근거가 있는 실제 결함만** 최종 finding으로 남기도록 지시합니다.
 
 | 축 | 확인하는 것 |
 | :--- | :--- |
@@ -69,16 +71,16 @@ flowchart LR
 | **Verification & CI** | 테스트의 실효성, 경계 조건, 해당 head의 CI |
 | **Context & Platform** | 기존 시스템과의 연결, 배포·플랫폼 적합성 |
 
-### 게시 방식은 시작 전에 결정합니다
+### 게시 방식은 게시 직전에 결정합니다
 
-| 새로 조회한 PR 상태 | 게시 방식 |
+| POST 직전 마지막으로 조회한 PR 상태 | 게시 방식 |
 | :--- | :--- |
 | 다른 사람의 PR이고 현재 내게 리뷰가 요청됨 | `APPROVE` 또는 `REQUEST_CHANGES` |
 | 내 PR이고 `commentOnSelfReview = true` | `COMMENT` 리뷰 + 본문의 검토 결과 |
-| 다른 사람의 PR이고 현재 내게 리뷰 요청이 없음 | `COMMENT` 리뷰 + 본문의 검토 결과 |
+| 다른 사람의 PR이고 현재 내게 리뷰 요청이 없음 | `COMMENT` 리뷰 + 본문의 검토 결과. 단, 그 PR에 내가 남긴 `COMMENT` 외 마지막 리뷰가 dismiss되지 않은 `CHANGES_REQUESTED`면 `APPROVE` 또는 `REQUEST_CHANGES` |
 | 내 PR이고 `commentOnSelfReview = false` | 자체 리뷰 게시를 허용하지 않음 |
 
-여기서 `COMMENT`는 일반 이슈 댓글이 아니라 **커밋에 연결된 GitHub native review**입니다. 게시자는 GJC 하나뿐이며, Parang이 별도 댓글로 우회 게시하지 않습니다. 요청 메타데이터를 확인할 수 없으면 임의로 게시 방식을 선택하지 않습니다.
+여기서 `COMMENT`는 일반 이슈 댓글이 아니라 커밋에 묶인 GitHub 네이티브 리뷰입니다. GJC와 크리틱은 분석만 하고, 결과 검증과 리뷰 게시는 Parang이 직접, 내구성 있는 펜스 뒤에서 한 번만 합니다. 크리틱 실행 방식, 샌드박스가 노출하는 것, 진단용으로 남기는 것은 [리뷰 실행 구조](docs/architecture.ko.md)에 있습니다.
 
 ## 시작하기
 
@@ -91,8 +93,10 @@ flowchart LR
 ### 준비물
 
 - **Linux x86-64 또는 ARM64 / glibc** — native process 구현은 시스템 동적 로더를 통해 `libc.so.6`을 로드합니다. CI는 Ubuntu 24.04에서 실행됩니다.
-- **Bun 1.3.14** — CI에 고정된 버전입니다.
+- **Bun 1.4.0 이상** — 고정된 GJC SDK의 요구 버전이며 CI는 Bun 1.4.2를 사용합니다.
 - **Git + GitHub CLI (`gh`)**
+- native 자식 프로세스 관리를 위한 PATH상의 **Linux `setsid` (util-linux)** — 개발용 TLS 테스트에는 OpenSSL도 필요합니다.
+- **`/usr/bin/bwrap`의 Bubblewrap** 및 비특권 user/mount namespace 생성 권한 — Ubuntu에서는 `bubblewrap`을 설치합니다. AppArmor가 비특권 user namespace를 막는 환경(`kernel.apparmor_restrict_unprivileged_userns=1`, Ubuntu 24.04 기본값)에서는 CI처럼 AppArmor 프로필로 worker에 허용해야 합니다. worker 서비스의 `NoNewPrivileges` 환경에서도 격리가 없거나 동작하지 않으면 실행을 거부합니다.
 - 대상 저장소에 접근하고 리뷰를 게시할 수 있는 **GitHub 사용자 토큰**
 - 사용할 모델의 인증 정보와 프리셋이 설정된 **전용 GJC 상태 디렉터리**
 
@@ -104,32 +108,34 @@ GJC 실행 파일은 프로젝트 의존성에 포함됩니다. 모델 인증과
 git clone https://github.com/snowykr/parang.git
 cd parang
 bun install --frozen-lockfile --ignore-scripts
+bun run install:local --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+parang --help
 ```
+
+사용자 prefix 설치 프로그램은 런타임 소스·자산 전체를 복사하고 운영 의존성을 `<prefix>/lib/parang`에 설치합니다. `<prefix>/bin/parang`은 이 체크아웃이 아니라 설치된 사본을 가리킵니다. 번들된 GJC 엔진의 최소 요구 버전에 맞춰 PATH에 **Bun 1.4.0 이상**을 두세요(CI는 1.4.2로 고정). 설치한 뒤에는 어느 디렉터리에서나 명령을 쓸 수 있으며, Node만으로는 실행되지 않습니다. 레지스트리 배포, 관리자 권한, 서비스, 전역 런타임 설정은 필요하지 않습니다. 기존 설치는 덮어쓰지 않으므로, 업그레이드할 때는 새 prefix에 설치하고 PATH를 바꾼 뒤 이전 prefix만 지우세요. 기본 설치를 제거하려면 `$HOME/.local/bin/parang`과 `$HOME/.local/lib/parang`을 삭제합니다. 개발용으로 소스에서 직접 실행할 때는 `bun run cli -- <command>`를 씁니다.
 
 ### 2. 서비스 기본 설정
 
-아래 예시는 **새 인스턴스**용입니다. 기존 설정 파일이 있다면 덮어쓰지 말고 필요한 항목만 반영하세요. 첫 저장소는 대시보드에서 추가할 것이므로 `repositories`는 비워 둡니다.
+아래 예시는 **새 인스턴스**용입니다. 기존 설정 파일이 있다면 덮어쓰지 말고 필요한 항목만 반영하세요. 첫 저장소는 대시보드에서 추가합니다.
 
 ```bash
 install -d -m 700 "$HOME/.config/parang" "$HOME/.local/share/parang"
 cat > "$HOME/.config/parang/config.toml" <<'TOML'
-maxConcurrentReviews = 3
-repositories = []
-
 [providers.github]
 apiUrl = "https://api.github.com"
 TOML
 
-bun run cli -- config validate "$HOME/.config/parang/config.toml"
+parang config validate "$HOME/.config/parang/config.toml"
 ```
 
-이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다. 고급 설정과 파일 기반 저장소 초기 등록은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가합니다.
+이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다(2분마다, `PARANG_POLL_INTERVAL_MS`, 최소 30초). 고급 설정은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 표는 실제로 사용할 때만 주석을 풉니다. 표가 있으면 그 연동이 켜진 것이고, `parang.env`에 비밀값(`PARANG_DISCORD_PUBLIC_KEY`, 또는 `PARANG_SLACK_SIGNING_SECRET`과 `PARANG_SLACK_BOT_TOKEN`)이 없으면 daemon이 시작하지 않습니다. 서명 검증 엔드포인트는 `/ingress/discord`, `/ingress/slack`입니다. 저장소의 GitHub webhook에는 `PARANG_GITHUB_WEBHOOK_URL`과 `PARANG_GITHUB_WEBHOOK_SECRET`이 필요합니다. 채팅의 `review <PR URL>`은 대시보드의 **Queue review**와 같은 수동 요청입니다(읽을 수 있는 PR이면 무엇이든, CI를 기다리지 않음). `status [job-id]`는 대기·실행 중인 리뷰 작업을 보여 주고, `cancel <job-id>`는 대시보드의 Stop처럼 그 작업을 멈춥니다(이미 GitHub에 리뷰를 게시하고 있는 작업은 멈출 수 없으며, 채팅이 그렇게 알려 줍니다).
 
-대시보드에서 등록한 저장소 설정은 DB에 저장되므로 TOML에 다시 옮겨 적을 필요가 없습니다. 파일의 저장소 항목은 최초 등록의 기본값이며, 등록 이후에는 DB에 저장된 관리 상태가 우선합니다.
+저장소와 저장소 설정, 동시 실행 수는 DB에 저장되며 대시보드나 `parang repo ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패로 끝나면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`. 예외는 POST 결과가 아직 확정되지 않은 리뷰(`publication_reconciliation`)입니다. 나중에 게시된 것으로 밝혀질 수 있기 때문이며, reconciliation이 POST가 없었다고 확인하면 그때의 `publication_absent` 실패를 알립니다. 취소된 리뷰는 알리지 않습니다.
 
 ### 3. 인증과 실행 환경
 
-아래 환경을 **두 실행 터미널에 동일하게 적용**합니다. 운영 시에는 서비스 전용 계정과 보호된 환경 파일을 사용하세요.
+아래 환경을 **두 실행 터미널에 동일하게 적용**합니다. 운영 시에는 서비스 전용 계정과 보호된 환경 파일을 사용하세요. 서비스 설정과 기본값은 [`systemd/parang.env.example`](systemd/parang.env.example)에 있습니다. `PARANG_HTTP_HOST`가 없으면 daemon이 모든 인터페이스에서 수신하므로 꼭 설정하세요. `PARANG_GITHUB_USER_LOGIN`으로 토큰이 속해야 할 계정을 고정할 수 있습니다(선택).
 
 ```bash
 export PARANG_CONFIG_PATH="$HOME/.config/parang/config.toml"
@@ -157,7 +163,7 @@ Worker를 시작하기 전에 아래 명령으로 **그 전용 디렉터리의**
 GJC_CODING_AGENT_DIR="$PARANG_GJC_AGENT_DIR" ./node_modules/.bin/gjc
 ```
 
-다른 프리셋을 사용하려면 설정 파일에 다음 테이블을 추가합니다. 이름은 전용 GJC 디렉터리에 실제로 설정된 프리셋과 일치해야 합니다.
+다른 프리셋을 사용하려면 설정 파일에 다음 테이블을 추가합니다. 이름은 전용 GJC 디렉터리에 실제로 설정된 프리셋과 일치해야 합니다. 그 디렉터리에 없는 프리셋이면 worker는 시작하지 않고 찾은 프로필 목록을 알려 줍니다. `PARANG_GJC_AGENT_DIR`이 설정되어 있으면 `parang config validate <path>`도 같은 검사를 합니다.
 
 ```toml
 [gjc]
@@ -170,7 +176,7 @@ Control plane을 먼저 시작해 DB와 웹 화면을 준비합니다.
 
 ```bash
 # 터미널 A — 관찰과 웹 UI
-bun run cli -- daemon
+parang daemon
 ```
 
 **<http://127.0.0.1:8787/dashboard>**에 접속해 사용자명 `operator`와 앞에서 설정한 대시보드 비밀번호로 로그인하세요. 새 인스턴스에서는 보드와 저장소 목록이 비어 있습니다. 대시보드를 활성화하려면 사용자명과 비밀번호가 모두 비어 있지 않아야 합니다.
@@ -179,56 +185,33 @@ bun run cli -- daemon
 
 ```bash
 # 터미널 B — 모델 실행
-bun run cli -- review-worker
+parang review-worker
 ```
 
 위 주소는 Parang이 실행되는 호스트의 로컬 주소입니다. 다른 기기에서 접속하려면 인증된 HTTPS reverse proxy나 접근이 제한된 사설 네트워크 구성을 사용하세요. 관리 화면을 보호 없이 공개하지 마세요. 자세한 내용은 [운영](#운영)을 참고하세요.
 
 ### 5. 브라우저에서 저장소 등록과 리뷰 관리
 
-1. **Repositories → Add repository**를 엽니다. GitHub 저장소가 `YOUR_ORG/YOUR_REPO`라면 다음과 같이 입력합니다.
+1. **Settings → Add repository**를 열고 설정된 호스트의 정식 저장소 URL 하나를 입력합니다. 예: `https://github.com/Yeachan-Heo/gajae-code`. 계정이 읽을 수 있는 저장소면 비공개 저장소도 됩니다. 대시보드는 GitHub를 읽지 않고 URL에서 로컬 ID, External ID, Owner, 저장소 이름을 도출하므로, **Default branch**에는 저장소의 실제 기본 브랜치를 입력하세요(입력란은 `main`으로 시작합니다). 나중에 webhook을 켜면 GitHub와 대조합니다. `parang repo add`는 기본 브랜치를 GitHub에서 읽습니다.
 
-   | 입력 항목 | 예시 |
-   | :--- | :--- |
-   | **ID** | `my-repository` — 중복되지 않는 로컬 식별자 |
-   | **External ID** | `YOUR_ORG/YOUR_REPO` |
-   | **Owner** | `YOUR_ORG` |
-   | **Name** | `YOUR_REPO` |
-   | **Default branch** | `main` 또는 실제 기본 브랜치 |
+   **Automatic reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
 
-   **Enable pull request reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
-
-2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 추가한 enabled 저장소에 속한 PR이어야 합니다.
+2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 설정된 GitHub 계정이 읽을 수 있는 설정 호스트의 PR이면 저장소가 목록에 있든 없든, 자동 리뷰가 켜져 있든 꺼져 있든 리뷰합니다. 그 head의 리뷰가 이미 있을 때 요청이 어떻게 처리되는지는 [대시보드](docs/dashboard.ko.md#수동-리뷰-요청)에 있습니다.
 3. **Overview**에서 **Queued**, **In progress**, **Completed**, **Inactive** 카드를 확인합니다. 카드 상태에 따라 중단·재시도, 대기 작업 우선순위 조정, 완료·중단 카드 숨기기를 사용할 수 있습니다. 동시 실행 목표값도 여기서 조정합니다.
 
-**카드 정렬:** **Updated** 줄 오른쪽 버튼으로 상태별 열 안의 **Newest first**(최신순, 기본값)와 **Oldest first**(오래된순)를 전환합니다. 화면 갱신 시각이 아닌 기록된 카드 활동 시각을 기준으로 정렬합니다. 자동 갱신과 탭 전환 중에는 선택을 유지하며 페이지를 다시 열면 최신순으로 시작합니다. 기록된 시각이 없는 카드는 항상 마지막에 표시합니다. 화면 순서만 바꾸며 워커 우선순위나 실행 순서는 변경하지 않습니다.
+카드 정렬, **Review executions** 탭, 저장소 목록 설정, 중지 안전성은 [대시보드](docs/dashboard.ko.md)에 있습니다.
 
-**Reviews → Review executions**는 이전 controller session ID 대신 실제 워커 실행 이력을 최대 200개 표시하며, 실행 중인 작업이 먼저 나옵니다. 탭이 보이는 동안 5초마다 갱신되고, 각 행에서 해당 시도의 상태·안전하게 분류된 실패 사유·워커 시작 및 종료 시각(브라우저 현지 시간대)과 GitHub에서 확인된 리뷰 링크를 볼 수 있습니다. **Comment review**는 승인이 아니며, 검증된 결과가 없는 **Completed**도 게시 성공을 뜻하지 않습니다. 재시도 이력은 별도 행으로 유지합니다. 에이전트·lane별 세부 진행률과 원본 로그는 이 목록에 제공하지 않습니다. **Stop**은 표시된 실행 시도에만 적용되며, 대기 요청은 Overview에서 확인합니다.
-
-이 흐름에서는 CLI 리뷰 명령이 필요하지 않습니다. enabled 저장소에 들어오는 유효한 GitHub 리뷰 요청도 자동으로 관찰·처리합니다.
-
-**Stop 보호:** 두 탭 모두 화면에 표시된 실행 시도만 중단합니다. Overview의 대기 요청 취소는 해당 대기 상태가 그대로인 경우에만 적용되며, 확인 전에 실행이 시작되거나 재시도되면 새 작업을 중단하는 대신 거부합니다. 충돌 시 새로고침 후 현재 카드를 확인하세요.
+이 흐름에서는 CLI 리뷰 명령이 필요하지 않습니다. 유효한 GitHub 리뷰 요청도 자동으로 처리하지만, 목록에 있고 **Automatic reviews**가 켜진 저장소에서 설정된 계정 자체에 리뷰를 요청한 경우에만 그렇습니다. 계정이 속한 팀에 요청한 리뷰는 처리하지 않습니다.
 
 **신규 리뷰 일시정지:** Overview의 동시 실행 목표값을 **0**으로 저장합니다. 수동 요청과 Retry를 포함한 유효한 PR은 큐에서 대기하고, 이미 실행이 승인된 리뷰는 정상적으로 완료됩니다. **1–32**로 올리면 워커 재시작 없이 기존 폴링으로 재개됩니다. PR 탐색·CI 관측·웹훅·대시보드는 계속 동작합니다.
 
-대시보드에 저장한 목표값은 재시작 후에도 유지되며 설정 파일의 `maxConcurrentReviews`(기본값 **3**)보다 우선합니다. 설정 파일의 **0**은 저장된 대시보드 목표값이 없을 때만 시작 시 일시정지하며, 저장값을 덮어쓰지 않습니다. 파일 수정은 동시성에 실시간 반영되지 않으므로 실행 중인 워커는 대시보드에서 제어합니다.
+대시보드에 저장한 목표값은 재시작 후에도 유지되며, 저장값이 없으면 워커는 한 번에 최대 **3**개 리뷰를 실행합니다. 설정 파일에는 동시성 설정이 없습니다.
 
-> **실제 동작 주의:** enabled 저장소를 추가하면 실행 중인 worker가 기존의 유효한 리뷰 요청을 처리할 수 있습니다. **Queue review**는 미리보기가 아니라 실제 수동 요청이며, 대시보드 수동 접수는 CI·draft 접수 제한을 우회할 수 있습니다. head·정책 검증과 운영자 Stop은 유지됩니다.
+> **실제 동작 주의:** 자동 리뷰가 켜진 저장소를 추가하면 실행 중인 worker가 기존의 유효한 리뷰 요청을 처리할 수 있습니다. **Queue review**는 미리보기가 아니라 실제 수동 요청이며, 대시보드 수동 접수는 CI·draft 접수 제한을 우회할 수 있습니다. head·정책 검증은 유지되며, 수동 요청은 Retry처럼 그 PR의 Stop을 풉니다.
 
-<details>
-<summary><strong>선택 사항: 스크립트·터미널용 CLI</strong></summary>
+### CLI
 
-일상적인 운영에는 대시보드를 권장합니다. 스크립트나 터미널 접근이 필요한 경우 CLI를 사용할 수 있습니다. 아래 명령에는 동일한 실행 환경을 적용하세요.
-
-```bash
-bun run cli -- repo list
-bun run cli -- review status
-bun run cli -- review https://github.com/YOUR_ORG/YOUR_REPO/pull/123
-```
-
-CLI 수동 접수는 `requirePassedCi`를 확인하므로 대시보드의 수동 접수 경로와 완전히 같지는 않습니다. 별도 큐가 아니라 동일한 DB 상태를 사용합니다.
-
-</details>
+CLI는 스크립트와 에이전트용 daemon 제어 API 클라이언트입니다. daemon 환경에 별도의 무작위 `PARANG_CONTROL_TOKEN`(32자 이상)을 설정하고, CLI에는 그 토큰과 daemon의 HTTPS URL만 줍니다. `parang --help`와 `parang help <command>`는 daemon 없이도 동작합니다. 명령, 결과, HTTPS 설정은 [CLI](docs/cli.ko.md)에 있습니다.
 
 ## 운영
 
@@ -237,13 +220,13 @@ CLI 수동 접수는 `requirePassedCi`를 확인하므로 대시보드의 수동
 ### 기억할 네 가지
 
 **1. Stop과 Hide는 다릅니다.**\
-Stop은 해당 PR의 자동 실행을 막는 durable 상태입니다. 재시작·새 커밋·CI 변경으로 풀리지 않습니다. Hide는 카드만 치우며, 중단 상태와 리뷰 이력은 보존합니다. 명시적 Retry만 새 증거를 확인하고 Stop을 해제합니다.
+Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 Retry나 새 수동 요청 전까지 다시 실행되지 않으며, 재시작·폴링·CI 변경으로 풀리지 않습니다. 같은 PR에 새 커밋이나 force-push로 새 head가 생기면 평소처럼 리뷰합니다. Hide는 카드만 치우며, 중단 상태와 리뷰 이력은 보존합니다. 명시적인 Retry나 수동 리뷰 요청(**Queue review**, `review request`, 채팅 `review`)만 새 증거를 확인하고 Stop을 해제합니다. Retry는 실패하거나 취소된 수동 리뷰의 카드에도 표시되고, 자동 리뷰라면 GitHub 리뷰 요청이 아직 열려 있는 동안 카드에 표시됩니다. `review retry <job-id>`는 실패하거나 취소된 리뷰라면 다시 실행합니다. 다만 head가 이미 게시된 리뷰, PR이 닫혔거나 병합된 리뷰, 롤백이 취소한 리뷰(`blocked_published_before_rollback`, **Queue review**를 쓰세요), POST 결과가 확정되지 않은 리뷰(아래 참고)는 예외입니다. 필수 CI를 기다리지 않고 바로 실행됩니다. 리뷰 POST 결과가 확정되지 않은 카드에서는 Retry가 먼저 GitHub에서 PR을 확인하라고 묻습니다. 그 head에 Parang 리뷰가 게시되지 않았을 때만 확인을 누르세요. 이미 게시되어 있다면 두 번째 리뷰가 게시됩니다. 확인은 카드에 표시된 head에만 적용되므로, 그사이 PR에 새 head가 생겼다면 아무것도 정리하거나 대기열에 넣지 않습니다. PR을 다시 확인하세요.
 
-**2. 모델 설정 변경에 worker 재시작은 필요 없습니다.**\
+**2. 모델 프리셋 변경에 worker 재시작은 필요 없습니다.**\
 `gjc.preset`은 실행 시작 때 다시 읽습니다. 대기 작업은 새 값을, 이미 실행 중인 작업은 시작 당시 값을 사용합니다. 설정 파일은 원자적으로 교체하세요. 이 동작은 프리셋에 한정되며, 다른 설정 전체를 hot-reload하는 것은 아닙니다.
 
 **3. Heartbeat는 진행률이 아닙니다.**\
-세션에는 기본 30분 실행 제한이 있고, 실행 중 PR 상태·리뷰 게시를 기본 1분 간격으로 확인합니다. 닫히거나 병합된 PR은 재시도하지 않습니다. 제한시간 초과와 검증된 worker shutdown에는 제한적인 재시도 경로가 있지만, 일반 오류나 불확실한 게시는 무조건 재실행하지 않습니다. 종료 시간은 취소 처리와 원격 API 응답에 영향을 받습니다.
+각 네이티브 리뷰에는 독립적인 호스트 실행 제한이 적용됩니다. 기본값은 60분이며, 워커 환경의 `PARANG_REVIEW_DEADLINE_MINUTES`로 분 단위 정수를 지정해 바꿀 수 있습니다(0, 정수가 아닌 값, 35791보다 큰 값이면 워커가 시작하지 않습니다). 이는 조사 목표 시간이 아니라 안전 상한입니다. 워커에는 리뷰 전체를 묶는 실행 제한이 없으며, 하위 명령은 `timeoutMs: null`을 사용하므로 명령 실행기의 기본 10분 제한이 분석을 중단하지 않습니다. SDK 제어 프롬프트 임대 시간은 기본 60분, 최대 실행 시간은 6시간입니다. 네이티브 헬퍼는 이 제어 전송 경로가 아니라 `session.prompt`의 완료를 직접 기다립니다. 자식 프로세스 종료 대기와 정리는 별도로 완료를 기다리므로 총 소요 시간은 제한 시간을 넘을 수 있습니다. 제한 시간 도달, PR 종료, 실행 권한 회수 또는 워커 종료 시 리뷰를 취소하고 자식 프로세스가 모두 종료된 후 작업 공간을 정리합니다. 지원되는 시스템 및 사용자 워커 서비스는 종료 시 90초를 허용한 뒤 cgroup을 강제 종료합니다. 분석 중에는 기본적으로 매분 PR 종료 여부를 확인하며, 원격 리뷰가 검증된 출력이나 호스트의 게시 펜스를 대신할 수는 없습니다. 닫히거나 병합된 PR은 재시도하지 않습니다. PR이 닫히거나 드래프트로 바뀌어 멈춘 자동 리뷰는, 리뷰 요청이 남아 있는 상태에서 같은 헤드로 PR이 다시 열리거나 리뷰 준비 상태가 되면 다시 실행됩니다. 제한 시간을 넘긴 리뷰, 아무것도 게시하기 전에 게시 확인이 실패한 리뷰(예: 설정한 로그인 고정값이 토큰의 계정과 더 이상 맞지 않는 경우), 그리고 PR 읽기가 502나 시간 초과 같은 일시적인 GitHub 오류로 실패한 리뷰(`github_unavailable`)는 같은 증거에 대해 최대 세 번까지 시도한 뒤 실패로 표시되고 Retry를 제공합니다. 게시 확인이나 GitHub 읽기가 실패했다면 다음 시도까지 1분을 기다립니다. 다만 POST 직전 마지막 확인의 일시적 실패는 곧바로 다시 시도하며, 세 번 실패하면 `publication_retry_exhausted`로 끝납니다. 이 읽기에서 GitHub 요청 한도에 걸리면 한도가 풀릴 때까지 기다리며, 시도 횟수에는 들어가지 않습니다. 분석 자체가 실패했다면 그 뒤의 GitHub 읽기가 함께 실패해도 분석의 오류를 보고합니다. 워커가 종료되면 리뷰 POST에 아직 게시 펜스가 걸리지 않은 중단된 리뷰는 같은 작업 그대로 곧바로 큐로 돌아가고, 다음에 시작하는 워커가 이를 실행합니다. 중단된 실행은 이력에 취소로 남지만 시도 횟수에는 들어가지 않습니다. 90초 한도에서 강제 종료되거나 비정상 종료된 워커의 리뷰는 임대 복구가 실패(`runtime_recovery`)로 처리하므로 Retry로 다시 실행하세요. 그 밖의 실패는 자동으로 다시 실행하지 않으므로 카드의 Retry나 `review retry`를 사용하세요. 게시 여부가 불확실한 작업은 다시 실행하지 않습니다. 실제 종료 시점은 취소 처리와 API 응답에 따라 달라집니다.
 
 **4. Dashboard는 관리 인터페이스입니다.**\
 공개 노출 시 HTTPS와 인증을 사용하세요. `PARANG_DASHBOARD_TRUST_TAILNET=true`는 Basic 인증을 제거합니다. 이 모드를 사용할 때는 **리스너 바인딩과 네트워크 접근 제어를 직접 제한**해야 합니다. 리뷰 대상 코드와 모델 실행은 신뢰할 수 없는 입력을 다루므로, 호스트와 계정도 그에 맞게 분리하세요.
@@ -253,7 +236,7 @@ Stop은 해당 PR의 자동 실행을 막는 durable 상태입니다. 재시작�
 
 설정·인증을 마친 뒤, 위 환경값을 `~/.config/parang/parang.env`에 `KEY=value` 형식으로 저장합니다. 이 파일에는 `export`, 명령 치환, `~` 대신 **실제 값과 절대 경로**를 사용하고 권한을 `0600`으로 제한하세요.
 
-Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다.
+Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 체크아웃을 갱신했다면 재시작하기 전에 그 안에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요. 아니면 `parang update`(아래)로 업그레이드 전체를 맡길 수 있습니다.
 
 ```bash
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
@@ -272,7 +255,7 @@ systemctl --user enable --now parang-review-worker.service
 
 ```bash
 systemctl --user restart parang.service               # 웹·관찰만 재시작
-systemctl --user stop parang-review-worker.service    # 실행 중 리뷰도 중단됨
+systemctl --user stop parang-review-worker.service    # 실행 중 리뷰는 중단되고 시작 시 다시 실행됨
 systemctl --user start parang-review-worker.service   # 실행 가능한 큐 처리
 journalctl --user -u parang.service -u parang-review-worker.service -f
 ```
@@ -281,28 +264,70 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 
 </details>
 
+### 업데이트
+
+`parang update`는 위의 user unit 배포를 최신 GitHub release로 업데이트합니다. System unit 배포는 거부합니다. `~/.config/parang/parang.env`를 직접 읽고(다른 파일은 `--env-file`), 사용자의 `gh` 로그인을 쓰며, release마다 소스 트리를 `~/.local/share/parang/sources/<tag>`에 둡니다. 현재 소스 트리(`PARANG_SOURCE_ROOT`)에서 `bun run src/cli/bin.ts update`로 실행합니다. 0.1.0에서 설치한 `parang`에는 `update`가 없으니, 아래 명령의 `parang update`는 줄여 쓴 표기입니다. Release 저장소는 실행 중인 트리나 `update`를 실행한 트리의 `origin` 중 첫 GitHub URL이고, 둘 다 아니면 그 트리 `package.json`의 `repository`입니다.
+
+```bash
+parang update --check      # 실행 중인 버전과 최신 release
+parang update --dry-run    # DB 사본 마이그레이션까지 포함한 전체 사전 점검. 배포는 바꾸지 않음
+                           # (릴리스 소스 트리는 sources/ 아래에 clone·설치함)
+parang update              # 확인을 묻고 업데이트를 예약한 뒤 바로 반환 (터미널이 없으면 --yes)
+parang update --to v0.3.0  # 최신 대신, 실행 중인 버전보다 새로운 특정 릴리스로
+parang update --status     # 진행 확인 (또는 journalctl --user -u parang-update-<id>)
+parang update --cancel     # 중지 단계가 시작되기 전이라면 동시 실행 수를 되돌리고 아무것도 바꾸지 않음
+parang update --rollback   # 실행 중인 배포를 만든 백업으로, 한 단계 되돌림
+                           # (다른 백업은 --backup <id>)
+```
+
+러너는 새 소스 트리에서 transient user unit으로 실행되므로 로그아웃해도 계속됩니다(linger가 켜져 있어야 하며, `--foreground`면 터미널에 붙어 실행). 동시 실행 수를 0으로 묶고(대시보드에 표시됨. 그동안 바꾼 값은 저장해 두었다가 업데이트가 끝날 때 적용) 실행 중인 리뷰가 없을 때까지 최대 `--wait-timeout`(기본 2h) 동안 기다립니다. `--now`는 기다리지 않고, 중지가 실행 중이던 각 리뷰에 무엇을 했는지 보고합니다. 그다음 워커와 control plane을 멈추고, DB를 `~/.local/share/parang/backups/<id>`에 백업하고(3개 보관. 실행 중인 배포를 만든 백업과 그 이전 백업들, 즉 `--rollback`이 거슬러 올라가는 것을 먼저 남기고, 나머지는 최근 것으로 채움), `PARANG_SOURCE_ROOT`를 새 트리로 바꾸고, stager를 다시 설치하고, control plane(마이그레이션 수행)과 워커를 시작한 뒤 마지막으로 동시 실행 수를 되돌립니다. 중지 이후 단계가 실패하면 이전 버전을 다시 시작합니다. 백업이 실패했다면 아직 바뀐 것이 없고, 그 뒤의 실패라면 이전 트리, stager, DB를 먼저 되돌립니다. 러너가 죽으면 다음 `parang update --status`나 `parang update`가 그 작업을 마치거나 되돌립니다. 롤백은 백업 이후 기록된 모든 것을 대체하고, 그 이후 게시된 head의 대기 중이거나 실행 중인 리뷰와, 그중 워커 중지로 취소된 리뷰(`claim_cancelled`)를 `published_before_rollback`으로 취소하므로 같은 리뷰가 두 번 게시되지 않습니다. 이렇게 취소된 리뷰에는 Retry를 제공하지 않고, 요청해도 거부합니다(`blocked_published_before_rollback`). 그 head를 다시 리뷰하려면 **Queue review**를 사용하세요. `update`가 없는 0.1.0에서의 첫 업그레이드는 GitHub에서 직접 clone한 release 트리에서 실행하며(`PARANG_UPDATE_REPOSITORY`는 필요 없음), `--now` 대신 기본 drain을 씁니다(0.1.0 유닛은 SIGTERM을 무시해 각각 90초 뒤에야 멈추고, 중지 시점에 실행 중인 리뷰는 실패합니다). 운영 문서의 [Updating](docs/rollout-runbook.md#updating)을 참고하세요.
+
+## 릴리스
+
+`package.json`의 `version`이 릴리스 버전입니다. `parang --version`은 이 버전을 소스 리비전과 함께 출력합니다(`parang 0.2.0 (725310b)`, `--json`이면 `{version, revision, commit}`). 리비전은 체크아웃의 커밋이거나, staged runtime이면 stager가 기록한 커밋입니다. `install:local`로 설치한 사본은 `(unknown)`을 출력합니다. 릴리스는 `main`에 붙인 annotated tag `vX.Y.Z`와 그 GitHub release이며 빌드 산출물은 없습니다. `parang update`는 최신 GitHub release를 따라갑니다. 변경 사항은 [CHANGELOG.md](CHANGELOG.md)의 `## [Unreleased]` 아래에 적습니다. 두 단계 모두 로컬에서 실행합니다.
+
+```bash
+# develop에서 딴 브랜치에서: 버전을 올리고 [Unreleased]를 [X.Y.Z] - <오늘>로 옮깁니다.
+bun scripts/release.ts prepare 0.3.0
+git commit -am "Prepare release 0.3.0"   # 이어서 develop으로 PR, 그다음 main 승격 PR
+# 승격 후 origin/main과 같은 main에서:
+bun scripts/release.ts publish --dry-run
+bun scripts/release.ts publish           # vX.Y.Z 태그 생성·push, GitHub release 생성
+```
+
+`prepare`는 작업 트리가 깨끗하지 않거나, `main`이거나, 버전이 `package.json`과 최신 `v*` 태그보다 새롭지 않으면 거부합니다. `[Unreleased]`가 비어 있으면 `--allow-empty`가 필요하고, 커밋은 하지 않습니다. `publish`는 `main`이 깨끗하고 `origin/main`과 같으며, 버전이 최신 태그보다 새롭고, 태그가 로컬과 origin 어디에도 없으며, `CHANGELOG.md`에 그 버전 섹션이 있을 때만 진행합니다. 그 섹션이 릴리스 노트가 됩니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리할 명령을 메시지에 출력).
+
 ## 개발
 
 ```bash
 bun run check   # Biome 포맷·import·lint + TypeScript
 bun test        # 전체 테스트
+# 개발용: 설치된 스냅샷이 아니라 이 체크아웃을 검증합니다.
 bun run cli -- config validate config/parang.example.toml
 ```
 
-`CI` 워크플로는 모든 브랜치 push와 모든 대상 브랜치의 PR에서 `Check`와 `Test`를 실행하며, draft·stacked PR도 포함합니다. PR 생성·커밋 갱신·재개·수정(대상 브랜치 변경 포함)이 검증을 실행합니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지합니다. 열린 PR에 push하면 push·PR 실행이 모두 생길 수 있으며, 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 ShellCheck로 워크플로·shell 문법도 검사합니다.
+`CI` 워크플로는 모든 브랜치 push와 모든 대상 브랜치의 PR에서 `Check`와 `Test`를 실행하며, draft·stacked PR도 포함합니다. PR 생성·커밋 갱신·재개·수정(대상 브랜치 변경 포함)이 검증을 실행합니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지합니다. 열린 PR에 push하면 push·PR 실행이 모두 생길 수 있으며, 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 러너의 ShellCheck로 워크플로와 그 안의 `run:` 스크립트도 검사합니다.
 
 CI는 가상의 merge 결과가 아닌 PR의 실제 head SHA를 checkout해 검증합니다. 기존 브랜치도 새 정책을 사용하려면 갱신된 워크플로를 포함해야 합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
 
 ```text
-src/cli/             CLI · control plane · worker 진입점
-src/github-user/     GitHub 관찰 · 인증 · CI 증거
-src/runtime/         GJC 실행 · 프로세스 · review workspace
-src/storage/         SQLite · 요청 · claim · 게시 상태
-src/http/            Dashboard · HTTP API
+src/cli/             CLI · control plane · worker · update 진입점
+src/config/          config.toml 읽기 · 검증
+src/control/         대시보드 · CLI · 채팅이 함께 쓰는 제어 동작
+src/contracts/       공유 계약 · 식별자
+src/github-user/     GitHub 관찰 · 인증 · CI 증거 · 게시
+src/http/            Dashboard · webhook · HTTP/control API
 src/ingress/         GitHub · Slack · Discord 접수
 src/notifications/   알림 outbox · 전송
+src/observability/   로그 · 메트릭
+src/review/          리뷰 결과 · 렌더링
+src/runtime/         GJC 실행 · 샌드박스 · 프로세스 · review workspace
+src/storage/         SQLite 스키마 · 요청 · claim · 게시 상태
 src/workers/         스케줄링 · 회수 · 정리
-systemd/             시스템·사용자 서비스 템플릿
+config/              예제 설정
+docs/                내부 구조 · 대시보드 · CLI · 운영 가이드
+scripts/             설치 프로그램 · 로컬 릴리스 스크립트
+systemd/             시스템·사용자 서비스 템플릿과 stager
 test/                동작·회귀·프로세스 통합 테스트
 ```
 

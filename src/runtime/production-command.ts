@@ -1,7 +1,15 @@
 import type { RepositoryConfig } from "../config/types.js";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
-import type { CommandRequest, CommandResult } from "../github-user/types.js";
-import { spawnNativeCommand } from "./native-child-process.js";
+import type { CommandRequest, CommandResult, CommandRunner } from "../github-user/types.js";
+import {
+  CommandNotStartedError,
+  type NativeCommandProcess,
+  spawnNativeCommand,
+  spawnSupervisedCommand,
+  UndrainedCommandError,
+} from "./native-child-process.js";
+
+export { CommandNotStartedError, UndrainedCommandError };
 export const MAX_COMMAND_STDIN_BYTES = 1_048_576;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
 export const MAX_COMMAND_OUTPUT_BYTES = 8_388_608;
@@ -22,36 +30,45 @@ function positive(value: number | undefined, fallback: number, name: string): nu
   if (!Number.isSafeInteger(result) || result < 1) throw new TypeError(`${name} must be a positive safe integer`);
   return result;
 }
-export async function bunCommandRunner(request: CommandRequest): Promise<CommandResult> {
-  request.signal?.throwIfAborted();
-  const stdin =
-    request.stdin === undefined
-      ? undefined
-      : typeof request.stdin === "string"
-        ? new TextEncoder().encode(request.stdin)
-        : request.stdin;
-  if (stdin !== undefined && stdin.byteLength > MAX_COMMAND_STDIN_BYTES)
-    throw new RangeError(`Command stdin exceeds ${MAX_COMMAND_STDIN_BYTES} bytes`);
-  const stdoutLimit = request.discardOutput
-    ? Infinity
-    : positive(request.maxStdoutBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStdoutBytes");
-  const stderrLimit = request.discardOutput
-    ? Infinity
-    : positive(request.maxStderrBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStderrBytes");
-  const configuredTimeout =
-    request.timeoutMs === null ? Infinity : positive(request.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, "timeoutMs");
-  const timeout = Math.min(
-    configuredTimeout,
-    request.deadlineMs === undefined ? Infinity : Math.max(0, request.deadlineMs - Date.now()),
-  );
-  if (timeout < 1) throw new CommandExecutionError("timeout");
-  const child = spawnNativeCommand({
-    argv: [request.command, ...request.args],
-    env: request.env,
-    ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
-    ...(stdin === undefined ? {} : { stdin }),
-    detached: process.platform !== "win32",
-  });
+async function runCommand(
+  request: CommandRequest,
+  spawn: (stdin: Uint8Array | undefined) => NativeCommandProcess,
+  signalProcessGroup: boolean,
+  certifyPreSpawnFailure = false,
+): Promise<CommandResult> {
+  const prepared = (() => {
+    try {
+      request.signal?.throwIfAborted();
+      const stdin =
+        request.stdin === undefined
+          ? undefined
+          : typeof request.stdin === "string"
+            ? new TextEncoder().encode(request.stdin)
+            : request.stdin;
+      if (stdin !== undefined && stdin.byteLength > MAX_COMMAND_STDIN_BYTES)
+        throw new RangeError(`Command stdin exceeds ${MAX_COMMAND_STDIN_BYTES} bytes`);
+      const stdoutLimit = request.discardOutput
+        ? Infinity
+        : positive(request.maxStdoutBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStdoutBytes");
+      const stderrLimit = request.discardOutput
+        ? Infinity
+        : positive(request.maxStderrBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStderrBytes");
+      const configuredTimeout =
+        request.timeoutMs === null ? Infinity : positive(request.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, "timeoutMs");
+      const timeout = Math.min(
+        configuredTimeout,
+        request.deadlineMs === undefined ? Infinity : Math.max(0, request.deadlineMs - Date.now()),
+      );
+      if (timeout < 1) throw new CommandExecutionError("timeout");
+      return { stdin, stdoutLimit, stderrLimit, timeout };
+    } catch (error) {
+      if (certifyPreSpawnFailure)
+        throw error instanceof CommandNotStartedError ? error : new CommandNotStartedError(error);
+      throw error;
+    }
+  })();
+  const { stdin, stdoutLimit, stderrLimit, timeout } = prepared;
+  const child = spawn(stdin);
   const childPid = child.pid;
   const stdout = child.stdout.getReader();
   const stderr = child.stderr.getReader();
@@ -62,7 +79,7 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
   let termination: Promise<void> | undefined;
   const signal = (value: "SIGTERM" | "SIGKILL"): void => {
     try {
-      if (process.platform !== "win32") process.kill(-childPid, value);
+      if (signalProcessGroup && process.platform !== "win32") process.kill(-childPid, value);
       else child.kill(value);
     } catch {
       try {
@@ -98,7 +115,8 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       }, COMMAND_TERMINATION_GRACE_MS);
     });
   };
-  request.signal?.addEventListener("abort", abort, { once: true });
+  if (request.signal?.aborted) abort();
+  else request.signal?.addEventListener("abort", abort, { once: true });
   const collect = async (
     reader: ReadableStreamDefaultReader<Uint8Array>,
     limit: number,
@@ -177,12 +195,127 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       stdoutBytes,
       stderr: new TextDecoder().decode(stderrBytes),
     };
+  } catch (error) {
+    if (certifyPreSpawnFailure) {
+      cancelStreams();
+      signal("SIGTERM");
+      // A failed output reader is not proof that the supervisor or its children drained.
+      await exited;
+    }
+    throw error;
   } finally {
     request.signal?.removeEventListener("abort", abort);
     if (timer !== undefined) clearTimeout(timer);
     if (killTimer !== undefined) clearTimeout(killTimer);
   }
 }
+
+export function bunCommandRunner(request: CommandRequest): Promise<CommandResult> {
+  return runCommand(
+    request,
+    (stdin) =>
+      spawnNativeCommand({
+        argv: [request.command, ...request.args],
+        env: request.env,
+        ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+        ...(stdin === undefined ? {} : { stdin }),
+        detached: process.platform !== "win32",
+      }),
+    true,
+  );
+}
+
+const supervisedCommandRunnerBrand: unique symbol = Symbol("SupervisedCommandRunner");
+const supervisedCommandRunners = new WeakSet<CommandRunner>();
+
+export type SupervisedCommandRunner = CommandRunner & {
+  readonly [supervisedCommandRunnerBrand]: true;
+};
+
+export function isSupervisedCommandRunner(runner: unknown): runner is SupervisedCommandRunner {
+  return typeof runner === "function" && supervisedCommandRunners.has(runner as CommandRunner);
+}
+
+function snapshotCommandRequest(
+  request: CommandRequest,
+  executionCustody: CommandRequest["executionCustody"],
+): CommandRequest {
+  const command = request.command;
+  const args = [...request.args];
+  const env = { ...request.env };
+  const signal = request.signal;
+  const cwd = request.cwd;
+  const stdin = request.stdin;
+  const timeoutMs = request.timeoutMs;
+  const deadlineMs = request.deadlineMs;
+  const discardOutput = request.discardOutput;
+  const truncateOutput = request.truncateOutput;
+  const maxStdoutBytes = request.maxStdoutBytes;
+  const maxStderrBytes = request.maxStderrBytes;
+  return {
+    command,
+    args,
+    env,
+    ...(signal === undefined ? {} : { signal }),
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(stdin === undefined ? {} : { stdin: typeof stdin === "string" ? stdin : stdin.slice() }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(deadlineMs === undefined ? {} : { deadlineMs }),
+    ...(discardOutput === undefined ? {} : { discardOutput }),
+    ...(truncateOutput === undefined ? {} : { truncateOutput }),
+    ...(maxStdoutBytes === undefined ? {} : { maxStdoutBytes }),
+    ...(maxStderrBytes === undefined ? {} : { maxStderrBytes }),
+    ...(executionCustody === undefined
+      ? {}
+      : {
+          executionCustody: {
+            databasePath: executionCustody.databasePath,
+            executionId: executionCustody.executionId,
+          },
+        }),
+  };
+}
+
+export function createSupervisedCommandRunner(
+  lockFd: number,
+  prepareRequest?: (request: CommandRequest) => CommandRequest,
+): SupervisedCommandRunner {
+  if (!Number.isSafeInteger(lockFd) || lockFd < 0) throw new TypeError("lockFd must be a non-negative safe integer");
+  const runner: CommandRunner = (request) => {
+    let prepared: CommandRequest;
+    let spawnInput: {
+      readonly argv: readonly string[];
+      readonly env: Readonly<Record<string, string | undefined>>;
+      readonly lockFd: number;
+      readonly cwd?: string;
+      readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+    };
+    try {
+      const custody = request.executionCustody;
+      const boundCustody =
+        custody === undefined ? undefined : { databasePath: custody.databasePath, executionId: custody.executionId };
+      prepared = snapshotCommandRequest(prepareRequest === undefined ? request : prepareRequest(request), boundCustody);
+      spawnInput = {
+        argv: [prepared.command, ...prepared.args],
+        env: prepared.env,
+        lockFd,
+        ...(prepared.cwd === undefined ? {} : { cwd: prepared.cwd }),
+        ...(prepared.executionCustody === undefined ? {} : { executionCustody: prepared.executionCustody }),
+      };
+    } catch (error) {
+      return Promise.reject(error instanceof CommandNotStartedError ? error : new CommandNotStartedError(error));
+    }
+    return runCommand(
+      prepared,
+      (stdin) => spawnSupervisedCommand({ ...spawnInput, ...(stdin === undefined ? {} : { stdin }) }),
+      false,
+      true,
+    );
+  };
+  supervisedCommandRunners.add(runner);
+  return runner as SupervisedCommandRunner;
+}
+
 export function passed(checks: readonly { readonly bucket: string }[]): boolean {
   return checks.length > 0 && checks.every(isPassed);
 }
@@ -255,23 +388,4 @@ export function required(environment: Readonly<Record<string, string | undefined
   if (value === undefined || value.length === 0)
     throw new TypeError(`${name} must be set for the production review runtime`);
   return value;
-}
-export function githubHost(apiUrl: string | undefined): string | undefined {
-  if (apiUrl === undefined) return undefined;
-  let url: URL;
-  try {
-    url = new URL(apiUrl);
-  } catch {
-    throw new TypeError("github.apiUrl must be an absolute URL");
-  }
-  if (
-    url.protocol !== "https:" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    url.pathname !== "/" ||
-    url.search !== "" ||
-    url.hash !== ""
-  )
-    throw new TypeError("github.apiUrl must be an HTTPS origin");
-  return url.host === "api.github.com" ? "github.com" : url.host;
 }

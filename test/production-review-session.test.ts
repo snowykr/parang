@@ -1,16 +1,50 @@
-import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+import { readFileSync } from "node:fs";
+import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
+import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
-import { commentReviewMarker, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
+import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
+import { BUN_UNTRUSTED_CWD_ARGS } from "../src/runtime/bun-untrusted-cwd.js";
+import {
+  controllerWorktreeMarker,
+  controllerWorktreeMarkerName,
+  controllerWorktreeName,
+  readControllerWorktreeMarker,
+} from "../src/runtime/gjc-controller-worktree.js";
+import { gjcReviewPolicyDigest, runGjcReviewSession } from "../src/runtime/gjc-review-session.js";
+import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import {
+  createProductionControlRuntime,
+  createProductionReviewWorkerRuntime,
+  untilAborted,
+} from "../src/runtime/production.js";
+import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
-import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
+import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
+import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { activeReviewJobs } from "./fixtures/repositories.js";
+
+let fixtureWorkspaceRoot: string;
+
+beforeEach(async () => {
+  fixtureWorkspaceRoot = await mkdtemp(join(tmpdir(), "parang-production-review-workspace-"));
+});
+
+afterEach(async () => {
+  await rm(fixtureWorkspaceRoot, { recursive: true, force: true });
+});
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -25,6 +59,7 @@ const repository = {
   defaultBranch: "main",
   enabled: true,
   reviewConfigId,
+  policyDigest: gjcReviewPolicyDigest(),
   requirePassedCi: false,
 };
 
@@ -42,19 +77,23 @@ const pullRequest = {
   mergeable: "MERGEABLE" as const,
 };
 
-function reviewJob(description: ReturnType<typeof createDescriptionObservationV1>): ReviewJob {
+function reviewJob(
+  description: ReturnType<typeof createDescriptionObservationV1>,
+  configured: RepositoryInput = repository,
+): ReviewJob {
   return {
     id: "job-1",
     repositoryId: repository.id,
     pullRequestNumber: 7,
     headSha,
     baseSha,
-    reviewConfigId,
+    reviewConfigId: configured.reviewConfigId ?? reviewConfigId,
     state: "RUNNING",
     priority: 0,
     requestedAt: "2026-09-03T00:00:00.000Z",
-    evidenceEpoch: "evidence-1",
-    policyDigest: gjcReviewPolicyDigest(),
+    evidenceEpoch: "e".repeat(64),
+    requestEpoch: "2026-09-03T00:00:00.000Z",
+    policyDigest: configured.policyDigest ?? gjcReviewPolicyDigest(),
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
     requestAuthority: "manual",
@@ -62,9 +101,883 @@ function reviewJob(description: ReturnType<typeof createDescriptionObservationV1
   };
 }
 
+function analysisOutput(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    schemaVersion: 1,
+    headSha,
+    baseSha,
+    verdict: "APPROVED",
+    summary: "No blocking findings.",
+    findings: [],
+    verification: ["Inspected immutable source."],
+    limitations: [],
+    axes: Object.fromEntries(
+      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }]),
+    ),
+    ...overrides,
+  });
+}
+
+function nativeGateway(gateway: GhGateway): GhGateway {
+  const run =
+    gateway.run ??
+    (async () => ({ exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" }));
+  return {
+    ...gateway,
+    verifyUser: async (expectedLogin) => {
+      const identity = await gateway.verifyUser(expectedLogin);
+      if (expectedLogin !== undefined && identity.login.toLowerCase() !== expectedLogin.toLowerCase())
+        throw new Error("Authenticated GitHub login does not match configured login");
+      return { ...identity, id: identity.id ?? "101" };
+    },
+    run: async (args, stdin) => {
+      const response = await run(args, stdin);
+      if (!args.includes("POST")) return response;
+      const payload = JSON.parse(String(stdin));
+      return {
+        ...response,
+        stdout: JSON.stringify({
+          id: 123,
+          commit_id: payload.commit_id,
+          state:
+            payload.event === "COMMENT"
+              ? "COMMENTED"
+              : payload.event === "REQUEST_CHANGES"
+                ? "CHANGES_REQUESTED"
+                : "APPROVED",
+          ...JSON.parse(response.stdout),
+        }),
+      };
+    },
+  };
+}
+
+function admitNativeJob(
+  repositories: Repositories,
+  configured: RepositoryInput = repository,
+  requestEpoch = new Date().toISOString(),
+  claim = true,
+  description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+): ReviewJob {
+  repositories.upsertRepository({ ...configured, githubHost: configured.githubHost ?? "github.com" });
+  repositories.insertOrGetReviewDescriptionSnapshot({
+    repositoryId: configured.id,
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    projection: description.projection,
+  });
+  repositories.recordCiSnapshot(configured.id, 7, headSha, "PASSED");
+  const queued = repositories.enqueueReviewForPassedHead(
+    configured.id,
+    7,
+    headSha,
+    { ...reviewJob(description, configured), requestEpoch },
+    undefined,
+    true,
+    0,
+    "manual",
+  );
+  expect(queued).not.toBeNull();
+  if (!claim) return queued!;
+  const claimed = repositories.claimNextReviewJob();
+  expect(claimed).not.toBeNull();
+  return claimed!;
+}
+
+for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
+  test(`accepted ${body.length}-byte PR prose reaches analysis through bounded projected stdin`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const root = await mkdtemp(join(tmpdir(), "parang-context-budget-"));
+    try {
+      const checkout = join(root, "checkout");
+      await mkdir(checkout, { mode: 0o700 });
+      await mkdir(join(root, "provider-state"), { mode: 0o700 });
+      expect(Bun.spawnSync(["git", "init", "--quiet", checkout]).exitCode).toBe(0);
+      const repositories = new Repositories(database);
+      const metadata = { ...pullRequest, title: "t".repeat(4_096), body };
+      const description = createDescriptionObservationV1(metadata);
+      const checks = Array.from({ length: 1_000 }, (_, index) => ({
+        name: `CI ${index}`,
+        state: "SUCCESS",
+        bucket: "pass",
+        workflow: null,
+        link: `https://checks.example/${index}/${"x".repeat(1_100)}`,
+        running: false,
+      }));
+      const requestedAt = new Date().toISOString();
+      const job = admitNativeJob(repositories, repository, requestedAt, false, description);
+      let analyzed = false;
+      const gateway = nativeGateway({
+        verifyUser: async () => ({ login: "reviewer" }),
+        getPullRequest: async () => metadata,
+        getCoherentPullRequestObservation: async () => ({ pullRequest: metadata, checks, description }),
+        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+        getPullRequestReviews: async () => [],
+      } as unknown as GhGateway);
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "github-token",
+          PARANG_WORKSPACE_ROOT: root,
+          PARANG_GJC_AGENT_DIR: join(root, "provider-state"),
+        },
+        seams: {
+          gateway,
+          createWorktree: async () => ({ path: checkout, cleanup: async () => {} }),
+          runReviewSession: async (input) => {
+            const context = JSON.parse(input.readonlyContext);
+            expect(context.pullRequest).not.toHaveProperty("body");
+            expect(context.pullRequest).not.toHaveProperty("title");
+            expect(context.description).not.toHaveProperty("body");
+            expect(context.description).not.toHaveProperty("title");
+            expect(context.description.observedDescriptionDigest).toBe(description.observedDescriptionDigest);
+            expect(context.description.projection).toEqual(description.projection);
+            expect(context.description.projection.body.omittedUtf8Bytes).toBeGreaterThan(0);
+            expect(Buffer.byteLength(canonicalizeJson(context.checks))).toBeLessThanOrEqual(65_536);
+            expect(context.checksSummary.totalCount).toBe(checks.length);
+            expect(context.checksSummary.omittedCount).toBe(checks.length - context.checks.length);
+            expect(context.checksSummary.omittedUtf8Bytes).toBeGreaterThan(1_000_000);
+            return runGjcReviewSession({
+              ...input,
+              runner: async (request) => {
+                expect(Buffer.byteLength(request.stdin as string)).toBeLessThan(131_072);
+                analyzed = true;
+                expect(request.command).toMatch(/(?:^|\/)bwrap$/);
+                const executableIndex = request.args.lastIndexOf(process.execPath);
+                expect(executableIndex).toBeGreaterThan(0);
+                // Exercise projected stdin, isolation and the actual handoff,
+                // substituting the analysis helper with deterministic fixture output.
+                return bunCommandRunner({
+                  ...request,
+                  args: [
+                    ...request.args.slice(0, executableIndex + 1),
+                    "-e",
+                    `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(analysisOutput())}); process.stdout.write(${JSON.stringify(analysisOutput())});`,
+                  ],
+                });
+              },
+            });
+          },
+        },
+      });
+      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+      expect(analyzed).toBeTrue();
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "COMPLETED",
+      });
+      expect(
+        database.sqlite
+          .query(
+            "SELECT i.source_snapshot_digest FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id WHERE a.owner_job_id = ?",
+          )
+          .get(job.id),
+      ).toEqual({
+        source_snapshot_digest: sha256Hex(
+          canonicalizeJson({
+            headSha,
+            baseSha,
+            description: description as unknown as JsonValue,
+            checks: checks as unknown as JsonValue,
+          }),
+        ),
+      });
+    } finally {
+      database.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("a delayed POST response preserves a newer same-head request for discovery and CI admission", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const clock = Date.now();
+    const requestedAt = new Date(clock - 120_000).toISOString();
+    const submittedAt = new Date(clock - 60_000).toISOString();
+    const newerRequest = new Date(clock - 30_000).toISOString();
+    const job = admitNativeJob(repositories, repository, requestedAt, false);
+    let requestAt = requestedAt;
+    const recordRequest = () =>
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: requestAt,
+        requestEpoch: requestAt,
+      });
+    recordRequest();
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      listReviewRequestedPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestAt }],
+      getPullRequestReviews: async () => [],
+      run: async () => {
+        // GitHub has already accepted the review when a new assignment is
+        // observed, but its POST response has not arrived at the worker yet.
+        requestAt = newerRequest;
+        recordRequest();
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: submittedAt }), stderr: "" };
+      },
+    } as unknown as GhGateway);
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+    expect(repositories.listOpenCompletedReviewSnapshots()[0]?.submittedAt).toBe(submittedAt);
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: newerRequest }]);
+    // Exercise cleared-request re-observation as well as completed-job admission:
+    // neither local confirmation nor finish time is remote request authority.
+    repositories.clearReviewRequest(repository.id, 7, "review_submitted");
+    recordRequest();
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: newerRequest }]);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    expect(await control.discoverOpenPullRequests!(repository)).toMatchObject([{ pullRequestNumber: 7 }]);
+    const observation = await control.refreshCi(repository, 7, headSha);
+    expect(observation).not.toBeNull();
+    expect(processCiObservation(repositories, observation!).job).toMatchObject({
+      id: job.id,
+      state: "QUEUED",
+      requestEpoch: newerRequest,
+    });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: job.id,
+      state: "RUNNING",
+      requestEpoch: newerRequest,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  null,
+  "2026-09-03T00:00:00.000Z",
+])("reviewed-by-me discovery settles a queued manual review with job epoch %s and no review epoch", async (requestEpoch) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const submittedAt = "2026-09-03T00:01:00.000Z";
+    const job = admitNativeJob(repositories, repository, requestedAt, false);
+    // Production manual admission uses an ISO epoch even without a GitHub
+    // assignment; legacy manual jobs may have no epoch at all.
+    database.sqlite
+      .query("UPDATE review_jobs SET request_epoch = ?, requested_at = ? WHERE id = ?")
+      .run(requestEpoch, requestedAt, job.id);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt,
+    });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => ({ ...pullRequest, requestedReviewers: [] }),
+      listReviewRequestedPullRequests: async () => [],
+      listReviewedByMePullRequests: async () => [{ number: 7, headSha, baseSha }],
+      getPullRequestReviewRequests: async () => [],
+      getPullRequestCommitShas: async () => [headSha],
+      getPullRequestReviews: async () => [
+        { id: 456, login: "reviewer", commitId: headSha, state: "APPROVED", submittedAt },
+      ],
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    const observations = await control.discoverCompletedReviews!(repository);
+    expect(observations).toMatchObject([{ status: "RESOLVED", reviewState: "APPROVED", submittedAt }]);
+    expect(observations[0]?.requestEpoch).toBeUndefined();
+    repositories.recordCompletedReviewSnapshot(observations[0]!);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "remote_review_verified",
+    });
+    // Missing request identity must not consume even the older GitHub request.
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: requestedAt }]);
+    expect(
+      await runOneReview(repositories, async () => {
+        throw new Error("independently completed manual review must not execute");
+      }),
+    ).toBeFalse();
+    // A delayed writer can restore QUEUED after settlement. Claim independently
+    // applies the same correlation before acquiring any execution authority.
+    database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ?").get(job.id)).toEqual({
+      count: 0,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+for (const scenario of [
+  "later_manual",
+  "legacy_later_manual",
+  "invalid_manual",
+  "later_github",
+  "later_cleared_github",
+  "assignment",
+] as const) {
+  test(`an older no-epoch completion preserves ${scenario} review authority`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const earlier = "2026-09-03T00:00:00.000Z";
+      const submittedAt = "2026-09-03T00:01:00.000Z";
+      const later = "2026-09-03T00:02:00.000Z";
+      const job = admitNativeJob(repositories, repository, earlier, false);
+      database.sqlite
+        .query("UPDATE review_jobs SET request_epoch = ?, requested_at = ?, request_authority = ? WHERE id = ?")
+        .run(
+          scenario === "legacy_later_manual"
+            ? null
+            : scenario === "later_manual"
+              ? later
+              : scenario === "invalid_manual"
+                ? "invalid-timestamp"
+                : earlier,
+          scenario === "legacy_later_manual" ? later : earlier,
+          scenario === "assignment" ? "assignment" : "manual",
+          job.id,
+        );
+      if (scenario === "later_github" || scenario === "later_cleared_github") {
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestedAt: later,
+        });
+        if (scenario === "later_cleared_github") repositories.clearReviewRequest(repository.id, 7, "removed");
+      }
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt,
+      });
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "QUEUED",
+      });
+      if (scenario === "later_github") {
+        expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: later }]);
+      }
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const cleared of [false, true]) {
+  test(`a timestamp-less rediscovered request${cleared ? " subsequently cleared" : ""} excludes an older no-epoch completion`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const clock = Date.now();
+      const requestedAt = new Date(clock - 120_000).toISOString();
+      const submittedAt = new Date(clock - 60_000).toISOString();
+      const job = admitNativeJob(repositories, repository, requestedAt, false);
+      database.sqlite
+        .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ? WHERE id = ?")
+        .run(requestedAt, job.id);
+      const request = { repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll" as const };
+      repositories.upsertReviewRequest({ ...request, requestedAt });
+      repositories.clearReviewRequest(repository.id, 7, "removed");
+      repositories.upsertReviewRequest(request);
+      if (cleared) repositories.clearReviewRequest(repository.id, 7, "removed_again");
+      const readRequest = () =>
+        database.sqlite
+          .query<
+            {
+              requested_at: string;
+              request_epoch: string;
+              observed_at: string;
+              cleared_at: string | null;
+              cleared_reason: string | null;
+            },
+            [string]
+          >(
+            "SELECT requested_at, request_epoch, observed_at, cleared_at, cleared_reason FROM review_requests WHERE repository_id = ? AND pull_request_number = 7",
+          )
+          .get(repository.id)!;
+      const before = readRequest();
+      expect(before.requested_at).toBe(requestedAt);
+      expect(before.request_epoch).toBe(before.observed_at);
+      expect(Date.parse(before.request_epoch)).toBeGreaterThan(Date.parse(submittedAt));
+      expect(before.cleared_reason).toBe(cleared ? "removed_again" : null);
+      expect(before.cleared_at === null).toBe(!cleared);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt,
+      });
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "QUEUED",
+      });
+      expect(readRequest()).toEqual(before);
+      // A delayed state writer must not let claim-time attribution use the
+      // retained original requested_at in place of the rediscovered epoch.
+      database.sqlite.query("UPDATE review_jobs SET state = 'FAILED' WHERE id = ?").run(job.id);
+      database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+      expect(readRequest()).toEqual(before);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const invalid of [null, "invalid-timestamp"]) {
+  for (const fallback of ["requested_at", "observed_at"] as const) {
+    test(`no-epoch completion uses ${fallback} when newer request timestamps are ${invalid}`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const requestedAt = "2026-09-03T00:00:00.000Z";
+        const submittedAt = "2026-09-03T00:01:00.000Z";
+        const later = "2026-09-03T00:02:00.000Z";
+        const job = admitNativeJob(repositories, repository, requestedAt, false);
+        database.sqlite
+          .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ? WHERE id = ?")
+          .run(requestedAt, job.id);
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+        });
+        database.sqlite
+          .query(
+            "UPDATE review_requests SET request_epoch = ?, requested_at = ?, observed_at = ? WHERE repository_id = ?",
+          )
+          .run(invalid, fallback === "requested_at" ? later : invalid, later, repository.id);
+        repositories.recordCompletedReviewSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "RESOLVED",
+          reviewState: "APPROVED",
+          submittedAt,
+        });
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+          state: "QUEUED",
+        });
+        expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
+for (const state of ["QUEUED", "FAILED", "CANCELLED", "RUNNING"] as const) {
+  test(`no-epoch verified completion respects ${state} manual job ownership`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const requestedAt = "2026-09-03T00:00:00.000Z";
+      const job = admitNativeJob(repositories, repository, requestedAt, state === "RUNNING");
+      database.sqlite
+        .query("UPDATE review_jobs SET requested_at = ?, state = ? WHERE id = ?")
+        .run(requestedAt, state, job.id);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "COMMENTED",
+        verifiedCommentReview: true,
+        submittedAt: requestedAt,
+      });
+      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: state === "RUNNING" ? "RUNNING" : "COMPLETED",
+        claim_token: job.claimToken ?? null,
+      });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const completionEpoch of ["matching", "different", "missing"] as const) {
+  test(`external completion retains exact epoch matching when its epoch is ${completionEpoch}`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const requestedAt = "2026-09-03T00:00:00.000Z";
+      const job = admitNativeJob(repositories, repository, requestedAt, false);
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt,
+      });
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "CHANGES_REQUESTED",
+        submittedAt: "2026-09-03T00:01:00.000Z",
+        ...(completionEpoch === "missing"
+          ? {}
+          : {
+              requestEpoch: completionEpoch === "matching" ? requestedAt : "2026-09-02T00:00:00.000Z",
+            }),
+      });
+      const matching = completionEpoch === "matching";
+      const settled = matching || completionEpoch === "missing";
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: settled ? "COMPLETED" : "QUEUED",
+      });
+      expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(matching ? 0 : 1);
+      if (settled) database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+      const claimed = repositories.claimNextReviewJob();
+      if (settled) expect(claimed).toBeNull();
+      else expect(claimed).toMatchObject({ id: job.id, state: "RUNNING", requestEpoch: requestedAt });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("rate-limited startup refreshes stable publisher identity before publishing queued work", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.recordGitHubIdentity("github.com", "reviewer");
+    admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    const gate = new RateLimitGate();
+    let verifyCalls = 0;
+    let posts = 0;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "secret",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        gateway: nativeGateway({
+          rateLimitGate: gate,
+          verifyUser: async () => {
+            verifyCalls += 1;
+            if (verifyCalls === 1) throw new GhRateLimitedError("rest_primary", Date.now() + 60_000);
+            return { id: "101", login: "reviewer" };
+          },
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          }),
+          run: async (args: readonly string[]) => {
+            if (args.includes("POST")) posts += 1;
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ submitted_at: new Date().toISOString() }),
+              stderr: "",
+            };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    expect(gate.isBlocked()).toBeTrue();
+    gate.recordSuccess(gate.generation());
+    expect(await runOneReview(repositories, (job) => runtime.executeReview(job))).toBeTrue();
+    expect(verifyCalls).toBeGreaterThanOrEqual(4);
+    expect(posts).toBe(1);
+    expect(database.sqlite.query("SELECT state FROM review_jobs").get()).toEqual({ state: "COMPLETED" });
+    expect(repositories.getGitHubIdentity("github.com")).toBe("reviewer");
+  } finally {
+    database.close();
+  }
+});
+
+test("scheduler retries a pre-POST transient deferral with the original sealed native payload despite needs-human context drift", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    let blocked = true;
+    let launches = 0;
+    let worktrees = 0;
+    let changedContext = false;
+    const postedBodies: string[] = [];
+    const claims: string[] = [];
+    const epochs: (string | undefined)[] = [];
+    // The POST preflight runs after the payload is sealed and reserved; a
+    // transient GitHub failure there defers without fencing a POST.
+    const reserved = () =>
+      database.sqlite
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations WHERE state = 'RESERVED'")
+        .get()!.count > 0;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "secret",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => {
+            if (blocked && reserved()) throw new Error("temporary reviewer observation failure");
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: changedContext
+              ? [{ name: "needs-human", state: "failure", bucket: "fail", link: null, running: false }]
+              : [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          }),
+          run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
+            const body = JSON.parse(String(stdin)).body;
+            if (typeof body !== "string") throw new Error("expected review POST body on stdin");
+            postedBodies.push(body);
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => {
+          worktrees += 1;
+          return { path: "/reviews/pr7", cleanup: async () => {} };
+        },
+        runReviewSession: async () => {
+          launches += 1;
+          return {
+            stdout: analysisOutput({
+              summary: changedContext ? "Different would-be retry synthesis." : "Original sealed synthesis.",
+            }),
+            stderr: "",
+          };
+        },
+      },
+    });
+    const execute = async (claimed: ReviewJob) => {
+      claims.push(claimed.claimToken!);
+      epochs.push(claimed.evidenceEpoch);
+      return runtime.executeReview(claimed);
+    };
+    expect(await runOneReview(repositories, execute)).toBeTrue();
+    expect(postedBodies).toHaveLength(0);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "QUEUED",
+      completion_code: "publication_prepost_transient",
+    });
+    const readPayload = () =>
+      database.sqlite
+        .query<
+          {
+            body: string;
+            body_digest: string;
+            source_snapshot_digest: string;
+            accepted_synthesis_digest: string;
+          },
+          []
+        >("SELECT body, body_digest, source_snapshot_digest, accepted_synthesis_digest FROM review_publication_intents")
+        .get();
+    const sealed = readPayload();
+    expect(sealed?.body).toContain("Original sealed synthesis.");
+    changedContext = true;
+    blocked = false;
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    expect(await runOneReview(repositories, execute)).toBeTrue();
+    expect(launches).toBe(1);
+    expect(worktrees).toBe(1);
+    expect(claims).toHaveLength(2);
+    expect(claims[0]).not.toBe(claims[1]);
+    expect(epochs[0]).toBe(epochs[1]);
+    expect(postedBodies).toEqual([sealed!.body]);
+    expect(readPayload()).toEqual(sealed);
+    expect(await runOneReview(repositories, execute)).toBeFalse();
+    expect(postedBodies).toHaveLength(1);
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("scheduler retires superseded prefence native work without bypassing custody drain", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, repository, "2026-09-03T00:00:00.000Z", false);
+    let blocked = true;
+    let active: ReviewJob;
+    let oldCustody: Parameters<typeof repositories.controllerWorktrees.reserve>[0] | undefined;
+    let executionId: string | undefined;
+    let launches = 0;
+    const bodies: string[] = [];
+    // As above: a transient GitHub failure in the POST preflight, once the
+    // payload is sealed and reserved, defers without fencing a POST.
+    const reserved = () =>
+      database.sqlite
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations WHERE state = 'RESERVED'")
+        .get()!.count > 0;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "secret",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => {
+            if (blocked && reserved()) throw new Error("temporary reviewer observation failure");
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          }),
+          run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
+            const body = JSON.parse(String(stdin)).body;
+            if (typeof body !== "string") throw new Error("expected review POST body on stdin");
+            bodies.push(body);
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => {
+          if (!oldCustody) {
+            if (!active.evidenceEpoch) throw new Error("expected admitted custody epoch");
+            oldCustody = {
+              workspaceRoot: fixtureWorkspaceRoot,
+              checkoutName: "old-prefence-checkout",
+              jobId: active.id,
+              repositoryId: repository.id,
+              pullRequestNumber: 7,
+              headSha,
+              baseSha,
+              markerDigest: "1".repeat(64),
+              claimToken: active.claimToken!,
+              evidenceEpoch: active.evidenceEpoch,
+            };
+            repositories.controllerWorktrees.reserve(oldCustody);
+            executionId = repositories.controllerWorktrees.beginExecution(oldCustody);
+          }
+          return { path: "/reviews/pr7", cleanup: async () => {} };
+        },
+        runReviewSession: async () => ({
+          stdout: analysisOutput({ summary: `Synthesis ${++launches}` }),
+          stderr: "",
+        }),
+      },
+    });
+    const execute = (claimed: ReviewJob) => {
+      active = claimed;
+      return runtime.executeReview(claimed);
+    };
+    expect(await runOneReview(repositories, execute)).toBeTrue();
+    const oldIntent = database.sqlite.query("SELECT * FROM review_publication_intents").get() as Record<
+      string,
+      unknown
+    >;
+    const oldAction = database.sqlite.query("SELECT * FROM action_reservations").get() as Record<string, unknown>;
+    expect(oldAction.state).toBe("DEFERRED");
+    expect(bodies).toHaveLength(0);
+    expect(
+      repositories.controllerWorktrees.claimTerminalCleanup(fixtureWorkspaceRoot, oldCustody!.checkoutName),
+    ).toBeUndefined();
+    const next = admitNativeJob(repositories, repository, "2026-09-04T00:00:00.000Z", false);
+    expect(next.id).toBe(job.id);
+    expect(next.evidenceEpoch).not.toBe(oldIntent.evidence_epoch);
+    blocked = false;
+    expect(await runOneReview(repositories, execute)).toBeTrue();
+    expect(launches).toBe(2);
+    expect(bodies).toHaveLength(1);
+    const retiredIntent = database.sqlite
+      .query("SELECT * FROM review_publication_intents WHERE id = ?")
+      .get(oldIntent.id as string) as Record<string, unknown>;
+    const retiredAction = database.sqlite
+      .query("SELECT * FROM action_reservations WHERE id = ?")
+      .get(oldAction.id as string) as Record<string, unknown>;
+    expect(retiredIntent).toMatchObject({
+      ...oldIntent,
+      state: "RELEASED",
+      released_at: expect.any(String),
+      updated_at: expect.any(String),
+      retry_not_before: null,
+      last_error: "superseded_evidence_epoch",
+    });
+    expect(retiredAction).toMatchObject({
+      ...oldAction,
+      state: "RELEASED",
+      released_at: expect.any(String),
+      updated_at: expect.any(String),
+      last_error: "superseded_evidence_epoch",
+    });
+    expect(bodies[0]).not.toBe(oldIntent.body);
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+    });
+    // Retirement only removes the publication barrier. An unsettled launcher
+    // still prevents reclamation until its ordinary no-launch receipt arrives.
+    expect(
+      repositories.controllerWorktrees.claimTerminalCleanup(fixtureWorkspaceRoot, oldCustody!.checkoutName),
+    ).toBeUndefined();
+    expect(repositories.controllerWorktrees.recordExecutionNotStarted(oldCustody!, executionId!)).toBeTrue();
+    expect(
+      repositories.controllerWorktrees.claimTerminalCleanup(fixtureWorkspaceRoot, oldCustody!.checkoutName),
+    ).toBeDefined();
+  } finally {
+    database.close();
+  }
+});
+
 function executionConfigText(preset: string): string {
-  const { reviewConfigId: _reviewConfigId, ...savedRepository } = repository;
-  return JSON.stringify({ providers: { github: {} }, repositories: [savedRepository], gjc: { preset } });
+  return JSON.stringify({ providers: { github: {} }, gjc: { preset } });
 }
 
 function submittedReview(id: number): PullRequestReview {
@@ -77,236 +990,2904 @@ function submittedReview(id: number): PullRequestReview {
   };
 }
 
-for (const scenario of ["self", "not_requested", "unmarked", "other_author", "wrong_head", "disabled"] as const) {
-  test(`self-review COMMENT completion qualification: ${scenario}`, async () => {
+async function runLocalCommand(
+  executable: string,
+  args: readonly string[],
+  cwd?: string,
+  env?: Readonly<Record<string, string | undefined>>,
+  signal?: AbortSignal,
+): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
+  const child = Bun.spawn([executable, ...args], {
+    ...(cwd === undefined ? {} : { cwd }),
+    env: { ...process.env, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(signal === undefined ? {} : { signal }),
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+async function runGit(args: readonly string[], cwd: string, signal?: AbortSignal): Promise<string> {
+  const result = await runLocalCommand("git", args, cwd, undefined, signal);
+  if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+for (const scenario of [
+  "formal",
+  "self",
+  "not_requested",
+  "disabled",
+  "malformed",
+  "incomplete",
+  "head_drift",
+  "base_drift",
+  "description_drift",
+  "description_edit_at_start",
+  "mode_drift",
+  "author_drift",
+  "identity_drift",
+  "identity_renamed",
+  "configured_login_renamed",
+  "policy_drift",
+  "registered_only",
+  "durable_policy_update",
+  "uncertain",
+] as const) {
+  test(`native structured publication: ${scenario}`, async () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
       const configured = { ...repository, commentOnSelfReview: scenario !== "disabled" };
-      repositories.upsertRepository(configured);
-      const current = {
+      let durableRepository: RepositoryInput = configured;
+      if (scenario === "registered_only") {
+        const onboarding = createProductionRepositoryCliApi({
+          config: { providers: { github: {} } },
+          repositories,
+          gateway: {
+            run: async () => ({
+              exitCode: 0,
+              stdout: JSON.stringify({ full_name: "Acme/Widget", default_branch: "main" }),
+              stderr: "",
+            }),
+            preflightRepository: async () => ({ login: "reviewer", defaultBranch: "main", requiredChecks: [] }),
+          } as unknown as GhGateway,
+          webhookUrl: "https://parang.example/webhook",
+          webhookSecret: "webhook-secret",
+        });
+        await onboarding.addFromSlug!("acme/widget", configured.id);
+        durableRepository = repositories.getEnabledRepository(configured.id)!;
+        expect(durableRepository.policyDigest).toBe(gjcReviewPolicyDigest());
+      }
+      if (scenario === "durable_policy_update") {
+        repositories.upsertRepository({ ...configured, githubHost: "github.com" });
+        const administration = createProductionRepositoryCliApi({
+          config: { providers: { github: {} } },
+          repositories,
+          gateway: {} as GhGateway,
+          webhookUrl: "",
+          webhookSecret: "",
+        });
+        await administration.update!(configured.id, { requiredCiChecks: ["Current durable check"] });
+        durableRepository = repositories.getEnabledRepository(configured.id)!;
+        expect(durableRepository.requiredCiChecks).toEqual(["Current durable check"]);
+      }
+      const job = admitNativeJob(repositories, durableRepository);
+      const materialize = spyOn(repositories, "materializePublicationIntentV2");
+      const originalFence = repositories.fencePublicationV2.bind(repositories);
+      const fence = spyOn(repositories, "fencePublicationV2").mockImplementation((input) => {
+        expect(input.publisherUserId).toBe("101");
+        expect(
+          database.sqlite
+            .query("SELECT publisher_user_id FROM review_publication_intents WHERE id = ?")
+            .get(input.intentId),
+        ).toMatchObject({ publisher_user_id: "101" });
+        return originalFence(input);
+      });
+      let analyzed = false;
+      let coherentReads = 0;
+      let posts = 0;
+      let identities = 0;
+      let cleaned = false;
+      let postedArgs: readonly string[] = [];
+      let postedPayload: Record<string, unknown> | undefined;
+      const initial = {
         ...pullRequest,
-        authorLogin: scenario === "other_author" || scenario === "not_requested" ? "contributor" : "reviewer",
-        requestedReviewers: scenario === "not_requested" ? ["someone-else"] : ["reviewer"],
+        authorLogin: scenario === "self" || scenario === "disabled" ? "reviewer" : "contributor",
+        requestedReviewers:
+          scenario === "not_requested"
+            ? []
+            : analyzed && (scenario === "identity_renamed" || scenario === "configured_login_renamed")
+              ? ["renamed-reviewer"]
+              : ["reviewer"],
       };
-      const description = createDescriptionObservationV1({ title: current.title, body: current.body });
-      let launches = 0;
-      const published = {
-        ...submittedReview(92),
-        state: "COMMENTED",
-        commitId: scenario === "wrong_head" ? "d".repeat(40) : headSha,
-        body: scenario === "unmarked" ? "Ordinary discussion" : `Review result\n${commentReviewMarker(headSha)}`,
-      };
+      const current = () => ({
+        ...initial,
+        ...(analyzed && (scenario === "identity_renamed" || scenario === "configured_login_renamed")
+          ? { requestedReviewers: ["renamed-reviewer"] }
+          : {}),
+        ...(analyzed && scenario === "head_drift" ? { headRefOid: "d".repeat(40) } : {}),
+        ...(analyzed && scenario === "base_drift" ? { baseRefOid: "d".repeat(40) } : {}),
+        ...(analyzed && scenario === "description_drift" ? { body: "Changed description" } : {}),
+        ...(coherentReads > 0 && scenario === "description_edit_at_start" ? { body: "Edited description" } : {}),
+        ...(analyzed && scenario === "mode_drift" ? { requestedReviewers: [] } : {}),
+        ...(analyzed && scenario === "author_drift" ? { authorLogin: "other" } : {}),
+      });
+      const gateway = nativeGateway({
+        verifyUser: async () => {
+          identities += 1;
+          return {
+            id: analyzed && scenario === "identity_drift" ? "102" : "101",
+            login:
+              analyzed && (scenario === "identity_renamed" || scenario === "configured_login_renamed")
+                ? "renamed-reviewer"
+                : "reviewer",
+          };
+        },
+        getPullRequest: async () => current(),
+        getCoherentPullRequestObservation: async () => {
+          coherentReads += 1;
+          // The description is edited between the two reads of the start-of-run observation.
+          if (scenario === "description_edit_at_start" && coherentReads === 1)
+            throw new CoherentPullRequestObservationError("description_drift");
+          const pr = current();
+          return {
+            pullRequest: pr,
+            checks: [],
+            description: createDescriptionObservationV1({ title: pr.title, body: pr.body }),
+          };
+        },
+        // Only a review that is not requested reads the account's own reviews,
+        // and only to choose its event.
+        getPullRequestReviews: async () => {
+          if (scenario !== "not_requested" && scenario !== "mode_drift")
+            throw new Error("Remote reviews are not native session success authority");
+          return [];
+        },
+        run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+          posts += 1;
+          expect(database.sqlite.query("SELECT publisher_user_id FROM review_publication_intents").get()).toMatchObject(
+            {
+              publisher_user_id: "101",
+            },
+          );
+          expect(database.sqlite.query("SELECT state FROM action_reservations").get()).toMatchObject({
+            state: "POST_FENCED",
+          });
+          postedArgs = args;
+          postedPayload = JSON.parse(String(stdin));
+          if (scenario === "uncertain") throw new Error("connection lost after POST");
+          return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+        },
+      } as unknown as GhGateway);
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [configured] },
+        config: { providers: { github: {} } },
         repositories,
         environment: {
-          PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
-          PARANG_GJC_AGENT_DIR: "/gjc-agent",
+          PARANG_GITHUB_USER_TOKEN: "secret",
+          ...(scenario === "configured_login_renamed" ? { PARANG_GITHUB_USER_LOGIN: "reviewer" } : {}),
+          GH_TOKEN: "secret",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
         },
         seams: {
-          gateway: {
-            verifyUser: async () => ({ login: "reviewer" }),
-            getPullRequest: async () => current,
-            getCoherentPullRequestObservation: async () => ({ pullRequest: current, checks: [], description }),
-            getPullRequestReviews: async () => (launches === 0 ? [] : [published]),
-            run: async () => {
-              throw new Error("Parang must not publish");
+          gateway,
+          createWorktree: async () => ({
+            path: "/reviews/pr7",
+            cleanup: async () => {
+              const files = await readdir(join(fixtureWorkspaceRoot, ".review-diagnostics"));
+              expect(files).toHaveLength(1);
+              const retained = JSON.parse(
+                readFileSync(join(fixtureWorkspaceRoot, ".review-diagnostics", files[0]!), "utf8"),
+              );
+              expect(retained.outcome).not.toBe("running");
+              expect(retained.headSha).toBe(job.headSha);
+              if (scenario === "malformed" || scenario === "incomplete") {
+                expect(retained.stage).toBe("parse");
+                expect(retained.resultRejected).toBeTrue();
+                expect(retained.analysis).toBeUndefined();
+              } else expect(retained.analysis.verdict).toBe("APPROVED");
+              cleaned = true;
             },
-          } as unknown as GhGateway,
-          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          }),
           runReviewSession: async (input) => {
-            launches += 1;
-            published.submittedAt = new Date().toISOString();
-            expect(input.commentReview).toEqual(
-              scenario === "other_author"
-                ? undefined
-                : {
-                    headSha,
-                    reason: scenario === "not_requested" ? "not_requested" : "self_authored",
-                  },
-            );
-            return { stdout: "Review submitted", stderr: "" };
+            expect(input).toMatchObject({ headSha, baseSha });
+            expect(JSON.parse(input.readonlyContext).pullRequest.headRefOid).toBe(headSha);
+            // The re-read description, not the one admitted, is what the review analyses.
+            if (scenario === "description_edit_at_start") expect(input.readonlyContext).toContain("Edited description");
+            expect(input.environment?.PARANG_GITHUB_USER_TOKEN).toBeUndefined();
+            expect(input.environment?.GH_TOKEN).toBeUndefined();
+            expect(input.diagnostics?.executionPath).toStartWith(join(fixtureWorkspaceRoot, ".review-diagnostics"));
+            expect(input.readonlyContext).not.toContain(".review-diagnostics");
+            analyzed = true;
+            if (scenario === "policy_drift")
+              repositories.upsertRepository({ ...configured, policyDigest: "f".repeat(64) });
+            return {
+              stdout:
+                scenario === "malformed"
+                  ? "Review submitted!"
+                  : scenario === "incomplete"
+                    ? JSON.stringify({ verdict: "APPROVED" })
+                    : analysisOutput(),
+              stderr: "",
+            };
           },
         },
       });
-      if (scenario === "self" || scenario === "not_requested") {
-        repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
-        const requestEpoch = new Date().toISOString();
-        const queued = repositories.enqueueReviewForPassedHead(
-          repository.id,
-          7,
-          headSha,
-          { ...reviewJob(description), requestEpoch },
-          undefined,
-          true,
-          0,
-          "manual",
-        );
-        expect(queued).not.toBeNull();
-        let result: Awaited<ReturnType<typeof runtime.executeReview>> | undefined;
-        expect(
-          await runOneReview(repositories, async (job) => {
-            result = await runtime.executeReview(job);
-            return result;
-          }),
-        ).toBeTrue();
-        expect(result).toMatchObject({
-          completion: {
-            kind: "review_submitted",
-            retry: "none",
-            detail: {
-              reviewState: "COMMENTED",
-              reviewId: 92,
-              publicationMode: "comment_review",
-              commentReason: scenario === "self" ? "self_authored" : "not_requested",
-            },
-          },
-        });
-        expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([
-          { status: "RESOLVED", reviewState: "COMMENTED", headSha },
-        ]);
-        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id)).toEqual({
-          state: "COMPLETED",
-        });
-        expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, requestEpoch)).toBeTrue();
-        expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
-        expect(launches).toBe(1);
-      } else if (scenario === "disabled") {
-        expect(await runtime.executeReview(reviewJob(description))).toMatchObject({
-          completion: { code: "self_review_unpublishable", retry: "none" },
-        });
-        expect(launches).toBe(0);
+      if (scenario === "malformed" || scenario === "incomplete") {
+        await expect(runtime.executeReview(job)).rejects.toThrow();
+        expect(posts).toBe(0);
       } else {
-        await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
-          "before submitting a formal review",
-        );
-        expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+        const execution = await runtime.executeReview(job);
+        const rejected = [
+          "disabled",
+          "head_drift",
+          "base_drift",
+          "author_drift",
+          "identity_drift",
+          "configured_login_renamed",
+          "policy_drift",
+        ].includes(scenario);
+        expect(posts).toBe(rejected ? 0 : 1);
+        if (rejected) {
+          const codes: Record<string, string> = {
+            disabled: "self_review_unpublishable",
+            head_drift: "head_changed",
+            base_drift: "base_changed",
+            author_drift: "request_not_active",
+            identity_drift: "request_not_active",
+            configured_login_renamed: "publication_prepost_transient",
+            policy_drift: "controller_policy_changed",
+          };
+          expect(execution.completion).toMatchObject({
+            code: codes[scenario],
+            retry: scenario === "configured_login_renamed" ? "defer" : "none",
+          });
+          expect(materialize).not.toHaveBeenCalled();
+          expect(fence).not.toHaveBeenCalled();
+        } else if (scenario === "uncertain")
+          expect(execution.completion).toMatchObject({
+            kind: "publication_reconciliation",
+            code: "publication_ambiguous",
+            retry: "publication",
+          });
+        else {
+          expect(execution.completion).toMatchObject({
+            kind: "completed_publication",
+            code: "publication_confirmed",
+            retry: "none",
+            detail: { admittedHeadSha: headSha, reviewHeadSha: headSha },
+          });
+          expect(execution.detail).not.toHaveProperty("reviewId");
+          expect(postedPayload).toMatchObject({ commit_id: headSha });
+          // A live mode change selects COMMENT for the same completed analysis;
+          // it does not discard the attempt. A description edited after the
+          // analysis does not discard it either.
+          expect(postedPayload?.event).toBe(
+            scenario === "self" || scenario === "not_requested" || scenario === "mode_drift" ? "COMMENT" : "APPROVE",
+          );
+          expect(postedArgs[1]).toBe(
+            scenario === "registered_only" ? "repos/Acme/Widget/pulls/7/reviews" : "repos/acme/widget/pulls/7/reviews",
+          );
+          expect(postedPayload?.body).toContain("<!-- parang:pub.v2:");
+          expect(identities).toBeGreaterThan(1);
+        }
+        if (posts > 0) {
+          expect(materialize).toHaveBeenCalledWith(
+            expect.objectContaining({
+              publisherUserId: "101",
+              publisherLogin: scenario === "identity_renamed" ? "renamed-reviewer" : "reviewer",
+              publisherHost: "github.com",
+            }),
+          );
+          expect(fence).toHaveBeenCalledWith(expect.objectContaining({ publisherUserId: "101" }));
+        }
       }
+      expect(cleaned).toBe(scenario !== "disabled");
     } finally {
       database.close();
     }
   });
 }
 
-test("production detects the submitted formal review and terminates the GJC session", async () => {
+// GitHub keeps the account's own CHANGES_REQUESTED until a later APPROVED or
+// CHANGES_REQUESTED from it; a COMMENT review never clears it.
+{
+  const olderHead = "d".repeat(40);
+  const own = (id: number, state: string, minute: number): PullRequestReview => ({
+    id,
+    login: "Reviewer",
+    commitId: olderHead,
+    state,
+    submittedAt: `2026-09-02T00:${String(minute).padStart(2, "0")}:00Z`,
+  });
+  const otherBlock: PullRequestReview = { ...own(1, "CHANGES_REQUESTED", 0), login: "someone-else" };
+  const cases = [
+    // block -> approve: a formal APPROVE replaces the account's own block.
+    { name: "own block, approve", reviews: [own(10, "CHANGES_REQUESTED", 1)], blocking: false, event: "APPROVE" },
+    {
+      name: "own block, request changes",
+      reviews: [own(10, "CHANGES_REQUESTED", 1)],
+      blocking: true,
+      event: "REQUEST_CHANGES",
+    },
+    {
+      name: "own block then own comment",
+      reviews: [own(10, "CHANGES_REQUESTED", 1), own(11, "COMMENTED", 2)],
+      blocking: false,
+      event: "APPROVE",
+    },
+    {
+      name: "own block then own approval",
+      reviews: [own(10, "CHANGES_REQUESTED", 1), own(11, "APPROVED", 2), otherBlock],
+      blocking: true,
+      event: "COMMENT",
+    },
+    {
+      name: "no own decisive review",
+      reviews: [own(10, "COMMENTED", 1), otherBlock],
+      blocking: false,
+      event: "COMMENT",
+    },
+    { name: "own block dismissed", reviews: [own(10, "DISMISSED", 1)], blocking: false, event: "COMMENT" },
+    // A dismissed latest review no longer blocks, and the older block does not come back.
+    {
+      name: "older own block, later own block dismissed",
+      reviews: [own(10, "CHANGES_REQUESTED", 1), own(11, "DISMISSED", 2)],
+      blocking: true,
+      event: "COMMENT",
+    },
+    // Self-authored stays COMMENT: GitHub refuses a formal review of one's own PR.
+    {
+      name: "self-authored with own block",
+      reviews: [own(10, "CHANGES_REQUESTED", 1)],
+      blocking: true,
+      event: "COMMENT",
+      self: true,
+    },
+  ] as const;
+  for (const scenario of cases) {
+    test(`a review that is not requested: ${scenario.name} posts ${scenario.event}`, async () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const job = admitNativeJob(repositories);
+        const current = {
+          ...pullRequest,
+          authorLogin: "self" in scenario ? "reviewer" : "contributor",
+          requestedReviewers: [],
+        };
+        let reviewReads = 0;
+        const posted: Record<string, unknown>[] = [];
+        const runtime = await createProductionReviewWorkerRuntime({
+          config: { providers: { github: {} } },
+          repositories,
+          environment: {
+            PARANG_GITHUB_USER_TOKEN: "token",
+            PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+            PARANG_GJC_AGENT_DIR: "/agent",
+          },
+          runner: async () => ({
+            exitCode: 0,
+            stdout: "expected code",
+            stdoutBytes: new TextEncoder().encode("expected code"),
+            stderr: "",
+          }),
+          seams: {
+            gateway: nativeGateway({
+              verifyUser: async () => ({ login: "reviewer" }),
+              getPullRequest: async () => current,
+              getCoherentPullRequestObservation: async () => ({
+                pullRequest: current,
+                checks: [],
+                description: createDescriptionObservationV1({ title: current.title, body: current.body }),
+              }),
+              getPullRequestReviews: async () => {
+                reviewReads += 1;
+                return scenario.reviews;
+              },
+              run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
+                posted.push(JSON.parse(String(stdin)));
+                return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+              },
+            } as unknown as GhGateway),
+            createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+            runReviewSession: async () => ({
+              stdout: analysisOutput({
+                verdict: scenario.blocking ? "CHANGES_REQUESTED" : "APPROVED",
+                summary: scenario.blocking ? "One blocking finding." : "No blocking findings.",
+                findings: [
+                  {
+                    severity: scenario.blocking ? "P1" : "P3",
+                    title: "Check",
+                    explanation: "Observed behavior.",
+                    action: "Correct it.",
+                    blocking: scenario.blocking,
+                    axes: ["A1"],
+                    evidence: {
+                      revision: "head",
+                      path: "src/index.ts",
+                      startLine: 1,
+                      endLine: 1,
+                      quote: "expected code",
+                    },
+                  },
+                ],
+                axes: Object.fromEntries(
+                  ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+                    axis,
+                    {
+                      verdict: scenario.blocking && axis === "A1" ? "CHANGES_REQUESTED" : "APPROVED",
+                      coverage: "Reviewed.",
+                    },
+                  ]),
+                ),
+              }),
+              stderr: "",
+            }),
+          },
+        });
+        const execution = await runtime.executeReview(job);
+        expect(execution.completion).toMatchObject({ kind: "completed_publication", code: "publication_confirmed" });
+        expect(posted).toHaveLength(1);
+        expect(posted[0]).toMatchObject({ event: scenario.event, commit_id: headSha });
+        expect(execution.detail).toMatchObject(
+          scenario.event === "COMMENT"
+            ? {
+                publicationMode: "comment_review",
+                commentReason: "self" in scenario ? "self_authored" : "not_requested",
+              }
+            : { publicationMode: "formal_review" },
+        );
+        if (scenario.event !== "COMMENT") expect(execution.detail).not.toHaveProperty("commentReason");
+        expect(database.sqlite.query("SELECT publication_target FROM action_reservations").get()).toEqual({
+          publication_target: scenario.event === "COMMENT" ? "pr_comment" : "formal_review",
+        });
+        // A self-authored review never reads the account's reviews.
+        expect(reviewReads > 0).toBe(!("self" in scenario));
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
+for (const scenario of [
+  "match",
+  "absent",
+  "inconclusive",
+  "rate_limited",
+  "disabled",
+  "registered_only",
+  "historical_protocol",
+  "publisher_changed",
+  "publisher_renamed",
+  "publisher_missing",
+  "host_changed",
+] as const) {
+  test(`control plane reconciles ambiguous native publication without POST replay: ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const job = admitNativeJob(repositories);
+      let posts = 0;
+      let reads = 0;
+      let body = "";
+      let recovering = false;
+      const gateway = nativeGateway({
+        verifyUser: async () => ({
+          id: recovering && scenario === "publisher_changed" ? "102" : "101",
+          login: recovering && scenario === "publisher_renamed" ? "renamed-reviewer" : "reviewer",
+        }),
+        getPullRequest: async () => {
+          if (recovering) throw new Error("reconciliation must not re-derive the sealed head or target");
+          return pullRequest;
+        },
+        getCoherentPullRequestObservation: async () => {
+          if (recovering) throw new Error("reconciliation must use the sealed body");
+          return {
+            pullRequest,
+            checks: [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          };
+        },
+        run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+          expect(args[1]).toBe("repos/acme/widget/pulls/7/reviews");
+          if (args.includes("POST")) {
+            posts += 1;
+            body = JSON.parse(String(stdin)).body;
+            throw new Error("connection lost after POST");
+          }
+          reads += 1;
+          expect(args).toEqual([
+            "api",
+            "repos/acme/widget/pulls/7/reviews",
+            "--method",
+            "GET",
+            "--paginate",
+            "--slurp",
+          ]);
+          if (scenario === "rate_limited") throw new Error("API rate limit exceeded");
+          return {
+            exitCode: 0,
+            stdout:
+              scenario === "inconclusive"
+                ? "unreadable"
+                : JSON.stringify([
+                    scenario === "absent"
+                      ? []
+                      : [
+                          {
+                            id: 456,
+                            body,
+                            user: {
+                              id: 101,
+                              login: scenario === "publisher_renamed" ? "renamed-reviewer" : "reviewer",
+                            },
+                            state: "APPROVED",
+                            commit_id: headSha,
+                            submitted_at: "2026-09-05T09:00:00.000Z",
+                          },
+                        ],
+                  ]),
+            stderr: "",
+          };
+        },
+      } as unknown as GhGateway);
+      const options = {
+        config: {
+          providers: { github: {} },
+          repositories: scenario === "registered_only" ? [] : [repository],
+        },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
+        },
+        seams: {
+          gateway,
+          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+        },
+      };
+      const worker = await createProductionReviewWorkerRuntime(options);
+      const execution = await worker.executeReview(job);
+      expect(execution.completion).toMatchObject({ code: "publication_ambiguous" });
+      repositories.cancelReviewJob(
+        job.id,
+        job.claimToken!,
+        execution.completion!.code,
+        execution.detail,
+        execution.completion!,
+      );
+      const cachedControl =
+        scenario === "publisher_changed" ? await createProductionControlRuntime(options) : undefined;
+      recovering = true;
+      const recoveryOptions =
+        scenario === "host_changed"
+          ? {
+              ...options,
+              config: {
+                ...options.config,
+                providers: { github: { apiUrl: "https://ghe.example" } },
+              },
+            }
+          : options;
+      const control = cachedControl ?? (await createProductionControlRuntime(recoveryOptions));
+      if (scenario === "disabled") repositories.upsertRepository({ ...repository, enabled: false });
+      if (scenario === "historical_protocol" || scenario === "publisher_missing") {
+        const claim = repositories.claimPublicationReconciliationWork.bind(repositories);
+        repositories.claimPublicationReconciliationWork = (limit) =>
+          claim(limit).map((work) => {
+            const historical = { ...work };
+            if (scenario === "historical_protocol") delete historical.publicationProtocol;
+            else delete historical.publisherUserId;
+            return historical;
+          });
+      }
+      if (
+        scenario === "inconclusive" ||
+        scenario === "rate_limited" ||
+        scenario === "historical_protocol" ||
+        scenario === "publisher_changed" ||
+        scenario === "publisher_missing" ||
+        scenario === "host_changed"
+      )
+        await expect(control.reconcilePublications!()).rejects.toThrow();
+      else await control.reconcilePublications!();
+      // Reconciliation does not look at whether the repository is listed or has automatic reviews on.
+      const reconciled =
+        scenario === "match" ||
+        scenario === "registered_only" ||
+        scenario === "publisher_renamed" ||
+        scenario === "disabled";
+      if (reconciled)
+        expect(repositories.dashboardReviewExecutions()).toMatchObject([
+          {
+            jobId: job.id,
+            result: {
+              reviewState: "APPROVED",
+              headSha,
+              submittedAt: "2026-09-05T09:00:00.000Z",
+              reviewUrl: "https://github.com/acme/widget/pull/7#pullrequestreview-456",
+            },
+          },
+        ]);
+      if (scenario === "publisher_changed" || scenario === "publisher_missing" || scenario === "host_changed")
+        expect(reads).toBe(0);
+      const action = () =>
+        database.sqlite
+          .query("SELECT state, owner_job_id, owner_job_epoch, owner_claim_token FROM action_reservations")
+          .get();
+      expect(action()).toMatchObject({
+        state: reconciled ? "CONFIRMED" : "AMBIGUOUS",
+        owner_job_id: job.id,
+        owner_job_epoch: job.evidenceEpoch,
+        owner_claim_token: job.claimToken,
+      });
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toMatchObject({
+        state: reconciled ? "COMPLETED" : "CANCELLED",
+      });
+      if (reconciled)
+        expect(
+          database.sqlite
+            .query("SELECT state, outcome_code FROM review_runs WHERE id = ? AND job_id = ? AND evidence_epoch = ?")
+            .get(job.claimToken!, job.id, job.evidenceEpoch!),
+        ).toMatchObject({
+          state: "COMPLETED",
+          outcome_code: "publication_reconciled",
+        });
+      if (scenario === "absent") {
+        await control.reconcilePublications!();
+        expect(reads).toBe(1);
+        database.sqlite.exec("UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z'");
+        await control.reconcilePublications!();
+        expect(action()).toMatchObject({ state: "ABSENT" });
+        expect(
+          database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id),
+        ).toMatchObject({
+          state: "FAILED",
+          completion_code: "publication_absent",
+        });
+      }
+      if (scenario === "rate_limited") {
+        expect(control.rateLimitGate!.isBlocked()).toBeTrue();
+        await control.reconcilePublications!();
+        expect(reads).toBe(1);
+      }
+      expect(reads).toBe(
+        scenario === "historical_protocol" ||
+          scenario === "publisher_changed" ||
+          scenario === "publisher_missing" ||
+          scenario === "host_changed"
+          ? 0
+          : scenario === "absent"
+            ? 2
+            : 1,
+      );
+      expect(posts).toBe(1);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const scenario of ["closed", "deadline", "cancel"] as const) {
+  test(`native analysis drains before cleanup on ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const job = admitNativeJob(repositories);
+      let running = false;
+      let drained = false;
+      let cleaned = false;
+      let posts = 0;
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
+        },
+        seams: {
+          reviewSessionTimeoutMs: scenario === "deadline" ? 10 : 1_000,
+          remoteObservationIntervalMs: 1,
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => ({
+              ...pullRequest,
+              state: running && scenario === "closed" ? "CLOSED" : "OPEN",
+            }),
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: [],
+              description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+            }),
+            getPullRequestReviews: async () => [submittedReview(91)],
+            run: async () => {
+              posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          createWorktree: async () => ({
+            path: "/reviews/pr7",
+            cleanup: async () => {
+              expect(drained).toBeTrue();
+              const files = await readdir(join(fixtureWorkspaceRoot, ".review-diagnostics"));
+              expect(files).toHaveLength(1);
+              const retained = JSON.parse(
+                readFileSync(join(fixtureWorkspaceRoot, ".review-diagnostics", files[0]!), "utf8"),
+              );
+              expect(retained.outcome).toBe(
+                scenario === "deadline" ? "timeout" : scenario === "cancel" ? "cancelled" : "closed",
+              );
+              // A late but structurally valid result is diagnostic evidence only, never permission to publish.
+              expect(retained.analysis.verdict).toBe("APPROVED");
+              cleaned = true;
+            },
+          }),
+          runReviewSession: async ({ signal }) => {
+            running = true;
+            if (scenario === "cancel")
+              queueMicrotask(() => runtime.abortReviewJob!(job.claimToken!, "cancelled by test"));
+            await new Promise<void>((resolve) => {
+              const finish = () =>
+                setTimeout(() => {
+                  drained = true;
+                  resolve();
+                }, 5);
+              if (signal?.aborted) finish();
+              else signal?.addEventListener("abort", finish, { once: true });
+            });
+            return { stdout: analysisOutput(), stderr: "" };
+          },
+        },
+      });
+      if (scenario === "cancel") await expect(runtime.executeReview(job)).rejects.toThrow();
+      else
+        expect((await runtime.executeReview(job)).completion).toMatchObject({
+          code: scenario === "closed" ? "pull_request_closed" : "review_session_stale",
+        });
+      expect(posts).toBe(0);
+      expect(cleaned).toBeTrue();
+    } finally {
+      database.close();
+    }
+  });
+}
+
+// The post-analysis preflight re-reads GitHub after the session race has
+// already settled, so it is the read that used to outlive the review deadline.
+for (const scenario of ["deadline", "shutdown"] as const) {
+  test(`a stalled publication preflight read unwinds on ${scenario} without publishing`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const job = admitNativeJob(repositories);
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      let analyzed = false;
+      let preflighting = false;
+      let stalled = false;
+      let cleaned = false;
+      let posts = 0;
+      let releaseStall: () => void = () => {};
+      const stalledRead = new Promise<void>((resolveStall) => {
+        releaseStall = resolveStall;
+      });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
+        },
+        seams: {
+          reviewSessionTimeoutMs: scenario === "deadline" ? 300 : 60_000,
+          remoteObservationIntervalMs: 1,
+          gateway: nativeGateway({
+            verifyUser: async () => {
+              preflighting = analyzed;
+              return { login: "reviewer" };
+            },
+            getPullRequest: async () => {
+              // The post-analysis preflight reads the pull request right after
+              // its identity read; holding that read open simulates a stalled
+              // GitHub read without any network access.
+              if (preflighting) {
+                stalled = true;
+                releaseStall();
+                await new Promise<never>(() => {});
+              }
+              return pullRequest;
+            },
+            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getPullRequestReviews: async () => [],
+            run: async () => {
+              posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          createWorktree: async () => ({
+            path: "/reviews/pr7",
+            cleanup: async () => {
+              expect(stalled).toBeTrue();
+              cleaned = true;
+            },
+          }),
+          runReviewSession: async () => {
+            analyzed = true;
+            return { stdout: analysisOutput(), stderr: "" };
+          },
+        },
+      });
+      const pending = runtime.executeReview(job);
+      const startedAt = Date.now();
+      if (scenario === "shutdown") {
+        await stalledRead;
+        const stoppedAt = Date.now();
+        await runtime.stopReviewRuntime!();
+        // The review drains on the abort, not on the stalling read.
+        await expect(pending).rejects.toThrow("review worker shutdown");
+        expect(Date.now() - stoppedAt).toBeLessThan(2_000);
+      } else {
+        const execution = await pending;
+        expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+        // The deadline, not the stalled read, ends the review.
+        expect(Date.now() - startedAt).toBeLessThan(5_000);
+      }
+      expect(stalled).toBeTrue();
+      expect(cleaned).toBeTrue();
+      expect(posts).toBe(0);
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+        count: 0,
+      });
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get()).toEqual({
+        count: 0,
+      });
+    } finally {
+      database.close();
+    }
+  }, 15_000);
+}
+
+test("an already-aborted publication preflight signal starts no read and observes the abort exactly once", async () => {
+  const aborted = new AbortController();
+  const reason = new DOMException("review execution deadline exceeded", "AbortError");
+  aborted.abort(reason);
+  let invocations = 0;
+  const outcomes = await Promise.all(
+    Array.from({ length: 2 }, () =>
+      untilAborted(aborted.signal, async () => {
+        invocations += 1;
+        throw new Error("publication preflight read failed");
+      }).then(
+        () => "resolved",
+        (error: unknown) => error,
+      ),
+    ),
+  );
+  // Nothing is invoked, so the rejected read never exists unobserved.
+  expect(invocations).toBe(0);
+  expect(outcomes).toEqual([reason, reason]);
+
+  const live = new AbortController();
+  let liveInvocations = 0;
+  await expect(
+    untilAborted(live.signal, async () => {
+      liveInvocations += 1;
+      return "read";
+    }),
+  ).resolves.toBe("read");
+  expect(liveInvocations).toBe(1);
+
+  const failing = new AbortController();
+  let failingInvocations = 0;
+  await expect(
+    untilAborted(failing.signal, async () => {
+      failingInvocations += 1;
+      throw new Error("read failed");
+    }),
+  ).rejects.toThrow("read failed");
+  expect(failingInvocations).toBe(1);
+});
+
+// bun 1.4.2 exits 1 on an unhandled rejection, so the already-aborted shape is
+// also asserted in a subprocess that reports the same outcome for both signals.
+test("an already-aborted preflight reads nothing and leaves no unhandled rejection", async () => {
+  const fixturePath = join(fixtureWorkspaceRoot, "abortable-preflight-fixture.ts");
+  await writeFile(
+    fixturePath,
+    `
+import { untilAborted } from ${JSON.stringify(new URL("../src/runtime/production.ts", import.meta.url).href)};
+const aborted = new AbortController();
+aborted.abort(new DOMException("review execution deadline exceeded", "AbortError"));
+let invocations = 0;
+let outcome = "none";
+try {
+  await untilAborted(aborted.signal, async () => {
+    invocations += 1;
+    throw new Error("publication preflight read failed");
+  });
+} catch (error) {
+  outcome = (error as Error).name;
+}
+const live = new AbortController();
+let liveInvocations = 0;
+const value = await untilAborted(live.signal, async () => {
+  liveInvocations += 1;
+  return "read";
+});
+console.log(JSON.stringify({ outcome, invocations, liveInvocations, value }));
+await Bun.sleep(25);
+console.log("drained");
+`,
+  );
+  const child = Bun.spawn([process.execPath, fixturePath], { stdout: "pipe", stderr: "pipe" });
+  expect(await child.exited).toBe(0);
+  expect(await new Response(child.stderr).text()).toBe("");
+  const stdout = (await new Response(child.stdout).text()).trim().split("\n");
+  expect(stdout[stdout.length - 1]).toBe("drained");
+  expect(JSON.parse(stdout[0]!)).toEqual({
+    outcome: "AbortError",
+    invocations: 0,
+    liveInvocations: 1,
+    value: "read",
+  });
+}, 15_000);
+
+// The sealed-target preflight is the second preflight. When the deadline lands
+// after the first one but before the second one starts, the second preflight
+// must not start a read whose rejection nothing observes.
+test("an abort between the two preflights skips the sealed-target reads and still releases the reservation", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    const job = admitNativeJob(repositories);
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    let reviewReads = 0;
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({
-        pullRequest,
-        checks: [],
-        description,
-      }),
-      getPullRequestReviews: async () => {
-        reviewReads += 1;
-        return reviewReads === 1
-          ? []
-          : [
-              {
-                id: 91,
-                state: "CHANGES_REQUESTED",
-                commitId: headSha,
-                login: "reviewer",
-                submittedAt: "2026-09-03T00:01:00.000Z",
-              },
-            ];
-      },
-      run: async () => {
-        throw new Error("Parang must not publish the GJC-owned review");
-      },
-    } as unknown as GhGateway;
-    let sessionInput:
-      | Parameters<
-          NonNullable<
-            NonNullable<Parameters<typeof createProductionReviewWorkerRuntime>[0]["seams"]>["runReviewSession"]
-          >
-        >[0]
-      | undefined;
+    const deadlineMs = 500;
+    let identityReads = 0;
+    let preflightPullRequestReads = 0;
+    let posts = 0;
     let cleaned = false;
-    let sessionAborted = false;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
       },
       seams: {
-        gateway,
+        reviewSessionTimeoutMs: deadlineMs,
+        remoteObservationIntervalMs: 1,
+        gateway: nativeGateway({
+          verifyUser: async () => {
+            identityReads += 1;
+            // Read 1 is viewer resolution, 2 is the first preflight. Holding the
+            // publication identity read (3) past the deadline aborts the review
+            // before the sealed-target preflight is entered.
+            if (identityReads === 3) await Bun.sleep(deadlineMs + 150);
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => {
+            if (identityReads >= 2) preflightPullRequestReads += 1;
+            return pullRequest;
+          },
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+          run: async () => {
+            posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
         createWorktree: async () => ({
-          path: "/reviews/acme-widget-pr7-g1",
+          path: "/reviews/pr7",
           cleanup: async () => {
             cleaned = true;
-            throw new Error("simulated cleanup failure");
           },
         }),
-        runReviewSession: async (input) => {
-          sessionInput = input;
-          if (input.signal === undefined) throw new Error("review session signal is missing");
-          await new Promise<void>((_resolve, reject) => {
-            input.signal!.addEventListener(
-              "abort",
-              () => {
-                sessionAborted = true;
-                reject(input.signal!.reason);
-              },
-              { once: true },
-            );
-          });
-          return { stdout: "", stderr: "" };
-        },
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
       },
     });
-    const job = reviewJob(description);
-
-    expect("refreshCi" in runtime).toBeFalse();
-    expect("refreshCiBatch" in runtime).toBeFalse();
-    expect("discoverOpenPullRequests" in runtime).toBeFalse();
-    expect("discoverCompletedReviews" in runtime).toBeFalse();
-    expect(reviewReads).toBe(0);
-    const execution = runtime.executeReview(job);
-    expect(await execution).toMatchObject({
-      completion: {
-        kind: "review_submitted",
-        code: "gjc_formal_review_submitted",
-        retry: "none",
-        phase: "agent",
-        detail: { reviewId: 91, preset: "review-luna" },
-      },
-    });
-    expect(sessionInput).toMatchObject({
-      cwd: "/reviews/acme-widget-pr7-g1",
-      agentDir: "/gjc-agent",
-      preset: "review-luna",
-      pullRequestUrl: "https://github.com/acme/widget/pull/7",
-      githubToken: "github-token",
-      githubHost: "github.com",
-    });
-    expect(sessionAborted).toBeTrue();
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    // The sealed-target verifier was reached (4 is its identity read) but its
+    // preflight started no gateway read: only the first preflight read the
+    // pull request after the analysis.
+    expect(identityReads).toBe(4);
+    expect(preflightPullRequestReads).toBe(1);
+    expect(database.sqlite.query("SELECT state, claim_token FROM action_reservations").all()).toEqual([
+      { state: "RELEASED", claim_token: null },
+    ]);
+    expect(database.sqlite.query("SELECT state FROM review_publication_intents").all()).toEqual([
+      { state: "RELEASED" },
+    ]);
+    expect(posts).toBe(0);
     expect(cleaned).toBeTrue();
   } finally {
     database.close();
   }
+}, 15_000);
+
+// The pre-reservation stall above cannot prove reservation release: nothing was
+// reserved yet. Stall the sealed-target preflight instead, which only runs after
+// the action is reserved, and cross the deadline there.
+test("a deadline that lands inside the sealed-target preflight releases the reservation and custody", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let identityReads = 0;
+    let preflightReads = 0;
+    let reservationDuringStall: unknown;
+    let intentDuringStall: unknown;
+    let posts = 0;
+    let cleaned = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        reviewSessionTimeoutMs: 500,
+        remoteObservationIntervalMs: 1,
+        gateway: nativeGateway({
+          verifyUser: async () => {
+            identityReads += 1;
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => {
+            // Identity read 1 is viewer resolution and 2 opens the first
+            // preflight, so later pull request reads belong to the preflights.
+            // The second is the sealed-target preflight's, which only runs once
+            // the action reservation exists.
+            if (identityReads >= 2 && ++preflightReads === 2) {
+              reservationDuringStall = database.sqlite
+                .query("SELECT state, claim_token IS NOT NULL AS claimed, publication_target FROM action_reservations")
+                .all();
+              intentDuringStall = database.sqlite.query("SELECT state FROM review_publication_intents").all();
+              await new Promise<never>(() => {});
+            }
+            return pullRequest;
+          },
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+          run: async () => {
+            posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    const startedAt = Date.now();
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    // The deadline, not the stalled read, ends the review.
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    // The reservation and its intent were live when the stall began...
+    expect(reservationDuringStall).toEqual([{ state: "RESERVED", claimed: 1, publication_target: null }]);
+    expect(intentDuringStall).toEqual([{ state: "ACTIVE" }]);
+    // ...and the abort released both without sealing a target or posting.
+    expect(
+      database.sqlite.query("SELECT state, claim_token, publication_target FROM action_reservations").all(),
+    ).toEqual([{ state: "RELEASED", claim_token: null, publication_target: null }]);
+    expect(database.sqlite.query("SELECT state FROM review_publication_intents").all()).toEqual([
+      { state: "RELEASED" },
+    ]);
+    // No read followed the abort: the stalled read is the last.
+    expect(preflightReads).toBe(2);
+    expect(posts).toBe(0);
+    expect(cleaned).toBeTrue();
+  } finally {
+    database.close();
+  }
+}, 15_000);
+
+// The unresolved-promise stalls above prove only that the caller's wait
+// settles. This holds the publication preflight's identity read as a real
+// supervised `gh` child and proves the review abort reaches that runner: the
+// child is terminated and drained, the operation settles, and the sequential
+// preflight starts no further read once the review has ended.
+test("a deadline inside the preflight terminates its supervised gh read and starts no follow-on read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-preflight-cancel-"));
+  const release = await acquireNativeFileLock(join(root, "custody.sqlite"), 0);
+  const database = new ParangDatabase(":memory:");
+  const helperRecord = join(root, "held-read.json");
+  const helperScript = join(root, "held-gh-read.ts");
+  let heldChild: { readonly pid: number; readonly parent: number } | undefined;
+  try {
+    // The held read would outlive the review by two seconds if the abort never
+    // reached the supervised runner; its exit also lets the preflight continue.
+    await writeFile(
+      helperScript,
+      `
+import { renameSync, writeFileSync } from "node:fs";
+const record = ${JSON.stringify(helperRecord)};
+writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, parent: process.ppid }));
+renameSync(record + ".tmp", record);
+await Bun.sleep(2_000);
+process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
+`,
+    );
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let posts = 0;
+    let cleaned = false;
+    let identityReads = 0;
+    let heldStarts = 0;
+    let heldSettlements = 0;
+    let abortedAt = 0;
+    const invocations: { readonly args: string; readonly at: number }[] = [];
+    const prView = JSON.stringify({
+      number: pullRequest.number,
+      author: { login: pullRequest.authorLogin },
+      reviewRequests: [{ __typename: "User", login: "reviewer" }],
+      headRefOid: pullRequest.headRefOid,
+      baseRefOid: pullRequest.baseRefOid,
+      baseRefName: pullRequest.baseRefName,
+      title: pullRequest.title,
+      body: pullRequest.body,
+      state: pullRequest.state,
+      isDraft: pullRequest.isDraft,
+      mergeable: pullRequest.mergeable,
+    });
+    // Every read except the preflight's identity read is served in-process; the
+    // identity read is the only child, so its lifetime is unambiguous.
+    const canned = (args: readonly string[]): string | undefined => {
+      if (args.includes("POST")) {
+        posts += 1;
+        return JSON.stringify({ id: 123 });
+      }
+      if (args[0] === "api" && args[1] === "user") {
+        identityReads += 1;
+        return identityReads === 1 ? JSON.stringify({ login: "reviewer", id: 101 }) : undefined;
+      }
+      if (args[0] === "pr" && args[1] === "view") return prView;
+      if (args.some((arg) => arg.includes("/check-runs"))) return JSON.stringify({ total_count: 0, check_runs: [] });
+      if (args.some((arg) => arg.includes("/reviews?"))) return "[]";
+      throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+    };
+    const supervised = createSupervisedCommandRunner(release.fd, (request) => ({
+      ...request,
+      command: process.execPath,
+      args: [helperScript],
+    }));
+    const runner: CommandRunner = (request) => {
+      invocations.push({ args: request.args.join(" "), at: Date.now() });
+      const response = canned(request.args);
+      if (response !== undefined) return Promise.resolve({ exitCode: 0, stdout: response, stderr: "" });
+      heldStarts += 1;
+      return supervised(request).finally(() => {
+        heldSettlements += 1;
+      });
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 800,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    const pending = runtime.executeReview(job);
+    const startedAt = Date.now();
+    while (!fs.existsSync(helperRecord) && Date.now() - startedAt < 5_000) await Bun.sleep(5);
+    if (fs.existsSync(helperRecord)) {
+      const contents = readFileSync(helperRecord, "utf8");
+      try {
+        heldChild = JSON.parse(contents);
+      } catch (error) {
+        throw new Error(`held read record is unreadable: ${JSON.stringify(contents)}`, { cause: error });
+      }
+    }
+    const execution = await pending;
+    abortedAt = Date.now();
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    expect(heldChild).toBeDefined();
+    // The child and its supervisor must be gone well before the stalled read
+    // would have finished on its own.
+    const terminationDeadline = Date.now() + 1_200;
+    let terminated = false;
+    while (Date.now() < terminationDeadline) {
+      if (!fs.existsSync(`/proc/${heldChild!.pid}`) && !fs.existsSync(`/proc/${heldChild!.parent}`)) {
+        terminated = true;
+        break;
+      }
+      await Bun.sleep(10);
+    }
+    // Give the stale operation its full natural lifetime before counting reads,
+    // so a preflight that continues after the abort is observed, not hidden.
+    const settlementDeadline = Date.now() + 4_000;
+    while (heldSettlements < heldStarts && Date.now() < settlementDeadline) await Bun.sleep(10);
+    const followOnReads = invocations.filter((entry) => entry.at >= abortedAt).map((entry) => entry.args);
+    expect({
+      terminated,
+      settled: `${heldSettlements}/${heldStarts}`,
+      followOnReads,
+      posts,
+      cleaned,
+      reservations: database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get(),
+      intents: database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get(),
+    }).toEqual({
+      terminated: true,
+      settled: "1/1",
+      followOnReads: [],
+      posts: 0,
+      cleaned: true,
+      reservations: { count: 0 },
+      intents: { count: 0 },
+    });
+  } finally {
+    if (heldChild !== undefined) {
+      for (const pid of [heldChild.pid, heldChild.parent]) {
+        try {
+          if (fs.existsSync(`/proc/${pid}`)) process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// The review path's GitHub reads share one gateway bound to the review signal.
+// These hold that read as a real supervised `gh` child and prove the deadline or
+// shutdown abort reaches it: the child is terminated instead of running to its
+// natural exit, worktree custody is released promptly, and no read starts after
+// the review has ended unless it is the single bounded terminal closure probe.
+const REVIEW_HELD_READ_MS = 4_000;
+// The custody scenarios pay a real `git` clone and reclaim, so their stall is
+// longer: settling well inside it proves the abort ended the read rather than
+// the read ending the review.
+const REVIEW_CUSTODY_HELD_READ_MS = 8_000;
+
+function heldReviewPullRequestJson(
+  overrides: { readonly headRefOid?: string; readonly baseRefOid?: string } = {},
+): string {
+  return JSON.stringify({
+    number: pullRequest.number,
+    author: { login: pullRequest.authorLogin },
+    reviewRequests: [{ __typename: "User", login: "reviewer" }],
+    headRefOid: overrides.headRefOid ?? pullRequest.headRefOid,
+    baseRefOid: overrides.baseRefOid ?? pullRequest.baseRefOid,
+    baseRefName: pullRequest.baseRefName,
+    title: pullRequest.title,
+    body: pullRequest.body,
+    state: pullRequest.state,
+    isDraft: pullRequest.isDraft,
+    mergeable: pullRequest.mergeable,
+  });
+}
+
+function cannedHeldReadResponse(args: readonly string[], prView: string): string | undefined {
+  if (args[0] === "api" && args[1] === "user") return JSON.stringify({ login: "reviewer", id: 101 });
+  if (args[0] === "pr" && args[1] === "view") return prView;
+  if (args.some((arg) => arg.includes("/check-runs"))) return JSON.stringify({ total_count: 0, check_runs: [] });
+  if (args.some((arg) => arg.includes("/reviews?"))) return "[]";
+  if (args.some((arg) => arg.includes("/timeline?"))) return "[]";
+  if (args.some((arg) => arg.includes("/pulls?state=open")))
+    return JSON.stringify([
+      {
+        number: pullRequest.number,
+        head: { sha: pullRequest.headRefOid },
+        base: { sha: pullRequest.baseRefOid },
+        requested_reviewers: pullRequest.requestedReviewers.map((login) => ({ login })),
+      },
+    ]);
+  return undefined;
+}
+
+type HeldReviewRead = {
+  readonly args: string;
+  readonly at: number;
+  readonly bound: boolean;
+  readonly stalled: boolean;
+};
+
+type HeldReviewChild = { readonly pid: number; readonly parent: number };
+
+type HeldReviewReadFixture = {
+  readonly root: string;
+  readonly stallScript: string;
+  readonly responderScript: string;
+  readonly children: () => readonly HeldReviewChild[];
+};
+
+/**
+ * A supervised read child that records its pid before stalling. Each record is
+ * written to a private temp file and renamed into place, so a reader can never
+ * observe a truncated record: `writeFileSync` on the final path truncates first
+ * and a loaded run caught the empty intermediate file as a JSON parse error.
+ */
+async function heldReviewReadFixture(
+  stallMs: number,
+  prView = heldReviewPullRequestJson(),
+): Promise<HeldReviewReadFixture> {
+  const root = await mkdtemp(join(tmpdir(), "parang-held-review-read-"));
+  const stallScript = join(root, "held-gh-read.ts");
+  const responderScript = join(root, "gh-response.ts");
+  await writeFile(
+    stallScript,
+    [
+      'import { renameSync, writeFileSync } from "node:fs";',
+      "const recordDir = process.env.PARANG_HELD_RECORD_DIR;",
+      'if (recordDir === undefined) throw new Error("held read record directory is missing");',
+      'const record = recordDir + "/held-" + process.pid + ".json";',
+      'writeFileSync(record + ".tmp", JSON.stringify({ pid: process.pid, parent: process.ppid }));',
+      'renameSync(record + ".tmp", record);',
+      `await Bun.sleep(${stallMs});`,
+      `process.stdout.write(${JSON.stringify(prView)});`,
+      "",
+    ].join("\n"),
+  );
+  await writeFile(responderScript, 'process.stdout.write(process.env.PARANG_GH_STDOUT ?? "");\n');
+  const children = (): HeldReviewChild[] =>
+    fs
+      .readdirSync(root)
+      .filter((entry: string) => /^held-\d+\.json$/.test(entry))
+      .sort()
+      .map((entry: string) => {
+        const contents = readFileSync(join(root, entry), "utf8");
+        try {
+          return JSON.parse(contents) as HeldReviewChild;
+        } catch (error) {
+          throw new Error(`held read record ${entry} is unreadable: ${JSON.stringify(contents)}`, { cause: error });
+        }
+      });
+  return { root, stallScript, responderScript, children };
+}
+
+async function heldReviewChildrenGone(children: readonly HeldReviewChild[], budgetMs: number): Promise<boolean> {
+  const deadline = Date.now() + budgetMs;
+  for (;;) {
+    if (children.every(({ pid, parent }) => !fs.existsSync(`/proc/${pid}`) && !fs.existsSync(`/proc/${parent}`)))
+      return true;
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(10);
+  }
+}
+
+test.each([
+  "deadline",
+  "shutdown",
+] as const)("a %s abort inside the remote-state poll terminates its supervised read and releases worktree custody promptly", async (source) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-poll-abort-"));
+  const workspaceRoot = join(root, "workspaces");
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  let fixture: HeldReviewReadFixture | undefined;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const sourcePath = join(root, "source");
+    const remote = join(root, "remote.git");
+    await mkdir(sourcePath);
+    await runGit(["init", "--quiet"], sourcePath);
+    await runGit(["config", "user.email", "test@example.invalid"], sourcePath);
+    await runGit(["config", "user.name", "Test"], sourcePath);
+    await writeFile(join(sourcePath, "review.txt"), "review fixture\n");
+    await runGit(["add", "."], sourcePath);
+    await runGit(["commit", "--quiet", "-m", "review fixture"], sourcePath);
+    const exactHead = await runGit(["rev-parse", "HEAD"], sourcePath);
+    await runGit(["clone", "--bare", "--quiet", sourcePath, remote], root);
+    const exactView = heldReviewPullRequestJson({ headRefOid: exactHead, baseRefOid: exactHead });
+    fixture = await heldReviewReadFixture(REVIEW_CUSTODY_HELD_READ_MS, exactView);
+    const held = fixture;
+    const exactPullRequest = { ...pullRequest, headRefOid: exactHead, baseRefOid: exactHead };
+    const description = createDescriptionObservationV1({
+      title: exactPullRequest.title,
+      body: exactPullRequest.body,
+    });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: exactHead,
+      baseSha: exactHead,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, exactHead, "PASSED");
+    expect(
+      repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        exactHead,
+        { ...reviewJob(description), baseSha: exactHead, requestEpoch: new Date().toISOString() },
+        undefined,
+        true,
+        0,
+        "manual",
+      ),
+    ).not.toBeNull();
+    const job = repositories.claimNextReviewJob();
+    expect(job).not.toBeNull();
+    let sessionStarted = false;
+    let abortedAt: number | undefined;
+    const reads: HeldReviewRead[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") {
+        if (request.args[0] === "remote" && request.args[1] === "add")
+          return { ...request, args: [...request.args.slice(0, 3), remote] };
+        return request;
+      }
+      const stalled = sessionStarted && request.args[0] === "pr" && request.args[1] === "view";
+      reads.push({ args: request.args.join(" "), at: Date.now(), bound: request.signal !== undefined, stalled });
+      if (stalled && abortedAt === undefined)
+        request.signal?.addEventListener(
+          "abort",
+          () => {
+            abortedAt = Date.now();
+          },
+          { once: true },
+        );
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [held.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: held.root },
+        };
+      const response = cannedHeldReadResponse(request.args, exactView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [held.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      executionDatabasePath: databasePath,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        runReviewSession: async ({ signal }) => {
+          sessionStarted = true;
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    const startedAt = Date.now();
+    const pending = runtime.executeReview(job!);
+    if (source === "shutdown") {
+      const childDeadline = Date.now() + 5_000;
+      while (held.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+      abortedAt = Date.now();
+      runtime.stopReviewRuntime!();
+      await expect(pending).rejects.toThrow("review worker shutdown");
+    } else {
+      const execution = await pending;
+      expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    }
+    const settledAt = Date.now();
+    const elapsed = settledAt - startedAt;
+    const settledAfterAbort = abortedAt === undefined ? -1 : settledAt - abortedAt;
+    const children = held.children();
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_500));
+    const afterAbort = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    const checkoutName = controllerWorktreeName({
+      repository: { owner: repository.owner, name: repository.name },
+      pullRequestNumber: 7,
+      attemptId: job!.claimToken!,
+    });
+    expect({
+      settledAfterAbortUnderBound: settledAfterAbort >= 0 && settledAfterAbort < 2_500,
+      elapsedUnderStall: elapsed < REVIEW_CUSTODY_HELD_READ_MS,
+      custody: database.sqlite.query<{ state: string }, []>("SELECT state FROM controller_worktree_custody_v1").all(),
+      worktreeGone: !fs.existsSync(join(workspaceRoot, checkoutName)),
+      terminated,
+      stalled: reads.filter((read) => read.stalled).length,
+      boundStalled: reads.filter((read) => read.stalled && read.bound).length,
+      afterAbort: afterAbort.length,
+      unboundAfterAbort: afterAbort.filter((read) => !read.bound).length,
+    }).toEqual({
+      settledAfterAbortUnderBound: true,
+      elapsedUnderStall: true,
+      custody: [{ state: "RECLAIMED" }],
+      worktreeGone: true,
+      terminated: true,
+      stalled: source === "deadline" ? 2 : 1,
+      boundStalled: source === "deadline" ? 2 : 1,
+      afterAbort: source === "deadline" ? 1 : 0,
+      unboundAfterAbort: 0,
+    });
+  } finally {
+    for (const { pid, parent } of fixture?.children() ?? []) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    if (fixture !== undefined) await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("a deadline inside the post-analysis confirmation read terminates its supervised read and starts no follow-on read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-confirm-abort-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    let abortedAt: number | undefined;
+    const reads: HeldReviewRead[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      const stalled =
+        sessionStarted && request.command === "gh" && request.args[0] === "pr" && request.args[1] === "view";
+      if (request.command === "gh") {
+        reads.push({ args: request.args.join(" "), at: Date.now(), bound: request.signal !== undefined, stalled });
+        if (stalled && abortedAt === undefined)
+          request.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedAt = Date.now();
+            },
+            { once: true },
+          );
+      }
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+        };
+      const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    let cleaned = false;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async () => {
+          sessionStarted = true;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    const startedAt = Date.now();
+    const execution = await runtime.executeReview(job);
+    const settledAt = Date.now();
+    const elapsed = settledAt - startedAt;
+    const settledAfterAbort = abortedAt === undefined ? -1 : settledAt - abortedAt;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+    const children = fixture.children();
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_500));
+    const afterAbort = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    expect({
+      settledAfterAbortUnderBound: settledAfterAbort >= 0 && settledAfterAbort < 1_200,
+      elapsedUnderStall: elapsed < REVIEW_HELD_READ_MS,
+      stalled: reads.filter((read) => read.stalled).length,
+      boundStalled: reads.filter((read) => read.stalled && read.bound).length,
+      terminated,
+      afterAbort: afterAbort.length,
+      unboundAfterAbort: afterAbort.filter((read) => !read.bound).length,
+      cleaned,
+      reservations: database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get(),
+    }).toEqual({
+      settledAfterAbortUnderBound: true,
+      elapsedUnderStall: true,
+      stalled: 2,
+      boundStalled: 2,
+      terminated: true,
+      afterAbort: 0,
+      unboundAfterAbort: 0,
+      cleaned: true,
+      reservations: { count: 0 },
+    });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+// The post-deadline closure probe is the one review read deliberately exempt
+// from the review abort: the deadline already fired that signal, so binding the
+// probe to it would make every closure observation fail before it starts.
+// Instead the probe keeps its own signal (worker shutdown plus a hard budget)
+// and still goes through the review gateway. This observes that exact read at
+// the supervised runner, on the production path: no gateway seam is injected,
+// so the probe's request is the one the real gateway hands its bound runner.
+test("the post-deadline closure probe starts live and through the review gateway", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-closure-probe-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const openView = heldReviewPullRequestJson();
+  const closedView = JSON.stringify({ ...JSON.parse(openView), state: "CLOSED" });
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let reviewAbortedAt: number | undefined;
+    let reviewSignal: AbortSignal | undefined;
+    const reads: {
+      readonly args: string;
+      readonly at: number;
+      readonly bound: boolean;
+      readonly live: boolean;
+      readonly reviewSignal: boolean;
+    }[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") return request;
+      const isPullRequestView = request.args[0] === "pr" && request.args[1] === "view";
+      const probe = isPullRequestView && reviewAbortedAt !== undefined && Date.now() >= reviewAbortedAt;
+      reads.push({
+        args: request.args.join(" "),
+        at: Date.now(),
+        bound: request.signal !== undefined,
+        live: request.signal !== undefined && !request.signal.aborted,
+        reviewSignal: request.signal !== undefined && request.signal === reviewSignal,
+      });
+      const response = probe ? closedView : cannedHeldReadResponse(request.args, openView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          reviewSignal = signal;
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            signal!.addEventListener(
+              "abort",
+              () => {
+                reviewAbortedAt = Date.now();
+              },
+              { once: true },
+            );
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    const execution = await runtime.executeReview(job);
+    // Only the closure probe is allowed past the review abort, so the reads
+    // recorded after it are exactly that read - asserted by property, not by a
+    // total read count.
+    const probeReads = reads.filter((read) => reviewAbortedAt !== undefined && read.at >= reviewAbortedAt);
+    expect({
+      probeReads: probeReads.length,
+      bound: probeReads.every((read) => read.bound),
+      live: probeReads.every((read) => read.live),
+      notReviewSignal: probeReads.every((read) => !read.reviewSignal),
+      isPullRequestView: probeReads.every((read) => read.args.startsWith("pr view")),
+      completion: execution.completion,
+    }).toEqual({
+      probeReads: 1,
+      bound: true,
+      live: true,
+      notReviewSignal: true,
+      isPullRequestView: true,
+      completion: expect.objectContaining({ kind: "stale_request", code: "pull_request_closed" }),
+    });
+  } finally {
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// The probe is issued by the review gateway, not a fresh gateway built for the
+// one read: a 403 on this read must reach the session host gate, exactly like a
+// 403 on admission or the publication preflight. A private gateway would trip
+// only its own breaker and leave the worker loop claiming review jobs.
+test("a 403 on the post-deadline closure probe blocks the session startup gate", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-closure-rate-limit-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const openView = heldReviewPullRequestJson();
+  const rateLimitedScript = join(root, "rate-limited-gh.ts");
+  await writeFile(
+    rateLimitedScript,
+    'process.stderr.write("gh: API rate limit exceeded for user ID 101 (Retry-After: 60)\\n");\nprocess.exit(1);\n',
+  );
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let reviewAbortedAt: number | undefined;
+    let probeReads = 0;
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") return request;
+      const isPullRequestView = request.args[0] === "pr" && request.args[1] === "view";
+      // The probe, and the reset-epoch read its 403 triggers, are the only
+      // invocations that answer with a rate limit.
+      const rateLimited =
+        (isPullRequestView && reviewAbortedAt !== undefined && Date.now() >= reviewAbortedAt) ||
+        (request.args[0] === "api" && request.args[1] === "rate_limit");
+      if (rateLimited && isPullRequestView) probeReads += 1;
+      if (rateLimited)
+        return { ...request, command: process.execPath, args: [rateLimitedScript], env: { ...request.env } };
+      const response = cannedHeldReadResponse(request.args, openView);
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 300,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            signal!.addEventListener(
+              "abort",
+              () => {
+                reviewAbortedAt = Date.now();
+              },
+              { once: true },
+            );
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
+    const execution = await runtime.executeReview(job);
+    expect({ probeReads, blocked: runtime.rateLimitGate?.isBlocked(), completion: execution.completion }).toEqual({
+      probeReads: 1,
+      blocked: true,
+      completion: expect.objectContaining({ kind: "runtime_failure", code: "review_session_stale", retry: "defer" }),
+    });
+  } finally {
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// The probe's own signal is what keeps the exemption bounded: it carries the
+// worker shutdown abort and a hard budget. Stalling the probe as a real
+// supervised child proves the in-flight read is terminated by each: worker
+// shutdown cancels it with the shutdown reason, and the budget alone ends a
+// read that would otherwise sleep for the whole stall.
+for (const scenario of ["budget", "shutdown"] as const) {
+  test(`the post-deadline closure probe is terminated by ${scenario === "budget" ? "its own budget" : "worker shutdown"}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), `parang-closure-${scenario}-`));
+    const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+    const database = new ParangDatabase(":memory:");
+    const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+    try {
+      const repositories = new Repositories(database);
+      const job = admitNativeJob(repositories);
+      let reviewAbortedAt: number | undefined;
+      let probeSignal: AbortSignal | undefined;
+      let probeStartedAt: number | undefined;
+      const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+        if (request.command !== "gh") return request;
+        const isPullRequestView = request.args[0] === "pr" && request.args[1] === "view";
+        const probe = isPullRequestView && reviewAbortedAt !== undefined && Date.now() >= reviewAbortedAt;
+        if (probe) {
+          probeSignal = request.signal;
+          probeStartedAt = Date.now();
+          return {
+            ...request,
+            command: process.execPath,
+            args: [fixture.stallScript],
+            env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+          };
+        }
+        const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+        if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.responderScript],
+          env: { ...request.env, PARANG_GH_STDOUT: response },
+        };
+      };
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        runner: createSupervisedCommandRunner(release.fd, prepare),
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+          PARANG_GJC_AGENT_DIR: join(root, "agent"),
+          PATH: process.env.PATH,
+        },
+        seams: {
+          reviewSessionTimeoutMs: 300,
+          remoteObservationIntervalMs: 60_000,
+          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          runReviewSession: async ({ signal }) => {
+            return await new Promise<never>((_resolve, reject) => {
+              const abort = (): void => reject(signal!.reason);
+              signal!.addEventListener(
+                "abort",
+                () => {
+                  reviewAbortedAt = Date.now();
+                },
+                { once: true },
+              );
+              if (signal!.aborted) abort();
+              else signal!.addEventListener("abort", abort, { once: true });
+            });
+          },
+        },
+      });
+      const pending = runtime.executeReview(job);
+      // Only the probe stalls, and its pid record is written before it sleeps,
+      // so its appearance proves the probe's read is in flight on its signal.
+      const childDeadline = Date.now() + 10_000;
+      while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+      const children = fixture.children();
+      const probeLiveAtStart = probeSignal !== undefined && !probeSignal.aborted;
+      if (scenario === "shutdown") runtime.abortReviewJob!(job.claimToken!, "closure probe shutdown");
+      const outcome = await Promise.race([
+        pending.then((execution) => ({ settled: "resolved" as const, completion: execution.completion })),
+        Bun.sleep(3_000).then(() => ({ settled: "hung" as const, completion: undefined })),
+      ]);
+      const settledAt = Date.now();
+      const abortedName = probeSignal?.aborted ? probeSignal.reason.name : "none";
+      expect({
+        probeReadObserved: probeSignal !== undefined,
+        probeLiveAtStart,
+        abortedName,
+        bounded: probeStartedAt !== undefined && settledAt - probeStartedAt < 2_500,
+        terminated: children.length > 0 && (await heldReviewChildrenGone(children, 1_500)),
+        settled: outcome.settled,
+        completion: outcome.completion?.kind,
+        code: outcome.completion?.code,
+      }).toEqual({
+        probeReadObserved: true,
+        probeLiveAtStart: true,
+        abortedName: scenario === "shutdown" ? "AbortError" : "TimeoutError",
+        bounded: true,
+        terminated: true,
+        settled: "resolved",
+        completion: "runtime_failure",
+        code: "review_session_stale",
+      });
+    } finally {
+      for (const { pid, parent } of fixture.children()) {
+        for (const candidate of [pid, parent]) {
+          try {
+            if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+          } catch {}
+        }
+      }
+      database.close();
+      release();
+      await rm(fixture.root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+}
+
+test("an abort inside admission CI binds every review read and terminates its supervised child", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-authority-abort-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  try {
+    const repositories = new Repositories(database);
+    const queued = admitNativeJob(repositories, repository, "2026-09-03T00:00:00.000Z", false);
+    // Assignment-driven analysis retains the independent CI admission guard.
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(queued.id);
+    const job = repositories.claimNextReviewJob();
+    if (job === null) throw new Error("assignment probe job was not claimed");
+    let abortedAt: number | undefined;
+    let stalledStarts = 0;
+    let stalledSettlements = 0;
+    let currentIsStall = false;
+    const reads: HeldReviewRead[] = [];
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") throw new Error(`unexpected command ${request.command}`);
+      const args = request.args.join(" ");
+      currentIsStall = args.includes("/check-runs");
+      const stalled = currentIsStall;
+      reads.push({ args, at: Date.now(), bound: request.signal !== undefined, stalled });
+      if (stalled && abortedAt === undefined)
+        request.signal?.addEventListener(
+          "abort",
+          () => {
+            abortedAt = Date.now();
+          },
+          { once: true },
+        );
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+        };
+      const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${args}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const supervised = createSupervisedCommandRunner(release.fd, prepare);
+    const runner: CommandRunner = (request) => {
+      const pendingRead = supervised(request);
+      if (!currentIsStall) return pendingRead;
+      stalledStarts += 1;
+      return pendingRead.finally(() => {
+        stalledSettlements += 1;
+      });
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        reviewSessionTimeoutMs: 5_000,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => {
+          throw new Error("review session must not start before the CI check settles");
+        },
+      },
+    });
+    const pending = runtime.executeReview(job);
+    void pending.catch(() => {});
+    const childDeadline = Date.now() + 5_000;
+    while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+    runtime.stopReviewRuntime?.();
+    // The stalled authority read must settle from the abort itself, not from its
+    // own natural exit, and no further read may start afterwards.
+    const settlementDeadline = Date.now() + 1_500;
+    while (stalledSettlements < stalledStarts && Date.now() < settlementDeadline) await Bun.sleep(10);
+    const settledUnderBudget = stalledStarts === 1 && stalledSettlements === stalledStarts;
+    const children = fixture.children();
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_000));
+    const afterAbort = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    // The startup identity probe is the one session-level read; every read this
+    // review issues for its own authority evidence must carry the review signal.
+    const reviewPathReads = reads.filter((read) => !read.args.startsWith("api user"));
+    const abortReason = await pending.then(
+      () => "resolved",
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    expect({
+      settledUnderBudget,
+      terminated,
+      afterAbort: afterAbort.length,
+      reviewPathReads: reviewPathReads.length,
+      unboundReviewPathReads: reviewPathReads.filter((read) => !read.bound).length,
+      stalled: reads.filter((read) => read.stalled).length,
+      boundStalled: reads.filter((read) => read.stalled && read.bound).length,
+      settlements: `${stalledSettlements}/${stalledStarts}`,
+      posts: reads.filter((read) => read.args.includes("POST")).length,
+      abortReason,
+    }).toEqual({
+      settledUnderBudget: true,
+      terminated: true,
+      afterAbort: 0,
+      reviewPathReads: 4,
+      unboundReviewPathReads: 0,
+      stalled: 1,
+      boundStalled: 1,
+      settlements: "1/1",
+      posts: 0,
+      abortReason: "review worker shutdown",
+    });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("shutdown drains the stalled identity-recovery read, releases the child and lets the singleton lock be reacquired", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-identity-abort-"));
+  const databasePath = join(root, "worker.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  const probe = join(root, "gh-probe.ts");
+  const probeState = join(root, "probe-state");
+  await mkdir(probeState);
+  let identityChildPid: number | undefined;
+  // The supervised child is a real process: its argv is the `gh` invocation, so
+  // each branch proves which read actually reached the runner.
+  await writeFile(
+    probe,
+    [
+      'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      "const state = process.env.PARANG_PROBE_DIR;",
+      'if (state === undefined) throw new Error("probe directory is missing");',
+      'if (args[0] === "api" && args[1] === "user") {',
+      "  let seen = 0;",
+      '  if (existsSync(state + "/identity-calls")) seen = Number(readFileSync(state + "/identity-calls", "utf8"));',
+      '  writeFileSync(state + "/identity-calls", String(seen + 1));',
+      "  if (seen === 0) {",
+      '    process.stderr.write("gh: API rate limit exceeded (HTTP 403)\\nretry-after: 60\\n");',
+      "    process.exit(1);",
+      "  }",
+      '  writeFileSync(state + "/identity-read-started", "started");',
+      '  writeFileSync(state + "/identity-child.pid", String(process.pid));',
+      "  // Stall until the host terminates this supervised child. No external",
+      "  // release exists, so only signal-bound cancellation can end this read.",
+      "  setInterval(() => {}, 1_000);",
+      "  await new Promise(() => {});",
+      "}",
+      'writeFileSync(state + "/admission-read-started", args.join(" "));',
+      'process.stdout.write("{}");',
+      "",
+    ].join("\n"),
+  );
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    repositories.recordGitHubIdentity("github.com", "reviewer");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      requestedAt: "2026-10-01T00:00:00.000Z",
+      source: "poll",
+    });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      policyDigest: repository.policyDigest,
+    });
+    if (job === null) throw new Error("expected a queued review job");
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] =>
+      request.command === "gh"
+        ? {
+            ...request,
+            command: process.execPath,
+            args: [probe, ...request.args],
+            env: { ...request.env, PARANG_PROBE_DIR: probeState },
+          }
+        : request;
+    // Real gateway over the real supervised runner: the 403 on the startup
+    // identity probe is the only input that leaves the viewer id unresolved.
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+    });
+    const gate = runtime.rateLimitGate;
+    if (gate === undefined) throw new Error("review worker runtime must expose its rate-limit gate");
+    expect(gate.isBlocked()).toBeTrue();
+    // The pump reopens this gate once the provider deadline passes; take the
+    // gate's own successful-read transition instead of sleeping out the block.
+    gate.recordSuccess(gate.generation());
+    const execution = runOneReview(repositories, runtime.executeReview);
+    const startedDeadline = Date.now() + 5_000;
+    while (!fs.existsSync(join(probeState, "identity-child.pid")) && Date.now() < startedDeadline) await Bun.sleep(5);
+    if (!fs.existsSync(join(probeState, "identity-child.pid"))) throw new Error("identity recovery read never started");
+    const identityChild = Number(readFileSync(join(probeState, "identity-child.pid"), "utf8"));
+    identityChildPid = identityChild;
+    // The shutdown lands while the execution-time identity read is in flight and
+    // before the admission read below it has started.
+    runtime.stopReviewRuntime!();
+    // Drop the parent's own lock descriptor: only the live supervised child still
+    // holds the inherited open file description that carries the singleton lock.
+    release();
+    const abortAt = Date.now();
+    let reacquired = false;
+    try {
+      const reused = await acquireNativeFileLock(databasePath, 1_000);
+      reused();
+      reacquired = true;
+    } catch {}
+    const lockWaitMs = Date.now() - abortAt;
+    const settlement = await Promise.race([
+      execution.then(
+        (value) => ({ kind: "resolved" as const, value }),
+        (error: unknown) => ({
+          kind: "rejected" as const,
+          error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        }),
+      ),
+      Bun.sleep(5_000).then(() => ({ kind: "timeout" as const, error: "execution never settled" })),
+    ]);
+    const identityReadStarted = fs.existsSync(join(probeState, "identity-read-started"));
+    const identityCalls = Number(readFileSync(join(probeState, "identity-calls"), "utf8"));
+    const admissionReadStarted = fs.existsSync(join(probeState, "admission-read-started"));
+    let identityChildState: string | undefined;
+    try {
+      const stat = readFileSync(`/proc/${identityChild}/stat`, "utf8");
+      identityChildState = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    }
+    // Bounded-stop facts first: at the reviewed head the recovery read is not
+    // bound to the job signal, so the child keeps the lock and this fails here.
+    expect({
+      settlement,
+      reacquired,
+      lockWithinBudget: lockWaitMs < 1_000,
+      childGone: identityChildState === undefined || identityChildState === "Z",
+    }).toEqual({
+      settlement: { kind: "resolved", value: true },
+      reacquired: true,
+      lockWithinBudget: true,
+      childGone: true,
+    });
+    const jobRow = database.sqlite
+      .query<{ state: string; completion_code: string | null }, [string]>(
+        "SELECT state, completion_code FROM review_jobs WHERE id = ?",
+      )
+      .get(job.id)!;
+    const runRow = database.sqlite
+      .query<
+        { state: string; outcome_kind: string | null; outcome_code: string | null; detail_json: string },
+        [string]
+      >(
+        "SELECT state, outcome_kind, outcome_code, detail_json FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
+      )
+      .get(job.id)!;
+    // The interrupted review is back in the queue for the next worker; its run records the shutdown.
+    expect({
+      identityReadStarted,
+      identityCalls,
+      admissionReadStarted,
+      job: { state: jobRow.state, completionCode: jobRow.completion_code },
+      run: { state: runRow.state, outcomeKind: runRow.outcome_kind, outcomeCode: runRow.outcome_code },
+      reason: (JSON.parse(runRow.detail_json) as { reason?: string }).reason,
+    }).toEqual({
+      identityReadStarted: true,
+      identityCalls: 2,
+      admissionReadStarted: false,
+      job: { state: "QUEUED", completionCode: null },
+      run: { state: "CANCELLED", outcomeKind: "claim_cancelled", outcomeCode: "claim_cancelled" },
+      reason: "review worker shutdown",
+    });
+  } finally {
+    if (identityChildPid !== undefined) {
+      try {
+        if (fs.existsSync(`/proc/${identityChildPid}`)) process.kill(identityChildPid, "SIGKILL");
+      } catch {}
+    }
+    database.close();
+    release();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("an aborted review's stalled remote-state read no longer holds the worker singleton lock", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-lock-reacquire-"));
+  const lockPath = join(root, "worker.lock");
+  const release = await acquireNativeFileLock(lockPath, 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    let sessionStarted = false;
+    const stalled = createSupervisedCommandRunner(release.fd, (request) => ({
+      ...request,
+      command: process.execPath,
+      args: [fixture.stallScript],
+      env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+    }));
+    const runner: CommandRunner = (request) => {
+      if (sessionStarted && request.args[0] === "pr" && request.args[1] === "view") return stalled(request);
+      const response = cannedHeldReadResponse(request.args, heldReviewPullRequestJson());
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return Promise.resolve({ exitCode: 0, stdout: response, stderr: "" });
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        reviewSessionTimeoutMs: 60_000,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          sessionStarted = true;
+          return await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => reject(signal!.reason);
+            if (signal!.aborted) abort();
+            else signal!.addEventListener("abort", abort, { once: true });
+          });
+        },
+      },
+    });
+    const pending = runtime.executeReview(job).then(
+      (value) => ({ kind: "resolved" as const, value }),
+      (error: unknown) => ({ kind: "rejected" as const, error }),
+    );
+    const childDeadline = Date.now() + 5_000;
+    while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+    const children = fixture.children();
+    expect(children.length).toBe(1);
+    // Drop the parent's own lock descriptor: only the live supervised child still
+    // holds the inherited open file description that carries the singleton lock.
+    release();
+    const abortAt = Date.now();
+    runtime.abortReviewJob!(job.claimToken!, "review cancelled");
+    let reacquired = false;
+    try {
+      const reused = await acquireNativeFileLock(lockPath, 1_000);
+      reused();
+      reacquired = true;
+    } catch {}
+    const waited = Date.now() - abortAt;
+    const settled = await pending;
+    expect(settled.kind).toBe("rejected");
+    expect(settled.kind === "rejected" ? settled.error : undefined).toMatchObject({
+      name: "AbortError",
+      message: "review cancelled",
+    });
+    expect({
+      reacquired,
+      withinAttemptBudget: waited < 1_000,
+      whileChildWouldStillStall: waited < REVIEW_HELD_READ_MS,
+      childGone: await heldReviewChildrenGone(children, 1_000),
+    }).toEqual({ reacquired: true, withinAttemptBudget: true, whileChildWouldStillStall: true, childGone: true });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test.each([
+  undefined,
+  "../unsafe-claim",
+] as const)("production rejects a missing or unsafe worktree claim before custody/filesystem mutation: %s", async (claimToken) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-invalid-worktree-claim-"));
+  const workspaceRoot = join(root, "workspaces");
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestReviews: async () => [],
+    } as unknown as GhGateway);
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: { gateway },
+    });
+    const { claimToken: _fixtureClaim, ...unclaimedJob } = reviewJob(description);
+    const job = claimToken === undefined ? unclaimedJob : { ...unclaimedJob, claimToken };
+    if (claimToken === undefined)
+      await expect(runtime.executeReview(job)).rejects.toThrow(`Review job ${job.id} is missing a claim token`);
+    else await expect(runtime.executeReview(job)).rejects.toThrow();
+    await expect(access(workspaceRoot)).rejects.toThrow();
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM controller_worktree_custody_v1").get()
+        ?.count,
+    ).toBe(0);
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
+
+test.each([
+  "default",
+  "generic",
+] as const)("concrete production execution rejects %s non-supervised runner before custody", async (mode) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-unsupervised-factory-"));
+  const workspaceRoot = join(root, "workspaces");
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestReviews: async () => [],
+    } as unknown as GhGateway);
+    const generic: CommandRunner = async () => {
+      throw new Error("generic runner must not execute");
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      executionDatabasePath: join(root, "database.sqlite"),
+      ...(mode === "generic" ? { runner: generic } : {}),
+      environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: workspaceRoot },
+      seams: { gateway },
+    });
+    await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow("supervisor-capable command runner");
+    expect(database.sqlite.query("SELECT id FROM controller_worktree_executions_v1").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT checkout_name FROM controller_worktree_custody_v1").all()).toEqual([]);
+    await expect(access(workspaceRoot)).rejects.toThrow();
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" | "symlink"): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "parang-attempt-checkout-retry-"));
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const source = join(root, "source");
+    const remote = join(root, "remote.git");
+    const workspaceRoot = join(root, "workspaces");
+    await mkdir(source);
+    await runGit(["init", "--quiet"], source);
+    await runGit(["config", "user.email", "test@example.invalid"], source);
+    await runGit(["config", "user.name", "Test"], source);
+    await writeFile(join(source, "review.txt"), "review fixture\n");
+    await writeFile(join(source, "marker-content.txt"), "PR-controlled marker content\n");
+    if (trackedMarkerKind === "regular")
+      await writeFile(join(source, controllerWorktreeMarkerName), "PR-controlled marker content\n");
+    else await symlink("marker-content.txt", join(source, controllerWorktreeMarkerName));
+    await runGit(["add", "."], source);
+    await runGit(["commit", "--quiet", "-m", "review fixture"], source);
+    const exactHead = await runGit(["rev-parse", "HEAD"], source);
+    await runGit(["clone", "--bare", "--quiet", source, remote], root);
+
+    const exactPullRequest = { ...pullRequest, headRefOid: exactHead, baseRefOid: exactHead };
+    const description = createDescriptionObservationV1({ title: exactPullRequest.title, body: exactPullRequest.body });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: exactHead,
+      baseSha: exactHead,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const recordedReview = { ...submittedReview(101), commitId: exactHead };
+    let reviewPublished = false;
+    let sessionStarts = 0;
+    let abortedSessions = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => exactPullRequest,
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest: exactPullRequest,
+        checks: [],
+        description,
+      }),
+      getPullRequestReviews: async () => (reviewPublished ? [recordedReview] : []),
+      run: async () => {
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+      },
+    } as unknown as GhGateway);
+    const executionIds: string[] = [];
+    const runner = createSupervisedCommandRunner(release.fd, (request) => {
+      expect(request.executionCustody).toMatchObject({ databasePath });
+      const executionId = request.executionCustody!.executionId;
+      expect(executionIds).not.toContain(executionId);
+      expect(
+        database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE id = ?").get(executionId),
+      ).toEqual({ state: "OPEN" });
+      executionIds.push(executionId);
+      const args =
+        request.command === "git" && request.args[0] === "remote" && request.args[1] === "add"
+          ? [...request.args.slice(0, 3), remote]
+          : request.args;
+      return { ...request, args };
+    });
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
+      repositories,
+      runner,
+      executionDatabasePath: databasePath,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        gateway,
+        reviewSessionTimeoutMs: 200,
+        remoteObservationIntervalMs: 1_000,
+        runReviewSession: async ({ signal, cwd }) => {
+          const name = basename(cwd!);
+          const hostMarker = controllerWorktreeMarker({
+            workspaceRoot,
+            checkoutName: name,
+            headSha: exactHead,
+            baseSha: exactHead,
+          });
+          expect(await readControllerWorktreeMarker({ path: cwd!, checkoutName: name })).toBe(hostMarker.text);
+          expect((await lstat(join(cwd!, controllerWorktreeMarkerName))).isSymbolicLink()).toBe(
+            trackedMarkerKind === "symlink",
+          );
+          expect(await Bun.file(join(cwd!, controllerWorktreeMarkerName)).text()).toBe(
+            "PR-controlled marker content\n",
+          );
+          sessionStarts += 1;
+          if (sessionStarts < 3) {
+            if (signal === undefined) throw new Error("review session signal is missing");
+            await new Promise<void>((_resolve, reject) => {
+              const onAbort = (): void => {
+                abortedSessions += 1;
+                reject(signal.reason);
+              };
+              if (signal.aborted) onAbort();
+              else signal.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+          reviewPublished = true;
+          return { stdout: analysisOutput({ headSha: exactHead, baseSha: exactHead }), stderr: "" };
+        },
+      },
+    });
+    repositories.recordCiSnapshot(repository.id, 7, exactHead, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      exactHead,
+      { ...reviewJob(description), baseSha: exactHead, requestEpoch: new Date().toISOString() },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    expect(queued).not.toBeNull();
+
+    const attempts: { readonly claimToken: string; readonly requestedAt: string }[] = [];
+    const outcomes: NonNullable<Awaited<ReturnType<typeof runtime.executeReview>>["completion"]>[] = [];
+    const runAttempt = async (): Promise<void> => {
+      let execution: Awaited<ReturnType<typeof runtime.executeReview>> | undefined;
+      expect(
+        await runOneReview(repositories, async (job) => {
+          if (!job.claimToken) throw new Error("scheduler did not provide a review claim");
+          const run = database.sqlite
+            .query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ? AND state = 'RUNNING'")
+            .get(job.id);
+          expect(run?.id).toBe(job.claimToken);
+          attempts.push({ claimToken: job.claimToken, requestedAt: job.requestedAt });
+          const result = await runtime.executeReview(job);
+          execution = result;
+          const completion = result.completion;
+          outcomes.push(completion!);
+          if (completion?.retry !== "defer") return result;
+          return {
+            ...result,
+            completion: { ...completion, retryNotBefore: "2000-01-01T00:00:00.000Z" },
+          };
+        }),
+      ).toBeTrue();
+      expect(execution).toBeDefined();
+    };
+    const checkoutName = (attempt: (typeof attempts)[number]): string =>
+      controllerWorktreeName({
+        repository: { owner: repository.owner, name: repository.name },
+        pullRequestNumber: 7,
+        attemptId: attempt.claimToken,
+      });
+    const custodyRow = (name: string) =>
+      database.sqlite
+        .query<
+          {
+            checkout_name: string;
+            state: string;
+            claim_token: string;
+            reclaimed_at: string | null;
+            updated_at: string;
+          },
+          [string, string]
+        >(
+          "SELECT checkout_name, state, claim_token, reclaimed_at, updated_at FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+        )
+        .get(workspaceRoot, name);
+
+    await runAttempt();
+    expect(outcomes[0]).toMatchObject({ kind: "runtime_failure", code: "review_session_stale", retry: "defer" });
+    const firstName = checkoutName(attempts[0]!);
+    const firstTombstone = custodyRow(firstName);
+    expect(firstTombstone).toMatchObject({
+      checkout_name: firstName,
+      state: "RECLAIMED",
+      claim_token: attempts[0]!.claimToken,
+    });
+    await expect(access(join(workspaceRoot, firstName))).rejects.toThrow();
+
+    await runAttempt();
+    expect(sessionStarts).toBe(2);
+    expect(outcomes[1]).toMatchObject({ kind: "runtime_failure", code: "review_session_stale", retry: "defer" });
+    expect(custodyRow(firstName)).toEqual(firstTombstone);
+    const secondName = checkoutName(attempts[1]!);
+    expect(secondName).not.toBe(firstName);
+    expect(custodyRow(secondName)).toMatchObject({
+      checkout_name: secondName,
+      state: "RECLAIMED",
+      claim_token: attempts[1]!.claimToken,
+    });
+
+    await runAttempt();
+    expect(outcomes[2]).toMatchObject({ kind: "completed_publication", retry: "none" });
+    expect(sessionStarts).toBe(3);
+    expect(abortedSessions).toBe(2);
+    expect(new Set(attempts.map(({ claimToken }) => claimToken)).size).toBe(3);
+    expect(new Set(attempts.map(checkoutName)).size).toBe(3);
+    expect(attempts.map(({ requestedAt }) => requestedAt)).toEqual([
+      attempts[0]!.requestedAt,
+      attempts[0]!.requestedAt,
+      attempts[0]!.requestedAt,
+    ]);
+    expect(custodyRow(firstName)).toEqual(firstTombstone);
+    const runs = database.sqlite
+      .query<{ id: string; state: string; outcome_code: string | null }, [string]>(
+        "SELECT id, state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt",
+      )
+      .all(queued!.id);
+    expect(runs.map(({ id }) => id)).toEqual(attempts.map(({ claimToken }) => claimToken));
+    expect(runs.slice(0, 2).map(({ outcome_code }) => outcome_code)).toEqual([
+      "review_session_stale",
+      "review_session_stale",
+    ]);
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id)).toEqual({
+      state: "COMPLETED",
+    });
+    expect(executionIds.length).toBeGreaterThan(0);
+    expect(
+      database.sqlite.query("SELECT id, state FROM controller_worktree_executions_v1 ORDER BY rowid").all(),
+    ).toEqual(executionIds.map((id) => ({ id, state: "DRAINED" })));
+  } finally {
+    release();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test.each(["regular", "symlink"] as const)(
+  "production retries reclaim checkout with PR-controlled %s marker",
+  productionRetriesWithTrackedMarker,
+  20_000,
+);
+
+test.each([
+  "command-exit",
+  "pre-helper-failure",
+  "pre-helper-spawn",
+] as const)("failed exact-checkout fetch (%s) is reclaimed through custody", async (failureMode) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-failed-checkout-custody-"));
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  let openFailure: ReturnType<typeof spyOn<typeof fs, "openSync">> | undefined;
+  const notStartedExecutionIds = new Set<string>();
+  const executable = process.execPath;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const source = join(root, "source");
+    const remote = join(root, "remote.git");
+    const workspaceRoot = join(root, "workspaces");
+    await mkdir(source);
+    await runGit(["init", "--quiet"], source);
+    await runGit(["config", "user.email", "test@example.invalid"], source);
+    await runGit(["config", "user.name", "Test"], source);
+    await writeFile(join(source, "review.txt"), "review fixture\n");
+    await runGit(["add", "."], source);
+    await runGit(["commit", "--quiet", "-m", "review fixture"], source);
+    const exactHead = await runGit(["rev-parse", "HEAD"], source);
+    await runGit(["clone", "--bare", "--quiet", source, remote], root);
+
+    const exactPullRequest = { ...pullRequest, headRefOid: exactHead, baseRefOid: exactHead };
+    const description = createDescriptionObservationV1({ title: exactPullRequest.title, body: exactPullRequest.body });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: exactHead,
+      baseSha: exactHead,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => exactPullRequest,
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest: exactPullRequest,
+        checks: [],
+        description,
+      }),
+      getPullRequestReviews: async () => [],
+      run: async () => {
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+      },
+    } as unknown as GhGateway);
+    let expectedMarker: ReturnType<typeof controllerWorktreeMarker> | undefined;
+    const observedMarkers: string[] = [];
+    const executionIds: string[] = [];
+    const runner = createSupervisedCommandRunner(release.fd, (request) => {
+      expect(request.executionCustody).toMatchObject({ databasePath });
+      const executionId = request.executionCustody!.executionId;
+      expect(executionIds).not.toContain(executionId);
+      expect(
+        database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE id = ?").get(executionId),
+      ).toEqual({ state: "OPEN" });
+      executionIds.push(executionId);
+      if (request.command === "git" && request.args[0] === "fetch") {
+        observedMarkers.push(readFileSync(join(request.cwd!, ".git", controllerWorktreeMarkerName), "utf8"));
+        if (failureMode === "pre-helper-spawn") {
+          notStartedExecutionIds.add(executionId);
+          process.execPath = join(root, "nonexistent-supervisor-executable");
+          return request;
+        }
+        if (failureMode === "pre-helper-failure") {
+          notStartedExecutionIds.add(executionId);
+          if (openFailure === undefined) {
+            const originalOpen = fs.openSync;
+            openFailure = spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+              if (path === "/dev/null") throw new Error("fixture pre-helper descriptor failure");
+              return originalOpen(path, flags, mode);
+            });
+          }
+          return request;
+        }
+        return {
+          ...request,
+          command: "/bin/sh",
+          args: ["-c", "echo 'injected fetch failure' >&2; exit 1"],
+        };
+      }
+      const args =
+        request.command === "git" && request.args[0] === "remote" && request.args[1] === "add"
+          ? [...request.args.slice(0, 3), remote]
+          : request.args;
+      return { ...request, args };
+    });
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      executionDatabasePath: databasePath,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        gateway,
+        runReviewSession: async () => {
+          throw new Error("GJC must not run after checkout materialization fails");
+        },
+      },
+    });
+    repositories.recordCiSnapshot(repository.id, 7, exactHead, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      exactHead,
+      { ...reviewJob(description), baseSha: exactHead, requestEpoch: new Date().toISOString() },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    expect(queued).not.toBeNull();
+
+    let checkoutName: string | undefined;
+    await expect(
+      runOneReview(repositories, async (job) => {
+        if (!job.claimToken) throw new Error("scheduler did not provide a review claim");
+        checkoutName = controllerWorktreeName({
+          repository: { owner: repository.owner, name: repository.name },
+          pullRequestNumber: 7,
+          attemptId: job.claimToken,
+        });
+        expectedMarker = controllerWorktreeMarker({
+          workspaceRoot,
+          checkoutName,
+          headSha: exactHead,
+          baseSha: exactHead,
+        });
+        return runtime.executeReview(job);
+      }),
+    ).rejects.toThrow(
+      failureMode === "pre-helper-failure"
+        ? "fixture pre-helper descriptor failure"
+        : failureMode === "pre-helper-spawn"
+          ? "native supervisor spawn failed with errno"
+          : "git fetch failed",
+    );
+    process.execPath = executable;
+    openFailure?.mockRestore();
+
+    expect(observedMarkers.length).toBeGreaterThan(0);
+    expect(observedMarkers.every((text) => text === expectedMarker?.text)).toBeTrue();
+    const custodyRow = database.sqlite
+      .query<
+        { state: string; quarantine_name: string | null; marker_digest: string; reclaimed_at: string | null },
+        [string, string]
+      >(
+        "SELECT state, quarantine_name, marker_digest, reclaimed_at FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+      )
+      .get(workspaceRoot, checkoutName!);
+    expect(custodyRow).toMatchObject({
+      state: "RECLAIMED",
+      marker_digest: expectedMarker!.digest,
+    });
+    expect(custodyRow?.quarantine_name).toMatch(/^\.reaping-/);
+    expect(custodyRow?.reclaimed_at).not.toBeNull();
+    await expect(access(join(workspaceRoot, checkoutName!))).rejects.toThrow();
+    await expect(access(join(workspaceRoot, custodyRow!.quarantine_name!))).rejects.toThrow();
+    expect(executionIds.length).toBeGreaterThan(0);
+    expect(
+      database.sqlite.query("SELECT id, state FROM controller_worktree_executions_v1 ORDER BY rowid").all(),
+    ).toEqual(executionIds.map((id) => ({ id, state: notStartedExecutionIds.has(id) ? "NOT_STARTED" : "DRAINED" })));
+  } finally {
+    process.execPath = executable;
+    openFailure?.mockRestore();
+    release();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
 
 test("worker protects preparation and pending cleanup from the workspace janitor", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const job = reviewJob(description);
-    const name = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    const job = admitNativeJob(repositories);
+    const name = `acme-widget-pr7-a${job.claimToken}`;
     let launched = false;
     let prepared!: () => void;
     let cleanupStarted!: () => void;
@@ -325,20 +3906,20 @@ test("worker protects preparation and pending cleanup from the workspace janitor
       releaseCleanup = resolve;
     });
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
-        gateway: {
+        gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
           getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
           getPullRequestReviews: async () => (launched ? [submittedReview(99)] : []),
-        } as unknown as GhGateway,
+        } as unknown as GhGateway),
         createWorktree: async () => {
           prepared();
           await preparation;
@@ -352,7 +3933,7 @@ test("worker protects preparation and pending cleanup from the workspace janitor
         },
         runReviewSession: async () => {
           launched = true;
-          return { stdout: "", stderr: "" };
+          return { stdout: analysisOutput(), stderr: "" };
         },
       },
     });
@@ -363,41 +3944,219 @@ test("worker protects preparation and pending cleanup from the workspace janitor
     await cleaning;
     expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
     releaseCleanup();
-    expect(await execution).toMatchObject({ completion: { kind: "review_submitted" } });
+    expect(await execution).toMatchObject({ completion: { kind: "completed_publication" } });
     expect(runtime.isWorktreeReclaimable!(name)).toBeTrue();
   } finally {
     database.close();
   }
 });
 
-test("failed worktree preparation releases janitor ownership after rejection settles", async () => {
+test.each([
+  "failed",
+  "cancelled",
+] as const)("%s worktree preparation retains its outcome before releasing janitor ownership", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     const job = reviewJob(description);
-    const name = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    const name = `acme-widget-pr7-a${job.claimToken}`;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
-      environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: "/reviews" },
+      environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
       seams: {
-        gateway: {
+        gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
           getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
           getPullRequestReviews: async () => [],
-        } as unknown as GhGateway,
+        } as unknown as GhGateway),
         createWorktree: async () => {
           expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
+          if (scenario === "cancelled") runtime.abortReviewJob!(job.claimToken!, "cancelled during preparation");
           throw new Error("preparation failed");
         },
       },
     });
-    await expect(runtime.executeReview(job)).rejects.toThrow("preparation failed");
+    await expect(runtime.executeReview(job)).rejects.toThrow(
+      scenario === "cancelled" ? "cancelled during preparation" : "preparation failed",
+    );
     expect(runtime.isWorktreeReclaimable!(name)).toBeTrue();
+    const files = await readdir(join(fixtureWorkspaceRoot, ".review-diagnostics"));
+    expect(files).toHaveLength(1);
+    expect(
+      JSON.parse(readFileSync(join(fixtureWorkspaceRoot, ".review-diagnostics", files[0]!), "utf8")),
+    ).toMatchObject({ stage: "materialization", outcome: scenario });
   } finally {
+    database.close();
+  }
+});
+
+test("each native review receives a fresh 60-minute deadline and drains after expiry", async () => {
+  const database = new ParangDatabase(":memory:");
+  const originalSetTimeout = globalThis.setTimeout;
+  const deadlines: { milliseconds: number; expire: () => void }[] = [];
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 30 * 60_000) {
+      deadlines.push({ milliseconds, expire: () => callback(...args) });
+      return originalSetTimeout(() => {}, 0);
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  let releaseDrain: (() => void) | undefined;
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let launched!: () => void;
+    let observedAbort!: () => void;
+    let signal: AbortSignal | undefined;
+    let cleaned = false;
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        remoteObservationIntervalMs: 1_000,
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+        } as unknown as GhGateway),
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async (input) => {
+          signal = input.signal;
+          const drain = new Promise<void>((resolve) => {
+            releaseDrain = resolve;
+          });
+          signal!.addEventListener("abort", () => observedAbort(), { once: true });
+          launched();
+          await drain;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    for (let index = 0; index < 2; index += 1) {
+      cleaned = false;
+      let settled = false;
+      const launch = new Promise<void>((resolve) => {
+        launched = resolve;
+      });
+      const abort = new Promise<void>((resolve) => {
+        observedAbort = resolve;
+      });
+      const execution = runtime.executeReview({ ...reviewJob(description), claimToken: `claim-${index}` });
+      void execution.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      await Promise.race([launch, execution]);
+      expect(deadlines).toHaveLength(index + 1);
+      expect(deadlines[index]!.milliseconds).toBe(60 * 60_000);
+      expect(signal!.aborted).toBeFalse();
+      deadlines[index]!.expire();
+      await abort;
+      expect(signal!.aborted).toBeTrue();
+      expect(cleaned).toBeFalse();
+      expect(settled).toBeFalse();
+      releaseDrain!();
+      const result = await execution;
+      expect(result.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+      expect(cleaned).toBeTrue();
+    }
+  } finally {
+    releaseDrain?.();
+    await runtime?.stopReviewRuntime?.();
+    timer.mockRestore();
+    database.close();
+  }
+});
+
+test("a configured review deadline sets the session timer and names its minutes", async () => {
+  const database = new ParangDatabase(":memory:");
+  const originalSetTimeout = globalThis.setTimeout;
+  const deadlines: { milliseconds: number; expire: () => void }[] = [];
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 30 * 60_000) {
+      deadlines.push({ milliseconds, expire: () => callback(...args) });
+      return originalSetTimeout(() => {}, 0);
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let launched!: () => void;
+    const launch = new Promise<void>((resolve) => {
+      launched = resolve;
+    });
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      reviewDeadlineMinutes: 45,
+      seams: {
+        remoteObservationIntervalMs: 1_000,
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+        } as unknown as GhGateway),
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async ({ signal }) => {
+          launched();
+          await new Promise<void>((_resolve, reject) =>
+            signal!.addEventListener("abort", () => reject(signal!.reason), { once: true }),
+          );
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    const execution = runtime.executeReview(reviewJob(description));
+    await Promise.race([launch, execution]);
+    expect(deadlines.map((deadline) => deadline.milliseconds)).toEqual([45 * 60_000]);
+    deadlines[0]!.expire();
+    const result = await execution;
+    expect(result.completion).toMatchObject({
+      code: "review_session_stale",
+      retry: "defer",
+      detail: { reason: "Review session exceeded its 45 minute deadline." },
+    });
+  } finally {
+    await runtime?.stopReviewRuntime?.();
+    timer.mockRestore();
     database.close();
   }
 });
@@ -411,40 +4170,49 @@ test.each([
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let launched = false;
     let aborted = false;
     let cleaned = false;
     let remoteReads = 0;
+    let reviewSignal: AbortSignal | undefined;
+    let timeoutRecheckRead = false;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
         reviewSessionTimeoutMs: 25,
         remoteObservationIntervalMs: 2,
-        gateway: {
+        gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => {
             if (launched) remoteReads += 1;
+            if (scenario === "MERGED" && reviewSignal?.aborted) timeoutRecheckRead = true;
             return {
               ...pullRequest,
               state:
-                launched && remoteReads > 1 && (scenario === "MERGED" || scenario === "CLOSED") ? scenario : "OPEN",
+                scenario === "MERGED"
+                  ? reviewSignal?.aborted
+                    ? "MERGED"
+                    : "OPEN"
+                  : launched && remoteReads > 1 && scenario === "CLOSED"
+                    ? "CLOSED"
+                    : "OPEN",
             };
           },
           getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
           getPullRequestReviews: async () =>
             aborted && scenario === "submitted_at_timeout" ? [submittedReview(101)] : [],
           run: async () => {
-            throw new Error("Parang must not publish");
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
           },
-        } as unknown as GhGateway,
+        } as unknown as GhGateway),
         createWorktree: async () => ({
           path: "/reviews/pr7",
           cleanup: async () => {
@@ -453,6 +4221,7 @@ test.each([
         }),
         runReviewSession: async ({ signal }) => {
           launched = true;
+          reviewSignal = signal;
           await new Promise<void>((_resolve, reject) =>
             signal!.addEventListener(
               "abort",
@@ -463,7 +4232,7 @@ test.each([
               { once: true },
             ),
           );
-          return { stdout: "", stderr: "" };
+          return { stdout: analysisOutput(), stderr: "" };
         },
       },
     });
@@ -471,60 +4240,61 @@ test.each([
     const result = await runtime.executeReview(reviewJob(description));
     expect(aborted).toBeTrue();
     expect(cleaned).toBeTrue();
-    if (scenario === "timeout") {
+    if (scenario === "timeout" || scenario === "submitted_at_timeout") {
       expect(result).toMatchObject({
         completion: { kind: "runtime_failure", code: "review_session_stale", retry: "defer", phase: "controller" },
       });
       expect(Date.parse(result.completion!.retryNotBefore!)).toBeGreaterThanOrEqual(started + 60_000);
-    } else if (scenario === "submitted_at_timeout") {
-      expect(result).toMatchObject({ completion: { kind: "review_submitted", retry: "none" } });
-      expect(repositories.listOpenCompletedReviewSnapshots()).toHaveLength(1);
     } else {
       expect(result).toMatchObject({
-        completion: { kind: "stale_request", code: "review_request_removed", retry: "none" },
+        completion: { kind: "stale_request", code: "pull_request_closed", retry: "none" },
       });
       expect(result.completion!.retryNotBefore).toBeUndefined();
       expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+      if (scenario === "MERGED") expect(timeoutRecheckRead).toBeTrue();
     }
   } finally {
     database.close();
   }
 });
 
-test("production rejects a completed GJC turn without a formal review", async () => {
+test("production rejects malformed analysis without reflecting model stdout into diagnostics", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-      getPullRequestReviews: async () => [],
-    } as unknown as GhGateway;
+    const job = admitNativeJob(repositories);
+    let posts = 0;
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} } },
       repositories,
       environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
       },
       seams: {
-        gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
-        runReviewSession: async () => ({ stdout: "review was not submitted", stderr: "" }),
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          }),
+          run: async () => {
+            posts += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => ({
+          stdout: "Review submitted: untrusted model text",
+          stderr: "untrusted diagnostic",
+        }),
       },
     });
-
-    expect(
-      await runtime.executeReview({ ...reviewJob(description), id: "stale-config", reviewConfigId: "d".repeat(64) }),
-    ).toMatchObject({ detail: { preset: "review-luna" }, completion: { detail: { preset: "review-luna" } } });
-    await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
-      "GJC main turn ended before submitting a formal review: review was not submitted",
-    );
+    await expect(runtime.executeReview(job)).rejects.toThrow();
+    expect(posts).toBe(0);
   } finally {
     database.close();
   }
@@ -537,26 +4307,26 @@ test("production reloads the execution preset for each review", async () => {
   try {
     await writeFile(configPath, executionConfigText("review-luna"));
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let reviews: PullRequestReview[] = [];
-    let nextReviewId = 90;
+
     const presets: string[] = [];
-    const gateway = {
+    const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
       getPullRequestChecks: async () => [],
       getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
       getPullRequestReviews: async () => reviews,
-    } as unknown as GhGateway;
+    } as unknown as GhGateway);
     const registry = new PrometheusMetrics();
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       configPath,
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       metrics: new ControlPlaneMetrics(registry),
@@ -565,23 +4335,21 @@ test("production reloads the execution preset for each review", async () => {
         createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
         runReviewSession: async ({ preset }) => {
           presets.push(preset);
-          reviews = [submittedReview(++nextReviewId)];
-          return { stdout: "", stderr: "" };
+          reviews = [];
+          return { stdout: analysisOutput(), stderr: "" };
         },
       },
     });
 
-    const first = await runtime.executeReview(reviewJob(description));
+    const first = await runtime.executeReview(admitNativeJob(repositories));
     expect(first).toMatchObject({
       detail: { preset: "review-luna" },
       completion: { detail: { preset: "review-luna" } },
     });
     await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
-    const second = await runtime.executeReview({
-      ...reviewJob(description),
-      id: "job-2",
-      requestedAt: "2026-09-04T00:00:00.000Z",
-    });
+    const second = await runtime.executeReview(
+      admitNativeJob(repositories, repository, new Date(Date.now() + 1_000).toISOString()),
+    );
     expect(second).toMatchObject({
       detail: { preset: "prxy-cdx-eco" },
       completion: { detail: { preset: "prxy-cdx-eco" } },
@@ -602,7 +4370,7 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
   try {
     await writeFile(configPath, executionConfigText("review-luna"));
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let reviews: PullRequestReview[] = [];
     let resolveSession!: () => void;
@@ -612,20 +4380,20 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
     const sessionStarted = new Promise<void>((resolve) => {
       resolveSessionStarted = resolve;
     });
-    const gateway = {
+    const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
       getPullRequestChecks: async () => [],
       getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
       getPullRequestReviews: async () => reviews,
-    } as unknown as GhGateway;
+    } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       configPath,
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -645,12 +4413,12 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
           await new Promise<void>((resolve) => {
             resolveSession = resolve;
           });
-          reviews = [submittedReview(91)];
-          return { stdout: "", stderr: "" };
+          reviews = [];
+          return { stdout: analysisOutput(), stderr: "" };
         },
       },
     });
-    const execution = runtime.executeReview(reviewJob(description));
+    const execution = runtime.executeReview(admitNativeJob(repositories));
     await sessionStarted;
     await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
     sessionReleased = true;
@@ -674,12 +4442,12 @@ test("production rejects malformed or unreadable execution config without stale 
   try {
     await writeFile(configPath, executionConfigText("review-luna"));
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let pullRequestReads = 0;
     let worktreeCreates = 0;
     let sessionLaunches = 0;
-    const gateway = {
+    const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => {
         pullRequestReads += 1;
@@ -688,14 +4456,14 @@ test("production rejects malformed or unreadable execution config without stale 
       getPullRequestChecks: async () => [],
       getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
       getPullRequestReviews: async () => [],
-    } as unknown as GhGateway;
+    } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       configPath,
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -706,7 +4474,7 @@ test("production rejects malformed or unreadable execution config without stale 
         },
         runReviewSession: async () => {
           sessionLaunches += 1;
-          return { stdout: "", stderr: "" };
+          return { stdout: analysisOutput(), stderr: "" };
         },
       },
     });
@@ -730,7 +4498,7 @@ test("production keeps queued admission identity stable across a preset-only edi
   try {
     await writeFile(configPath, executionConfigText("review-luna"));
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const requestedAt = "2026-09-05T08:00:00.000Z";
     repositories.upsertReviewRequest({
       repositoryId: repository.id,
@@ -743,7 +4511,7 @@ test("production keeps queued admission identity stable across a preset-only edi
     const checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
     let reviews: PullRequestReview[] = [];
     let launches = 0;
-    const gateway = {
+    const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
       getPullRequestChecks: async () => checks,
@@ -751,14 +4519,14 @@ test("production keeps queued admission identity stable across a preset-only edi
       listReviewRequestedPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
       getPullRequestReviews: async () => reviews,
-    } as unknown as GhGateway;
+    } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       configPath,
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -767,13 +4535,13 @@ test("production keeps queued admission identity stable across a preset-only edi
         runReviewSession: async ({ preset }) => {
           launches += 1;
           expect(preset).toBe("prxy-cdx-eco");
-          reviews = [submittedReview(91)];
-          return { stdout: "", stderr: "" };
+          reviews = [];
+          return { stdout: analysisOutput(), stderr: "" };
         },
       },
     });
     const control = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
+      config: { providers: { github: {} } },
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
       seams: { gateway },
@@ -784,12 +4552,12 @@ test("production keeps queued admission identity stable across a preset-only edi
       ...observation!,
       reviewRequestAt: requestedAt,
       policyDigest: gjcReviewPolicyDigest(),
-    });
+    }).job;
     expect(queued).toMatchObject({ state: "QUEUED", policyDigest: gjcReviewPolicyDigest() });
     await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
     expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
     expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
-    processCiObservation(repositories, { ...observation!, reviewRequestAt: requestedAt });
+    processCiObservation(repositories, { ...observation!, reviewRequestAt: requestedAt }).job;
     expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
     expect(launches).toBe(1);
   } finally {
@@ -798,15 +4566,79 @@ test("production keeps queued admission identity stable across a preset-only edi
   }
 });
 
-test("production lets a long-running GJC review finish after admission", async () => {
+test("production publishes a review when the file names the same GitHub host differently during analysis", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-production-same-host-"));
+  const configPath = join(root, "config.json");
+  const database = new ParangDatabase(":memory:");
+  const configText = (apiUrl?: string) =>
+    JSON.stringify({ providers: { github: apiUrl === undefined ? {} : { apiUrl } } });
+  try {
+    await writeFile(configPath, configText());
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const requestedAt = "2026-09-05T08:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt,
+    });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getPullRequestChecks: async () => checks,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
+      listReviewRequestedPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+      getPullRequestReviews: async () => [],
+    } as unknown as GhGateway);
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      configPath,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        runReviewSession: async () => {
+          // Edited while the model runs: the same host, spelled out with a trailing slash.
+          await writeFile(configPath, configText("https://api.github.com/"));
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    const observation = await control.refreshCi(repository, 7, headSha);
+    processCiObservation(repositories, { ...observation!, reviewRequestAt: requestedAt });
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("production rejects exact-head drift after long-running analysis", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     let pullRequestReads = 0;
     let reviewReads = 0;
-    const gateway = {
+    const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => {
         pullRequestReads += 1;
@@ -828,13 +4660,13 @@ test("production lets a long-running GJC review finish after admission", async (
               },
             ];
       },
-    } as unknown as GhGateway;
+    } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -842,13 +4674,13 @@ test("production lets a long-running GJC review finish after admission", async (
         createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
         runReviewSession: async () => {
           await new Promise((resolve) => setTimeout(resolve, 25));
-          return { stdout: "", stderr: "" };
+          return { stdout: analysisOutput(), stderr: "" };
         },
       },
     });
 
     expect(await runtime.executeReview(reviewJob(description))).toMatchObject({
-      completion: { kind: "review_submitted", code: "gjc_formal_review_submitted", retry: "none" },
+      completion: { kind: "stale_head", code: "head_changed", retry: "none" },
     });
     expect(pullRequestReads).toBeGreaterThanOrEqual(2);
   } finally {
@@ -856,208 +4688,502 @@ test("production lets a long-running GJC review finish after admission", async (
   }
 });
 
-for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
-  test(`production completes the claimed old head when this session publishes ${reviewState} on the current head`, async () => {
+for (const reviewState of ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as const) {
+  test(`an advanced-head remote ${reviewState} cannot complete an admitted native job`, async () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
-      repositories.upsertRepository(repository);
-      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-      const requestedAt = new Date(Date.now() - 60_000).toISOString();
+      const job = admitNativeJob(repositories);
+      let launched = false;
+      let posts = 0;
       const advancedHead = "f".repeat(40);
-      const published = { ...submittedReview(91), state: reviewState, commitId: advancedHead };
-      let launches = 0;
-      let aborted = false;
-      let currentHeadReads = 0;
-      repositories.upsertReviewRequest({
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        source: "poll",
-        requestedAt,
-      });
-      const gateway = {
-        verifyUser: async () => ({ login: "reviewer" }),
-        getPullRequest: async () => {
-          if (launches > 0) currentHeadReads += 1;
-          return { ...pullRequest, headRefOid: launches > 0 ? advancedHead : headSha };
-        },
-        getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-        listReviewRequestedPullRequests: async () => [
-          { number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] },
-        ],
-        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
-        getPullRequestReviews: async () => (launches === 0 ? [] : [published]),
-      } as unknown as GhGateway;
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
-          PARANG_GJC_AGENT_DIR: "/gjc-agent",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
         },
         seams: {
-          gateway,
-          createWorktree: async (input) => {
-            expect(input.headSha).toBe(headSha);
-            return { path: "/reviews/pr7", cleanup: async () => {} };
-          },
-          runReviewSession: async (input) => {
-            launches += 1;
-            published.submittedAt = new Date().toISOString();
-            await new Promise<void>((_resolve, reject) =>
-              input.signal!.addEventListener(
-                "abort",
-                () => {
-                  aborted = true;
-                  reject(input.signal!.reason);
-                },
-                { once: true },
-              ),
-            );
-            return { stdout: "", stderr: "" };
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => ({ ...pullRequest, headRefOid: launched ? advancedHead : headSha }),
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: [],
+              description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+            }),
+            getPullRequestReviews: async () => [{ ...submittedReview(91), commitId: advancedHead, state: reviewState }],
+            run: async () => {
+              posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
+          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          runReviewSession: async () => {
+            launched = true;
+            return { stdout: analysisOutput(), stderr: "" };
           },
         },
       });
-      const control = await createProductionControlRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
-        repositories,
-        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
-        seams: { gateway },
+      expect((await runtime.executeReview(job)).completion).toMatchObject({
+        kind: "stale_head",
+        code: "head_changed",
+        retry: "none",
       });
-      const observation = (await control.refreshCi(repository, 7, headSha))!;
-      const queued = processCiObservation(repositories, observation)!;
-      expect(queued.state).toBe("QUEUED");
-      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
-      expect(
-        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
-      ).toEqual({ state: "COMPLETED", completion_code: "gjc_formal_review_submitted" });
-      const run = database.sqlite
-        .query<{ detail_json: string }, [string]>("SELECT detail_json FROM review_runs WHERE job_id = ?")
-        .get(queued.id)!;
-      expect(JSON.parse(run.detail_json)).toMatchObject({
-        reviewId: 91,
-        reviewState,
-        submittedAt: published.submittedAt,
-        reviewHeadSha: advancedHead,
-        admittedHeadSha: headSha,
-        headAdvanced: true,
-      });
-      expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ headSha: advancedHead, reviewState }]);
-      expect(repositories.listOpenReviewRequests()).toEqual([]);
-      expect(aborted).toBeTrue();
-      expect(currentHeadReads).toBeGreaterThanOrEqual(1);
-      expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
-      expect(launches).toBe(1);
+      expect(posts).toBe(0);
+      expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
     } finally {
       database.close();
     }
   });
 }
 
-for (const scenario of [
-  "noncurrent",
-  "closed",
-  "prebaseline",
-  "old_submission",
-  "wrong_login",
-  "commented",
-  "baseline_failure",
-  "current_lookup_failure",
-] as const) {
-  test(`production rejects unqualified advanced-head publication: ${scenario}`, async () => {
+test("supervised immutable range transport accepts late citations in large blobs and fails closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-evidence-range-"));
+  const release = await acquireNativeFileLock(join(root, "custody.sqlite"), 0);
+  const controller = new AbortController();
+  let phase = "git-init";
+  const deadline = setTimeout(() => {
+    console.error(`Immutable range fixture stalled at ${phase}`);
+    controller.abort(new Error(`immutable range fixture stalled at ${phase}`));
+  }, 20_000);
+  let active: Promise<unknown> | undefined;
+  try {
+    const runner = createSupervisedCommandRunner(release.fd);
+    const helper = fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url));
+    const unicode = "界".repeat(30_000);
+    const tabPath = `tab${String.fromCharCode(9)}name.ts`;
+    await runGit(["init", "--quiet"], root, controller.signal);
+    await writeFile(join(root, "large.ts"), `${"x".repeat(1_048_577)}\nprefix\n${unicode}\nexpected later 界\ntail`);
+    await writeFile(join(root, "empty.ts"), "");
+    await writeFile(join(root, "newline.ts"), "one\n\n");
+    await writeFile(join(root, "bom.ts"), `prefix\n${String.fromCodePoint(0xfeff)}expected code\n`);
+    await writeFile(join(root, tabPath), "expected tab path\n");
+    await writeFile(join(root, "budget.ts"), `${"x".repeat(1_048_576)}\ny`);
+    phase = "git-add";
+    await runGit(["add", "."], root, controller.signal);
+    phase = "git-commit";
+    await runGit(
+      ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--quiet", "-m", "evidence"],
+      root,
+      controller.signal,
+    );
+    phase = "git-revision";
+    const revision = await runGit(["rev-parse", "HEAD"], root, controller.signal);
+    // A dirty checkout must have no effect on the immutable evidence reader.
+    await writeFile(join(root, "large.ts"), "invented checkout content");
+    const read = async (args: readonly string[]) => {
+      phase = `range-${JSON.stringify(args.slice(1))}`;
+      const running = runner({
+        command: process.execPath,
+        args: [...BUN_UNTRUSTED_CWD_ARGS, helper, ...args],
+        cwd: root,
+        env: {
+          PATH: process.env.PATH,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_SYSTEM: "/dev/null",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_TERMINAL_PROMPT: "0",
+        },
+        maxStdoutBytes: 1_048_576,
+        maxStderrBytes: 8_192,
+        truncateOutput: false,
+        timeoutMs: 10_000,
+        signal: controller.signal,
+      });
+      active = running;
+      try {
+        return await running;
+      } catch (error) {
+        throw new Error(`Immutable range fixture failed at ${phase}`, { cause: error });
+      } finally {
+        active = undefined;
+      }
+    };
+    const readRange = async (sha: string, path: string, start: number, end: number) => {
+      const result = await read([sha, path, String(start), String(end)]);
+      if (result.exitCode !== 0 || result.stdoutBytes === undefined) throw new Error("Immutable range unavailable");
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdoutBytes);
+    };
+    const analysis = parseNativeReviewAnalysis(
+      analysisOutput({
+        headSha: revision,
+        baseSha: revision,
+        findings: [
+          {
+            severity: "P2",
+            title: "Citation",
+            explanation: "Immutable later line.",
+            action: "Inspect cited line.",
+            blocking: false,
+            axes: ["A1"],
+            evidence: { revision: "head", path: "large.ts", startLine: 4, endLine: 4, quote: "expected later 界" },
+          },
+        ],
+      }),
+      revision,
+      revision,
+    );
+    await validateNativeReviewEvidence(analysis, readRange);
+    await expect(
+      validateNativeReviewEvidence(
+        {
+          ...analysis,
+          findings: analysis.findings.map((finding) => ({
+            ...finding,
+            evidence: { ...finding.evidence, quote: "invented checkout content" },
+          })),
+        },
+        readRange,
+      ),
+    ).rejects.toThrow("immutable source");
+    expect(await readRange(revision, "large.ts", 3, 3)).toBe(unicode);
+    expect(await readRange(revision, "large.ts", 4, 5)).toBe("expected later 界\ntail");
+    expect(await readRange(revision, "large.ts", 5, 5)).toBe("tail");
+    expect(await readRange(revision, "newline.ts", 2, 2)).toBe("");
+    expect(await readRange(revision, "bom.ts", 2, 2)).toBe(`${String.fromCodePoint(0xfeff)}expected code`);
+    const tabAnalysis = parseNativeReviewAnalysis(
+      JSON.stringify({
+        ...analysis,
+        findings: analysis.findings.map((finding) => ({
+          ...finding,
+          evidence: { ...finding.evidence, path: tabPath, startLine: 1, endLine: 1, quote: "expected tab path" },
+        })),
+      }),
+      revision,
+      revision,
+    );
+    await validateNativeReviewEvidence(tabAnalysis, readRange);
+    expect(await readRange(revision, tabPath, 1, 1)).toBe("expected tab path");
+    expect((await readRange(revision, "budget.ts", 1, 1)).length).toBe(1_048_576);
+    for (const args of [
+      [revision, "large.ts", "1", "1"], // Selected line itself exceeds the budget.
+      [revision, "budget.ts", "1", "2"], // Newline and following line also count.
+      [revision, "large.ts", "6", "6"],
+      [revision, "large.ts", "5", "6"],
+      [revision, "empty.ts", "1", "1"],
+      [revision, "newline.ts", "3", "3"], // No phantom line after the terminal newline.
+      [revision, "missing.ts", "1", "1"],
+      ["HEAD", "large.ts", "1", "1"],
+      [revision, "../large.ts", "1", "1"],
+      [revision, "tab\nname.ts", "1", "1"],
+      [revision, "tab\rname.ts", "1", "1"],
+      [revision, "large.ts", "0", "1"],
+      [revision, "large.ts", "2", "1"],
+      [revision, "large.ts", "1", "102"],
+      [revision, "large.ts", "1", "9007199254740992"],
+    ]) {
+      const result = await read(args);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stdout).toBe("");
+    }
+  } finally {
+    clearTimeout(deadline);
+    controller.abort();
+    await active?.catch(() => undefined);
+    release();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+test("the host evidence reader never runs a checkout bunfig preload or loads its dotenv", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-evidence-untrusted-cwd-"));
+  try {
+    await runGit(["init", "--quiet"], root);
+    await writeFile(join(root, "source.ts"), "expected evidence\n");
+    // Files a pull request controls. This reader runs on the host, outside the
+    // review sandbox, with the reviewed checkout as its working directory.
+    await writeFile(join(root, "bunfig.toml"), 'preload = ["./pr-preload.ts"]\n');
+    await writeFile(
+      join(root, "pr-preload.ts"),
+      'import { writeFileSync } from "node:fs";\nwriteFileSync("./pr-preload-ran", "host");\n',
+    );
+    // A loaded dotenv would point the reader's own git child at another repository.
+    await writeFile(join(root, ".env"), "GIT_DIR=/nonexistent/pr-controlled\n");
+    // Other checkout files a runtime could consult from its working directory.
+    await mkdir(join(root, "node_modules", ".bin"), { recursive: true });
+    await writeFile(join(root, "node_modules", ".bin", "git"), "#!/bin/sh\necho shim > ./git-shim-ran\nexit 1\n", {
+      mode: 0o755,
+    });
+    await writeFile(join(root, "package.json"), '{"name":"pr","scripts":{"preinstall":"touch ./script-ran"}}\n');
+    await writeFile(join(root, "tsconfig.json"), '{"compilerOptions":{"baseUrl":".","paths":{"*":["./evil/*"]}}}\n');
+    await runGit(["add", "."], root);
+    await runGit(
+      ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--quiet", "-m", "evidence"],
+      root,
+    );
+    const revision = await runGit(["rev-parse", "HEAD"], root);
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        ...BUN_UNTRUSTED_CWD_ARGS,
+        fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url)),
+        revision,
+        "source.ts",
+        "1",
+        "1",
+      ],
+      {
+        cwd: root,
+        env: {
+          PATH: process.env.PATH,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_SYSTEM: "/dev/null",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_TERMINAL_PROMPT: "0",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: "expected evidence" });
+    for (const marker of ["pr-preload-ran", "git-shim-ran", "script-ran"])
+      expect(fs.existsSync(join(root, marker))).toBeFalse();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+for (const scenario of ["verified", "bom", "missing_bytes", "quote_mismatch", "read_failure", "overflow"] as const) {
+  test(`host immutable evidence validation: ${scenario}`, async () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
-      repositories.upsertRepository(repository);
-      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-      const published = {
-        ...submittedReview(91),
-        commitId: "f".repeat(40),
-        login: scenario === "wrong_login" ? "someone-else" : "reviewer",
-        state: scenario === "commented" ? "COMMENTED" : "APPROVED",
-        submittedAt: scenario === "old_submission" ? "2000-01-01T00:00:00.000Z" : new Date().toISOString(),
-      };
-      let launched = false;
-      let currentReads = 0;
-      const gateway = {
-        verifyUser: async () => ({ login: "reviewer" }),
-        getPullRequest: async () => {
-          if (!launched) return pullRequest;
-          currentReads += 1;
-          if (scenario === "current_lookup_failure") throw new Error("current PR unavailable");
-          return {
-            ...pullRequest,
-            state: scenario === "closed" ? "CLOSED" : "OPEN",
-            headRefOid: scenario === "noncurrent" ? "e".repeat(40) : published.commitId,
-          };
-        },
-        getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-        getPullRequestReviews: async () => {
-          if (scenario === "baseline_failure") throw new Error("baseline unavailable");
-          if (launched && scenario !== "old_submission") published.submittedAt = new Date().toISOString();
-          return launched || scenario === "prebaseline" ? [published] : [];
-        },
-      } as unknown as GhGateway;
+      const job = admitNativeJob(repositories);
+      let posts = 0;
+      let reads = 0;
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
-          PARANG_GJC_AGENT_DIR: "/gjc-agent",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+          PARANG_GJC_AGENT_DIR: "/agent",
+        },
+        runner: async (request) => {
+          reads += 1;
+          expect(request.command).toBe(process.execPath);
+          expect(request.args).toEqual([
+            ...BUN_UNTRUSTED_CWD_ARGS,
+            fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url)),
+            headSha,
+            "src/index.ts",
+            "1",
+            "1",
+          ]);
+          expect(request.maxStdoutBytes).toBe(1_048_576);
+          expect(request.timeoutMs).toBe(30_000);
+          expect(request.env).toMatchObject({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" });
+          expect(request.truncateOutput).toBeFalse();
+          expect(request.signal).toBeDefined();
+          if (scenario === "overflow") throw new Error("stdout_overflow");
+          return {
+            exitCode: scenario === "read_failure" ? 1 : 0,
+            stdout: scenario === "verified" || scenario === "bom" ? "expected code" : "different code",
+            ...(scenario === "missing_bytes"
+              ? {}
+              : {
+                  stdoutBytes: new TextEncoder().encode(
+                    scenario === "bom"
+                      ? `${String.fromCodePoint(0xfeff)}expected code`
+                      : scenario === "verified"
+                        ? "expected code"
+                        : "different code",
+                  ),
+                }),
+            stderr: "",
+          };
         },
         seams: {
-          gateway,
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => pullRequest,
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: [],
+              description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+            }),
+            run: async () => {
+              posts += 1;
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            },
+          } as unknown as GhGateway),
           createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
-          runReviewSession: async () => {
-            launched = true;
-            return { stdout: "", stderr: "" };
-          },
+          runReviewSession: async () => ({
+            stdout: analysisOutput({
+              findings: [
+                {
+                  severity: "P2",
+                  title: "Check",
+                  explanation: "Observed behavior.",
+                  action: "Consider correction.",
+                  blocking: false,
+                  axes: ["A1"],
+                  evidence: {
+                    revision: "head",
+                    path: "src/index.ts",
+                    startLine: 1,
+                    endLine: 1,
+                    quote: `${scenario === "bom" ? String.fromCodePoint(0xfeff) : ""}expected code`,
+                  },
+                },
+              ],
+            }),
+            stderr: "",
+          }),
         },
       });
-      if (scenario === "closed") {
-        expect(await runtime.executeReview(reviewJob(description))).toMatchObject({
-          completion: { kind: "stale_request", code: "review_request_removed", retry: "none" },
+      if (scenario === "verified" || scenario === "bom")
+        expect((await runtime.executeReview(job)).completion).toMatchObject({
+          kind: "completed_publication",
+          code: "publication_confirmed",
         });
-      } else {
-        await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
-          scenario === "baseline_failure"
-            ? "baseline unavailable"
-            : scenario === "current_lookup_failure"
-              ? "current PR unavailable"
-              : "before submitting a formal review",
-        );
-      }
-      expect(launched).toBe(scenario !== "baseline_failure");
-      expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
-      if (scenario === "baseline_failure") expect(currentReads).toBe(0);
+      else await expect(runtime.executeReview(job)).rejects.toThrow();
+      expect(reads).toBe(1);
+      expect(posts).toBe(scenario === "verified" || scenario === "bom" ? 1 : 0);
     } finally {
       database.close();
     }
   });
 }
+
+test("review worker rejects durable host drift before reading pull requests or creating source work", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, { ...repository, githubHost: "ghe.example" });
+    let pullRequestReads = 0;
+    let coherentReads = 0;
+    let worktrees = 0;
+    let launches = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => {
+        pullRequestReads += 1;
+        return pullRequest;
+      },
+      getCoherentPullRequestObservation: async () => {
+        coherentReads += 1;
+        return {
+          pullRequest,
+          checks: [],
+          description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+        };
+      },
+    } as unknown as GhGateway);
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => {
+          worktrees += 1;
+          return { path: "/reviews/pr7", cleanup: async () => {} };
+        },
+        runReviewSession: async () => {
+          launches += 1;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ kind: "stale_policy", code: "review_config_changed" });
+    expect(pullRequestReads).toBe(0);
+    expect(coherentReads).toBe(0);
+    expect(worktrees).toBe(0);
+    expect(launches).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("review worker rejects a reloaded provider-host change before GitHub reads", async () => {
+  const database = new ParangDatabase(":memory:");
+  const configPath = join(fixtureWorkspaceRoot, "host-drift.json");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, { ...repository, githubHost: "github.com" });
+    const configText = (apiUrl?: string) =>
+      JSON.stringify({
+        providers: { github: apiUrl === undefined ? {} : { apiUrl } },
+        gjc: { preset: "review-luna" },
+      });
+    await writeFile(configPath, configText());
+    let pullRequestReads = 0;
+    let coherentReads = 0;
+    let worktrees = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => {
+        pullRequestReads += 1;
+        return pullRequest;
+      },
+      getCoherentPullRequestObservation: async () => {
+        coherentReads += 1;
+        return {
+          pullRequest,
+          checks: [],
+          description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+        };
+      },
+    } as unknown as GhGateway);
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      configPath,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => {
+          worktrees += 1;
+          return { path: "/reviews/pr7", cleanup: async () => {} };
+        },
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+
+    await writeFile(configPath, configText("https://ghe.example"));
+    const execution = await runtime.executeReview(job);
+    expect(execution.completion).toMatchObject({ kind: "stale_policy", code: "review_config_changed" });
+    expect(pullRequestReads).toBe(0);
+    expect(coherentReads).toBe(0);
+    expect(worktrees).toBe(0);
+  } finally {
+    database.close();
+  }
+});
 
 test("production isolates a drifting PR from the remaining CI refresh batch", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const gateway = {
+    const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getCoherentPullRequestObservation: async (input: { number: number }) => {
         if (input.number === 7) throw new CoherentPullRequestObservationError("expected_head_mismatch");
         return { pullRequest: { ...pullRequest, number: 8 }, checks: [], description };
       },
-    } as unknown as GhGateway;
+    } as unknown as GhGateway);
     const runtime = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: { gateway },
@@ -1081,7 +5207,7 @@ for (const running of [false, true]) {
       try {
         const repositories = new Repositories(database);
         const configured = { ...repository, requirePassedCi: true };
-        repositories.upsertRepository(configured);
+        repositories.upsertRepository({ ...configured, githubHost: "github.com" });
         const requestedAt = new Date().toISOString();
         if (scenario !== "manual") {
           repositories.upsertReviewRequest({
@@ -1107,22 +5233,42 @@ for (const running of [false, true]) {
         let assigned = scenario !== "manual";
         let worktrees = 0;
         let launches = 0;
-        const gateway = {
+        let posts = 0;
+        const postEvents: string[] = [];
+        const livePullRequest = () => ({
+          ...pullRequest,
+          requestedReviewers: assigned ? ["reviewer"] : [],
+        });
+        const gateway = nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
-          getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
+          getPullRequest: async () => livePullRequest(),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest: livePullRequest(),
+            checks,
+            description,
+          }),
           listReviewRequestedPullRequests: async () =>
             assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
-          getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
-          getPullRequestReviews: async () =>
-            launches === 0 ? [] : [{ ...submittedReview(91), submittedAt: new Date().toISOString() }],
-        } as unknown as GhGateway;
+          getPullRequestReviewRequests: async () => (assigned ? [{ login: "reviewer", requestedAt }] : []),
+          getPullRequestReviews: async () => [],
+          run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+            if (args.includes("POST")) {
+              posts += 1;
+              postEvents.push((JSON.parse(String(stdin)) as { event: string }).event);
+            }
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ submitted_at: new Date().toISOString() }),
+              stderr: "",
+            };
+          },
+        } as unknown as GhGateway);
         const runtime = await createProductionReviewWorkerRuntime({
-          config: { providers: { github: {} }, repositories: [configured] },
+          config: { providers: { github: {} } },
           repositories,
           environment: {
             PARANG_GITHUB_USER_TOKEN: "github-token",
-            PARANG_WORKSPACE_ROOT: "/reviews",
+            PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
             PARANG_GJC_AGENT_DIR: "/gjc-agent",
           },
           seams: {
@@ -1133,12 +5279,12 @@ for (const running of [false, true]) {
             },
             runReviewSession: async () => {
               launches += 1;
-              return { stdout: "", stderr: "" };
+              return { stdout: analysisOutput(), stderr: "" };
             },
           },
         });
         const control = await createProductionControlRuntime({
-          config: { providers: { github: {} }, repositories: [configured] },
+          config: { providers: { github: {} } },
           repositories,
           environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
           seams: { gateway },
@@ -1146,46 +5292,56 @@ for (const running of [false, true]) {
         if (scenario !== "manual") {
           const admission = await control.refreshCi(configured, 7, headSha);
           expect(admission).toMatchObject({ status: "PASSED", running: false });
-          expect(processCiObservation(repositories, admission!)).toMatchObject({
+          expect(processCiObservation(repositories, admission!).job).toMatchObject({
             state: "QUEUED",
             requestAuthority: "assignment",
           });
         }
 
-        // Ordinary CI may regress after admission; execution must still recheck it.
+        // Ordinary CI may regress after admission. The claim, not the claimed
+        // analysis, is gated on it: once observed, the queued review is held.
         checks = [passed, adverse];
         const expectedCi = {
           status: ignored ? "PASSED" : running ? "PENDING" : "FAILED",
           running: !ignored && running,
         };
-        expect(await control.refreshCi(configured, 7, headSha)).toMatchObject(expectedCi);
+        const regressed = await control.refreshCi(configured, 7, headSha);
+        expect(regressed).toMatchObject(expectedCi);
+        if (scenario === "ordinary") expect(processCiObservation(repositories, regressed!).job).toBeNull();
         const batch = await control.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
         expect(batch.get(`7:${headSha}`)).toMatchObject(expectedCi);
         if (scenario === "removed_request") assigned = false;
 
         let execution: Awaited<ReturnType<typeof runtime.executeReview>> | undefined;
         if (scenario === "manual") {
-          execution = await runtime.executeReview(reviewJob(description));
+          execution = await runtime.executeReview(admitNativeJob(repositories, configured));
         } else {
           expect(
             await runOneReview(repositories, async (job) => {
               execution = await runtime.executeReview(job);
               return execution;
             }),
-          ).toBeTrue();
+          ).toBe(scenario !== "ordinary");
         }
-        const shouldLaunch = scenario !== "ordinary" && scenario !== "removed_request";
+        const shouldLaunch = scenario !== "ordinary";
         expect(worktrees).toBe(shouldLaunch ? 1 : 0);
         expect(launches).toBe(shouldLaunch ? 1 : 0);
-        expect(execution).toMatchObject({
-          completion: shouldLaunch
-            ? { kind: "review_submitted", code: "gjc_formal_review_submitted", retry: "none" }
-            : scenario === "removed_request"
-              ? { kind: "review_request_removed", code: "request_not_active", retry: "none" }
-              : running
-                ? { kind: "ci_running", code: "ci_running", retry: "defer" }
-                : { kind: "stale_request", code: "ci_not_authorized", retry: "none" },
-        });
+        if (shouldLaunch)
+          expect(execution).toMatchObject({
+            completion: { kind: "completed_publication", code: "publication_confirmed", retry: "none" },
+          });
+        else {
+          expect(execution).toBeUndefined();
+          expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
+            expect.objectContaining({ headSha, state: "QUEUED" }),
+          ]);
+        }
+        // A withdrawn same-head assignment still publishes the completed
+        // analysis as a comment; an ordinary CI failure never launches.
+        expect(posts).toBe(shouldLaunch ? 1 : 0);
+        expect(postEvents).toEqual(
+          shouldLaunch ? [scenario === "manual" || scenario === "removed_request" ? "COMMENT" : "APPROVE"] : [],
+        );
       } finally {
         database.close();
       }
@@ -1198,7 +5354,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
-      repositories.upsertRepository(repository);
+      repositories.upsertRepository({ ...repository, githubHost: "github.com" });
       const preset = "prxy-cdx-eco";
       const requestedAt = new Date().toISOString();
       repositories.upsertReviewRequest({
@@ -1211,7 +5367,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
       const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
       const checks = [{ name: "CI", state: bucket, bucket, link: null, running: false }];
       let launched = 0;
-      const gateway = {
+      const gateway = nativeGateway({
         verifyUser: async () => ({ login: "reviewer" }),
         getPullRequest: async () => pullRequest,
         getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
@@ -1219,25 +5375,14 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
           { number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] },
         ],
         getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
-        getPullRequestReviews: async () =>
-          launched === 0
-            ? []
-            : [
-                {
-                  id: 91,
-                  state: "APPROVED",
-                  commitId: headSha,
-                  login: "reviewer",
-                  submittedAt: new Date().toISOString(),
-                },
-              ],
-      } as unknown as GhGateway;
+        getPullRequestReviews: async () => [],
+      } as unknown as GhGateway);
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository], gjc: { preset } },
+        config: { providers: { github: {} }, gjc: { preset } },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "github-token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
           PARANG_GJC_AGENT_DIR: "/gjc-agent",
         },
         seams: {
@@ -1246,12 +5391,12 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
           runReviewSession: async (input) => {
             expect(input.preset).toBe(preset);
             launched += 1;
-            return { stdout: "", stderr: "" };
+            return { stdout: analysisOutput(), stderr: "" };
           },
         },
       });
       const control = await createProductionControlRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: { providers: { github: {} } },
         repositories,
         environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
         seams: { gateway },
@@ -1266,34 +5411,23 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         { pullRequestNumber: 7, policyDigest: observation.policyDigest },
       ]);
 
-      // Reproduce an already rejected job carrying the substituted repository
-      // hash, then recover it via the same fresh observation as the daemon.
+      // A substituted repository hash is rejected at admission, before any
+      // worker can claim it. Fresh current-policy evidence may then queue work.
       const poisoned = processCiObservation(repositories, { ...observation, policyDigest: reviewConfigId });
-      expect(poisoned?.state).toBe("QUEUED");
-      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
-      expect(
-        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(poisoned!.id),
-      ).toMatchObject({
-        state: "CANCELLED",
-        completion_code: "controller_policy_changed",
-      });
+      expect(poisoned).toEqual({ job: null });
+      expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
       expect(launched).toBe(0);
 
-      const recovered = processCiObservation(repositories, observation);
+      const recovered = processCiObservation(repositories, observation).job;
       expect(recovered).toMatchObject({
-        id: poisoned!.id,
         state: "QUEUED",
         policyDigest: gjcReviewPolicyDigest(),
       });
-      expect(recovered?.evidenceEpoch).not.toBe(poisoned?.evidenceEpoch);
       expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
       expect(
-        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(poisoned!.id),
-      ).toMatchObject({
-        state: "COMPLETED",
-        completion_code: "gjc_formal_review_submitted",
-      });
-      processCiObservation(repositories, observation);
+        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(recovered!.id),
+      ).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+      processCiObservation(repositories, observation).job;
       expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
       expect(launched).toBe(1);
       expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
@@ -1310,21 +5444,21 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         requestedAt,
       });
       for (const status of ["PENDING", "FAILED", "PASSED"] as const) {
-        processCiObservation(repositories, { ...observation, status, ciFingerprint: "f".repeat(64) });
+        processCiObservation(repositories, { ...observation, status, ciFingerprint: "f".repeat(64) }).job;
         expect(repositories.claimNextReviewJob()).toBeNull();
       }
       // Simulate the already-corrupted rows seen in production, including a
       // duplicate queued by an old daemon. Claim must never promote it.
-      database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(poisoned!.id);
+      database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(recovered!.id);
       expect(repositories.claimNextReviewJob()).toBeNull();
       database.sqlite
         .query("UPDATE review_jobs SET state = 'CANCELLED', completion_code = 'request_not_active' WHERE id = ?")
-        .run(poisoned!.id);
+        .run(recovered!.id);
       const completed = repositories.listOpenCompletedReviewSnapshots()[0]!;
       repositories.recordCompletedReviewSnapshot(completed);
       expect(
-        database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id = ?").get(poisoned!.id),
-      ).toEqual({ state: "COMPLETED", completion_code: "gjc_formal_review_submitted" });
+        database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id = ?").get(recovered!.id),
+      ).toEqual({ state: "COMPLETED", completion_code: "remote_review_verified" });
       expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
 
       const nextRequest = new Date(Date.parse(completed.submittedAt!) + 1_000).toISOString();
@@ -1335,7 +5469,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         source: "poll",
         requestedAt: nextRequest,
       });
-      expect(processCiObservation(repositories, { ...observation, reviewRequestAt: nextRequest })?.state).toBe(
+      expect(processCiObservation(repositories, { ...observation, reviewRequestAt: nextRequest }).job?.state).toBe(
         "QUEUED",
       );
       // Late discovery of the older review cannot consume a fresh request.
@@ -1347,3 +5481,1524 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
     }
   });
 }
+
+// Live assignment and head come from the PR read before the POST fence. It
+// must not fall back to the session gateway when the review is cancelled.
+test("an abort inside the final PR read terminates its supervised child and starts no follow-on read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-timeline-abort-"));
+  const release = await acquireNativeFileLock(join(root, "worker.lock"), 0);
+  const database = new ParangDatabase(":memory:");
+  const fixture = await heldReviewReadFixture(REVIEW_HELD_READ_MS);
+  const requestEpoch = "2026-09-03T00:00:00.000Z";
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, repository, requestEpoch, false);
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'assignment' WHERE id = ?").run(job.id);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).not.toBeNull();
+
+    let sessionStarted = false;
+    let abortedAt: number | undefined;
+    const reads: {
+      readonly args: string;
+      readonly at: number;
+      readonly bound: boolean;
+      readonly stalled: boolean;
+    }[] = [];
+    const prView = heldReviewPullRequestJson();
+    const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
+      if (request.command !== "gh") throw new Error(`unexpected command: ${request.command}`);
+      const isPrView = request.args[0] === "pr" && request.args[1] === "view";
+      const stalled =
+        isPrView &&
+        sessionStarted &&
+        database.sqlite.query("SELECT 1 FROM action_reservations WHERE state = 'RESERVED'").get() !== null;
+      reads.push({
+        args: request.args.join(" "),
+        at: Date.now(),
+        bound: request.signal !== undefined,
+        stalled,
+      });
+      if (stalled)
+        return {
+          ...request,
+          command: process.execPath,
+          args: [fixture.stallScript],
+          env: { ...request.env, PARANG_HELD_RECORD_DIR: fixture.root },
+        };
+      let response: string | undefined;
+      if (request.args[0] === "api" && request.args[1] === "user")
+        response = JSON.stringify({ login: "reviewer", id: 101 });
+      else if (isPrView) response = prView;
+      else if (request.args.some((arg) => arg.includes("/check-runs")))
+        response = JSON.stringify({ total_count: 0, check_runs: [] });
+      if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+      return {
+        ...request,
+        command: process.execPath,
+        args: [fixture.responderScript],
+        env: { ...request.env, PARANG_GH_STDOUT: response },
+      };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner: createSupervisedCommandRunner(release.fd, prepare),
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: root,
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        PATH: process.env.PATH,
+      },
+      seams: {
+        reviewSessionTimeoutMs: 60_000,
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => {
+          sessionStarted = true;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    const pending = runtime.executeReview(claimed!);
+    // The held PR read is the only read that writes a pid record, so its
+    // appearance proves the preflight decision is in flight on that read.
+    const childDeadline = Date.now() + 10_000;
+    while (fixture.children().length === 0 && Date.now() < childDeadline) await Bun.sleep(5);
+    expect(sessionStarted).toBeTrue();
+    expect(fixture.children().length).toBeGreaterThan(0);
+    abortedAt = Date.now();
+    runtime.abortReviewJob!(claimed!.claimToken!, "test abort");
+    const settled = await pending.then(
+      () => "resolved",
+      () => "rejected",
+    );
+    expect(settled).toBe("rejected");
+    const children = fixture.children();
+    // The held child stalls for REVIEW_HELD_READ_MS, so this budget only lets a
+    // cancelled child finish its termination grace; it cannot outlast the stall.
+    const terminated = children.length > 0 && (await heldReviewChildrenGone(children, 1_500));
+    // Let an orphan preflight that ignored the abort run to its natural exit so
+    // its reads are observed rather than hidden by the test ending.
+    await Bun.sleep(REVIEW_HELD_READ_MS);
+    const followOnReads = reads.filter((read) => abortedAt !== undefined && read.at >= abortedAt);
+    expect({
+      stalledReads: reads.filter((read) => read.stalled).length,
+      boundStalledReads: reads.filter((read) => read.stalled && read.bound).length,
+      terminated,
+      followOnReads: followOnReads.map((read) => read.args),
+    }).toEqual({
+      stalledReads: 1,
+      boundStalledReads: 1,
+      terminated: true,
+      followOnReads: [],
+    });
+  } finally {
+    for (const { pid, parent } of fixture.children()) {
+      for (const candidate of [pid, parent]) {
+        try {
+          if (fs.existsSync(`/proc/${candidate}`)) process.kill(candidate, "SIGKILL");
+        } catch {}
+      }
+    }
+    database.close();
+    release();
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+// One GitHub USER credential has one host-scoped quota. The review path builds
+// its own signal-bound gateway, so that gateway must share the session's gate:
+// otherwise a 403 observed while reviewing trips a private breaker, the worker
+// loop keeps claiming jobs, and every claim repeats the same rate-limited read.
+test("a 403 through the review-path gateway blocks the worker startup gate", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    const prView = JSON.stringify({
+      number: pullRequest.number,
+      author: { login: pullRequest.authorLogin },
+      reviewRequests: [{ __typename: "User", login: "reviewer" }],
+      headRefOid: pullRequest.headRefOid,
+      baseRefOid: pullRequest.baseRefOid,
+      baseRefName: pullRequest.baseRefName,
+      title: pullRequest.title,
+      body: pullRequest.body,
+      state: pullRequest.state,
+      isDraft: pullRequest.isDraft,
+      mergeable: pullRequest.mergeable,
+    });
+    const reviewPathReads: string[] = [];
+    const runner: CommandRunner = async (request) => {
+      if (request.args[0] === "api" && request.args[1] === "user")
+        return { exitCode: 0, stdout: JSON.stringify({ login: "reviewer", id: 101 }), stderr: "" };
+      if (request.args[0] === "pr" && request.args[1] === "view") {
+        if (request.signal !== undefined) {
+          reviewPathReads.push(request.args.join(" "));
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "gh: API rate limit exceeded for user ID 101 (Retry-After: 60)",
+          };
+        }
+        return { exitCode: 0, stdout: prView, stderr: "" };
+      }
+      if (request.args.some((arg) => arg.includes("/check-runs")))
+        return { exitCode: 0, stdout: JSON.stringify({ total_count: 0, check_runs: [] }), stderr: "" };
+      throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
+    // The review waits out the gate instead of failing.
+    expect((await runtime.executeReview(job)).completion).toMatchObject({
+      code: "github_rate_limited",
+      retry: "defer",
+    });
+    expect(reviewPathReads.length).toBeGreaterThan(0);
+    expect(reviewPathReads[0]).toContain("pr view");
+    expect(runtime.rateLimitGate?.isBlocked()).toBeTrue();
+  } finally {
+    database.close();
+  }
+}, 15_000);
+
+// #73 head-first: the admitted head is the content identity; live assignment
+// only decides whether that same analysis is published formally or commented.
+interface HeadFirstAuthority {
+  headSha: string;
+  /** Live reviewer assignment at the exact head. */
+  requested: boolean;
+  /** Newest live review-request event for the exact head. */
+  requestedAt: string;
+  /** Makes the authenticated live exact-head read fail closed during publication. */
+  failLiveAuthority?: boolean;
+  afterCoherentRead?: () => void;
+  /** Runs after each plain live PR read has been answered. */
+  afterPullRequestRead?: () => void;
+  /** Live PR description body; the fixture body when absent. */
+  body?: string;
+  /** Reviews GitHub lists for the PR; none when absent. */
+  reviews?: PullRequestReview[];
+  /** Runs when GitHub accepts a review POST, e.g. to consume the review request. */
+  onPost?: (post: HeadFirstPost) => void;
+  /** Live pull request state; open unless a test closes it. */
+  state?: "OPEN" | "CLOSED";
+  /** Exact-head checks GitHub reports; none leaves CI unproven (PENDING). */
+  checks?: readonly { name: string; state: string; bucket: string; link: null; running: boolean }[];
+}
+
+interface HeadFirstPost {
+  readonly event: string;
+  readonly commit_id: string;
+  readonly body: string;
+}
+
+async function headFirstReviewHarness(
+  repositories: Repositories,
+  authority: HeadFirstAuthority,
+  onSession: (session: {
+    readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
+  }) => void | Promise<void> = () => {},
+): Promise<{
+  readonly runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
+  readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
+  readonly posts: readonly HeadFirstPost[];
+  readonly launches: () => number;
+}> {
+  const posts: HeadFirstPost[] = [];
+  let launches = 0;
+  let publicationPreflight = false;
+  const livePullRequest = () => ({
+    ...pullRequest,
+    body: authority.body ?? pullRequest.body,
+    headRefOid: authority.headSha,
+    requestedReviewers: authority.requested ? ["reviewer"] : [],
+    state: authority.state ?? pullRequest.state,
+  });
+  const gateway = nativeGateway({
+    verifyUser: async () => {
+      if (authority.failLiveAuthority === true) publicationPreflight = true;
+      return { login: "reviewer" };
+    },
+    getPullRequest: async () => {
+      // The final publication preflight is bound to the live exact-head read,
+      // not to the admission-time snapshot or the historical request timeline.
+      if (authority.failLiveAuthority === true && publicationPreflight)
+        throw new Error("live pull request authority is unavailable");
+      const live = livePullRequest();
+      authority.afterPullRequestRead?.();
+      return live;
+    },
+    getCoherentPullRequestObservation: async () => {
+      const live = livePullRequest();
+      const description = createDescriptionObservationV1({ title: live.title, body: live.body });
+      const observation = { pullRequest: live, checks: [...(authority.checks ?? [])], description };
+      authority.afterCoherentRead?.();
+      return observation;
+    },
+    listReviewRequestedPullRequests: async () =>
+      authority.requested
+        ? [
+            {
+              number: pullRequest.number,
+              headSha: authority.headSha,
+              baseSha,
+              requestedReviewers: ["reviewer"],
+            },
+          ]
+        : [],
+    getPullRequestReviewRequests: async () =>
+      authority.requested ? [{ login: "reviewer", requestedAt: authority.requestedAt }] : [],
+    getPullRequestReviews: async () => authority.reviews ?? [],
+    run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+      if (!args.includes("POST")) throw new Error(`unexpected gateway invocation: ${args.join(" ")}`);
+      const post = JSON.parse(String(stdin)) as HeadFirstPost;
+      posts.push(post);
+      authority.onPost?.(post);
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ submitted_at: "2026-09-03T00:30:00.000Z" }),
+        stderr: "",
+      };
+    },
+  } as unknown as GhGateway);
+  const control = await createProductionControlRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+    seams: { gateway },
+  });
+  const runtime = await createProductionReviewWorkerRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "github-token",
+      PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+      PARANG_GJC_AGENT_DIR: "/gjc-agent",
+    },
+    seams: {
+      gateway,
+      createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-head-first", cleanup: async () => {} }),
+      runReviewSession: async () => {
+        launches += 1;
+        await onSession({ control });
+        return { stdout: analysisOutput(), stderr: "" };
+      },
+    },
+  });
+  return { runtime, control, posts, launches: () => launches };
+}
+
+async function admitHeadFirstAssignedJob(
+  repositories: Repositories,
+  control: Awaited<ReturnType<typeof createProductionControlRuntime>>,
+  sealedEpoch: string,
+  configured: typeof repository = repository,
+): Promise<ReviewJob> {
+  repositories.upsertRepository({ ...configured, githubHost: "github.com" });
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestedAt: sealedEpoch,
+  });
+  const observation = await control.refreshCi(configured, 7, headSha);
+  expect(observation).toMatchObject({ headSha });
+  const admitted = processCiObservation(repositories, observation!);
+  if (admitted.job === null) throw new Error("assigned exact head did not admit");
+  expect(admitted.job).toMatchObject({
+    headSha,
+    state: "QUEUED",
+    requestAuthority: "assignment",
+    requestEpoch: sealedEpoch,
+  });
+  return admitted.job;
+}
+
+test("#73 head-first: a manual attempt admitted without a request publishes the same analysis formally once the reviewer is assigned", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const assignedEpoch = "2026-09-03T00:05:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: false, requestedAt: sealedEpoch };
+    const job = admitNativeJob(repositories, repository, sealedEpoch, false);
+    const harness = await headFirstReviewHarness(repositories, authority, () => {
+      // The reviewer request appears while the analysis is still running.
+      authority.requested = true;
+      authority.requestedAt = assignedEpoch;
+    });
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    expect(harness.posts[0]!.body).toContain(headSha);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+      { publication_target: "formal_review" },
+    ]);
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: a newer same-head re-request retains the admitted attempt and publishes one formal review", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = "2026-09-03T00:05:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority, async ({ control }) => {
+      // A `/re-review` re-adds the request at the identical head mid-run, and
+      // the control loop repeatedly observes the same eligible head.
+      authority.requestedAt = liveEpoch;
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: liveEpoch,
+      });
+      const observation = await control.refreshCi(repository, 7, headSha);
+      expect(observation).toMatchObject({ headSha });
+      processCiObservation(repositories, observation!);
+      processCiObservation(repositories, observation!);
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    // The original running attempt keeps its admitted epoch; the newer durable
+    // and live request epoch authorizes publication but cannot replace the work.
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ request_epoch: liveEpoch });
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?")
+        .get(headSha),
+    ).toEqual({ count: 1 });
+  } finally {
+    database.close();
+  }
+});
+
+// With required CI the exact head is normally observed before its checks
+// finish. Admission binds the passed fingerprint to that earlier revocation
+// while the claim seals the raw one; the attempt must still publish.
+test.each([
+  "the admitted request",
+  "a newer same-head request",
+] as const)("#73 head-first: required CI that was pending before it passed still publishes one formal review when CI is rediscovered for %s during the run", async (rediscovered) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true };
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = rediscovered === "the admitted request" ? sealedEpoch : "2026-09-03T00:05:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch, checks: [] };
+    const harness = await headFirstReviewHarness(repositories, authority, async ({ control }) => {
+      // The control loop observes the same passed head again mid-run, with
+      // or without a `/re-review` having re-added the request meanwhile.
+      if (liveEpoch !== sealedEpoch) {
+        authority.requestedAt = liveEpoch;
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestedAt: liveEpoch,
+        });
+      }
+      const observation = await control.refreshCi(configured, 7, headSha);
+      expect(observation).toMatchObject({ headSha, status: "PASSED" });
+      processCiObservation(repositories, observation!);
+      processCiObservation(repositories, observation!);
+    });
+    repositories.upsertRepository({ ...configured, githubHost: "github.com" });
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: sealedEpoch,
+    });
+    const unproven = await harness.control.refreshCi(configured, 7, headSha);
+    expect(unproven).toMatchObject({ headSha, status: "PENDING" });
+    expect(processCiObservation(repositories, unproven!).job).toBeNull();
+    authority.checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch, configured);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts.map((post) => ({ event: post.event, commit_id: post.commit_id }))).toEqual([
+      { event: "APPROVE", commit_id: headSha },
+    ]);
+    expect(
+      database.sqlite
+        .query("SELECT id, state, completion_code, request_epoch FROM review_jobs WHERE head_sha = ?")
+        .all(headSha),
+    ).toEqual([
+      { id: job.id, state: "COMPLETED", completion_code: "completed_publication", request_epoch: sealedEpoch },
+    ]);
+    expect(database.sqlite.query("SELECT state, publication_target FROM action_reservations").all()).toEqual([
+      { state: "CONFIRMED", publication_target: "formal_review" },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+/**
+ * One turn of the daemon CI poller for every pollable exact head, mirroring
+ * `refreshPendingCi` -> `applyCiObservation` in src/cli/daemon/lifecycle.ts with
+ * the production passed-review dispatcher.
+ */
+async function pollPendingCiOnce(
+  repositories: Repositories,
+  control: Awaited<ReturnType<typeof createProductionControlRuntime>>,
+  configured: typeof repository = repository,
+): Promise<readonly CiObservation[]> {
+  const dispatchPassedReview = createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest());
+  const applied: CiObservation[] = [];
+  for (const pending of repositories.listPendingCiObservations(4, true)) {
+    const observation = await control.refreshCi(
+      configured,
+      pending.pullRequestNumber,
+      pending.headSha,
+      pending.requestAuthority === "manual",
+    );
+    if (!observation) continue;
+    const projected = repositories
+      .listOpenReviewRequests(pending.repositoryId)
+      .find(
+        (request) =>
+          request.pullRequestNumber === pending.pullRequestNumber &&
+          request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
+      );
+    const admissionEpoch = pending.reviewRequestAt ?? projected?.requestEpoch ?? projected?.requestedAt;
+    const effective: CiObservation =
+      observation.reviewRequestAt !== undefined || admissionEpoch === undefined
+        ? observation
+        : { ...observation, reviewRequestAt: admissionEpoch };
+    if (effective.status === "PASSED" && !effective.running) await dispatchPassedReview(effective);
+    else processCiObservation(repositories, effective);
+    applied.push(effective);
+  }
+  return applied;
+}
+
+test("#73 head-first: a review published under a superseded same-head request epoch is not repeated after a description edit", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = "2026-09-03T00:05:00.000Z";
+    const submittedAt = "2026-09-03T00:30:00.000Z";
+    const laterEpoch = "2026-09-03T00:45:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch, reviews: [] };
+    // GitHub consumes the reviewer's request when the review is submitted and
+    // lists the submitted review from then on.
+    authority.onPost = (post) => {
+      authority.requested = false;
+      authority.reviews!.push({
+        id: 123 + authority.reviews!.length,
+        state: post.event === "COMMENT" ? "COMMENTED" : "APPROVED",
+        commitId: post.commit_id,
+        login: "reviewer",
+        submittedAt,
+        body: post.body,
+      });
+    };
+    const observeRequest = (requestedAt: string): void =>
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt,
+      });
+    const requestRow = () =>
+      database.sqlite
+        .query<{ request_epoch: string; cleared_reason: string | null }, [string]>(
+          "SELECT request_epoch, cleared_reason FROM review_requests WHERE repository_id = ? AND pull_request_number = 7",
+        )
+        .get(repository.id);
+    let sessions = 0;
+    const harness = await headFirstReviewHarness(repositories, authority, async ({ control }) => {
+      if (++sessions !== 1) return;
+      // The reviewer is removed and re-added at the identical head mid-run,
+      // and the control loop projects the newer request before the POST.
+      authority.requestedAt = liveEpoch;
+      observeRequest(liveEpoch);
+      expect(await pollPendingCiOnce(repositories, control)).toHaveLength(1);
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    // The admitted attempt kept its epoch while the projection moved on.
+    expect(database.sqlite.query("SELECT state, request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      request_epoch: sealedEpoch,
+    });
+
+    // The author edits the PR description before open-PR discovery runs
+    // again; the CI poller and the worker each get another turn.
+    authority.body = `${pullRequest.body}\n\nEdited after the review was published.`;
+    const repolled = await pollPendingCiOnce(repositories, harness.control);
+    await runOneReview(repositories, harness.runtime.executeReview);
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.launches()).toBe(1);
+    // The published review answered the request its POST fence observed, so
+    // the edited head was neither polled nor admitted again.
+    expect(repolled).toEqual([]);
+    expect(requestRow()).toEqual({ request_epoch: liveEpoch, cleared_reason: "review_submitted" });
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([]);
+
+    // A genuinely new request on the same head still earns one new review.
+    authority.requested = true;
+    authority.requestedAt = laterEpoch;
+    observeRequest(laterEpoch);
+    expect(await pollPendingCiOnce(repositories, harness.control)).toHaveLength(1);
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
+      expect.objectContaining({ id: job.id, headSha, state: "QUEUED", requestEpoch: laterEpoch }),
+    ]);
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(2);
+    expect(harness.posts).toHaveLength(2);
+    expect(harness.posts[1]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    expect(requestRow()).toEqual({ request_epoch: laterEpoch, cleared_reason: "review_submitted" });
+    expect(await pollPendingCiOnce(repositories, harness.control)).toEqual([]);
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: an unassigned manual head publishes exactly one COMMENT with the same analysis", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: false, requestedAt: sealedEpoch };
+    const job = admitNativeJob(repositories, repository, sealedEpoch, false);
+    const harness = await headFirstReviewHarness(repositories, authority);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "COMMENT", commit_id: headSha });
+    expect(harness.posts[0]!.body).toContain("No blocking findings.");
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+      { publication_target: "pr_comment" },
+    ]);
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: an unchanged assigned head stays formal without replacing the admitted attempt", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "APPROVE", commit_id: headSha });
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ request_epoch: sealedEpoch });
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?")
+        .get(headSha),
+    ).toEqual({ count: 1 });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "eligible",
+  "unassigned",
+] as const)("#73 head-first: a head that changes at the final PR read sends no old POST (%s replacement)", async (replacement) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const advancedEpoch = "2026-09-03T00:05:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority, () => {
+      let reads = 0;
+      authority.afterPullRequestRead = () => {
+        if (++reads !== 2) return;
+        // The reserve preflight and the first read of the final preflight both
+        // saw the old head. Only the last PR read before fencing can detect this.
+        delete authority.afterPullRequestRead;
+        authority.headSha = advancedHead;
+        authority.requested = replacement === "eligible";
+        authority.requestedAt = advancedEpoch;
+      };
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+
+    // The completed analysis belongs to the old head and must not be posted there.
+    expect(harness.posts).toHaveLength(0);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "CANCELLED",
+      completion_code: "head_changed",
+    });
+
+    const first = activeReviewJobs(database, repositories, repository.id);
+    if (replacement === "unassigned") {
+      expect(first).toEqual([]);
+      expect(await harness.control.discoverOpenPullRequests!(repository)).toEqual([]);
+      return;
+    }
+    expect(first).toEqual([expect.objectContaining({ headSha: advancedHead, state: "QUEUED" })]);
+    // The control loop sees the same advanced head and assignment again.
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: advancedHead,
+      source: "poll",
+      requestedAt: advancedEpoch,
+    });
+    const observation = await harness.control.refreshCi(repository, 7, advancedHead);
+    expect(observation).toMatchObject({ headSha: advancedHead });
+    const repeated = processCiObservation(repositories, observation!);
+    expect(repeated.job?.id).toBe(first[0]!.id);
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?")
+        .get(advancedHead),
+    ).toEqual({ count: 1 });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: first[0]!.id,
+      headSha: advancedHead,
+      state: "RUNNING",
+      requestAuthority: "assignment",
+      requestEpoch: advancedEpoch,
+    });
+    expect(harness.posts).toHaveLength(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: typed coherent admission drift queues the latest head without analyzing the stale one", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advancedHead;
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(harness.launches()).toBe(0);
+    expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
+      expect.objectContaining({ headSha: advancedHead, state: "QUEUED" }),
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: a failed live exact-head lookup keeps publication closed with no POST or intent", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority, () => {
+      authority.failLiveAuthority = true;
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+
+    expect(harness.posts).toHaveLength(0);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 0,
+    });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "QUEUED",
+      completion_code: "publication_prepost_transient",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#73 head-first: a cleared same-head assignment publishes exactly one COMMENT with the same analysis", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority, () => {
+      authority.requested = false;
+      repositories.clearReviewRequest(repository.id, 7, "reviewer removed", headSha);
+    });
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.launches()).toBe(1);
+
+    // The analysis is unchanged, but live authority is no longer formal.
+    expect(harness.posts).toHaveLength(1);
+    expect(harness.posts[0]).toMatchObject({ event: "COMMENT", commit_id: headSha });
+    expect(harness.posts[0]!.body).toContain("No blocking findings.");
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "completed_publication",
+    });
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual([
+      { publication_target: "pr_comment" },
+    ]);
+    expect(database.sqlite.query("SELECT request_epoch FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      request_epoch: sealedEpoch,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+// #73 head-first: "no new review triggers". A completed check is CI evidence
+// for a head the daemon already tracks; it is never by itself a reason to
+// review a pull request nobody asked the bot to review.
+test.each([
+  { prior: "an orphaned CI snapshot", posts: [] },
+  { prior: "a failed manual attempt", posts: [] },
+  { prior: "a queued manual attempt", posts: ["COMMENT"] },
+] as const)("#73 head-first: a completed check after $prior publishes $posts.length review(s) on an unrequested head", async ({
+  prior,
+  posts,
+}) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, githubHost: "github.com", useWebhook: true };
+    repositories.upsertRepository(configured);
+    const manualEpoch = "2026-09-03T00:00:00.000Z";
+    // Nobody is assigned on GitHub and no request projection was ever recorded.
+    // Its one check has completed successfully: the exact head is PASSED.
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: false,
+      requestedAt: manualEpoch,
+      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+    };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    let manual: ReviewJob | undefined;
+    if (prior === "an orphaned CI snapshot") {
+      const seen = await harness.control.refreshCi(configured, 7, headSha);
+      if (seen === undefined) throw new Error("expected a live CI observation");
+      repositories.recordCiSnapshot(
+        seen.repositoryId,
+        seen.pullRequestNumber,
+        seen.headSha,
+        seen.status,
+        seen.sourceUrl,
+        seen.running,
+        seen.ciFingerprint,
+        seen,
+      );
+    } else {
+      manual = admitNativeJob(repositories, configured, manualEpoch, false);
+      if (prior === "a failed manual attempt") {
+        // The scheduler's own runtime-failure path terminates the manual attempt.
+        await expect(
+          runOneReview(repositories, async () => {
+            throw new Error("controller crashed");
+          }),
+        ).rejects.toThrow("controller crashed");
+        expect(
+          database.sqlite.query("SELECT state, request_authority FROM review_jobs WHERE id = ?").get(manual.id),
+        ).toEqual({ state: "FAILED", request_authority: "manual" });
+      }
+    }
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_requests").get()).toEqual({ count: 0 });
+    const snapshotsBefore = database.sqlite
+      .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM ci_snapshots")
+      .get()!.count;
+
+    const dispatched = Promise.withResolvers<CiObservation>();
+    const production = createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest());
+    await dispatchDaemonWebhook(
+      repositories,
+      { ...harness.control, webhookDebounceMs: 1, diagnose: ({ error }) => dispatched.reject(error) },
+      {
+        deliveryId: "check-suite-completed",
+        event: "check_suite",
+        payload: {
+          action: "completed",
+          repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
+          check_suite: { head_sha: headSha },
+        },
+      },
+      async (observation) => {
+        try {
+          await production(observation);
+          dispatched.resolve(observation);
+        } catch (error) {
+          dispatched.reject(error);
+        }
+      },
+    );
+    // The debounced refresh reads the real control runtime and hands the
+    // settled PASSED observation to the production dispatcher.
+    const observation = await Promise.race([
+      dispatched.promise,
+      Bun.sleep(5_000).then(() => {
+        throw new Error("the check webhook never reached the passed-review dispatcher");
+      }),
+    ]);
+    expect(observation).toMatchObject({ headSha, status: "PASSED", running: false });
+    expect(observation.reviewRequestAt).toBe(prior === "a queued manual attempt" ? manualEpoch : undefined);
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM ci_snapshots").get()!.count,
+    ).toBe(snapshotsBefore + 1);
+
+    const live = database.sqlite
+      .query("SELECT request_authority, request_epoch FROM review_jobs WHERE state IN ('QUEUED','RUNNING')")
+      .all();
+    const ran = await runOneReview(repositories, harness.runtime.executeReview);
+
+    expect({ live, ran, launches: harness.launches(), posts: harness.posts.map((post) => post.event) }).toEqual({
+      live: posts.length === 0 ? [] : [{ request_authority: "manual", request_epoch: manualEpoch }],
+      ran: posts.length > 0,
+      launches: posts.length,
+      posts: [...posts],
+    });
+    if (prior === "a failed manual attempt")
+      expect(
+        database.sqlite
+          .query("SELECT state, request_authority, request_epoch FROM review_jobs WHERE id = ?")
+          .get(manual!.id),
+      ).toEqual({ state: "FAILED", request_authority: "manual", request_epoch: manualEpoch });
+  } finally {
+    database.close();
+  }
+});
+
+// #73 head-first, acceptance criterion 3: an admitted exact-head attempt is
+// not discarded because its request changed during the run. A worker shutdown
+// in that window puts the attempt back in the queue; the next run still fails
+// closed when the pull request itself is gone.
+test.each([
+  { change: "withdrawn during the run", posts: ["COMMENT"], target: "pr_comment" },
+  { change: "re-added at a newer epoch during the run", posts: ["APPROVE"], target: "formal_review" },
+  { change: "cleared by the pull request closing", posts: [], target: undefined },
+] as const)("#73 head-first: a worker restart after the request was $change publishes $posts.length review(s)", async ({
+  change,
+  posts,
+  target,
+}) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const liveEpoch = "2026-09-03T00:05:00.000Z";
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: sealedEpoch,
+      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+    };
+    let stopWorker: (() => Promise<void>) | undefined;
+    const harness = await headFirstReviewHarness(repositories, authority, async () => {
+      if (stopWorker === undefined) return;
+      const stop = stopWorker;
+      stopWorker = undefined;
+      if (change === "withdrawn during the run") {
+        authority.requested = false;
+        repositories.clearReviewRequest(repository.id, 7, "Review request is no longer active", headSha);
+      } else if (change === "re-added at a newer epoch during the run") {
+        authority.requestedAt = liveEpoch;
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestedAt: liveEpoch,
+        });
+      }
+      // A worker deploy lands while the analysis is still running.
+      await stop();
+    });
+    stopWorker = harness.runtime.stopReviewRuntime;
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    const interrupted = database.sqlite
+      .query<{ state: string; completion_code: string | null }, [string]>(
+        "SELECT state, completion_code FROM review_jobs WHERE id = ?",
+      )
+      .get(job.id)!;
+    const run = database.sqlite
+      .query<{ outcome_code: string | null; detail_json: string }, [string]>(
+        "SELECT outcome_code, detail_json FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
+      )
+      .get(job.id)!;
+    expect({
+      state: interrupted.state,
+      completionCode: interrupted.completion_code,
+      outcomeCode: run.outcome_code,
+      reason: (JSON.parse(run.detail_json) as { reason?: string }).reason,
+      posts: harness.posts.length,
+    }).toEqual({
+      state: "QUEUED",
+      completionCode: null,
+      outcomeCode: "claim_cancelled",
+      reason: "review worker shutdown",
+      posts: 0,
+    });
+
+    if (change === "cleared by the pull request closing") {
+      authority.state = "CLOSED";
+      authority.requested = false;
+      repositories.clearReviewRequest(repository.id, 7, "Pull request is closed");
+    }
+
+    // The restarted worker runs the requeued attempt; a closed pull request never publishes.
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+
+    expect(harness.launches()).toBe(posts.length === 0 ? 1 : 2);
+    expect(harness.posts.map((post) => ({ event: post.event, commit_id: post.commit_id }))).toEqual(
+      posts.map((event) => ({ event, commit_id: headSha })),
+    );
+    expect(
+      database.sqlite
+        .query("SELECT state, completion_code, request_epoch FROM review_jobs WHERE head_sha = ?")
+        .all(headSha),
+    ).toMatchObject([
+      posts.length === 0
+        ? { state: "CANCELLED", completion_code: "pull_request_closed", request_epoch: sealedEpoch }
+        : { state: "COMPLETED", completion_code: "completed_publication", request_epoch: sealedEpoch },
+    ]);
+    expect(database.sqlite.query("SELECT publication_target FROM action_reservations").all()).toEqual(
+      target === undefined ? [] : [{ publication_target: target }],
+    );
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+// A worker shutdown puts the interrupted attempt back in the queue at once, in
+// every required-CI history: the next worker run publishes it, with no
+// completed-review discovery or CI poll in between, and later polls of the
+// unchanged passed head run nothing more.
+test.each([
+  { history: "pending then passed" },
+  { history: "passed only" },
+] as const)("a worker shutdown requeues the interrupted review of required CI that was $history; the next run publishes it once", async ({
+  history,
+}) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true };
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const passed = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: sealedEpoch,
+      checks: history === "passed only" ? passed : [],
+    };
+    let stopWorker: (() => Promise<void>) | undefined;
+    const harness = await headFirstReviewHarness(repositories, authority, async () => {
+      if (stopWorker === undefined) return;
+      const stop = stopWorker;
+      stopWorker = undefined;
+      // A worker deploy lands while the analysis is still running.
+      await stop();
+    });
+    stopWorker = harness.runtime.stopReviewRuntime;
+    repositories.upsertRepository({ ...configured, githubHost: "github.com" });
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: sealedEpoch,
+    });
+    if (history === "pending then passed") {
+      const unproven = await harness.control.refreshCi(configured, 7, headSha);
+      expect(unproven).toMatchObject({ headSha, status: "PENDING" });
+      expect(processCiObservation(repositories, unproven!).job).toBeNull();
+      authority.checks = passed;
+    }
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch, configured);
+    const outcome = () => ({
+      ...database.sqlite
+        .query<{ state: string; completion_code: string | null }, [string]>(
+          "SELECT state, completion_code FROM review_jobs WHERE id = ?",
+        )
+        .get(job.id)!,
+      launches: harness.launches(),
+      posts: harness.posts.map((post) => post.event),
+    });
+
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(outcome()).toEqual({ state: "QUEUED", completion_code: null, launches: 1, posts: [] });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT state, outcome_code, json_extract(detail_json, '$.reason') AS reason FROM review_runs WHERE job_id = ?",
+        )
+        .all(job.id),
+    ).toEqual([{ state: "CANCELLED", outcome_code: "claim_cancelled", reason: "review worker shutdown" }]);
+
+    const published = { state: "COMPLETED", completion_code: "completed_publication", launches: 2, posts: ["APPROVE"] };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(outcome()).toEqual(published);
+    for (let poll = 0; poll < 2; poll += 1) {
+      await pollPendingCiOnce(repositories, harness.control, configured);
+      expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeFalse();
+      expect(outcome()).toEqual(published);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+interface UnresolvedPostLive {
+  checks: { name: string; state: string; bucket: string; link: null; running: boolean }[];
+  title: string;
+  failPost: boolean;
+  remoteReviews: unknown[];
+}
+
+/** Real control and worker runtimes over one gateway whose review POST outcome can be lost. */
+async function unresolvedPostHarness(repositories: Repositories, requestedAt: string) {
+  const live: UnresolvedPostLive = { checks: [], title: pullRequest.title, failPost: true, remoteReviews: [] };
+  const counts = { launches: 0, posts: 0, workerReads: 0, reconciliationReads: 0 };
+  const postedBodies: string[] = [];
+  let workerActive = false;
+  const livePullRequest = () => ({ ...pullRequest, title: live.title });
+  const read = <T>(value: T): T => {
+    if (workerActive) counts.workerReads += 1;
+    return value;
+  };
+  const gateway = nativeGateway({
+    verifyUser: async () => read({ login: "reviewer" }),
+    getPullRequest: async () => read(livePullRequest()),
+    getCoherentPullRequestObservation: async () =>
+      read({
+        pullRequest: livePullRequest(),
+        checks: live.checks,
+        description: createDescriptionObservationV1({ title: live.title, body: pullRequest.body }),
+      }),
+    listReviewRequestedPullRequests: async () => [
+      { number: pullRequest.number, headSha, baseSha, requestedReviewers: ["reviewer"] },
+    ],
+    getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+    getPullRequestReviews: async () => [],
+    run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+      if (args.includes("POST")) {
+        counts.posts += 1;
+        postedBodies.push(JSON.parse(String(stdin)).body);
+        if (live.failPost) throw new Error("connection lost after POST");
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: "2026-09-03T00:30:00.000Z" }), stderr: "" };
+      }
+      counts.reconciliationReads += 1;
+      return { exitCode: 0, stdout: JSON.stringify([live.remoteReviews]), stderr: "" };
+    },
+  } as unknown as GhGateway);
+  const options = {
+    config: { providers: { github: {} } },
+    repositories,
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "github-token",
+      PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+      PARANG_GJC_AGENT_DIR: "/gjc-agent",
+    },
+    seams: {
+      gateway,
+      createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-unresolved", cleanup: async () => {} }),
+      runReviewSession: async () => {
+        counts.launches += 1;
+        return { stdout: analysisOutput({ summary: `Analysis ${counts.launches}.` }), stderr: "" };
+      },
+    },
+  };
+  const control = await createProductionControlRuntime(options);
+  const worker = await createProductionReviewWorkerRuntime(options);
+  return {
+    control,
+    live,
+    counts,
+    postedBodies,
+    /** One worker poll: claims and executes at most one review. */
+    workerPass: async (): Promise<boolean> => {
+      workerActive = true;
+      try {
+        return await runOneReview(repositories, worker.executeReview);
+      } finally {
+        workerActive = false;
+      }
+    },
+    /** One full control-plane pass: reconciliation, request discovery, then the pending CI refresh. */
+    controlPass: async (): Promise<void> => {
+      const stop = startDaemonLifecycle(
+        repositories,
+        { ...control, diagnose: () => {}, reconciliationIntervalMs: 600_000 },
+        createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
+      );
+      await stop.startupReady;
+      await stop();
+    },
+  };
+}
+
+const unresolvedPostState = (database: ParangDatabase) => ({
+  jobs: database.sqlite
+    .query<{ state: string; completion_code: string | null; evidence_epoch: string | null }, []>(
+      "SELECT state, completion_code, evidence_epoch FROM review_jobs ORDER BY rowid",
+    )
+    .all(),
+  actions: database.sqlite
+    .query<{ state: string }, []>("SELECT state FROM action_reservations ORDER BY rowid")
+    .all()
+    .map((action) => action.state),
+});
+
+/** Makes the unresolved action claimable for its next reconciliation read. */
+const elapseReconciliationQuiescence = (database: ParangDatabase): void => {
+  database.sqlite.exec(
+    "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
+  );
+};
+
+test.each([
+  "MATCH",
+  "ABSENT",
+] as const)("#73: a changed-CI successor waits for an unresolved prior POST and resumes after %s", async (settlement) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const harness = await unresolvedPostHarness(repositories, requestedAt);
+    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt);
+
+    // The POST outcome is lost: the action is ambiguous and reconciliation owns it.
+    expect(await harness.workerPass()).toBeTrue();
+    const ambiguous = unresolvedPostState(database);
+    expect(ambiguous).toEqual({
+      jobs: [{ state: "CANCELLED", completion_code: "publication_ambiguous", evidence_epoch: expect.any(String) }],
+      actions: ["AMBIGUOUS"],
+    });
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1 });
+    const readsAfterFirstRun = harness.counts.workerReads;
+
+    // A check changes state, so the CI authorization fingerprint changes while
+    // the prior POST is still unresolved. Repeated control passes observe it.
+    harness.live.checks = [{ name: "lint", state: "SUCCESS", bucket: "pass", link: null, running: false }];
+    await harness.controlPass();
+    await harness.controlPass();
+    expect(harness.counts.reconciliationReads).toBe(1);
+
+    // No successor is admitted or run: no second analysis, no second
+    // reservation, and no worker pass that only re-reads GitHub to be denied.
+    expect(unresolvedPostState(database)).toEqual(ambiguous);
+    for (let poll = 0; poll < 3; poll += 1) expect(await harness.workerPass()).toBeFalse();
+    expect(unresolvedPostState(database)).toEqual(ambiguous);
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1, workerReads: readsAfterFirstRun });
+
+    harness.live.failPost = false;
+    elapseReconciliationQuiescence(database);
+    if (settlement === "MATCH") {
+      harness.live.remoteReviews = [
+        {
+          id: 456,
+          body: harness.postedBodies[0],
+          user: { id: 101, login: "reviewer" },
+          state: "APPROVED",
+          commit_id: headSha,
+          submitted_at: "2026-09-03T00:20:00.000Z",
+        },
+      ];
+      // Reconciliation proves the first POST landed; the same control pass then
+      // re-observes the changed CI, which must not buy a second review.
+      await harness.controlPass();
+      await harness.controlPass();
+      expect(unresolvedPostState(database)).toEqual({
+        jobs: [
+          {
+            state: "COMPLETED",
+            completion_code: "completed_publication",
+            evidence_epoch: ambiguous.jobs[0]!.evidence_epoch,
+          },
+        ],
+        actions: ["CONFIRMED"],
+      });
+      expect(await harness.workerPass()).toBeFalse();
+      expect(harness.counts).toMatchObject({ launches: 1, posts: 1 });
+      return;
+    }
+
+    // The second absence observation proves the first POST never landed. The
+    // same control pass re-applies the pending CI observation, so the waiting
+    // successor is admitted by ordinary admission and nothing stays stuck.
+    await harness.controlPass();
+    const admitted = unresolvedPostState(database);
+    expect(admitted).toEqual({
+      jobs: [{ state: "QUEUED", completion_code: null, evidence_epoch: expect.any(String) }],
+      actions: ["ABSENT"],
+    });
+    expect(admitted.jobs[0]!.evidence_epoch).not.toBe(ambiguous.jobs[0]!.evidence_epoch);
+    expect(await harness.workerPass()).toBeTrue();
+    expect(unresolvedPostState(database)).toEqual({
+      jobs: [
+        {
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+          evidence_epoch: admitted.jobs[0]!.evidence_epoch,
+        },
+      ],
+      actions: ["ABSENT", "CONFIRMED"],
+    });
+    // One landed review: the absent POST plus exactly one successor POST.
+    expect(harness.counts).toMatchObject({ launches: 2, posts: 2 });
+    await harness.controlPass();
+    expect(await harness.workerPass()).toBeFalse();
+    expect(harness.counts).toMatchObject({ launches: 2, posts: 2 });
+  } finally {
+    database.close();
+  }
+});
+
+test("#73: a description-edit successor is not run while the prior POST is unresolved", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const harness = await unresolvedPostHarness(repositories, requestedAt);
+    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt);
+    expect(await harness.workerPass()).toBeTrue();
+    const ambiguous = unresolvedPostState(database);
+    expect(ambiguous.actions).toEqual(["AMBIGUOUS"]);
+    const readsAfterFirstRun = harness.counts.workerReads;
+
+    // An authenticated description edit is a different review identity and is
+    // admitted outside CI admission, while the old POST is still unresolved.
+    harness.live.title = "Edited review fixture";
+    const edited = await harness.control.refreshCi(repository, 7, headSha);
+    if (!edited?.baseSha || !edited.reviewConfigId || !edited.observedDescriptionDigest || !edited.projectionDigest)
+      throw new Error("expected a sealed edited observation");
+    expect(
+      repositories.reconcileAutomaticDescriptionEdit({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha: edited.baseSha,
+        reviewConfigId: edited.reviewConfigId,
+        ...(edited.policyDigest === undefined ? {} : { policyDigest: edited.policyDigest }),
+        requestAuthority: "assignment",
+        requestEpoch: requestedAt,
+        ...(edited.ciFingerprint === undefined ? {} : { ciFingerprint: edited.ciFingerprint }),
+        status: edited.status,
+        observedDescriptionDigest: edited.observedDescriptionDigest,
+        projectionDigest: edited.projectionDigest,
+        ...(edited.intentProjection === undefined ? {} : { projection: edited.intentProjection }),
+      }).outcome,
+    ).toBe("requeued");
+    const waiting = unresolvedPostState(database);
+    expect(waiting).toEqual({
+      jobs: [{ state: "QUEUED", completion_code: null, evidence_epoch: expect.any(String) }],
+      actions: ["AMBIGUOUS"],
+    });
+
+    // The queued successor is not claimable: no analysis, no second
+    // reservation, and no one-second defer loop against the closed fence.
+    for (let poll = 0; poll < 3; poll += 1) expect(await harness.workerPass()).toBeFalse();
+    await harness.controlPass();
+    expect(await harness.workerPass()).toBeFalse();
+    expect(unresolvedPostState(database)).toEqual(waiting);
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1, workerReads: readsAfterFirstRun });
+
+    // Once the first POST is proven absent the waiting successor runs once.
+    harness.live.failPost = false;
+    elapseReconciliationQuiescence(database);
+    await harness.controlPass();
+    expect(unresolvedPostState(database).actions).toEqual(["ABSENT"]);
+    expect(await harness.workerPass()).toBeTrue();
+    expect(unresolvedPostState(database)).toEqual({
+      jobs: [{ state: "COMPLETED", completion_code: "completed_publication", evidence_epoch: expect.any(String) }],
+      actions: ["ABSENT", "CONFIRMED"],
+    });
+    expect(harness.counts).toMatchObject({ launches: 2, posts: 2 });
+    expect(await harness.workerPass()).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("a worker shutdown during the checkout's git fetch stops the fetch and requeues the review", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-fetch-shutdown-"));
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    let fetchStarted = false;
+    // A fetch of a large repository: it takes far longer than the 90 seconds a shutdown is given.
+    const runner = createSupervisedCommandRunner(release.fd, (request) => {
+      if (request.command !== "git" || request.args[0] !== "fetch") return request;
+      fetchStarted = true;
+      return { ...request, command: "sleep", args: ["30"] };
+    });
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      executionDatabasePath: databasePath,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+        } as unknown as GhGateway),
+        runReviewSession: async () => {
+          throw new Error("the review must not reach its analysis");
+        },
+      },
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      headSha,
+      { ...reviewJob(description), requestEpoch: new Date().toISOString() },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    if (queued === null) throw new Error("expected a queued review");
+    const work = runOneReview(repositories, runtime.executeReview);
+    const deadline = Date.now() + 10_000;
+    while (!fetchStarted && Date.now() < deadline) await Bun.sleep(5);
+    expect(fetchStarted).toBeTrue();
+    await Bun.sleep(100);
+    const stoppedAt = Date.now();
+    await runtime.stopReviewRuntime!();
+    expect(await work).toBeTrue();
+    expect(Date.now() - stoppedAt).toBeLessThan(5_000);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(
+      { state: "QUEUED", completion_code: null },
+    );
+    // The interrupted run is in the history as cancelled; it is not an attempt.
+    expect(
+      database.sqlite.query("SELECT state, outcome_code FROM review_runs WHERE job_id = ?").all(queued.id),
+    ).toEqual([{ state: "CANCELLED", outcome_code: "claim_cancelled" }]);
+  } finally {
+    release();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);

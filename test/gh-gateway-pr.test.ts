@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
+import { canonicalGitHubHost } from "../src/github-user/gh-gateway.js";
+import { getPullRequest, getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
 import { ciAuthorizationFingerprint, ciStatus } from "../src/runtime/production-command.js";
 
 const HEAD_SHA = "a".repeat(40);
@@ -20,6 +21,85 @@ function pullRequestResponse(): string {
     mergeable: "MERGEABLE",
   });
 }
+
+test("PR observation accepts managed reviewers and repository names without changing argv boundaries", async () => {
+  const calls: string[][] = [];
+  const result = await getPullRequest(
+    async (args) => {
+      calls.push([...args]);
+      expect(args).toEqual([
+        "pr",
+        "view",
+        "42",
+        "--repo",
+        "octo_admin/widget_core",
+        "--json",
+        "number,author,reviewRequests,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable",
+      ]);
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ...JSON.parse(pullRequestResponse()),
+          author: { login: "octo_admin" },
+          reviewRequests: [
+            { __typename: "User", login: "mona-cat_octo" },
+            { __typename: "User", login: "octo_admin" },
+            { __typename: "Team", slug: "team" },
+          ],
+        }),
+        stderr: "",
+      };
+    },
+    { owner: "octo_admin", repo: "widget_core", number: 42 },
+  );
+  expect(calls).toHaveLength(1);
+  expect(result.authorLogin).toBe("octo_admin");
+  expect(result.requestedReviewers).toEqual(["mona-cat_octo", "octo_admin"]);
+});
+
+test.each([
+  "",
+  "-bad",
+  "bad name",
+  "bad/name",
+  "bad\n--repo=other",
+])("PR observation rejects unsafe reviewer login %p", async (login) => {
+  await expect(
+    getPullRequest(
+      async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ...JSON.parse(pullRequestResponse()),
+          reviewRequests: [{ __typename: "User", login }],
+        }),
+        stderr: "",
+      }),
+      { owner: "octo_admin", repo: "widget_core", number: 42 },
+    ),
+  ).rejects.toThrow("Invalid gh PR reviewRequests.login");
+});
+
+test.each([
+  [{ owner: "-owner", repo: "widget", number: 42 }, "Invalid GitHub repository owner"],
+  [{ owner: "owner", repo: "widget/other", number: 42 }, "Invalid GitHub repository name"],
+  [{ owner: "owner", repo: "widget", number: 0 }, "Pull request number must be a positive safe integer"],
+] as const)("PR observation rejects unsafe references before invoking gh", async (ref, message) => {
+  let called = false;
+  await expect(
+    getPullRequest(async () => {
+      called = true;
+      throw new Error("unexpected invocation");
+    }, ref),
+  ).rejects.toThrow(message);
+  expect(called).toBeFalse();
+});
+
+test.each([
+  "http://github.com",
+  "https://user@github.com",
+  "https://github.com/path",
+  "https://github.com?x=1",
+])("GitHub host validation rejects %p", (host) => expect(() => canonicalGitHubHost(host)).toThrow());
 
 test("REST exact-head check observation paginates more than 200 runs within its maintained bound", async () => {
   const requestedPages: number[] = [];

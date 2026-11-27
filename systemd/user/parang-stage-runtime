@@ -14,7 +14,22 @@ umask 077
 mkdir -p "$role_root"
 staging=$(mktemp -d "$role_root/.stage.XXXXXX")
 release=
-trap 'rm -rf "$staging"' EXIT
+current_link_dir=
+current_link=
+current_link_target=
+cleanup() {
+  if [ -n "$staging" ]; then rm -rf -- "$staging"; fi
+  if [ -n "$current_link" ] && [ -L "$current_link" ]; then
+    observed_link_target=$(readlink "$current_link") || observed_link_target=
+    if [ "$observed_link_target" = "$current_link_target" ]; then
+      rm -f -- "$current_link"
+    fi
+  fi
+  if [ -n "$current_link_dir" ]; then
+    rmdir "$current_link_dir" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -111,8 +126,17 @@ if [ -e "$current" ] && [ ! -L "$current" ]; then
   rmdir "$previous"
   mv "$current" "$previous"
 fi
-ln -s ".release-$next_sequence" "$role_root/.current-link"
-mv -Tf "$role_root/.current-link" "$current"
+# Keep the temporary link unique so an interrupted promotion cannot block the
+# next start. The lock is held through promotion and trap cleanup.
+current_link_dir=$(mktemp -d "$role_root/.current-link.XXXXXX")
+current_link="$current_link_dir/current"
+current_link_target=".release-$next_sequence"
+ln -s "$current_link_target" "$current_link"
+mv -Tf "$current_link" "$current"
+rmdir "$current_link_dir"
+current_link_dir=
+current_link=
+current_link_target=
 
 prune_releases() {
   active=$(readlink "$current") || return 1

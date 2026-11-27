@@ -1,4 +1,4 @@
-import { object, parseJson, string } from "./gh-gateway-json.js";
+import { object, parseGitHubUserJson, parseJson, string } from "./gh-gateway-json.js";
 import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
 import {
   type CoherentPullRequestObservation,
@@ -16,7 +16,7 @@ import {
   type ObservePullRequestChecks,
 } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
-import { classifyGhError, GhRateLimitedError, RateLimitGate } from "./rate-limit.js";
+import { classifyGhError, GhRateLimitedError, RateLimitGate, rateLimitDeadline } from "./rate-limit.js";
 import {
   assertHeadSha,
   assertPullRequestRef,
@@ -29,6 +29,7 @@ import {
 } from "./types.js";
 
 export interface GitHubUserIdentity {
+  readonly id: string;
   readonly login: string;
 }
 export interface PullRequestData {
@@ -58,7 +59,8 @@ export interface PullRequestReview {
   readonly id: number;
   readonly state: string;
   readonly commitId: string;
-  readonly login: string;
+  /** Null for an unknown actor: GitHub lists a deleted account's review with `user: null`. Never this account. */
+  readonly login: string | null;
   readonly submittedAt: string;
   readonly body?: string;
 }
@@ -71,6 +73,7 @@ export interface OpenPullRequest {
   readonly headSha: string;
   readonly baseSha: string;
   readonly requestedReviewers?: readonly string[];
+  readonly draft?: boolean;
 }
 export interface RepositoryPreflight {
   readonly login: string;
@@ -120,7 +123,7 @@ export interface GhGateway {
     headSha: string,
   ): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
   preflightFormalReview?(pr: PullRequestRef): Promise<void>;
-  run(args: readonly string[]): Promise<CommandResult>;
+  run(args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult>;
   readonly rateLimitGate?: RateLimitGate;
 }
 
@@ -162,9 +165,17 @@ export function createGhGateway(
   credential: GitHubUserCredential,
   runner: CommandRunner,
   ambient: Readonly<Record<string, string | undefined>> = process.env,
+  /**
+   * The host-scoped circuit breaker this gateway trips and admits against.
+   * Callers that derive additional gateways for the same credential (a review
+   * signal binds its own runner) pass the session gate so one 403 pauses the
+   * whole credential instead of only the derived gateway.
+   */
+  rateLimitGate?: RateLimitGate,
 ): GhGateway {
   const env = githubUserEnvironment(credential, ambient);
-  const gate = new RateLimitGate();
+  const gate = rateLimitGate ?? new RateLimitGate();
+  const recordedRateErrors = new WeakSet<GhRateLimitedError>();
   const runRaw = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
     const result = await runner({ command: "gh", args: [...args], env, ...(stdin === undefined ? {} : { stdin }) });
     if (result.exitCode !== 0) throw new GhApiError(result.exitCode, result.stderr, result.stdout);
@@ -187,17 +198,26 @@ export function createGhGateway(
     }
   };
   const tripGate = async (error: unknown): Promise<GhRateLimitedError | undefined> => {
+    if (error instanceof GhRateLimitedError && recordedRateErrors.has(error)) return error;
     const classified = classifyGhError(error);
     if (!classified) return undefined;
-    const retryAt = classified.retryAtMs ?? (await readResetEpoch(classified.kind));
-    gate.recordBlocked(classified.kind, retryAt);
-    return new GhRateLimitedError(classified.kind, retryAt, classified.message);
+    const resetEpochMs = classified.retryAtMs === undefined ? await readResetEpoch(classified.kind) : undefined;
+    const effectiveRetryAt = gate.recordBlocked(classified.kind, rateLimitDeadline(classified, resetEpochMs));
+    const result = new GhRateLimitedError(classified.kind, effectiveRetryAt, classified.message);
+    recordedRateErrors.add(result);
+    return result;
   };
   const run = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
-    gate.assertOpen();
+    try {
+      gate.assertOpen();
+    } catch (error) {
+      if (error instanceof GhRateLimitedError) recordedRateErrors.add(error);
+      throw error;
+    }
+    const admissionGeneration = gate.generation();
     try {
       const result = await runRaw(args, stdin);
-      gate.recordSuccess();
+      gate.recordSuccess(admissionGeneration);
       return result;
     } catch (error) {
       const blocked = await tripGate(error);
@@ -209,10 +229,13 @@ export function createGhGateway(
     run,
     rateLimitGate: gate,
     async verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity> {
-      const login = string(object(parseJson((await run(["api", "user", "--method", "GET"])).stdout)).login, "login");
+      const account = object(parseGitHubUserJson((await run(["api", "user", "--method", "GET"])).stdout));
+      const login = string(account.login, "login");
+      const id = string(account.id, "id");
+      if (!login || !/^[1-9][0-9]*$/.test(id)) throw new Error("GitHub USER identity is incomplete");
       if (expectedLogin !== undefined && login.toLowerCase() !== expectedLogin.toLowerCase())
         throw new Error("Configured GitHub USER credential belongs to a different login");
-      return { login };
+      return { id, login };
     },
     getPullRequest: (pr) => getPullRequest(run, pr),
     async getCoherentPullRequestObservation(

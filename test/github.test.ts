@@ -1,12 +1,226 @@
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
+import { parseGitHubUserJson } from "../src/github-user/gh-gateway-json.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import type { CommandRequest } from "../src/github-user/types.js";
+import {
+  type CommandRequest,
+  isGitHubPublicationLogin,
+  isGitHubRepositoryName,
+  isGitHubRepositoryOwner,
+  isGitHubUserLogin,
+  repositorySlug,
+} from "../src/github-user/types.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
+import {
+  GitHubReviewTargetError,
+  githubWebhookReviewIntent,
+  manualGitHubReviewIntent,
+  parseGitHubPullRequestUrl,
+} from "../src/ingress/github.js";
+import { errorLocation } from "../src/observability/logger.js";
 import { resolveReviewRequestAuthority } from "../src/runtime/production.js";
 
 const HEAD_SHA = "a".repeat(40);
+
+test("shared GitHub identity and repository grammars preserve safe names", () => {
+  for (const login of ["reviewer", "Another-Reviewer", "mona_cat", `a${"_".repeat(38)}`])
+    expect(isGitHubUserLogin(login)).toBe(true);
+  for (const login of ["", "_user", "user/name", "user\\name", "user\n", "a".repeat(40)])
+    expect(isGitHubUserLogin(login)).toBe(false);
+  for (const login of ["reviewer", "mona_cat", "dependabot[bot]", "mona_cat[bot]"])
+    expect(isGitHubPublicationLogin(login)).toBe(true);
+  for (const login of ["", "-user", "user-", "user_", "user/name", "user[bot]\n", "user[Bot]"])
+    expect(isGitHubPublicationLogin(login)).toBe(false);
+  for (const owner of ["mona-cat_octo", "octo", `${"a".repeat(37)}_b`])
+    expect(isGitHubRepositoryOwner(owner)).toBe(true);
+  for (const owner of ["octo--cat", "octo_cat_other", "octo_", "octo/cat", "octo\n", `${"a".repeat(38)}_b`])
+    expect(isGitHubRepositoryOwner(owner)).toBe(false);
+  for (const name of ["widget_name", ".hidden", "name.", "a".repeat(100)])
+    expect(isGitHubRepositoryName(name)).toBe(true);
+  for (const name of ["", ".", "..", "a/b", "a\\b", "a\n", "a".repeat(101)])
+    expect(isGitHubRepositoryName(name)).toBe(false);
+});
+
+test("managed repository references and reviewers reach review authority through the gateway", async () => {
+  const calls: string[][] = [];
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async ({ args }) => {
+    calls.push([...args]);
+    return {
+      exitCode: 0,
+      stdout: pullRequestResponse({ reviewRequests: [{ __typename: "User", login: "reviewer_managed" }] }),
+      stderr: "",
+    };
+  });
+  const ref = { owner: "mona-cat_octo", repo: "widget_name", number: 42 };
+  const pull = await gateway.getPullRequest(ref);
+  expect(repositorySlug(ref)).toBe("mona-cat_octo/widget_name");
+  expect(calls[0]).toContain("mona-cat_octo/widget_name");
+  expect(pull.requestedReviewers).toEqual(["reviewer_managed"]);
+  expect(
+    resolveReviewRequestAuthority({
+      repositoryIdentity: repositorySlug(ref),
+      viewerLogin: "reviewer_managed",
+      pullRequestNumber: ref.number,
+      headSha: HEAD_SHA,
+      requestedPullRequests: [
+        { number: ref.number, headSha: HEAD_SHA, baseSha: "b".repeat(40), requestedReviewers: pull.requestedReviewers },
+      ],
+      requests: [],
+      reviews: [],
+    }),
+  ).toMatchObject({ kind: "requested", reason: "assigned_without_request_event" });
+  for (const invalid of [
+    { ...ref, owner: "mona/cat" },
+    { ...ref, owner: "mona_cat\n" },
+    { ...ref, repo: "widget/name" },
+    { ...ref, repo: ".." },
+  ]) {
+    await expect(gateway.getPullRequest(invalid)).rejects.toThrow();
+  }
+  expect(calls).toHaveLength(1);
+});
+
+test("managed GitHub owners route manual and verified webhook review intents", () => {
+  for (const owner of ["mona-cat_octo", "octo_admin", `${"a".repeat(37)}_b`]) {
+    const url = `https://github.com/${owner}/widget/pull/7`;
+    const targets = [
+      {
+        id: "repo",
+        externalId: `${owner}/widget`,
+        reviewConfigId: "preset",
+        githubHost: "github.com",
+        useWebhook: true,
+      },
+    ];
+    expect(parseGitHubPullRequestUrl(url)).toEqual({ host: "github.com", owner, name: "widget", pullRequestNumber: 7 });
+    expect(manualGitHubReviewIntent(url, "reviewer", targets)).toMatchObject({
+      source: "manual",
+      repositoryId: "repo",
+      pullRequestNumber: 7,
+      pullRequestUrl: url,
+    });
+    const body = new TextEncoder().encode(
+      JSON.stringify({
+        action: "opened",
+        number: 7,
+        repository: { full_name: `${owner}/widget` },
+        sender: { login: "reviewer" },
+        pull_request: { html_url: url, head: { sha: HEAD_SHA }, base: { sha: "b".repeat(40) } },
+      }),
+    );
+    const webhook = verifyGitHubWebhook(
+      body,
+      {
+        "x-github-event": "pull_request",
+        "x-github-delivery": "delivery-1",
+        "x-hub-signature-256": `sha256=${createHmac("sha256", "test-secret").update(body).digest("hex")}`,
+      },
+      "test-secret",
+    );
+    expect(githubWebhookReviewIntent(webhook, targets)).toMatchObject({
+      source: "github_webhook",
+      repositoryId: "repo",
+      pullRequestNumber: 7,
+      pullRequestUrl: url,
+    });
+    expect(githubWebhookReviewIntent(webhook, [{ ...targets[0]!, githubHost: "other.example" }])).toBeUndefined();
+  }
+});
+
+test("manual GitHub review targets reject malformed and untrusted managed-owner URLs", () => {
+  const targets = [{ id: "repo", externalId: "octo_admin/widget", reviewConfigId: "preset", githubHost: "github.com" }];
+  expect(() =>
+    manualGitHubReviewIntent("https://other.example/octo_admin/widget/pull/7", "reviewer", targets),
+  ).toThrow();
+  for (const url of [
+    "https://github.com/octo_admin%2Fother/widget/pull/7",
+    "https://github.com/octo_admin/widget%2Fother/pull/7",
+    "https://github.com/octo_admin/widget/pull/7/extra",
+    "https://github.com/octo_admin/../widget/pull/7",
+    "https://github.com/octo.admin/widget/pull/7",
+    `https://github.com/${"a".repeat(38)}_b/widget/pull/7`,
+  ]) {
+    expect(() => parseGitHubPullRequestUrl(url)).toThrow();
+    expect(() => manualGitHubReviewIntent(url, "reviewer", targets)).toThrow();
+  }
+});
+
+test("GitHubReviewTargetError keeps its typed identity and reports the caller frame", () => {
+  let error: unknown;
+  try {
+    parseGitHubPullRequestUrl("https://github.com/acme/widget/pull/7?token=secret");
+  } catch (thrown) {
+    error = thrown;
+  }
+  expect(error).toBeInstanceOf(GitHubReviewTargetError);
+  expect(error).toBeInstanceOf(TypeError);
+  expect((error as Error).name).toBe("GitHubReviewTargetError");
+  const location = errorLocation(error);
+  // The synthesized constructor frame is dropped, so the diagnostic names the rejecting caller.
+  expect(location).not.toContain("new GitHubReviewTargetError");
+  expect(location).toMatch(/src\/ingress\/github\.ts:\d+:\d+\)$/);
+  expect(location).not.toContain("secret");
+});
+
+test("GitHub account IDs retain adjacent unsafe integers without changing review IDs", async () => {
+  expect(
+    parseGitHubUserJson(
+      '[[{"id":555,"user":{"id":9007199254740992,"login":"owner"}},{"id":556,"user":{"login":"owner","id":9007199254740993}}]]',
+    ),
+  ).toEqual([
+    [
+      { id: 555, user: { id: "9007199254740992", login: "owner" } },
+      { id: 556, user: { login: "owner", id: "9007199254740993" } },
+    ],
+  ]);
+  for (const id of ["9007199254740992", "9007199254740993"]) {
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout: `{"id":${id},"login":"Owner"}`,
+      stderr: "",
+    }));
+    await expect(gateway.verifyUser("owner")).resolves.toEqual({ id, login: "Owner" });
+    await expect(gateway.verifyUser("different-user")).rejects.toThrow("different login");
+  }
+});
+
+test("GitHub account IDs require canonical positive decimal numeric source tokens", async () => {
+  for (const token of [
+    '"123"',
+    '"9007199254740993"',
+    "null",
+    "true",
+    "{}",
+    "[]",
+    "0",
+    "-0",
+    "-1",
+    "1.5",
+    "1.0",
+    "1e3",
+    "1e309",
+    "01",
+  ]) {
+    const stdout = `{"login":"owner","id":${token}}`;
+    expect(() => parseGitHubUserJson(stdout)).toThrow();
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout,
+      stderr: "",
+    }));
+    await expect(gateway.verifyUser()).rejects.toThrow();
+  }
+  for (const stdout of ['{"login":"owner"}', '{"id":123}', '{"id":123,"login":""}']) {
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout,
+      stderr: "",
+    }));
+    await expect(gateway.verifyUser()).rejects.toThrow();
+  }
+  expect(parseGitHubUserJson('{"id":555,"node_id":"unrelated"}')).toEqual({ id: 555, node_id: "unrelated" });
+});
 
 function rollupResponse(
   contexts: readonly Record<string, unknown>[] | null,
@@ -56,6 +270,19 @@ function pullRequestResponse(overrides: Readonly<Record<string, unknown>> = {}):
     ...overrides,
   });
 }
+
+test("GitHub gateway forwards request bodies through stdin without placing them in argv", async () => {
+  let request: CommandRequest | undefined;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    request = input;
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+  const body = JSON.stringify({ body: "cross-review canary", event: "APPROVE" });
+  await gateway.run(["api", "repos/acme/widget/pulls/7/reviews", "--method", "POST", "--input", "-"], body);
+  expect(request?.args).toEqual(["api", "repos/acme/widget/pulls/7/reviews", "--method", "POST", "--input", "-"]);
+  expect(request?.args.join(" ")).not.toContain("cross-review canary");
+  expect(request?.stdin).toBe(body);
+});
 
 test("routine pull request checks use bounded REST check-runs pagination", async () => {
   const calls: string[][] = [];
@@ -369,6 +596,8 @@ test("pull request metadata rejects malformed or unrecognized review request ent
     { __typename: "User", login: "reviewer " },
     { __typename: "User", login: "two users" },
     { __typename: "User", login: "@reviewer" },
+    { __typename: "User", login: "reviewer/other" },
+    { __typename: "User", login: "reviewer\n" },
     { __typename: "User", login: "a".repeat(40) },
     { __typename: "Team" },
     { __typename: "Team", slug: null },
@@ -880,10 +1109,14 @@ test("exact-head authority accepts a direct assignment when GitHub omits its tim
       ...base,
       reviews: [{ id: 10, state: "APPROVED", commitId: head, login: "snowykr", submittedAt: "2026-08-24T22:00:00Z" }],
     }),
-  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "1970-01-01T00:00:00.05354606779474172477Z",
+    reason: "current_head_review_unmatched",
+  });
 });
 
-test("exact-head authority suppresses an effective review, reopens after a newer request, and honors latest dismissal", () => {
+test("exact-head authority preserves request epochs across later reviews and honors latest dismissal", () => {
   const head = "b".repeat(40);
   const base = {
     repositoryIdentity: "acme/widget",
@@ -899,14 +1132,22 @@ test("exact-head authority suppresses an effective review, reopens after a newer
       requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
       reviews: [review],
     }),
-  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "2026-08-24T21:00:00Z",
+    reason: "current_head_review_unmatched",
+  });
   expect(
     resolveReviewRequestAuthority({
       ...base,
       requests: [{ login: "snowykr", requestedAt: "2026-08-24T23:00:00Z" }],
       reviews: [review],
     }),
-  ).toEqual({ kind: "requested", requestEpoch: "2026-08-24T23:00:00Z", reason: "requested_after_current_head_review" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "2026-08-24T23:00:00Z",
+    reason: "current_head_review_unmatched",
+  });
   expect(
     resolveReviewRequestAuthority({
       ...base,
@@ -920,7 +1161,11 @@ test("exact-head authority suppresses an effective review, reopens after a newer
       requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
       reviews: [review, { ...review, id: 11, state: "DISMISSED", submittedAt: "invalid" }],
     }),
-  ).toEqual({ kind: "not_requested", reason: "invalid_timestamp" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "2026-08-24T21:00:00Z",
+    reason: "current_head_review_dismissed",
+  });
 });
 
 test("exact-head authority requires direct viewer assignment", () => {
@@ -1037,7 +1282,7 @@ test("review request history limit counts authority events rather than unrelated
 test("preflight accepts ruleset-only required checks when classic protection is absent", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
     const endpoint = request.args[1];
-    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "owner" }), stderr: "" };
     if (endpoint === "repos/acme/widget")
       return {
         exitCode: 0,
@@ -1071,7 +1316,7 @@ test("preflight accepts ruleset-only required checks when classic protection is 
 test("preflight permits no merge method only for review-only repositories", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
     const endpoint = request.args[1];
-    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "owner" }), stderr: "" };
     if (endpoint === "repos/acme/widget")
       return {
         exitCode: 0,
@@ -1123,6 +1368,7 @@ test("review-request discovery queries the authenticated user's open requests an
           number: 1,
           head: { sha: "c".repeat(40) },
           base: { sha: "d".repeat(40) },
+          draft: true,
           requested_reviewers: [{ login: "reviewer" }],
         },
       ]),
@@ -1130,14 +1376,14 @@ test("review-request discovery queries the authenticated user's open requests an
     };
   });
   await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
-    { number: 2, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"] },
-    { number: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40), requestedReviewers: ["reviewer"] },
+    { number: 2, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"], draft: false },
+    { number: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40), requestedReviewers: ["reviewer"], draft: true },
   ]);
   expect(request?.args).toEqual(["api", "repos/acme/widget/pulls?state=open&per_page=100&page=1", "--method", "GET"]);
   expect(request?.env.GH_TOKEN).toBe("test-token");
 });
 
-test("review-request discovery paginates past ineligible page-one items before applying its processing cap", async () => {
+test("review-request discovery paginates past ineligible page-one items", async () => {
   const calls: string[] = [];
   const pageOne = Array.from({ length: 100 }, (_, index) => ({
     number: index + 1,
@@ -1161,12 +1407,37 @@ test("review-request discovery paginates past ineligible page-one items before a
   });
 
   await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
-    { number: 101, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"] },
+    { number: 101, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"], draft: false },
   ]);
   expect(calls).toEqual([
     "repos/acme/widget/pulls?state=open&per_page=100&page=1",
     "repos/acme/widget/pulls?state=open&per_page=100&page=2",
   ]);
+});
+
+test("review-request discovery returns every requested pull request beyond the 25th", async () => {
+  const requested = Array.from({ length: 30 }, (_, index) => ({
+    number: index + 1,
+    head: { sha: (index + 1).toString(16).padStart(40, "0") },
+    base: { sha: "b".repeat(40) },
+    requested_reviewers: [{ login: "reviewer" }],
+  }));
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify(requested),
+    stderr: "",
+  }));
+
+  const discovered = await gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" });
+
+  expect(discovered.map((pullRequest) => pullRequest.number)).toEqual(requested.map((pull) => pull.number));
+  expect(discovered[29]).toEqual({
+    number: 30,
+    headSha: requested[29]!.head.sha,
+    baseSha: "b".repeat(40),
+    requestedReviewers: ["reviewer"],
+    draft: false,
+  });
 });
 
 test("review-request discovery fails visibly when bounded REST pagination overflows", async () => {

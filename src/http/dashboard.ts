@@ -1,8 +1,19 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
+import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
+import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
-import { StructuredLogger } from "../observability/logger.js";
-import type { DashboardCard, DashboardReviewExecution, RetryReviewOutcome } from "../storage/repository-types.js";
+import { isGitHubRepositoryOwner } from "../github-user/types.js";
+import type { ReviewIngressOutcome } from "../ingress/dispatch.js";
+import { GitHubPullRequestNotAccessibleError, GitHubReviewTargetError } from "../ingress/github.js";
+import { errorLocation, StructuredLogger } from "../observability/logger.js";
+import {
+  type DashboardCard,
+  type DashboardReviewExecution,
+  type RetryReviewOutcome,
+  UnresolvedPostSettleError,
+} from "../storage/repository-types.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 
 export type { DashboardCard } from "../storage/repository-types.js";
@@ -32,6 +43,8 @@ export interface DashboardJob {
 export interface DashboardConcurrency {
   readonly target: number;
   readonly active: number;
+  /** The answer to a write while `parang update` holds the target at 0: the value was saved for the update to restore. */
+  readonly heldByUpdate?: string;
 }
 
 export interface DashboardStatus {
@@ -68,32 +81,43 @@ export interface DashboardStatus {
   }[];
   readonly queueDepth: number;
   readonly concurrency: DashboardConcurrency;
+  /** An unfinished `parang update` holds the concurrency target at 0 and restores it when it ends. */
+  readonly updateHold?: {
+    readonly id: string;
+    readonly kind: "update" | "rollback";
+    readonly phase: string;
+    readonly savedConcurrency: number | null;
+    readonly target: string;
+    readonly since: string;
+  };
 }
 
-export type DashboardReviewResult =
-  | "accepted"
-  | "duplicate"
-  | "stale"
-  | { readonly status: "accepted" | "duplicate" | "stale"; readonly [key: string]: unknown };
-
-export interface DashboardRepositoryStatus {
-  readonly id: string;
-  readonly enabled: boolean;
-  readonly pendingCi: number;
-  readonly queuedReviews: number;
-  readonly useWebhook?: boolean;
-  readonly webhookState?: string;
-}
+export type DashboardReviewResult = {
+  /** See `ReviewIngressOutcome`. */
+  readonly status: ReviewIngressOutcome;
+  /** The queued review (accepted) or the queued or running review that answers the request (live). */
+  readonly jobId?: string;
+  readonly jobState?: "QUEUED" | "RUNNING";
+  /** What happened, in the operator's terms. */
+  readonly message: string;
+  readonly repositoryId: string;
+  readonly repositoryHost: string;
+  readonly pullRequestNumber: number;
+};
 
 export interface DashboardRepositories {
   readonly list: () => Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   readonly status: (id?: string) => Promise<unknown> | unknown;
-  readonly add: (repository: RepositoryConfig) => Promise<void> | void;
+  readonly add: (repository: RepositoryConfig) => Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
+  readonly update?: (
+    id: string,
+    patch: RepositoryPolicyPatch,
+  ) => Promise<{
+    readonly repository: RepositoryConfig;
+    readonly outcome: "updated" | "pending";
+    readonly reviewsRequeued?: boolean;
+  }>;
   readonly remove: (id: string) => Promise<boolean> | boolean;
-  readonly setRequirePassedCi?: (
-    repositoryId: string,
-    requirePassedCi: boolean,
-  ) => Promise<"updated" | "not_found"> | "updated" | "not_found";
   readonly setUseWebhook?: (
     repositoryId: string,
     useWebhook: boolean,
@@ -119,7 +143,8 @@ export interface DashboardControl {
     queuedAt: string,
     afterAttempt: number,
   ) => Promise<"cancelled" | "not_found" | "terminal">;
-  readonly retry?: (jobId: string) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
+  /** `unresolvedPostHead`: the operator confirms the unresolved review POST of that head was not posted. */
+  readonly retry?: (jobId: string, unresolvedPostHead?: string) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
   readonly dismissMerged: (
     repositoryId: string,
     pullRequestNumber: number,
@@ -145,6 +170,7 @@ export interface DashboardAuth {
 
 export interface DashboardHandlerOptions {
   readonly controls: DashboardControl;
+  readonly repositoryHost?: string;
   /** Credentials may be supplied as a pair for direct embedding or grouped for daemon wiring. Omit only behind a trusted network boundary. */
   readonly auth?: DashboardAuth;
   readonly username?: string;
@@ -158,10 +184,38 @@ export type DashboardHandler = (request: Request) => Promise<Response>;
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
 const reviewLogger = new StructuredLogger();
 
+/** Why a review retry queued nothing, in the operator's terms; the dashboard and the CLI show the same sentence. */
+export function retryRefusalMessage(jobId: string, outcome: Exclude<RetryReviewOutcome, "requeued">): string {
+  switch (outcome) {
+    case "not_found":
+      return `Review job ${jobId} was not found`;
+    case "terminal":
+      return `A review of the pull request of job ${jobId} is already queued or running; there is nothing to retry (terminal)`;
+    case "blocked_publication_committed":
+      return `The review of job ${jobId} is already published for its head and request (blocked_publication_committed)`;
+    case "blocked_published_before_rollback":
+      return `A review was already published for the head of job ${jobId} before a rollback; use Queue review to review it again (blocked_published_before_rollback)`;
+    case "blocked_publication_unresolved":
+      return `A review POST for the head job ${jobId} would review is unresolved; retry after it is reconciled, or check the pull request on GitHub and, if no Parang review was posted for this head, run review retry ${jobId} --unresolved-post or confirm Retry on the dashboard card (if one was posted, that posts a second one) (blocked_publication_unresolved)`;
+    case "blocked_closed":
+      return `The pull request of review job ${jobId} is closed or merged (blocked_closed)`;
+    case "blocked_head_changed":
+      return `The pull request of review job ${jobId} has a new head since the unresolved review POST was confirmed; nothing was settled or queued. Queue review, or run parang review retry ${jobId}, to review the new head (blocked_head_changed)`;
+    default:
+      return `The pull request of review job ${jobId} changed or could not be read consistently; no review was queued (${outcome})`;
+  }
+}
+
 function reviewSubmissionFailure(error: unknown): Response {
+  // A local failure to record the operator's confirmation: its cause, not a GitHub classification.
+  if (error instanceof UnresolvedPostSettleError) {
+    reviewLogger.error("Unresolved review POST confirmation failed", { error });
+    return json({ error: error.message }, 500);
+  }
   const candidate = error as { readonly code?: unknown; readonly errno?: unknown; readonly message?: unknown } | null;
   const code = typeof candidate?.code === "string" ? candidate.code : "";
   const message = typeof candidate?.message === "string" ? candidate.message : "";
+  const invalidTarget = error instanceof GitHubReviewTargetError;
   const storageBusy =
     /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ||
     (typeof candidate?.errno === "number" && [5, 6].includes(candidate.errno & 0xff)) ||
@@ -171,15 +225,21 @@ function reviewSubmissionFailure(error: unknown): Response {
     ? "local_storage_busy"
     : rateLimited
       ? "github_rate_limited"
-      : error instanceof TypeError
+      : invalidTarget
         ? "invalid_review_request"
         : "github_unavailable";
+  // Per-request correlation id: a hash of the withheld message would confirm message content
+  // and repeat per failure class, so it could never locate one request in the log.
+  const diagnosticId = randomUUID();
+  const location = errorLocation(error);
   // The logger redacts known token formats, not arbitrary upstream payloads.
-  // Record only classified metadata and an exception fingerprint, never the
-  // raw error/message/stdout/stderr (which may contain credentials or PR data).
+  // Record only classified metadata, an exception fingerprint, and the throw site,
+  // never the raw error/message/stdout/stderr (which may contain credentials or PR data).
   reviewLogger.warn("Manual review submission failed", {
     category,
-    diagnosticId: createHash("sha256").update(`${code}\n${message}`).digest("hex"),
+    diagnosticId,
+    ...(error instanceof Error ? { errorName: error.name } : {}),
+    ...(location === undefined ? {} : { location }),
     ...(storageBusy && /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ? { code } : {}),
     ...(rateLimited === undefined ? {} : { rateLimitKind: rateLimited.kind }),
   });
@@ -193,9 +253,11 @@ function reviewSubmissionFailure(error: unknown): Response {
       { error: "GitHub rate limit reached. Please retry later.", code: "github_rate_limited", retryable: true },
       429,
     );
-  if (error instanceof TypeError)
-    return json({ error: "Invalid review request. Use a pull request URL for an enabled repository." }, 400);
-  return json({ error: "Unable to validate the review request with GitHub" }, 502);
+  if (error instanceof GitHubPullRequestNotAccessibleError || isGhPullRequestNotFound(error))
+    return json({ error: "Pull request not found or not accessible with the configured GitHub account." }, 400);
+  if (invalidTarget)
+    return json({ error: "Invalid review request. Use a pull request URL on the configured GitHub host." }, 400);
+  return json({ error: "Unable to validate the review request with GitHub", diagnosticId }, 502);
 }
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
@@ -310,18 +372,18 @@ async function readJson(request: Request, maximum: number): Promise<Record<strin
   }
 }
 
+/** Repository settings the dashboard edits through `repositories.update`. */
+const DASHBOARD_REPOSITORY_SETTINGS: ReadonlySet<string> = new Set([
+  "enabled",
+  "requirePassedCi",
+  "commentOnSelfReview",
+  "ciSource",
+  "requiredCiChecks",
+]);
+
 function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
   const allowed = new Set(keys);
   return Object.keys(value).every((key) => allowed.has(key)) && keys.every((key) => Object.hasOwn(value, key));
-}
-
-function optionalKeys(
-  value: Record<string, unknown>,
-  required: readonly string[],
-  optional: readonly string[],
-): boolean {
-  const allowed = new Set([...required, ...optional]);
-  return Object.keys(value).every((key) => allowed.has(key)) && required.every((key) => Object.hasOwn(value, key));
 }
 
 function validJobId(value: unknown): value is string {
@@ -329,53 +391,76 @@ function validJobId(value: unknown): value is string {
 }
 
 function validId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(value);
+  return isValidRepositoryId(value);
 }
 
 function validText(value: unknown, maximum = 256): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= maximum && value.trim() === value;
 }
 
-function validRepository(value: Record<string, unknown>): value is Record<string, unknown> & RepositoryConfig {
+const githubRepository = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
+
+function repositoryFromUrl(
+  value: Record<string, unknown>,
+  repositoryHost: string,
+): Omit<RepositoryConfig, "id"> | undefined {
   if (
-    !optionalKeys(
-      value,
-      ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled"],
-      ["useWebhook", "ciSource", "requirePassedCi", "requiredCiChecks", "commentOnSelfReview"],
-    )
-  )
-    return false;
-  if (
-    !validId(value.id) ||
-    value.provider !== "github" ||
-    !validText(value.externalId, 256) ||
-    !validText(value.owner, 128) ||
-    !validText(value.name, 128) ||
+    !exactKeys(value, ["repositoryUrl", "defaultBranch", "enabled", "requirePassedCi", "commentOnSelfReview"]) ||
+    !validText(value.repositoryUrl, 2_048) ||
     !validText(value.defaultBranch, 256) ||
-    typeof value.enabled !== "boolean"
+    typeof value.enabled !== "boolean" ||
+    typeof value.requirePassedCi !== "boolean" ||
+    typeof value.commentOnSelfReview !== "boolean"
   )
-    return false;
-  if (value.requirePassedCi !== undefined && typeof value.requirePassedCi !== "boolean") return false;
-  if (value.useWebhook !== undefined && typeof value.useWebhook !== "boolean") return false;
+    return undefined;
+  let url: URL;
+  try {
+    url = new URL(value.repositoryUrl);
+  } catch {
+    return undefined;
+  }
+  const parts = url.pathname.split("/");
+  const owner = parts[1];
+  const name = parts[2];
   if (
-    value.ciSource !== undefined &&
-    value.ciSource !== "rest_check_runs" &&
-    value.ciSource !== "graphql_status_check_rollup"
+    url.protocol !== "https:" ||
+    url.host !== repositoryHost ||
+    url.username ||
+    url.password ||
+    parts.length !== 3 ||
+    owner === undefined ||
+    name === undefined ||
+    !isGitHubRepositoryOwner(owner) ||
+    !githubRepository.test(name) ||
+    value.repositoryUrl !== `https://${repositoryHost}/${owner}/${name}`
   )
-    return false;
-  if (value.commentOnSelfReview !== undefined && typeof value.commentOnSelfReview !== "boolean") return false;
-  if (
-    value.requiredCiChecks !== undefined &&
-    (!Array.isArray(value.requiredCiChecks) || value.requiredCiChecks.some((check) => !validText(check, 256)))
-  )
-    return false;
-  return true;
+    return undefined;
+  const externalId = `${owner}/${name}`;
+  return {
+    provider: "github",
+    externalId,
+    owner,
+    name,
+    defaultBranch: value.defaultBranch,
+    enabled: value.enabled,
+    requirePassedCi: value.requirePassedCi,
+    commentOnSelfReview: value.commentOnSelfReview,
+    useWebhook: false,
+    ciSource: "rest_check_runs",
+    requiredCiChecks: [],
+  };
 }
 
 function routeId(path: string, prefix: string): string | undefined {
   if (path.indexOf(prefix) !== 0) return undefined;
-  const value = path.slice(prefix.length);
-  return value.length === 0 || value.includes("/") ? undefined : value;
+  const encoded = path.slice(prefix.length);
+  if (encoded.length === 0 || encoded.includes("/")) return undefined;
+  try {
+    const value = decodeURIComponent(encoded);
+    return isValidRepositoryId(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Explicit allowlist: storage execution authority and raw agent output never leave this boundary. */
@@ -411,12 +496,15 @@ function renderDashboard(): string {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Parang · Review control center</title>
 <style>
-:root{color-scheme:dark;--bg:#0b0c0f;--panel:#121419;--panel-2:#17191f;--line:#2a2d35;--line-strong:#3b3f4a;--ink:#f7f7f8;--muted:#9a9ca5;--subtle:#747781;--purple:#a78bfa;--purple-strong:#8b5cf6;--green:#5ee6a8;--yellow:#f7ca70;--red:#fb7185;--blue:#7dd3fc;--radius:12px}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 18% -12%,#202037 0,#0b0c0f 42rem);color:var(--ink);font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--purple);outline-offset:2px}main{max-width:1440px;margin:0 auto;padding:28px clamp(16px,4vw,56px) 64px}.topbar{display:flex;align-items:center;justify-content:space-between;gap:20px}.brand{display:flex;align-items:center;gap:11px;font-weight:650;letter-spacing:-.02em}.brand-mark{width:28px;height:28px;display:grid;place-items:center;border-radius:8px;background:linear-gradient(135deg,#c4b5fd,#7c3aed);box-shadow:0 5px 20px #8b5cf633}.brand-mark svg{width:17px;height:17px;fill:#fff}.subhead{color:var(--muted);margin:4px 0 0 39px;font-size:13px}.top-actions{display:flex;align-items:center;gap:9px}.icon-button,.secondary,.primary,.danger{border:1px solid var(--line);background:var(--panel-2);color:var(--ink);border-radius:8px;padding:8px 12px;min-height:40px}.icon-button{display:grid;place-items:center;padding:8px;min-width:40px}.icon-button svg{width:16px;height:16px;fill:currentColor}.primary{background:var(--purple-strong);border-color:#a78bfa66}.primary:hover{background:#9b73fa}.secondary:hover,.icon-button:hover{border-color:var(--line-strong);background:#20232c}.danger{color:#ff9cab;border-color:#763644}.danger:hover{background:#321820}.tabs{display:flex;gap:3px;border-bottom:1px solid var(--line);margin-top:32px}.tab{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:11px 14px;margin-bottom:-1px}.tab[aria-selected=true]{color:var(--ink);border-bottom-color:var(--purple)}.tab-panel{display:none}.tab-panel.active{display:block}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:22px 0}.metric{background:#111319aa;border:1px solid var(--line);border-radius:var(--radius);padding:16px}.metric-label{color:var(--muted);font-size:12px}.metric-value{font-size:26px;font-weight:650;letter-spacing:-.04em;margin-top:4px}.metric-note{color:var(--subtle);font-size:12px;margin-top:2px}.section-head{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:26px 0 12px}.section-head h2{font-size:16px;margin:0;letter-spacing:-.02em}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.field,.select{border:1px solid var(--line);background:#0e1014;color:var(--ink);border-radius:8px;padding:8px 10px;min-width:0;min-height:40px}.field::placeholder{color:var(--subtle)}.number{width:88px}.panel{background:#111319aa;border:1px solid var(--line);border-radius:var(--radius);padding:16px}.board{display:grid;grid-template-columns:repeat(4,minmax(220px,1fr));gap:12px;align-items:start}.lane{min-height:130px;background:#101116aa;border:1px solid var(--line);border-radius:var(--radius);padding:12px}.lane-head{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}.lane-count{color:var(--subtle);font-variant-numeric:tabular-nums}.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px;margin-top:10px;box-shadow:0 5px 16px #00000017}.card:hover{border-color:#4a4e5a}.card-title{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.pr{font-size:14px;font-weight:620;overflow-wrap:anywhere}.repo{color:var(--muted);font-size:12px;overflow-wrap:anywhere}.status-dot{width:7px;height:7px;border-radius:50%;background:var(--subtle);margin-top:6px;flex:none}.status-dot.running{background:var(--blue);box-shadow:0 0 0 4px #7dd3fc18}.status-dot.queued{background:var(--yellow)}.status-dot.done{background:var(--green)}.status-dot.stopped{background:var(--red)}.status-dot.waiting{background:var(--purple)}.card-meta{color:var(--subtle);font-size:12px;margin-top:9px;display:flex;gap:7px;flex-wrap:wrap}.chip{border:1px solid var(--line);border-radius:999px;padding:2px 7px;color:var(--muted);font-size:11px}.card-actions{display:flex;gap:7px;align-items:center;margin-top:12px}.card-actions .select{padding:6px 8px;font-size:12px;flex:1}.small-button{padding:6px 9px;font-size:12px}.empty{padding:22px 8px;color:var(--subtle);font-size:13px;text-align:center}.inline-message{min-height:20px;color:var(--muted);font-size:13px;margin:12px 0}.error{color:#ff9cab}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:var(--radius)}table{border-collapse:collapse;width:100%;min-width:700px}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line)}th{color:var(--subtle);font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:550}td{color:var(--muted)}tr:last-child td{border-bottom:0}.repo-name,.session-name{color:var(--ink);font-weight:600}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.form-grid .wide{grid-column:1/-1}.form-label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:12px}.check{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}.check input{accent-color:var(--purple)}dialog{border:1px solid var(--line-strong);border-radius:14px;background:#171920;color:var(--ink);padding:0;width:min(420px,calc(100vw - 32px));box-shadow:0 24px 90px #000b}dialog::backdrop{background:#050509b8;backdrop-filter:blur(3px)}.dialog-inner{padding:22px}.dialog-inner h2{font-size:17px;margin:0 0 7px}.dialog-inner p{color:var(--muted);margin:0 0 20px}.dialog-actions{display:flex;justify-content:flex-end;gap:8px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@media(max-width:1050px){.board{grid-template-columns:repeat(2,minmax(220px,1fr))}}@media(max-width:680px){main{padding:20px 14px 44px}.topbar{align-items:flex-start}.top-actions{flex-wrap:wrap;justify-content:flex-end}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.board{grid-template-columns:1fr}.form-grid{grid-template-columns:1fr}.form-grid .wide{grid-column:auto}.subhead{margin-left:0}.brand{font-size:14px}}
+:root{color-scheme:dark;--bg:#0b0c0f;--panel:#121419;--panel-2:#17191f;--line:#2a2d35;--line-strong:#3b3f4a;--ink:#f7f7f8;--muted:#9a9ca5;--subtle:#747781;--purple:#a78bfa;--purple-strong:#8b5cf6;--green:#5ee6a8;--yellow:#f7ca70;--red:#fb7185;--blue:#7dd3fc;--radius:12px}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 18% -12%,#202037 0,#0b0c0f 42rem);color:var(--ink);font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--purple);outline-offset:2px}main{max-width:1440px;margin:0 auto;padding:28px clamp(16px,4vw,56px) 64px}.icon-button,.secondary,.primary,.danger{border:1px solid var(--line);background:var(--panel-2);color:var(--ink);border-radius:8px;padding:8px 12px;min-height:40px}.icon-button{display:grid;place-items:center;padding:8px;min-width:40px}.icon-button svg{width:16px;height:16px;fill:currentColor}.primary{background:var(--purple-strong);border-color:#a78bfa66}.primary:hover{background:#9b73fa}.secondary:hover,.icon-button:hover{border-color:var(--line-strong);background:#20232c}.danger{color:#ff9cab;border-color:#763644}.danger:hover{background:#321820}.tabs{display:flex;gap:3px;border-bottom:1px solid var(--line)}.tab{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:11px 14px;margin-bottom:-1px}.tab[aria-selected=true]{color:var(--ink);border-bottom-color:var(--purple)}.tab-panel{display:none}.tab-panel.active{display:block}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:22px 0}.metric{background:#111319aa;border:1px solid var(--line);border-radius:var(--radius);padding:16px}.metric-label{color:var(--muted);font-size:12px}.metric-value{font-size:26px;font-weight:650;letter-spacing:-.04em;margin-top:4px}.metric-note{color:var(--subtle);font-size:12px;margin-top:2px}.section-head{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:26px 0 12px}.section-head h2{font-size:16px;margin:0;letter-spacing:-.02em}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.field,.select{border:1px solid var(--line);background:#0e1014;color:var(--ink);border-radius:8px;padding:8px 10px;min-width:0;min-height:40px}.field::placeholder{color:var(--subtle)}.number{width:88px}.panel{background:#111319aa;border:1px solid var(--line);border-radius:var(--radius);padding:16px}.board{display:grid;grid-template-columns:repeat(4,minmax(220px,1fr));gap:12px;align-items:start}.lane{min-height:130px;background:#101116aa;border:1px solid var(--line);border-radius:var(--radius);padding:12px}.lane-head{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}.lane-count{color:var(--subtle);font-variant-numeric:tabular-nums}.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px;margin-top:10px;box-shadow:0 5px 16px #00000017}.card:hover{border-color:#4a4e5a}.card-title{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.pr{font-size:14px;font-weight:620;overflow-wrap:anywhere}.repo{color:var(--muted);font-size:12px;overflow-wrap:anywhere}.status-dot{width:7px;height:7px;border-radius:50%;background:var(--subtle);margin-top:6px;flex:none}.status-dot.running{background:var(--blue);box-shadow:0 0 0 4px #7dd3fc18}.status-dot.queued{background:var(--yellow)}.status-dot.done{background:var(--green)}.status-dot.stopped{background:var(--red)}.status-dot.waiting{background:var(--purple)}.card-meta{color:var(--subtle);font-size:12px;margin-top:9px;display:flex;gap:7px;flex-wrap:wrap}.chip{border:1px solid var(--line);border-radius:999px;padding:2px 7px;color:var(--muted);font-size:11px}.card-actions{display:flex;gap:7px;align-items:center;margin-top:12px}.card-actions .select{padding:6px 8px;font-size:12px;flex:1}.small-button{padding:6px 9px;font-size:12px}
+.settings-note{color:var(--subtle);font-size:12px;margin:0}
+.concurrency-note{text-align:right;margin-top:-6px}.empty{padding:22px 8px;color:var(--subtle);font-size:13px;text-align:center}.inline-message{min-height:20px;color:var(--muted);font-size:13px;margin:12px 0}.error{color:#ff9cab}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:var(--radius)}table{border-collapse:collapse;width:100%;min-width:700px}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line)}th{color:var(--subtle);font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:550}td{color:var(--muted)}tr:last-child td{border-bottom:0}.repo-name,.session-name{color:var(--ink);font-weight:600}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.form-grid .wide{grid-column:1/-1}.form-label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:12px}.check{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}.check input{accent-color:var(--purple)}dialog{border:1px solid var(--line-strong);border-radius:14px;background:#171920;color:var(--ink);padding:0;width:min(420px,calc(100vw - 32px));box-shadow:0 24px 90px #000b}dialog::backdrop{background:#050509b8;backdrop-filter:blur(3px)}.dialog-inner{padding:22px}.dialog-inner h2{font-size:17px;margin:0 0 7px}.dialog-inner p{color:var(--muted);margin:0 0 20px}.dialog-actions{display:flex;justify-content:flex-end;gap:8px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@media(max-width:1050px){.board{grid-template-columns:repeat(2,minmax(220px,1fr))}}@media(max-width:680px){main{padding:20px 14px 44px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.board{grid-template-columns:1fr}.form-grid{grid-template-columns:1fr}.form-grid .wide{grid-column:auto}}
 </style><style>
 /* VoltAgent awesome-design-md / linear.app: literal dark-system override. */
-:root{--bg:#010102;--panel:#0f1011;--panel-2:#141516;--line:#23252a;--line-strong:#23252a;--ink:#f7f8f8;--muted:#a0a0a8;--subtle:#6f7078;--purple:#5e6ad2;--purple-strong:#828fff;--green:#5e6ad2;--yellow:#828fff;--red:#5e6ad2;--blue:#828fff;--radius:8px}body{background:#010102}.brand-mark{display:none}.subhead{margin-left:0}.danger{background:transparent;border-color:#b83b4b;color:#fb7185}.danger:hover{background:#3a151b;border-color:#e05262;color:#fecdd3}
+:root{--bg:#010102;--panel:#0f1011;--panel-2:#141516;--line:#23252a;--line-strong:#23252a;--ink:#f7f8f8;--muted:#a0a0a8;--subtle:#6f7078;--purple:#5e6ad2;--purple-strong:#828fff;--green:#5e6ad2;--yellow:#828fff;--red:#5e6ad2;--blue:#828fff;--radius:8px}body{background:#010102}.danger{background:transparent;border-color:#b83b4b;color:#fb7185}.danger:hover{background:#3a151b;border-color:#e05262;color:#fecdd3}
 .status-dot{display:none}.card-title{align-items:flex-start}.card-top-actions{display:flex;gap:6px;margin-left:auto}.card-top-actions .icon-button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:grid;place-items:center;border-radius:50%}.card-top-actions svg{width:15px;height:15px;fill:currentColor}.card-top-actions .danger{color:#fb7185}.card-top-actions .danger:hover{color:#fecdd3}
 .chip.verdict-changes{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}.chip.verdict-approved{background:#153b2b;border-color:#2f8d62;color:#c9f7df}.chip.verdict-ci{background:#4a3916;border-color:#a77b20;color:#fff0b8}.chip.verdict-merged{background:#302152;border-color:#7250b5;color:#e4d8ff}
+.chip.queued-review-requested{background:#3b3d45;border-color:#777985;color:#f0f1f4}.chip.queued-ci-running{background:#4a3916;border-color:#a77b20;color:#fff0b8}.chip.queued-ci-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}.chip.queued-ready{background:#153b2b;border-color:#2f8d62;color:#c9f7df}
 .card-subline{margin-top:3px;color:var(--subtle);font-size:12px;line-height:1.35}.card-subline span{display:block}
 .board-status{display:flex;align-items:center;gap:12px;margin-bottom:16px}.board-status .inline-message{margin:0;min-width:0;overflow-wrap:anywhere}.card-sort{margin-left:auto;flex-shrink:0;display:inline-flex;align-items:center;gap:6px}.card-sort svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7}.card-sort[aria-pressed="true"] svg{transform:scaleY(-1)}
 .card-actions select.select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 17px) center,calc(100% - 12px) center;background-size:5px 5px;background-repeat:no-repeat}
@@ -425,28 +513,240 @@ function renderDashboard(): string {
 .table-wrap table{font-size:13px}.table-wrap th,.table-wrap td,.table-wrap td *{font-size:inherit}.execution-table{min-width:850px}.execution-table th{white-space:nowrap}.execution-table td{vertical-align:top}.execution-table td:first-child{min-width:180px}.execution-table .execution-status{min-width:260px;max-width:440px}.execution-table a{color:var(--ink);text-decoration:none}.execution-table a:hover{text-decoration:underline}.execution-meta{color:var(--muted);margin-top:6px;overflow-wrap:anywhere}.execution-summary{margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere}.execution-time{white-space:nowrap;font-variant-numeric:tabular-nums}.execution-time time{display:block}.chip.execution-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:0.01ms!important}}
 </style></head><body><main>
-<header class="topbar"><div><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h14v3H8v4h8v3H8v6H5V4Zm10 0h4v3h-4V4Z"/></svg></span><span>Parang control center</span></div><p class="subhead">Review operations at a glance</p></div></header>
-<nav class="tabs" aria-label="Dashboard sections"><button class="tab" type="button" data-tab="overview" aria-selected="true">Overview</button><button class="tab" type="button" data-tab="reviews" aria-selected="false">Reviews</button><button class="tab" type="button" data-tab="repositories" aria-selected="false">Repositories</button></nav>
-<section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div><div class="metric-note">running now</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div><div class="metric-note">awaiting review</div></div><div class="metric"><div class="metric-label">Completed</div><div class="metric-value" id="metric-completed">—</div><div class="metric-note">current-head reviews</div></div><div class="metric"><div class="metric-label">Inactive</div><div class="metric-value" id="metric-inactive">—</div><div class="metric-note">inactive lane</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><label class="sr-only" for="concurrency">Concurrency target</label><input class="field number" id="concurrency" type="number" min="0" max="32" step="1" required inputmode="numeric" placeholder="Concurrency"><button class="secondary small-button" id="save-concurrency" type="button">Save</button></div></div><div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><button class="secondary small-button card-sort" id="sort-cards" type="button" aria-label="Newest first; sort PR cards oldest first" aria-pressed="false" title="Newest changes first. Switch to oldest changes first."><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v14m-3-3 3 3 3-3M10 5h8M10 10h6M10 15h3"/></svg><span id="sort-cards-label">Newest first</span></button></div><div id="board" class="board" aria-live="polite"></div></section>
+<nav class="tabs" aria-label="Dashboard sections"><button class="tab" type="button" data-tab="overview" aria-selected="true">Overview</button><button class="tab" type="button" data-tab="reviews" aria-selected="false">Reviews</button><button class="tab" type="button" data-tab="repositories" aria-selected="false">Settings</button></nav>
+<section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div></div><div class="metric"><div class="metric-label">Completed</div><div class="metric-value" id="metric-completed">—</div></div><div class="metric"><div class="metric-label">Inactive</div><div class="metric-value" id="metric-inactive">—</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><label class="sr-only" for="concurrency">Concurrency target</label><input class="field number" id="concurrency" type="number" min="0" max="32" step="1" required inputmode="numeric" placeholder="Concurrency"><button class="secondary small-button" id="save-concurrency" type="button">Save</button></div></div><p class="settings-note concurrency-note">Saved in the database; config.toml is not used for these settings.</p><p class="inline-message error" id="update-hold" role="status" hidden></p><div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><button class="secondary small-button card-sort" id="sort-cards" type="button" aria-label="Newest first; sort PR cards oldest first" aria-pressed="false" title="Newest changes first. Switch to oldest changes first."><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v14m-3-3 3 3 3-3M10 5h8M10 10h6M10 15h3"/></svg><span id="sort-cards-label">Newest first</span></button></div><div id="board" class="board" aria-live="polite"></div></section>
 <section class="tab-panel" data-panel="reviews"><div class="section-head"><h2>Manual review request</h2></div><p class="inline-message" id="review-message" role="status" aria-live="polite"></p><form id="review-form" class="panel"><label class="form-label" for="review-url">Pull request URL<input class="field" id="review-url" name="pullRequestUrl" type="url" required placeholder="https://github.com/org/repository/pull/123"></label><div class="card-actions"><button class="primary" type="submit">Queue review</button></div></form><div class="section-head"><h2>Review executions</h2><button class="secondary" id="refresh-sessions" type="button">Refresh</button></div><p class="inline-message">Latest 200 execution attempts. Queued requests appear in Overview. Times use your browser's local time zone.</p><p class="inline-message" id="sessions-message" role="status" aria-live="polite"></p><div id="sessions" class="table-wrap"><div class="empty">Loading review executions…</div></div></section>
-<section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label">ID<input class="field" name="id" required pattern="[A-Za-z0-9._-]{1,128}"></label><label class="form-label">External ID<input class="field" name="externalId" required placeholder="org/repository"></label><label class="form-label">Owner<input class="field" name="owner" required></label><label class="form-label">Name<input class="field" name="name" required></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Enable pull request reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="commentOnSelfReview" type="checkbox" checked> Comment on self review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
+<section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><p class="settings-note">Saved in the database; config.toml is not used for these settings.</p><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label wide">Repository URL<input class="field" name="repositoryUrl" type="url" required placeholder="https://github.com/owner/repository"></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Automatic reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="commentOnSelfReview" type="checkbox" checked> Comment on self review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
 </main><dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title"><div class="dialog-inner"><h2 id="stop-title">Stop this review?</h2><p id="stop-copy">This cancels the durable review and stops active runtime work.</p><div class="dialog-actions"><button class="secondary" id="stop-close" type="button">Keep running</button><button class="danger" id="stop-confirm" type="button">Stop review</button></div></div></dialog><dialog id="dismiss-dialog" aria-modal="true" aria-labelledby="dismiss-title"><div class="dialog-inner"><h2 id="dismiss-title">Dismiss this merged review?</h2><p id="dismiss-copy">This durably hides the merged PR evidence from every dashboard lane. It reappears only if the pull request genuinely reopens on GitHub.</p><div class="dialog-actions"><button class="secondary" id="dismiss-close" type="button">Keep visible</button><button class="danger" id="dismiss-confirm" type="button">Dismiss</button></div></div></dialog>
 <script>
 const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null,refreshSequence:0,refreshInFlight:0,cardSortDirection:'desc'};
 const message=$('message');
-const redundantCardCopy=new Set(['Review is running.','Queued for review.','Waiting for CI checks to finish.','Review requested · awaiting CI observation.','CI observed · awaiting admission.','Publication retry is deferred.','Publication requires reconciliation.']);
 const priorityLabels=new Map([['100','P0'],['50','P1'],['0','P2'],['-50','P3']]);
 function relabelPriorityOptions(root){root.querySelectorAll('select.select option').forEach(option=>{const label=priorityLabels.get(option.value);if(label&&option.textContent!==label)option.textContent=label})}
 function say(node,text,error=false){node.textContent=text;node.classList.toggle('error',error)}
-async function call(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options});let body=null;try{body=await response.json()}catch{}if(!response.ok)throw new Error(body&&body.error||'Request failed ('+response.status+')');return body}
+async function call(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options});let body=null;try{body=await response.json()}catch{}if(!response.ok){const message=body&&typeof body.error==='string'?body.error:'Request failed ('+response.status+')';throw new Error(body&&typeof body.diagnosticId==='string'?message+' [diagnostic '+body.diagnosticId+']':message)}return body}
 function jsonOptions(body){return {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}}
 function busyElement(target){return target&&target.matches('input,select,textarea,[contenteditable=true]')}
 function enterBusy(event){if(busyElement(event.target))state.busy++}
 function leaveBusy(event){if(busyElement(event.target))setTimeout(()=>{state.busy=Math.max(0,state.busy-1);if(state.busy===0&&state.refreshPending&&!$('stop-dialog').open&&!$('dismiss-dialog').open){state.refreshPending=false;void refresh()}},0)}
 document.addEventListener('focusin',enterBusy);document.addEventListener('focusout',leaveBusy);
 
-function renderTypedCard(item){const el=document.createElement('article');el.className='card';const title=document.createElement('div');title.className='card-title';const copy=document.createElement('div');const pr=document.createElement('div');pr.className='pr';pr.textContent='#'+String(item.pullRequestNumber??'—');const repo=document.createElement('div');repo.className='repo';repo.textContent=String(item.repositoryId??'Unknown repository');const subline=document.createElement('div');subline.className='card-subline';if(item.authorLogin){const author=document.createElement('span');author.textContent='@'+String(item.authorLogin).replace(/^@/,'');subline.append(author)}if(item.kind==='COMPLETED'&&item.submittedAt){const reviewed=new Date(item.submittedAt);if(!Number.isNaN(reviewed.getTime())){const stamp=document.createElement('span');stamp.textContent=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(reviewed);subline.append(stamp)}}copy.append(pr);if(subline.childNodes.length)copy.append(subline);copy.append(repo);const dot=document.createElement('span');dot.className='status-dot '+(item.lane==='Queued'?'queued':item.lane==='In progress'?'running':item.lane==='Completed'?'done':'stopped');dot.setAttribute('aria-hidden','true');title.append(copy,dot);const topActions=document.createElement('div');topActions.className='card-top-actions';const iconSvg=pathData=>{const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');const path=document.createElementNS('http://www.w3.org/2000/svg','path');path.setAttribute('d',pathData);svg.append(path);return svg};const iconButton=(className,titleText,ariaLabel,pathData,onclick)=>{const button=document.createElement('button');button.className=className;button.type='button';button.title=titleText;button.setAttribute('aria-label',ariaLabel);button.append(iconSvg(pathData));button.onclick=onclick;return button};const closeIcon='M6.4 7.8 7.8 6.4 12 10.6 16.2 6.4 17.6 7.8 13.4 12 17.6 16.2 16.2 17.6 12 13.4 7.8 17.6 6.4 16.2 10.6 12Z';if(item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')){const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));topActions.append(stop)}if(item.kind==='INACTIVE'&&item.jobId&&item.retryable===true){const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{try{await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(retry)}if(item.kind==='COMPLETED'&&item.mergedWithoutFix){const dismiss=iconButton('icon-button dismiss-button','Dismiss merged review','Dismiss merged review #'+String(item.pullRequestNumber),closeIcon,()=>openDismiss(item));topActions.append(dismiss)}if(item.kind==='COMPLETED'&&item.lane==='Completed'){const hide=iconButton('icon-button dismiss-button','Hide completed card','Hide completed card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{try{await call('/dashboard/api/dismiss-completed',jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(hide)}if(item.kind==='INACTIVE'&&item.tag==='STOPPED'&&item.jobId&&item.stopToken){const hideStopped=iconButton('icon-button dismiss-button','Hide stopped card','Hide stopped card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{try{await call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(hideStopped)}const link=document.createElement('a');link.className='icon-button pr-link-button';link.href=item.pullRequestUrl;link.target='_blank';link.rel='noopener noreferrer';link.title='Open pull request';link.setAttribute('aria-label','Open GitHub pull request #'+String(item.pullRequestNumber)+' in a new tab');const linkSvg=document.createElementNS('http://www.w3.org/2000/svg','svg');linkSvg.setAttribute('viewBox','0 0 24 24');linkSvg.setAttribute('aria-hidden','true');const linkPath=document.createElementNS('http://www.w3.org/2000/svg','path');linkPath.setAttribute('d','M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42L17.59 5H14V3ZM5 5h6v2H7v10h10v-4h2v6H5V5Z');linkSvg.append(linkPath);link.append(linkSvg);topActions.append(link);title.append(topActions);el.append(title);const meta=document.createElement('div');meta.className='card-meta';const chip=document.createElement('span');chip.className='chip';chip.textContent=String(item.kind==='QUEUED'?item.gate.tag:item.tag);if(item.kind==='COMPLETED'&&item.mergedWithoutFix)chip.classList.add('verdict-merged');if(item.kind==='COMPLETED'&&item.tag==='CHANGES REQUESTED')chip.classList.add('verdict-changes');if(item.kind==='COMPLETED'&&item.tag==='APPROVED')chip.classList.add('verdict-approved');if(item.kind==='RUNNING'||(item.kind==='QUEUED'&&(item.gate.kind==='CI_RUNNING'||item.kind==='REQUESTED_AWAITING_CI'||item.kind==='REQUESTED_AWAITING_ADMISSION'||item.kind==='CI_BLOCKED')))chip.classList.add('verdict-ci');meta.append(chip);if(item.headSha){const sha=document.createElement('span');sha.className='chip';sha.textContent=String(item.headSha).slice(0,8);meta.append(sha)}el.append(meta);const text=item.kind==='QUEUED'?item.gate.copy:item.copy;if(text&&item.lane!=='Completed'&&!redundantCardCopy.has(String(text))){const note=document.createElement('div');note.className='inline-message';note.textContent=String(text);el.append(note)}if(item.kind==='INACTIVE'&&item.reason){const reason=document.createElement('div');reason.className='inline-message error';reason.textContent=String(item.reason);el.append(reason)}if((item.kind==='QUEUED'||item.kind==='PUBLICATION_RETRYING')&&item.retryNotBefore){const retryAt=document.createElement('div');retryAt.className='metric-note';retryAt.textContent='Retry after '+String(item.retryNotBefore);el.append(retryAt)}if(item.kind==='QUEUED'&&item.cancellable&&item.jobId&&typeof item.priority==='number'){const actions=document.createElement('div');actions.className='card-actions';const select=document.createElement('select');select.className='select';select.setAttribute('aria-label','Priority for '+String(item.repositoryId)+' #'+String(item.pullRequestNumber));[['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;if(Number(item.priority)===Number(value))option.selected=true;select.append(option)});select.onchange=async()=>{try{await call('/dashboard/api/priority',jsonOptions({jobId:item.jobId,priority:Number(select.value)}));say(message,'Priority updated');await refresh(true)}catch(error){say(message,error.message,true)}};actions.append(select);el.append(actions)}return el}
-function drawCards(status){state.lastStatus=status;const cards=status.cards;renderCardBoard(cards);const concurrency=status.concurrency||{};const active=Number(concurrency.active??cards.filter(item=>item.kind==='RUNNING').length);const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;say(message,'Updated '+new Date().toLocaleTimeString())}
+function renderTypedCard(item){
+  const el=document.createElement('article');
+  el.className='card';
+  const title=document.createElement('div');
+  title.className='card-title';
+  const copy=document.createElement('div');
+  const pr=document.createElement('div');
+  pr.className='pr';
+  pr.textContent='#'+String(item.pullRequestNumber??'—');
+  const repo=document.createElement('div');
+  repo.className='repo';
+  const repositoryLabel=item.repositoryLabel??'Repository unavailable';
+  repo.textContent=repositoryLabel;
+  const subline=document.createElement('div');
+  subline.className='card-subline';
+  if(item.authorLogin){
+    const author=document.createElement('span');
+    author.textContent='@'+String(item.authorLogin).replace(/^@/,'');
+    subline.append(author);
+  }
+  if(item.kind==='COMPLETED'&&item.submittedAt){
+    const reviewed=new Date(item.submittedAt);
+    if(!Number.isNaN(reviewed.getTime())){
+      const stamp=document.createElement('span');
+      stamp.textContent=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(reviewed);
+      subline.append(stamp);
+    }
+  }
+  copy.append(pr);
+  if(subline.childNodes.length)copy.append(subline);
+  copy.append(repo);
+  const dot=document.createElement('span');
+  dot.className='status-dot '+(item.lane==='Queued'?'queued':item.lane==='In progress'?'running':item.lane==='Completed'?'done':'stopped');
+  dot.setAttribute('aria-hidden','true');
+  title.append(copy,dot);
+  const topActions=document.createElement('div');
+  topActions.className='card-top-actions';
+  const iconSvg=pathData=>{
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('viewBox','0 0 24 24');
+    svg.setAttribute('aria-hidden','true');
+    const path=document.createElementNS('http://www.w3.org/2000/svg','path');
+    path.setAttribute('d',pathData);
+    svg.append(path);
+    return svg;
+  };
+  const iconButton=(className,titleText,ariaLabel,pathData,onclick)=>{
+    const button=document.createElement('button');
+    button.className=className;
+    button.type='button';
+    button.title=titleText;
+    button.setAttribute('aria-label',ariaLabel);
+    button.append(iconSvg(pathData));
+    button.onclick=onclick;
+    return button;
+  };
+  const closeIcon='M6.4 7.8 7.8 6.4 12 10.6 16.2 6.4 17.6 7.8 13.4 12 17.6 16.2 16.2 17.6 12 13.4 7.8 17.6 6.4 16.2 10.6 12Z';
+  if(item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')){
+    const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));
+    topActions.append(stop);
+  }
+  if(item.jobId&&(item.retryable===true||item.unresolvedPost===true)){
+    const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{
+      try{
+        if(item.unresolvedPost===true){
+          if(!window.confirm('Check the pull request on GitHub first. If no Parang review was posted for this head, retry; if one was posted, this posts a second one.'))return;
+          await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId,unresolvedPost:true,headSha:item.headSha}));
+        }else await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    });
+    topActions.append(retry);
+  }
+  if(item.kind==='COMPLETED'&&item.mergedWithoutFix){
+    const dismiss=iconButton('icon-button dismiss-button','Dismiss merged review','Dismiss merged review #'+String(item.pullRequestNumber),closeIcon,()=>openDismiss(item));
+    topActions.append(dismiss);
+  }
+  if(item.kind==='COMPLETED'&&item.lane==='Completed'){
+    const hide=iconButton('icon-button dismiss-button','Hide completed card','Hide completed card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{
+      try{
+        await call('/dashboard/api/dismiss-completed',jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha}));
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    });
+    topActions.append(hide);
+  }
+  if(item.kind==='INACTIVE'&&item.tag==='STOPPED'&&item.jobId&&item.stopToken){
+    const hideStopped=iconButton('icon-button dismiss-button','Hide stopped card','Hide stopped card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{
+      try{
+        await call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}));
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    });
+    topActions.append(hideStopped);
+  }
+  const link=document.createElement('a');
+  link.className='icon-button pr-link-button';
+  link.href=item.pullRequestUrl;
+  link.target='_blank';
+  link.rel='noopener noreferrer';
+  link.title='Open pull request';
+  link.setAttribute('aria-label','Open GitHub pull request #'+String(item.pullRequestNumber)+' in a new tab');
+  const linkSvg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  linkSvg.setAttribute('viewBox','0 0 24 24');
+  linkSvg.setAttribute('aria-hidden','true');
+  const linkPath=document.createElementNS('http://www.w3.org/2000/svg','path');
+  linkPath.setAttribute('d','M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42L17.59 5H14V3ZM5 5h6v2H7v10h10v-4h2v6H5V5Z');
+  linkSvg.append(linkPath);
+  link.append(linkSvg);
+  topActions.append(link);
+  title.append(topActions);
+  el.append(title);
+  const meta=document.createElement('div');
+  meta.className='card-meta';
+  let presentation;
+  if(item.kind==='REQUESTED_AWAITING_CI'){
+    presentation=item.ciRunning===true
+      ? {label:'CI in progress',className:'queued-ci-running'}
+      : {label:'Review requested',className:'queued-review-requested'};
+  }else if(item.kind==='REQUESTED_AWAITING_ADMISSION'){
+    if(item.ciRunning===true){
+      presentation={label:'CI in progress',className:'queued-ci-running'};
+    }else if(item.ciRunning!==false||!item.ciStatus){
+      presentation={label:'Review requested',className:'queued-review-requested'};
+    }else{
+      presentation={label:'Ready',className:'queued-ready'};
+    }
+  }else if(item.kind==='CI_BLOCKED'){
+    presentation={
+      label:'CI failed',
+      className:'queued-ci-failed',
+    };
+  }else if(item.kind==='QUEUED'){
+    const ciObservation=item.ciObservation;
+    if(ciObservation){
+      if(ciObservation.running||(ciObservation.policyCurrent===true&&ciObservation.status==='PENDING')){
+        presentation={label:'CI in progress',className:'queued-ci-running'};
+      }else if(ciObservation.policyCurrent!==true){
+        presentation={label:'Review requested',className:'queued-review-requested'};
+      }else if(ciObservation.requirePassedCi&&ciObservation.status!=='PASSED'){
+        presentation={label:'CI failed',className:'queued-ci-failed'};
+      }else{
+        presentation={label:'Ready',className:'queued-ready'};
+      }
+    }else if(item.ciBypass===true){
+      presentation={label:'Ready',className:'queued-ready'};
+    }else{
+      presentation={label:'Review requested',className:'queued-review-requested'};
+    }
+  }
+  const chip=document.createElement('span');
+  chip.className='chip';
+  chip.textContent=presentation?presentation.label:String(item.kind==='QUEUED'?item.gate.tag:item.tag);
+  if(presentation?.className)chip.classList.add(presentation.className);
+  if(item.kind==='COMPLETED'&&item.mergedWithoutFix)chip.classList.add('verdict-merged');
+  if(item.kind==='COMPLETED'&&item.tag==='CHANGES REQUESTED')chip.classList.add('verdict-changes');
+  if(item.kind==='COMPLETED'&&item.tag==='APPROVED')chip.classList.add('verdict-approved');
+  if(item.kind==='RUNNING')chip.classList.add('verdict-ci');
+  meta.append(chip);
+  if(item.headSha){
+    const sha=document.createElement('span');
+    sha.className='chip';
+    sha.textContent=String(item.headSha).slice(0,8);
+    meta.append(sha);
+  }
+  el.append(meta);
+  if(item.kind==='OWNER_CONFIRMATION'){
+    const note=document.createElement('div');
+    note.className='inline-message';
+    note.textContent='No formal verdict was published.';
+    el.append(note);
+  }
+  if(item.kind==='INACTIVE'&&item.reason){
+    const reason=String(item.reason);
+    if(reason!==String(item.tag)&&!(item.tag==='STOPPED'&&reason==='Stopped by operator.')){
+      const detail=document.createElement('div');
+      detail.className='inline-message'+(item.tag==='FAILED'?' error':'');
+      detail.textContent=reason;
+      el.append(detail);
+    }
+  }
+  const retryNotBefore=item.kind==='QUEUED'
+    ? item.retryNotBefore??item.gate?.retryNotBefore
+    : item.retryNotBefore;
+  if((item.kind==='QUEUED'||item.kind==='PUBLICATION_RETRYING')&&retryNotBefore){
+    const retryAt=document.createElement('div');
+    retryAt.className='metric-note';
+    retryAt.textContent='Retry after '+String(retryNotBefore);
+    el.append(retryAt);
+  }
+  if(item.kind==='QUEUED'&&item.cancellable&&item.jobId&&typeof item.priority==='number'){
+    const actions=document.createElement('div');
+    actions.className='card-actions';
+    const select=document.createElement('select');
+    select.className='select';
+    select.setAttribute('aria-label','Priority for '+repositoryLabel+' #'+String(item.pullRequestNumber));
+    [['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{
+      const option=document.createElement('option');
+      option.value=value;
+      option.textContent=label;
+      if(Number(item.priority)===Number(value))option.selected=true;
+      select.append(option);
+    });
+    select.onchange=async()=>{
+      try{
+        await call('/dashboard/api/priority',jsonOptions({jobId:item.jobId,priority:Number(select.value)}));
+        say(message,'Priority updated');
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    };
+    actions.append(select);
+    el.append(actions);
+  }
+  return el;
+}
+function drawCards(status){state.lastStatus=status;const cards=status.cards;renderCardBoard(cards);const concurrency=status.concurrency||{};const active=Number(concurrency.active??cards.filter(item=>item.kind==='RUNNING').length);const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;const hold=status.updateHold,holdNote=$('update-hold');holdNote.hidden=!hold;holdNote.textContent=hold?(hold.kind==='rollback'?'Rollback ':'Update ')+hold.id+' to '+hold.target+' holds concurrency at 0 ('+hold.phase+'). It restores '+(hold.savedConcurrency??'the default')+' when it ends; see parang update --status.':'';say(message,'Updated '+new Date().toLocaleTimeString())}
 function sortedCards(cards,direction){
   return [...cards].sort((left,right)=>{
     const a=typeof left.updatedAt==='string'?Date.parse(left.updatedAt):NaN,b=typeof right.updatedAt==='string'?Date.parse(right.updatedAt):NaN;
@@ -458,7 +758,8 @@ function sortedCards(cards,direction){
 function renderCardBoard(cards){
   const groups=new Map([['In progress',[]],['Queued',[]],['Completed',[]],['Inactive',[]]]);
   sortedCards(cards,state.cardSortDirection).forEach(item=>{const lane=groups.get(item.lane);if(lane)lane.push(item)});
-  const board=$('board');board.replaceChildren();
+  const board=$('board');
+  board.replaceChildren();
   groups.forEach((items,name)=>{
     const lane=document.createElement('section');lane.className='lane';
     const head=document.createElement('div');head.className='lane-head';const label=document.createElement('span');label.textContent=name;
@@ -503,13 +804,13 @@ function closeStop(){state.dialogJob=null;const dialog=$('stop-dialog');if(typeo
 $('stop-close').onclick=closeStop;$('stop-dialog').addEventListener('cancel',event=>{event.preventDefault();closeStop()});$('stop-dialog').addEventListener('keydown',event=>{if(event.key!=='Tab')return;const focusables=Array.from($('stop-dialog').querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter(node=>!node.disabled);if(!focusables.length)return;const first=focusables[0],last=focusables[focusables.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}});$('stop-confirm').onclick=confirmStop;function openDismiss(job){state.dismissJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('dismiss-copy').textContent='Dismiss merged review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? This hides this exact merged evidence epoch until GitHub records new evidence.';const dialog=$('dismiss-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('dismiss-close').focus(),0)}
 function closeDismiss(){state.dismissJob=null;const dialog=$('dismiss-dialog');if(typeof dialog.close==='function')dialog.close();else dialog.removeAttribute('open');const focusReturn=state.focusReturn;state.focusReturn=null;if(focusReturn&&focusReturn.isConnected)focusReturn.focus();else document.querySelector('.tab[aria-selected="true"]')?.focus();if(state.refreshPending&&state.busy===0){state.refreshPending=false;void refresh()}}
 $('dismiss-close').onclick=closeDismiss;$('dismiss-dialog').addEventListener('cancel',event=>{event.preventDefault();closeDismiss()});$('dismiss-dialog').addEventListener('keydown',event=>{if(event.key!=='Tab')return;const focusables=Array.from($('dismiss-dialog').querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter(node=>!node.disabled);if(!focusables.length)return;const first=focusables[0],last=focusables[focusables.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}});$('dismiss-confirm').onclick=async()=>{const job=state.dismissJob;if(!job)return;try{await call('/dashboard/api/dismiss',jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha}));closeDismiss();say(message,'Merged review dismissed');await refresh(true)}catch(error){closeDismiss();say(message,error.message,true);await refresh(true)}};
-$('save-concurrency').onclick=async()=>{const input=$('concurrency'),value=input.valueAsNumber;if(input.value.trim()===''||!Number.isSafeInteger(value)||value<0||value>32){say(message,'Concurrency target must be an integer between 0 and 32.',true);return}try{const result=await call('/dashboard/api/concurrency',jsonOptions({value}));say(message,result.active>result.target?'Target saved; active reviews will drain.':'Concurrency updated');await refresh(true)}catch(error){say(message,error.message,true)}};
+$('save-concurrency').onclick=async()=>{const input=$('concurrency'),value=input.valueAsNumber;if(input.value.trim()===''||!Number.isSafeInteger(value)||value<0||value>32){say(message,'Concurrency target must be an integer between 0 and 32.',true);return}try{const result=await call('/dashboard/api/concurrency',jsonOptions({value}));say(message,result.heldByUpdate??(result.active>result.target?'Target saved; active reviews will drain.':'Concurrency updated'));await refresh(true)}catch(error){say(message,error.message,true)}};
 function selectTab(name,persist=true){if(!['overview','reviews','repositories'].includes(name))name='overview';document.querySelectorAll('.tab').forEach(tab=>tab.setAttribute('aria-selected',tab.dataset.tab===name?'true':'false'));document.querySelectorAll('.tab-panel').forEach(panel=>panel.classList.toggle('active',panel.dataset.panel===name));if(persist)history.replaceState(null,'','#'+name);if(name==='repositories')refreshRepositories();if(name==='reviews')refreshSessions()}
 document.querySelectorAll('.tab').forEach(tab=>tab.onclick=()=>selectTab(tab.dataset.tab));
-$('review-form').onsubmit=async event=>{event.preventDefault();const url=$('review-url').value.trim();try{const result=await call('/dashboard/api/reviews',jsonOptions({pullRequestUrl:url}));say($('review-message'),result.status==='duplicate'?'Review already queued.':result.status==='stale'?'Review request is stale.':'Review queued.');$('review-url').value='';await refresh(true)}catch(error){say($('review-message'),error.message,true)}};
+$('review-form').onsubmit=async event=>{event.preventDefault();const url=$('review-url').value.trim();try{const result=await call('/dashboard/api/reviews',jsonOptions({pullRequestUrl:url}));say($('review-message'),typeof result.message==='string'?result.message:'Review queued.');$('review-url').value='';await refresh(true)}catch(error){say($('review-message'),error.message,true)}};
 function rows(value){if(Array.isArray(value))return value;if(value&&Array.isArray(value.repositories))return value.repositories;return []}
-async function refreshRepositories(){const root=$('repositories');try{const [list,status]=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);const repos=rows(list),statuses=new Map(rows(status).map(item=>[item.id,item]));if(!repos.length){root.innerHTML='<div class="empty">No repositories configured.</div>';return}const table=document.createElement('table');table.innerHTML='<thead><tr><th>Repository</th><th>State</th><th>Queued</th><th>Pending CI</th><th data-policy-heading="true">Require passed CI</th><th data-webhook-heading="true">Webhook</th><th></th></tr></thead>';const body=document.createElement('tbody');repos.forEach(repo=>{const row=document.createElement('tr'),state= statuses.get(repo.id);const name=document.createElement('td'),nameValue=document.createElement('span');nameValue.className='repo-name';nameValue.textContent=String(repo.externalId||repo.id);name.append(nameValue);const stateCell=document.createElement('td');stateCell.textContent=repo.enabled===false?'Disabled':'Enabled';const queued=document.createElement('td');queued.textContent=String(state?.queuedReviews??0);const pending=document.createElement('td');pending.textContent=String(state?.pendingCi??0);const action=document.createElement('td');const button=document.createElement('button');button.className=repo.enabled===false?'secondary small-button':'danger small-button';button.textContent=repo.enabled===false?'Enable':'Disable';button.onclick=async()=>{if(repo.enabled===false){say($('repository-message'),'Enable is available through the CLI policy flow.');return}try{await call('/dashboard/api/repositories/'+encodeURIComponent(repo.id),{method:'DELETE'});say($('repository-message'),'Repository disabled.');await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};action.append(button);const policyCell=document.createElement('td');policyCell.dataset.policyCell='true';const webhookCell=document.createElement('td');webhookCell.dataset.webhookCell='true';row.append(name,stateCell,queued,pending,policyCell,webhookCell,action);body.append(row)});table.append(body);root.replaceChildren(table)}catch(error){root.textContent='';const empty=document.createElement('div');empty.className='empty error';empty.textContent=error.message;root.append(empty)}}
-$('refresh-repositories').onclick=refreshRepositories;$('repository-form').onsubmit=async event=>{event.preventDefault();const form=new FormData(event.currentTarget);const body={id:String(form.get('id')||''),provider:'github',externalId:String(form.get('externalId')||''),owner:String(form.get('owner')||''),name:String(form.get('name')||''),defaultBranch:String(form.get('defaultBranch')||''),enabled:form.get('enabled')==='on',requirePassedCi:form.get('requirePassedCi')==='on',commentOnSelfReview:form.get('commentOnSelfReview')==='on'};try{await call('/dashboard/api/repositories',jsonOptions(body));say($('repository-message'),'Repository added.');event.currentTarget.reset();$('repository-form').elements.enabled.checked=true;$('repository-form').elements.requirePassedCi.checked=true;$('repository-form').elements.commentOnSelfReview.checked=true;await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};
+async function refreshRepositories(){const root=$('repositories');try{const [list,status]=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);const repos=rows(list),statuses=new Map(rows(status).map(item=>[item.id,item]));if(!repos.length){root.innerHTML='<div class="empty">No repositories configured.</div>';return}const table=document.createElement('table');table.innerHTML='<thead><tr><th>Repository</th><th>Automatic reviews</th><th>Queued</th><th>Pending CI</th><th data-policy-heading="true">Require passed CI</th><th data-webhook-heading="true">Webhook</th><th>Self-review COMMENT</th><th>CI source</th><th>Required checks</th><th></th></tr></thead>';const body=document.createElement('tbody');repos.forEach(repo=>{const row=document.createElement('tr'),state= statuses.get(repo.id);const name=document.createElement('td'),nameValue=document.createElement('span');nameValue.className='repo-name';nameValue.textContent=String(repo.externalId||repo.id);name.append(nameValue);(state?.discoveryErrors||[]).forEach(failure=>{const note=document.createElement('div');note.className='error';note.dataset.discoveryError=String(failure.component);note.textContent='Reading '+({open_prs:'review requests',completed_reviews:'completed reviews',ci:'CI'}[failure.component]||failure.component)+' fails: '+({not_found:'repository not found or not accessible',rate_limited:'rate limited',transient:'GitHub unavailable',error:'error, see the daemon log'}[failure.kind]||failure.kind)+(failure.lastSuccessAt?' (last success '+new Date(failure.lastSuccessAt).toLocaleString()+')':'');name.append(note)});const stateCell=document.createElement('td');const toggleLabel=document.createElement('label');toggleLabel.className='check toggle-switch';const toggle=document.createElement('input');toggle.type='checkbox';toggle.checked=repo.enabled!==false;toggle.dataset.enabled='true';toggle.dataset.repositoryId=String(repo.id);toggle.setAttribute('aria-label','Automatic reviews for '+String(repo.externalId||repo.id));toggleLabel.append(toggle);stateCell.append(toggleLabel);toggle.onchange=async()=>{const value=toggle.checked;toggle.disabled=true;try{await call('/dashboard/api/repositories/settings',jsonOptions({repositoryId:String(repo.id),enabled:value}));say($('repository-message'),value?'Automatic reviews on.':'Automatic reviews off. Queued and running reviews continue.');await refreshRepositories()}catch(error){toggle.checked=!value;say($('repository-message'),error.message,true)}finally{toggle.disabled=false}};const queued=document.createElement('td');queued.textContent=String(state?.queuedReviews??0);const pending=document.createElement('td');pending.textContent=String(state?.pendingCi??0);const action=document.createElement('td');const button=document.createElement('button');button.className='danger small-button';button.textContent='Remove';button.onclick=async()=>{try{await call('/dashboard/api/repositories/'+encodeURIComponent(repo.id),{method:'DELETE'});say($('repository-message'),'Repository removed from the list. Queued and running reviews continue.');await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};action.append(button);const policyCell=document.createElement('td');policyCell.dataset.policyCell='true';const webhookCell=document.createElement('td');webhookCell.dataset.webhookCell='true';const label=String(repo.externalId||repo.id),lines=values=>(values||[]).join(String.fromCharCode(10));const saveSetting=async(setting,undo)=>{try{const saved=await call('/dashboard/api/repositories/settings',jsonOptions({repositoryId:String(repo.id),...setting}));say($('repository-message'),saved.reviewsRequeued?'Saved. Reviews queued or running under the previous settings were queued again under the new settings.':'Saved.');await refreshRepositories()}catch(error){undo();say($('repository-message'),error.message,true)}};const selfCell=document.createElement('td'),selfLabel=document.createElement('label'),self=document.createElement('input');selfLabel.className='check toggle-switch';self.type='checkbox';self.checked=repo.commentOnSelfReview!==false;self.dataset.commentOnSelfReview='true';self.setAttribute('aria-label','Comment on self review for '+label);self.onchange=()=>saveSetting({commentOnSelfReview:self.checked},()=>{self.checked=!self.checked});selfLabel.append(self);selfCell.append(selfLabel);const ciCell=document.createElement('td'),ci=document.createElement('select');ci.className='select';ci.dataset.ciSource='true';ci.setAttribute('aria-label','CI source for '+label);[['rest_check_runs','REST check runs'],['graphql_status_check_rollup','GraphQL status rollup']].forEach(([value,text])=>{const option=document.createElement('option');option.value=value;option.textContent=text;ci.append(option)});ci.value=repo.ciSource||'rest_check_runs';ci.onchange=()=>saveSetting({ciSource:ci.value},()=>{ci.value=repo.ciSource||'rest_check_runs'});ciCell.append(ci);const checksCell=document.createElement('td'),checks=document.createElement('textarea');checks.className='field';checks.rows=2;checks.placeholder='One check name per line';checks.dataset.requiredCiChecks='true';checks.setAttribute('aria-label','Required checks for '+label+', one per line');checks.value=lines(repo.requiredCiChecks);checks.onchange=()=>saveSetting({requiredCiChecks:checks.value.split(String.fromCharCode(10)).map(check=>check.trim()).filter(Boolean)},()=>{checks.value=lines(repo.requiredCiChecks)});checksCell.append(checks);row.append(name,stateCell,queued,pending,policyCell,webhookCell,selfCell,ciCell,checksCell,action);body.append(row)});table.append(body);root.replaceChildren(table)}catch(error){root.textContent='';const empty=document.createElement('div');empty.className='empty error';empty.textContent=error.message;root.append(empty)}}
+$('refresh-repositories').onclick=refreshRepositories;$('repository-form').onsubmit=async event=>{event.preventDefault();const target=event.currentTarget,form=new FormData(target);const body={repositoryUrl:String(form.get('repositoryUrl')||''),defaultBranch:String(form.get('defaultBranch')||''),enabled:form.get('enabled')==='on',requirePassedCi:form.get('requirePassedCi')==='on',commentOnSelfReview:form.get('commentOnSelfReview')==='on'};try{await call('/dashboard/api/repositories',jsonOptions(body));say($('repository-message'),'Repository added.');target.reset();$('repository-form').elements.enabled.checked=true;$('repository-form').elements.requirePassedCi.checked=true;$('repository-form').elements.commentOnSelfReview.checked=true;await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};
 function executionTime(value){
   const date=typeof value==='string'&&value.length?new Date(value):null;
   if(!date||!Number.isFinite(date.getTime()))return null;
@@ -574,8 +875,8 @@ function pollSessions(){if(!document.hidden&&document.querySelector('[data-panel
 
 new MutationObserver(()=>relabelPriorityOptions($('board'))).observe($('board'),{childList:true,subtree:true});
 $('sort-cards').onclick=toggleCardSort;$('refresh-sessions').onclick=()=>refreshSessions(true);refresh();setInterval(refresh,5000);setInterval(pollSessions,5000);
-async function syncRepositoryPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos;try{repos=rows(await call('/dashboard/api/repositories',{method:'GET'}))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-policy-heading]')){const heading=document.createElement('th');heading.dataset.policyHeading='true';heading.textContent='Require passed CI';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-policy-cell]');if(!cell||cell.querySelector('[data-require-passed-ci]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.requirePassedCi!==false;input.dataset.requirePassedCi='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Require passed CI for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);let policyBusy=false;input.onchange=async()=>{if(policyBusy){input.checked=!input.checked;return}policyBusy=true;const value=input.checked;input.disabled=true;try{await call('/dashboard/api/repositories/require-passed-ci',jsonOptions({repositoryId:String(repo.id),requirePassedCi:value}));say($('repository-message'),value?'Reviews now require completed passing CI.':'Completed CI failures may proceed.');await refresh(true)}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{policyBusy=false;input.disabled=false}}})}
-async function syncWebhookPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos,statuses;try{const result=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);repos=rows(result[0]);statuses=new Map(rows(result[1]).map(item=>[item.id,item]))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-webhook-heading]')){const heading=document.createElement('th');heading.dataset.webhookHeading='true';heading.textContent='Webhook';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-webhook-cell]');if(!cell||cell.querySelector('[data-use-webhook]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.useWebhook===true;input.dataset.useWebhook='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Use webhook acceleration for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);let busy=false;input.onchange=async()=>{if(busy){input.checked=!input.checked;return}busy=true;const value=input.checked;input.disabled=true;try{const result=await call('/dashboard/api/repositories/use-webhook',jsonOptions({repositoryId:String(repo.id),useWebhook:value}));say($('repository-message'),result.status==='pending'?'Webhook change is converging; polling remains active.':value?'Webhook acceleration enabled.':'Polling-only mode enabled.');await refresh(true)}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{busy=false;input.disabled=false}}})}
+async function syncRepositoryPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos;try{repos=rows(await call('/dashboard/api/repositories',{method:'GET'}))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-policy-heading]')){const heading=document.createElement('th');heading.dataset.policyHeading='true';heading.textContent='Require passed CI';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-policy-cell]');if(!cell||cell.querySelector('[data-require-passed-ci]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.requirePassedCi!==false;input.dataset.requirePassedCi='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Require passed CI for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);let policyBusy=false;input.onchange=async()=>{if(policyBusy){input.checked=!input.checked;return}policyBusy=true;const value=input.checked;input.disabled=true;try{const saved=await call('/dashboard/api/repositories/settings',jsonOptions({repositoryId:String(repo.id),requirePassedCi:value}));say($('repository-message'),saved.reviewsRequeued?'Saved. Reviews queued or running under the previous settings were queued again under the new settings.':'Saved.');await refresh(true)}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{policyBusy=false;input.disabled=false}}})}
+async function syncWebhookPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos,statuses;try{const result=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);repos=rows(result[0]);statuses=new Map(rows(result[1]).map(item=>[item.id,item]))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-webhook-heading]')){const heading=document.createElement('th');heading.dataset.webhookHeading='true';heading.textContent='Webhook';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-webhook-cell]');if(!cell||cell.querySelector('[data-use-webhook]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.useWebhook===true;input.dataset.useWebhook='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Use webhook acceleration for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);const webhookError=statuses.get(repo.id)?.webhookLastError;if(webhookError){const note=document.createElement('div');note.className='metric-note';note.dataset.webhookError='true';note.textContent=String(webhookError);cell.append(note)}let busy=false;input.onchange=async()=>{if(busy){input.checked=!input.checked;return}busy=true;const value=input.checked;input.disabled=true;try{const result=await call('/dashboard/api/repositories/use-webhook',jsonOptions({repositoryId:String(repo.id),useWebhook:value}));say($('repository-message'),result.status==='pending'?'Webhook change is converging; polling remains active.':value?'Webhook acceleration enabled.':'Polling-only mode enabled.');await refreshRepositories()}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{busy=false;input.disabled=false}}})}
 const baseRefreshRepositories=refreshRepositories;refreshRepositories=async()=>{await baseRefreshRepositories();await syncRepositoryPolicies();await syncWebhookPolicies();await refresh(true)};$('refresh-repositories').onclick=refreshRepositories;selectTab(location.hash.slice(1)||'overview',false);
 </script></body></html>`;
   return page;
@@ -625,7 +926,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         ? json({ error: "repository_adapter_unavailable" }, 503)
         : json(await options.controls.repositories.status());
     }
-    if (path === "/dashboard/api/repositories/require-passed-ci" && request.method !== "POST")
+    if (path === "/dashboard/api/repositories/settings" && request.method !== "POST")
       return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/repositories/use-webhook" && request.method !== "POST")
       return apiMethodNotAllowed("POST");
@@ -695,14 +996,21 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     }
     if (path === "/dashboard/api/retry") {
       if (options.controls.retry === undefined) return json({ error: "retry_adapter_unavailable" }, 503);
-      if (!exactKeys(body, ["jobId"]) || !validJobId(body.jobId)) return json({ error: "jobId is required" }, 400);
+      // A confirmed unresolved-POST retry names the head on the card it confirms.
+      const unresolvedPost = body.unresolvedPost === true;
+      if (
+        !exactKeys(body, unresolvedPost ? ["jobId", "unresolvedPost", "headSha"] : ["jobId"]) ||
+        !validJobId(body.jobId) ||
+        (unresolvedPost && (typeof body.headSha !== "string" || !/^[0-9a-f]{40}$/i.test(body.headSha)))
+      )
+        return json({ error: unresolvedPost ? "jobId and the card's headSha are required" : "jobId is required" }, 400);
       try {
-        const result = await options.controls.retry(body.jobId);
+        const result = await options.controls.retry(body.jobId, unresolvedPost ? (body.headSha as string) : undefined);
         return result === "requeued"
           ? json({ status: result, jobId: body.jobId }, 202)
-          : json({ error: result }, result === "not_found" ? 404 : 409);
-      } catch {
-        return json({ error: "retry_validation_failed" }, 502);
+          : json({ error: retryRefusalMessage(body.jobId, result), code: result }, result === "not_found" ? 404 : 409);
+      } catch (error) {
+        return reviewSubmissionFailure(error);
       }
     }
     if (path === "/dashboard/api/dismiss") {
@@ -778,40 +1086,71 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         return json({ error: "pullRequestUrl is required" }, 400);
       try {
         const result = await options.controls.submitReview(body.pullRequestUrl);
-        const status = typeof result === "string" ? result : result.status;
-        return json(typeof result === "string" ? { status } : result, status === "accepted" ? 202 : 200);
+        // A new review is 202 and a live one that answers the request is 200;
+        // a request that queued nothing for a known reason is 409.
+        if (result.status === "accepted") return json(result, 202);
+        if (result.status === "live" || result.status === "duplicate") return json(result, 200);
+        return json({ ...result, error: result.message, code: result.status }, 409);
       } catch (error) {
         return reviewSubmissionFailure(error);
       }
     }
     if (path === "/dashboard/api/repositories") {
+      const repository = repositoryFromUrl(body, options.repositoryHost ?? "github.com");
+      if (repository === undefined) return json({ error: "invalid_repository" }, 400);
       if (options.controls.repositories === undefined) return json({ error: "repository_adapter_unavailable" }, 503);
-      if (!validRepository(body)) return json({ error: "invalid_repository" }, 400);
       try {
-        await options.controls.repositories.add(body as RepositoryConfig);
-        return json({ status: "added", id: body.id }, 201);
+        const existing = (await options.controls.repositories.list()).find(
+          (candidate) =>
+            candidate.provider === repository.provider &&
+            candidate.externalId.toLowerCase() === repository.externalId.toLowerCase(),
+        );
+        const id = existing?.id ?? githubRepositoryId(repository.externalId);
+        if (!validId(id)) return json({ error: "invalid_repository" }, 400);
+        if (existing !== undefined) return json({ error: "repository_already_configured", id }, 409);
+        // A repository that is not in the list (removed, or reviewed once manually)
+        // keeps its row; adding it lists it again with the same id and history.
+        const stored = await options.controls.repositories.add({ ...repository, id });
+        return json({ status: "added", id: stored?.id ?? id }, 201);
       } catch (error) {
         return json({ error: error instanceof Error ? error.message : String(error) }, 422);
       }
     }
-    if (path === "/dashboard/api/repositories/require-passed-ci") {
-      if (options.controls.repositories?.setRequirePassedCi === undefined)
-        return json({ error: "repository_policy_adapter_unavailable" }, 503);
+    if (path === "/dashboard/api/repositories/settings") {
+      // The same update as `parang repo update`, which validates the values.
+      const repositories = options.controls.repositories;
+      if (repositories?.update === undefined) return json({ error: "repository_policy_adapter_unavailable" }, 503);
+      const { repositoryId, ...patch } = body;
       if (
-        !exactKeys(body, ["repositoryId", "requirePassedCi"]) ||
-        !validId(body.repositoryId) ||
-        typeof body.requirePassedCi !== "boolean"
-      ) {
-        return json({ error: "repositoryId and requirePassedCi are required" }, 400);
+        !validId(repositoryId) ||
+        Object.keys(patch).length === 0 ||
+        !Object.keys(patch).every((key) => DASHBOARD_REPOSITORY_SETTINGS.has(key))
+      )
+        return json(
+          { error: `repositoryId and one of ${[...DASHBOARD_REPOSITORY_SETTINGS].join(", ")} are required` },
+          400,
+        );
+      const current = (await repositories.list()).find((repository) => repository.id === repositoryId);
+      if (current === undefined) return json({ error: "not_found" }, 404);
+      try {
+        const result = await repositories.update(repositoryId, patch as RepositoryPolicyPatch);
+        // Whether a review queued or running under the previous review identity was queued again under the new one.
+        return json({
+          status: result.outcome,
+          repositoryId,
+          ...patch,
+          reviewsRequeued: result.reviewsRequeued === true,
+        });
+      } catch (error) {
+        return json(
+          { error: error instanceof Error ? error.message : String(error) },
+          error instanceof ControlError && error.code === "USAGE" ? 400 : 422,
+        );
       }
-      const result = await options.controls.repositories.setRequirePassedCi(body.repositoryId, body.requirePassedCi);
-      return result === "updated"
-        ? json({ status: result, repositoryId: body.repositoryId, requirePassedCi: body.requirePassedCi })
-        : json({ error: result }, 404);
     }
     if (path === "/dashboard/api/repositories/use-webhook") {
-      if (options.controls.repositories?.setUseWebhook === undefined)
-        return json({ error: "repository_webhook_adapter_unavailable" }, 503);
+      const setUseWebhook = options.controls.repositories?.setUseWebhook;
+      if (setUseWebhook === undefined) return json({ error: "repository_webhook_adapter_unavailable" }, 503);
       if (
         !exactKeys(body, ["repositoryId", "useWebhook"]) ||
         !validId(body.repositoryId) ||
@@ -819,7 +1158,13 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       ) {
         return json({ error: "repositoryId and useWebhook are required" }, 400);
       }
-      const result = await options.controls.repositories.setUseWebhook(body.repositoryId, body.useWebhook);
+      let result: Awaited<ReturnType<typeof setUseWebhook>>;
+      try {
+        result = await setUseWebhook(body.repositoryId, body.useWebhook);
+      } catch (error) {
+        if (error instanceof ControlError && error.code === "USAGE") return json({ error: error.message }, 400);
+        throw error;
+      }
       return result === "updated" || result === "pending"
         ? json(
             { status: result, repositoryId: body.repositoryId, useWebhook: body.useWebhook },

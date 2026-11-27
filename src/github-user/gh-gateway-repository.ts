@@ -14,8 +14,18 @@ export class GhApiError extends Error {
   }
 }
 
-function isNotFound(error: unknown): boolean {
-  return error instanceof GhApiError && (error.exitCode === 404 || /\b404\b|not found/i.test(error.stderr));
+/** A GitHub read refused as missing, which GitHub also answers for a resource the account cannot see. */
+/** GitHub answered HTTP 404, as gh reports it ("(HTTP 404)" or "HTTP 404:"); a 404 elsewhere, such as a pull request number, is not one. */
+export function isGhNotFound(error: unknown): boolean {
+  return error instanceof GhApiError && (error.exitCode === 404 || /\bHTTP 404\b/.test(error.stderr));
+}
+
+/** `gh pr view` reports a missing pull request or repository as a GraphQL resolution error rather than a 404. */
+export function isGhPullRequestNotFound(error: unknown): boolean {
+  return (
+    isGhNotFound(error) ||
+    (error instanceof GhApiError && /Could not resolve to a (PullRequest|Repository)\b/.test(error.stderr))
+  );
 }
 
 export async function preflightRepository(
@@ -51,7 +61,7 @@ export async function preflightRepository(
       ),
     );
   } catch (error) {
-    if (!isNotFound(error)) throw error;
+    if (!isGhNotFound(error)) throw error;
   }
   const rules = slurpedPaginatedArray(
     (

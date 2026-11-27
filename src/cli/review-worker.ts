@@ -2,14 +2,25 @@ import { lstat, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadConfigFile } from "../config/load.js";
 import { startWebhookServer } from "../http/server.js";
+import { notificationTargetsConfigured } from "../notifications/outbox.js";
+import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
+import { validateConfiguredGjcPreset } from "../runtime/gjc-profiles.js";
+import { sweepStaleReviewProviderViews } from "../runtime/gjc-review-provider-view.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
-import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
+import { disableProcessDumpable } from "../runtime/process-hardening.js";
+import {
+  createProductionReviewWorkerRuntime,
+  DEFAULT_REVIEW_DEADLINE_MINUTES,
+  MAX_REVIEW_DEADLINE_MINUTES,
+} from "../runtime/production.js";
+import { createSupervisedCommandRunner } from "../runtime/production-command.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
-import { cleanupStaleArtifacts } from "../workers/cleanup.js";
+import { cleanupLiveControllerWorktrees, cleanupStaleArtifacts, cleanupStaleWorkspaces } from "../workers/cleanup.js";
 import {
+  boundedPositiveIntegerFromEnvironment,
   nonNegativeIntegerFromEnvironment,
   portFromEnvironment,
   registerProcessShutdown,
@@ -26,10 +37,30 @@ async function lstatOrAbsent(path: string) {
   }
 }
 
+function cleanupErrorDetails(cause: unknown) {
+  return cause instanceof Error
+    ? {
+        name: cause.name.slice(0, 128),
+        message: cause.message.slice(0, 1024),
+        ...("code" in cause && typeof cause.code === "string" ? { code: cause.code.slice(0, 64) } : {}),
+        ...("syscall" in cause && typeof cause.syscall === "string" ? { syscall: cause.syscall.slice(0, 64) } : {}),
+      }
+    : {
+        name: "ThrownValue",
+        message: typeof cause === "string" ? cause.slice(0, 1024) : `non-Error cleanup failure (${typeof cause})`,
+      };
+}
+
 /** Execution owns a kernel lock on the existing database, never the control listener. */
 export async function runReviewWorker(configPath: string, runtime?: ReviewWorkerRuntime): Promise<void> {
+  // The worker holds provider/GitHub/Slack credentials in memory and its pid is
+  // host-visible to the sandbox. PR_SET_DUMPABLE=0 denies same-uid
+  // /proc/<pid>/{mem,root,fd,environ} regardless of kernel.yama.ptrace_scope;
+  // stat and cmdline stay readable for supervision.
+  if (!disableProcessDumpable())
+    new StructuredLogger().error("review worker /proc hardening failed", { code: "dumpable-hardening-failed" });
   const shutdown = registerProcessShutdown();
-  let releaseLock: (() => void) | undefined;
+  let releaseLock: Awaited<ReturnType<typeof acquireNativeFileLock>> | undefined;
   let database: ParangDatabase | undefined;
   let createdRuntime: ReviewWorkerRuntime | undefined;
   let stopLifecycle: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
@@ -50,90 +81,176 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     const workspaceRoot = resolve(requiredEnvironment("PARANG_WORKSPACE_ROOT"));
     const maxAgeMs = nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000);
     const port = portFromEnvironment("PARANG_WORKER_METRICS_PORT", 8788);
+    const reviewDeadlineMinutes = boundedPositiveIntegerFromEnvironment(
+      "PARANG_REVIEW_DEADLINE_MINUTES",
+      DEFAULT_REVIEW_DEADLINE_MINUTES,
+      MAX_REVIEW_DEADLINE_MINUTES,
+    );
+    // Refuse a preset the review session could not activate before taking any work.
+    if (runtime === undefined)
+      await validateConfiguredGjcPreset(config.gjc?.preset, requiredEnvironment("PARANG_GJC_AGENT_DIR"));
     if (shutdown.signal.aborted) return;
     releaseLock = await acquireNativeFileLock(databasePath, 0);
     if (shutdown.signal.aborted) return;
+    // A crashed review can leave its private provider view behind. Only the
+    // worker holding the lock owns those directories, so it removes abandoned
+    // ones; a second worker the lock refuses never reaches this. An unreadable
+    // or live view is left alone; the sweep never fails startup.
+    try {
+      await sweepStaleReviewProviderViews(process.env.PARANG_GJC_AGENT_DIR);
+    } catch {
+      // Best-effort host cleanup only.
+    }
     database = new ParangDatabase(databasePath);
     const prometheus = new PrometheusMetrics();
     const metrics = new ControlPlaneMetrics(prometheus);
-    const repositories = new Repositories(database);
+    // The daemon delivers what the worker enqueues; both read the same environment file.
+    const repositories = new Repositories(database, {
+      notifyReviewFailures: notificationTargetsConfigured(process.env),
+    });
     const workspaceMetadata = await lstatOrAbsent(workspaceRoot);
     const workspaceRootIsSafe =
       workspaceMetadata !== undefined && !workspaceMetadata.isSymbolicLink() && workspaceMetadata.isDirectory();
     if (workspaceRootIsSafe) {
+      const diagnoseStartupCleanupFailure = (
+        cause: unknown,
+        phase: "incomplete" | "reaping",
+        checkoutName: string,
+        quarantineName?: string,
+      ): void => {
+        metrics.worktreeReclaim("failed");
+        const diagnostic = redactLogFields({
+          name: "StartupCleanupError",
+          message: "controller worktree startup cleanup deferred",
+          phase,
+          checkoutName: checkoutName.slice(0, 200),
+          ...(quarantineName === undefined ? {} : { quarantineName: quarantineName.slice(0, 256) }),
+          cause: cleanupErrorDetails(cause),
+        });
+        const log = (): void =>
+          new StructuredLogger().error("controller worktree startup cleanup deferred", {
+            component: "review-worker",
+            ...diagnostic,
+          });
+        try {
+          if (runtime?.diagnose) runtime.diagnose({ component: "review-worker", error: diagnostic });
+          else log();
+        } catch {
+          try {
+            log();
+          } catch {
+            // A diagnostic sink must not prevent independent custody records from recovering.
+          }
+        }
+      };
+      const attestedMaterializations = new Set<string>();
       for (const incomplete of repositories.controllerWorktrees.listIncomplete(workspaceRoot)) {
-        const source = await lstatOrAbsent(join(workspaceRoot, incomplete.checkoutName));
-        if (incomplete.state === "NEVER_MATERIALIZED" && source === undefined) {
-          repositories.controllerWorktrees.reclaimNeverMaterialized(workspaceRoot, incomplete.checkoutName);
-          metrics.worktreeReclaim("removed");
-        } else {
-          repositories.controllerWorktrees.preserveIncomplete(workspaceRoot, incomplete.checkoutName);
-          metrics.worktreeReclaim("ambiguous");
+        try {
+          // An exact marker or a fresh empty active set does not prove materializer drain.
+          // A persisted, settled execution receipt permits retry through the normal terminal/live fences.
+          if (
+            incomplete.state === "MATERIALIZING" &&
+            repositories.controllerWorktrees.hasRecordedExecutionDrainProof(workspaceRoot, incomplete.checkoutName)
+          ) {
+            attestedMaterializations.add(incomplete.checkoutName);
+            continue;
+          }
+          const source = await lstatOrAbsent(join(workspaceRoot, incomplete.checkoutName));
+          if (incomplete.state === "NEVER_MATERIALIZED" && source === undefined) {
+            repositories.controllerWorktrees.reclaimNeverMaterialized(workspaceRoot, incomplete.checkoutName);
+            metrics.worktreeReclaim("removed");
+          } else {
+            repositories.controllerWorktrees.preserveIncomplete(workspaceRoot, incomplete.checkoutName);
+            metrics.worktreeReclaim("ambiguous");
+          }
+        } catch (error) {
+          diagnoseStartupCleanupFailure(error, "incomplete", incomplete.checkoutName);
         }
       }
-      const terminalReclaims = repositories.controllerWorktrees
-        .listTerminalCleanup(workspaceRoot)
-        .flatMap((candidate) => {
-          const reclaim = repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, candidate.checkoutName);
-          return reclaim === undefined ? [] : [reclaim];
-        });
-      for (const reclaim of [
-        ...terminalReclaims,
-        ...repositories.controllerWorktrees.listReapingCleanup(workspaceRoot),
-      ]) {
-        const [source, quarantine] = await Promise.all([
-          lstatOrAbsent(join(workspaceRoot, reclaim.checkoutName)),
-          lstatOrAbsent(join(workspaceRoot, reclaim.quarantineName)),
-        ]);
-        if (source === undefined && quarantine === undefined) {
-          repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-          metrics.worktreeReclaim("removed");
-          continue;
+      for (const candidate of repositories.controllerWorktrees.listTerminalCleanup(workspaceRoot)) {
+        // This newly recoverable startup path retains the same PR-wide live/action/publication barriers as the live sweep.
+        if (attestedMaterializations.has(candidate.checkoutName))
+          repositories.controllerWorktrees.claimLiveCleanup(workspaceRoot, { checkoutName: candidate.checkoutName });
+        else repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, candidate.checkoutName);
+      }
+      // Newly claimed terminal records are already included in the REAPING query.
+      for (const reclaim of repositories.controllerWorktrees.listReapingCleanup(workspaceRoot)) {
+        try {
+          const marker = controllerWorktreeMarker({
+            workspaceRoot,
+            checkoutName: reclaim.checkoutName,
+            headSha: reclaim.headSha,
+            baseSha: reclaim.baseSha,
+          });
+          const commitmentMatches = marker.digest === reclaim.markerDigest;
+          const authorizedMarker = { text: marker.text, digest: reclaim.markerDigest };
+          const outcome = await reclaimAuthorizedControllerWorktree({
+            workspaceRoot,
+            name: reclaim.checkoutName,
+            quarantineName: reclaim.quarantineName,
+            marker: authorizedMarker,
+          });
+          if (outcome === "gone" || outcome === "removed") {
+            repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+            metrics.worktreeReclaim("removed");
+          } else {
+            repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+            metrics.worktreeReclaim(commitmentMatches ? "refused" : "ambiguous");
+          }
+        } catch (error) {
+          diagnoseStartupCleanupFailure(error, "reaping", reclaim.checkoutName, reclaim.quarantineName);
         }
-        const marker = controllerWorktreeMarker({
-          workspaceRoot,
-          checkoutName: reclaim.checkoutName,
-          headSha: reclaim.headSha,
-          baseSha: reclaim.baseSha,
-        });
-        if (marker.digest !== reclaim.markerDigest) {
-          repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-          metrics.worktreeReclaim("ambiguous");
-          continue;
-        }
-        const outcome = await reclaimAuthorizedControllerWorktree({
-          workspaceRoot,
-          name: reclaim.checkoutName,
-          quarantineName: reclaim.quarantineName,
-          marker,
-        });
-        if (outcome !== "refused")
-          repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-        else
-          repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-        metrics.worktreeReclaim(outcome === "removed" || outcome === "gone" ? "removed" : "refused");
       }
     }
     createdRuntime =
-      runtime ?? (await createProductionReviewWorkerRuntime({ config, configPath, repositories, metrics }));
+      runtime ??
+      (await createProductionReviewWorkerRuntime({
+        config,
+        configPath,
+        repositories,
+        metrics,
+        runner: createSupervisedCommandRunner(releaseLock.fd),
+        executionDatabasePath: databasePath,
+        reviewDeadlineMinutes,
+      }));
     if (shutdown.signal.aborted) return;
-    const workerRuntime = {
-      ...createdRuntime,
-      metrics,
-      maxConcurrentReviews: createdRuntime.maxConcurrentReviews ?? config.maxConcurrentReviews ?? 3,
-    };
+    const workerRuntime = { ...createdRuntime, metrics };
     server = startWebhookServer({ hostname: "127.0.0.1", port, metrics: prometheus });
     stopLifecycle = startReviewWorkerLifecycle(repositories, workerRuntime);
-    const diagnose = (component: "cleanup", error: unknown): void => workerRuntime.diagnose?.({ component, error });
+    const diagnose = (component: "cleanup", error: unknown): void => {
+      const diagnostic = redactLogFields(
+        error instanceof Error
+          ? cleanupErrorDetails(error)
+          : typeof error === "object" && error !== null
+            ? { ...error }
+            : cleanupErrorDetails(error),
+      );
+      const log = (): void =>
+        new StructuredLogger().error("controller worktree cleanup deferred", { component, ...diagnostic });
+      try {
+        if (workerRuntime.diagnose) workerRuntime.diagnose({ component, error: diagnostic });
+        else log();
+      } catch {
+        try {
+          log();
+        } catch {
+          // Reporting must not reject a timer-owned cleanup pass or suppress later outcomes.
+        }
+      }
+    };
     stopCleanup = startCleanupWorker(
       {
         workspaceRoot,
         maxAgeMs,
         reclaim: async (name) => {
           try {
-            const reclaim =
-              repositories.controllerWorktrees.claimReapingCleanup(workspaceRoot, name) ??
-              repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, name);
+            const checkoutName =
+              repositories.controllerWorktrees.claimReapingCleanup(workspaceRoot, name)?.checkoutName ?? name;
+            if (workerRuntime.isWorktreeReclaimable?.(checkoutName) !== true) {
+              workerRuntime.metrics?.worktreeReclaim("active");
+              return "refused";
+            }
+            const reclaim = repositories.controllerWorktrees.claimLiveCleanup(workspaceRoot, { checkoutName });
             if (!reclaim) {
               workerRuntime.metrics?.worktreeReclaim("active");
               return "refused";
@@ -175,11 +292,44 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
             return outcome;
           } catch (error) {
             workerRuntime.metrics?.worktreeReclaim("failed");
-            throw new Error("authorized worktree cleanup failed");
+            throw error;
           }
         },
         diagnose: (message) => diagnose("cleanup", new Error(message)),
       },
+      (() => {
+        let afterCheckoutName = "";
+        return async (): Promise<void> => {
+          const result = await cleanupLiveControllerWorktrees({
+            workspaceRoot,
+            custody: repositories.controllerWorktrees,
+            isWorktreeReclaimable: (name) => workerRuntime.isWorktreeReclaimable?.(name) === true,
+            afterCheckoutName,
+          });
+          afterCheckoutName = result.afterCheckoutName;
+          const failures: unknown[] = [];
+          for (const attempt of result.attempts) {
+            metrics.worktreeReclaim(
+              attempt.outcome === "reclaimed" || attempt.outcome === "gone"
+                ? "removed"
+                : attempt.outcome === "deferred"
+                  ? "active"
+                  : attempt.outcome,
+            );
+            if (attempt.outcome === "failed") {
+              failures.push(attempt.error);
+              diagnose("cleanup", {
+                name: "LiveCleanupError",
+                message: "controller worktree live cleanup deferred",
+                checkoutName: attempt.checkoutName.slice(0, 200),
+                trigger: attempt.trigger,
+                cause: cleanupErrorDetails(attempt.error),
+              });
+            }
+          }
+          if (failures.length > 0) throw new AggregateError(failures, "live controller worktree cleanup failed");
+        };
+      })(),
       diagnose,
       stopLifecycle.startupReady,
       metrics,
@@ -209,19 +359,50 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
 
 function startCleanupWorker(
   options: Parameters<typeof cleanupStaleArtifacts>[0],
+  cleanupLive: () => Promise<void>,
   diagnose: (component: "cleanup", error: unknown) => void,
   ready: Promise<void>,
   metrics: ControlPlaneMetrics,
 ): () => Promise<void> {
   let stopped = false;
   let inFlight: Promise<void> | undefined;
+  let lastStaleScanAt = Number.NEGATIVE_INFINITY;
+  let lastWorkspaceScanAt = Number.NEGATIVE_INFINITY;
   const schedule = (): void => {
     if (stopped || inFlight !== undefined) return;
     inFlight = (async () => {
       try {
         await ready;
         if (!stopped) {
-          await cleanupStaleArtifacts(options);
+          try {
+            await cleanupLive();
+          } catch (error) {
+            // Do not widen the existing age-only diagnostic retention authority.
+            if (Date.now() - lastWorkspaceScanAt >= 60 * 60 * 1_000) {
+              try {
+                await cleanupStaleWorkspaces(options, (name, cause, reclaimAttempted) => {
+                  // The reclaim callback already counts its own failures.
+                  if (!reclaimAttempted) metrics.worktreeReclaim("failed");
+                  diagnose("cleanup", {
+                    name: "StaleWorkspaceCleanupError",
+                    message: "controller worktree stale cleanup deferred",
+                    checkoutName: name.slice(0, 200),
+                    phase: reclaimAttempted ? "reclaim" : "discovery",
+                    cause: cleanupErrorDetails(cause),
+                  });
+                });
+                lastWorkspaceScanAt = Date.now();
+              } catch (scanError) {
+                diagnose("cleanup", scanError);
+              }
+            }
+            throw error;
+          }
+          if (Date.now() - lastStaleScanAt >= 60 * 60 * 1_000) {
+            await cleanupStaleArtifacts(options);
+            lastStaleScanAt = Date.now();
+            lastWorkspaceScanAt = lastStaleScanAt;
+          }
           metrics.cleanup("success");
         }
       } catch (error) {
@@ -233,7 +414,7 @@ function startCleanupWorker(
     })();
   };
   schedule();
-  const timer = setInterval(schedule, 60 * 60 * 1_000);
+  const timer = setInterval(schedule, 30_000);
   return async () => {
     stopped = true;
     clearInterval(timer);

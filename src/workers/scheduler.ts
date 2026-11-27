@@ -1,11 +1,6 @@
-import type { OutboxMessage, Repositories, ReviewJob } from "../storage/repositories.js";
+import type { Repositories, ReviewJob } from "../storage/repositories.js";
 import { assertReviewCompletion, type ReviewCompletion } from "../storage/repository-types.js";
 
-export type { ReviewCompletion as ReviewExecutionOutcome } from "../storage/repository-types.js";
-
-export interface ScheduledWork {
-  readonly review: ReviewJob | null;
-}
 export interface ReviewExecution {
   readonly verdict?: "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
   readonly detail: import("../contracts/canonical.js").JsonValue;
@@ -13,15 +8,13 @@ export interface ReviewExecution {
   readonly completion?: ReviewCompletion;
 }
 
+/** The abort reason of a review that a worker shutdown interrupted. */
+export const REVIEW_WORKER_SHUTDOWN = "review worker shutdown";
+
 function isCancellation(error: unknown): boolean {
   return error instanceof DOMException
     ? error.name === "AbortError"
     : error instanceof Error && error.name === "AbortError";
-}
-
-/** Claims at most one durable review job; callers may safely poll this from many workers. */
-export function claimScheduledWork(repositories: Repositories): ScheduledWork {
-  return { review: repositories.claimNextReviewJob() };
 }
 
 /** Runs a single claimed review with durable terminal state on success or failure. */
@@ -33,17 +26,6 @@ export async function runOneReview(
   if (!job) return false;
   if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
   if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
-  if (!repositories.getEnabledRepository(job.repositoryId)) {
-    const detail = { phase: "operator", code: "operator_stopped", reason: "Repository disabled" } as const;
-    repositories.failReviewJob(job.id, job.claimToken, "operator_stopped", detail, {
-      kind: "operator_stopped",
-      code: "operator_stopped",
-      detail,
-      retry: "none",
-      phase: "operator",
-    });
-    return true;
-  }
   try {
     const result = await execute(job);
     if (repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
@@ -59,7 +41,7 @@ export async function runOneReview(
       } else if (result.completion.kind === "completed_publication") {
         if (result.verdict === undefined) throw new Error("Published review completion is missing its verdict");
         repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail, result.completion);
-      } else if (result.completion.kind === "ci_running" || result.completion.retry === "defer") {
+      } else if (result.completion.retry === "defer") {
         repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
       } else {
         repositories.cancelReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
@@ -69,17 +51,25 @@ export async function runOneReview(
     if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
     const message = error instanceof Error ? error.message : String(error);
     if (isCancellation(error)) {
-      const code =
-        message.toLowerCase().includes("dashboard") || message.toLowerCase().includes("operator")
-          ? "operator_stopped"
-          : "claim_cancelled";
+      // An interrupted review is not a result: the same job goes back to the
+      // queue for the next worker, unless its review POST is already fenced.
+      if (
+        message === REVIEW_WORKER_SHUTDOWN &&
+        repositories.requeueInterruptedReviewJob(job.id, job.claimToken, {
+          phase: "operator",
+          code: "claim_cancelled",
+          reason: message,
+        })
+      )
+        return true;
+      const code = "claim_cancelled";
       repositories.cancelReviewJob(
         job.id,
         job.claimToken,
         code,
         { phase: "operator", code, reason: message || "Review execution cancelled" },
         {
-          kind: code === "operator_stopped" ? "operator_stopped" : "claim_cancelled",
+          kind: code,
           code,
           detail: { phase: "operator", code, reason: message || "Review execution cancelled" },
           retry: "none",
@@ -102,29 +92,6 @@ export async function runOneReview(
       ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
       ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
     });
-    throw error;
-  }
-  return true;
-}
-/** Dispatches one durable outbox message, returning it to pending after a delivery failure. */
-export async function dispatchOneOutbox(
-  repositories: Repositories,
-  dispatch: (message: OutboxMessage) => Promise<void>,
-  retryAt: (error: unknown) => string,
-): Promise<boolean> {
-  const message = repositories.claimNextOutboxMessage();
-  if (!message) return false;
-  if (!message.claimToken) throw new Error(`Outbox message ${message.id} is missing a claim token`);
-  try {
-    await dispatch(message);
-    repositories.markOutboxSent(message.id, message.claimToken);
-  } catch (error) {
-    repositories.retryOutboxMessage(
-      message.id,
-      message.claimToken,
-      error instanceof Error ? error.message : String(error),
-      retryAt(error),
-    );
     throw error;
   }
   return true;

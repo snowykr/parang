@@ -2,8 +2,13 @@ import { canonicalJsonSha256 } from "../contracts/canonical.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 import type { Repositories } from "../storage/repositories.js";
 import { descriptionIdentityIsCurrent } from "../storage/repository-types.js";
-import { type GitHubRepositoryTarget, type GitHubRepositoryTargets, manualGitHubReviewIntent } from "./github.js";
-import type { ReviewIntentQueue, ReviewIntentResolver, ReviewRequestIntent, VerifiedChatEvent } from "./types.js";
+import type {
+  ReviewIntentQueue,
+  ReviewIntentResolver,
+  ReviewQueueResult,
+  ReviewRequestIntent,
+  VerifiedChatEvent,
+} from "./types.js";
 
 export interface ReviewIngressDispatcherOptions {
   readonly repositories: Repositories;
@@ -20,13 +25,63 @@ export class ReviewIngressQueueRefused extends Error {
   }
 }
 
+/** Carries a queue's live or refused answer out of the ingress transaction, rolling back its receipt. */
+class ReviewIngressNotAdmitted extends Error {
+  constructor(readonly result: Exclude<ReviewQueueResult, { readonly outcome: "accepted" }>) {
+    super("Review admission answered without admitting");
+    this.name = "ReviewIngressNotAdmitted";
+  }
+}
+
+/**
+ * What happened to a review request: `accepted` queued a new review; `live`
+ * found a queued or running review of the pull request that answers a manual
+ * request; `duplicate` is a delivery already received; `closed` means the
+ * pull request is closed or merged; `publication_unresolved` means a review
+ * POST of the requested head is unresolved, so a second review could be
+ * posted twice; `stale` means no exact head could be resolved and admitted.
+ */
+export type ReviewIngressOutcome = "accepted" | "live" | "duplicate" | "stale" | "closed" | "publication_unresolved";
+
+export interface ReviewIngressResult {
+  readonly outcome: ReviewIngressOutcome;
+  /** The admitted review (accepted) or the review that answers the request (live). */
+  readonly jobId?: string;
+  /** The state of the live review. */
+  readonly jobState?: "QUEUED" | "RUNNING";
+}
+
+/** The operator-facing sentence for a manual request's outcome, shared by the dashboard, the CLI and chat. */
+export function manualReviewOutcomeMessage(result: ReviewIngressResult): string {
+  const job = result.jobId === undefined ? "" : ` (job ${result.jobId})`;
+  switch (result.outcome) {
+    case "accepted":
+      return `Review queued${job}.`;
+    case "live":
+      return `A review of this pull request is already ${result.jobState === "RUNNING" ? "running" : "queued"}${job}; no second review was queued.`;
+    case "duplicate":
+      return "This request was already received.";
+    case "closed":
+      return "The pull request is closed or merged; no review was queued.";
+    case "publication_unresolved":
+      return "A review POST for the pull request's current head is unresolved; no review was queued. Request again after it is reconciled.";
+    case "stale":
+      return "The pull request changed or could not be read consistently; no review was queued. Request again.";
+  }
+}
+
 /** Validates the authoritative exact head, then transactionally deduplicates and queues it. */
 export class ReviewIngressDispatcher {
   constructor(private readonly options: ReviewIngressDispatcherOptions) {}
 
-  async dispatch(intent: ReviewRequestIntent): Promise<"accepted" | "duplicate" | "stale"> {
+  async dispatch(intent: ReviewRequestIntent): Promise<ReviewIngressOutcome> {
+    return (await this.dispatchDetailed(intent)).outcome;
+  }
+
+  async dispatchDetailed(intent: ReviewRequestIntent): Promise<ReviewIngressResult> {
     const resolved = await this.options.resolver.resolve(intent);
-    if (!resolved) return this.measured("stale");
+    if (resolved === "closed") return this.measured({ outcome: "closed" });
+    if (!resolved) return this.measured({ outcome: "stale" });
     if (
       resolved.repositoryId !== intent.repositoryId ||
       resolved.pullRequestNumber !== intent.pullRequestNumber ||
@@ -42,7 +97,7 @@ export class ReviewIngressDispatcher {
       resolved.intentProjection === undefined ||
       resolved.intentProjection.projectionDigest.toLowerCase() !== resolved.projectionDigest.toLowerCase()
     )
-      return this.measured("stale");
+      return this.measured({ outcome: "stale" });
     // Chat/manual requests deliberately resolve the current authoritative head
     // rather than trusting a client-supplied revision.
     if (
@@ -50,7 +105,7 @@ export class ReviewIngressDispatcher {
       (resolved.headSha.toLowerCase() !== intent.headSha.toLowerCase() ||
         resolved.baseSha.toLowerCase() !== intent.baseSha?.toLowerCase())
     ) {
-      return this.measured("stale");
+      return this.measured({ outcome: "stale" });
     }
     const exactDedupeKey =
       intent.headSha === undefined ? `${intent.dedupeKey}:${resolved.headSha.toLowerCase()}` : intent.dedupeKey;
@@ -67,48 +122,46 @@ export class ReviewIngressDispatcher {
       observedDescriptionDigest: resolved.observedDescriptionDigest,
       projectionDigest: resolved.projectionDigest,
     });
-    let admitted: boolean | undefined;
+    let queued: ReviewQueueResult | undefined;
     try {
-      admitted = this.options.repositories.admitReviewIngress(
-        intent.source,
-        exactDedupeKey,
-        payloadHash,
-        () => {
-          this.options.queue(resolved);
-          return true;
-        },
-        intent.source === "manual"
-          ? () =>
-              this.options.repositories.manualReviewCanRetry(
-                intent.repositoryId,
-                intent.pullRequestNumber,
-                resolved.headSha,
-              )
-          : undefined,
-      );
+      queued = this.options.repositories.admitReviewIngress(intent.source, exactDedupeKey, payloadHash, () => {
+        const result = this.options.queue(resolved);
+        // A receipt records an admitted request only; any other answer rolls it back.
+        if (result.outcome !== "accepted") throw new ReviewIngressNotAdmitted(result);
+        return result;
+      });
     } catch (error) {
-      if (error instanceof ReviewIngressQueueRefused) return this.measured("stale");
-      throw error;
+      if (error instanceof ReviewIngressNotAdmitted) queued = error.result;
+      else if (error instanceof ReviewIngressQueueRefused) return this.measured({ outcome: "stale" });
+      else throw error;
     }
-    if (admitted === undefined) return this.measured("duplicate");
+    if (queued === undefined) return this.measured({ outcome: "duplicate" });
+    if (queued.outcome === "live")
+      return this.measured({ outcome: "live", jobId: queued.jobId, jobState: queued.state });
+    if (queued.outcome === "publication_unresolved") return this.measured({ outcome: "publication_unresolved" });
     this.options.metrics?.queue(this.options.repositories.queuedReviewDepth());
-    return this.measured("accepted");
+    return this.measured({ outcome: "accepted", ...(queued.jobId === undefined ? {} : { jobId: queued.jobId }) });
   }
 
-  private measured(outcome: "accepted" | "duplicate" | "stale"): typeof outcome {
-    this.options.metrics?.ingress(outcome);
-    return outcome;
+  private measured(result: ReviewIngressResult): ReviewIngressResult {
+    this.options.metrics?.ingress(result.outcome);
+    return result;
   }
 }
 
 export interface ChatCommandService {
-  status(id: string | undefined, actor: string): Promise<string>;
-  cancel(id: string, actor: string): Promise<"cancelled" | "not_found" | "terminal">;
+  /** The live review jobs, or the one named, one line each. */
+  status(id: string | undefined): Promise<string>;
+  /**
+   * Stops a queued or running review job, as the dashboard's Stop does;
+   * `posting` when its review POST is already in flight and cannot be stopped.
+   */
+  cancel(jobId: string): Promise<"cancelled" | "not_found" | "terminal" | "posting">;
 }
 
 export interface ChatIngressDispatcherOptions {
-  readonly reviews: ReviewIngressDispatcher;
-  readonly repositories: GitHubRepositoryTargets | readonly GitHubRepositoryTarget[];
+  /** A manual review request, admitted as the dashboard's Queue review admits it. */
+  readonly review: (pullRequestUrl: string, event: VerifiedChatEvent) => Promise<ReviewIngressResult>;
   readonly commands: ChatCommandService;
 }
 
@@ -117,26 +170,13 @@ export async function dispatchVerifiedChatEvent(
   event: VerifiedChatEvent,
   options: ChatIngressDispatcherOptions,
 ): Promise<string> {
-  if (event.command.kind === "status") return options.commands.status(event.command.id, event.actor);
+  if (event.command.kind === "status") return options.commands.status(event.command.id);
   if (event.command.kind === "cancel") {
-    const outcome = await options.commands.cancel(event.command.id, event.actor);
-    return outcome === "cancelled"
-      ? `Cancelled ${event.command.id}.`
-      : outcome === "terminal"
-        ? `Request ${event.command.id} is already terminal.`
-        : `Request ${event.command.id} was not found.`;
+    const id = event.command.id;
+    const outcome = await options.commands.cancel(id);
+    if (outcome === "cancelled") return `Stopped review job ${id}.`;
+    if (outcome === "posting") return `Review job ${id} is posting its review to GitHub now; that cannot be stopped.`;
+    return outcome === "terminal" ? `Review job ${id} is not queued or running.` : `Review job ${id} was not found.`;
   }
-  let intent: ReviewRequestIntent;
-  try {
-    const base = manualGitHubReviewIntent(event.command.pullRequestUrl, event.actor, options.repositories);
-    intent = { ...base, source: event.provider, dedupeKey: `${event.provider}:${event.eventId}` };
-  } catch {
-    return "That pull request is not an enabled configured repository.";
-  }
-  const outcome = await options.reviews.dispatch(intent);
-  return outcome === "accepted"
-    ? "Review request accepted."
-    : outcome === "duplicate"
-      ? "This request was already received."
-      : "That pull request is no longer current.";
+  return manualReviewOutcomeMessage(await options.review(event.command.pullRequestUrl, event));
 }

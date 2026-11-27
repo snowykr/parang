@@ -1,3 +1,12 @@
+/** Whether any review notification target (Discord, Slack or Telegram) is configured in this environment. */
+export function notificationTargetsConfigured(environment: Readonly<Record<string, string | undefined>>): boolean {
+  return Boolean(
+    environment.PARANG_DISCORD_WEBHOOK_URL ||
+      environment.PARANG_SLACK_WEBHOOK_URL ||
+      (environment.PARANG_TELEGRAM_BOT_TOKEN && environment.PARANG_TELEGRAM_CHAT_ID),
+  );
+}
+
 export interface NotificationMessage {
   readonly id: string;
   readonly topic: string;
@@ -129,7 +138,10 @@ export class SlackTransport implements NotificationTransport {
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
   accepts(message: NotificationMessage): boolean {
-    return message.topic !== "chat.command.result" && targetProvider(message) === "slack";
+    return (
+      message.topic !== "chat.command.result" &&
+      (targetProvider(message) === undefined || targetProvider(message) === "slack")
+    );
   }
   async send(message: NotificationMessage, options: NotificationSendOptions = {}): Promise<void> {
     const response = await this.fetchImpl(this.webhookUrl, {
@@ -250,6 +262,8 @@ export interface OutboxDispatcherOptions {
   readonly maxAttempts?: number;
   readonly now?: () => Date;
   readonly timeoutMs?: number;
+  /** Receives each failed delivery to one target, with its cause. */
+  readonly diagnose?: (error: Error) => void;
 }
 
 export interface DispatchResult {
@@ -265,6 +279,7 @@ export class OutboxDispatcher {
   private readonly maxAttempts: number;
   private readonly timeoutMs: number;
   private readonly now: () => Date;
+  private readonly diagnose: ((error: Error) => void) | undefined;
   constructor(
     private readonly store: OutboxStore,
     private readonly transports: readonly NotificationTransport[],
@@ -276,6 +291,7 @@ export class OutboxDispatcher {
     if (!Number.isSafeInteger(this.maxAttempts) || this.maxAttempts < 1)
       throw new TypeError("maxAttempts must be a positive safe integer");
     this.now = options.now ?? (() => new Date());
+    this.diagnose = options.diagnose;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1)
       throw new TypeError("timeoutMs must be a positive safe integer");
@@ -293,35 +309,64 @@ export class OutboxDispatcher {
       return { state: "invalid", id: claimed.id, error };
     }
     const message: NotificationMessage = { id: claimed.id, topic: claimed.topic, payload, attempts: claimed.attempts };
-    try {
-      let accepted = false;
-      for (const transport of this.transports) {
-        if (transport.accepts !== undefined && !transport.accepts(message)) continue;
-        accepted = true;
-        if (this.store.hasOutboxTransportDelivery(claimed.id, transport.name)) continue;
-        this.store.heartbeatOutboxMessage(claimed.id, claimed.claimToken);
+    // Every target gets its own attempt: one that fails does not stop the others,
+    // and a retry sends only to the targets that have not received the message.
+    const failures: { readonly transport: string; readonly failure: NotificationDeliveryError }[] = [];
+    let accepted = false;
+    for (const transport of this.transports) {
+      if (transport.accepts !== undefined && !transport.accepts(message)) continue;
+      accepted = true;
+      if (this.store.hasOutboxTransportDelivery(claimed.id, transport.name)) continue;
+      this.store.heartbeatOutboxMessage(claimed.id, claimed.claimToken);
+      try {
         await sendBounded(transport, message, this.timeoutMs);
-        this.store.markOutboxTransportSent(claimed.id, transport.name);
+      } catch (error) {
+        const failure = deliveryFailure(error);
+        failures.push({ transport: transport.name, failure });
+        this.diagnose?.(
+          new Error(`Notification failed (${claimed.topic}) to ${transport.name}: ${failure.message}`, {
+            cause: error,
+          }),
+        );
+        continue;
       }
-      if (!accepted)
-        throw new NotificationDeliveryError("transient", "No notification transport accepts this outbox message");
+      this.store.markOutboxTransportSent(claimed.id, transport.name);
+    }
+    if (!accepted) {
+      const error = "No notification transport accepts this outbox message";
+      return this.retryOrFail(claimed, error, claimed.attempts >= this.maxAttempts);
+    }
+    if (failures.length === 0) {
       this.store.markOutboxSent(claimed.id, claimed.claimToken);
       return { state: "sent", id: claimed.id };
-    } catch (error) {
-      const failure = deliveryFailure(error);
-      const detail = failure.message;
-      if (failure.kind === "permanent" || claimed.attempts >= this.maxAttempts) {
-        this.store.failOutboxMessage(claimed.id, claimed.claimToken, detail);
-        return { state: "failed", id: claimed.id, error: detail };
-      }
-      this.store.retryOutboxMessage(
-        claimed.id,
-        claimed.claimToken,
-        detail,
-        this.retryAt(claimed.attempts, failure.retryAfterMs),
-      );
-      return { state: "retry", id: claimed.id, error: detail };
     }
+    const detail = failures.map(({ transport, failure }) => `${transport}: ${failure.message}`).join("; ");
+    const retryable = failures.filter(({ failure }) => failure.kind !== "permanent");
+    return this.retryOrFail(
+      claimed,
+      detail,
+      retryable.length === 0 || claimed.attempts >= this.maxAttempts,
+      Math.max(0, ...retryable.map(({ failure }) => failure.retryAfterMs ?? 0)),
+    );
+  }
+
+  private retryOrFail(
+    claimed: ClaimedOutboxMessage,
+    error: string,
+    final: boolean,
+    minimumDelayMs?: number,
+  ): DispatchResult {
+    if (final) {
+      this.store.failOutboxMessage(claimed.id, claimed.claimToken, error);
+      return { state: "failed", id: claimed.id, error };
+    }
+    this.store.retryOutboxMessage(
+      claimed.id,
+      claimed.claimToken,
+      error,
+      this.retryAt(claimed.attempts, minimumDelayMs),
+    );
+    return { state: "retry", id: claimed.id, error };
   }
 
   private retryAt(attempts: number, minimumDelayMs?: number): string {
@@ -375,5 +420,13 @@ function replyTarget(message: NotificationMessage):
 }
 
 function renderMessage(message: NotificationMessage): string {
+  const payload = message.payload as Readonly<Record<string, unknown>> | null;
+  // A chat reply is the command's answer; its payload holds the reply target (a Discord interaction token).
+  if (message.topic === "chat.command.result") {
+    const result = typeof payload?.result === "string" ? payload.result : "The command returned no result";
+    return payload?.outcome === "error" ? `Error: ${result}` : result;
+  }
+  if (message.topic === "review.failed" && typeof payload?.pullRequestUrl === "string")
+    return `Review failed: ${payload.pullRequestUrl} (job ${String(payload.jobId)}, ${String(payload.code)})`;
   return `[${message.topic}] ${JSON.stringify(message.payload)}`;
 }

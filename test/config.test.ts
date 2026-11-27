@@ -3,17 +3,17 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_GJC_PRESET, resolveValidatedGjcPreset } from "../src/config/gjc-preset.js";
-import { ConfigError, githubApiHost, loadConfigText, parseConfig } from "../src/config/load.js";
+import { ConfigError, githubApiHost, loadConfigText, parseConfig, parseRepository } from "../src/config/load.js";
+import { validateConfiguredGjcPreset } from "../src/runtime/gjc-profiles.js";
 import {
   bunCommandRunner,
   ciProofPassed,
   ciStatus,
-  githubHost,
   isReviewGeneratedCheck,
 } from "../src/runtime/production-command.js";
 
 test("GJC has one global preset and rejects per-axis execution selectors", () => {
-  const base = { providers: {}, repositories: [] };
+  const base = { providers: {} };
   expect(parseConfig(base).gjc?.preset).toBe(DEFAULT_GJC_PRESET);
   expect(parseConfig({ ...base, gjc: { preset: "alternate" } }).gjc?.preset).toBe("alternate");
   for (const key of ["axis", "lane", "model", "provider", "reasoning", "fallback", "mergeMode"]) {
@@ -26,45 +26,82 @@ test("GJC has one global preset and rejects per-axis execution selectors", () =>
   expect(resolveValidatedGjcPreset("alternate", { has: (name) => name === "alternate" })).toBe("alternate");
 });
 
-test("configuration validates the concurrent review limit", () => {
-  const base = { providers: {}, repositories: [] };
-  expect(parseConfig({ ...base, maxConcurrentReviews: 0 }).maxConcurrentReviews).toBe(0);
-  expect(parseConfig({ ...base, maxConcurrentReviews: 5 }).maxConcurrentReviews).toBe(5);
-  expect(loadConfigText("maxConcurrentReviews = 0\nrepositories = []\n[providers.github]").maxConcurrentReviews).toBe(
-    0,
-  );
-  expect(loadConfigText(JSON.stringify({ ...base, maxConcurrentReviews: 0 })).maxConcurrentReviews).toBe(0);
-  expect(loadConfigText("maxConcurrentReviews = 2\nrepositories = []\n[providers.github]")).toMatchObject({
-    maxConcurrentReviews: 2,
-  });
-  for (const value of [-1, 1.5, "3", null, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
-    expect(() => parseConfig({ ...base, maxConcurrentReviews: value })).toThrow(
-      "maxConcurrentReviews: must be a non-negative safe integer",
+test("the configured preset is checked against the model profiles of the GJC agent directory", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "parang-gjc-profiles-"));
+  try {
+    // A built-in SDK profile needs no models.yml.
+    expect(await validateConfiguredGjcPreset("codex-eco", agentDir)).toBe("codex-eco");
+    await expect(validateConfiguredGjcPreset(undefined, agentDir)).rejects.toThrow(
+      `GJC model profile is unavailable: ${DEFAULT_GJC_PRESET}`,
     );
+    await Bun.write(
+      join(agentDir, "models.yml"),
+      [
+        "profiles:",
+        "  team-review:",
+        "    required_providers: [openai-codex]",
+        "    model_mapping:",
+        "      default: openai-codex/gpt-6-luna:low",
+        "",
+      ].join("\n"),
+    );
+    expect(await validateConfiguredGjcPreset("team-review", agentDir)).toBe("team-review");
+    // The refusal names the preset, the directory and what it does offer.
+    const refusal = validateConfiguredGjcPreset("missing-preset", agentDir);
+    await expect(refusal).rejects.toThrow("GJC model profile is unavailable: missing-preset");
+    await expect(refusal).rejects.toThrow(agentDir);
+    await expect(refusal).rejects.toThrow("team-review");
+    // A models.yml the SDK cannot load is reported with the SDK's reason.
+    await Bun.write(join(agentDir, "models.yml"), "profiles:\n  broken:\n    model_mapping: 7\n");
+    await expect(validateConfiguredGjcPreset("broken", agentDir)).rejects.toThrow(
+      `Unable to read GJC model profiles from ${agentDir}`,
+    );
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
   }
+}, 30_000);
+
+test("[[repositories]] and maxConcurrentReviews are ignored with one warning and never validated", () => {
+  const config = parseConfig({
+    providers: {},
+    maxConcurrentReviews: 40,
+    repositories: [{ id: "unchecked", enabled: "not a boolean" }],
+  });
+  expect(config).not.toHaveProperty("repositories");
+  expect(config).not.toHaveProperty("maxConcurrentReviews");
+  expect(config.warnings).toEqual([
+    '[[repositories]] and maxConcurrentReviews in the config file are ignored: repositories are managed with "parang repo ..." or the dashboard, and review concurrency on the dashboard; both are saved in the database',
+  ]);
+  expect(loadConfigText("maxConcurrentReviews = 0\n[providers.github]").warnings?.[0]).toStartWith(
+    "maxConcurrentReviews in the config file is ignored",
+  );
+  expect(parseConfig({ providers: {} }).warnings).toBeUndefined();
+});
+
+test("[notifications] in the file is ignored with a warning that names the environment variables", () => {
+  const config = parseConfig({ providers: {}, notifications: { telegramBotToken: "only-half" } });
+  expect(config).not.toHaveProperty("notifications");
+  expect(config.warnings).toEqual([
+    "[notifications] in the config file is ignored: set PARANG_DISCORD_WEBHOOK_URL, PARANG_SLACK_WEBHOOK_URL, or PARANG_TELEGRAM_BOT_TOKEN with PARANG_TELEGRAM_CHAT_ID in parang.env",
+  ]);
 });
 
 test("configuration accepts GitHub as the only provider", () => {
-  const config = parseConfig({
-    providers: { github: { apiUrl: "https://api.github.com" } },
-    repositories: [
-      {
-        id: "acme/widget",
-        provider: "github",
-        externalId: "acme/widget",
-        owner: "acme",
-        name: "widget",
-        defaultBranch: "main",
-        enabled: true,
-      },
-    ],
-  });
-
+  const config = parseConfig({ providers: { github: { apiUrl: "https://api.github.com" } } });
   expect(config.providers.github).toEqual({ apiUrl: "https://api.github.com" });
-  expect(config.repositories[0]?.requirePassedCi).toBeTrue();
-  expect(config.repositories[0]?.commentOnSelfReview).toBeTrue();
-  expect(config.repositories[0]?.useWebhook).toBeFalse();
-  expect(config.repositories[0]?.ciSource).toBe("rest_check_runs");
+  const repository = parseRepository({
+    id: "acme/widget",
+    provider: "github",
+    externalId: "acme/widget",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+    enabled: true,
+  });
+  expect(repository.requirePassedCi).toBeTrue();
+  expect(repository.commentOnSelfReview).toBeTrue();
+  expect(repository.useWebhook).toBeFalse();
+  expect(repository.ciSource).toBe("rest_check_runs");
 });
 
 test("repository CI policy defaults to passed checks and accepts only booleans", () => {
@@ -77,47 +114,33 @@ test("repository CI policy defaults to passed checks and accepts only booleans",
     defaultBranch: "main",
     enabled: true,
   };
-  expect(
-    parseConfig({ providers: { github: {} }, repositories: [repository] }).repositories[0]?.requirePassedCi,
-  ).toBeTrue();
-  expect(
-    parseConfig({ providers: { github: {} }, repositories: [repository] }).repositories[0]?.requiredCiChecks,
-  ).toEqual([]);
-  expect(
-    parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requirePassedCi: false }] })
-      .repositories[0]?.requirePassedCi,
-  ).toBeFalse();
-  expect(
-    parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requiredCiChecks: ["lint", "unit"] }] })
-      .repositories[0]?.requiredCiChecks,
-  ).toEqual(["lint", "unit"]);
-  expect(() =>
-    parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requirePassedCi: "false" }] }),
-  ).toThrow(new ConfigError("repositories[0].requirePassedCi: must be a boolean"));
-  expect(
-    parseConfig({ providers: { github: {} }, repositories: [{ ...repository, commentOnSelfReview: false }] })
-      .repositories[0]?.commentOnSelfReview,
-  ).toBeFalse();
-  expect(() =>
-    parseConfig({ providers: { github: {} }, repositories: [{ ...repository, commentOnSelfReview: "false" }] }),
-  ).toThrow(new ConfigError("repositories[0].commentOnSelfReview: must be a boolean"));
-  expect(() =>
-    parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requiredCiChecks: ["lint", "lint"] }] }),
-  ).toThrow(
-    new ConfigError("repositories[0].requiredCiChecks: must be an array of unique non-empty exact check names"),
+  expect(parseRepository(repository).requirePassedCi).toBeTrue();
+  expect(parseRepository(repository).requiredCiChecks).toEqual([]);
+  expect(parseRepository({ ...repository, requirePassedCi: false }).requirePassedCi).toBeFalse();
+  expect(parseRepository({ ...repository, requiredCiChecks: ["lint", "unit"] }).requiredCiChecks).toEqual([
+    "lint",
+    "unit",
+  ]);
+  expect(() => parseRepository({ ...repository, requirePassedCi: "false" })).toThrow(
+    new ConfigError("repository.requirePassedCi: must be a boolean"),
   );
-  expect(
-    parseConfig({
-      providers: { github: {} },
-      repositories: [{ ...repository, useWebhook: true, ciSource: "graphql_status_check_rollup" }],
-    }).repositories[0],
-  ).toMatchObject({ useWebhook: true, ciSource: "graphql_status_check_rollup" });
-  expect(() =>
-    parseConfig({ providers: { github: {} }, repositories: [{ ...repository, useWebhook: "true" }] }),
-  ).toThrow(new ConfigError("repositories[0].useWebhook: must be a boolean"));
-  expect(() =>
-    parseConfig({ providers: { github: {} }, repositories: [{ ...repository, ciSource: "graphql" }] }),
-  ).toThrow(new ConfigError("repositories[0].ciSource: must be rest_check_runs or graphql_status_check_rollup"));
+  expect(parseRepository({ ...repository, commentOnSelfReview: false }).commentOnSelfReview).toBeFalse();
+  expect(() => parseRepository({ ...repository, commentOnSelfReview: "false" })).toThrow(
+    new ConfigError("repository.commentOnSelfReview: must be a boolean"),
+  );
+  expect(() => parseRepository({ ...repository, requiredCiChecks: ["lint", "lint"] })).toThrow(
+    new ConfigError("repository.requiredCiChecks: must be an array of unique non-empty exact check names"),
+  );
+  expect(parseRepository({ ...repository, useWebhook: true, ciSource: "graphql_status_check_rollup" })).toMatchObject({
+    useWebhook: true,
+    ciSource: "graphql_status_check_rollup",
+  });
+  expect(() => parseRepository({ ...repository, useWebhook: "true" })).toThrow(
+    new ConfigError("repository.useWebhook: must be a boolean"),
+  );
+  expect(() => parseRepository({ ...repository, ciSource: "graphql" })).toThrow(
+    new ConfigError("repository.ciSource: must be rest_check_runs or graphql_status_check_rollup"),
+  );
 });
 
 test("required CI proof rejects absent or duplicate required checks while optional gating checks remain mandatory", () => {
@@ -152,11 +175,6 @@ test("needs-human CI checks are excluded from review authorization", () => {
 test("GitHub API URLs resolve to the corresponding web host", () => {
   expect(githubApiHost("https://api.github.com")).toBe("github.com");
   expect(githubApiHost("https://github.example.com")).toBe("github.example.com");
-});
-
-test("production cloning normalizes the public GitHub API host", () => {
-  expect(githubHost("https://api.github.com")).toBe("github.com");
-  expect(githubHost("https://github.example.com")).toBe("github.example.com");
 });
 
 test("production command runner preserves stdin and nonzero exit status through native libc", async () => {
@@ -252,24 +270,40 @@ test("production command runner cancels locked continuous streams without hangin
 test("production command runner completes SIGKILL escalation after its leader exits", async () => {
   const directory = await mkdtemp(join(tmpdir(), "parang-command-"));
   const pidFile = join(directory, "descendant.pid");
+  const controller = new AbortController();
   let descendantPid: number | undefined;
+  let drained: Promise<unknown> | undefined;
   try {
-    await expect(
-      bunCommandRunner({
-        command: "bun",
-        args: [
-          "-e",
-          "const child = Bun.spawn(['bun', '-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1_000)\"]); await Bun.write(process.env.PID_FILE!, String(child.pid)); setInterval(() => {}, 1_000)",
-        ],
-        env: { ...process.env, PID_FILE: pidFile },
-        timeoutMs: 100,
-      }),
-    ).rejects.toMatchObject({ kind: "timeout" });
-    descendantPid = Number(await readFile(pidFile, "utf8"));
+    const running = bunCommandRunner({
+      command: "bun",
+      args: [
+        "-e",
+        "Bun.spawn(['bun', '-e', \"process.on('SIGTERM', () => {}); await Bun.write(process.env.PID_FILE!, String(process.pid) + String.fromCharCode(10)); setInterval(() => {}, 1_000)\"]); setInterval(() => {}, 1_000)",
+      ],
+      env: { ...process.env, PID_FILE: pidFile },
+      signal: controller.signal,
+      timeoutMs: 5_000,
+    });
+    drained = running.catch(() => undefined);
+    const readyDeadline = Date.now() + 3_000;
+    while (Date.now() < readyDeadline) {
+      const record = await readFile(pidFile, "utf8").catch(() => "");
+      const pid = /^\d+\n$/.test(record) ? Number(record.trim()) : Number.NaN;
+      if (Number.isSafeInteger(pid) && pid > 1) {
+        descendantPid = pid;
+        break;
+      }
+      await Bun.sleep(10);
+    }
+    expect(descendantPid).toBeDefined();
+    controller.abort(new DOMException("ready descendant escalation", "AbortError"));
+    await expect(running).rejects.toMatchObject({ name: "AbortError", message: "ready descendant escalation" });
     const status = await readFile(`/proc/${descendantPid}/stat`, "utf8").catch(() => "");
     expect(["", "Z"]).toContain(status === "" ? "" : (status.split(" ")[2] ?? ""));
   } finally {
-    if (descendantPid !== undefined) {
+    controller.abort();
+    await drained;
+    if (descendantPid !== undefined && Number.isSafeInteger(descendantPid) && descendantPid > 1) {
       try {
         process.kill(descendantPid, "SIGKILL");
       } catch {}
@@ -277,13 +311,19 @@ test("production command runner completes SIGKILL escalation after its leader ex
     await rm(directory, { recursive: true, force: true });
   }
 });
+const widget = {
+  id: "acme/widget",
+  provider: "github",
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+};
 test("configuration rejects non-GitHub provider declarations in JSON and TOML", () => {
-  expect(() =>
-    parseConfig({
-      providers: { gitlab: { apiUrl: "https://gitlab.com" } },
-      repositories: [],
-    }),
-  ).toThrow(new ConfigError("providers.gitlab: is not supported"));
+  expect(() => parseConfig({ providers: { gitlab: { apiUrl: "https://gitlab.com" } } })).toThrow(
+    new ConfigError("providers.gitlab: is not supported"),
+  );
 
   expect(() =>
     loadConfigText(`
@@ -292,85 +332,29 @@ apiUrl = "https://gitlab.com"
 `),
   ).toThrow(new ConfigError("providers.gitlab: is not supported"));
 
-  expect(() =>
-    parseConfig({
-      providers: { github: {} },
-      repositories: [
-        {
-          id: "acme/widget",
-          provider: "gitlab",
-          externalId: "1",
-          owner: "acme",
-          name: "widget",
-          defaultBranch: "main",
-          enabled: true,
-        },
-      ],
-    }),
-  ).toThrow(new ConfigError("repositories[0].provider: must be a supported provider"));
+  expect(() => parseRepository({ ...widget, provider: "gitlab", externalId: "1" })).toThrow(
+    new ConfigError("repository.provider: must be a supported provider"),
+  );
 });
-test("configuration preserves GitHub owner/name as the repository full_name identity", () => {
-  const config = parseConfig({
-    providers: { github: {} },
-    repositories: [
-      {
-        id: "acme/widget",
-        provider: "github",
-        externalId: "acme/widget",
-        owner: "acme",
-        name: "widget",
-        defaultBranch: "main",
-        enabled: true,
-      },
-    ],
-  });
-
-  expect(config.repositories[0]?.externalId).toBe("acme/widget");
+test("repository settings keep GitHub owner/name as the repository full_name identity", () => {
+  expect(parseRepository(widget).externalId).toBe("acme/widget");
 });
-test("configuration rejects removed merge-mode configuration", () => {
-  expect(() =>
-    parseConfig({
-      providers: { github: {} },
-      repositories: [
-        {
-          id: "acme/widget",
-          provider: "github",
-          externalId: "acme/widget",
-          owner: "acme",
-          name: "widget",
-          defaultBranch: "main",
-          enabled: true,
-          mergeMode: "review_only",
-        },
-      ],
-    }),
-  ).toThrow(new ConfigError("repositories[0].mergeMode: is not supported"));
+test("repository settings reject removed merge-mode configuration", () => {
+  expect(() => parseRepository({ ...widget, mergeMode: "review_only" })).toThrow(
+    new ConfigError("repository.mergeMode: is not supported"),
+  );
 });
 test("configuration rejects removed Pi keys as unknown", () => {
-  const base = { providers: {}, repositories: [] };
+  const base = { providers: {} };
   expect(() => parseConfig({ ...base, pi_harness_approval_manifest: "/approval.json" })).toThrow(
     new ConfigError("config.pi_harness_approval_manifest: is not supported"),
   );
   expect(() => parseConfig({ ...base, pi_harness_profile: "pi-v1" })).toThrow(
     new ConfigError("config.pi_harness_profile: is not supported"),
   );
-  expect(() =>
-    parseConfig({
-      providers: { github: {} },
-      repositories: [
-        {
-          id: "acme/widget",
-          provider: "github",
-          externalId: "acme/widget",
-          owner: "acme",
-          name: "widget",
-          defaultBranch: "main",
-          enabled: true,
-          piHarnessEnabled: false,
-        },
-      ],
-    }),
-  ).toThrow(new ConfigError("repositories[0].piHarnessEnabled: is not supported"));
+  expect(() => parseRepository({ ...widget, piHarnessEnabled: false })).toThrow(
+    new ConfigError("repository.piHarnessEnabled: is not supported"),
+  );
   expect(() =>
     loadConfigText(`
 pi_harness_profile = "pi-v1"
@@ -380,7 +364,7 @@ pi_harness_profile = "pi-v1"
   ).toThrow(new ConfigError("config.pi_harness_profile: is not supported"));
 });
 
-test("shipped configuration example is Pi-free", async () => {
+test("shipped configuration example is Pi-free and carries no ignored keys", async () => {
   const [example, service] = await Promise.all([
     readFile("config/parang.example.toml", "utf8"),
     readFile("systemd/parang.service", "utf8"),
@@ -388,7 +372,5 @@ test("shipped configuration example is Pi-free", async () => {
   expect(example.toLowerCase()).not.toContain("pi_");
   expect(example.toLowerCase()).not.toContain("piharness");
   expect(service).not.toContain("parang-pi-harness-token");
-  const config = loadConfigText(example);
-  expect(config.repositories).toHaveLength(2);
-  expect(config.repositories.every((repository) => !Object.hasOwn(repository, "piHarnessEnabled"))).toBe(true);
+  expect(loadConfigText(example).warnings).toBeUndefined();
 });

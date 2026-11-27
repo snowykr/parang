@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -110,6 +111,83 @@ test("worker staging retains current and two validated rollback releases", () =>
     expect(readFileSync(join(worker, "current", "app", "src", "version"), "utf8")).toBe("four");
     expect(existsSync(join(worker, ".release-bad"))).toBe(true);
     expect(lstatSync(join(worker, ".release-link")).isSymbolicLink()).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worker staging recovers from interrupted current-link promotion without replacing unrelated entries", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-stage-interrupted-promotion-"));
+  try {
+    const source = join(root, "source");
+    const runtime = join(root, "runtime");
+    const tools = join(root, "tools");
+    const interruptingTools = join(root, "interrupting-tools");
+    mkdirSync(tools);
+    mkdirSync(interruptingTools);
+    writeFileSync(join(tools, "git"), "#!/bin/sh\nprintf 'test-revision\\n'\n", { mode: 0o755 });
+    writeFileSync(
+      join(interruptingTools, "mv"),
+      "#!/bin/sh\n" +
+        'if [ "$1" = "-Tf" ]; then\n' +
+        "  shift\n" +
+        "  source=$1\n" +
+        "  target=$2\n" +
+        '  case "$source" in\n' +
+        '    "$PARANG_RUNTIME_ROOT"/worker/.current-link.*/current)\n' +
+        '      [ "$target" = "$PARANG_RUNTIME_ROOT/worker/current" ] || exit 97\n' +
+        '      [ -L "$source" ] || exit 98\n' +
+        '      [ "$(readlink "$source")" = ".release-1" ] || exit 99\n' +
+        '      kill -KILL "$PPID"\n' +
+        "      exit 100\n" +
+        "      ;;\n" +
+        "  esac\n" +
+        "fi\n" +
+        'exec /bin/mv "$@"\n',
+      { mode: 0o755 },
+    );
+    for (const directory of ["src/contracts", "node_modules"]) mkdirSync(join(source, directory), { recursive: true });
+    for (const file of ["package.json", "bun.lock", "tsconfig.json", "biome.json"])
+      writeFileSync(join(source, file), "{}\n");
+    writeFileSync(join(source, "src", "version"), "first");
+    writeFileSync(
+      join(source, "src", "contracts", "canonical.ts"),
+      readFileSync(resolve("src/contracts/canonical.ts"), "utf8"),
+    );
+    const bun = join(root, "bun");
+    writeFileSync(bun, "test executable", { mode: 0o755 });
+    const env = {
+      ...process.env,
+      PATH: `${tools}:${process.env.PATH}`,
+      PARANG_SOURCE_ROOT: source,
+      PARANG_RUNTIME_ROOT: runtime,
+      PARANG_BUN_SOURCE: bun,
+    };
+
+    const interrupted = spawnSync("sh", [script, "worker"], {
+      env: { ...env, PATH: `${interruptingTools}:${tools}:${process.env.PATH}` },
+    });
+    expect(interrupted.signal).toBe("SIGKILL");
+
+    const worker = join(runtime, "worker");
+    const abandonedLinkDirectory = readdirSync(worker).find((name) => /^\.current-link\.[A-Za-z0-9]+$/.test(name));
+    expect(abandonedLinkDirectory).toBeDefined();
+    const abandonedLink = join(worker, abandonedLinkDirectory as string, "current");
+    expect(lstatSync(abandonedLink).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(abandonedLink)).toBe(".release-1");
+
+    const unrelatedTarget = join(root, "unrelated-target");
+    mkdirSync(unrelatedTarget);
+    const oldFixedLink = join(worker, ".current-link");
+    symlinkSync(unrelatedTarget, oldFixedLink);
+    writeFileSync(join(worker, ".current-link.keep"), "preserve");
+    writeFileSync(join(source, "src", "version"), "second");
+    execFileSync("sh", [script, "worker"], { env });
+
+    expect(readFileSync(join(worker, "current", "app", "src", "version"), "utf8")).toBe("second");
+    expect(readlinkSync(oldFixedLink)).toBe(unrelatedTarget);
+    expect(readFileSync(join(worker, ".current-link.keep"), "utf8")).toBe("preserve");
+    expect(readlinkSync(abandonedLink)).toBe(".release-1");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

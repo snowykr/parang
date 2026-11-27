@@ -1,15 +1,17 @@
 import { expect, test } from "bun:test";
-import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
-import { type DaemonRuntime, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
+import { provisionRepositoryWebhooks } from "../src/cli/daemon/run.js";
+import { type ControlPlaneRuntime, startDaemonLifecycle } from "../src/cli/main.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import {
   makeDescriptionSnapshotKey,
   type PublicationIntentV2Identity,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
-import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
+import { reconcileExpiredLeases } from "../src/workers/reconciler.js";
 
 const repository = {
   id: "repo-1",
@@ -18,6 +20,7 @@ const repository = {
   owner: "acme",
   name: "widget",
   defaultBranch: "main",
+  githubHost: "github.com",
 };
 const head = "a".repeat(40);
 const reviewIdentity = {
@@ -39,49 +42,20 @@ const descriptionIdentity = {
 };
 const at = "2026-01-01T00:00:00.000Z";
 
-test("recovery terminalizes interrupted reviews while preserving healthy sibling leases", () => {
+test("expired-lease recovery terminalizes interrupted reviews while preserving healthy leases", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity)!;
-    repositories.claimNextReviewJob();
-    const outbox = repositories.enqueueOutbox("review.completed", { id: 1 });
-    repositories.claimNextOutboxMessage();
-    expect(reconcileStartup({ repositories, at })).toEqual({
-      recoveredReviewJobs: 1,
-      recoveredOutboxMessages: 1,
-      recoveredWebhookDeliveries: 0,
-      ambiguousActions: 0,
-      reapedLaneAllocations: 0,
-      cancelledReviewSessions: 0,
-    });
-    expect(
-      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
-        ?.state,
-    ).toBe("FAILED");
-    expect(
-      database.sqlite
-        .query<{ state: string; outcome_code: string | null }, [string]>(
-          "SELECT state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
-        )
-        .get(job.id),
-    ).toEqual({ state: "FAILED", outcome_code: "process_restarted" });
-    expect(
-      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state,
-    ).toBe("PENDING");
-
-    expect(repositories.claimNextReviewJob()).toBeNull();
     repositories.recordCiAndEnqueue(repository.id, 8, head, "PASSED", undefined, reviewIdentity);
     const activeJob = repositories.claimNextReviewJob(1)!;
+    const outbox = repositories.enqueueOutbox("review.completed", { id: 1 });
     repositories.claimNextOutboxMessage(1)!;
     expect(reconcileExpiredLeases({ repositories, at })).toEqual({
       recoveredReviewJobs: 0,
       recoveredOutboxMessages: 0,
       recoveredWebhookDeliveries: 0,
       ambiguousActions: 0,
-      reapedLaneAllocations: 0,
-      cancelledReviewSessions: 0,
     });
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(reconcileExpiredLeases({ repositories, at: "2999-01-01T00:00:00.000Z" })).toEqual({
@@ -89,8 +63,6 @@ test("recovery terminalizes interrupted reviews while preserving healthy sibling
       recoveredOutboxMessages: 1,
       recoveredWebhookDeliveries: 0,
       ambiguousActions: 0,
-      reapedLaneAllocations: 0,
-      cancelledReviewSessions: 0,
     });
     expect(repositories.heartbeatReviewJob(activeJob.id, activeJob.claimToken!)).toBe("revoked");
     expect(() => repositories.completeReviewJob(activeJob.id, activeJob.claimToken!, "APPROVED", {})).toThrow();
@@ -98,6 +70,16 @@ test("recovery terminalizes interrupted reviews while preserving healthy sibling
     expect(
       database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(activeJob.id),
     ).toMatchObject({ state: "FAILED", completion_code: "runtime_recovery" });
+    expect(
+      database.sqlite
+        .query<{ state: string; outcome_code: string | null }, [string]>(
+          "SELECT state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
+        )
+        .get(activeJob.id),
+    ).toEqual({ state: "FAILED", outcome_code: "runtime_recovery" });
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state,
+    ).toBe("PENDING");
   } finally {
     database.close();
   }
@@ -106,11 +88,10 @@ test("fresh enabled TOML repositories default to polling without webhook provisi
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const config = { providers: {}, repositories: [{ ...repository, enabled: true }] };
-    repositories.seedRepository(repository);
+    repositories.createRepository(repository);
     const provisioned: string[] = [];
 
-    await provisionSeededRepositories(config, repositories, {
+    await provisionRepositoryWebhooks(repositories, {
       add: async (candidate) => {
         provisioned.push(candidate.id);
       },
@@ -130,57 +111,101 @@ test("rate-limited startup opt-in webhook provisioning does not stop the daemon"
   try {
     const repositories = new Repositories(database);
     const config = { providers: {}, repositories: [{ ...repository, enabled: true, useWebhook: true }] };
-    repositories.seedRepository({ ...repository, useWebhook: true });
-    await expect(
-      provisionSeededRepositories(config, repositories, {
-        add: async () => {
-          throw new Error("GitHub API rate limit exceeded");
-        },
-        setUseWebhook: async () => {
-          throw new Error("GitHub API rate limit exceeded");
-        },
-        remove: () => false,
-        list: () => [],
-        status: () => ({}),
-      }),
-    ).resolves.toBeUndefined();
+    repositories.createRepository({ ...repository, useWebhook: true });
+    let attempted = 0;
+    const gateway = {
+      createPullRequestWebhook: async () => {
+        attempted += 1;
+        throw new GhRateLimitedError("rest_primary");
+      },
+    } as unknown as GhGateway;
+    const lifecycle = createProductionRepositoryCliApi({
+      config,
+      repositories,
+      gateway,
+      webhookUrl: "https://parang.example/webhook",
+      webhookSecret: "fixture-secret",
+    });
+    const rateLimit = new RateLimitGate();
+    await expect(provisionRepositoryWebhooks(repositories, lifecycle, rateLimit)).resolves.toBeUndefined();
+    expect(attempted).toBe(1);
+    expect(rateLimit.isBlocked()).toBeTrue();
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      useWebhook: true,
+      webhookState: "enable_retry",
+      webhookAttempts: 1,
+    });
   } finally {
     database.close();
   }
 });
-test("startup repository seeding surfaces conflicting local repository identities", () => {
+test("a reconciliation cycle never reauthors an intent captured before an earlier repository awaited GitHub", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-
-    expect(() =>
-      seedRepositoryPolicies(
-        {
-          providers: {},
-          repositories: [{ ...repository, id: "repo-2", enabled: true }],
-        },
-        repositories,
-      ),
-    ).toThrow(RepositoryIdentityConflictError);
-    expect(repositories.listRepositories()).toMatchObject([repository]);
+    const first = { ...repository, id: "a", externalId: "acme/alpha", name: "alpha", enabled: true, useWebhook: true };
+    const second = { ...repository, id: "b", externalId: "acme/beta", name: "beta", enabled: true, useWebhook: true };
+    repositories.upsertRepository({ ...first, webhookId: 72, webhookState: "enabled" });
+    repositories.upsertRepository({ ...second, webhookId: 73, webhookState: "enabling" });
+    let started!: () => void;
+    let release!: () => void;
+    const began = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const created: string[] = [];
+    const removed: number[] = [];
+    const gateway = {
+      createPullRequestWebhook: async (candidate: { id: string }) => {
+        created.push(candidate.id);
+        if (candidate.id === "a") {
+          started();
+          await gate;
+        }
+        return {
+          id: candidate.id === "a" ? 72 : 73,
+          active: true,
+          url: "https://parang.example/webhook",
+          events: ["pull_request"],
+        };
+      },
+      removePullRequestWebhooks: async (_candidate: unknown, id: number) => {
+        removed.push(id);
+      },
+    } as unknown as GhGateway;
+    const config = { providers: {}, repositories: [first, second] };
+    const lifecycle = createProductionRepositoryCliApi({
+      config,
+      repositories,
+      gateway,
+      webhookUrl: "https://parang.example/webhook",
+      webhookSecret: "fixture-secret",
+    });
+    const reconciling = provisionRepositoryWebhooks(repositories, lifecycle);
+    await began;
+    await lifecycle.update!("b", { useWebhook: false });
+    release();
+    await reconciling;
+    expect(repositories.listRepositories().find((candidate) => candidate.id === "b")).toMatchObject({
+      useWebhook: false,
+      webhookState: "disabled",
+    });
+    expect(created).toEqual(["a"]);
+    expect(removed).toEqual([73]);
   } finally {
     database.close();
   }
 });
-test("lifecycle revokes a recovered review when its active exact head becomes PENDING", async () => {
+test("lifecycle keeps a recovered review claimed when its exact head becomes PENDING", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     repositories.claimNextReviewJob();
-    let executeStarted = false;
-    let releaseExecution!: () => void;
-    const executionHeld = new Promise<void>((resolve) => {
-      releaseExecution = resolve;
-    });
-    const runtime: DaemonRuntime = {
+    const runtime: ControlPlaneRuntime = {
       refreshCi: async () => ({
         repositoryId: repository.id,
         pullRequestNumber: 7,
@@ -188,22 +213,13 @@ test("lifecycle revokes a recovered review when its active exact head becomes PE
         status: "PENDING",
         running: true,
       }),
-      executeReview: async () => {
-        executeStarted = true;
-        await executionHeld;
-        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: {} };
-      },
       reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 1_000,
     };
 
     const stop = startDaemonLifecycle(repositories, runtime);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(executeStarted).toBeFalse();
-    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe(
-      "CANCELLED",
-    );
-    releaseExecution();
+    // The claim admitted the head's CI; a later PENDING observation leaves it alone.
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("RUNNING");
     await stop();
   } finally {
     database.close();
@@ -282,6 +298,36 @@ test("CI polling prioritizes active review requests over orphaned historical hea
     database.close();
   }
 });
+
+test("CI polling does not starve an admitted withdrawn head behind orphaned snapshots", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    for (const number of [1, 2, 3, 4]) repositories.recordCiSnapshot(repository.id, number, head, "PENDING");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      source: "poll",
+    });
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
+    repositories.clearReviewRequest(repository.id, 7, "withdrawn", head);
+    expect(job?.state).toBe("QUEUED");
+    expect(repositories.listPendingCiObservations(4, true)).toEqual([
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
+    ]);
+    expect(repositories.claimNextReviewJob()?.id).toBe(job?.id);
+    // A later failure is recorded; the claimed review keeps running.
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
+    expect(repositories.getActiveReviewJobForHead(repository.id, 7, head)).toMatchObject({
+      id: job?.id,
+      state: "RUNNING",
+    });
+  } finally {
+    database.close();
+  }
+});
 test("ambiguous CI publication proven absent remains durably distinct across PASSED replay", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -302,17 +348,36 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
       descriptionSnapshotKey: descriptionIdentity.snapshotKey,
     };
     const body = `CI failure\n${publicationMarkerV2(identity)}`;
-    const action = repositories.materializePublicationIntentV2({ ...identity, body });
+    const action = repositories.materializePublicationIntentV2({
+      ...identity,
+      body,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
+    });
+    expect(() =>
+      database.sqlite
+        .query("UPDATE review_publication_intents SET publisher_login = 'replacement' WHERE id = ?")
+        .run(action.intentId),
+    ).toThrow("publication publisher identity is immutable");
+    expect(() =>
+      database.sqlite
+        .query("UPDATE review_publication_intents SET publisher_host = 'ghe.example' WHERE id = ?")
+        .run(action.intentId),
+    ).toThrow("publication publisher identity is immutable");
     database.sqlite
       .query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ? AND identity_digest = ?")
       .run(action.intentId, action.identityDigest);
+    database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(action.actionId);
     database.sqlite
       .query(
-        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'pr_comment', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+        "UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'pr_comment', publication_protocol = 'github_review_v1', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
       )
       .run(at, at, action.actionId, action.intentId, action.identityDigest);
+    expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "pr_comment")).toBeTrue();
     const work = repositories.claimPublicationReconciliationWork(1)[0];
     if (!work) throw new Error("expected reconciliation work");
+    expect(work).toMatchObject({ publisherLogin: "parang-reviewer", publisherHost: "github.com" });
 
     expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
       "inconclusive",
@@ -326,36 +391,17 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
       repositories.applyPublicationReconciliationObservation({ ...confirmedAbsence, observation: "NOT_OBSERVED" }),
     ).toBe("absent");
     expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId)).toBeNull();
-    expect(reconcileStartup({ repositories, at })).toEqual({
+    expect(reconcileExpiredLeases({ repositories, at: "2999-01-01T00:00:00.000Z" })).toEqual({
       recoveredReviewJobs: 0,
       recoveredOutboxMessages: 0,
       recoveredWebhookDeliveries: 0,
       ambiguousActions: 0,
-      reapedLaneAllocations: 0,
-      cancelledReviewSessions: 0,
     });
     expect(
       database.sqlite
         .query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?")
         .get(action.actionId),
     ).toEqual({ state: "ABSENT" });
-  } finally {
-    database.close();
-  }
-});
-test("completed review detail retains the publication body for reconciliation", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
-    const job = repositories.claimNextReviewJob();
-    if (!job?.claimToken) throw new Error("review job was not claimed");
-    repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", { publicationBody: "durable review" });
-
-    expect(repositories.getCompletedReviewDetail(repository.id, 7, head)).toEqual({
-      publicationBody: "durable review",
-    });
   } finally {
     database.close();
   }
@@ -371,8 +417,8 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
   expect(environment).toContain("PARANG_GITHUB_USER_TOKEN=");
-  expect(environment).toContain("PARANG_GJC_CLI=");
-  expect(environment).toContain("one `gjc");
+  expect(environment).not.toContain("PARANG_GJC_CLI=");
+  expect(environment).toContain("constrained SDK");
   expect(environment).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
   expect(service).not.toContain("GJC_CODING_AGENT_DIR");
   expect(worker).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
@@ -380,26 +426,46 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(service).not.toContain("createGjcHostModelTransport");
   expect(service).not.toContain("bwrap");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
-  expect(packageManifest.dependencies?.["@gajae-code/utils"]).toBe("0.16.0");
+  for (const name of ["agent-core", "ai", "coding-agent", "utils"])
+    expect(packageManifest.dependencies?.[`@gajae-code/${name}`]).toBe("0.22.2");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
   expect(documentedNames).toEqual([
+    "PARANG_CONFIG_PATH",
     "PARANG_DATABASE_PATH",
     "PARANG_WORKSPACE_ROOT",
     "PARANG_CLEANUP_MAX_AGE_MS",
     "PARANG_GJC_AGENT_DIR",
-    "PARANG_GJC_CLI",
     "PARANG_WORKER_METRICS_PORT",
+    "PARANG_REVIEW_DEADLINE_MINUTES",
+    "PARANG_HTTP_HOST",
+    "PARANG_HTTP_PORT",
     "PARANG_GITHUB_WEBHOOK_URL",
     "PARANG_GITHUB_WEBHOOK_SECRET",
     "PARANG_GITHUB_USER_TOKEN",
+    "PARANG_GITHUB_USER_LOGIN",
     "PARANG_POLL_INTERVAL_MS",
     "PARANG_DISCORD_PUBLIC_KEY",
     "PARANG_SLACK_SIGNING_SECRET",
     "PARANG_SLACK_BOT_TOKEN",
+    "PARANG_DISCORD_WEBHOOK_URL",
+    "PARANG_SLACK_WEBHOOK_URL",
+    "PARANG_TELEGRAM_BOT_TOKEN",
+    "PARANG_TELEGRAM_CHAT_ID",
     "PARANG_DASHBOARD_USER",
     "PARANG_DASHBOARD_PASSWORD",
     "PARANG_DASHBOARD_TRUST_TAILNET",
+    "PARANG_CONTROL_TOKEN",
+    "PARANG_CONTROL_URL",
+    "PARANG_TLS_CERT_FILE",
+    "PARANG_TLS_KEY_FILE",
+    "PARANG_CONTROL_CA_FILE",
+    "PARANG_SOURCE_ROOT",
+    "PARANG_BUN_SOURCE",
   ]);
+  expect(environment).toContain("PARANG_CONTROL_URL=https://localhost:8787");
+  expect(environment).toContain("CLI transport requires authenticated HTTPS, including loopback");
+  expect(environment).toContain("Certificate chain and hostname verification are mandatory");
+  expect(environment).toContain("Dashboard credentials and trusted-tailnet mode never authorize this API");
 });
 
 test("systemd separates control from review-worker startup", async () => {
@@ -421,5 +487,9 @@ test("systemd keeps process hardening for the review worker", async () => {
   expect(worker).not.toMatch(/^ReadWritePaths=/m);
   expect(worker).toContain("NoNewPrivileges=yes");
   expect(worker).toContain("SystemCallFilter=@system-service");
-  expect(worker).toContain("SystemCallFilter=clone clone3 unshare mount umount2");
+  // bubblewrap needs pivot_root, which @system-service does not include.
+  expect(worker).toMatch(/^SystemCallFilter=clone clone3 unshare mount umount2 pivot_root$/m);
+  // bun:ffi (the native command supervisor) cannot load without the JIT.
+  for (const unit of [worker, await Bun.file("systemd/parang.service").text()])
+    expect(unit).not.toMatch(/^MemoryDenyWriteExecute=/m);
 });

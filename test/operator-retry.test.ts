@@ -1,15 +1,25 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDashboardControls, seedRepositoryPolicies } from "../src/cli/daemon/run.js";
+import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { activeReviewJobs, seedRepositories } from "./fixtures/repositories.js";
 
-async function fixture(databasePath = ":memory:") {
+/** The operator stop that a retry of the job would release, if there is one. */
+function stopTokenOf(repositories: Repositories, jobId: string): string | undefined {
+  const disposition = repositories.operatorRetryDisposition(jobId);
+  return disposition.outcome === "retryable" ? disposition.stopToken : undefined;
+}
+
+async function fixture(databasePath = ":memory:", options: { queued?: boolean; requestEpoch?: string } = {}) {
   const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
   const repository = {
@@ -22,16 +32,16 @@ async function fixture(databasePath = ":memory:") {
     enabled: true,
     requirePassedCi: false,
   };
-  const config = { providers: {}, repositories: [repository] };
-  seedRepositoryPolicies(config, repositories);
+  const config = { providers: {} };
+  seedRepositories(repositories, [repository]);
   let head = "a".repeat(40);
   let open = true;
-  let failure = false;
+  let failure: Error | undefined;
   let reads = 0;
   const gateway = {
     getPullRequest: async () => {
       reads++;
-      if (failure) throw new Error("GitHub unavailable");
+      if (failure !== undefined) throw failure;
       return {
         number: 7,
         headRefOid: head,
@@ -49,25 +59,38 @@ async function fixture(databasePath = ":memory:") {
     getPullRequestChecks: async () => [],
   } as unknown as GhGateway;
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
-  await api.requestReview!("https://github.com/acme/widget/pull/7");
-  const claimed = repositories.claimNextReviewJob();
+  // The operator's manual review of the current head, as a dashboard or chat request queues it.
+  const description = createDescriptionObservationV1({ title: "Test", body: "Test description" });
+  const snapshotId = repositories.recordCiSnapshot(repository.id, 7, head, "PASSED");
+  repositories.enqueueReviewForPassedHead(
+    repository.id,
+    7,
+    head,
+    {
+      baseSha: "b".repeat(40),
+      reviewConfigId: repositories.getRepository(repository.id)!.reviewConfigId!,
+      policyDigest: gjcReviewPolicyDigest(),
+      requestEpoch: options.requestEpoch ?? new Date().toISOString(),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    },
+    snapshotId,
+    true,
+    0,
+    "manual",
+  );
+  const claimed = options.queued
+    ? activeReviewJobs(database, repositories, repository.id)[0]
+    : repositories.claimNextReviewJob();
   if (!claimed) {
     database.close();
     throw new Error("Initial review was not claimable");
   }
-  expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
-  const controls = createDashboardControls(
-    repositories,
-    {
-      refreshCi: async () => undefined,
-      executeReview: async () => {
-        throw new Error("This test must not execute a model");
-      },
-    },
-    3,
-    api,
-    {} as Parameters<typeof createDashboardControls>[4],
-  );
+  const cancellation = options.queued
+    ? repositories.cancelDashboardQueuedJob(claimed.id, "cancelled_by_dashboard", claimed.requestedAt, 0)
+    : repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard");
+  expect(cancellation.outcome).toBe("cancelled");
+  const controls = createDashboardControls(repositories, api, {} as Parameters<typeof createDashboardControls>[2]);
   const handler = createDashboardHandler({ controls });
   const retry = () =>
     handler(
@@ -97,7 +120,7 @@ async function fixture(databasePath = ":memory:") {
     setOpen: (value: boolean) => {
       open = value;
     },
-    setFailure: (value: boolean) => {
+    setFailure: (value: Error | undefined) => {
       failure = value;
     },
     reads: () => reads,
@@ -128,29 +151,40 @@ test("stopped card exposes retry and HTTP retry queues fresh head through normal
 test("failed or stale retry validation leaves the explicit stop intact", async () => {
   const f = await fixture();
   try {
-    f.setFailure(true);
-    expect((await f.retry()).status).toBe(502);
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeDefined();
+    // GitHub failures are classified like a manual request's, with a diagnostic id to find the log line.
+    f.setFailure(new Error("GitHub unavailable"));
+    const unavailable = await f.retry();
+    expect(unavailable.status).toBe(502);
+    expect(await unavailable.json()).toEqual({
+      error: "Unable to validate the review request with GitHub",
+      diagnosticId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
+    f.setFailure(new GhApiError(1, "gh: API rate limit exceeded for user. (HTTP 403)"));
+    const limited = await f.retry();
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toMatchObject({ code: "github_rate_limited", retryable: true });
+    f.setFailure(new GhApiError(1, "GraphQL: Could not resolve to a PullRequest with the number of 7."));
+    const missing = await f.retry();
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toEqual({
+      error: "Pull request not found or not accessible with the configured GitHub account.",
+    });
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
     expect(f.repositories.claimNextReviewJob()).toBeNull();
-    f.setFailure(false);
+    f.setFailure(undefined);
     f.setOpen(false);
-    expect((await f.retry()).status).toBe(409);
+    const closed = await f.retry();
+    expect(closed.status).toBe(409);
+    expect(await closed.json()).toEqual({
+      error: `The pull request of review job ${f.claimed.id} is closed or merged (blocked_closed)`,
+      code: "blocked_closed",
+    });
+    // A refused retry leaves no ingress receipt behind: only an admitted request is recorded.
+    expect(f.database.sqlite.query("SELECT COUNT(*) AS count FROM review_ingress").get()).toEqual({ count: 0 });
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", retryable: true }]);
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeDefined();
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeDefined();
     f.setOpen(true);
     expect((await f.retry()).status).toBe(202);
-  } finally {
-    f.database.close();
-  }
-});
-
-test("ordinary manual submission does not release an operator stop", async () => {
-  const f = await fixture();
-  try {
-    expect(await f.api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "stale" });
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeDefined();
-    expect(f.repositories.claimNextReviewJob()).toBeNull();
-    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", retryable: true }]);
   } finally {
     f.database.close();
   }
@@ -170,14 +204,14 @@ test("hiding a stopped card persists without releasing Stop or changing review h
       schema.close();
     }
     f = await fixture(path);
-    const stop = f.repositories.getOperatorStoppedReview(f.claimed.id)!;
+    const stopToken = stopTokenOf(f.repositories, f.claimed.id)!;
     const jobs = f.database.sqlite.query("SELECT * FROM review_jobs").all();
     const runs = f.database.sqlite.query("SELECT * FROM review_runs").all();
-    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", stopToken: stop.stopToken }]);
-    expect(f.repositories.dismissStoppedCard("missing", stop.stopToken)).toBe("not_found");
+    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", stopToken }]);
+    expect(f.repositories.dismissStoppedCard("missing", stopToken)).toBe("not_found");
     expect(f.repositories.dismissStoppedCard(f.claimed.id, "wrong-stop")).toBe("conflict");
-    expect(f.repositories.dismissStoppedCard(f.claimed.id, stop.stopToken)).toBe("dismissed");
-    expect(f.repositories.dismissStoppedCard(f.claimed.id, stop.stopToken)).toBe("dismissed");
+    expect(f.repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("dismissed");
+    expect(f.repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("dismissed");
     expect(f.repositories.dashboardStatus().cards).toEqual([]);
     expect(f.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
     expect(f.database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
@@ -190,19 +224,16 @@ test("hiding a stopped card persists without releasing Stop or changing review h
     try {
       const repositories = new Repositories(reopened);
       expect(repositories.dashboardStatus().cards).toEqual([]);
-      expect(repositories.getOperatorStoppedReview(f.claimed.id)).toEqual(stop);
+      expect(stopTokenOf(repositories, f.claimed.id)).toBe(stopToken);
       expect(repositories.claimNextReviewJob()).toBeNull();
     } finally {
       reopened.close();
     }
+    // A retry admits a new head (Stop holds one head).
     f.setHead("c".repeat(40));
-    expect(await f.api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "stale" });
-    expect(f.repositories.dashboardStatus().cards).toEqual([]);
-    expect(f.repositories.claimNextReviewJob()).toBeNull();
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeDefined();
     expect((await f.retry()).status).toBe(202);
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", headSha: "c".repeat(40) }]);
-    expect(f.repositories.dismissStoppedCard(f.claimed.id, stop.stopToken)).toBe("conflict");
+    expect(f.repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("conflict");
   } finally {
     f?.database.close();
     rmSync(directory, { recursive: true, force: true });
@@ -212,25 +243,25 @@ test("hiding a stopped card persists without releasing Stop or changing review h
 test.each([false, true])("a later stop rejects stale dismissal on a reused job (hidden=%s)", async (hidden) => {
   const f = await fixture();
   try {
-    const firstStop = f.repositories.getOperatorStoppedReview(f.claimed.id)!;
-    if (hidden) expect(f.repositories.dismissStoppedCard(f.claimed.id, firstStop.stopToken)).toBe("dismissed");
+    const firstStop = stopTokenOf(f.repositories, f.claimed.id)!;
+    if (hidden) expect(f.repositories.dismissStoppedCard(f.claimed.id, firstStop)).toBe("dismissed");
     expect((await f.retry()).status).toBe(202);
     const claimed = f.repositories.claimNextReviewJob()!;
     expect(claimed.id).toBe(f.claimed.id);
-    expect(f.repositories.dismissStoppedCard(claimed.id, firstStop.stopToken)).toBe("conflict");
+    expect(f.repositories.dismissStoppedCard(claimed.id, firstStop)).toBe("conflict");
     expect(f.repositories.cancelDashboardJob(claimed.id, "cancelled_by_chat").outcome).toBe("cancelled");
-    const secondStop = f.repositories.getOperatorStoppedReview(claimed.id)!;
-    expect(secondStop.stopToken).not.toBe(firstStop.stopToken);
+    const secondStop = stopTokenOf(f.repositories, claimed.id)!;
+    expect(secondStop).not.toBe(firstStop);
     const before = f.database.sqlite.query("SELECT * FROM audit_log").all();
-    expect(f.repositories.dismissStoppedCard(claimed.id, firstStop.stopToken)).toBe("conflict");
-    expect((await f.hide(firstStop.stopToken)).status).toBe(409);
+    expect(f.repositories.dismissStoppedCard(claimed.id, firstStop)).toBe("conflict");
+    expect((await f.hide(firstStop)).status).toBe(409);
     expect(f.database.sqlite.query("SELECT * FROM audit_log").all()).toEqual(before);
     expect(f.repositories.dashboardStatus().cards).toMatchObject([
-      { kind: "INACTIVE", tag: "STOPPED", jobId: claimed.id, stopToken: secondStop.stopToken },
+      { kind: "INACTIVE", tag: "STOPPED", jobId: claimed.id, stopToken: secondStop },
     ]);
-    expect((await f.hide(secondStop.stopToken)).status).toBe(200);
+    expect((await f.hide(secondStop)).status).toBe(200);
     expect(f.repositories.dashboardStatus().cards).toEqual([]);
-    expect(f.repositories.getOperatorStoppedReview(claimed.id)).toBeDefined();
+    expect(stopTokenOf(f.repositories, claimed.id)).toBeDefined();
   } finally {
     f.database.close();
   }
@@ -241,11 +272,85 @@ test("concurrent retry clicks release one stop and admit only one review", async
   try {
     const responses = await Promise.all([f.retry(), f.retry()]);
     expect(responses.map((response) => response.status).sort()).toEqual([202, 409]);
-    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toBeUndefined();
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBeUndefined();
     expect(f.repositories.queuedReviewDepth()).toBe(1);
     expect(f.repositories.claimNextReviewJob()).not.toBeNull();
     expect(f.repositories.claimNextReviewJob()).toBeNull();
   } finally {
     f.database.close();
+  }
+});
+
+test.each([
+  "not-a-timestamp",
+  "2026-02-30T00:00:00.000Z",
+])("retry fails closed for invalid persisted queue time %s", async (timestamp) => {
+  let f: Awaited<ReturnType<typeof fixture>> | undefined;
+  try {
+    const start = Date.parse("2026-10-01T00:00:00.000Z");
+    setSystemTime(start);
+    f = await fixture();
+    const stopToken = stopTokenOf(f.repositories, f.claimed.id);
+    f.database.sqlite.query("UPDATE review_jobs SET requested_at = ? WHERE id = ?").run(timestamp, f.claimed.id);
+    setSystemTime(start + 1_000);
+    await expect(f.api.retryReview!(f.claimed.id)).rejects.toThrow("persisted queue timestamp is invalid");
+    expect(stopTokenOf(f.repositories, f.claimed.id)).toBe(stopToken);
+    expect(activeReviewJobs(f.database, f.repositories, "repo")).toEqual([]);
+    expect(
+      f.database.sqlite.query("SELECT state, requested_at FROM review_jobs WHERE id = ?").get(f.claimed.id),
+    ).toEqual({
+      state: "CANCELLED",
+      requested_at: timestamp,
+    });
+  } finally {
+    setSystemTime();
+    f?.database.close();
+  }
+});
+
+test.each([0, -1_000])("queued cancellation fences survive durable retry with clock offset %s", async (offset) => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-queue-fence-"));
+  const path = join(directory, "state.sqlite");
+  const queueTime = Date.parse("2026-10-01T00:00:10.000Z");
+  let f: Awaited<ReturnType<typeof fixture>> | undefined;
+  let reopened: ParangDatabase | undefined;
+  try {
+    const schema = new ParangDatabase(":memory:");
+    try {
+      writeFileSync(path, schema.sqlite.serialize());
+    } finally {
+      schema.close();
+    }
+    // The request epoch predates queue admission, allowing a genuinely fresh
+    // retry epoch even when the queue clock does not advance (or goes back).
+    setSystemTime(queueTime);
+    f = await fixture(path, { queued: true, requestEpoch: new Date(queueTime - 10_000).toISOString() });
+    expect(f.claimed.requestedAt).toBe(new Date(queueTime).toISOString());
+    expect(f.claimed.requestEpoch).toBe(new Date(queueTime - 10_000).toISOString());
+    setSystemTime(queueTime + offset);
+    expect((await f.retry()).status).toBe(202);
+    const queued = activeReviewJobs(f.database, f.repositories, "repo")[0]!;
+    expect(queued.id).toBe(f.claimed.id);
+    expect(queued.requestEpoch).toBe(new Date(queueTime + offset).toISOString());
+    expect(queued.evidenceEpoch).not.toBe(f.claimed.evidenceEpoch);
+    expect(queued.requestedAt).toBe(new Date(queueTime + 1).toISOString());
+    expect(f.database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs").get()).toEqual({ count: 0 });
+    // Reopen the actual SQLite file before exercising both cancellation identities.
+    reopened = new ParangDatabase(path);
+    const repositories = new Repositories(reopened);
+    expect(activeReviewJobs(reopened, repositories, "repo")[0]).toEqual(queued);
+    expect(
+      repositories.cancelDashboardQueuedJob(queued.id, "cancelled_by_dashboard", f.claimed.requestedAt, 0).outcome,
+    ).toBe("terminal"); // Storage's stale-identity result; control maps it to CONFLICT.
+    expect(activeReviewJobs(reopened, repositories, "repo")[0]).toEqual(queued);
+    expect(
+      repositories.cancelDashboardQueuedJob(queued.id, "cancelled_by_dashboard", queued.requestedAt, 0).outcome,
+    ).toBe("cancelled");
+    expect(activeReviewJobs(reopened, repositories, "repo")).toEqual([]);
+  } finally {
+    setSystemTime();
+    reopened?.close();
+    f?.database.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });

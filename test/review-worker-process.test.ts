@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -47,23 +49,28 @@ test("separate entrypoints isolate signals and exact claims, and reject a second
   const repositories = new Repositories(database);
   try {
     const configPath = join(directory, "config.toml");
-    await writeFile(configPath, 'repositories = []\n[providers.github]\napiUrl = "https://api.github.com"\n');
-    repositories.upsertRepository({
+    await writeFile(configPath, '[providers.github]\napiUrl = "https://api.github.com"\n');
+    const repository = {
       id: "process-repo",
-      provider: "github",
+      provider: "github" as const,
       externalId: "acme/widget",
       owner: "acme",
       name: "widget",
       defaultBranch: "main",
       enabled: true,
       useWebhook: false,
-      reviewConfigId: "c".repeat(64),
-    });
+    };
+    const reviewConfigId = policyReviewConfigId(repository, "github.com");
+    const policyDigest = gjcReviewPolicyDigest();
+    repositories.upsertRepository({ ...repository, githubHost: "github.com", reviewConfigId, policyDigest });
     const description = createDescriptionObservationV1({ title: "Process fixture", body: "Exact claim isolation" });
     const enqueue = (number: number) => {
+      const reviewConfigId = repositories.getEnabledRepository("process-repo")?.reviewConfigId;
+      if (reviewConfigId === undefined) throw new Error("Fixture repository policy identity is missing");
       const job = repositories.recordCiAndEnqueue("process-repo", number, "a".repeat(40), "PASSED", undefined, {
         baseSha: "b".repeat(40),
-        reviewConfigId: "c".repeat(64),
+        reviewConfigId,
+        policyDigest,
         observedDescriptionDigest: description.observedDescriptionDigest,
         projectionDigest: description.projection.projectionDigest,
       });
@@ -216,6 +223,178 @@ try {
     expect((await replacement.records()).some((event) => event.type === "stop")).toBeFalse();
     replacement.child.kill("SIGTERM");
     expect(await exited(replacement.child)).toBe(0);
+  } finally {
+    for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
+    await Promise.all(children.map((child) => child.exited));
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 60_000);
+
+/**
+ * A1: the review path must never import the pinned SDK module graph. Its
+ * `@gajae-code/utils` import installs `process.on("SIGTERM", () => process.exit(143))`,
+ * so a real SIGTERM after a review started would bypass the worker's drain. This
+ * test drives the real `runReviewWorker`, builds the real provider view through
+ * the real host authority, then signals the process and inspects the durable
+ * record and released custody.
+ */
+test("a real SIGTERM after a review started drains the worker without the SDK exit handler", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-signal-drain-"));
+  const children: ReturnType<typeof Bun.spawn>[] = [];
+  const databasePath = join(directory, "state.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const repositories = new Repositories(database);
+  const agentRoot = join(directory, "agent");
+  try {
+    const configPath = join(directory, "config.toml");
+    await writeFile(configPath, '[providers.github]\napiUrl = "https://api.github.com"\n');
+    const repository = {
+      id: "signal-repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      useWebhook: false,
+    };
+    const reviewConfigId = policyReviewConfigId(repository, "github.com");
+    const policyDigest = gjcReviewPolicyDigest();
+    repositories.upsertRepository({ ...repository, githubHost: "github.com", reviewConfigId, policyDigest });
+    const description = createDescriptionObservationV1({ title: "Signal fixture", body: "Real SIGTERM drain" });
+    const storedConfigId = repositories.getEnabledRepository("signal-repo")?.reviewConfigId;
+    if (storedConfigId === undefined) throw new Error("Fixture repository policy identity is missing");
+    const job = repositories.recordCiAndEnqueue("signal-repo", 11, "a".repeat(40), "PASSED", undefined, {
+      baseSha: "b".repeat(40),
+      reviewConfigId: storedConfigId,
+      policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!job) throw new Error("Fixture did not enqueue a review");
+    const eventsPath = join(directory, "worker.events");
+    const fixturePath = join(directory, "signal-worker.ts");
+    await writeFile(
+      fixturePath,
+      `
+import { appendFile, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+import { buildGjcReviewProviderView } from ${JSON.stringify(new URL("../src/runtime/gjc-review-provider-view.ts", import.meta.url).href)};
+import { acquireReviewAuthBroker } from ${JSON.stringify(new URL("../src/runtime/review-auth-broker.ts", import.meta.url).href)};
+const event = (value) => appendFile(process.env.EVENTS, JSON.stringify(value) + "\\n");
+const agentDir = join(process.env.PARANG_GJC_AGENT_DIR, "provider");
+await mkdir(agentDir, { recursive: true, mode: 0o700 });
+const shutdown = new AbortController();
+const runtime = {
+  refreshCi: async () => undefined,
+  discoverCompletedReviews: async () => [],
+  reviewPollIntervalMs: 20,
+  reviewHeartbeatIntervalMs: 20,
+  executeReview: async (job) => {
+    await event({ type: "execute", id: job.id });
+    const view = await buildGjcReviewProviderView(agentDir, {
+      acquireBroker: () => acquireReviewAuthBroker(agentDir),
+    });
+    await event({ type: "view", directory: view.directory, sigtermListeners: process.listenerCount("SIGTERM") });
+    try {
+      await new Promise((resolve, reject) => {
+        if (shutdown.signal.aborted) return reject(shutdown.signal.reason);
+        shutdown.signal.addEventListener("abort", () => reject(shutdown.signal.reason), { once: true });
+      });
+    } finally {
+      await view.cleanup();
+      await event({ type: "cleanup-done" });
+    }
+  },
+  stopReviewRuntime: async () => {
+    await event({ type: "drain-start" });
+    shutdown.abort(new DOMException("review worker shutdown", "AbortError"));
+    await Bun.sleep(1200);
+    await event({ type: "drain-complete" });
+  },
+  isWorktreeReclaimable: () => false,
+  diagnose: (diagnostic) => console.error(String(diagnostic.error)),
+};
+try {
+  await runReviewWorker(process.env.CONFIG, runtime);
+} catch (error) { console.error(String(error)); process.exitCode = 1; }
+`,
+    );
+    const child = Bun.spawn([process.execPath, fixturePath], {
+      env: {
+        ...process.env,
+        EVENTS: eventsPath,
+        CONFIG: configPath,
+        PARANG_DATABASE_PATH: databasePath,
+        PARANG_WORKSPACE_ROOT: join(directory, "workspaces"),
+        PARANG_GJC_AGENT_DIR: agentRoot,
+        PARANG_GITHUB_USER_TOKEN: "fixture-token",
+        PARANG_GITHUB_USER_LOGIN: "fixture",
+        PARANG_HTTP_HOST: "127.0.0.1",
+        PARANG_HTTP_PORT: String(availablePort()),
+        PARANG_WORKER_METRICS_PORT: String(availablePort()),
+        PARANG_POLL_INTERVAL_MS: "30000",
+        PARANG_GITHUB_WEBHOOK_SECRET: "",
+        PARANG_DASHBOARD_TRUST_TAILNET: "false",
+        PARANG_DASHBOARD_USER: "",
+        PARANG_DASHBOARD_PASSWORD: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    children.push(child);
+    const stderr = new Response(child.stderr).text();
+    const records = async (): Promise<
+      Array<{ type: string; id?: string; directory?: string; sigtermListeners?: number }>
+    > => {
+      const text = await readFile(eventsPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
+      return text
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    };
+    await until(async () => (await records()).some((event) => event.type === "view"), "the review to build its view");
+    const viewEvent = (await records()).find((event) => event.type === "view");
+    // The worker owns exactly its own shutdown handler; a second one is the SDK
+    // exit-143 hook that this fix removed.
+    expect(viewEvent?.sigtermListeners).toBe(1);
+    expect(viewEvent?.directory).toStartWith(join(agentRoot, ".review-provider-"));
+    child.kill("SIGTERM");
+    let exitCode: number;
+    try {
+      exitCode = await exited(child);
+    } catch (error) {
+      throw new Error(
+        `${error instanceof Error ? error.message : String(error)}\n${await stderr}\n${JSON.stringify(await records())}`,
+      );
+    }
+    expect(exitCode).toBe(0);
+    const finished = await records();
+    // The review released its provider view before the drain finished and the
+    // process exited on its own, so no timeout raced the shutdown.
+    expect(finished.map((event) => event.type)).toEqual([
+      "execute",
+      "view",
+      "drain-start",
+      "cleanup-done",
+      "drain-complete",
+    ]);
+    expect(await stderr).toBe("");
+    const row = database.sqlite
+      .query<{ state: string; claim_token: string | null; error: string | null }, [string]>(
+        "SELECT state, claim_token, error FROM review_jobs WHERE id = ?",
+      )
+      .get(job.id);
+    // A shutdown puts the running review back in the queue; it is never left claimed or running.
+    expect(row).toEqual({ state: "QUEUED", claim_token: null, error: null });
+    // Provider-view custody is released with the review, not abandoned on disk.
+    expect((await readdir(agentRoot)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
   } finally {
     for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
     await Promise.all(children.map((child) => child.exited));

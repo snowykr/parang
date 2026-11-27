@@ -122,46 +122,8 @@ export class ControlPlaneMetrics {
   queue(depth: number): void {
     this.registry.gauge("parang_queue_depth", "Durable review queue depth", depth);
   }
-  ingress(outcome: "accepted" | "duplicate" | "stale"): void {
+  ingress(outcome: "accepted" | "live" | "duplicate" | "stale" | "closed" | "publication_unresolved"): void {
     this.registry.counter("parang_ingress_total", "Review ingress outcomes", { outcome });
-  }
-  session(state: "admitted" | "cancelled" | "completed" | "reaped"): void {
-    this.registry.counter("parang_controller_sessions_total", "Controller session lifecycle events", { state });
-  }
-  allocation(state: "allocated" | "running" | "succeeded" | "failed" | "cancelled" | "reaped"): void {
-    this.registry.counter("parang_lane_allocations_total", "Lane allocation lifecycle events", { state });
-  }
-  retry(): void {
-    this.registry.counter("parang_lane_retries_total", "Lane retry attempts");
-  }
-  broker(outcome: "model_success" | "model_failure" | "fact_success" | "fact_failure"): void {
-    this.registry.counter("parang_broker_events_total", "Broker protocol events", { outcome });
-  }
-  sandbox(outcome: "started" | "exited" | "cancelled" | "fault"): void {
-    this.registry.counter("parang_sandbox_events_total", "Sandbox lifecycle events", { outcome });
-  }
-  synthesis(outcome: "succeeded" | "failed"): void {
-    this.registry.counter("parang_synthesis_total", "Synthesis outcomes", { outcome });
-  }
-  adjudication(
-    outcome:
-      | "validated"
-      | "preserved"
-      | "demoted"
-      | "rejected"
-      | "deduplicated"
-      | "owner_confirmation"
-      | "malformed"
-      | "legacy_fence",
-  ): void {
-    this.registry.counter("parang_adjudications_total", "Host semantic adjudication outcomes", { outcome });
-  }
-  adjudicationDuration(seconds: number): void {
-    this.registry.gauge(
-      "parang_adjudication_last_duration_seconds",
-      "Duration of the latest host semantic adjudication",
-      Math.max(0, seconds),
-    );
   }
   finalObservation(status: "pending" | "passed" | "failed" | "cancelled"): void {
     this.registry.counter("parang_final_observations_total", "Final exact-head observations", { status });
@@ -179,25 +141,12 @@ export class ControlPlaneMetrics {
   ): void {
     this.registry.counter("parang_api_requests_total", "External API operations", { operation, outcome });
   }
-  completion(outcome: string, phase: string): void {
-    const boundedOutcome = outcome.replace(/[^a-z0-9_]/gi, "_").slice(0, 48) || "unknown";
-    const boundedPhase = phase.replace(/[^a-z0-9_]/gi, "_").slice(0, 24) || "unknown";
-    this.registry.counter("parang_review_completions_total", "Durable review execution dispositions", {
-      outcome: boundedOutcome,
-      phase: boundedPhase,
-    });
-  }
-  publicationReconciliation(outcome: "confirmed" | "absent" | "ambiguous" | "duplicate" | "deferred"): void {
-    this.registry.counter("parang_publication_reconciliation_total", "Formal publication reconciliation outcomes", {
-      outcome,
-    });
-  }
   reviewRequestAuthority(
     outcome:
       | "no_current_head_review"
       | "assigned_without_request_event"
       | "current_head_review_dismissed"
-      | "requested_after_current_head_review"
+      | "current_head_review_unmatched"
       | "viewer_not_assigned"
       | "current_head_review_effective"
       | "invalid_timestamp"
@@ -223,32 +172,8 @@ export class ControlPlaneMetrics {
   ): void {
     this.registry.counter("parang_webhook_events_total", "GitHub webhook event outcomes", { event, outcome });
   }
-  webhookLifecycle(
-    state: "enabling" | "enabled" | "disabling" | "disabled" | "cleanup_pending" | "enable_retry",
-    outcome: "success" | "failure" | "pending",
-  ): void {
-    this.registry.counter("parang_webhook_lifecycle_total", "Per-repository webhook lifecycle convergence", {
-      state,
-      outcome,
-    });
-  }
   reconcile(kind: "startup" | "poll", outcome: "success" | "failure"): void {
     this.registry.counter("parang_reconciliations_total", "Recovery reconciliations", { kind, outcome });
-  }
-  nativeCustodyBarrier(outcome: "ready" | "safe_mode"): void {
-    this.registry.counter("parang_native_custody_barriers_total", "Native startup custody barrier outcomes", {
-      outcome,
-    });
-  }
-  nativeClaims(enabled: boolean): void {
-    this.registry.gauge(
-      "parang_native_claims_enabled",
-      "Whether native review claims are enabled after custody verification",
-      enabled ? 1 : 0,
-    );
-  }
-  nativeRepair(outcome: "launched" | "owner_confirmation" | "claim_lost"): void {
-    this.registry.counter("parang_native_tree_repairs_total", "Native tree repair dispatcher outcomes", { outcome });
   }
   cleanup(outcome: "success" | "failure"): void {
     this.registry.counter("parang_cleanup_total", "Cleanup runs", { outcome });

@@ -8,6 +8,7 @@ export interface PolicyRepositoryIdentityV1 {
   readonly owner: string;
   readonly name: string;
   readonly defaultBranch: string;
+  /** Listing and the automatic-review toggle are intentionally excluded from review identity. */
   readonly enabled?: boolean;
   /** Transport acceleration is intentionally excluded from review identity. */
   readonly useWebhook?: boolean;
@@ -17,16 +18,12 @@ export interface PolicyRepositoryIdentityV1 {
   readonly commentOnSelfReview?: boolean;
 }
 
-export interface PolicyProviderIdentityV1 {
-  readonly github?: Readonly<{ readonly apiUrl?: string }>;
-}
-
-/** Computes the durable identity from repository configuration and the single-turn review policy. */
-export function policyReviewConfigId(
-  repository: PolicyRepositoryIdentityV1,
-  providers: PolicyProviderIdentityV1 = {},
-): string {
-  const providerConfig = providers.github === undefined ? {} : { github: providers.github };
+/**
+ * Computes the durable identity from repository settings, the normalised GitHub
+ * host (`github.com` for api.github.com, however the file spells it) and the
+ * single-turn review policy.
+ */
+export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, githubHost: string): string {
   const policyBinding = gjcReviewPolicyBinding();
   return sha256Hex(
     canonicalizeJson({
@@ -37,13 +34,14 @@ export function policyReviewConfigId(
         owner: repository.owner,
         name: repository.name,
         defaultBranch: repository.defaultBranch,
-        enabled: repository.enabled !== false,
+        // Constant so that toggling automatic reviews never rotates the identity.
+        enabled: true,
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],
         commentOnSelfReview: repository.commentOnSelfReview !== false,
         ciSource: repository.ciSource ?? "rest_check_runs",
       },
-      providers: providerConfig,
+      githubHost,
       reviewPolicy: {
         policyBinding,
         policyBindingDigest: gjcReviewPolicyDigest(),
