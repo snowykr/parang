@@ -178,7 +178,7 @@ test("Slack Events API reply uses authenticated channel/thread delivery and requ
 });
 
 test("a chat reply carries the command's result, prefixed Error: when it failed, and never the reply target", async () => {
-  const interactionToken = "aW50ZXJhY3Rpb24tdG9rZW4tc2VjcmV0";
+  const interactionToken = "test-token";
   const claim = (id: string, payload: unknown): ClaimedOutboxMessage => ({
     id,
     topic: "chat.command.result",
