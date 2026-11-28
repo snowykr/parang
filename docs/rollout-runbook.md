@@ -818,8 +818,9 @@ same-origin checks. The legacy session-cancel HTTP route is removed. Chat
 `cancel <job-id>` stops a queued or running review job as Stop does (recorded as
 `cancelled_by_chat`); a running review whose POST is already fenced cannot be
 stopped, and chat answers that it is posting its review now. Chat
-`status [job-id]` lists the queued and running jobs. CLI cancellation now uses the same
-attempt/queue-fenced daemon controls through authenticated `POST /control/v1`.
+`status [job-id]` lists the queued and running jobs. CLI cancellation uses the same
+attempt/queue-fenced controls: on the host directly against the database, and
+from another machine through authenticated `POST /control/v1`.
 
 The machine endpoint is enabled only when `PARANG_CONTROL_TOKEN` is set; an
 explicit empty token is invalid, and the daemon refuses to start unless the
@@ -832,10 +833,14 @@ Use a trusted HTTPS reverse proxy or configure both `PARANG_TLS_CERT_FILE` and
 `PARANG_TLS_KEY_FILE` on the existing daemon listener before startup. Private CAs
 use `PARANG_CONTROL_CA_FILE` on clients; certificate and hostname checks cannot be
 disabled. Protect the server key, and retain verified TLS inside SSH tunnels.
-Ordinary remote CLI clients need no SQLite or GitHub credentials and never open
-the database. The explicit offline `repo bind-host`, `repo recovery-list`, and
-`repo attest-publication` recovery commands open the configured local SQLite
-database. They require `PARANG_DATABASE_PATH` and load
+On the deployment host the CLI needs none of this: without `--endpoint` or
+`PARANG_CONTROL_URL` in its shell, it reads the units' environment file
+(`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`) and runs each control
+command against `PARANG_DATABASE_PATH` itself, refusing a database whose schema
+is not its own rather than migrating it. Remote CLI clients need no SQLite or
+GitHub credentials and never open the database. The explicit offline
+`repo bind-host`, `repo recovery-list`, and `repo attest-publication` recovery
+commands open the configured local SQLite database. They require `PARANG_DATABASE_PATH` and load
 `PARANG_CONFIG_PATH` (default `/etc/parang/config.toml`); opening the database may
 create or migrate its schema, while binding and attestation write audited evidence.
 Direct TLS transport ignores inherited proxy variables. `parang --help` and nested
@@ -1068,11 +1073,21 @@ has its own budget of three (`publication_retry_exhausted`).
 
 `parang update` upgrades the user-unit deployment ("User-service installation")
 to a GitHub release by itself. It is refused on the system units, which are
-upgraded by hand (see the appendix). Run it as the service user from the
-current source tree, the one `PARANG_SOURCE_ROOT` names
+upgraded by hand (see the appendix). Run it as the service user. The first
+time, run it from the current source tree, the one `PARANG_SOURCE_ROOT` names
 (`<PARANG_BUN_SOURCE> run src/cli/bin.ts update`): a `parang` installed from
-0.1.0 has no `update`, and `update` does not reinstall the CLI. The examples
-below write `parang update` for short. It reads the deployment from
+0.1.0 has no `update`. Each update and rollback then ends by writing the
+launcher `~/.local/bin/parang` (next to the stager; `PARANG_UPDATE_LAUNCHER`
+for another path), and an `update` that finds nothing newer writes it too. The
+launcher is a POSIX `sh` script (`systemd/user/parang` in the tree) that reads
+`PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the environment file
+(`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`) at every run and
+execs `"$PARANG_BUN_SOURCE" "$PARANG_SOURCE_ROOT/src/cli/bin.ts"`, so `parang`
+is always the CLI of the deployed version and follows updates and rollbacks
+without being rewritten. A file at that path without the `# parang-launcher-v1`
+line, or a link there, is not replaced: the update reports
+`left ~/.local/bin/parang alone` and completes. The examples below write
+`parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
 shell, and uses `gh` with that user's login, since the repository is private.
 
@@ -1379,14 +1394,15 @@ Each step gives the user-unit command first.
 
 The steps use the dashboard for concurrency, repositories and Retry. The CLI's
 control commands (`parang runtime concurrency set`, `parang review retry`,
-`parang repo list`, …) are an alternative only where the control endpoint is
-configured: `PARANG_CONTROL_TOKEN` in the daemon's environment, HTTPS on the
-control plane (`PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE`, or an HTTPS
-reverse proxy), and `PARANG_CONTROL_URL` (with `PARANG_CONTROL_CA_FILE` for a
-private CA) and the same token for the CLI, which refuses plain HTTP even on
-loopback. Without them, only the local commands run: `version` (`--version`),
-`update`, `config validate`, `daemon`, `review-worker` and the offline recovery
-commands (`repo bind-host`, `repo recovery-list`, `repo attest-publication`).
+`parang repo list`, …) are an alternative on the host, where they run against the
+deployment's database with no control endpoint. The launcher `parang update`
+installs (`~/.local/bin/parang`, see "Updating") always runs the CLI of the
+running version; before it is installed, run `bun run src/cli/bin.ts` in
+`PARANG_SOURCE_ROOT` (a `parang` installed from 0.1.0 predates this, and a CLI
+of another schema version refuses the database).
+`version` (`--version`), `update`, `config validate`, `daemon`, `review-worker`
+and the offline recovery commands (`repo bind-host`, `repo recovery-list`,
+`repo attest-publication`) need no daemon either.
 
 What the upgrade does to existing state:
 

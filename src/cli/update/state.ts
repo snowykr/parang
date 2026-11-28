@@ -48,6 +48,8 @@ export interface UpdateSettings {
   /** How long a started unit may take to come up (the control plane migrates in this time). */
   readonly startTimeoutMs: number;
   readonly pollMs: number;
+  /** Where the `parang` launcher goes (~/.local/bin/parang); absent in a state written before it existed. */
+  readonly launcherPath?: string;
 }
 
 export interface UpdateState {
@@ -57,6 +59,8 @@ export interface UpdateState {
   readonly phase: UpdatePhase;
   readonly outcome?: UpdateOutcome;
   readonly error?: string;
+  /** What the runner did to the `parang` launcher when it finished. */
+  readonly launcher?: string;
   readonly settings: UpdateSettings;
   /** The tree the runner runs from: the target of an update, never the code being replaced. */
   readonly runnerRoot: string;

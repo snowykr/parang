@@ -226,7 +226,7 @@ test("top-level and nested help expose the command contract without dependencies
   expect(await runCli(["help", "review", "request"], { io: output.io })).toBe(0);
   expect(output.stdout.at(-1)).toContain("accepted queued a new review (admitted, not completed)");
   expect(output.stdout[0]).toContain("PARANG_CONTROL_TOKEN");
-  expect(output.stdout[0]).toContain("https://localhost:8787");
+  expect(output.stdout[0]).toContain("no token, TLS or daemon connection");
   expect(output.stdout[0]).toContain(
     "Exit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.",
   );
@@ -740,15 +740,18 @@ test("bin offline binding and remote lifecycle commands never seed local policy"
         providers: { github: { apiUrl: `https://${hostBinding.toHost}` } },
       }),
     );
-    const invoke = async (args: string[]) => {
+    const invoke = async (args: string[], extra: Record<string, string> = {}) => {
       const environment: Record<string, string | undefined> = {
         ...process.env,
+        HOME: root,
         PARANG_DATABASE_PATH: databasePath,
         PARANG_CONFIG_PATH: configPath,
+        ...extra,
       };
-      delete environment.PARANG_GITHUB_USER_TOKEN;
+      if (extra.PARANG_GITHUB_USER_TOKEN === undefined) delete environment.PARANG_GITHUB_USER_TOKEN;
+      delete environment.PARANG_ENV_FILE;
       delete environment.PARANG_CONTROL_TOKEN;
-      delete environment.PARANG_CONTROL_URL;
+      if (extra.PARANG_CONTROL_URL === undefined) delete environment.PARANG_CONTROL_URL;
       const child = Bun.spawn([process.execPath, new URL("../src/cli/bin.ts", import.meta.url).pathname, ...args], {
         env: environment,
         stdout: "pipe",
@@ -765,9 +768,25 @@ test("bin offline binding and remote lifecycle commands never seed local policy"
       ["repo", "list"],
       ["review", "status", "https://github.com/acme/widget/pull/1"],
     ]) {
-      const result = await invoke([...args, "--json"]);
-      expect(result.exitCode).toBe(5);
-      expect(JSON.parse(result.stderr).error.code).toBe("UNAUTHORIZED");
+      // A remote daemon, named by --endpoint or PARANG_CONTROL_URL, still needs its bearer token.
+      for (const [argv, extra] of [
+        [[...args, "--endpoint", "https://127.0.0.1:1", "--json"], {}],
+        [[...args, "--json"], { PARANG_CONTROL_URL: "https://127.0.0.1:1" }],
+      ] as const) {
+        const remote = await invoke([...argv], extra);
+        expect(remote.exitCode).toBe(5);
+        expect(JSON.parse(remote.stderr).error.code).toBe("UNAUTHORIZED");
+      }
+      // On the host the command runs against the database itself, needing the daemon's GitHub account only.
+      const unconfigured = await invoke([...args, "--json"]);
+      expect(unconfigured.exitCode).toBe(2);
+      expect(JSON.parse(unconfigured.stderr).error.message).toBe(
+        "PARANG_GITHUB_USER_TOKEN must be set, as in the environment file of the units",
+      );
+      const local = await invoke([...args, "--json"], { PARANG_GITHUB_USER_TOKEN: "github-token" });
+      expect(local.stderr).toBe("");
+      expect(local.exitCode).toBe(0);
+      expect(JSON.parse(local.stdout).ok).toBeTrue();
     }
     for (const command of ["bind-host-extra", "recovery-list-extra", "attest-publication-extra"]) {
       const result = await invoke(["repo", command, "--json"]);

@@ -21,6 +21,7 @@ import {
   writeHead,
 } from "./backups.js";
 import { readEnvFile, setSourceRoot } from "./env-file.js";
+import { launcherNote } from "./launcher.js";
 import {
   cancelJobsOfHeads,
   classifyStoppedJobs,
@@ -101,8 +102,17 @@ class Run {
   }
 
   async finish(outcome: UpdateOutcome, error?: string): Promise<UpdateState> {
+    // The launcher runs whichever version the environment file names, so every ending (re)writes it.
+    const launcher =
+      this.settings.launcherPath === undefined ? undefined : await launcherNote(this.settings.launcherPath);
+    if (launcher !== undefined) this.deps.log(launcher);
     this.deps.log(`${outcome}${error === undefined ? "" : `: ${error}`}`);
-    await this.save({ phase: "done", outcome, ...(error === undefined ? {} : { error }) });
+    await this.save({
+      phase: "done",
+      outcome,
+      ...(error === undefined ? {} : { error }),
+      ...(launcher === undefined ? {} : { launcher }),
+    });
     await rm(cancelPath(this.deps.stateDir, this.state.id), { force: true });
     // A target saved during the hold after concurrency was restored, before the outcome above ended the hold.
     const held = heldConcurrencyPath(this.deps.stateDir, this.state.id);

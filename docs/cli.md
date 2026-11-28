@@ -22,13 +22,20 @@
 `parang help <command>` shows every option. `repo update` takes `--enabled`, `--require-passed-ci`, `--use-webhook` and `--comment-on-self-review` (each `true` or `false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, and `--required-ci-checks '<json array>'` (`'[]'` clears it). `repo add <owner/name>` reads the repository and its default branch from GitHub (`--default-branch` must match it). Without `--id` its id is `github-` followed by the SHA-256 of the lowercase `owner/name`, the id the dashboard gives too; `repo list` shows it. `repo bind-host`, `repo recovery-list` and `repo attest-publication` are offline recovery commands described below.
 
 
-The CLI is a daemon client suitable for external agents. Help works without a daemon, configuration, database, or credentials. Set a separate random `PARANG_CONTROL_TOKEN` in the daemon environment to enable the machine API, then give the CLI only that token and the daemon URL:
+On the deployment host the CLI needs no setup. Each control command (`status`, `review ...`, `repo list|show|add|update|remove`, `runtime concurrency ...`) runs in the `parang` process itself against the deployment's database, through the same operations the daemon serves to the dashboard; there is no token, TLS or connection to the daemon. The CLI finds the deployment the way the units do: it reads the units' environment file (`PARANG_ENV_FILE`, default `~/.config/parang/parang.env` when it exists) for `PARANG_DATABASE_PATH`, `PARANG_CONFIG_PATH` (default `/etc/parang/config.toml`) and the GitHub account (`PARANG_GITHUB_USER_TOKEN`), and a variable set in this shell overrides the file. On a system-unit host, set `PARANG_ENV_FILE=/etc/parang/parang.env` and run as an account that can read it and write the database. Help works without any of this.
+
+The CLI opens the database as the daemon and the worker share it (WAL, a 5 s busy timeout, the same transactions) and never creates or migrates it: if its schema is not the one this `parang` reads, the command fails with `UNAVAILABLE` (exit 5). On a user-unit host, `parang update` installs `~/.local/bin/parang`, a launcher that reads `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the environment file at every run and runs that tree's CLI, so typing `parang` always runs the deployed version, after updates and rollbacks too ([README](../README.md#updating)). Before the first update that installs it, run `bun run src/cli/bin.ts` in the source tree at `PARANG_SOURCE_ROOT`.
+
+To control a daemon on another machine instead, pass `--endpoint <https-url>` or set `PARANG_CONTROL_URL` in the shell (a value in the environment file does not select it). That remote mode is unchanged: set a separate random `PARANG_CONTROL_TOKEN` in the daemon environment to enable its machine API, then give the CLI that token and the daemon's HTTPS URL. The examples below run on the host as they are; for a remote daemon, first:
+
+```bash
+export PARANG_CONTROL_URL=https://parang.example:8787
+export PARANG_CONTROL_TOKEN='<same dedicated token as daemon>'
+```
 
 ```bash
 parang --help
 parang repo update --help
-export PARANG_CONTROL_URL=https://localhost:8787
-export PARANG_CONTROL_TOKEN='<same dedicated token as daemon>'
 parang repo add YOUR_ORG/YOUR_REPO --id YOUR_ORG/YOUR_REPO --json
 parang repo show YOUR_ORG/YOUR_REPO --json
 parang repo list --json
@@ -66,11 +73,25 @@ Use the `cancellation` identity returned by `review show`: running work requires
 
 Review reads query durable jobs, including completed work, rather than the dashboard's bounded active-card feed. `review list --limit 200 --offset 0` pages newest requests first (maximum limit 500); filters apply before pagination. `review show <job-id>` is independent of page boundaries. For a literal id beginning with a dash, put options first and use `--`, for example `parang repo show --json -- -widget`.
 
-Repository policy edits are durable in SQLite, and restarting never changes them. Ordinary remote control commands do not open SQLite. The explicit offline recovery commands `repo bind-host`, `repo recovery-list`, and `repo attest-publication` instead open the configured local database; follow the operator recovery procedure before using them. **Every remote CLI connection requires authenticated HTTPS, including loopback**: a different local UID can occupy an unprivileged HTTP port while the daemon is stopped and capture a bearer token. Plaintext HTTP is rejected before transmitting credentials. Direct TLS transport ignores inherited proxies, verifies the certificate chain and hostname, and has no insecure bypass. `--endpoint <URL>` overrides `PARANG_CONTROL_URL`. Dashboard Basic credentials and trusted-tailnet mode do not authenticate `/control/v1`.
+Repository policy edits are durable in SQLite, and restarting never changes them.
 
-Offline recovery requires `PARANG_DATABASE_PATH`; `PARANG_CONFIG_PATH` selects the configuration file and defaults to `/etc/parang/config.toml`. Opening the database can create or migrate its schema. Host binding and publisher attestation write audited durable evidence; use them only under the documented operator procedure.
+On the host, a command's change is a durable row that the daemon and the review worker read as they read the dashboard's (the two are separate processes that already coordinate only through SQLite), so it takes effect without restarting or signalling them:
 
-Use an existing HTTPS reverse proxy with a trusted certificate, or configure both `PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE` **before starting the single daemon** to enable TLS on its existing listener (dashboard, webhook and control URLs then use HTTPS). Restrict the private key to the daemon owner. For a private CA, give the CLI its public PEM certificate via `PARANG_CONTROL_CA_FILE`; never distribute the server key. A local development setup can create a private identity without administrator access:
+| Command | Takes effect |
+| :--- | :--- |
+| `status`, `review list/show/status`, `repo list/show`, `runtime concurrency get` | Reads the database at once |
+| `runtime concurrency set` | The worker reads the target before each claim (it polls every second): a higher value starts queued reviews within a second; a lower one lets running reviews drain |
+| `review priority` | The next claim, within a second |
+| `review cancel` (queued) | At once: the job is cancelled before any worker claims it |
+| `review cancel` (running) | The claim is revoked at once; the worker's heartbeat (every 10 s) sees it and aborts the run, which posts nothing |
+| `review request`, `review retry` | Reads GitHub with the daemon's account (as the daemon does for the dashboard) and queues the review; the worker claims it within a second |
+| `repo add`, `repo update`, `repo remove` | The row changes at once. Discovery of review requests for a newly added or re-enabled repository starts at the daemon's next reconciliation (`PARANG_POLL_INTERVAL_MS`, every two minutes by default); a webhook change is applied by the command itself or, when it is `pending`, at that reconciliation |
+
+The offline recovery commands `repo bind-host`, `repo recovery-list` and `repo attest-publication` also open the local database, but only the one named by `PARANG_DATABASE_PATH` in this shell (they do not read the environment file), with `PARANG_CONFIG_PATH` selecting the configuration (default `/etc/parang/config.toml`); follow the operator recovery procedure before using them. Unlike the control commands, opening the database there can create or migrate its schema. Host binding and publisher attestation write audited durable evidence; use them only under the documented operator procedure.
+
+In remote mode (`--endpoint` or `PARANG_CONTROL_URL`), the CLI opens no SQLite and needs no GitHub credentials. **Every remote CLI connection requires authenticated HTTPS, including loopback**: a different local UID can occupy an unprivileged HTTP port while the daemon is stopped and capture a bearer token. Plaintext HTTP is rejected before transmitting credentials. Direct TLS transport ignores inherited proxies, verifies the certificate chain and hostname, and has no insecure bypass. `--endpoint <URL>` overrides `PARANG_CONTROL_URL`. Dashboard Basic credentials and trusted-tailnet mode do not authenticate `/control/v1`.
+
+For remote mode, use an existing HTTPS reverse proxy with a trusted certificate, or configure both `PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE` **before starting the single daemon** to enable TLS on its existing listener (dashboard, webhook and control URLs then use HTTPS). Restrict the private key to the daemon owner. For a private CA, give the CLI its public PEM certificate via `PARANG_CONTROL_CA_FILE`; never distribute the server key. A local development setup can create a private identity without administrator access:
 
 ```bash
 mkdir -p "$HOME/.config/parang/tls"
@@ -85,6 +106,6 @@ export PARANG_CONTROL_CA_FILE="$PARANG_TLS_CERT_FILE"
 # Start the one configured daemon with these variables; do not start a second instance.
 ```
 
-The TLS files are optional for a polling/dashboard-only HTTP daemon or when a trusted HTTPS proxy terminates TLS; the CLI itself never permits HTTP. An SSH tunnel must retain verified TLS inside the tunnel. This deliberately tightens #34's original trusted-loopback HTTP exception after the native review identified cross-UID port takeover.
+The TLS files are optional for a polling/dashboard-only HTTP daemon, for a host whose CLI runs locally, or when a trusted HTTPS proxy terminates TLS; the remote CLI never permits HTTP. An SSH tunnel must retain verified TLS inside the tunnel. This deliberately tightens #34's original trusted-loopback HTTP exception after the native review identified cross-UID port takeover.
 
-`--json` returns `{ok:true,data}` on stdout or `{ok:false,error:{code,message,diagnosticId?}}` on stderr. When the daemon can log a failure it adds a random per-request `diagnosticId` that matches `[diagnostic …]` on the daemon's diagnostic log line; text mode appends the same suffix and requests without a logged failure omit the field. Exit codes: `0` success, `2` usage, `3` not found, `4` conflict, `5` connection/authentication unavailable, `1` unexpected failure. A successful RPC may still report a domain outcome such as `live` or `pending`; inspect `data`. Credentials must stay in the environment, not command arguments. MCP, wait/watch, transport request deduplication, and Unix sockets are not implemented.
+`--json` returns `{ok:true,data}` on stdout or `{ok:false,error:{code,message,diagnosticId?}}` on stderr. In remote mode, when the daemon can log a failure it adds a random per-request `diagnosticId` that matches `[diagnostic …]` on the daemon's diagnostic log line; text mode appends the same suffix and requests without a logged failure omit the field. On the host, an unexpected failure prints its cause instead (`<operation> failed: …`, known secret formats redacted). Exit codes: `0` success, `2` usage (also a missing `PARANG_DATABASE_PATH` or configuration error), `3` not found, `4` conflict, `5` connection/authentication unavailable or a database this `parang` cannot open, `1` unexpected failure. A successful RPC may still report a domain outcome such as `live` or `pending`; inspect `data`. Credentials must stay in the environment, not command arguments. MCP, wait/watch, transport request deduplication, and Unix sockets are not implemented.

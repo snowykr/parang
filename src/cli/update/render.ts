@@ -54,6 +54,7 @@ export function renderState(state: UpdateState, running?: boolean): string {
       `  cancelled ${job.requestAuthority} job ${job.id} (${job.repositoryId}#${job.pullRequestNumber}): its head was already published; it is not posted again`,
     );
   if (state.error !== undefined) lines.push(`  error: ${state.error}`);
+  if (state.launcher !== undefined) lines.push(`  ${state.launcher}`);
   const last = state.history.at(-1);
   if (last !== undefined)
     lines.push(`  last step: ${last.phase}${last.note === undefined ? "" : ` (${last.note})`} at ${last.at}`);
@@ -69,6 +70,7 @@ export function renderUpdateResult(result: UpdateResult): string {
       const preflight = result.preflight;
       const lines = preflight.checks.map((check) => `ok: ${check}`);
       lines.push(...preflight.warnings.map((warning) => `warning: ${warning}`));
+      if (result.mode === "up-to-date") lines.push(result.launcher);
       lines.push(
         preflight.upToDate
           ? `Up to date: ${preflight.current.version} is the latest release (${preflight.release.tag})`

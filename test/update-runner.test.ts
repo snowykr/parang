@@ -2,12 +2,24 @@
 // or `update`) and the invariants of issue #106, on a schema-82 deployment with fake units.
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli/commands.js";
 import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
 import { runUpdateCommand, type UpdateDeps, type UpdateResult } from "../src/cli/update/command.js";
+import { ensureLauncher, LAUNCHER_SOURCE } from "../src/cli/update/launcher.js";
 import {
   concurrencyTarget,
   type StoppedJob,
@@ -1389,3 +1401,119 @@ test(
   },
   T,
 );
+
+/**
+ * Runs the installed launcher with `sh` as the operator's shell would, on a copy of the units'
+ * environment file whose Bun is a script printing what it was given; returns that output.
+ */
+function runLauncher(d: Deployment, args: readonly string[]): string {
+  const bun = join(d.root, "print-bun");
+  writeFileSync(bun, '#!/bin/sh\nprintf \'%s\\n\' "$PARANG_ENV_FILE" "$@"\n', { mode: 0o755 });
+  const envFile = join(d.root, "launcher.env");
+  writeFileSync(envFile, `${readFileSync(d.envFile, "utf8")}PARANG_BUN_SOURCE="${bun}"\n`);
+  return execFileSync("sh", [join(d.home, ".local", "bin", "parang"), ...args], {
+    env: { PATH: process.env.PATH, HOME: d.home, PARANG_ENV_FILE: envFile },
+    encoding: "utf8",
+  });
+}
+
+test(
+  "an update writes the parang launcher, which runs the deployed tree; a rollback leaves it running the restored one",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const launcher = join(d.home, ".local", "bin", "parang");
+      expect(existsSync(launcher)).toBeFalse();
+      const updated = await update(d);
+      expect(updated.outcome).toBe("completed");
+      expect(updated.launcher).toBe(`launcher ${launcher} written: parang runs the deployed version`);
+      expect(renderState(updated)).toContain(`launcher ${launcher} written`);
+      expect(readFileSync(launcher, "utf8")).toBe(readFileSync(LAUNCHER_SOURCE, "utf8"));
+      expect(statSync(launcher).mode & 0o777).toBe(0o755);
+      // It reads PARANG_SOURCE_ROOT at run time: the tree the update switched to.
+      expect(runLauncher(d, ["review", "list", "two words"]).split("\n")).toEqual([
+        join(d.root, "launcher.env"),
+        join(d.newRoot, "src", "cli", "bin.ts"),
+        "review",
+        "list",
+        "two words",
+        "",
+      ]);
+      const rolledBack = await update(d, { rollback: true });
+      expect(rolledBack.outcome).toBe("completed");
+      expect(rolledBack.launcher).toBe(`launcher ${launcher} is current: parang runs the deployed version`);
+      expect(runLauncher(d, ["status"]).split("\n")[1]).toBe(join(d.oldRoot, "src", "cli", "bin.ts"));
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "an update leaves a parang command that is not the launcher alone and says so",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const path = join(d.home, ".local", "bin", "parang");
+      writeFileSync(path, "#!/bin/sh\necho another tool\n", { mode: 0o755 });
+      const updated = await update(d);
+      expect(updated.outcome).toBe("completed");
+      expect(updated.launcher).toStartWith(`left ${path} alone: it is not Parang's launcher`);
+      expect(renderState(updated)).toContain(`left ${path} alone`);
+      expect(readFileSync(path, "utf8")).toBe("#!/bin/sh\necho another tool\n");
+      // An edited launcher (it keeps its marker line) is Parang's and is replaced.
+      writeFileSync(path, `${readFileSync(LAUNCHER_SOURCE, "utf8")}# edited\n`);
+      expect(await ensureLauncher(path)).toBe("written");
+      expect(readFileSync(path, "utf8")).toBe(readFileSync(LAUNCHER_SOURCE, "utf8"));
+      expect(await ensureLauncher(path)).toBe("unchanged");
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test("the launcher reads the environment file as systemd does and falls back to the stager's defaults", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-launcher-"));
+  try {
+    const bun = join(root, "my bun");
+    writeFileSync(bun, '#!/bin/sh\nprintf \'%s\\n\' "$PARANG_ENV_FILE" "$@"\n', { mode: 0o755 });
+    const run = (envText: string | undefined, environment: Record<string, string> = {}) => {
+      const home = join(root, "home");
+      mkdirSync(join(home, ".config", "parang"), { recursive: true });
+      const envFile = join(home, ".config", "parang", "parang.env");
+      if (envText === undefined) rmSync(envFile, { force: true });
+      else writeFileSync(envFile, envText);
+      return execFileSync("sh", [LAUNCHER_SOURCE, "a"], {
+        env: { PATH: process.env.PATH, HOME: home, ...environment },
+        encoding: "utf8",
+      });
+    };
+    // Double quotes (as parang update writes a path with spaces), export, a commented line, the last line wins.
+    expect(
+      run(
+        [
+          "# PARANG_SOURCE_ROOT=/commented",
+          "PARANG_SOURCE_ROOT=/first",
+          `export PARANG_SOURCE_ROOT="/srv/my \\"tree\\" \\$x"  `,
+          `PARANG_BUN_SOURCE='${bun}'`,
+          "",
+        ].join("\n"),
+      ).split("\n"),
+    ).toEqual([join(root, "home", ".config", "parang", "parang.env"), '/srv/my "tree" $x/src/cli/bin.ts', "a", ""]);
+    // PARANG_ENV_FILE names another file, which the CLI is told about too.
+    const other = join(root, "other.env");
+    writeFileSync(other, `PARANG_SOURCE_ROOT=/other\nPARANG_BUN_SOURCE="${bun}"\n`);
+    expect(run("", { PARANG_ENV_FILE: other }).split("\n").slice(0, 2)).toEqual([other, "/other/src/cli/bin.ts"]);
+    // Without the settings, the stager's defaults; without the file, a clear error.
+    mkdirSync(join(root, "home", ".bun", "bin"), { recursive: true });
+    writeFileSync(join(root, "home", ".bun", "bin", "bun"), readFileSync(bun), { mode: 0o755 });
+    expect(run("PARANG_DATABASE_PATH=/db\n").split("\n")[1]).toBe(
+      join(root, "home", "coding", "parang", "src", "cli", "bin.ts"),
+    );
+    expect(() => run(undefined)).toThrow();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
