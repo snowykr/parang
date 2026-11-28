@@ -663,6 +663,7 @@ const localCommands: readonly LocalCommand[] = [
       "--now stops without waiting and reports what the stop did to each running review, and which need Retry: a review running under 0.1.0 fails at the stop. --to picks a release newer than the running version instead of the latest.",
       "--status and --cancel act on the newest unfinished update (or <id>); both finish an update whose runner died. --cancel is accepted while the update is scheduled, holding or draining and restores concurrency; from the start of the stop it is refused.",
       "--rollback restores the backup that made the running deployment, one step back along its history (or --backup <id>), with its version and database. Queued, running and claim_cancelled reviews of heads published since the backup are cancelled as published_before_rollback, so no review is posted twice.",
+      "Both update and --rollback install or refresh the parang launcher next to the stager (normally ~/.local/bin/parang; PARANG_UPDATE_LAUNCHER overrides the path). It reads PARANG_SOURCE_ROOT and PARANG_BUN_SOURCE from the environment file at each run, so it follows the deployed version through updates and rollbacks. An existing file that is not Parang's launcher is left unchanged.",
       "System-unit deployments are refused; upgrade them as docs/rollout-runbook.md describes.",
     ],
     positionals: [positional("id", "Update id for --status or --cancel", stringValue)].map((definition) => ({
