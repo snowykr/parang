@@ -6,6 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import {
   chatDispatchOptions,
   createDashboardControls,
@@ -13,11 +14,13 @@ import {
   createReviewIngress,
   reconcileRepositoryPolicies,
 } from "../src/cli/daemon/run.js";
+import { createLocalControlService } from "../src/cli/local-control.js";
 import { runCli } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { githubRepositoryId } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
+import type { ControlService } from "../src/control/protocol.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
@@ -105,8 +108,14 @@ interface JobView {
   request_authority: string;
 }
 
-async function makeWorld() {
-  const database = new ParangDatabase(":memory:");
+/**
+ * With `onDisk`, the database is a file, as on the deployment host, and `local` runs a CLI command
+ * as `parang` on that host does: in its own process, on its own connection, without the daemon.
+ */
+async function makeWorld(options: { readonly onDisk?: true } = {}) {
+  const directory = options.onDisk === true ? await mkdtemp(join(workspaceRoot, "host-")) : undefined;
+  const databasePath = directory === undefined ? ":memory:" : join(directory, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
   seedRepositories(repositories, [listedBase]);
   /** GitHub's pull requests, keyed by lowercase `owner/name#number`; only these repositories exist. */
@@ -228,7 +237,9 @@ async function makeWorld() {
     },
   } as unknown as GhGateway;
 
-  const session: { hook?: (() => Promise<void> | void) | undefined } = {};
+  const session: {
+    hook?: ((input: { readonly signal?: AbortSignal | undefined }) => Promise<void> | void) | undefined;
+  } = {};
   const control = await createProductionControlRuntime({
     config,
     repositories,
@@ -249,7 +260,7 @@ async function makeWorld() {
       runReviewSession: async (input) => {
         const hook = session.hook;
         session.hook = undefined;
-        if (hook !== undefined) await hook();
+        if (hook !== undefined) await hook(input);
         return { stdout: analysisOutput(input.headSha), stderr: "" };
       },
     },
@@ -289,15 +300,31 @@ async function makeWorld() {
     );
     return { status: response.status, body: (await response.json()) as unknown };
   };
-  const cli = async (argv: readonly string[]) => {
+  /** The units' environment file of the host: its database, configuration and GitHub account. */
+  const envFile = directory === undefined ? undefined : join(directory, "parang.env");
+  if (directory !== undefined && envFile !== undefined) {
+    await Bun.write(join(directory, "config.json"), JSON.stringify(config));
+    await Bun.write(
+      envFile,
+      `PARANG_DATABASE_PATH=${databasePath}\nPARANG_CONFIG_PATH=${join(directory, "config.json")}\nPARANG_GITHUB_USER_TOKEN=github-token\n`,
+    );
+  }
+  const localService =
+    envFile === undefined ? undefined : createLocalControlService({ shell: { PARANG_ENV_FILE: envFile }, gateway });
+  const run = async (control: ControlService, argv: readonly string[]) => {
     const stdout: string[] = [];
     const stderr: string[] = [];
     const exit = await runCli([...argv, "--json"], {
-      control: service,
+      control,
       io: { writeStdout: (value) => stdout.push(value), writeStderr: (value) => stderr.push(value) },
     });
     const parse = (chunks: string[]): unknown => (chunks.length === 0 ? undefined : JSON.parse(chunks.join("")));
     return { exit, out: parse(stdout) as { data?: unknown } | undefined, err: parse(stderr) };
+  };
+  const cli = async (argv: readonly string[]) => await run(service, argv);
+  const local = async (argv: readonly string[]) => {
+    if (localService === undefined) throw new Error("the host CLI needs an on-disk world");
+    return await run(localService, argv);
   };
   const jobs = (): JobView[] =>
     database.sqlite
@@ -314,8 +341,12 @@ async function makeWorld() {
       .all();
   return {
     database,
+    databasePath,
+    envFile,
+    directory,
     repositories,
     worker,
+    local,
     pulls,
     pull,
     posts,
@@ -1323,6 +1354,170 @@ test("a deploy with another review policy: a queued manual review of an unregist
     expect(await w.work()).toBe(false);
     expect(w.posts.map((post) => post.number)).toEqual([7, 1, 2, 3, 4]);
   } finally {
+    w.database.close();
+  }
+});
+
+/** Waits for a change that another connection, process or timer makes. */
+async function until(condition: () => boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not reached in time");
+    await Bun.sleep(5);
+  }
+}
+
+test("on the host the CLI requests reviews of any repository, lists and reprioritizes them and sets concurrency in the database; the worker picks each change up", async () => {
+  const w = await makeWorld({ onDisk: true });
+  const failures: unknown[] = [];
+  let stop: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
+  try {
+    w.pull(ONE_OFF, 7, "1".repeat(40), false);
+    w.pull("acme/widget", 9, "3".repeat(40), false);
+    // The review worker runs beside the CLI on its own connection, as the worker unit does.
+    stop = startReviewWorkerLifecycle(w.repositories, {
+      ...w.worker,
+      reviewPollIntervalMs: 10,
+      diagnose: (diagnostic) => failures.push(diagnostic),
+    });
+    await stop.startupReady;
+    // Zero pauses new starts while the requests and the priority change land.
+    expect(await w.local(["runtime", "concurrency", "set", "0"])).toMatchObject({
+      exit: 0,
+      out: { data: { target: 0, active: 0 } },
+    });
+    expect(w.repositories.getDashboardConcurrencyTarget()).toBe(0);
+
+    // A manual review of a repository that is not listed records it once, unlisted.
+    const oneOff = await w.local(["review", "request", url(ONE_OFF, 7)]);
+    expect(oneOff).toMatchObject({
+      exit: 0,
+      out: { data: { outcome: "accepted", jobs: [{ repositoryId: ONE_OFF_ID, state: "QUEUED" }] } },
+    });
+    expect(stored(w, ONE_OFF_ID)).toMatchObject({ externalId: ONE_OFF, listed: false, enabled: false });
+    expect(listedIds((await w.local(["repo", "list"])).out?.data)).toEqual([listed.id]);
+    const widget = await w.local(["review", "request", url("acme/widget", 9)]);
+    expect(widget).toMatchObject({ exit: 0, out: { data: { outcome: "accepted" } } });
+    const widgetJob = (widget.out?.data as { jobId: string }).jobId;
+    // A repeated request is answered by the queued review, as on the dashboard.
+    expect(await w.local(["review", "request", url(ONE_OFF, 7)])).toMatchObject({
+      exit: 0,
+      out: { data: { outcome: "live" } },
+    });
+
+    const queued = (await w.local(["review", "list", "--state", "QUEUED"])).out?.data as { id: string }[];
+    expect(queued.map((job) => job.id).sort()).toEqual(
+      w
+        .jobs()
+        .map((job) => job.id)
+        .sort(),
+    );
+    expect(queued).toHaveLength(2);
+    expect(await w.local(["review", "priority", url("acme/widget", 9), "critical"])).toMatchObject({
+      exit: 0,
+      out: { data: { status: "updated", jobId: widgetJob, priority: 100 } },
+    });
+    // The daemon's own control service reads the same rows.
+    expect((await w.cli(["review", "show", widgetJob])).out?.data).toMatchObject({ priority: 100, state: "QUEUED" });
+    await Bun.sleep(100);
+    expect(w.jobs().map((job) => job.state)).toEqual(["QUEUED", "QUEUED"]);
+    expect(w.posts).toEqual([]);
+
+    // Raising the target starts the queued reviews at the worker's next poll, the higher priority first.
+    expect(await w.local(["runtime", "concurrency", "set", "1"])).toMatchObject({
+      exit: 0,
+      out: { data: { target: 1 } },
+    });
+    await until(() => w.posts.length === 2);
+    expect(w.posts).toEqual([
+      { slug: "acme/widget", number: 9, event: "COMMENT" },
+      { slug: ONE_OFF, number: 7, event: "COMMENT" },
+    ]);
+    await until(() => w.jobs().every((job) => job.state === "COMPLETED"));
+    const status = (await w.local(["status"])).out?.data as { concurrency: unknown };
+    expect(status.concurrency).toEqual({ target: 1, active: 0 });
+    expect(failures).toEqual([]);
+  } finally {
+    await stop?.();
+    w.database.close();
+  }
+});
+
+test("review cancel from another parang process on the host stops the worker's running review at its next heartbeat; nothing is posted", async () => {
+  const w = await makeWorld({ onDisk: true });
+  let stop: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
+  try {
+    w.pull(ONE_OFF, 7, "1".repeat(40), false);
+    expect((await w.local(["review", "request", url(ONE_OFF, 7)])).exit).toBe(0);
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let abortReason: unknown;
+    // The model session runs until its review is aborted, as a real session does.
+    w.session.hook = async ({ signal }) => {
+      started();
+      await new Promise<void>((_, reject) => {
+        const abort = (): void => {
+          abortReason = signal?.reason;
+          reject(signal?.reason);
+        };
+        if (signal?.aborted) abort();
+        else signal?.addEventListener("abort", abort, { once: true });
+      });
+    };
+    stop = startReviewWorkerLifecycle(w.repositories, {
+      ...w.worker,
+      reviewPollIntervalMs: 10,
+      reviewHeartbeatIntervalMs: 25,
+      diagnose: () => {},
+    });
+    await running;
+    const [job] = w.jobs();
+    expect(job).toMatchObject({ state: "RUNNING" });
+    const shown = (await w.local(["review", "show", job!.id])).out?.data as {
+      cancellation: { kind: string; attempt: number };
+    };
+    const { kind, attempt } = shown.cancellation;
+    expect(kind).toBe("execution");
+    expect(attempt).toBeGreaterThan(0);
+
+    // A separate `parang` process: no token, no control URL, no daemon; only the units' environment file.
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        new URL("../src/cli/bin.ts", import.meta.url).pathname,
+        "review",
+        "cancel",
+        job!.id,
+        "--attempt",
+        String(attempt),
+        "--json",
+      ],
+      {
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: w.directory!, PARANG_ENV_FILE: w.envFile! },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [exit, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    expect(stderr).toBe("");
+    expect(exit).toBe(0);
+    expect(JSON.parse(stdout)).toEqual({ ok: true, data: { status: "cancelled", jobId: job!.id } });
+
+    // The worker's heartbeat finds its claim revoked and aborts the session.
+    await until(() => abortReason !== undefined);
+    expect((abortReason as Error).message).toBe("review claim revoked");
+    await stop();
+    stop = undefined;
+    expect(w.jobs()).toMatchObject([{ id: job!.id, state: "CANCELLED", completion_code: "cancelled_by_dashboard" }]);
+    expect(w.posts).toEqual([]);
+  } finally {
+    await stop?.();
     w.database.close();
   }
 });

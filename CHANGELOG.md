@@ -9,6 +9,28 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-11-28
+
+`parang` now works on the host without a token: control commands run against the
+deployment database, and `parang update` installs a `~/.local/bin/parang` launcher
+that always runs the deployed version. The critic gate no longer discards a run for
+a post-cohort follow-up task or for a critic whose submission stands. The review
+prompt changed, so queued reviews are queued again under the new policy on update.
+Update from 0.2.4 with `parang update`.
+
+### Added
+
+- `parang update` and `parang update --rollback` now install `~/.local/bin/parang` (next to the stager; `PARANG_UPDATE_LAUNCHER` for another path), so the host has a `parang` command. It is a small POSIX `sh` launcher that reads `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the units' environment file (`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`) at every run and runs that tree's CLI, so it always runs the deployed version and follows each update and rollback without being rewritten. Every update and rollback rewrites it, whatever its outcome, and so does an `update` that finds nothing newer, so the first update installs it. A file at that path that is not the launcher (no `# parang-launcher-v1` line), or a link, is left alone and reported in the update's output and `--status`. Until now nothing installed a `parang` that matches `parang update`: the 0.1.0 installer never overwrites and copies one fixed version.
+
+### Changed
+
+- The CLI's control commands (`parang status`, `review request|status|list|show|cancel|retry|priority`, `repo list|show|add|update|remove`, `runtime concurrency get|set`) now work on the deployment host with no setup. Without `--endpoint` or `PARANG_CONTROL_URL` in the shell, `parang` reads the units' environment file (`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`; shell variables override it) and runs each command in its own process against `PARANG_DATABASE_PATH`, through the operations the daemon serves to the dashboard, with no control token, TLS or connection to the daemon. Until now every such command needed the daemon's `/control/v1` over authenticated HTTPS with a bearer token, even on loopback, so none of them worked on a host that serves the dashboard over plain HTTP without a control token. A change is a durable row that the daemon and the review worker read as they read the dashboard's: a new concurrency target, priority or queued review reaches the worker within its one-second poll, and cancelling a running review revokes its claim so that the worker's ten-second heartbeat aborts the run. The CLI opens the database with the daemon's busy timeout and transactions and never creates or migrates it; a database of another schema version is refused with `UNAVAILABLE`. The remote mode is otherwise unchanged, but it must now be asked for: with `--endpoint` or `PARANG_CONTROL_URL` set in the shell. A CLI that set only `PARANG_CONTROL_TOKEN` and relied on the default `https://localhost:8787` now runs locally instead.
+
+### Fixed
+
+- A review no longer fails when the coordinator starts a followup or countercheck task after every axis has a completed critic and that task does not set `inheritContext: none`. The critic gate checked every task call for independent context, so such a call rejected the run (`task_context`); in production PR #7321 failed this way twice, 15 and 26 minutes in. Only the initial five-critic call and axis relaunches are axis evidence, so only they still need agent `critic` and `inheritContext: none` (`task_request`, `task_context`). A later task call is left to the SDK: its spawn allowlist admits only critics, the review session refuses forked context itself, and no later critic counts toward an axis.
+- A critic that ends failed although its last yield is a successful submission with data now completes its axis instead of needing a relaunch. The SDK keeps that data as the critic's output and reports the task failed. A successful yield ends the critic in SDK 0.22.2, so a provider failure on a later request cannot cause this; the cases left in the SDK source are data that misses an output schema the coordinator set (the yield tool accepts it on its second attempt) and a parent abort that lands after the yield. The gate counted every such critic as `yield_rejected` and asked for a relaunch; in production PR #7048 failed after 15 of them and 10 relaunches. Such a critic is now counted as `submitted_then_failed` in `criticEvidence.criticFailures`, and diagnostics files written before the count existed still parse. A yield the SDK's placeholder check flags, a yielded abort, a null yield, and a setup, retry or output-publication failure still need a relaunch. The coordinator may still relaunch such an axis, and the new critic then counts. The coordinator prompt now says that such a task counts for its axis.
+
 ## [0.2.4] - 2026-11-28
 
 A queued manual review now runs after a deploy that changes the review policy, even

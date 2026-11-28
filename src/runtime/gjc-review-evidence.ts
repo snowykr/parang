@@ -79,7 +79,7 @@ export const REVIEW_CRITIC_FAILURE_CAUSES = [
   "output_publication",
   /** A successful yield without data. */
   "null_yield",
-  /** A yield with data that still ended failed, such as the SDK placeholder check. */
+  /** A yield with data that still ended failed and needs a replacement: the SDK placeholder check. */
   "yield_rejected",
   /** Failed with no yield and no other fact: a provider or local error, or an empty no-yield exit. */
   "no_yield",
@@ -93,6 +93,13 @@ export const REVIEW_CRITIC_FAILURE_CAUSES = [
   "paused",
   /** Only a lifecycle status was seen, which carries no failure fields. */
   "unknown",
+  /**
+   * Ended failed after a successful, non-placeholder yield with data, such as a
+   * terminal provider failure after the submission or the SDK's output schema
+   * check. The submission stands: the axis counts as completed, not replaced.
+   * Absent from files written by 0.2.4 and earlier.
+   */
+  "submitted_then_failed",
 ] as const;
 export type ReviewCriticFailureCause = (typeof REVIEW_CRITIC_FAILURE_CAUSES)[number];
 /** The SDK's typed provider failure classes, counted for `retry_exhausted`. */
@@ -128,15 +135,78 @@ export interface ReviewCriticEvidenceSummary {
   criticFailures: ReviewCriticFailures;
 }
 
-/** Fixed codes only: no error message, yield data or assignment is read. */
+// Mirrors the SDK placeholder-yield check (`findPlaceholderYieldPath` and its
+// helpers in task/executor.ts, not exported in 0.22.2), including the JSON-string
+// normalization it runs first. A test pins it against `finalizeSubprocessOutput`.
+const PLACEHOLDER_YIELD_PATTERNS = [
+  /^see (?:the )?message body(?:\b|[\s—:.,-])/i,
+  /^(?:complete\s+\w+\s+)?returned inline(?:\b|[\s—:.,-])/i,
+  /^leader persists(?:\b|[\s—:.,-])/i,
+  /^caller persists(?:\b|[\s—:.,-])/i,
+];
+const PLACEHOLDER_YIELD_FIELDS = new Set(["artifactmarkdown", "finalmarkdown", "fullplan", "markdown", "planmarkdown"]);
+function placeholderString(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    trimmed.length > 0 && trimmed.length <= 500 && PLACEHOLDER_YIELD_PATTERNS.some((pattern) => pattern.test(trimmed))
+  );
+}
+function placeholderPath(value: unknown, depth: number, inspectStrings: boolean): boolean {
+  if (typeof value === "string") return inspectStrings && placeholderString(value);
+  if (!value || typeof value !== "object" || depth > 4) return false;
+  if (Array.isArray(value)) return value.some((item) => placeholderPath(item, depth + 1, false));
+  return Object.entries(value).some(([key, item]) =>
+    placeholderPath(item, depth + 1, PLACEHOLDER_YIELD_FIELDS.has(key.replace(/[^a-z0-9]/gi, "").toLowerCase())),
+  );
+}
+/** Whether the SDK rejects this successful yield's data as a placeholder for the real payload. */
+export function placeholderYield(data: unknown): boolean {
+  let value: unknown = data ?? null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("["))
+      try {
+        value = JSON.parse(trimmed) as unknown;
+      } catch {}
+  }
+  return placeholderPath(value, 0, true);
+}
+
+function lastYield(progress: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const yielded = record(progress?.extractedToolData)?.yield;
+  return Array.isArray(yielded) ? record(yielded.at(-1)) : undefined;
+}
+
+/**
+ * A failed critic whose submission stands: no setup or retry failure, and its
+ * last yield is a successful one with data that is not a placeholder. The SDK
+ * then still hands the coordinator that data in the critic's output; only its
+ * exit status is a failure (a terminal failure after the yield, or a schema the
+ * coordinator set). Reads the yield's status, and its data only for the
+ * placeholder check; nothing is kept.
+ */
+function submittedThenFailed(status: unknown, progress: Record<string, unknown> | undefined): boolean {
+  if (status !== "failed" || !progress) return false;
+  if (progress.setupFailure !== undefined && progress.setupFailure !== null) return false;
+  if (record(progress.retryFailure)) return false;
+  const last = lastYield(progress);
+  return (
+    last?.status === "success" &&
+    last.data !== null &&
+    last.data !== undefined &&
+    (last.error === null || last.error === undefined) &&
+    !placeholderYield(last.data)
+  );
+}
+
+/** Fixed codes only: no error message or assignment is read, and yield data only for the placeholder check. */
 function failureCause(
   status: unknown,
   progress: Record<string, unknown> | undefined,
 ): { cause: ReviewCriticFailureCause; failureClass?: FallbackTriggerClass } {
   if (!progress) return { cause: "unknown" };
   if (progress.setupFailure !== undefined && progress.setupFailure !== null) return { cause: "setup_failure" };
-  const yielded = record(progress.extractedToolData)?.yield;
-  const last = Array.isArray(yielded) ? record(yielded.at(-1)) : undefined;
+  const last = lastYield(progress);
   if (last?.status === "aborted") return { cause: "yield_aborted" };
   const retry = record(progress.retryFailure);
   if (retry) {
@@ -184,9 +254,13 @@ interface AxisCritic {
   lifecycleCompleted: boolean;
   /** The current critic failed and no replacement has been requested. */
   needsReplacement: boolean;
+  /** The current critic ended failed but its submission stands (`submitted_then_failed`). */
+  recovered: boolean;
   replacements: number;
-  /** Earlier critics of this axis that failed; their late events are ignored. */
+  /** Earlier critics of this axis that failed or were replaced; their late events are ignored. */
   retired: Set<string>;
+  /** This axis's state before its pending replacement call, restored if the SDK schedules nothing. */
+  previous: Omit<AxisCritic, "retired" | "previous"> | null;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -197,6 +271,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 /** Trusted root-SDK observations, never checkpoint-file or model-text authority.
  * Only critic identities, fixed counters and closed flags live in memory; no assignments, messages or result data are retained.
+ * Yield data is read only for the SDK's placeholder check, never kept.
  * This proves dispatch/submission/completion, not semantic quality or independent reasoning.
  */
 export class ReviewCriticEvidence {
@@ -220,7 +295,7 @@ export class ReviewCriticEvidence {
   };
   private rejection: ReviewCriticRejection | null = null;
   private failed = false;
-  /** Every axis has a completed, successfully yielded critic. */
+  /** Every axis has a successfully yielded critic that completed, or failed with its submission standing. */
   private initialComplete = false;
   private candidateReady = false;
   private readonly critics = new Map<Axis, AxisCritic>(
@@ -233,8 +308,10 @@ export class ReviewCriticEvidence {
         progressCompleted: false,
         lifecycleCompleted: false,
         needsReplacement: false,
+        recovered: false,
         replacements: 0,
         retired: new Set<string>(),
+        previous: null,
       },
     ]),
   );
@@ -291,17 +368,30 @@ export class ReviewCriticEvidence {
     return this.statuses().every((status) => status === "completed" || status === "failed" || status === "cancelled");
   }
 
-  /** Validates a task call made after the initial cohort was scheduled and before every axis completed. */
+  /**
+   * Validates a task call made after the initial cohort was scheduled and before
+   * every axis completed. It may name an axis whose critic failed, or one whose
+   * critic ended failed after a submission that stands: the SDK reports that one
+   * failed, so the coordinator may relaunch it, and the new critic then counts.
+   */
   private replacement(ids: unknown[]): Axis[] {
     if (ids.some((id) => !AXES.includes(id as Axis)) || new Set(ids).size !== ids.length) this.reject("task_shape");
     const axes = ids as Axis[];
-    if (axes.some((axis) => !this.critics.get(axis)!.needsReplacement)) this.reject("replacement_axis");
+    if (
+      axes.some((axis) => {
+        const critic = this.critics.get(axis)!;
+        return !critic.needsReplacement && !critic.recovered;
+      })
+    )
+      this.reject("replacement_axis");
     if (axes.some((axis) => this.critics.get(axis)!.replacements >= REVIEW_CRITIC_REPLACEMENT_LIMIT))
       this.reject("replacement_limit");
     for (const axis of axes) {
       const critic = this.critics.get(axis)!;
+      const { retired, previous: _, ...state } = critic;
+      critic.previous = state;
       // An axis whose critic was never scheduled has no identity to retire.
-      if (critic.id !== null) critic.retired.add(critic.id);
+      if (critic.id !== null) retired.add(critic.id);
       Object.assign(critic, {
         id: null,
         started: false,
@@ -309,6 +399,7 @@ export class ReviewCriticEvidence {
         progressCompleted: false,
         lifecycleCompleted: false,
         needsReplacement: false,
+        recovered: false,
         replacements: critic.replacements + 1,
       });
     }
@@ -321,9 +412,13 @@ export class ReviewCriticEvidence {
       if (event.toolName === "task") {
         const args = record(event.args);
         const tasks = args?.tasks;
-        if (args?.agent !== "critic" || !Array.isArray(tasks) || tasks.length === 0) this.reject("task_request");
-        if (tasks.some((task) => record(task)?.inheritContext !== "none")) this.reject("task_context");
+        // Only the initial cohort and axis replacements are axis evidence, so only
+        // they must be independent critics. A later followup or countercheck may
+        // carry any agent or context: the SDK's spawn allowlist still admits only
+        // critics, and no later critic counts toward an axis.
         if (!this.initialComplete) {
+          if (args?.agent !== "critic" || !Array.isArray(tasks) || tasks.length === 0) this.reject("task_request");
+          if (tasks.some((task) => record(task)?.inheritContext !== "none")) this.reject("task_context");
           if (this.pending !== null) this.reject("task_repeat");
           const ids = tasks.map((task) => record(task)?.id);
           let axes: Axis[] | null = null;
@@ -378,10 +473,9 @@ export class ReviewCriticEvidence {
               this.failures.replacements += 1;
               continue;
             }
-            critic.needsReplacement = true;
-            critic.replacements -= 1;
-            critic.id = [...critic.retired].at(-1)!;
-            critic.retired.delete(critic.id);
+            // Nothing was scheduled: the axis returns to its state before the call.
+            Object.assign(critic, critic.previous);
+            if (critic.id !== null) critic.retired.delete(critic.id);
           }
         }
       }
@@ -443,6 +537,7 @@ export class ReviewCriticEvidence {
       if (failureClass) this.failures.byFailureClass[failureClass] += 1;
     }
     critic.needsReplacement = true;
+    critic.recovered = false;
     critic.submitted = false;
     critic.progressCompleted = false;
     critic.lifecycleCompleted = false;
@@ -456,7 +551,9 @@ export class ReviewCriticEvidence {
     if (status === "started") {
       if (critic.started) this.reject("child_repeat");
       critic.started = true;
-    } else if (status === "completed") {
+    } else if (status === "completed" || (status === "failed" && critic.recovered)) {
+      // The SDK emits a critic's final progress before its lifecycle end, so a
+      // failed critic whose submission stands is already marked `recovered`.
       if (!critic.started) this.reject("child_order");
       if (!critic.needsReplacement) critic.lifecycleCompleted = true;
     } else if (status === "failed" || status === "aborted" || status === "paused") this.fail(critic, status, undefined);
@@ -472,7 +569,15 @@ export class ReviewCriticEvidence {
     const progress = record(record(value)?.progress);
     if (progress?.agent !== "critic") this.reject("child_agent");
     const status = progress.status;
-    if (status === "failed" || status === "aborted" || status === "paused") this.fail(critic, status, progress);
+    if (!critic.needsReplacement && submittedThenFailed(status, progress)) {
+      if (!critic.started) this.reject("child_order");
+      // Counted once per identity, so a repeated final progress adds nothing.
+      if (!critic.recovered) {
+        this.failures.total += 1;
+        this.failures.byCause.submitted_then_failed += 1;
+      }
+      Object.assign(critic, { recovered: true, submitted: true, progressCompleted: true });
+    } else if (status === "failed" || status === "aborted" || status === "paused") this.fail(critic, status, progress);
     else if (status === "completed") {
       if (!critic.started) this.reject("child_order");
       const yielded = record(progress.extractedToolData)?.yield;

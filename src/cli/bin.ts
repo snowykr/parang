@@ -3,11 +3,13 @@
 import { ConfigError, loadConfigFile } from "../config/load.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
-import { createControlClient } from "./control-client.js";
+import { createCliControl } from "./local-control.js";
 import { runCli } from "./main.js";
 import { createRepositoryHostBindingCliApi, type RepositoryHostBindingCliApi } from "./repository-api.js";
 
 async function withStorage<T>(operation: (api: RepositoryHostBindingCliApi) => Promise<T> | T): Promise<T> {
+  // The recovery commands open (and may migrate) the database named in this shell only, never the
+  // deployment's from its environment file.
   const databasePath = process.env.PARANG_DATABASE_PATH;
   if (databasePath === undefined || databasePath.length === 0)
     throw new ConfigError("PARANG_DATABASE_PATH must be set");
@@ -29,6 +31,6 @@ const repositories: RepositoryHostBindingCliApi = {
 };
 
 process.exitCode = await runCli(Bun.argv.slice(2), {
-  createControl: (endpoint) => createControlClient(endpoint === undefined ? {} : { endpoint }),
+  createControl: (endpoint) => createCliControl(endpoint),
   repositories,
 });

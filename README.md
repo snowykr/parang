@@ -211,7 +211,7 @@ The saved dashboard target survives restarts; with none saved, the worker runs u
 
 ### CLI
 
-The CLI is a client of the daemon's control API, for scripts and agents. Set a separate random `PARANG_CONTROL_TOKEN` (at least 32 characters) in the daemon environment, then give the CLI only that token and the daemon's HTTPS URL. `parang --help` and `parang help <command>` work without a daemon. The commands, their outcomes and HTTPS setup are in [CLI](docs/cli.md).
+On the deployment host the CLI needs no setup: `parang status`, `parang review ...`, `parang repo ...` and `parang runtime concurrency ...` read the units' environment file (`~/.config/parang/parang.env`, or `PARANG_ENV_FILE`) and run against the deployment's database directly, as the daemon runs the dashboard's requests, with no token or TLS. To control a daemon on another machine, pass `--endpoint <https-url>` (or set `PARANG_CONTROL_URL`) with the daemon's `PARANG_CONTROL_TOKEN`. `parang --help` and `parang help <command>` work without a daemon. The commands, their outcomes, when each change takes effect and the remote HTTPS setup are in [CLI](docs/cli.md).
 
 ## Operations
 
@@ -266,7 +266,7 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 
 ### Updating
 
-`parang update` upgrades the user-unit deployment above to the latest GitHub release; system units are refused. It reads `~/.config/parang/parang.env` itself (`--env-file` for another file), uses `gh` with your login, and keeps each release's source tree in `~/.local/share/parang/sources/<tag>`. Run it as `bun run src/cli/bin.ts update` in the current source tree (`PARANG_SOURCE_ROOT`); a `parang` installed from 0.1.0 has no `update`, and the commands below write `parang update` for short. The release repository is the first GitHub `origin` of the running tree or of the tree `update` runs from, else the `repository` in its `package.json`.
+`parang update` upgrades the user-unit deployment above to the latest GitHub release; system units are refused. It reads `~/.config/parang/parang.env` itself (`--env-file` for another file), uses `gh` with your login, and keeps each release's source tree in `~/.local/share/parang/sources/<tag>`. The first time, run it as `bun run src/cli/bin.ts update` in the current source tree (`PARANG_SOURCE_ROOT`); a `parang` installed from 0.1.0 has no `update`. Every update and rollback (and an `update` that finds nothing newer) writes the launcher `~/.local/bin/parang`, a small `sh` script that reads `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the environment file at each run and runs the CLI of that tree, so from then on `parang` is always the deployed version, also after a rollback. A `~/.local/bin/parang` that is not this launcher (it has no `# parang-launcher-v1` line) is left alone and reported in the update's output. The commands below write `parang update`. The release repository is the first GitHub `origin` of the running tree or of the tree `update` runs from, else the `repository` in its `package.json`.
 
 ```bash
 parang update --check      # the running version and the latest release

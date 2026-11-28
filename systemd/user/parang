@@ -1,0 +1,37 @@
+#!/bin/sh
+# parang-launcher-v1: written by parang update to ~/.local/bin/parang; edits are replaced.
+# Runs the parang CLI of the deployed version: the source tree and Bun named by
+# PARANG_SOURCE_ROOT and PARANG_BUN_SOURCE in the units' environment file, read
+# at every run, so it follows each update and rollback without being rewritten.
+set -eu
+env_file=${PARANG_ENV_FILE:-"$HOME/.config/parang/parang.env"}
+if [ ! -r "$env_file" ]; then
+  printf 'parang: cannot read the environment file %s\n' "$env_file" >&2
+  exit 1
+fi
+# The value of the last KEY= line, as systemd reads it: surrounding blanks and
+# one pair of quotes removed; inside double quotes \" \\ \$ \` are unescaped.
+setting() {
+  value=$(sed -n "s/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}$1=//p" "$env_file" | tail -n 1)
+  value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  case $value in
+    \"*\")
+      value=${value#\"}
+      value=${value%\"}
+      value=$(printf '%s' "$value" | sed 's/\\\(["\\$`]\)/\1/g')
+      ;;
+    \'*\')
+      value=${value#\'}
+      value=${value%\'}
+      ;;
+  esac
+  printf '%s' "$value"
+}
+source_root=$(setting PARANG_SOURCE_ROOT)
+bun=$(setting PARANG_BUN_SOURCE)
+# The stager's defaults.
+[ -n "$source_root" ] || source_root="$HOME/coding/parang"
+[ -n "$bun" ] || bun="$HOME/.bun/bin/bun"
+PARANG_ENV_FILE=$env_file
+export PARANG_ENV_FILE
+exec "$bun" "$source_root/src/cli/bin.ts" "$@"
