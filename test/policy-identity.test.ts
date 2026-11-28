@@ -66,7 +66,13 @@ test("a deploy that only changes host source keeps queued and running reviews; a
       const seeded = repositories.getEnabledRepository(repository.id)!;
       const description = createDescriptionObservationV1({ title: "Deploy", body: "Keep the queue" });
       const enqueue = (pullRequestNumber: number, headSha: string) => {
-        repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber, headSha, source: "poll" });
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber,
+          headSha,
+          source: "poll",
+          requestAuthority: "assignment",
+        });
         const job = repositories.recordCiAndEnqueue(repository.id, pullRequestNumber, headSha, "PASSED", undefined, {
           baseSha: "b".repeat(40),
           reviewConfigId: seeded.reviewConfigId!,

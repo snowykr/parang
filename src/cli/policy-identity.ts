@@ -10,11 +10,14 @@ export interface PolicyRepositoryIdentityV1 {
   readonly defaultBranch: string;
   /** Listing and the automatic-review toggle are intentionally excluded from review identity. */
   readonly enabled?: boolean;
+  /** New auto-self admission only; excluded so admitted work keeps its review identity. */
+  readonly autoSelfReview?: boolean;
   /** Transport acceleration is intentionally excluded from review identity. */
   readonly useWebhook?: boolean;
   readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
+  /** Self-authored COMMENT publication permission remains part of review identity. */
   readonly commentOnSelfReview?: boolean;
 }
 
@@ -36,6 +39,7 @@ export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, git
         defaultBranch: repository.defaultBranch,
         // Constant so that toggling automatic reviews never rotates the identity.
         enabled: true,
+        // autoSelfReview is scheduling-only: never hash it or revoke/requeue admitted work on a toggle.
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],
         commentOnSelfReview: repository.commentOnSelfReview !== false,

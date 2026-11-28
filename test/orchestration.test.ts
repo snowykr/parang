@@ -30,6 +30,7 @@ const publicationIdentity = (repositoryId: string) => ({
 
 function sealedObservation(repositories: Repositories, status: "PENDING" | "PASSED", sourceUrl?: string) {
   repositories.upsertReviewRequest({
+    requestAuthority: "assignment",
     repositoryId: "repo-1",
     pullRequestNumber: 7,
     headSha,

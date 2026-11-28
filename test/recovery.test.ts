@@ -255,6 +255,7 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
     repositories.cancelReviewJob(pendingRerun.id, pendingRerun.claimToken, "request_not_active");
     expect(repositories.claimNextReviewJob()).toBeNull();
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: head,
@@ -278,6 +279,7 @@ test("CI polling prioritizes active review requests over orphaned historical hea
     repositories.upsertRepository(repository);
     repositories.recordCiSnapshot(repository.id, 1, "1".repeat(40), "PENDING");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 2,
       headSha: "2".repeat(40),
@@ -306,6 +308,7 @@ test("CI polling does not starve an admitted withdrawn head behind orphaned snap
     repositories.upsertRepository(repository);
     for (const number of [1, 2, 3, 4]) repositories.recordCiSnapshot(repository.id, number, head, "PENDING");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: head,

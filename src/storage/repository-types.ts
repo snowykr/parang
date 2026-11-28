@@ -1,6 +1,43 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 
 export type Provider = "github";
+
+/** Stable implicit request identity, not an event timestamp or a sortable time. */
+export function makeAutoSelfReviewEpoch(identity: {
+  readonly host: string;
+  readonly userId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+}): string {
+  if (
+    !identity.host ||
+    identity.host.trim() !== identity.host ||
+    !/^[0-9]+$/.test(identity.userId) ||
+    BigInt(identity.userId) < 1n ||
+    !identity.repositoryId ||
+    identity.repositoryId.trim() !== identity.repositoryId ||
+    !Number.isSafeInteger(identity.pullRequestNumber) ||
+    identity.pullRequestNumber < 1 ||
+    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(identity.headSha)
+  )
+    throw new TypeError("invalid auto-self review identity");
+  const digest = sha256Hex(
+    canonicalizeJson({
+      schemaVersion: 1,
+      authority: "auto_self",
+      host: identity.host.toLowerCase(),
+      userId: BigInt(identity.userId).toString(),
+      repositoryId: identity.repositoryId,
+      pullRequestNumber: identity.pullRequestNumber,
+      headSha: identity.headSha.toLowerCase(),
+    }),
+  );
+  // Retain all 256 bits. Date parsing truncates this fraction to milliseconds,
+  // so compare the complete epoch string and never round-trip it through Date.
+  return `1970-01-01T00:00:00.${BigInt(`0x${digest}`).toString().padStart(78, "0")}Z`;
+}
+
 export interface LegacyRepositoryHostBindingRequestV1 {
   readonly repositoryId: string;
   readonly expectedIdentity: {
@@ -456,6 +493,8 @@ export interface RepositoryInput {
   readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
+  /** New automatic self admission defaults ON; OFF leaves admitted work intact. */
+  readonly autoSelfReview?: boolean;
   readonly commentOnSelfReview?: boolean;
 
   readonly reviewConfigId?: string;
@@ -480,8 +519,8 @@ export interface ReviewJob {
   readonly state: JobState;
   readonly priority: number;
   readonly requestedAt: string;
-  /** Durable admission authority: authenticated reviewer assignment or explicit manual request. */
-  readonly requestAuthority?: "assignment" | "manual";
+  /** Durable admission authority, independent of poll/webhook transport. */
+  readonly requestAuthority?: "assignment" | "auto_self" | "manual";
   readonly claimToken?: string;
   /** Stable request/evidence identity used to suppress same-epoch re-entry. */
   readonly evidenceEpoch?: string;
@@ -767,6 +806,10 @@ export interface ReviewRequestProjection {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  readonly requestAuthority: "assignment" | "auto_self";
+  /** Explicit authenticated principal required for new auto_self admission. */
+  readonly autoSelfReviewUserId?: string;
+  readonly autoSelfReviewHost?: string;
   readonly requestedAt?: string;
   readonly requestEpoch?: string;
   readonly source: "webhook" | "poll";
@@ -826,6 +869,9 @@ export interface CompletedReviewSnapshot {
   readonly answeredHeadSha?: string;
   /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */
   readonly verifiedCommentReview?: boolean;
+  /** Verified stable publisher principal and canonical host; absent means unproven provenance. */
+  readonly publisherUserId?: string;
+  readonly githubHost?: string;
   readonly status: CompletedReviewStatus;
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;
@@ -842,6 +888,9 @@ export interface CompletedReviewObservation {
   readonly answeredHeadSha?: string;
   /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */
   readonly verifiedCommentReview?: boolean;
+  /** Verified stable publisher principal and canonical host; absent means unproven provenance. */
+  readonly publisherUserId?: string;
+  readonly githubHost?: string;
   readonly status: CompletedReviewStatus;
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;
@@ -903,9 +952,15 @@ export interface PendingCiObservation {
   readonly reviewRequestAt?: string;
   readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
-  readonly requestAuthority?: "assignment" | "manual";
+  readonly requestAuthority?: "assignment" | "auto_self" | "manual";
+  /** Explicit authenticated principal required for new auto_self admission. */
+  readonly autoSelfReviewUserId?: string;
+  readonly autoSelfReviewHost?: string;
 }
 export interface ReviewIdentity {
+  /** Explicit authenticated principal required for new auto_self admission. */
+  readonly autoSelfReviewUserId?: string;
+  readonly autoSelfReviewHost?: string;
   readonly baseSha: string;
   readonly reviewConfigId: string;
   readonly policyDigest?: string;

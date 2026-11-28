@@ -9,6 +9,11 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Added
+
+- Independent database-owned **Auto self-review** Settings switch and `repo update --auto-self-review true|false`. Authenticated authored OPEN, non-draft PRs can follow the existing automatic CI and commit-bound COMMENT review path without an assignment. New registrations and all existing repository rows upgrade ON; migration schedules nothing, but the first successful discovery can queue eligible existing PRs. OFF stops only new admissions; admitted work/retries continue, and relisting preserves saved OFF. Self-review COMMENT permission remains independent.
+- Durable `auto_self` authority and stable principal/host/exact-head identity, with positively verified COMMENT history checked at admission and the native publication fence to prevent automatic same-head repeats across restart, toggle and metadata changes. Manual and genuinely requested re-reviews remain available; unresolved POSTs retain read-only reconciliation barriers.
+
 ## [0.2.5] - 2026-11-28
 
 `parang` now works on the host without a token: control commands run against the

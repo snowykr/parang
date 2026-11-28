@@ -24,6 +24,99 @@ const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
 
+test("v94-v96 enable existing rows without admission and preserve native jobs and schema objects", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-auto-self-migration-"));
+  const path = join(root, "parang.sqlite");
+  const schemaObjects = (db: Database | ParangDatabase["sqlite"]) =>
+    db.query("SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger','index') ORDER BY type,name").all();
+  let before: unknown[] = [];
+  let jobs: unknown[] = [];
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    try {
+      legacy.exec(
+        "BEGIN IMMEDIATE; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+      );
+      for (const migration of migrations.filter((candidate) => candidate.version <= 93)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table=ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table=OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+      }
+      for (const [id, enabled, listed] of [
+        ["listed", 1, 1],
+        ["disabled", 0, 1],
+        ["unlisted", 0, 0],
+      ] as const)
+        legacy
+          .query(`INSERT INTO repositories (id,provider,external_id,owner,name,default_branch,enabled,listed,created_at,updated_at)
+          VALUES (?,'github',?,'acme',?,'main',?,?,?,?)`)
+          .run(id, id, id, enabled, listed, timestamp, timestamp);
+      for (const authority of ["assignment", "manual"] as const)
+        legacy
+          .query(`INSERT INTO review_jobs (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,priority,requested_at,request_authority)
+          VALUES (?,'listed',?,?,?,?, 'QUEUED',0,?,?)`)
+          .run(authority, authority === "manual" ? 2 : 1, headSha, baseSha, reviewConfigId, timestamp, authority);
+      before = schemaObjects(legacy);
+      jobs = legacy.query("SELECT * FROM review_jobs ORDER BY id").all();
+      legacy.exec("COMMIT");
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(migrated.sqlite.query("SELECT id, auto_self_review FROM repositories ORDER BY id").all()).toEqual([
+        { id: "disabled", auto_self_review: 1 },
+        { id: "listed", auto_self_review: 1 },
+        { id: "unlisted", auto_self_review: 1 },
+      ]);
+      expect(migrated.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all()).toEqual(jobs);
+      expect(
+        schemaObjects(migrated.sqlite).filter(
+          (row) => (row as { name: string }).name !== "completed_review_snapshots_auto_coverage",
+        ),
+      ).toEqual(before);
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(migrated.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      expect(() =>
+        migrated.sqlite.exec("UPDATE review_jobs SET request_authority='auto_self' WHERE id='assignment'"),
+      ).not.toThrow();
+      expect(() =>
+        migrated.sqlite.exec("UPDATE review_jobs SET request_authority='invalid' WHERE id='manual'"),
+      ).toThrow();
+      expect(() => migrated.sqlite.exec("UPDATE repositories SET auto_self_review=2 WHERE id='listed'")).toThrow();
+      const repositories = new Repositories(migrated);
+      const listed = repositories.getRepository("listed")!;
+      repositories.upsertRepository({ ...listed, autoSelfReview: false });
+      expect(repositories.getRepository("listed")?.autoSelfReview).toBe(false);
+      const { autoSelfReview: _storedAuto, ...metadataOnly } = repositories.getRepository("listed")!;
+      repositories.upsertRepository({ ...metadataOnly, defaultBranch: "trunk" });
+      expect(repositories.getRepository("listed")).toMatchObject({ autoSelfReview: false, defaultBranch: "trunk" });
+      expect(
+        repositories.createRepository({
+          id: "new",
+          provider: "github",
+          externalId: "new",
+          owner: "acme",
+          name: "new",
+          defaultBranch: "main",
+        }),
+      ).toBe(true);
+      expect(repositories.getRepository("new")?.autoSelfReview).toBe(true);
+    } finally {
+      migrated.close();
+    }
+    const reopened = new ParangDatabase(path);
+    try {
+      expect(new Repositories(reopened).getRepository("listed")?.autoSelfReview).toBe(false);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("v93 lists every existing repository, keeps its automatic-review switch and frees publication from it", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-v93-listed-migration-"));
   const path = join(root, "parang.sqlite");
@@ -700,7 +793,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
       const candidates = repositories.listLegacyPublicationPublisherAttestationCandidatesV2(100, "000-page-204");
       expect(candidates.map((row) => row.intentId).sort()).toEqual(["attested", "login", "prepost"]);
       const legacyLogin = candidates.find((candidate) => candidate.intentId === "login");
-      if (!legacyLogin || !legacyLogin.publisherLogin || !legacyLogin.postFencedAt)
+      if (!legacyLogin?.publisherLogin || !legacyLogin.postFencedAt)
         throw new Error("expected mixed-case legacy publisher candidate");
       expect(legacyLogin.publisherLogin).toBe("Legacy_Owner[bot]");
       const publisherUserId = "900719925474099312345";
@@ -1235,7 +1328,13 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         policy_digest: null,
       });
       const repositories = new Repositories(migrated);
-      repositories.upsertReviewRequest({ repositoryId, pullRequestNumber: 7, headSha, source: "poll" });
+      repositories.upsertReviewRequest({
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
       expect(repositories.dashboardStatus().cards).toMatchObject([
         { kind: "REQUESTED_AWAITING_CI", ciRunning: false, headSha },
       ]);

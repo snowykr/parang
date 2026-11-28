@@ -163,7 +163,13 @@ test("control observations survive a separate SQLite writer and converge after r
   let locked = false;
   try {
     repositories.upsertRepository(repository);
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll" });
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
     repositories.recordCiSnapshot(repository.id, 7, headSha, "PENDING", undefined, true);
     database.sqlite.exec("PRAGMA busy_timeout = 0");
     writer.sqlite.exec("BEGIN IMMEDIATE");
@@ -172,7 +178,15 @@ test("control observations survive a separate SQLite writer and converge after r
       reconciliationIntervalMs: 5,
       discoverOpenPullRequests: async () => {
         calls.push("open");
-        return [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: currentHead, status: "PENDING" }];
+        return [
+          {
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: currentHead,
+            status: "PENDING",
+            requestAuthority: "assignment",
+          },
+        ];
       },
       discoverCompletedReviews: async () => {
         calls.push("completed");
@@ -430,7 +444,13 @@ test("a start projects current CI and repairs a missing digest without relabelin
     const seeded = repositories.getEnabledRepository(configured.id)!;
     if (seeded.reviewConfigId === undefined) throw new Error("seed did not populate review policy identity");
     expect(seeded).toMatchObject({ policyDigest: digest });
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll" });
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
     const description = createDescriptionObservationV1({
       title: "Policy lifecycle",
       body: "Preserve historical identity",
@@ -546,6 +566,7 @@ test("a start repairs repositories without changing history or operational setti
     });
 
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: activeSettings.id,
       pullRequestNumber: 7,
       headSha,
@@ -645,7 +666,13 @@ test("a start applies review identity transitions by queueing work again under t
       reviewConfigId: previousReviewConfigId,
       policyDigest: digest,
     });
-    repositories.upsertReviewRequest({ repositoryId: settings.id, pullRequestNumber: 7, headSha, source: "poll" });
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: settings.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
     const description = createDescriptionObservationV1({
       title: "DB-only identity transition",
       body: "Queue work authorized by previous policy identity again",
@@ -705,6 +732,7 @@ test("a start that rotates the identity queues the review again, claimable only 
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertRepository({ ...settings, reviewConfigId: previousReviewConfigId, policyDigest });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: settings.id,
       pullRequestNumber: 7,
       headSha,
@@ -884,6 +912,7 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
     repositories.upsertRepository(configured);
     const manualDescription = createDescriptionObservationV1({ title: "Draft review", body: "Manual review body" });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 4669,
       headSha,
@@ -987,6 +1016,7 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
       { kind: "QUEUED", pullRequestNumber: 4669, headSha, gate: { kind: "NONE" } },
     ]);
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 4669,
       headSha,
@@ -1033,6 +1063,7 @@ function requestAssignmentAfterManualFailure(
   expect(manual.requestAuthority).toBe("manual");
   repositories.failReviewJob(manual.id, manual.claimToken, "transient manual failure");
   repositories.upsertReviewRequest({
+    requestAuthority: "assignment",
     repositoryId: repository.id,
     pullRequestNumber: 7,
     headSha,
@@ -1569,6 +1600,7 @@ test.each(
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -2187,6 +2219,7 @@ test("stale negative CI evidence cannot insert a description or alter a current-
     repositories.upsertRepository(captured);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: captured.id,
       pullRequestNumber: 7,
       headSha,
@@ -2268,6 +2301,7 @@ test("CI policy digests remain opaque while base and review-config identities st
     repositories.upsertRepository(configured);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 7,
       headSha,
@@ -2373,6 +2407,7 @@ test("periodic CI policy rotation at the storage boundary does not abort a fresh
           pullRequestNumber: 7,
           headSha,
           status: "PENDING" as const,
+          requestAuthority: "assignment" as const,
           reviewRequestAt: requestEpoch,
         },
       ],
@@ -2500,6 +2535,7 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
     repositories.upsertRepository(configured);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 7,
       headSha,
@@ -2568,6 +2604,7 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
           pullRequestNumber: 7,
           headSha,
           status: "PENDING" as const,
+          requestAuthority: "assignment" as const,
           reviewRequestAt: requestEpoch,
         },
       ],
@@ -2628,6 +2665,7 @@ test("PR webhook CI policy rotation at the storage boundary does not abort a fre
     repositories.upsertRepository(captured);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: captured.id,
       pullRequestNumber: 7,
       headSha,
@@ -2671,7 +2709,11 @@ test("PR webhook CI policy rotation at the storage boundary does not abort a fre
     await dispatchDaemonWebhook(
       repositories,
       {
-        isReviewRequested: async () => true,
+        automaticReviewEligibility: async () => ({
+          requested: true,
+          requestEpoch: "2026-08-25T00:00:00.000Z",
+          requestAuthority: "assignment" as const,
+        }),
         refreshCi: async () => ({
           repositoryId: captured.id,
           pullRequestNumber: 7,
@@ -2736,6 +2778,7 @@ test("stale PASSED callback retains captured provenance without admitting stale 
     repositories.upsertRepository(current);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: current.id,
       pullRequestNumber: 7,
       headSha,
@@ -2850,6 +2893,7 @@ test("edited webhook with an obsolete same-config digest records evidence withou
     repositories.upsertRepository(captured);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: captured.id,
       pullRequestNumber: 7,
       headSha,
@@ -2890,9 +2934,9 @@ test("edited webhook with an obsolete same-config digest records evidence withou
     await dispatchDaemonWebhook(
       repositories,
       {
-        isReviewRequested: async () => {
+        automaticReviewEligibility: async () => {
           if (++requestReads === 2) changePolicy();
-          return { requested: true, requestEpoch };
+          return { requested: true, requestEpoch, requestAuthority: "assignment" as const };
         },
         refreshCi: async () => {
           return {
@@ -2968,6 +3012,7 @@ test("edited webhook preserves missing source policy fields and cannot cancel cu
     repositories.upsertRepository(current);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: captured.id,
       pullRequestNumber: 7,
       headSha,
@@ -2999,7 +3044,11 @@ test("edited webhook preserves missing source policy fields and cannot cancel cu
       },
     });
     const runtime = {
-      isReviewRequested: async () => ({ requested: true, requestEpoch }),
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch,
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => {
         refreshCount += 1;
         return {
@@ -3097,7 +3146,11 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
       },
       // As in production, the live assignment check is what records the
       // request projection; passed CI alone never admits a review.
-      isReviewRequested: async () => true,
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     const webhook = {
@@ -3138,6 +3191,7 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
     repositories.upsertRepository(configured);
     const observation = createDescriptionObservationV1({ title: "Title", body: "Body" });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 7,
       headSha,
@@ -3174,7 +3228,11 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
     await dispatchDaemonWebhook(
       repositories,
       {
-        isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-25T00:00:00.000Z" }),
+        automaticReviewEligibility: async () => ({
+          requested: true,
+          requestEpoch: "2026-08-25T00:00:00.000Z",
+          requestAuthority: "assignment" as const,
+        }),
         refreshCi: async () => {
           refreshes += 1;
           return {
@@ -3225,6 +3283,7 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
     const firstObservation = createDescriptionObservationV1({ title: "Title", body: "First" });
     const secondObservation = createDescriptionObservationV1({ title: "Title", body: "Second" });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 7,
       headSha,
@@ -3251,7 +3310,11 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
       },
     });
     const runtime = {
-      isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-25T00:00:00.000Z" }),
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => ({
         repositoryId: configured.id,
         pullRequestNumber: 7,
@@ -3324,6 +3387,7 @@ test("edited lifecycle rejects assignment removal observed after the initial che
     const secondObservation = createDescriptionObservationV1({ title: "Title", body: "Second" });
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 7,
       headSha,
@@ -3352,9 +3416,11 @@ test("edited lifecycle rejects assignment removal observed after the initial che
     await dispatchDaemonWebhook(
       repositories,
       {
-        isReviewRequested: async () => {
+        automaticReviewEligibility: async () => {
           assignmentChecks += 1;
-          return assignmentChecks === 1 ? { requested: true, requestEpoch } : { requested: false, requestEpoch };
+          return assignmentChecks === 1
+            ? { requested: true, requestEpoch, requestAuthority: "assignment" as const }
+            : { requested: false, requestEpoch };
         },
         refreshCi: async () => ({
           repositoryId: configured.id,
@@ -3393,7 +3459,13 @@ test("edited lifecycle does not queue an automatic draft when the authoritative 
     const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll" });
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
     const webhook = {
       deliveryId: "edited-draft",
       event: "pull_request" as const,
@@ -3409,7 +3481,11 @@ test("edited lifecycle does not queue an automatic draft when the authoritative 
     await dispatchDaemonWebhook(
       repositories,
       {
-        isReviewRequested: async () => true,
+        automaticReviewEligibility: async () => ({
+          requested: true,
+          requestEpoch: "2026-08-25T00:00:00.000Z",
+          requestAuthority: "assignment" as const,
+        }),
         refreshCi: async () => undefined,
         executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       },
@@ -3442,7 +3518,7 @@ test("edited lifecycle remains ignored and idempotent when assignment is absent"
       },
     });
     const runtime = {
-      isReviewRequested: async () => false,
+      automaticReviewEligibility: async () => ({ requested: false, requestEpoch: "" }),
       refreshCi: async () => {
         refreshes += 1;
         return undefined;
@@ -3472,7 +3548,11 @@ test("review-requested webhook persists a fallback card before CI evidence exist
       {
         githubLogin: "reviewer",
         // GitHub's review_requested payload carries no request time; the fresh check's epoch is stored, as polling stores it.
-        isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-21T00:00:00.000Z" }),
+        automaticReviewEligibility: async () => ({
+          requested: true,
+          requestEpoch: "2026-08-21T00:00:00.000Z",
+          requestAuthority: "assignment" as const,
+        }),
         refreshCi: async () => undefined,
         executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
       },
@@ -3501,6 +3581,7 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -3520,7 +3601,7 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
       repositories,
       {
         githubLogin: "reviewer",
-        isReviewRequested: async () => false,
+        automaticReviewEligibility: async () => ({ requested: false, requestEpoch: "" }),
         refreshCi: async () => undefined,
         executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
       },
@@ -3549,6 +3630,7 @@ test("startup preserves completed-first ordering and periodic discovery publishe
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -3614,7 +3696,8 @@ test("periodic new-head discovery survives a stale old-head closure observation"
             baseSha,
             reviewConfigId: repository.reviewConfigId,
             status: "PENDING" as const,
-            reviewRequestAt: `2026-08-24T00:00:0${openCalls}Z`,
+            requestAuthority: "assignment" as const,
+            reviewRequestAt: new Date(Date.parse("2026-08-24T00:00:00Z") + openCalls * 1_000).toISOString(),
           },
         ];
       },
@@ -3674,6 +3757,7 @@ test("request discovery bootstraps exact-head CI and admits the review", async (
           pullRequestNumber: 7,
           headSha,
           status: "PENDING" as const,
+          requestAuthority: "assignment" as const,
           reviewRequestAt: "2026-08-21T00:00:00.000Z",
           baseSha,
           reviewConfigId: repository.reviewConfigId,
@@ -3724,6 +3808,7 @@ test("a newer request revalidates a stranded prior-head snapshot and queues the 
     repositories.upsertRepository(repository);
     repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -3743,6 +3828,7 @@ test("a newer request revalidates a stranded prior-head snapshot and queues the 
           pullRequestNumber: 7,
           headSha,
           status: "PENDING" as const,
+          requestAuthority: "assignment" as const,
           reviewRequestAt: "2999-01-01T00:00:00.000Z",
           baseSha,
           reviewConfigId: repository.reviewConfigId,
@@ -3794,6 +3880,7 @@ test("current review request admits a failed CI observation when passed CI is di
     repositories.failReviewJob(claimed.id, claimed.claimToken, "prior failed attempt");
     repositories.recordCiSnapshot(configured.id, 7, headSha, "FAILED");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 7,
       headSha,
@@ -3813,6 +3900,7 @@ test("current review request admits a failed CI observation when passed CI is di
           pullRequestNumber: 7,
           headSha,
           status: "PENDING" as const,
+          requestAuthority: "assignment" as const,
           reviewRequestAt: "2999-01-01T00:00:00.000Z",
           baseSha,
           reviewConfigId: configured.reviewConfigId,
@@ -3856,6 +3944,7 @@ test("stale pull request webhooks preserve the current head's pending CI observa
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const currentHead = "c".repeat(40);
     repositories.recordCiAndEnqueue(repository.id, 7, currentHead, "PENDING");
+    const pendingBefore = repositories.listPendingCiObservations();
     const webhook = {
       deliveryId: "stale-delivery",
       event: "pull_request",
@@ -3878,12 +3967,9 @@ test("stale pull request webhooks preserve the current head's pending CI observa
       webhook,
     );
 
-    expect(repositories.listPendingCiObservations()).toEqual([
-      {
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha: currentHead,
-      },
+    expect(repositories.listPendingCiObservations()).toEqual(pendingBefore);
+    expect(pendingBefore).toMatchObject([
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha: currentHead, requestAuthority: "assignment" },
     ]);
   } finally {
     database.close();
@@ -3908,6 +3994,11 @@ test("webhook dispatch honors production repository add and removal lifecycle", 
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const calls: string[] = [];
     const runtime = {
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => {
         calls.push("refresh");
         return {
@@ -3955,6 +4046,11 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
     repositories.upsertRepository({ ...repository, useWebhook: true });
     let attempts = 0;
     const runtime = {
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => {
         attempts += 1;
         if (attempts === 1) throw new Error("transient review failure");
@@ -3991,6 +4087,7 @@ test("PENDING webhook observation schedules no review until a PASSED observation
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -4041,6 +4138,7 @@ test("production PASSED callback binds a PENDING-to-PASSED admission to its fres
     repositories.upsertRepository(repository);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -4103,6 +4201,7 @@ test("production PASSED callback replaces a materially changed PASSED authorizat
     repositories.upsertRepository(repository);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -4241,7 +4340,15 @@ test("daemon startup refreshes discovered pull requests on every startup", async
     const runtime = {
       discoverOpenPullRequests: async () => {
         discoveries += 1;
-        return [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const }];
+        return [
+          {
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            status: "PENDING" as const,
+            requestAuthority: "assignment" as const,
+          },
+        ];
       },
       refreshCi: async () => {
         refreshes += 1;
@@ -4261,7 +4368,15 @@ test("daemon startup refreshes discovered pull requests on every startup", async
     expect(discoveries).toBe(2);
     expect(refreshes).toBe(2);
     expect(repositories.listPendingCiObservations()).toEqual([
-      { repositoryId: repository.id, pullRequestNumber: 7, headSha, reviewRequestAt: expect.any(String) },
+      {
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        reviewRequestAt: expect.any(String),
+        requestEpoch: expect.any(String),
+        requestAuthority: "assignment",
+        ciFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+      },
     ]);
   } finally {
     database.close();
@@ -4276,7 +4391,7 @@ test("successful request discovery preserves an admitted queued job without a li
     if (!job) throw new Error("expected a queued review job");
     const stop = startControlPlaneLifecycle(repositories, {
       discoverOpenPullRequests: async () => [],
-      isReviewRequested: async () => false,
+      automaticReviewEligibility: async () => ({ requested: false, requestEpoch: "" }),
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
@@ -4317,9 +4432,9 @@ test("successful request discovery does not cancel an explicitly manual job", as
     let assignmentChecks = 0;
     const stop = startDaemonLifecycle(repositories, {
       discoverOpenPullRequests: async () => [],
-      isReviewRequested: async () => {
+      automaticReviewEligibility: async () => {
         assignmentChecks += 1;
-        return false;
+        return { requested: false, requestEpoch: "" };
       },
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
@@ -4367,7 +4482,11 @@ test("successful request discovery preserves a job with positive exact-head requ
         await releaseDiscovery;
         return [];
       },
-      isReviewRequested: async () => true,
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
@@ -4428,10 +4547,10 @@ test("request-evidence errors, including rate limits, preserve active jobs", asy
         await releaseDiscovery;
         return [];
       },
-      isReviewRequested: async (_configured, _pullRequestNumber, observedHeadSha) => {
+      automaticReviewEligibility: async (_configured, _pullRequestNumber, observedHeadSha) => {
         if (observedHeadSha === errorHead) throw new Error("GitHub request lookup failed");
         if (observedHeadSha === rateHead) throw new Error("GitHub rate limit");
-        return true;
+        return { requested: true, requestEpoch: "2026-08-25T00:00:00.000Z", requestAuthority: "assignment" as const };
       },
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
@@ -4465,10 +4584,19 @@ test("request discovery of a newer exact head supersedes an admitted old exact h
     if (!stale) throw new Error("expected a queued stale review job");
     const stop = startControlPlaneLifecycle(repositories, {
       discoverOpenPullRequests: async () => [
-        { repositoryId: repository.id, pullRequestNumber: 4712, headSha: currentHead, status: "PENDING" as const },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 4712,
+          headSha: currentHead,
+          status: "PENDING" as const,
+          requestAuthority: "assignment" as const,
+        },
       ],
-      isReviewRequested: async (_configured, _pullRequestNumber, observedHeadSha) =>
-        observedHeadSha.toLowerCase() === currentHead,
+      automaticReviewEligibility: async (_configured, _pullRequestNumber, observedHeadSha) => ({
+        requested: observedHeadSha.toLowerCase() === currentHead,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
@@ -4502,8 +4630,15 @@ test("#73: a re-request on a moved head supersedes old-head work that survived a
     const newHead = "2".repeat(40);
     const live = { headSha: oldHead, requested: true, newHeadCi: "PENDING" as "PENDING" | "FAILED" | "PASSED" };
     const runtime = {
-      isReviewRequested: async (_configured: unknown, _pullRequestNumber: number, observedHeadSha: string) =>
-        live.requested && observedHeadSha.toLowerCase() === live.headSha,
+      automaticReviewEligibility: async (
+        _configured: unknown,
+        _pullRequestNumber: number,
+        observedHeadSha: string,
+      ) => ({
+        requested: live.requested && observedHeadSha.toLowerCase() === live.headSha,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async (_configured: unknown, pullRequestNumber: number, observedHeadSha: string) => ({
         repositoryId: configured.id,
         pullRequestNumber,
@@ -4598,6 +4733,7 @@ test("#73: a moved-head request spares same-head work and a plain withdrawal can
         )
         .get(jobId);
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 4712,
       headSha: oldHead,
@@ -4610,6 +4746,7 @@ test("#73: a moved-head request spares same-head work and a plain withdrawal can
     repositories.clearReviewRequest(repository.id, 4712, "Review request is no longer active", oldHead);
     expect(state(admitted.id)).toEqual({ state: "QUEUED", completion_code: null });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 4712,
       headSha: oldHead,
@@ -4640,6 +4777,7 @@ test("#73: a moved-head request spares same-head work and a plain withdrawal can
     // The reviewer is then assigned on the new head. The cleared previous row
     // names a different head, but the live job is for the requested head.
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 4712,
       headSha: newHead,
@@ -4658,6 +4796,7 @@ test("#73: a moved-head request revokes a running old-head claim that survived a
     repositories.upsertRepository(repository);
     const oldHead = "1".repeat(40);
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 4712,
       headSha: oldHead,
@@ -4670,6 +4809,7 @@ test("#73: a moved-head request revokes a running old-head claim that survived a
     expect(repositories.heartbeatReviewJob(running.id, running.claimToken)).toBe("renewed");
 
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 4712,
       headSha: "2".repeat(40),
@@ -4713,6 +4853,7 @@ test("#73: rediscovering an already open same-head request cancels no review of 
     repositories.upsertRepository(repository);
     const requestedHead = "1".repeat(40);
     const request = {
+      requestAuthority: "assignment" as const,
       repositoryId: repository.id,
       pullRequestNumber: 4712,
       headSha: requestedHead,
@@ -4754,6 +4895,7 @@ test.each([
     repositories.upsertRepository(repository);
     const requestedHead = "1".repeat(40);
     const request = {
+      requestAuthority: "assignment" as const,
       repositoryId: repository.id,
       pullRequestNumber: 4712,
       headSha: requestedHead,
@@ -4802,7 +4944,7 @@ test("request discovery preserves an admitted running job without aborting", asy
         await releaseDiscovery;
         return [];
       },
-      isReviewRequested: async () => false,
+      automaticReviewEligibility: async () => ({ requested: false, requestEpoch: "" }),
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
@@ -4856,7 +4998,15 @@ test("daemon periodically discovers newly enabled repositories without duplicati
             return [];
           }
           return configured.id === addedRepository.id
-            ? [{ repositoryId: configured.id, pullRequestNumber: 8, headSha, status: "PENDING" as const }]
+            ? [
+                {
+                  repositoryId: configured.id,
+                  pullRequestNumber: 8,
+                  headSha,
+                  status: "PENDING" as const,
+                  requestAuthority: "assignment" as const,
+                },
+              ]
             : [];
         },
         refreshCi: async (configured, pullRequestNumber, observedHeadSha) => {
@@ -4887,7 +5037,15 @@ test("daemon periodically discovers newly enabled repositories without duplicati
     expect(discoveredRepositoryIds).toContain(addedRepository.id);
     expect(discoveredRepositoryIds).not.toContain(disabledRepository.id);
     expect(repositories.listPendingCiObservations()).toEqual([
-      { repositoryId: addedRepository.id, pullRequestNumber: 8, headSha, reviewRequestAt: expect.any(String) },
+      {
+        repositoryId: addedRepository.id,
+        pullRequestNumber: 8,
+        headSha,
+        reviewRequestAt: expect.any(String),
+        requestEpoch: expect.any(String),
+        requestAuthority: "assignment",
+        ciFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+      },
     ]);
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
       count: 1,
@@ -4939,7 +5097,13 @@ test("malformed startup discovery fails closed", async () => {
     const diagnostics: unknown[] = [];
     const stop = startDaemonLifecycle(repositories, {
       discoverOpenPullRequests: async () => [
-        { repositoryId: repository.id, pullRequestNumber: 7, headSha: "not-a-sha", status: "PENDING" as const },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: "not-a-sha",
+          status: "PENDING" as const,
+          requestAuthority: "assignment" as const,
+        },
       ],
       refreshCi: async () => {
         throw new Error("malformed discovery must not refresh");
@@ -4968,6 +5132,7 @@ test("discovery keeps every requested pull request beyond the 25th open", async 
     // Every request is already recorded, as a webhook or an earlier pass would have left it.
     for (const pullRequestNumber of numbers)
       repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
         repositoryId: repository.id,
         pullRequestNumber,
         headSha: heads[pullRequestNumber - 1]!,
@@ -4989,6 +5154,7 @@ test("discovery keeps every requested pull request beyond the 25th open", async 
               head: { sha: heads[number - 1] },
               base: { sha: baseSha },
               requested_reviewers: [{ login: "reviewer" }],
+              user: { login: "contributor", id: 456 },
             })),
           );
         if (endpoint.endsWith("/reviews?per_page=100")) return json([[]]);
@@ -5094,6 +5260,7 @@ async function runDiscoveryCadences(
               base: { sha: baseSha },
               draft: listed.draft === true,
               requested_reviewers: listed.reviewers.map((login) => ({ login })),
+              user: { login: "contributor", id: 456 },
             })),
           );
         }
@@ -5182,7 +5349,8 @@ test("#29: light passes over an unchanged listing only list, and every 4th caden
   const reads = (segment: readonly string[]) => [...segment.slice(1)].sort();
   for (const cadence of [0, 4, 8]) {
     expect(segments[cadence]?.[0]).toBe("list");
-    expect(reads(segments[cadence]!)).toEqual([...fullRead(7), ...fullRead(8)].sort());
+    // Unrelated authored/requested PRs are excluded before expensive reads.
+    expect(reads(segments[cadence]!)).toEqual(fullRead(7));
   }
   for (const cadence of [1, 2, 3, 5, 6, 7]) expect(segments[cadence]).toEqual(["list"]);
   expect(open).toEqual([{ number: 7, head: headSha }]);
@@ -5271,7 +5439,9 @@ test("#29: a withdrawn review request is cleared on the next cadence", async () 
     2,
   );
   expect(segments[1]?.[0]).toBe("list");
-  expect([...segments[1]!.slice(1)].sort()).toEqual(fullRead(8));
+  // The all-open listing itself proves that neither assignment nor self
+  // authority remains on #8; no expensive PR read is necessary.
+  expect(segments[1]).toEqual(["list"]);
   expect(open).toEqual([{ number: 9, head: "d".repeat(40) }]);
 });
 test("production refresh persists a closed exact head without querying checks", async () => {
@@ -5443,7 +5613,13 @@ test("daemon heartbeat aborts held execution when the requested head supersedes 
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll" });
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
     const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
     expect(queued).not.toBeNull();
     let beginExecution!: () => void;
@@ -5469,6 +5645,7 @@ test("daemon heartbeat aborts held execution when the requested head supersedes 
     });
     await executionStarted;
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: "d".repeat(40),
@@ -5488,7 +5665,13 @@ test("daemon heartbeat keeps held execution when its review request is cleared",
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 8, headSha, source: "poll" });
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 8,
+      headSha,
+      source: "poll",
+    });
     const queued = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, reviewIdentity);
     expect(queued).not.toBeNull();
     let beginExecution!: () => void;
@@ -5686,6 +5869,11 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
     });
     let refreshes = 0;
     const runtime = {
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => {
         refreshes += 1;
         beginRefresh();
@@ -5747,6 +5935,7 @@ test("periodic GitHub observation failures do not stop review scheduling", async
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,

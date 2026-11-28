@@ -36,6 +36,34 @@ test("pull-request action handling filters review requests to the configured vie
   });
 });
 
+test("self-authored pull-request payloads carry transport identity, never automatic admission authority", () => {
+  for (const action of ["opened", "reopened", "ready_for_review", "edited", "review_request_removed"]) {
+    const observation = interpretGitHubPullRequestEvent(
+      [repository],
+      {
+        deliveryId: `self-${action}`,
+        event: "pull_request",
+        payload: {
+          action,
+          repository: { full_name: "acme/widget" },
+          requested_reviewer: { login: "reviewer" },
+          pull_request: {
+            number: 7,
+            head: { sha: headSha },
+            draft: false,
+            user: { id: 101, login: "reviewer" },
+            requestAuthority: "auto_self",
+            requestEpoch: "2026-09-01T00:00:00.000Z",
+          },
+        },
+      },
+      undefined,
+      "reviewer",
+    );
+    expect(observation).toEqual({ repositoryId: "repo", pullRequestNumber: 7, headSha, status: "PENDING" });
+  }
+});
+
 test("check events associate only by an exact head SHA", () => {
   const suite = {
     deliveryId: "suite-1",

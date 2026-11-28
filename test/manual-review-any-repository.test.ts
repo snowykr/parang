@@ -162,7 +162,7 @@ async function makeWorld(options: { readonly onDisk?: true } = {}) {
       mergeable: "MERGEABLE" as const,
     };
   };
-  /** Repositories whose requested pull requests were listed (automatic discovery and review-path reads alike). */
+  /** Repositories whose open pull requests were listed (automatic discovery and review-path reads alike). */
   const listedRequests: string[] = [];
   const posts: Post[] = [];
   /** Runs while a review POST is in flight: fenced in storage, not yet answered by GitHub. */
@@ -178,17 +178,21 @@ async function makeWorld(options: { readonly onDisk?: true } = {}) {
         description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
       };
     },
-    listReviewRequestedPullRequests: async (repository: RepositoryRef) => {
+    listOpenPullRequests: async (repository: RepositoryRef) => {
       listedRequests.push(`${repository.owner}/${repository.repo}`.toLowerCase());
       return [...pulls.entries()]
         .filter(
-          ([id, state]) => id.startsWith(`${repository.owner}/${repository.repo}#`.toLowerCase()) && state.requested,
+          ([id, state]) =>
+            id.startsWith(`${repository.owner}/${repository.repo}#`.toLowerCase()) &&
+            (state.state ?? "OPEN") === "OPEN",
         )
         .map(([id, state]) => ({
           number: Number(id.split("#")[1]),
           headSha: state.headSha,
           baseSha: BASE,
-          requestedReviewers: ["reviewer"],
+          authorLogin: state.authorLogin,
+          requestedReviewers: state.requested ? ["reviewer"] : [],
+          draft: false,
         }));
     },
     getPullRequestReviewRequests: async (pr: PullRequestRef) =>
@@ -382,6 +386,7 @@ async function makeWorld(options: { readonly onDisk?: true } = {}) {
         repositoryId: listed.id,
         pullRequestNumber: number,
         headSha,
+        requestAuthority: "assignment",
         source: "poll",
         requestedAt: EPOCH,
       });
@@ -403,6 +408,42 @@ const stored = (w: Awaited<ReturnType<typeof makeWorld>>, id: string) =>
   w.repositories.listRepositories().find((repository) => repository.id === id);
 const listedIds = (body: unknown) => (body as { id: string }[]).map((repository) => repository.id);
 
+test("default auto self-review discovers only the authenticated author's unassigned PR, independently of assignments and manual work", async () => {
+  const w = await makeWorld();
+  try {
+    expect(stored(w, listed.id)).toMatchObject({ autoSelfReview: true, commentOnSelfReview: true });
+    w.pull("acme/widget", 7, "1".repeat(40), false);
+    w.pulls.get("acme/widget#7")!.authorLogin = "ReViEwEr";
+    w.pull("acme/widget", 8, "2".repeat(40), false);
+    w.pull("acme/widget", 9, "3".repeat(40), true);
+    w.pull(ONE_OFF, 10, "4".repeat(40), false);
+    w.pulls.get(`${ONE_OFF}#10`)!.authorLogin = "reviewer";
+
+    // The token verifies as reviewer, stable GitHub user ID 101; unrelated PR 8 is not an automatic candidate.
+    await w.controlPass();
+    expect(w.jobs()).toHaveLength(2);
+    expect(w.jobs()).toContainEqual(
+      expect.objectContaining({ pull_request_number: 7, request_authority: "auto_self" }),
+    );
+    expect(w.jobs()).toContainEqual(
+      expect.objectContaining({ pull_request_number: 9, request_authority: "assignment" }),
+    );
+    expect(w.listedRequests).not.toContain(ONE_OFF);
+    expect((await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url(ONE_OFF, 10) } })).status).toBe(202);
+    expect(w.jobs().find((job) => job.pull_request_number === 10)).toMatchObject({ request_authority: "manual" });
+
+    expect(await w.work()).toBe(true);
+    expect(await w.work()).toBe(true);
+    expect(await w.work()).toBe(true);
+    expect(w.posts).toContainEqual({ slug: "acme/widget", number: 7, event: "COMMENT" });
+    expect(w.posts).toContainEqual({ slug: "acme/widget", number: 9, event: "APPROVE" });
+    expect(w.posts).toContainEqual({ slug: ONE_OFF, number: 10, event: "COMMENT" });
+    expect(w.posts).toHaveLength(3);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("a manual review of an unregistered repository records it once, unlisted, and publishes COMMENT or a formal review", async () => {
   const w = await makeWorld();
   try {
@@ -419,6 +460,7 @@ test("a manual review of an unregistered repository records it once, unlisted, a
       listed: false,
       enabled: false,
       requirePassedCi: true,
+      autoSelfReview: true,
       commentOnSelfReview: true,
       useWebhook: false,
       githubHost: "github.com",
@@ -911,6 +953,7 @@ test("switched off: a queued review waits while CI is pending and publishes once
     // Another requested head of the same repository, not admitted.
     w.pull("acme/widget", 9, "9".repeat(40), true);
     w.repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: listed.id,
       pullRequestNumber: 9,
       headSha: "9".repeat(40),
@@ -965,6 +1008,7 @@ test("switched off: pending CI of heads without a review does not starve a queue
       w.pull("acme/widget", number, sha, true);
       w.pulls.get(`acme/widget#${number}`)!.checks = [...RUNNING_CI];
       w.repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
         repositoryId: listed.id,
         pullRequestNumber: number,
         headSha: sha,
@@ -1042,6 +1086,7 @@ for (const off of ["switched off", "removed"] as const)
       // Another requested pull request of the same repository, not admitted.
       w.pull("acme/widget", 9, "9".repeat(40), true);
       w.repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
         repositoryId: listed.id,
         pullRequestNumber: 9,
         headSha: "9".repeat(40),
@@ -1346,7 +1391,7 @@ test("a deploy with another review policy: a queued manual review of an unregist
     // One control-plane pass reads CI under the new identity for every queued head, the unregistered one included:
     // the critical manual review runs first, then the others.
     await w.controlPass();
-    // Its pull request was read again, but its review requests were not listed: it stays manual-only.
+    // Its pull request was read again, but its repository was not listed for discovery: it stays manual-only.
     expect(w.listedRequests).not.toContain(ONE_OFF);
     expect(await w.work()).toBe(true);
     expect(w.posts).toEqual([{ slug: ONE_OFF, number: 7, event: "COMMENT" }]);

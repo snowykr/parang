@@ -68,11 +68,13 @@ function gatewayFor(
     number: pull.number,
     headSha: pull.headRefOid,
     baseSha: pull.baseRefOid,
+    authorLogin: pull.authorLogin,
+    requestedReviewers: pull.requestedReviewers,
   }));
   return {
     verifyUser: async () => ({ id: "123", login: "reviewer" }),
-    listReviewRequestedPullRequests: async () => requested,
-    listReviewedByMePullRequests: async () => [],
+    listOpenPullRequests: async () => requested,
+    listReviewedByMePullRequests: async () => requested.filter((pr) => (reviews.get(pr.number)?.length ?? 0) > 0),
     getPullRequest: async (pr) => {
       const value = pullRequests.get(pr.number);
       if (!value) throw new Error(`missing PR ${pr.number}`);
@@ -145,10 +147,87 @@ test.each([
     expect(observed).toContainEqual(
       expect.objectContaining(
         scenario === "qualified" || scenario === "not_requested"
-          ? { status: "RESOLVED", reviewState: "COMMENTED", headSha: pr.headRefOid, verifiedCommentReview: true }
+          ? {
+              status: "RESOLVED",
+              reviewState: "COMMENTED",
+              headSha: pr.headRefOid,
+              verifiedCommentReview: true,
+              publisherUserId: "123",
+              githubHost: "github.com",
+            }
           : { status: "STALE", staleReason: "not_resolved" },
       ),
     );
+  } finally {
+    database.close();
+  }
+});
+
+test("unrelated open pull requests cannot consume completed-review candidate slots", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, githubHost: "github.com" };
+    repositories.upsertRepository(configured);
+    const self = { ...pullRequest(900, "OPEN", head("a")), authorLogin: "reviewer", requestedReviewers: [] };
+    const reads: number[] = [];
+    const gateway = gatewayFor(
+      new Map([[900, self]]),
+      new Map([
+        [
+          900,
+          [
+            {
+              ...review("COMMENTED", self.headRefOid),
+              body: canonicalBody(self.headRefOid),
+            },
+          ],
+        ],
+      ]),
+      new Map(),
+      new Map([[900, undefined]]),
+    );
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: {
+        gateway: {
+          ...gateway,
+          listReviewedByMePullRequests: async () => [],
+          listOpenPullRequests: async () => [
+            ...Array.from({ length: 150 }, (_, index) => ({
+              number: index + 1,
+              headSha: head("c"),
+              baseSha: head("b"),
+              authorLogin: "foreign",
+              requestedReviewers: [],
+            })),
+            {
+              number: self.number,
+              headSha: self.headRefOid,
+              baseSha: self.baseRefOid,
+              authorLogin: self.authorLogin,
+              requestedReviewers: [],
+            },
+          ],
+          getPullRequest: async (pr) => {
+            reads.push(pr.number);
+            return gateway.getPullRequest(pr);
+          },
+        },
+      },
+    });
+    expect(await runtime.discoverCompletedReviews!(configured)).toMatchObject([
+      {
+        pullRequestNumber: 900,
+        status: "RESOLVED",
+        verifiedCommentReview: true,
+        publisherUserId: "123",
+        githubHost: "github.com",
+      },
+    ]);
+    expect(reads).toEqual([900]);
   } finally {
     database.close();
   }
@@ -542,10 +621,16 @@ function countingGateway(
   const gateway = gatewayFor(pullRequests, reviews, commits, requestTimes);
   return {
     ...gateway,
-    listReviewRequestedPullRequests: async () =>
+    listOpenPullRequests: async () =>
       [...pullRequests.values()]
         .filter((pull) => pull.state === "OPEN")
-        .map((pull) => ({ number: pull.number, headSha: pull.headRefOid, baseSha: pull.baseRefOid })),
+        .map((pull) => ({
+          number: pull.number,
+          headSha: pull.headRefOid,
+          baseSha: pull.baseRefOid,
+          authorLogin: pull.authorLogin,
+          requestedReviewers: pull.requestedReviewers,
+        })),
     listOpenPullRequestNumbers: async () =>
       [...pullRequests.values()].filter((pull) => pull.state === "OPEN").map((pull) => pull.number),
     getPullRequest: async (pr) => {

@@ -289,9 +289,18 @@ async function makeWorld(
         description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
       };
     },
-    listReviewRequestedPullRequests: async () =>
-      live.requested && live.state === "OPEN"
-        ? [{ number: 7, headSha: live.headSha, baseSha: live.baseSha, requestedReviewers: ["reviewer"] }]
+    listOpenPullRequests: async () =>
+      live.state === "OPEN"
+        ? [
+            {
+              number: 7,
+              headSha: live.headSha,
+              baseSha: live.baseSha,
+              authorLogin: "contributor",
+              requestedReviewers: live.requested ? ["reviewer"] : [],
+              draft: live.isDraft,
+            },
+          ]
         : [],
     getPullRequestReviewRequests: async () =>
       live.requested ? [{ login: "reviewer", requestedAt: live.requestedAt }] : [],
@@ -444,6 +453,7 @@ async function makeWorld(
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: live.headSha,
+      requestAuthority: "assignment",
       source: "poll",
       requestedAt,
     });

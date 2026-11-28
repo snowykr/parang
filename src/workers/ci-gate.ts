@@ -24,6 +24,11 @@ export interface CiObservation {
   readonly running?: boolean;
   /** Timestamp of the review-request event that admitted this exact-head review. */
   readonly reviewRequestAt?: string;
+  /** Deterministic authorization identity, independent of the display timestamp. */
+  readonly requestEpoch?: string;
+  readonly requestAuthority?: "assignment" | "auto_self" | "manual";
+  readonly autoSelfReviewUserId?: string;
+  readonly autoSelfReviewHost?: string;
   /** Stable normalized authorization evidence digest. */
   readonly ciFingerprint?: string;
   /** Canonical required-check evidence used to form the authorization epoch. */
@@ -116,6 +121,19 @@ export function processCiObservation(
       throw new TypeError("CI admission snapshot key does not match its exact-head identity");
   }
 
+  const request = repositories
+    .listOpenReviewRequests(observation.repositoryId)
+    .find(
+      (candidate) =>
+        candidate.pullRequestNumber === observation.pullRequestNumber &&
+        candidate.headSha.toLowerCase() === observation.headSha.toLowerCase(),
+    );
+  const requestAuthority = observation.requestAuthority ?? request?.requestAuthority ?? "assignment";
+  const requestEpoch =
+    observation.requestEpoch ??
+    (requestAuthority === "auto_self"
+      ? request?.requestEpoch
+      : (observation.reviewRequestAt ?? request?.requestEpoch ?? request?.requestedAt));
   const identity: ReviewIdentity | undefined =
     observation.baseSha === undefined || observation.reviewConfigId === undefined
       ? undefined
@@ -123,24 +141,22 @@ export function processCiObservation(
           baseSha: observation.baseSha,
           reviewConfigId: observation.reviewConfigId,
           ...(observation.policyDigest === undefined ? {} : { policyDigest: observation.policyDigest }),
-          ...(observation.reviewRequestAt === undefined ? {} : { requestEpoch: observation.reviewRequestAt }),
+          ...(requestEpoch === undefined ? {} : { requestEpoch }),
+          ...(observation.autoSelfReviewUserId === undefined
+            ? {}
+            : { autoSelfReviewUserId: observation.autoSelfReviewUserId }),
+          ...(observation.autoSelfReviewHost === undefined
+            ? {}
+            : { autoSelfReviewHost: observation.autoSelfReviewHost }),
           ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
           ...(observation.observedDescriptionDigest === undefined
             ? {}
             : { observedDescriptionDigest: observation.observedDescriptionDigest }),
           ...(observation.projectionDigest === undefined ? {} : { projectionDigest: observation.projectionDigest }),
         };
-  let requestEpoch = observation.reviewRequestAt;
   if (observation.status !== "CANCELLED") {
-    const request = repositories
-      .listOpenReviewRequests(observation.repositoryId)
-      .find(
-        (candidate) =>
-          candidate.pullRequestNumber === observation.pullRequestNumber &&
-          candidate.headSha.toLowerCase() === observation.headSha.toLowerCase(),
-      );
-    requestEpoch ??= request?.requestEpoch ?? request?.requestedAt;
     if (
+      requestAuthority !== "auto_self" &&
       repositories.hasEffectiveFormalReview(
         observation.repositoryId,
         observation.pullRequestNumber,
@@ -175,6 +191,7 @@ export function processCiObservation(
     pullRequestNumber: observation.pullRequestNumber,
     headSha: observation.headSha,
     status: observation.status,
+    requestAuthority,
     ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
     ...(identity === undefined ? {} : { identity }),
     running: observation.running === true,

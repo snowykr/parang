@@ -19,7 +19,7 @@
 | `parang version` | Version and source revision |
 | `parang daemon` / `parang review-worker` | The two service processes |
 
-`parang help <command>` shows every option. `repo update` takes `--enabled`, `--require-passed-ci`, `--use-webhook` and `--comment-on-self-review` (each `true` or `false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, and `--required-ci-checks '<json array>'` (`'[]'` clears it). `repo add <owner/name>` reads the repository and its default branch from GitHub (`--default-branch` must match it). Without `--id` its id is `github-` followed by the SHA-256 of the lowercase `owner/name`, the id the dashboard gives too; `repo list` shows it. `repo bind-host`, `repo recovery-list` and `repo attest-publication` are offline recovery commands described below.
+`parang help <command>` shows every option. `repo update` takes `--enabled`, `--auto-self-review`, `--require-passed-ci`, `--use-webhook` and `--comment-on-self-review` (each exactly lowercase `true` or `false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, and `--required-ci-checks '<json array>'` (`'[]'` clears it). `repo add <owner/name>` reads the repository and its default branch from GitHub (`--default-branch` must match it). Without `--id` its id is `github-` followed by the SHA-256 of the lowercase `owner/name`, the id the dashboard gives too; `repo list` shows it. `repo bind-host`, `repo recovery-list` and `repo attest-publication` are offline recovery commands described below.
 
 
 On the deployment host the CLI needs no setup. Each control command (`status`, `review ...`, `repo list|show|add|update|remove`, `runtime concurrency ...`) runs in the `parang` process itself against the deployment's database, through the same operations the daemon serves to the dashboard; there is no token, TLS or connection to the daemon. The CLI finds the deployment the way the units do: it reads the units' environment file (`PARANG_ENV_FILE`, default `~/.config/parang/parang.env` when it exists) for `PARANG_DATABASE_PATH`, `PARANG_CONFIG_PATH` (default `/etc/parang/config.toml`) and the GitHub account (`PARANG_GITHUB_USER_TOKEN`), and a variable set in this shell overrides the file. On a system-unit host, set `PARANG_ENV_FILE=/etc/parang/parang.env` and run as an account that can read it and write the database. Help works without any of this.
@@ -39,6 +39,8 @@ parang repo update --help
 parang repo add YOUR_ORG/YOUR_REPO --id YOUR_ORG/YOUR_REPO --json
 parang repo show YOUR_ORG/YOUR_REPO --json
 parang repo list --json
+parang repo update YOUR_ORG/YOUR_REPO --auto-self-review false --json
+parang repo update YOUR_ORG/YOUR_REPO --auto-self-review true --json
 parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci true --json
 parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci false --json
 parang repo update YOUR_ORG/YOUR_REPO --use-webhook true --json
@@ -73,7 +75,11 @@ Use the `cancellation` identity returned by `review show`: running work requires
 
 Review reads query durable jobs, including completed work, rather than the dashboard's bounded active-card feed. `review list --limit 200 --offset 0` pages newest requests first (maximum limit 500); filters apply before pagination. `review show <job-id>` is independent of page boundaries. For a literal id beginning with a dash, put options first and use `--`, for example `parang repo show --json -- -widget`.
 
-Repository policy edits are durable in SQLite, and restarting never changes them.
+Repository policy is database-owned, not configured in TOML: edits are durable in SQLite, and restarting never changes them. `repo list` and `repo show` return `autoSelfReview` and the independent `commentOnSelfReview` setting in both normal and `--json` output. `repo update` changes only supplied fields; omitted settings keep their saved values. `repo add` accepts only its registration options above, not policy flags; use `repo update` after registration.
+
+**Auto self-review defaults ON for new registrations and all existing repositories migrated on upgrade**, including disabled or unlisted rows. Migration itself queues nothing. On the first successful discovery after upgrade, existing eligible OPEN, non-draft PRs authored by the authenticated GitHub account can enter the normal CI/review pipeline even without a review request; this can increase queue and GitHub API load. Listing/enabled, CI and self-review COMMENT gates still apply.
+
+`repo update <id> --auto-self-review false` stops only **NEW** automatic self-review admission. Already-admitted queued/running reviews and their normal retries continue; toggling this scheduling setting does not rotate review identity, cancel work or requeue unrelated reviews. Manual and GitHub-requested reviews are independent. `--comment-on-self-review` independently controls permission to publish a self-authored, commit-bound COMMENT review: new auto-self admission needs both settings enabled, while COMMENT OFF still prohibits self publication under the existing policy. Changing `--enabled` or COMMENT does not rewrite the saved auto-self preference. Removing and later re-adding a repository preserves its saved policy, including an operator's later auto-self OFF, rather than restoring registration defaults.
 
 On the host, a command's change is a durable row that the daemon and the review worker read as they read the dashboard's (the two are separate processes that already coordinate only through SQLite), so it takes effect without restarting or signalling them:
 
@@ -85,7 +91,7 @@ On the host, a command's change is a durable row that the daemon and the review 
 | `review cancel` (queued) | At once: the job is cancelled before any worker claims it |
 | `review cancel` (running) | The claim is revoked at once; the worker's heartbeat (every 10 s) sees it and aborts the run, which posts nothing |
 | `review request`, `review retry` | Reads GitHub with the daemon's account (as the daemon does for the dashboard) and queues the review; the worker claims it within a second |
-| `repo add`, `repo update`, `repo remove` | The row changes at once. Discovery of review requests for a newly added or re-enabled repository starts at the daemon's next reconciliation (`PARANG_POLL_INTERVAL_MS`, every two minutes by default); a webhook change is applied by the command itself or, when it is `pending`, at that reconciliation |
+| `repo add`, `repo update`, `repo remove` | The row changes at once. Discovery of requested reviews and eligible auto-self reviews for a newly added or re-enabled repository starts at the daemon's next reconciliation (`PARANG_POLL_INTERVAL_MS`, every two minutes by default); a webhook change is applied by the command itself or, when it is `pending`, at that reconciliation |
 
 The offline recovery commands `repo bind-host`, `repo recovery-list` and `repo attest-publication` also open the local database, but only the one named by `PARANG_DATABASE_PATH` in this shell (they do not read the environment file), with `PARANG_CONFIG_PATH` selecting the configuration (default `/etc/parang/config.toml`); follow the operator recovery procedure before using them. Unlike the control commands, opening the database there can create or migrate its schema. Host binding and publisher attestation write audited durable evidence; use them only under the documented operator procedure.
 

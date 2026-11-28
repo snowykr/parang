@@ -51,6 +51,7 @@ function descriptionIdentity() {
 function setupPublicationAuthority(repositories: Repositories) {
   repositories.upsertRepository(repository);
   repositories.upsertReviewRequest({
+    requestAuthority: "assignment",
     repositoryId: repository.id,
     pullRequestNumber: pr.number,
     headSha,

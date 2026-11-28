@@ -150,7 +150,10 @@ export class ControlPlaneMetrics {
       | "viewer_not_assigned"
       | "current_head_review_effective"
       | "invalid_timestamp"
-      | "epoch_mismatch",
+      | "epoch_mismatch"
+      | "auto_self_eligible"
+      | "auto_self_identity_unverified"
+      | "auto_self_completed",
   ): void {
     this.registry.counter("parang_review_request_authority_total", "Exact-head review request authority outcomes", {
       outcome,

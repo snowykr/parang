@@ -23,10 +23,70 @@ export interface DiscoveryPass {
   readonly unchanged: Set<string>;
   readonly listing: Map<number, string>;
 }
-type ReviewRequestCheck = boolean | { readonly requested: boolean; readonly requestEpoch: string };
+export interface AutomaticReviewEligibility {
+  readonly requested: boolean;
+  readonly requestEpoch: string;
+  readonly requestAuthority?: "assignment" | "auto_self";
+  readonly autoSelfReviewUserId?: string;
+  readonly autoSelfReviewHost?: string;
+}
 
-function reviewRequestIsActive(check: ReviewRequestCheck): boolean {
-  return typeof check === "boolean" ? check : check.requested;
+/** An admitted head retains its authority even when scheduling visibility changes. */
+export function withReviewAdmissionAuthority(
+  repositories: Repositories,
+  observation: CiObservation,
+  pending?: Partial<CiObservation> & { readonly requestedAt?: string },
+): CiObservation {
+  const admitted = activeAdmittedReviewJob(
+    repositories,
+    observation.repositoryId,
+    observation.pullRequestNumber,
+    observation.headSha,
+  );
+  const projection = repositories
+    .listOpenReviewRequests(observation.repositoryId)
+    .find(
+      (request) =>
+        request.pullRequestNumber === observation.pullRequestNumber &&
+        request.headSha.toLowerCase() === observation.headSha.toLowerCase(),
+    );
+  const requestAuthority =
+    admitted?.requestAuthority ??
+    observation.requestAuthority ??
+    pending?.requestAuthority ??
+    projection?.requestAuthority;
+  const requestEpoch =
+    admitted?.requestEpoch ??
+    observation.requestEpoch ??
+    pending?.requestEpoch ??
+    observation.reviewRequestAt ??
+    pending?.reviewRequestAt ??
+    projection?.requestEpoch ??
+    pending?.requestedAt ??
+    projection?.requestedAt ??
+    admitted?.requestedAt;
+  const principal = [observation, pending, projection].find(
+    (source) =>
+      source?.requestAuthority === "auto_self" &&
+      source.requestEpoch === requestEpoch &&
+      source.autoSelfReviewUserId !== undefined &&
+      source.autoSelfReviewHost !== undefined,
+  );
+  const { autoSelfReviewUserId: _userId, autoSelfReviewHost: _host, ...captured } = observation;
+  return {
+    ...captured,
+    ...(requestAuthority === undefined ? {} : { requestAuthority }),
+    ...(requestEpoch === undefined ? {} : { requestEpoch }),
+    ...(observation.reviewRequestAt !== undefined || projection?.requestedAt === undefined
+      ? {}
+      : { reviewRequestAt: projection.requestedAt }),
+    ...(requestAuthority !== "auto_self" || principal?.autoSelfReviewUserId === undefined
+      ? {}
+      : { autoSelfReviewUserId: principal.autoSelfReviewUserId }),
+    ...(requestAuthority !== "auto_self" || principal?.autoSelfReviewHost === undefined
+      ? {}
+      : { autoSelfReviewHost: principal.autoSelfReviewHost }),
+  };
 }
 
 /** Returns durable live work for one exact head, independent of request visibility. */
@@ -93,12 +153,12 @@ export interface ControlPlaneRuntime {
   ) => Promise<readonly CompletedReviewObservation[]>;
   /** Bounded read-only recovery of durably fenced publication attempts. */
   readonly reconcilePublications?: () => Promise<void>;
-  /** Whether the authenticated reviewer is currently requested on this exact head, with a fresh request epoch when observed. */
-  readonly isReviewRequested?: (
+  /** Fresh authenticated assignment or self-authority for this exact head. */
+  readonly automaticReviewEligibility?: (
     repository: RepositoryConfig,
     pullRequestNumber: number,
     headSha: string,
-  ) => Promise<ReviewRequestCheck>;
+  ) => Promise<AutomaticReviewEligibility>;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
   readonly reconcileClosedPullRequest?: (
     repository: RepositoryConfig,
@@ -503,6 +563,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             if (
               pending.repositoryId !== repository.id ||
               pending.status !== "PENDING" ||
+              (pending.requestAuthority !== "assignment" && pending.requestAuthority !== "auto_self") ||
               !Number.isSafeInteger(pending.pullRequestNumber) ||
               pending.pullRequestNumber < 1 ||
               !/^[0-9a-f]{40}$/i.test(pending.headSha) ||
@@ -521,6 +582,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               pullRequestNumber: pending.pullRequestNumber,
               headSha: pending.headSha,
               ...(pending.reviewRequestAt === undefined ? {} : { requestedAt: pending.reviewRequestAt }),
+              ...(pending.requestEpoch === undefined ? {} : { requestEpoch: pending.requestEpoch }),
+              requestAuthority: pending.requestAuthority as "assignment" | "auto_self",
+              ...(pending.autoSelfReviewUserId === undefined
+                ? {}
+                : { autoSelfReviewUserId: pending.autoSelfReviewUserId }),
+              ...(pending.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: pending.autoSelfReviewHost }),
               source: "poll",
             });
           }
@@ -563,13 +630,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             )
               throw new Error("CI bootstrap refresh did not return the requested exact head");
             ciBootstrapSucceeded = true;
-            await applyCiObservation(
-              repository,
-              request,
-              request.requestedAt === undefined
-                ? observation
-                : { ...observation, reviewRequestAt: request.requestedAt },
-            );
+            await applyCiObservation(repository, request, observation);
           }
           if (ciBootstrapSucceeded) {
             discoveryCiFailures.delete(repository.id);
@@ -626,6 +687,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       readonly pullRequestNumber: number;
       readonly headSha: string;
       readonly reviewRequestAt?: string;
+      readonly requestedAt?: string;
+      readonly requestEpoch?: string;
+      readonly requestAuthority?: "assignment" | "auto_self" | "manual";
+      readonly autoSelfReviewUserId?: string;
+      readonly autoSelfReviewHost?: string;
     },
     observation: CiObservation,
   ): Promise<void> => {
@@ -635,31 +701,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()
     )
       throw new Error("CI refresh did not return the pending pull request's exact head");
-    // A cleared request projection must not hide independent CI evidence for
-    // an already admitted exact head. Reuse that head's durable admission
-    // epoch so the observation keeps its sealed identity; without an admitted
-    // job, a durable projection epoch remains the only admission source.
-    const projected = repositories
-      .listOpenReviewRequests(pending.repositoryId)
-      .find(
-        (request) =>
-          request.pullRequestNumber === pending.pullRequestNumber &&
-          request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
-      );
-    const admitted =
-      pending.reviewRequestAt === undefined && projected === undefined
-        ? activeAdmittedReviewJob(repositories, pending.repositoryId, pending.pullRequestNumber, pending.headSha)
-        : undefined;
-    const admissionEpoch =
-      pending.reviewRequestAt ??
-      projected?.requestEpoch ??
-      projected?.requestedAt ??
-      admitted?.requestEpoch ??
-      admitted?.requestedAt;
-    const effective: CiObservation =
-      observation.reviewRequestAt !== undefined || admissionEpoch === undefined
-        ? observation
-        : { ...observation, reviewRequestAt: admissionEpoch };
+    const effective = withReviewAdmissionAuthority(repositories, observation, pending);
     if (effective.status === "CANCELLED") {
       if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
       else
@@ -1056,18 +1098,19 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
             return;
           }
-          // A withdrawal updates visibility for this exact head only. It is
-          // not destructive: no CI observation, cancellation, or enqueue, and
-          // an older removal cannot touch a newer exact-head projection.
+          // Withdrawal removes only assignment visibility for this exact
+          // head. It cannot cancel admitted work or erase self authority;
+          // any subsequent admission requires fresh authenticated eligibility.
           assertClaim();
           repositories.clearReviewRequest(
             pending.repositoryId,
             pending.pullRequestNumber,
             "Review request is no longer active",
             pending.headSha,
+            "assignment",
           );
-          repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
-          return;
+          // Continue only through fresh authenticated eligibility below: an
+          // assignment withdrawal is not a withdrawal of independent self authority.
         }
         // Closure/draft events carry positive destructive evidence and may be
         // applied before the rate-limit gate.  A review_requested event is
@@ -1122,30 +1165,45 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             return;
           }
           const action = webhookAction;
-          const check: ReviewRequestCheck =
-            action === "closed" || action === "converted_to_draft" || runtime.isReviewRequested === undefined
-              ? true
-              : await runtime.isReviewRequested(
-                  policyRepository(repository),
-                  pending.pullRequestNumber,
-                  pending.headSha,
-                );
-          if (reviewRequestIsActive(check)) {
+          const invalidate = action === "closed" || action === "converted_to_draft";
+          const check = invalidate
+            ? undefined
+            : await runtime.automaticReviewEligibility?.(
+                policyRepository(repository),
+                pending.pullRequestNumber,
+                pending.headSha,
+              );
+          const admitted = activeAdmittedReviewJob(
+            repositories,
+            pending.repositoryId,
+            pending.pullRequestNumber,
+            pending.headSha,
+          );
+          const projected = repositories
+            .listOpenReviewRequests(repository.id)
+            .find(
+              (request) =>
+                request.pullRequestNumber === pending.pullRequestNumber &&
+                request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
+            );
+          if (invalidate || check?.requested || admitted !== undefined || projected !== undefined) {
             if (
-              action !== "closed" &&
-              action !== "converted_to_draft" &&
+              !invalidate &&
               action !== "edited" &&
-              (action === "review_requested" || runtime.isReviewRequested !== undefined)
+              check?.requested &&
+              (check.requestAuthority === "assignment" || check.requestAuthority === "auto_self")
             ) {
-              // GitHub's review_requested payload carries no request time. The fresh check
-              // returns the request epoch polling stores; without it the upsert time is the epoch.
-              const requestedAt =
-                typeof check === "object" && check.requestEpoch.length > 0 ? check.requestEpoch : undefined;
               repositories.upsertReviewRequest({
                 repositoryId: pending.repositoryId,
                 pullRequestNumber: pending.pullRequestNumber,
                 headSha: pending.headSha,
-                ...(requestedAt === undefined ? {} : { requestedAt }),
+                requestEpoch: check.requestEpoch,
+                ...(check.requestAuthority === "assignment" ? { requestedAt: check.requestEpoch } : {}),
+                requestAuthority: check.requestAuthority,
+                ...(check.autoSelfReviewUserId === undefined
+                  ? {}
+                  : { autoSelfReviewUserId: check.autoSelfReviewUserId }),
+                ...(check.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: check.autoSelfReviewHost }),
                 source: "webhook",
               });
             }
@@ -1163,17 +1221,18 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 )
                   throw new Error("CI refresh did not return the webhook pull request's exact head");
                 const revalidated =
-                  runtime.isReviewRequested === undefined
+                  runtime.automaticReviewEligibility === undefined
                     ? undefined
-                    : await runtime.isReviewRequested(
+                    : await runtime.automaticReviewEligibility(
                         policyRepository(repository),
                         pending.pullRequestNumber,
                         pending.headSha,
                       );
                 if (
                   revalidated === undefined ||
-                  typeof revalidated === "boolean" ||
+                  admitted?.requestAuthority === "manual" ||
                   !revalidated.requested ||
+                  (revalidated.requestAuthority !== "assignment" && revalidated.requestAuthority !== "auto_self") ||
                   typeof revalidated.requestEpoch !== "string" ||
                   revalidated.requestEpoch.length === 0
                 ) {
@@ -1184,6 +1243,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     { outcome: "not_admitted", reason: "request_not_active" },
                   );
                 } else {
+                  const authority = withReviewAdmissionAuthority(repositories, refreshed, revalidated);
                   const outcome = repositories.reconcileAutomaticDescriptionEdit({
                     repositoryId: refreshed.repositoryId,
                     pullRequestNumber: refreshed.pullRequestNumber,
@@ -1191,8 +1251,16 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     baseSha: refreshed.baseSha ?? "",
                     ...(refreshed.reviewConfigId === undefined ? {} : { reviewConfigId: refreshed.reviewConfigId }),
                     ...(refreshed.policyDigest === undefined ? {} : { policyDigest: refreshed.policyDigest }),
-                    requestAuthority: "assignment",
-                    requestEpoch: revalidated.requestEpoch,
+                    requestAuthority: (admitted?.requestAuthority ?? revalidated.requestAuthority) as
+                      | "assignment"
+                      | "auto_self",
+                    requestEpoch: admitted?.requestEpoch ?? revalidated.requestEpoch,
+                    ...(authority.autoSelfReviewUserId === undefined
+                      ? {}
+                      : { autoSelfReviewUserId: authority.autoSelfReviewUserId }),
+                    ...(authority.autoSelfReviewHost === undefined
+                      ? {}
+                      : { autoSelfReviewHost: authority.autoSelfReviewHost }),
                     ...(refreshed.ciFingerprint === undefined ? {} : { ciFingerprint: refreshed.ciFingerprint }),
                     status: refreshed.status,
                     ...(refreshed.running === undefined ? {} : { running: refreshed.running }),
@@ -1210,7 +1278,6 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 }
               }
             } else {
-              const invalidate = action === "closed" || action === "converted_to_draft";
               const observation =
                 invalidate && refreshed === undefined
                   ? { ...pending, status: "CANCELLED" as const }
@@ -1224,17 +1291,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   observation.headSha !== pending.headSha
                 )
                   throw new Error("CI refresh did not return the webhook pull request's exact head");
-                const requestAt = repositories
-                  .listOpenReviewRequests(repository.id)
-                  .find(
-                    (request) =>
-                      request.pullRequestNumber === pending.pullRequestNumber &&
-                      request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
-                  )?.requestedAt;
-                const effective =
-                  observation.reviewRequestAt !== undefined || requestAt === undefined
-                    ? observation
-                    : { ...observation, reviewRequestAt: requestAt };
+                const effective = withReviewAdmissionAuthority(repositories, observation, {
+                  ...pending,
+                  ...(check?.requested ? check : {}),
+                });
                 if (effective.status === "CANCELLED") {
                   if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
                   else
@@ -1359,30 +1419,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       observation.headSha.toLowerCase() !== item.headSha.toLowerCase()
                     )
                       throw new Error("CI refresh did not return the webhook check's exact head");
-                    const projection = repositories
-                      .listOpenReviewRequests(item.repository.id)
-                      .find(
-                        (request) =>
-                          request.pullRequestNumber === item.pullRequestNumber &&
-                          request.headSha.toLowerCase() === item.headSha.toLowerCase(),
-                      );
-                    // A cleared projection must not strand check-driven CI
-                    // evidence for an admitted exact head; reuse its durable
-                    // admission epoch so failures still revoke the claim.
-                    const admitted =
-                      projection === undefined
-                        ? activeAdmittedReviewJob(
-                            repositories,
-                            item.repository.id,
-                            item.pullRequestNumber,
-                            item.headSha,
-                          )
-                        : undefined;
-                    const requestAt = projection?.requestedAt ?? admitted?.requestEpoch ?? admitted?.requestedAt;
-                    const effective =
-                      observation.reviewRequestAt !== undefined || requestAt === undefined
-                        ? observation
-                        : { ...observation, reviewRequestAt: requestAt };
+                    const effective = withReviewAdmissionAuthority(repositories, observation);
                     if (effective.status === "PASSED" && !effective.running) {
                       if (dispatchPassedReview) await dispatchPassedReview(effective);
                       else
