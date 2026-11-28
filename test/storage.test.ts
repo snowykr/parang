@@ -263,14 +263,17 @@ for (const column of ["auto_self_review", "enabled", "listed"] as const) {
   });
 }
 
-for (const [state, autoSelfReview] of [
-  ["QUEUED", true],
-  ["RUNNING", true],
-  ["QUEUED", false],
-  ["RUNNING", false],
-  ["RETRY", false],
+for (const [state, autoSelfReview, cleared] of [
+  ["QUEUED", true, false],
+  ["RUNNING", true, false],
+  ["QUEUED", false, false],
+  ["RUNNING", false, false],
+  ["RETRY", false, false],
+  ["QUEUED", false, true],
+  ["RUNNING", false, true],
+  ["RETRY", false, true],
 ] as const) {
-  test(`auto-self ${state} policy replacement after restart retains exact principal, epoch and priority with scheduling ${autoSelfReview ? "ON" : "OFF"}`, async () => {
+  test(`auto-self ${state} policy replacement after restart retains exact principal, epoch and priority with scheduling ${autoSelfReview ? "ON" : "OFF"} and projection ${cleared ? "cleared before upgrade" : "visible"}`, async () => {
     const root = await mkdtemp(join(tmpdir(), "parang-auto-self-identity-restart-"));
     const path = join(root, "parang.sqlite");
     let database = new ParangDatabase(path);
@@ -295,10 +298,22 @@ for (const [state, autoSelfReview] of [
       if (state !== "QUEUED" && !running?.claimToken) throw new Error("expected initial auto-self claim");
       if (state === "RETRY") expect(deferClaimedReview(repositories, running!)).toBeTrue();
       repositories.upsertRepository({ ...autoSelfRepository, autoSelfReview });
+      if (cleared) {
+        // Base discovery could persist this visibility-only clear while OFF,
+        // before upgrade startup reconciled the canonical review identity.
+        repositories.clearReviewRequest(repository.id, 7, "Review request is no longer active");
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+        expect(database.sqlite.query("SELECT cleared_at, cleared_reason FROM review_requests").get()).toEqual({
+          cleared_at: expect.any(String),
+          cleared_reason: "Review request is no longer active",
+        });
+      }
       const projection = database.sqlite.query("SELECT * FROM review_requests").all();
       database.close();
       database = new ParangDatabase(path);
       repositories = new Repositories(database);
+      expect(repositories.getRepository(repository.id)?.autoSelfReview).toBe(autoSelfReview);
+      expect(database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(projection);
       const nextConfigId = "f".repeat(64);
       const nextPolicyDigest = "1".repeat(64);
       expect(repositories.reconcileRepositoryPolicy(repository.id, nextConfigId, nextPolicyDigest)).toBeTrue();
@@ -363,7 +378,36 @@ for (const [state, autoSelfReview] of [
       });
       expect(returned!.evidenceEpoch).toEqual(expect.any(String));
       expect(repositories.claimNextReviewJob()).toMatchObject({ id: initial.id, requestAuthority: "auto_self" });
-      if (!autoSelfReview) {
+      expect(database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(projection);
+      if (cleared) {
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+        const fresh = autoSelfRequest("9".repeat(40), 8);
+        repositories.upsertReviewRequest(fresh);
+        repositories.clearReviewRequest(repository.id, 8, "Review request is no longer active");
+        repositories.recordCiSnapshot(repository.id, 8, fresh.headSha, "PASSED");
+        for (const scheduling of [false, true]) {
+          repositories.upsertRepository({ ...autoSelfRepository, autoSelfReview: scheduling });
+          expect(
+            repositories.enqueueReviewForPassedHead(
+              repository.id,
+              8,
+              fresh.headSha,
+              autoSelfIdentity(fresh.headSha, 8),
+              undefined,
+              true,
+              0,
+              "auto_self",
+            ),
+          ).toBeNull();
+        }
+        repositories.upsertRepository({ ...autoSelfRepository, autoSelfReview: false });
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+        expect(database.sqlite.query("SELECT * FROM review_requests WHERE pull_request_number = 7").all()).toEqual(
+          projection,
+        );
+        expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 2 });
+      }
+      if (!autoSelfReview && !cleared) {
         // A successor head is new work, not a continuation of this admitted epoch.
         const next = autoSelfRequest("9".repeat(40));
         repositories.upsertReviewRequest(next);
@@ -534,13 +578,28 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "AB
       const repositories = new Repositories(database);
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
+      const description = createDescriptionObservationV1({ title: "Native self review", body: "Retained description" });
+      const admittedIdentity = {
+        ...autoSelfIdentity(),
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      };
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: request.headSha,
+        baseSha: admittedIdentity.baseSha,
+        observedDescriptionDigest: admittedIdentity.observedDescriptionDigest,
+        projectionDigest: admittedIdentity.projectionDigest,
+        projection: description.projection,
+      });
       repositories.upsertReviewRequest(request);
       repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
         request.headSha,
-        autoSelfIdentity(),
+        admittedIdentity,
         undefined,
         false,
         17,
@@ -549,7 +608,7 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "AB
       const running = repositories.claimNextReviewJob();
       if (!initial || !running?.claimToken || !running.evidenceEpoch) throw new Error("expected publication owner");
       const identity: PublicationIntentV2Identity = {
-        ...autoSelfIdentity(),
+        ...admittedIdentity,
         channel: "review",
         repositoryId: repository.id,
         pullRequestNumber: 7,
@@ -562,7 +621,7 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "AB
           repositoryId: repository.id,
           pullRequestNumber: 7,
           headSha: request.headSha,
-          ...reviewIdentity,
+          ...admittedIdentity,
         }),
       };
       const body = `historical auto-self proof\n${publicationMarkerV2(identity)}`;
@@ -730,8 +789,18 @@ for (const running of [false, true]) {
   });
 }
 
-for (const mismatch of ["authority", "principal", "cleared", "host", "coverage"] as const) {
-  test(`auto-self policy replacement with scheduling OFF rejects durable ${mismatch} mismatch instead of inventing evidence`, () => {
+for (const mismatch of [
+  "authority",
+  "principal",
+  "epoch",
+  "head",
+  "source",
+  "host",
+  "enabled",
+  "listed",
+  "coverage",
+] as const) {
+  test(`auto-self policy replacement with scheduling OFF and cleared projection rejects durable ${mismatch} mismatch instead of inventing evidence`, () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
@@ -765,8 +834,14 @@ for (const mismatch of ["authority", "principal", "cleared", "host", "coverage"]
           githubHost: autoSelfPrincipal.host,
           submittedAt: "2026-11-01T00:00:00.000Z",
         });
-      } else if (mismatch === "cleared") {
-        repositories.clearReviewRequest(repository.id, 7, "projection_hidden", request.headSha, "auto_self");
+      } else if (mismatch === "epoch") {
+        database.sqlite.query("UPDATE review_requests SET request_epoch = ?").run("2026-11-01T00:00:00.000Z");
+      } else if (mismatch === "head") {
+        database.sqlite.query("UPDATE review_requests SET head_sha = ?").run("9".repeat(40));
+      } else if (mismatch === "source") {
+        database.sqlite.query("UPDATE review_jobs SET evidence_epoch = NULL WHERE id = ?").run(initial.id);
+      } else if (mismatch === "enabled" || mismatch === "listed") {
+        database.sqlite.exec(`UPDATE repositories SET ${mismatch} = 0`);
       } else if (mismatch === "authority") {
         repositories.upsertReviewRequest({
           ...request,
@@ -786,6 +861,7 @@ for (const mismatch of ["authority", "principal", "cleared", "host", "coverage"]
           }),
         });
       }
+      repositories.clearReviewRequest(repository.id, 7, "Review request is no longer active");
       expect(repositories.reconcileRepositoryPolicy(repository.id, "2".repeat(64), "3".repeat(64))).toBeTrue();
       expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
       expect(
@@ -794,6 +870,112 @@ for (const mismatch of ["authority", "principal", "cleared", "host", "coverage"]
       expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
     } finally {
       database.close();
+    }
+  });
+}
+
+test("cleared assignment identity recovery cannot use the private auto-self continuation exception", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(autoSelfRepository);
+    const request = {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: "a".repeat(40),
+      source: "poll" as const,
+      requestAuthority: "assignment" as const,
+      requestEpoch: "2026-11-01T00:00:00.000Z",
+    };
+    repositories.upsertReviewRequest(request);
+    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    const initial = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      request.headSha,
+      { ...reviewIdentity, requestEpoch: request.requestEpoch },
+      undefined,
+      false,
+      17,
+      "assignment",
+    );
+    if (!initial) throw new Error("expected assignment admission");
+    repositories.clearReviewRequest(repository.id, 7, "Review request is no longer active");
+    const projection = database.sqlite.query("SELECT * FROM review_requests").all();
+    expect(repositories.reconcileRepositoryPolicy(repository.id, "f".repeat(64), "1".repeat(64))).toBeTrue();
+    expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
+    expect(
+      database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(initial.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "review_config_changed" });
+    expect(database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(projection);
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+  } finally {
+    database.close();
+  }
+});
+
+for (const reason of ["pull_request_closed", "pull_request_draft", "cancelled_by_dashboard"] as const) {
+  test(`auto-self cleared projection and scheduling OFF never revive ${reason} after restart and identity reconciliation`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-auto-self-cancelled-restart-"));
+    const path = join(root, "parang.sqlite");
+    let database = new ParangDatabase(path);
+    try {
+      let repositories = new Repositories(database);
+      repositories.upsertRepository(autoSelfRepository);
+      const request = autoSelfRequest();
+      repositories.upsertReviewRequest(request);
+      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      const initial = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        request.headSha,
+        autoSelfIdentity(),
+        undefined,
+        false,
+        17,
+        "auto_self",
+      );
+      const running = repositories.claimNextReviewJob();
+      if (!initial || !running?.claimToken) throw new Error("expected admitted auto-self claim");
+      if (reason === "cancelled_by_dashboard")
+        expect(repositories.cancelReviewJobById(running.id, reason)).toBe("cancelled");
+      else repositories.cancelReviewJob(running.id, running.claimToken, reason);
+      repositories.upsertRepository({ ...autoSelfRepository, autoSelfReview: false });
+      repositories.clearReviewRequest(repository.id, 7, "Review request is no longer active");
+      const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+      const runs = database.sqlite.query("SELECT * FROM review_runs").all();
+      const projection = database.sqlite.query("SELECT * FROM review_requests").all();
+      const stops = database.sqlite.query("SELECT * FROM audit_log").all();
+      expect(jobs).toMatchObject([{ id: initial.id, state: "CANCELLED" }]);
+      database.close();
+      database = new ParangDatabase(path);
+      repositories = new Repositories(database);
+      expect(repositories.getRepository(repository.id)?.autoSelfReview).toBeFalse();
+      const nextConfigId = "f".repeat(64);
+      const nextPolicyDigest = "1".repeat(64);
+      expect(repositories.reconcileRepositoryPolicy(repository.id, nextConfigId, nextPolicyDigest)).toBeTrue();
+      expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
+      expect(
+        repositories.enqueueReviewForPassedHead(
+          repository.id,
+          7,
+          request.headSha,
+          { ...autoSelfIdentity(), reviewConfigId: nextConfigId, policyDigest: nextPolicyDigest },
+          undefined,
+          true,
+          17,
+          "auto_self",
+        ),
+      ).toBeNull();
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+      expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
+      expect(database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(projection);
+      expect(database.sqlite.query("SELECT * FROM audit_log").all()).toEqual(stops);
+    } finally {
+      database.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 }

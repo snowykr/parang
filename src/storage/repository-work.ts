@@ -943,16 +943,18 @@ export class RepositoryWork extends RepositoryLifecycle {
           request_epoch: string | null;
           auto_self_review_user_id: string | null;
           auto_self_review_host: string | null;
+          cleared_at: string | null;
         },
         [string, number, string]
-      >(`SELECT request_epoch, auto_self_review_user_id, auto_self_review_host FROM review_requests
+      >(`SELECT request_epoch, auto_self_review_user_id, auto_self_review_host, cleared_at FROM review_requests
       WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
-        AND request_authority = 'auto_self' AND cleared_at IS NULL`)
+        AND request_authority = 'auto_self'`)
       .get(repositoryId, pullRequestNumber, headSha);
     return (
       projection?.request_epoch === identity.requestEpoch &&
       projection.auto_self_review_user_id === userId &&
       projection.auto_self_review_host === host &&
+      (projection.cleared_at === null || continuesAdmission) &&
       !this.hasAutoSelfReviewCoverage(repositoryId, pullRequestNumber, headSha, { host, userId })
     );
   }
@@ -1667,7 +1669,7 @@ export class RepositoryWork extends RepositoryLifecycle {
               [string, number, string, string | null]
             >(`SELECT auto_self_review_user_id, auto_self_review_host FROM review_requests
               WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
-                AND request_epoch = ? AND request_authority = 'auto_self' AND cleared_at IS NULL`)
+                AND request_epoch = ? AND request_authority = 'auto_self'`)
             .get(job.repository_id, job.pull_request_number, job.head_sha, job.request_epoch ?? null);
           if (principal?.auto_self_review_user_id == null || principal.auto_self_review_host == null) throw rollback;
           identity = {
@@ -1676,7 +1678,8 @@ export class RepositoryWork extends RepositoryLifecycle {
             autoSelfReviewHost: principal.auto_self_review_host,
           };
           // Only this exact admitted request continues through identity rotation.
-          // Scheduling OFF cannot revoke it; every other admission fence still applies.
+          // Scheduling OFF and projection-only visibility clears cannot revoke
+          // it; every other admission fence still applies.
           if (
             !this.autoSelfReviewAdmissionAllowed(
               job.repository_id,
@@ -5338,6 +5341,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         !this.autoSelfReviewAdmissionAllowed(repositoryId, pullRequestNumber, headSha, identity, continuingJob)
       )
         return null;
+      const continuesAutoIdentity = effectiveAuthority === "auto_self" && continuingJob !== undefined;
       const removedRequest = this.database.sqlite
         .query<{ cleared_at: string | null }, [string, number, string]>(
           "SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
@@ -5346,7 +5350,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       // Projection-only clear evidence blocks a fresh automatic admission but
       // never revokes exact-head analysis that was already admitted. Lifecycle
       // closure/draft handling owns cancellation of live work.
-      if (effectiveAuthority !== "manual" && removedRequest && removedRequest.cleared_at !== null && !admittedLive)
+      // A private auto-self identity continuation has already validated its
+      // live source and durable exact-head projection above; a destination
+      // placeholder alone never grants this exception.
+      if (
+        effectiveAuthority !== "manual" &&
+        removedRequest &&
+        removedRequest.cleared_at !== null &&
+        !admittedLive &&
+        !continuesAutoIdentity
+      )
         return null;
       const activeRequest = this.database.sqlite
         .query<{ head_sha: string }, [string, number]>(
@@ -5430,14 +5443,17 @@ export class RepositoryWork extends RepositoryLifecycle {
             (existing.projection_digest?.toLowerCase() ?? undefined) ===
               (descriptionIdentity.projectionDigest ?? undefined);
       const policyDigest = identity.policyDigest ?? identity.reviewConfigId;
+      // The validated private identity continuation uses the same durable
+      // request proof even when visibility was cleared before startup. Fresh
+      // admission must still obtain its epoch from an uncleared projection.
       const request = this.database.sqlite
         .query<
           { request_epoch: string | null; requested_at: string | null; observed_at: string },
-          [string, number, string]
+          [string, number, string, number]
         >(
-          "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
+          "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND (cleared_at IS NULL OR ? = 1)",
         )
-        .get(repositoryId, pullRequestNumber, headSha);
+        .get(repositoryId, pullRequestNumber, headSha, continuesAutoIdentity ? 1 : 0);
       const durableRequestEpoch = request?.request_epoch ?? request?.requested_at ?? request?.observed_at;
       // An admitted automatic attempt keeps its original request epoch. A
       // same-head projection update (or projection-only clear) cannot reset

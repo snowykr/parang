@@ -467,13 +467,31 @@ async function createProductionRoleRuntime(
     const login = viewer.login.toLowerCase();
     if (pr.requestedReviewers?.some((reviewer) => reviewer.toLowerCase() === login)) return true;
     const durable = options.repositories.getRepository(repository.id);
+    if (
+      durable?.listed !== true ||
+      durable.enabled !== true ||
+      durable.githubHost !== identityHost ||
+      pr.draft === true ||
+      pr.authorLogin?.toLowerCase() !== login
+    )
+      return false;
+    if (durable.autoSelfReview === true) return true;
+    // OFF prevents admission, not discovery of already admitted exact-head work.
+    // Request visibility is not its authority; retain the authenticated principal/epoch.
+    const admitted = options.repositories.getActiveReviewJobForHead(repository.id, pr.number, pr.headSha);
+    const userId = viewer.id;
     return (
-      durable?.listed === true &&
-      durable.enabled === true &&
-      durable.autoSelfReview === true &&
-      durable.githubHost === identityHost &&
-      pr.draft !== true &&
-      pr.authorLogin?.toLowerCase() === login
+      admitted?.requestAuthority === "auto_self" &&
+      userId !== undefined &&
+      /^[1-9][0-9]*$/.test(userId) &&
+      admitted.requestEpoch ===
+        makeAutoSelfReviewEpoch({
+          host: identityHost,
+          userId,
+          repositoryId: repository.id,
+          pullRequestNumber: pr.number,
+          headSha: pr.headSha,
+        })
     );
   };
   // Retain exact-head positive history independently of the newest review or
