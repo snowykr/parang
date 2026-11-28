@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { inspect } from "node:util";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
+import { finalizeSubprocessOutput, SUBAGENT_WARNING_PLACEHOLDER_YIELD } from "@gajae-code/coding-agent/task/executor";
 import {
+  placeholderYield,
   REVIEW_CRITIC_EVIDENCE_ERROR,
   REVIEW_CRITIC_FAILURE_CAUSES,
   REVIEW_PROVIDER_FAILURE_CLASSES,
@@ -442,7 +444,16 @@ test.each([
   ["aborted", { extractedToolData: { yield: [{ status: "aborted", error: secret }] } }, "yield_aborted"],
   ["failed", { retryFailure: { attempt: 0, errorMessage: secret } }, "output_publication"],
   ["failed", { extractedToolData: { yield: [{ status: "success", data: null }] } }, "null_yield"],
-  ["failed", { extractedToolData: { yield: [{ status: "success", data: { markdown: secret } }] } }, "yield_rejected"],
+  [
+    "failed",
+    { extractedToolData: { yield: [{ status: "success", data: { markdown: `See message body. ${secret}` } }] } },
+    "yield_rejected",
+  ],
+  [
+    "failed",
+    { extractedToolData: { yield: [{ status: "success", data: { markdown: secret } }] } },
+    "submitted_then_failed",
+  ],
   ["failed", {}, "no_yield"],
   ["aborted", {}, "interrupted"],
   ["aborted", { extractedToolData: { yield: [{ status: "success", data: { evidence: secret } }] } }, "interrupted"],
@@ -652,4 +663,246 @@ test("an axis the SDK could not start in a scheduled batch is left for a relaunc
   expect(f.gate.state()).toEqual({ kind: "accepted" });
   expect(() => f.gate.assertAccepted()).not.toThrow();
   expect(f.gate.summary().criticFailures).toEqual(failures({ not_scheduled: 1 }, 1));
+});
+
+test.each([
+  ["full", { inheritContext: "full" }],
+  ["omitted", {}],
+  ["unknown", { inheritContext: "inherit" }],
+] as const)("a task call after every axis completed may carry %s context and is not axis evidence", (_mode, context) => {
+  const f = fixture();
+  f.complete();
+  taskEnd(f, scheduledResult);
+  f.event({
+    type: "tool_execution_start",
+    toolName: "task",
+    toolCallId: "followup",
+    args: { agent: "critic", tasks: [{ id: "F1", assignment: secret, ...context }] },
+  });
+  f.event({ type: "tool_execution_end", toolName: "task", toolCallId: "followup", result: scheduledResult });
+  // Its critic is not bound to an axis, whatever it reports.
+  f.lifecycle("A1", "started", "0-Session123.30-F1");
+  f.lifecycle("A1", "failed", "0-Session123.30-F1");
+  f.statuses(["completed", "failed"]);
+  f.candidate();
+  expect(f.gate.state()).toEqual({ kind: "accepted" });
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+  expect(f.gate.summary()).toEqual({
+    rejection: null,
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures: failures(),
+  });
+});
+
+test("a task call after every axis completed is left to the SDK whatever its agent or shape", () => {
+  for (const args of [{ agent: "executor", tasks: [{ id: "F1", inheritContext: "none" }] }, { agent: "critic" }, {}]) {
+    const f = fixture();
+    f.complete();
+    expect(() =>
+      f.event({ type: "tool_execution_start", toolName: "task", toolCallId: "followup", args }),
+    ).not.toThrow();
+    // A child that is not a critic is still rejected.
+    expect(() => f.lifecycle("A1", "started", "0-Session123.30-F1", "executor")).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+    expect(f.gate.summary().rejection).toBe("child_agent");
+  }
+});
+
+test.each([
+  "full",
+  "receipt",
+  undefined,
+])("an initial or replacement task with inheritContext %s is still rejected", (inheritContext) => {
+  const initial = fixture();
+  expect(() => initial.dispatch(axes.map((axis) => ({ id: axis, ...(inheritContext && { inheritContext }) })))).toThrow(
+    REVIEW_CRITIC_EVIDENCE_ERROR,
+  );
+  expect(initial.gate.summary().rejection).toBe("task_context");
+  const replacement = fixture();
+  cohort(replacement, ["A2"]);
+  expect(() =>
+    replacement.event({
+      type: "tool_execution_start",
+      toolName: "task",
+      toolCallId: "relaunch",
+      args: { agent: "critic", tasks: [{ id: "A2", ...(inheritContext && { inheritContext }) }] },
+    }),
+  ).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(replacement.gate.summary().rejection).toBe("task_context");
+});
+
+const submittedYield = [{ status: "success", data: { findings: [], coverage: secret } }];
+
+test("a critic that fails after a submission that stands completes its axis without a replacement", () => {
+  const f = fixture();
+  f.dispatch();
+  taskEnd(f, scheduledResult);
+  for (const axis of axes) f.lifecycle(axis, "started");
+  f.progress("A1", "failed", submittedYield);
+  // A repeated final progress is counted once.
+  f.progress("A1", "failed", submittedYield);
+  f.lifecycle("A1", "failed");
+  for (const axis of axes.slice(1)) {
+    f.progress(axis);
+    f.lifecycle(axis, "completed");
+  }
+  f.statuses(["completed", "failed"]);
+  f.candidate();
+  expect(f.gate.pendingAxes()).toEqual([]);
+  expect(f.gate.state()).toEqual({ kind: "accepted" });
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+  expect(f.gate.summary().criticFailures).toEqual(failures({ submitted_then_failed: 1 }));
+  expect(JSON.stringify(f.gate.summary())).not.toContain(secret);
+  expect(inspect(f.gate, { depth: null })).not.toContain(secret);
+});
+
+test.each([
+  ["a placeholder", [{ status: "success", data: { markdown: "See message body." } }], "yield_rejected"],
+  [
+    "a JSON-string placeholder",
+    [{ status: "success", data: '{"finalMarkdown":"Returned inline."}' }],
+    "yield_rejected",
+  ],
+  ["a yielded abort", [{ status: "aborted", error: secret }], "yield_aborted"],
+  ["a null", [{ status: "success", data: null }], "null_yield"],
+  ["no", [], "no_yield"],
+] as const)("a critic that fails after %s yield still needs a replacement", (_kind, yielded, cause) => {
+  const g = fixture();
+  g.dispatch();
+  taskEnd(g, scheduledResult);
+  for (const axis of axes) g.lifecycle(axis, "started");
+  g.progress("A1", "failed", yielded);
+  g.lifecycle("A1", "failed");
+  for (const axis of axes.slice(1)) {
+    g.progress(axis);
+    g.lifecycle(axis, "completed");
+  }
+  g.statuses(["completed", "failed"]);
+  g.candidate();
+  expect(g.gate.state()).toEqual({ kind: "relaunch", axes: ["A1"] });
+  expect(() => g.gate.assertAccepted()).toThrow(REVIEW_CRITIC_EVIDENCE_ERROR);
+  expect(g.gate.summary().criticFailures).toEqual(failures({ [cause]: 1 }));
+});
+
+test("a failed critic with a submission but a setup or retry failure still needs a replacement", () => {
+  for (const [fields, cause] of [
+    [{ retryFailure: { attempt: 0, errorMessage: secret } }, "output_publication"],
+    [{ retryFailure: { attempt: 2, errorMessage: secret } }, "retry_exhausted"],
+  ] as const) {
+    const f = fixture();
+    f.dispatch();
+    f.lifecycle("A1", "started");
+    f.gate.observeProgress({
+      agent: "critic",
+      progress: {
+        id: f.id("A1"),
+        agent: "critic",
+        status: "failed",
+        extractedToolData: { yield: submittedYield },
+        ...fields,
+      },
+    });
+    f.lifecycle("A1", "failed");
+    expect(f.gate.pendingAxes()).toEqual(["A1"]);
+    expect(f.gate.summary().criticFailures).toEqual(failures({ [cause]: 1 }));
+  }
+});
+
+test("a lifecycle failure seen before the critic's final progress leaves its axis for a relaunch", () => {
+  const f = fixture();
+  f.dispatch();
+  f.lifecycle("A1", "started");
+  f.lifecycle("A1", "failed");
+  f.progress("A1", "failed", submittedYield);
+  expect(f.gate.pendingAxes()).toEqual(["A1"]);
+  expect(f.gate.summary().criticFailures).toEqual(failures({ unknown: 1 }));
+});
+
+test("an axis whose failed critic's submission stands may still be relaunched, and the new critic then counts", () => {
+  const f = fixture();
+  f.dispatch();
+  taskEnd(f, scheduledResult);
+  for (const axis of axes) f.lifecycle(axis, "started");
+  f.progress("A1", "failed", submittedYield);
+  f.lifecycle("A1", "failed");
+  f.progress("A2", "failed", []);
+  f.lifecycle("A2", "failed");
+  // The coordinator relaunches both while A3-A5 still run.
+  replace(f, ["A1", "A2"]);
+  replaceEnd(f, ["A1", "A2"]);
+  for (const axis of ["A1", "A2"]) {
+    const id = `0-Session123.${20 + axes.indexOf(axis)}-${axis}`;
+    f.lifecycle(axis, "started", id);
+    f.progress(axis, "completed", undefined, id);
+    f.lifecycle(axis, "completed", id);
+  }
+  for (const axis of axes.slice(2)) {
+    f.progress(axis);
+    f.lifecycle(axis, "completed");
+  }
+  f.statuses(["completed", "failed"]);
+  f.candidate();
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+  expect(f.gate.summary().criticFailures).toEqual(failures({ submitted_then_failed: 1, no_yield: 1 }, 2));
+});
+
+test("a refused relaunch of an axis whose submission stands restores it as completed", () => {
+  const f = fixture();
+  f.dispatch();
+  taskEnd(f, scheduledResult);
+  for (const axis of axes) f.lifecycle(axis, "started");
+  f.progress("A1", "failed", submittedYield);
+  f.lifecycle("A1", "failed");
+  replace(f, ["A1"]);
+  replaceEnd(f, ["A1"], refusedResult);
+  expect(f.gate.replacementsLeft("A1")).toBe(2);
+  for (const axis of axes.slice(1)) {
+    f.progress(axis);
+    f.lifecycle(axis, "completed");
+  }
+  f.statuses(["completed", "failed"]);
+  f.candidate();
+  expect(() => f.gate.assertAccepted()).not.toThrow();
+});
+
+test("the placeholder check matches the SDK's own", () => {
+  const samples: unknown[] = [
+    "See message body.",
+    "  see the message body: below",
+    "Returned inline",
+    "complete review returned inline.",
+    "Leader persists the plan",
+    "caller persists",
+    "See message bodywork",
+    "x".repeat(501),
+    "",
+    { markdown: "See message body." },
+    { final_markdown: "Returned inline." },
+    { "Plan-Markdown": "caller persists" },
+    { findings: "See message body." },
+    { nested: { markdown: "See message body." } },
+    { a: { b: { c: { d: { markdown: "See message body." } } } } },
+    { a: { b: { c: { d: { e: { markdown: "See message body." } } } } } },
+    ["See message body."],
+    [{ markdown: "See message body." }],
+    { markdown: ["See message body."] },
+    '{"markdown":"See message body."}',
+    '["See message body."]',
+    "{not json",
+    { findings: [], coverage: "See message body." },
+    42,
+    true,
+  ];
+  for (const data of samples) {
+    const sdk = finalizeSubprocessOutput({
+      rawOutput: "",
+      exitCode: 1,
+      stderr: "",
+      yieldItems: [{ status: "success", data }],
+      doneAborted: false,
+      signalAborted: false,
+      outputSchema: undefined,
+    });
+    expect([data, placeholderYield(data)]).toEqual([data, sdk.stderr.includes(SUBAGENT_WARNING_PLACEHOLDER_YIELD)]);
+  }
 });

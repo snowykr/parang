@@ -9,6 +9,11 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- A review no longer fails when the coordinator starts a followup or countercheck task after every axis has a completed critic and that task does not set `inheritContext: none`. The critic gate checked every task call for independent context, so such a call rejected the run (`task_context`); in production PR #7321 failed this way twice, 15 and 26 minutes in. Only the initial five-critic call and axis relaunches are axis evidence, so only they still need agent `critic` and `inheritContext: none` (`task_request`, `task_context`). A later task call is left to the SDK: its spawn allowlist admits only critics, the review session refuses forked context itself, and no later critic counts toward an axis.
+- A critic that ends failed although its last yield is a successful submission with data now completes its axis instead of needing a relaunch. The SDK keeps that data as the critic's output and reports the task failed, for example when the critic misses an output schema the coordinator set (the yield tool accepts the data on its second attempt) or when a parent abort lands after the yield. The gate counted every such critic as `yield_rejected` and asked for a relaunch; in production PR #7048 failed after 15 of them and 10 relaunches. Such a critic is now counted as `submitted_then_failed` in `criticEvidence.criticFailures`, and diagnostics files written before the count existed still parse. A yield the SDK's placeholder check flags, a yielded abort, a null yield, and a setup, retry or output-publication failure still need a relaunch. The coordinator may still relaunch such an axis, and the new critic then counts. The coordinator prompt now says that such a task counts for its axis.
+
 ## [0.2.4] - 2026-11-28
 
 A queued manual review now runs after a deploy that changes the review policy, even

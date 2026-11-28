@@ -587,8 +587,10 @@ function expectAdmitted(
   expect(result.stdout).toBe(result.resolve(admitted));
   expect(result.terminalResults).toEqual([result.resolve(admitted)]);
   expect(result.snapshot.outcome).toBe("completed");
-  // A critic that completed without a submission still completed.
-  expect(result.snapshot.aggregates[1]?.lifecycle.completed).toBe(5 + criticFailures.byCause.no_submission);
+  // A critic that completed without a submission still completed; one whose submission stood after it failed did not.
+  expect(result.snapshot.aggregates[1]?.lifecycle.completed).toBe(
+    5 + criticFailures.byCause.no_submission - criticFailures.byCause.submitted_then_failed,
+  );
   expect(result.snapshot.criticEvidence).toEqual({
     rejection: null,
     unscheduledInitialCalls,
@@ -1342,6 +1344,174 @@ test.concurrent(
     expect(result.requests).toHaveLength(0);
     expect(result.terminalResults).toEqual([]);
     expect(result.snapshot.outcome).toBe("error");
+  },
+  RUN_TIMEOUT,
+);
+
+// Rules the gate relaxed: work after every axis completed, and a submission
+// that stands although its critic ended failed.
+const followup = (inheritContext?: string): Turn => ({
+  tools: [
+    {
+      name: "task",
+      arguments: {
+        agent: "critic",
+        tasks: [
+          {
+            id: "F1",
+            description: "F1",
+            assignment: "Review axis A2. Followup.",
+            ...(inheritContext && { inheritContext }),
+          },
+        ],
+      },
+    },
+  ],
+});
+/** The run is admitted with clean gate evidence; `critics` is the lifecycle count of started and completed critics. */
+function expectFollowupAdmitted(result: RealReview, critics: number): void {
+  expect(result.stderr).toBe("");
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toBe(result.resolve(FINAL));
+  expect(result.terminalResults).toEqual([result.resolve(FINAL)]);
+  expect(result.snapshot.criticEvidence).toEqual({
+    rejection: null,
+    unscheduledInitialCalls: 0,
+    lastRefusal: null,
+    criticFailures: failures(),
+  });
+  expect(result.snapshot.steering).toEqual(steered());
+  expect(criticStats(result).lifecycle).toMatchObject({ started: critics, completed: critics, failed: 0 });
+}
+
+test.concurrent(
+  "a followup task after every axis completed that omits inheritContext runs and the review is admitted",
+  async () => {
+    const result = await runRealReview([initialTask, awaitCritics, followup(), awaitCritics, final]);
+    expectFollowupAdmitted(result, 6);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a followup task after every axis completed that asks to inherit context is left to the SDK and the review is admitted",
+  async () => {
+    const result = await runRealReview([initialTask, awaitCritics, followup("bounded"), awaitCritics, final]);
+    // The review session's SDK refuses forked context itself; the coordinator just carries on.
+    const coordinator = result.requests.filter((request) => !request.critic);
+    expect(coordinator.at(-1)?.toolResults[3]).toContain("Cannot inherit parent context for task(s) F1");
+    expectFollowupAdmitted(result, 5);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "an initial task call that asks to inherit context is still rejected",
+  async () => {
+    const inherited = AXES.map((id) => ({
+      id,
+      description: id,
+      assignment: `Review axis ${id}.`,
+      inheritContext: "bounded",
+    }));
+    const result = await runRealReview([
+      { tools: [{ name: "task", arguments: { agent: "critic", tasks: inherited, spawnPlan: SPAWN_PLAN } }] },
+      awaitCritics,
+      final,
+    ]);
+    expectRejected(result, "task_context", 0);
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(0);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a relaunch that omits inheritContext is still rejected",
+  async () => {
+    const implicit: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: {
+            agent: "critic",
+            tasks: [{ id: "A1", description: "A1", assignment: "Review axis A1. Relaunched." }],
+          },
+        },
+      ],
+    };
+    const result = await runRealReview([initialTask, awaitCritics, implicit, awaitCritics, final], a1FailsOnce);
+    expectRejected(result, "task_context", 0, null, failures({ yield_aborted: 1 }));
+  },
+  RUN_TIMEOUT,
+);
+
+const SUBMISSION_SENTINEL = "Scripted submission that stands.";
+
+test.concurrent(
+  "a scripted provider failure after a critic's yield is never requested: the yield ends the critic",
+  async () => {
+    // In SDK 0.22.2 a successful yield terminates the critic, so the 500 scripted
+    // for its next request is never served and the critic completes.
+    const result = await runRealReview(
+      cohort,
+      a1Critic((_toolResults, call) =>
+        call === 0
+          ? submit({ findings: [], coverage: SUBMISSION_SENTINEL })
+          : new Response(JSON.stringify({ error: { message: "scripted provider failure", type: "server_error" } }), {
+              status: 500,
+              headers: { "content-type": "application/json", "retry-after-ms": "0" },
+            }),
+      ),
+    );
+    expectAdmitted(result, 0);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a critic that ends failed after a successful submission completes its axis without a replacement",
+  async () => {
+    // The coordinator sets a task output schema that A1's data misses. The yield
+    // tool refuses the first attempt and accepts the second, overriding the schema;
+    // the SDK then ends A1 failed with that successful yield still recorded, the
+    // same final state as a terminal failure after the yield. A1's output keeps the
+    // submission, and the coordinator reads it.
+    const schema = JSON.stringify({ properties: { verdict: { type: "string" } } });
+    const result = await runRealReview(
+      [
+        { tools: [{ name: "task", arguments: { agent: "critic", tasks, spawnPlan: SPAWN_PLAN, schema } }] },
+        awaitCritics,
+        { tools: [{ name: "read", arguments: { path: "agent://0-A1" } }] },
+        final,
+      ],
+      (axis, toolResults, call) =>
+        axis === "A1"
+          ? call < 2
+            ? submit({ findings: [], coverage: SUBMISSION_SENTINEL })
+            : submitted
+          : toolResults.length === 0
+            ? submit({ verdict: "APPROVED" })
+            : submitted,
+    );
+    expectAdmitted(result, 0, null, failures({ submitted_then_failed: 1 }), steered(), FINAL, false);
+    expect(criticStats(result).lifecycle).toMatchObject({ started: 5, completed: 4, failed: 1 });
+    // A1 tried to yield twice; no replacement was asked for or launched.
+    expect(result.requests.filter((request) => request.axis === "A1")).toHaveLength(2);
+    const coordinator = result.requests.filter((request) => !request.critic);
+    expect(coordinator.at(-1)?.toolResults[2]).toContain(SUBMISSION_SENTINEL);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a placeholder yield still needs a replacement, and the relaunched critic completes the review",
+  async () => {
+    const result = await runRealReview(
+      [initialTask, awaitCritics, relaunch("A1"), awaitCritics, final],
+      a1Once(() => submit({ markdown: "See message body." })),
+    );
+    expectAdmitted(result, 0, null, failures({ yield_rejected: 1 }, 1));
+    expect(criticStats(result).lifecycle).toMatchObject({ started: 6, completed: 5, failed: 1 });
   },
   RUN_TIMEOUT,
 );

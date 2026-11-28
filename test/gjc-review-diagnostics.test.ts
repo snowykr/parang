@@ -668,7 +668,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
           const id = "0-Session123." + index + "-" + axis;
           const failed = ${JSON.stringify(critics)} === "failed" && index === 4;
           handlers.get("task:subagent:lifecycle")?.({ agent: "critic", status: "started", id, index: 0, description: ${JSON.stringify(secret)} });
-          handlers.get("task:subagent:progress")?.({ agent: "critic", progress: { id, agent: "critic", status: failed ? "failed" : "completed", extractedToolData: { yield: ${JSON.stringify(critics)} === "no_yield" ? [] : [{ status: "success", data: { evidence: ${JSON.stringify(secret)} } }] } } });
+          handlers.get("task:subagent:progress")?.({ agent: "critic", progress: { id, agent: "critic", status: failed ? "failed" : "completed", extractedToolData: { yield: ${JSON.stringify(critics)} === "no_yield" ? [] : [{ status: "success", data: failed ? { markdown: "See message body." } : { evidence: ${JSON.stringify(secret)} } }] } } });
           handlers.get("task:subagent:lifecycle")?.({ agent: "critic", status: failed ? "failed" : "completed", id, index: 0 });
         }
         statuses = [${JSON.stringify(critics)} === "missing" ? "queued" : "completed"];
@@ -760,7 +760,7 @@ test.each([
 test.each([
   ["none", {}, "critic_launch"],
   ["missing", {}, "critic_await"],
-  // A failed critic leaves its axis pending; the fixture's carries a successful yield.
+  // A failed critic leaves its axis pending; the fixture's yields a placeholder the SDK rejects.
   ["failed", { yield_rejected: 1 }, "critic_replacement"],
   // Every critic of that fixture completes without a submission.
   ["no_yield", { no_submission: 5 }, "critic_replacement"],
@@ -848,6 +848,14 @@ test("records the critic evidence rule and failure counts and still parses earli
   expect(parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence: older }).criticEvidence as unknown).toEqual(
     older,
   );
+  // A file written before `submitted_then_failed` existed stays readable, and the new count is parsed.
+  const recovered = { ...counted, criticFailures: failures({ submitted_then_failed: 2, no_yield: 1 }, 1) };
+  expect(parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence: recovered }).criticEvidence).toEqual(recovered);
+  const { submitted_then_failed: _, ...earlierCauses } = counted.criticFailures.byCause;
+  const earlier = { ...counted, criticFailures: { ...counted.criticFailures, byCause: earlierCauses } };
+  expect(parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence: earlier }).criticEvidence as unknown).toEqual(
+    earlier,
+  );
   const base = failures({ no_yield: 1 });
   const withFailures = (criticFailures: unknown) => ({
     rejection: null,
@@ -868,6 +876,9 @@ test("records the critic evidence rule and failure counts and still parses earli
     withFailures({ ...base, extra: 1 }),
     withFailures({ ...base, byCause: { ...base.byCause, "secret text": 0 } }),
     withFailures({ ...base, byCause: { ...base.byCause, no_yield: "1" } }),
+    withFailures({ ...base, byCause: { ...base.byCause, submitted_then_failed: 1 } }),
+    withFailures({ ...base, byCause: { ...base.byCause, submitted_then_failed: undefined } }),
+    withFailures({ ...base, byCause: { ...base.byCause, no_yield: undefined } }),
     withFailures({ ...base, byFailureClass: { ...base.byFailureClass, rate_limit: 1 } }),
   ])
     expect(() => parseReviewExecutionDiagnostics({ ...snapshot, criticEvidence })).toThrow(
