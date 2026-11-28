@@ -9,6 +9,15 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-11-28
+
+`parang` now works on the host without a token: control commands run against the
+deployment database, and `parang update` installs a `~/.local/bin/parang` launcher
+that always runs the deployed version. The critic gate no longer discards a run for
+a post-cohort follow-up task or for a critic whose submission stands. The review
+prompt changed, so queued reviews are queued again under the new policy on update.
+Update from 0.2.4 with `parang update`.
+
 ### Added
 
 - `parang update` and `parang update --rollback` now install `~/.local/bin/parang` (next to the stager; `PARANG_UPDATE_LAUNCHER` for another path), so the host has a `parang` command. It is a small POSIX `sh` launcher that reads `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the units' environment file (`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`) at every run and runs that tree's CLI, so it always runs the deployed version and follows each update and rollback without being rewritten. Every update and rollback rewrites it, whatever its outcome, and so does an `update` that finds nothing newer, so the first update installs it. A file at that path that is not the launcher (no `# parang-launcher-v1` line), or a link, is left alone and reported in the update's output and `--status`. Until now nothing installed a `parang` that matches `parang update`: the 0.1.0 installer never overwrites and copies one fixed version.
