@@ -25,6 +25,8 @@ export interface RepositoryConfig {
   readonly requirePassedCi?: boolean;
   /** Exact current check names which must each occur once and pass before review. */
   readonly requiredCiChecks?: readonly string[];
+  /** Admit new automatic reviews of authored PRs (default true); OFF drains admitted work. */
+  readonly autoSelfReview?: boolean;
   /** Allow GJC to publish a commit-bound COMMENT review on its own PR (default true). */
   readonly commentOnSelfReview?: boolean;
 

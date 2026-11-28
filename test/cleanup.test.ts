@@ -366,6 +366,7 @@ test("a superseded lifecycle claim defers and a later current closed observation
         if (!superseded) {
           const supersedingAt = new Date(Date.now() + 2_000).toISOString();
           fixture.repositories.upsertReviewRequest({
+            requestAuthority: "assignment",
             repositoryId: repository.id,
             pullRequestNumber: 31,
             headSha: "f".repeat(40),
@@ -472,6 +473,7 @@ test("publication action barriers defer lifecycle cleanup until released", async
     const requestEpoch = new Date(Date.now() - 1_000).toISOString();
     const ciFingerprint = sha256Hex(canonicalizeJson({ headSha, status: "PASSED", running: false }));
     fixture.repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 32,
       headSha,

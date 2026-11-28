@@ -233,7 +233,13 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING");
 
     expect(repositories.listPendingCiObservations()).toEqual([
-      { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
+      {
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: head,
+        requestAuthority: "assignment",
+        ciFingerprint: "759dd81fbdbae13834d82f5bb88e2b0af7daf2b577aab9839de0e37395be539d",
+      },
     ]);
 
     const first = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
@@ -242,7 +248,13 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
     if (!completed?.claimToken) throw new Error("review job was not claimed");
     repositories.completeReviewJob(completed.id, completed.claimToken, "APPROVED", {});
     expect(repositories.listPendingCiObservations()).toEqual([
-      { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
+      {
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: head,
+        requestAuthority: "assignment",
+        ciFingerprint: "ba66a2527866361b11e830a3b35e5f1cf8ec957a14fd8a52ccdc26309c63a17d",
+      },
     ]);
 
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING");
@@ -255,6 +267,7 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
     repositories.cancelReviewJob(pendingRerun.id, pendingRerun.claimToken, "request_not_active");
     expect(repositories.claimNextReviewJob()).toBeNull();
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: head,
@@ -278,6 +291,7 @@ test("CI polling prioritizes active review requests over orphaned historical hea
     repositories.upsertRepository(repository);
     repositories.recordCiSnapshot(repository.id, 1, "1".repeat(40), "PENDING");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 2,
       headSha: "2".repeat(40),
@@ -292,6 +306,9 @@ test("CI polling prioritizes active review requests over orphaned historical hea
         pullRequestNumber: 2,
         headSha: "2".repeat(40),
         reviewRequestAt: "2026-09-02T00:00:00.000Z",
+        requestEpoch: "2026-09-02T00:00:00.000Z",
+        requestAuthority: "assignment",
+        ciFingerprint: "f8d860bd32129d4d703254779f60eb922cf3dd533708b7d604ad79c9464fa00d",
       },
     ]);
   } finally {
@@ -306,16 +323,25 @@ test("CI polling does not starve an admitted withdrawn head behind orphaned snap
     repositories.upsertRepository(repository);
     for (const number of [1, 2, 3, 4]) repositories.recordCiSnapshot(repository.id, number, head, "PENDING");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: head,
       source: "poll",
+      requestedAt: at,
     });
     const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     repositories.clearReviewRequest(repository.id, 7, "withdrawn", head);
     expect(job?.state).toBe("QUEUED");
     expect(repositories.listPendingCiObservations(4, true)).toEqual([
-      { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
+      {
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: head,
+        requestEpoch: at,
+        requestAuthority: "assignment",
+        ciFingerprint: "ba66a2527866361b11e830a3b35e5f1cf8ec957a14fd8a52ccdc26309c63a17d",
+      },
     ]);
     expect(repositories.claimNextReviewJob()?.id).toBe(job?.id);
     // A later failure is recorded; the claimed review keeps running.

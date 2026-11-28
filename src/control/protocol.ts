@@ -89,6 +89,7 @@ export interface ControlReviewReader {
 }
 export type RepositoryPolicyPatch = {
   readonly enabled?: boolean;
+  readonly autoSelfReview?: boolean;
   readonly useWebhook?: boolean;
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];

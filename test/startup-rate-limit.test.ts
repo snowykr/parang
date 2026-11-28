@@ -68,6 +68,70 @@ test("rate-limited startup uses a durable GitHub identity cache and gates reconc
   }
 });
 
+test("cached startup identity re-verifies its stable user ID after the rate gate opens for auto-self", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    repositories.recordGitHubIdentity("github.com", "reviewer");
+    const gate = new RateLimitGate();
+    let blocked = true;
+    let verifications = 0;
+    let historyReads = 0;
+    const sha = "d".repeat(40);
+    const pr = {
+      number: 7,
+      authorLogin: "REVIEWER",
+      requestedReviewers: [],
+      headRefOid: sha,
+      baseRefOid: "b".repeat(40),
+      baseRefName: "main",
+      title: "Self",
+      body: "",
+      state: "OPEN",
+      isDraft: false,
+      mergeable: "MERGEABLE",
+    };
+    const gateway: GhGateway = {
+      rateLimitGate: gate,
+      verifyUser: async () => {
+        verifications += 1;
+        if (blocked) throw new GhRateLimitedError("rest_primary", Date.now() + 60_000);
+        return { id: "123", login: "reviewer" };
+      },
+      listOpenPullRequests: async () => [
+        { number: 7, headSha: sha, baseSha: pr.baseRefOid, authorLogin: pr.authorLogin, requestedReviewers: [] },
+      ],
+      getPullRequest: async () => pr,
+      getPullRequestChecks: async () => [],
+      getPullRequestReviews: async () => {
+        expect(blocked).toBeFalse();
+        expect(verifications).toBe(2);
+        historyReads += 1;
+        return [];
+      },
+      run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    };
+    const runtime = await createProductionControlRuntime(runtimeOptions(repositories, gateway));
+    expect(await runtime.discoverOpenPullRequests!(repository)).toEqual([]);
+    expect(historyReads).toBe(0);
+    expect(verifications).toBe(1);
+    blocked = false;
+    gate.recordSuccess(gate.generation());
+    expect(await runtime.discoverOpenPullRequests!(repository)).toMatchObject([
+      {
+        requestAuthority: "auto_self",
+        autoSelfReviewUserId: "123",
+        autoSelfReviewHost: "github.com",
+      },
+    ]);
+    expect(verifications).toBe(2);
+    expect(historyReads).toBe(1);
+  } finally {
+    database.close();
+  }
+});
+
 test("rate-limited startup fails closed when no durable GitHub identity exists", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -167,7 +231,7 @@ test("managed identity startup feeds exact assignment discovery and dashboard au
     );
     const gateway: GhGateway = {
       ...actualGateway,
-      listReviewRequestedPullRequests: async (ref) => {
+      listOpenPullRequests: async (ref) => {
         expect(ref).toEqual({ owner: "octo_admin", repo: "widget_core" });
         return [
           { number: 7, headSha: listedHead, baseSha: base, requestedReviewers: assigned ? ["MONA-CAT_OCTO"] : [] },
@@ -191,6 +255,7 @@ test("managed identity startup feeds exact assignment discovery and dashboard au
       reviewRequestAt: requestedAt,
     });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: managedRepository.id,
       pullRequestNumber: 7,
       headSha: sha,
@@ -211,7 +276,7 @@ test("managed identity startup feeds exact assignment discovery and dashboard au
     requestTime = requestedAt;
     listedHead = "c".repeat(40);
     expect(await runtime.discoverOpenPullRequests!(managedRepository)).toEqual([]);
-    expect(calls.filter((args) => args[0] === "pr")).toHaveLength(4);
+    expect(calls.filter((args) => args[0] === "pr")).toHaveLength(3);
     const restarted = await createProductionControlRuntime({
       ...runtimeOptions(repositories, gatewayThatRateLimits(new RateLimitGate())),
       config: { ...config },

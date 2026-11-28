@@ -219,6 +219,7 @@ test("stale CI policy observations remain evidence without mutating current-poli
     const policyB = { reviewConfigId: "b".repeat(64), policyDigest: "e".repeat(64) };
     repositories.upsertRepository({ ...repository, ...policyA, requirePassedCi: true });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -448,6 +449,7 @@ test("claim selection does not fall back past a compatible wrong-head or unknown
       repositories.upsertRepository({ ...repository, ...policy, requirePassedCi: true });
       const requestEpoch = "2026-09-02T00:00:00.000Z";
       repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
         repositoryId: repository.id,
         pullRequestNumber: 7,
         headSha,
@@ -515,6 +517,7 @@ test("compatible current-policy CI cannot authorize an older-digest queued job",
     repositories.upsertRepository({ ...repository, ...oldPolicy, requirePassedCi: true });
     const requestEpoch = "2026-09-03T00:00:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -574,6 +577,7 @@ test("foreign-policy revocations neither alter fresh-pass authority nor hide run
     const queuePassedJob = (pullRequestNumber: number, requestEpoch: string, seedRequest = true) => {
       if (seedRequest)
         repositories.upsertReviewRequest({
+          requestAuthority: "assignment",
           repositoryId: repository.id,
           pullRequestNumber,
           headSha,
@@ -611,6 +615,7 @@ test("foreign-policy revocations neither alter fresh-pass authority nor hide run
     };
 
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -669,6 +674,7 @@ for (const authority of ["assignment", "manual"] as const) {
           const requestEpoch = `2026-09-0${pullRequestNumber - 6}T00:00:00.000Z`;
           if (requestAuthority === "assignment")
             repositories.upsertReviewRequest({
+              requestAuthority: "assignment",
               repositoryId: repository.id,
               pullRequestNumber,
               headSha,
@@ -798,6 +804,7 @@ test("same-config stale digest edits cannot replace current job or publication a
     const requestEpoch = "2026-09-01T00:00:00.000Z";
     repositories.upsertRepository({ ...repository, ...currentPolicy, requirePassedCi: true });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -946,6 +953,7 @@ test("a repeated same-head CI failure updates status without publishing a review
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1062,6 +1070,7 @@ test("an operator stop blocks CI rediscovery of the stopped head; a later head i
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     const original = sealedCiObservation(repositories, "PASSED");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: original.headSha,
@@ -1085,6 +1094,7 @@ test("an operator stop blocks CI rediscovery of the stopped head; a later head i
     const newerHead = "c".repeat(40);
     const newer = sealedCiObservation(repositories, "PASSED", { headSha: newerHead });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: newerHead,
@@ -1111,6 +1121,11 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
       undefined,
     ];
     const runtime = {
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-20T00:00:00Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => observations.shift(),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       publishCiFailure: async () => {
@@ -1132,6 +1147,7 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
 
     await dispatchDaemonWebhook(repositories, runtime, webhook("pending"));
     await dispatchDaemonWebhook(repositories, runtime, webhook("stale"));
+    expect(observations).toEqual([]);
     expect(publications).toBe(0);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
@@ -1145,6 +1161,11 @@ test("cancelled CI observations are recorded without attempting to queue a revie
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const runtime = {
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-20T00:00:00Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => sealedCiObservation(repositories, "CANCELLED"),
       executeReview: async () => {
         throw new Error("cancelled CI must not start a review");
@@ -1181,6 +1202,7 @@ test("an in-progress check defers review until the exact head has no running che
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1213,6 +1235,7 @@ test("a fresh review request requeues a failed review even when CI failed", () =
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1231,6 +1254,7 @@ test("a fresh review request requeues a failed review even when CI failed", () =
       ).job,
     ).toMatchObject({ state: "FAILED", headSha });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1254,6 +1278,7 @@ test("current request evidence is carried into pending FAILED CI admission", () 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,

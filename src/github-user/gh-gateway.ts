@@ -12,8 +12,8 @@ import {
   getPullRequestReviewRequests,
   getPullRequestReviews,
   listOpenPullRequestNumbers,
+  listOpenPullRequests,
   listReviewedByMePullRequests,
-  listReviewRequestedPullRequests,
   type ObservePullRequestChecks,
 } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
@@ -73,6 +73,8 @@ export interface OpenPullRequest {
   readonly number: number;
   readonly headSha: string;
   readonly baseSha: string;
+  /** Valid author login, or undefined when unavailable; never evidence of self authorship then. */
+  readonly authorLogin?: string;
   readonly requestedReviewers?: readonly string[];
   readonly draft?: boolean;
 }
@@ -89,7 +91,8 @@ export interface GitHubWebhook {
 }
 export interface GhGateway {
   verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity>;
-  listReviewRequestedPullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
+  /** Every open pull request, with assignment and author metadata when available. */
+  listOpenPullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   listReviewedByMePullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   /** Every open pull request's number, so discovery can read the ones that closed first. */
   listOpenPullRequestNumbers?(repository: RepositoryRef): Promise<readonly number[]>;
@@ -309,7 +312,7 @@ export function createGhGateway(
       preflightRepository(run, gateway.verifyUser, repository, expectedLogin),
     createPullRequestWebhook: (repository, url, secret) =>
       createPullRequestWebhook(run, runner, env, repository, url, secret),
-    listReviewRequestedPullRequests: (repository) => listReviewRequestedPullRequests(run, repository),
+    listOpenPullRequests: (repository) => listOpenPullRequests(run, repository),
     listReviewedByMePullRequests: (repository) => listReviewedByMePullRequests(run, repository),
     listOpenPullRequestNumbers: (repository) => listOpenPullRequestNumbers(run, repository),
     async removePullRequestWebhooks(repository, hookId): Promise<void> {

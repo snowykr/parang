@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
 import { renderFormalReview } from "../src/review/renderer.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -68,11 +71,13 @@ function gatewayFor(
     number: pull.number,
     headSha: pull.headRefOid,
     baseSha: pull.baseRefOid,
+    authorLogin: pull.authorLogin,
+    requestedReviewers: pull.requestedReviewers,
   }));
   return {
     verifyUser: async () => ({ id: "123", login: "reviewer" }),
-    listReviewRequestedPullRequests: async () => requested,
-    listReviewedByMePullRequests: async () => [],
+    listOpenPullRequests: async () => requested,
+    listReviewedByMePullRequests: async () => requested.filter((pr) => (reviews.get(pr.number)?.length ?? 0) > 0),
     getPullRequest: async (pr) => {
       const value = pullRequests.get(pr.number);
       if (!value) throw new Error(`missing PR ${pr.number}`);
@@ -145,10 +150,352 @@ test.each([
     expect(observed).toContainEqual(
       expect.objectContaining(
         scenario === "qualified" || scenario === "not_requested"
-          ? { status: "RESOLVED", reviewState: "COMMENTED", headSha: pr.headRefOid, verifiedCommentReview: true }
+          ? {
+              status: "RESOLVED",
+              reviewState: "COMMENTED",
+              headSha: pr.headRefOid,
+              verifiedCommentReview: true,
+              publisherUserId: "123",
+              githubHost: "github.com",
+            }
           : { status: "STALE", staleReason: "not_resolved" },
       ),
     );
+  } finally {
+    database.close();
+  }
+});
+
+test("unrelated open pull requests cannot consume completed-review candidate slots", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, githubHost: "github.com" };
+    repositories.upsertRepository(configured);
+    const self = { ...pullRequest(900, "OPEN", head("a")), authorLogin: "reviewer", requestedReviewers: [] };
+    const reads: number[] = [];
+    const gateway = gatewayFor(
+      new Map([[900, self]]),
+      new Map([
+        [
+          900,
+          [
+            {
+              ...review("COMMENTED", self.headRefOid),
+              body: canonicalBody(self.headRefOid),
+            },
+          ],
+        ],
+      ]),
+      new Map(),
+      new Map([[900, undefined]]),
+    );
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: {
+        gateway: {
+          ...gateway,
+          listReviewedByMePullRequests: async () => [],
+          listOpenPullRequests: async () => [
+            ...Array.from({ length: 150 }, (_, index) => ({
+              number: index + 1,
+              headSha: head("c"),
+              baseSha: head("b"),
+              authorLogin: "foreign",
+              requestedReviewers: [],
+            })),
+            {
+              number: self.number,
+              headSha: self.headRefOid,
+              baseSha: self.baseRefOid,
+              authorLogin: self.authorLogin,
+              requestedReviewers: [],
+            },
+          ],
+          getPullRequest: async (pr) => {
+            reads.push(pr.number);
+            return gateway.getPullRequest(pr);
+          },
+        },
+      },
+    });
+    expect(await runtime.discoverCompletedReviews!(configured)).toMatchObject([
+      {
+        pullRequestNumber: 900,
+        status: "RESOLVED",
+        verifiedCommentReview: true,
+        publisherUserId: "123",
+        githubHost: "github.com",
+      },
+    ]);
+    expect(reads).toEqual([900]);
+  } finally {
+    database.close();
+  }
+});
+
+test("startup verifies every new authored admission beyond the bounded completed-review scan", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, githubHost: "github.com", policyDigest: gjcReviewPolicyDigest() };
+    repositories.upsertRepository(configured);
+    const pullRequests = new Map(
+      Array.from({ length: 101 }, (_, index) => {
+        const number = index + 1;
+        return [number, { ...pullRequest(number, "OPEN"), authorLogin: "reviewer", requestedReviewers: [] }] as const;
+      }),
+    );
+    const reviews = new Map(
+      [...pullRequests].map(([number, pr]) => [
+        number,
+        [{ ...review("COMMENTED", pr.headRefOid), body: canonicalBody(pr.headRefOid) }],
+      ]),
+    );
+    const gateway = gatewayFor(
+      pullRequests,
+      reviews,
+      new Map(),
+      new Map([...pullRequests.keys()].map((number) => [number, undefined])),
+    );
+    const historyReads: number[] = [];
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: {
+        gateway: {
+          ...gateway,
+          getPullRequestReviews: async (pr) => {
+            historyReads.push(pr.number);
+            return gateway.getPullRequestReviews!(pr);
+          },
+        },
+      },
+    });
+    const scanned: number[] = [];
+    const diagnostics: unknown[] = [];
+    const stop = startDaemonLifecycle(
+      repositories,
+      {
+        ...runtime,
+        reconciliationIntervalMs: 600_000,
+        diagnose: ({ error }) => diagnostics.push(error),
+        discoverCompletedReviews: async (row, scope) => {
+          const observations = await runtime.discoverCompletedReviews!(row, scope);
+          scanned.push(observations.length);
+          return observations;
+        },
+      },
+      createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
+    );
+    try {
+      await stop.startupReady;
+      expect(scanned).toEqual([100]);
+      expect(historyReads).toHaveLength(101);
+      expect(new Set(historyReads)).toEqual(new Set(pullRequests.keys()));
+      expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      for (const [number, pr] of pullRequests)
+        expect(
+          repositories.hasAutoSelfReviewCoverage(repository.id, number, pr.headRefOid, {
+            userId: "123",
+            host: "github.com",
+          }),
+        ).toBeTrue();
+      expect(diagnostics).toEqual([]);
+    } finally {
+      await stop();
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "admission",
+  "background_scan",
+] as const)("remote H1/H2 history retains H1 coverage without local evidence via %s", async (entry) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, githubHost: "github.com" };
+    repositories.upsertRepository(configured);
+    const h1 = head("a");
+    const h2 = head("d");
+    const pullRequests = new Map([
+      [1, { ...pullRequest(1, "OPEN", h1), authorLogin: "reviewer", requestedReviewers: [] }],
+    ]);
+    const reviews = new Map([
+      [
+        1,
+        [
+          { ...review("COMMENTED", h1), body: canonicalBody(h1) },
+          { ...review("COMMENTED", h2, "2026-08-21T00:01:00.000Z"), body: canonicalBody(h2) },
+        ],
+      ],
+    ]);
+    const gateway = gatewayFor(pullRequests, reviews, new Map(), new Map([[1, undefined]]));
+    const options = {
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: {
+        gateway: {
+          ...gateway,
+          listOpenPullRequests: async () =>
+            [...pullRequests.values()].map((pr) => ({
+              number: pr.number,
+              headSha: pr.headRefOid,
+              baseSha: pr.baseRefOid,
+              authorLogin: pr.authorLogin,
+              requestedReviewers: [],
+            })),
+        },
+      },
+    };
+    const runtime = await createProductionControlRuntime(options);
+    const principal = { userId: "123", host: "github.com" };
+    expect(repositories.hasAutoSelfReviewCoverage(repository.id, 1, h1, principal)).toBeFalse();
+    expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+    if (entry === "background_scan") {
+      const observed = await runtime.discoverCompletedReviews!(configured);
+      expect(observed).toEqual([
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 1,
+          headSha: h1,
+          status: "STALE",
+          staleReason: "stale_head",
+        },
+      ]);
+      for (const snapshot of observed) repositories.recordCompletedReviewSnapshot(snapshot);
+    }
+    expect(await runtime.discoverOpenPullRequests!(configured)).toEqual([]);
+    expect(repositories.hasAutoSelfReviewCoverage(repository.id, 1, h1, principal)).toBeTrue();
+    pullRequests.set(1, { ...pullRequests.get(1)!, headRefOid: h2 });
+    expect(await runtime.discoverOpenPullRequests!(configured)).toEqual([]);
+    expect(repositories.hasAutoSelfReviewCoverage(repository.id, 1, h2, principal)).toBeTrue();
+    pullRequests.set(1, { ...pullRequests.get(1)!, headRefOid: h1 });
+    const restarted = await createProductionControlRuntime(options);
+    expect(await restarted.discoverOpenPullRequests!(configured)).toEqual([]);
+    expect(repositories.hasAutoSelfReviewCoverage(repository.id, 1, h1, principal)).toBeTrue();
+    expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "qualified",
+  "foreign",
+  "unknown_actor",
+  "ordinary",
+  "malformed",
+  "multiple_markers",
+  "wrong_head",
+  "wrong_body_head",
+  "pending",
+  "invalid_time",
+] as const)("new auto admission validates exact-head remote COMMENT history: %s", async (scenario) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, githubHost: "github.com" };
+    repositories.upsertRepository(configured);
+    const pr = { ...pullRequest(1, "OPEN"), authorLogin: "reviewer", requestedReviewers: [] };
+    const body = canonicalBody(pr.headRefOid);
+    const published = {
+      ...review("COMMENTED", scenario === "wrong_head" ? head("f") : pr.headRefOid),
+      login: scenario === "foreign" ? "someone-else" : scenario === "unknown_actor" ? null : "reviewer",
+      state: scenario === "pending" ? "PENDING" : "COMMENTED",
+      submittedAt: scenario === "invalid_time" ? "not-a-date" : reviewAt,
+      body:
+        scenario === "ordinary"
+          ? "A normal review comment"
+          : scenario === "malformed"
+            ? body.replace("pub.v2:", "pub.v2:INVALID")
+            : scenario === "multiple_markers"
+              ? `${body}\n${body}`
+              : scenario === "wrong_body_head" || scenario === "wrong_head"
+                ? canonicalBody(head("f"))
+                : body,
+    };
+    let reads = 0;
+    const gateway = gatewayFor(new Map([[1, pr]]), new Map([[1, [published]]]), new Map(), new Map([[1, undefined]]));
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: {
+        gateway: {
+          ...gateway,
+          getPullRequestReviews: async (ref) => {
+            reads += 1;
+            return gateway.getPullRequestReviews!(ref);
+          },
+        },
+      },
+    });
+    const observed = await runtime.discoverOpenPullRequests!(configured);
+    expect(reads).toBe(1);
+    if (scenario === "qualified") expect(observed).toEqual([]);
+    else {
+      expect(observed).toHaveLength(1);
+      expect(observed[0]!.requestAuthority).toBe("auto_self");
+      expect(observed[0]!.headSha).toBe(pr.headRefOid);
+      expect(observed[0]!.autoSelfReviewUserId).toBe("123");
+      expect(observed[0]!.autoSelfReviewHost).toBe("github.com");
+    }
+    expect(
+      repositories.hasAutoSelfReviewCoverage(repository.id, 1, pr.headRefOid, { userId: "123", host: "github.com" }),
+    ).toBe(scenario === "qualified");
+  } finally {
+    database.close();
+  }
+});
+
+test("new auto admission fails closed when authenticated remote review history cannot be read", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, githubHost: "github.com" };
+    repositories.upsertRepository(configured);
+    const pr = { ...pullRequest(1, "OPEN"), authorLogin: "reviewer", requestedReviewers: [] };
+    const gateway = gatewayFor(new Map([[1, pr]]), new Map());
+    let failed = true;
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: {
+        gateway: {
+          ...gateway,
+          getPullRequestReviews: async () => {
+            if (failed) throw new Error("remote review history unavailable");
+            return [];
+          },
+        },
+      },
+    });
+    const listing = new Map<number, string>();
+    await expect(
+      runtime.discoverOpenPullRequests!(configured, { full: false, listing, unchanged: new Set() }),
+    ).rejects.toThrow("remote review history unavailable");
+    await expect(runtime.automaticReviewEligibility!(configured, 1, pr.headRefOid)).rejects.toThrow(
+      "remote review history unavailable",
+    );
+    expect(listing.size).toBe(0);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+    expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+    expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
+    failed = false;
+    const recovered = await runtime.discoverOpenPullRequests!(configured);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]!.requestAuthority).toBe("auto_self");
+    expect(recovered[0]!.headSha).toBe(pr.headRefOid);
   } finally {
     database.close();
   }
@@ -542,10 +889,16 @@ function countingGateway(
   const gateway = gatewayFor(pullRequests, reviews, commits, requestTimes);
   return {
     ...gateway,
-    listReviewRequestedPullRequests: async () =>
+    listOpenPullRequests: async () =>
       [...pullRequests.values()]
         .filter((pull) => pull.state === "OPEN")
-        .map((pull) => ({ number: pull.number, headSha: pull.headRefOid, baseSha: pull.baseRefOid })),
+        .map((pull) => ({
+          number: pull.number,
+          headSha: pull.headRefOid,
+          baseSha: pull.baseRefOid,
+          authorLogin: pull.authorLogin,
+          requestedReviewers: pull.requestedReviewers,
+        })),
     listOpenPullRequestNumbers: async () =>
       [...pullRequests.values()].filter((pull) => pull.state === "OPEN").map((pull) => pull.number),
     getPullRequest: async (pr) => {

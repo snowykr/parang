@@ -1728,6 +1728,16 @@ queued and running reviews. Ordinary
 discussion comments do not complete jobs, and disabling self-review comments does
 not disable requests for other authors.
 
+## Automatic self-review upgrade (schemas 94–96)
+
+`autoSelfReview` is database-owned, separate from **Self-review COMMENT** (`commentOnSelfReview`). Both new registrations and **every existing repository row upgrade ON**, including disabled/unlisted rows; existing enabled/listed, authenticated self, non-draft OPEN, exact-head CI and operator-stop gates still apply. Migration never queues work. The first successful discovery can admit previously unrequested authored PRs, so account for the initial queue/API load within existing concurrency and rate-limit bounds. No TOML repository flag or environment switch is introduced.
+
+Use Settings **Auto self-review**, or `parang repo update <id> --auto-self-review false`, to stop new self admissions. Already-admitted queued/running jobs and their retries continue with their original authority/epoch/claim. An auto-only update does not rotate policy identity or requeue unrelated work. Removing/disabling the repository likewise preserves admitted work. Relisting retains saved policy, including a later OFF preference. Manual requests and genuine requested reviews remain independent. COMMENT OFF remains a distinct pre-fence publication block; no setting can retract an already-fenced remote POST.
+
+Automatic self authority is durable `auto_self`; poll/webhook is only transport. A deterministic host/stable-account/repository/PR/head epoch survives rediscovery, restart and toggles. Positively verified same-principal native COMMENT completion is retained across description/base/CI/policy/dismiss/reopen/head cycles and suppresses another automatic review of that head; a new head can qualify. Ordinary comments or missing/ambiguous publication evidence are not completion. Preserve unresolved POST barriers and reconcile read-only rather than changing epochs or retrying another endpoint. Execution and final publication reads still require the authenticated self principal, and COMMENT posts remain commit-bound; GitHub reads and SQLite fences are not a cross-system atomic transaction.
+
+The authority migration uses a transaction-local ID/authority snapshot and native column replacement, not a dependent-table rebuild: historical jobs/runs/claims, publication intents/actions/fences, indexes/triggers and foreign keys remain intact. Verify `PRAGMA foreign_key_check` and `PRAGMA integrity_check` against a copied database during upgrade qualification, not production mutation tests. Unqualified historical remote snapshots are not assigned guessed publisher provenance.
+
 ## Appendix: upgrading a schema-82 deployment by hand
 
 The fallback for "Upgrading a schema-82 deployment": the steps `parang update`

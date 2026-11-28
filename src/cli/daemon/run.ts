@@ -57,6 +57,7 @@ import {
   type DaemonLifecycleStop,
   dispatchDaemonWebhook,
   startDaemonLifecycle,
+  withReviewAdmissionAuthority,
 } from "./lifecycle.js";
 import {
   boundedIntervalFromEnvironment,
@@ -338,7 +339,8 @@ export function createProductionPassedReviewDispatcher(
   repositories: Repositories,
   policyDigest: string,
 ): (observation: CiObservation) => Promise<void> {
-  return async (observation) => {
+  return async (captured) => {
+    const observation = withReviewAdmissionAuthority(repositories, captured);
     const repository = repositories.getEnabledRepository(observation.repositoryId);
     if (!repository) {
       // A repository that is off or removed admits nothing; the CI evidence of
@@ -382,6 +384,7 @@ export function createProductionPassedReviewDispatcher(
     // the caller captured, a durable open projection, or work that is already
     // admitted (manual included). CI alone only refreshes the snapshot.
     const requested =
+      observation.requestEpoch !== undefined ||
       observation.reviewRequestAt !== undefined ||
       repositories
         .listOpenReviewRequests(repository.id)
@@ -410,13 +413,18 @@ export function createProductionPassedReviewDispatcher(
       pullRequestNumber: observation.pullRequestNumber,
       headSha: observation.headSha,
       status: "PASSED",
+      ...(observation.requestAuthority === undefined ? {} : { requestAuthority: observation.requestAuthority }),
       running: observation.running === true,
       ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
       identity: {
         baseSha: observation.baseSha,
         reviewConfigId: presetId,
         policyDigest,
-        ...(observation.reviewRequestAt === undefined ? {} : { requestEpoch: observation.reviewRequestAt }),
+        ...(observation.requestEpoch === undefined ? {} : { requestEpoch: observation.requestEpoch }),
+        ...(observation.autoSelfReviewUserId === undefined
+          ? {}
+          : { autoSelfReviewUserId: observation.autoSelfReviewUserId }),
+        ...(observation.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: observation.autoSelfReviewHost }),
         ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
         observedDescriptionDigest: observation.observedDescriptionDigest,
         projectionDigest: observation.projectionDigest,

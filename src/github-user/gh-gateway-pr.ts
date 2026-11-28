@@ -389,10 +389,8 @@ function mapRollupContext(value: unknown): PullRequestCheck {
   }
   throw new Error(`Unsupported status-check rollup context type ${typeName}`);
 }
-export async function listReviewRequestedPullRequests(
-  run: Run,
-  repository: RepositoryRef,
-): Promise<readonly OpenPullRequest[]> {
+/** Bounded REST listing of every open pull request, independent of review assignment. */
+export async function listOpenPullRequests(run: Run, repository: RepositoryRef): Promise<readonly OpenPullRequest[]> {
   const values: unknown[] = [];
   for (let page = 1; page <= OPEN_PULL_REQUEST_PAGE_LIMIT; page += 1) {
     const pageValues = array(
@@ -424,17 +422,21 @@ export async function listReviewRequestedPullRequests(
       pull.requested_reviewers === undefined || pull.requested_reviewers === null
         ? []
         : array(pull.requested_reviewers, "gh REST pull request requested_reviewers must be an array");
-    const requestedTeams =
-      pull.requested_teams === undefined || pull.requested_teams === null
-        ? []
-        : array(pull.requested_teams, "gh REST pull request requested_teams must be an array");
-    if (requested.length === 0 && requestedTeams.length === 0) continue;
+    if (pull.requested_teams !== undefined && pull.requested_teams !== null)
+      array(pull.requested_teams, "gh REST pull request requested_teams must be an array");
+    // Unknown authors cannot authorize self review, but must not hide genuine assignments.
+    const author = pull.user;
+    const authorLogin =
+      author !== null && typeof author === "object" && !Array.isArray(author)
+        ? (author as Record<string, unknown>).login
+        : undefined;
     const head = object(pull.head);
     const base = object(pull.base);
     const current = {
       number: number(pull.number, "number"),
       headSha: string(head.sha, "pull.head.sha"),
       baseSha: string(base.sha, "pull.base.sha"),
+      ...(typeof authorLogin === "string" && isGitHubUserLogin(authorLogin) ? { authorLogin } : {}),
       requestedReviewers: requested.map((entry) => string(object(entry).login, "requested_reviewers.login")),
       draft: pull.draft === true,
     };
@@ -607,7 +609,7 @@ export async function getCoherentPullRequestObservation(
   if (after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase()) {
     throw new CoherentPullRequestObservationError("base_drift");
   }
-  if (after.state !== before.state) {
+  if (after.state !== before.state || after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase()) {
     throw new CoherentPullRequestObservationError("state_drift");
   }
   if (after.isDraft !== before.isDraft) {

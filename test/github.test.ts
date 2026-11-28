@@ -420,11 +420,12 @@ test("coherent PR/CI observation rejects expected-head mismatch before CI", asyn
   expect(checkObserverCalled).toBeFalse();
 });
 
-test("coherent PR/CI observation rejects head, base, state, draft, and description drift", async () => {
+test("coherent PR/CI observation rejects head, base, state, author, draft, and description drift", async () => {
   const driftCases = [
     ["head_drift", { headRefOid: "c".repeat(40) }],
     ["base_drift", { baseRefOid: "d".repeat(40) }],
     ["state_drift", { state: "CLOSED" }],
+    ["state_drift", { author: { login: "changed-author" } }],
     ["draft_drift", { isDraft: true }],
     ["description_drift", { title: "Edited PR" }],
     ["description_drift", { body: "edited body" }],
@@ -1345,7 +1346,7 @@ test("preflight permits no merge method only for review-only repositories", asyn
   const repository = { owner: "acme", name: "widget", defaultBranch: "main" };
   await expect(gateway.preflightRepository!(repository)).resolves.toMatchObject({ requiredChecks: expect.any(Array) });
 });
-test("review-request discovery queries the authenticated user's open requests and deduplicates repeated items", async () => {
+test("open PR discovery retains assigned and unassigned PRs and deduplicates repeated items", async () => {
   let request: CommandRequest | undefined;
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     request = input;
@@ -1354,45 +1355,66 @@ test("review-request discovery queries the authenticated user's open requests an
       stdout: JSON.stringify([
         {
           number: 2,
+          user: { login: "contributor" },
           head: { sha: "a".repeat(40) },
           base: { sha: "b".repeat(40) },
           requested_reviewers: [{ login: "reviewer" }],
         },
         {
           number: 2,
+          user: { login: "contributor" },
           head: { sha: "a".repeat(40) },
           base: { sha: "b".repeat(40) },
           requested_reviewers: [{ login: "reviewer" }],
         },
         {
           number: 1,
+          user: { login: "reviewer" },
           head: { sha: "c".repeat(40) },
           base: { sha: "d".repeat(40) },
           draft: true,
-          requested_reviewers: [{ login: "reviewer" }],
+          requested_reviewers: [],
         },
       ]),
       stderr: "",
     };
   });
-  await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
-    { number: 2, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"], draft: false },
-    { number: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40), requestedReviewers: ["reviewer"], draft: true },
+  await expect(gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
+    {
+      number: 2,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      authorLogin: "contributor",
+      requestedReviewers: ["reviewer"],
+      draft: false,
+    },
+    {
+      number: 1,
+      headSha: "c".repeat(40),
+      baseSha: "d".repeat(40),
+      authorLogin: "reviewer",
+      requestedReviewers: [],
+      draft: true,
+    },
   ]);
   expect(request?.args).toEqual(["api", "repos/acme/widget/pulls?state=open&per_page=100&page=1", "--method", "GET"]);
   expect(request?.env.GH_TOKEN).toBe("test-token");
 });
 
-test("review-request discovery paginates past ineligible page-one items", async () => {
+test("open PR discovery retains unassigned page-one items while paginating", async () => {
   const calls: string[] = [];
   const pageOne = Array.from({ length: 100 }, (_, index) => ({
     number: index + 1,
+    user: { login: "contributor" },
+    head: { sha: (index + 1).toString(16).padStart(40, "0") },
+    base: { sha: "b".repeat(40) },
     requested_reviewers: [],
     requested_teams: [],
   }));
   const pageTwo = [
     {
       number: 101,
+      user: { login: "reviewer" },
       head: { sha: "a".repeat(40) },
       base: { sha: "b".repeat(40) },
       requested_reviewers: [{ login: "reviewer" }],
@@ -1406,8 +1428,23 @@ test("review-request discovery paginates past ineligible page-one items", async 
     throw new Error(`unexpected page: ${endpoint}`);
   });
 
-  await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
-    { number: 101, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"], draft: false },
+  await expect(gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
+    ...pageOne.map((pull) => ({
+      number: pull.number,
+      headSha: pull.head.sha,
+      baseSha: pull.base.sha,
+      authorLogin: "contributor",
+      requestedReviewers: [],
+      draft: false,
+    })),
+    {
+      number: 101,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      authorLogin: "reviewer",
+      requestedReviewers: ["reviewer"],
+      draft: false,
+    },
   ]);
   expect(calls).toEqual([
     "repos/acme/widget/pulls?state=open&per_page=100&page=1",
@@ -1415,34 +1452,39 @@ test("review-request discovery paginates past ineligible page-one items", async 
   ]);
 });
 
-test("review-request discovery returns every requested pull request beyond the 25th", async () => {
-  const requested = Array.from({ length: 30 }, (_, index) => ({
+test("open PR discovery returns every pull request beyond the 25th", async () => {
+  const open = Array.from({ length: 30 }, (_, index) => ({
     number: index + 1,
+    user: { login: "contributor" },
     head: { sha: (index + 1).toString(16).padStart(40, "0") },
     base: { sha: "b".repeat(40) },
-    requested_reviewers: [{ login: "reviewer" }],
+    requested_reviewers: index % 2 === 0 ? [{ login: "reviewer" }] : [],
   }));
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
-    stdout: JSON.stringify(requested),
+    stdout: JSON.stringify(open),
     stderr: "",
   }));
 
-  const discovered = await gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" });
+  const discovered = await gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" });
 
-  expect(discovered.map((pullRequest) => pullRequest.number)).toEqual(requested.map((pull) => pull.number));
+  expect(discovered.map((pullRequest) => pullRequest.number)).toEqual(open.map((pull) => pull.number));
   expect(discovered[29]).toEqual({
     number: 30,
-    headSha: requested[29]!.head.sha,
+    headSha: open[29]!.head.sha,
     baseSha: "b".repeat(40),
-    requestedReviewers: ["reviewer"],
+    authorLogin: "contributor",
+    requestedReviewers: [],
     draft: false,
   });
 });
 
-test("review-request discovery fails visibly when bounded REST pagination overflows", async () => {
+test("open PR discovery fails visibly when bounded REST pagination overflows", async () => {
   const fullPage = Array.from({ length: 100 }, (_, index) => ({
     number: index + 1,
+    user: { login: "contributor" },
+    head: { sha: (index + 1).toString(16).padStart(40, "0") },
+    base: { sha: "b".repeat(40) },
     requested_reviewers: [],
     requested_teams: [],
   }));
@@ -1451,21 +1493,21 @@ test("review-request discovery fails visibly when bounded REST pagination overfl
     stdout: JSON.stringify(fullPage),
     stderr: "",
   }));
-  await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
+  await expect(gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
     "pagination exceeded the supported page limit",
   );
 
   const oversized = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
-    stdout: JSON.stringify([...fullPage, { number: 101, requested_reviewers: [], requested_teams: [] }]),
+    stdout: JSON.stringify([...fullPage, { ...fullPage[0], number: 101 }]),
     stderr: "",
   }));
-  await expect(oversized.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
+  await expect(oversized.listOpenPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
     "page exceeds the supported page size",
   );
 });
 
-test("review-request discovery rejects malformed response shapes", async () => {
+test("open PR discovery rejects malformed response shapes", async () => {
   const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
     stdout: JSON.stringify([
@@ -1478,27 +1520,25 @@ test("review-request discovery rejects malformed response shapes", async () => {
     ]),
     stderr: "",
   }));
-  await expect(malformed.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
-    "positive integer",
-  );
+  await expect(malformed.listOpenPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("positive integer");
 
   const unknown = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
     stdout: JSON.stringify({ number: 1 }),
     stderr: "",
   }));
-  await expect(unknown.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
+  await expect(unknown.listOpenPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
     "REST open pull requests JSON must be an array",
   );
 });
 
-test("review-request discovery returns an empty result", async () => {
+test("open PR discovery returns an empty result", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
     stdout: "[]",
     stderr: "",
   }));
-  await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([]);
+  await expect(gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([]);
 });
 
 test("open pull request numbers page through every open pull request, requested or not", async () => {

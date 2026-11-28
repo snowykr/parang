@@ -201,7 +201,7 @@ function beginTerminalCustody(
   number: number,
   materialized: boolean,
 ) {
-  const job = enqueue(repositories, number);
+  enqueue(repositories, number);
   const claimed = repositories.claimNextReviewJob();
   if (!claimed?.claimToken) throw new Error("expected running job custody owner");
   const custody = {
@@ -232,7 +232,7 @@ function beginIncompleteCustody(
   number: number,
   state: "MATERIALIZING" | "QUARANTINED" | "NEVER_MATERIALIZED",
 ) {
-  const job = enqueue(repositories, number);
+  enqueue(repositories, number);
   const claimed = repositories.claimNextReviewJob();
   if (!claimed?.claimToken) throw new Error("expected running job custody owner");
   const custody = {
@@ -1709,6 +1709,7 @@ test("failed and generic claim cancellations remain terminal across worker resta
 test("worker shutdown requeues the running review at once; the next worker start runs it as attempt two", async () => {
   const f = fixture();
   f.control.upsertReviewRequest({
+    requestAuthority: "assignment",
     repositoryId: repository.id,
     pullRequestNumber: 5338,
     headSha: "a".repeat(40),
@@ -1870,6 +1871,7 @@ async function polledTerminalReview(
       )
       .all();
   f.control.upsertReviewRequest({
+    requestAuthority: "assignment",
     repositoryId: repository.id,
     pullRequestNumber: polledPullRequest,
     headSha: polledHead,
@@ -1976,6 +1978,7 @@ for (const priorCi of [undefined, "PENDING"] as const)
       try {
         if (change === "request epoch")
           t.f.control.upsertReviewRequest({
+            requestAuthority: "assignment",
             repositoryId: repository.id,
             pullRequestNumber: polledPullRequest,
             headSha: polledHead,

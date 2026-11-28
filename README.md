@@ -59,6 +59,12 @@ flowchart LR
 
 Both processes share the database and configuration. Run one control plane and one worker per database. A file lock rejects a second worker.
 
+### Automatic self-review
+
+Registered repositories discover the authenticated GitHub account's own OPEN, non-draft PRs without an assignment. **Auto self-review** (`autoSelfReview`) is an independent database-owned Settings switch, also changed with `parang repo update <id> --auto-self-review true|false`. New registrations and **all existing rows on upgrade default ON**: previously unrequested eligible PRs can enter the queue on the first successful discovery, never during migration. Existing CI, required-check, concurrency and operator-stop rules still apply.
+
+Turning it OFF stops only new automatic self admissions; queued/running reviews and their retries continue. Relisting preserves saved policy, including later OFF. **Self-review COMMENT** (`commentOnSelfReview`) independently permits publication and must also be ON for new automatic self admission. Manual requests and genuine GitHub review requests remain independent. A positively verified COMMENT completion covers that account/host/exact head across restarts, toggles and metadata changes; new commits are eligible. Repository settings do not belong in TOML.
+
 ### Review coverage
 
 The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes. These are coverage requirements, not finding quotas: the prompt asks for **real defects supported by evidence**, not a complaint for every category.
