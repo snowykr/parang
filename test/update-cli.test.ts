@@ -231,6 +231,30 @@ test("update --help says what --rollback, --to and --now do", async () => {
   expect(review).not.toContain("Deferred webhook outcomes");
 });
 
+test("update help explains launcher installation for updates and rollbacks", async () => {
+  for (const argv of [
+    ["help", "update"],
+    ["update", "--help"],
+  ]) {
+    const result = await cli(argv, {});
+    expect(result).toMatchObject({ exit: 0, stderr: "" });
+    const help = result.stdout.replace(/\s+/g, " ");
+    expect(help).toContain("Both update and --rollback install or refresh the parang launcher");
+    expect(help).toContain(
+      "next to the stager (normally ~/.local/bin/parang; PARANG_UPDATE_LAUNCHER overrides the path)",
+    );
+    expect(help).toContain(
+      "reads PARANG_SOURCE_ROOT and PARANG_BUN_SOURCE at each run from the file selected by PARANG_ENV_FILE (default ~/.config/parang/parang.env)",
+    );
+    expect(help).toContain("following the deployed version named there through updates and rollbacks");
+    expect(help).toContain(
+      "For a custom update --env-file <path>, set PARANG_ENV_FILE to the same path when running the launcher",
+    );
+    expect(help).toContain("--env-file alone does not configure it");
+    expect(help).toContain("An existing file that is not Parang's launcher is left unchanged");
+  }
+});
+
 /** sources/v0.2.0 as the operator clones it for the bootstrap: this checkout's code, tagged. */
 function cloneThisCodeAsRelease(d: Deployment): void {
   const root = d.newRoot;
