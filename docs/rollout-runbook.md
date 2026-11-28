@@ -386,12 +386,24 @@ model-quality improvement or guaranteed prevention of missed defects.
 Separately, trusted in-memory SDK observations gate terminal acceptance: one initial
 root task batch must request critic IDs A1–A5 with explicit `inheritContext: none`;
 each axis must end with one actual critic identity that successfully yields non-null
-data and completes. Queued starts and provider retries within one task are allowed.
-A critic that fails, aborts, pauses, completes without a yield submission or that
-the SDK could not start in a scheduled batch leaves its axis pending: the
-coordinator relaunches only those axes in a task batch with the axis ID and
+data and completes, or that ends failed with that submission intact: its last yield
+is a successful one with data that the SDK's placeholder check (mirrored by
+`placeholderYield`) does not flag, with no setup or retry failure. The SDK still
+stores that data as the critic's output, so the axis counts as completed, and the
+diagnostics count it as `submitted_then_failed`. In SDK 0.22.2 a successful yield
+ends the critic, so a provider failure on a later request cannot happen; the cases
+left in the SDK source are a parent abort that lands after the yield and a task output `schema` the
+coordinator set that the data misses (the yield tool accepts it on the second
+attempt, then the SDK ends the critic failed). Queued starts and provider retries
+within one task are allowed. A critic that aborts, pauses, completes without a yield
+submission, fails without an intact one (no yield, a yielded abort, a null or
+placeholder yield, a setup, retry or output-publication failure) or that the SDK
+could not start in a scheduled batch leaves its axis pending: the coordinator
+relaunches only those axes in a task batch with the axis ID and
 `inheritContext: none`, at most twice per axis, and a new identity binds only to an
-axis whose relaunch was requested. Before every axis has succeeded, any other task
+axis whose relaunch was requested. A relaunch may also name an axis whose failed
+critic's submission stands, since the coordinator sees that task as failed; the new
+critic then counts instead. Before every axis has succeeded, any other task
 batch or critic steering/resume is rejected: resuming or steering a critic, or a
 new critic task beside the unfinished cohort, would let conclusions reach critics
 that have not submitted yet. The coordinator has no `irc` tool, so the SDK writes
@@ -401,8 +413,12 @@ The review process renders that context only from the conversation through the
 host's prompt and keeps it, so every critic, initial or relaunched, and every
 countercheck reads the same context, never the coordinator's text (a review it
 wrote before launching any critic included) or the host's steering messages. The retained diagnostics count these failures by a fixed cause
-code (`criticEvidence.criticFailures`). Afterward factual resumes and new critic
-counterchecks remain available. The final message must be emitted after this
+code (`criticEvidence.criticFailures`); files written before `submitted_then_failed`
+existed still parse. Afterward factual resumes and new critic counterchecks remain
+available, and task batches are not checked: one may name any agent and any
+`inheritContext` (the SDK's spawn allowlist admits only critics, and the review
+session's SDK refuses forked context itself), and no later critic counts toward an
+axis. A child whose agent is not `critic` is still rejected at any time. The final message must be emitted after this
 barrier and with no pending/running/queued/paused child work, checked again at handoff.
 Late completion cannot qualify an earlier conclusion. These checks do not depend on
 the diagnostic files, which never authorize acceptance. Public metadata cannot prove
