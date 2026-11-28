@@ -19,6 +19,7 @@ import { join, relative, resolve } from "node:path";
 import { runCli } from "../src/cli/commands.js";
 import { runnerPath, runUpdateCommand, type UpdateDeps } from "../src/cli/update/command.js";
 import { parseEnvFile, setSourceRoot } from "../src/cli/update/env-file.js";
+import { LAUNCHER_SOURCE } from "../src/cli/update/launcher.js";
 import { concurrencyTarget, schemaVersion, withDatabase } from "../src/cli/update/live-db.js";
 import { withoutCredentials } from "../src/cli/update/source-tree.js";
 import { readState } from "../src/cli/update/state.js";
@@ -172,6 +173,11 @@ test(
       d.services.schemas.set(d.oldRoot, SCHEMA_VERSION);
       const current = await cli(["update", "--yes"], d.deps());
       expect(current.stdout).toContain("Up to date: 0.2.0 is the latest release (v0.2.0)");
+      // Nothing to update, but `parang update` still installs the launcher of the deployed version.
+      const launcher = join(d.home, ".local", "bin", "parang");
+      expect(current.stdout).toContain(`launcher ${launcher} written: parang runs the deployed version`);
+      expect(readFileSync(launcher, "utf8")).toBe(readFileSync(LAUNCHER_SOURCE, "utf8"));
+      expect((await cli(["update", "--yes"], d.deps())).stdout).toContain(`launcher ${launcher} is current`);
       expect((await cli(["update", "--to", "v0.1.0", "--yes"], d.deps())).stderr).toBe(
         "FAILED: v0.1.0 is not newer than the running 0.2.0; to go back, use parang update --rollback\n",
       );

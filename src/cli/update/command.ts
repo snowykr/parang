@@ -6,6 +6,7 @@ import { acquireNativeFileLock } from "../../runtime/native-child-process.js";
 import { parangRevision } from "../../version.js";
 import { type BackupMeta, readBackup, readHead, readPublishedHeads } from "./backups.js";
 import { readEnvFile } from "./env-file.js";
+import { launcherNote } from "./launcher.js";
 import { schemaVersion, vacuumInto, withDatabase } from "./live-db.js";
 import { type RunnerDeps, recoverUpdate, runRollback, runUpdate } from "./runner.js";
 import {
@@ -160,7 +161,13 @@ function settingsOf(deps: UpdateDeps, deployment: Deployment, options: UpdateOpt
     stableMs: secondsFromEnvironment(deps.environment, "PARANG_UPDATE_STABLE_SECONDS", 20),
     startTimeoutMs: secondsFromEnvironment(deps.environment, "PARANG_UPDATE_START_TIMEOUT_SECONDS", 600),
     pollMs: secondsFromEnvironment(deps.environment, "PARANG_UPDATE_POLL_SECONDS", 2),
+    launcherPath: launcherPathOf(deps, deployment),
   };
+}
+
+/** The `parang` launcher: next to the stager in ~/.local/bin unless PARANG_UPDATE_LAUNCHER names another path. */
+function launcherPathOf(deps: UpdateDeps, deployment: Deployment): string {
+  return deps.environment.PARANG_UPDATE_LAUNCHER || join(dirname(deployment.stagerPath), "parang");
 }
 
 /** Refuses anything but the two user units: a system-unit deployment is upgraded by hand. */
@@ -541,7 +548,7 @@ export type UpdateResult =
       readonly updateAvailable: boolean;
     }
   | { readonly mode: "dry-run"; readonly preflight: Preflight }
-  | { readonly mode: "up-to-date"; readonly preflight: Preflight }
+  | { readonly mode: "up-to-date"; readonly preflight: Preflight; readonly launcher: string }
   | { readonly mode: "recovered"; readonly recovered: readonly UpdateState[] }
   | {
       readonly mode: "scheduled" | "foreground" | "run" | "status" | "cancel";
@@ -597,7 +604,13 @@ async function prepareUpdate(
   options: UpdateOptions,
 ): Promise<UpdateResult | { readonly state: UpdateState }> {
   const checked = await preflight(deps, deployment, options);
-  if (checked.upToDate || checked.target === undefined) return { mode: "up-to-date", preflight: checked };
+  if (checked.upToDate || checked.target === undefined)
+    // Nothing to update, but the launcher is installed (or reported) all the same.
+    return {
+      mode: "up-to-date",
+      preflight: checked,
+      launcher: await launcherNote(launcherPathOf(deps, deployment)),
+    };
   for (const line of checked.checks) deps.log(`ok: ${line}`);
   for (const warning of checked.warnings) deps.log(`warning: ${warning}`);
   await confirmOrRefuse(

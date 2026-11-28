@@ -1073,11 +1073,21 @@ has its own budget of three (`publication_retry_exhausted`).
 
 `parang update` upgrades the user-unit deployment ("User-service installation")
 to a GitHub release by itself. It is refused on the system units, which are
-upgraded by hand (see the appendix). Run it as the service user from the
-current source tree, the one `PARANG_SOURCE_ROOT` names
+upgraded by hand (see the appendix). Run it as the service user. The first
+time, run it from the current source tree, the one `PARANG_SOURCE_ROOT` names
 (`<PARANG_BUN_SOURCE> run src/cli/bin.ts update`): a `parang` installed from
-0.1.0 has no `update`, and `update` does not reinstall the CLI. The examples
-below write `parang update` for short. It reads the deployment from
+0.1.0 has no `update`. Each update and rollback then ends by writing the
+launcher `~/.local/bin/parang` (next to the stager; `PARANG_UPDATE_LAUNCHER`
+for another path), and an `update` that finds nothing newer writes it too. The
+launcher is a POSIX `sh` script (`systemd/user/parang` in the tree) that reads
+`PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the environment file
+(`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`) at every run and
+execs `"$PARANG_BUN_SOURCE" "$PARANG_SOURCE_ROOT/src/cli/bin.ts"`, so `parang`
+is always the CLI of the deployed version and follows updates and rollbacks
+without being rewritten. A file at that path without the `# parang-launcher-v1`
+line, or a link there, is not replaced: the update reports
+`left ~/.local/bin/parang alone` and completes. The examples below write
+`parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
 shell, and uses `gh` with that user's login, since the repository is private.
 
@@ -1385,9 +1395,11 @@ Each step gives the user-unit command first.
 The steps use the dashboard for concurrency, repositories and Retry. The CLI's
 control commands (`parang runtime concurrency set`, `parang review retry`,
 `parang repo list`, …) are an alternative on the host, where they run against the
-deployment's database with no control endpoint. A `parang` installed from 0.1.0
-predates this, and a CLI of another schema version refuses the database; run
-the CLI of the running version (`bun run src/cli/bin.ts` in `PARANG_SOURCE_ROOT`).
+deployment's database with no control endpoint. The launcher `parang update`
+installs (`~/.local/bin/parang`, see "Updating") always runs the CLI of the
+running version; before it is installed, run `bun run src/cli/bin.ts` in
+`PARANG_SOURCE_ROOT` (a `parang` installed from 0.1.0 predates this, and a CLI
+of another schema version refuses the database).
 `version` (`--version`), `update`, `config validate`, `daemon`, `review-worker`
 and the offline recovery commands (`repo bind-host`, `repo recovery-list`,
 `repo attest-publication`) need no daemon either.
