@@ -1399,7 +1399,7 @@ test.concurrent(
     const result = await runRealReview([initialTask, awaitCritics, followup("bounded"), awaitCritics, final]);
     // The review session's SDK refuses forked context itself; the coordinator just carries on.
     const coordinator = result.requests.filter((request) => !request.critic);
-    expect(coordinator.at(-1)?.toolResults[3]).toContain("Cannot inherit parent context for task(s) F1");
+    expect(coordinator.at(-1)?.toolResults[2]).toContain("Cannot inherit parent context for task(s) F1");
     expectFollowupAdmitted(result, 5);
   },
   RUN_TIMEOUT,

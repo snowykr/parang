@@ -182,7 +182,8 @@ function lastYield(progress: Record<string, unknown> | undefined): Record<string
  * last yield is a successful one with data that is not a placeholder. The SDK
  * then still hands the coordinator that data in the critic's output; only its
  * exit status is a failure (a terminal failure after the yield, or a schema the
- * coordinator set). Reads the yield's status and data shape, never its content.
+ * coordinator set). Reads the yield's status, and its data only for the
+ * placeholder check; nothing is kept.
  */
 function submittedThenFailed(status: unknown, progress: Record<string, unknown> | undefined): boolean {
   if (status !== "failed" || !progress) return false;
