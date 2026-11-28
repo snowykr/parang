@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 96;
+export const SCHEMA_VERSION = 97;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -3272,6 +3272,10 @@ CREATE INDEX completed_review_snapshots_auto_coverage
   ON completed_review_snapshots(repository_id, pull_request_number, head_sha, github_host, publisher_user_id)
   WHERE verified_comment_review = 1;
 `,
+  },
+  {
+    version: 97,
+    sql: "ALTER TABLE repositories DROP COLUMN comment_on_self_review;",
   },
 ];
 /*

@@ -103,7 +103,6 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     autoSelfReview: repository.autoSelfReview !== false,
     requirePassedCi: requiresPassedCi(repository),
     requiredCiChecks: repository.requiredCiChecks ?? [],
-    commentOnSelfReview: repository.commentOnSelfReview !== false,
     useWebhook: repository.useWebhook === true,
     ciSource: repository.ciSource ?? "rest_check_runs",
 
@@ -140,7 +139,6 @@ const policyPatchKeys = [
   "useWebhook",
   "requirePassedCi",
   "requiredCiChecks",
-  "commentOnSelfReview",
   "ciSource",
 ] as const;
 
@@ -154,7 +152,7 @@ function invalidPolicyPatch(patch: unknown): boolean {
   )
     return true;
   if (Object.keys(value).length === 0) return true;
-  for (const key of ["enabled", "autoSelfReview", "useWebhook", "requirePassedCi", "commentOnSelfReview"] as const)
+  for (const key of ["enabled", "autoSelfReview", "useWebhook", "requirePassedCi"] as const)
     if (Object.hasOwn(value, key) && typeof value[key] !== "boolean") return true;
   if (Object.hasOwn(value, "requiredCiChecks")) {
     const checks = value.requiredCiChecks;

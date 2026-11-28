@@ -129,7 +129,6 @@ const autoSelfRepository = {
   enabled: true,
   githubHost: "github.com",
   autoSelfReview: true,
-  commentOnSelfReview: true,
   requirePassedCi: true,
   reviewConfigId: reviewIdentity.reviewConfigId,
 };
@@ -163,7 +162,7 @@ function autoSelfIdentity(headSha = "a".repeat(40), pullRequestNumber = 7) {
   };
 }
 
-for (const column of ["auto_self_review", "enabled", "listed", "comment_on_self_review"] as const) {
+for (const column of ["auto_self_review", "enabled", "listed"] as const) {
   test(`auto-self ${column} OFF fences fresh CI and forced direct admission but not admitted retry/claim`, () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -264,11 +263,19 @@ for (const column of ["auto_self_review", "enabled", "listed", "comment_on_self_
   });
 }
 
-for (const state of ["QUEUED", "RUNNING"] as const) {
-  test(`auto-self ${state} policy replacement retains exact durable principal, epoch and priority with all flags ON`, () => {
-    const database = new ParangDatabase(":memory:");
+for (const [state, autoSelfReview] of [
+  ["QUEUED", true],
+  ["RUNNING", true],
+  ["QUEUED", false],
+  ["RUNNING", false],
+  ["RETRY", false],
+] as const) {
+  test(`auto-self ${state} policy replacement after restart retains exact principal, epoch and priority with scheduling ${autoSelfReview ? "ON" : "OFF"}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-auto-self-identity-restart-"));
+    const path = join(root, "parang.sqlite");
+    let database = new ParangDatabase(path);
     try {
-      const repositories = new Repositories(database);
+      let repositories = new Repositories(database);
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
@@ -284,12 +291,17 @@ for (const state of ["QUEUED", "RUNNING"] as const) {
         "auto_self",
       );
       if (!initial) throw new Error("expected initial auto-self admission");
-      const running = state === "RUNNING" ? repositories.claimNextReviewJob() : undefined;
-      if (state === "RUNNING" && !running?.claimToken) throw new Error("expected initial auto-self claim");
+      const running = state !== "QUEUED" ? repositories.claimNextReviewJob() : undefined;
+      if (state !== "QUEUED" && !running?.claimToken) throw new Error("expected initial auto-self claim");
+      if (state === "RETRY") expect(deferClaimedReview(repositories, running!)).toBeTrue();
+      repositories.upsertRepository({ ...autoSelfRepository, autoSelfReview });
       const projection = database.sqlite.query("SELECT * FROM review_requests").all();
+      database.close();
+      database = new ParangDatabase(path);
+      repositories = new Repositories(database);
       const nextConfigId = "f".repeat(64);
       const nextPolicyDigest = "1".repeat(64);
-      expect(repositories.reconcileRepositoryPolicy(repository.id, nextConfigId, true, nextPolicyDigest)).toBeTrue();
+      expect(repositories.reconcileRepositoryPolicy(repository.id, nextConfigId, nextPolicyDigest)).toBeTrue();
       const replacement = repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha);
       expect(replacement).toMatchObject({
         state: "QUEUED",
@@ -317,7 +329,13 @@ for (const state of ["QUEUED", "RUNNING"] as const) {
           database.sqlite
             .query("SELECT state, outcome_kind, outcome_code FROM review_runs WHERE job_id = ?")
             .all(initial.id),
-        ).toEqual([{ state: "CANCELLED", outcome_kind: "claim_cancelled", outcome_code: "superseded_evidence_epoch" }]);
+        ).toEqual([
+          {
+            state: "CANCELLED",
+            outcome_kind: state === "RETRY" ? "runtime_failure" : "claim_cancelled",
+            outcome_code: state === "RETRY" ? "runtime_failure" : "superseded_evidence_epoch",
+          },
+        ]);
       }
       expect(repositories.claimNextReviewJob()).toMatchObject({
         id: replacement!.id,
@@ -331,7 +349,6 @@ for (const state of ["QUEUED", "RUNNING"] as const) {
         repositories.reconcileRepositoryPolicy(
           repository.id,
           reviewIdentity.reviewConfigId,
-          true,
           reviewIdentity.reviewConfigId,
         ),
       ).toBeTrue();
@@ -346,13 +363,241 @@ for (const state of ["QUEUED", "RUNNING"] as const) {
       });
       expect(returned!.evidenceEpoch).toEqual(expect.any(String));
       expect(repositories.claimNextReviewJob()).toMatchObject({ id: initial.id, requestAuthority: "auto_self" });
+      if (!autoSelfReview) {
+        // A successor head is new work, not a continuation of this admitted epoch.
+        const next = autoSelfRequest("9".repeat(40));
+        repositories.upsertReviewRequest(next);
+        expect(
+          repositories.recordCiAndEnqueue(
+            repository.id,
+            7,
+            next.headSha,
+            "PASSED",
+            undefined,
+            autoSelfIdentity(next.headSha),
+            false,
+            true,
+            0,
+            undefined,
+            undefined,
+            "auto_self",
+          ),
+        ).toBeNull();
+        expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 2 });
+      }
+    } finally {
+      database.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("auto-self identity recovery with scheduling OFF uses the admitted source, not an older destination's manual authority", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(autoSelfRepository);
+    const request = autoSelfRequest();
+    repositories.upsertReviewRequest(request);
+    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    const manual = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      request.headSha,
+      { ...reviewIdentity, requestEpoch: "2026-11-01T00:00:00.000Z" },
+      undefined,
+      false,
+      17,
+      "manual",
+    );
+    if (!manual) throw new Error("expected historical manual admission");
+    const nextConfigId = "f".repeat(64);
+    const nextPolicyDigest = "1".repeat(64);
+    expect(repositories.reconcileRepositoryPolicy(repository.id, nextConfigId, nextPolicyDigest)).toBeTrue();
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected successor manual claim");
+    repositories.cancelReviewJob(running.id, running.claimToken, "pull_request_draft");
+    const admitted = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      request.headSha,
+      { ...autoSelfIdentity(), reviewConfigId: nextConfigId, policyDigest: nextPolicyDigest },
+      undefined,
+      true,
+      17,
+      "auto_self",
+    );
+    expect(admitted).toMatchObject({
+      state: "QUEUED",
+      requestAuthority: "auto_self",
+      requestEpoch: request.requestEpoch,
+    });
+    repositories.upsertRepository({
+      ...autoSelfRepository,
+      autoSelfReview: false,
+      reviewConfigId: nextConfigId,
+      policyDigest: nextPolicyDigest,
+    });
+    expect(
+      repositories.reconcileRepositoryPolicy(
+        repository.id,
+        reviewIdentity.reviewConfigId,
+        reviewIdentity.reviewConfigId,
+      ),
+    ).toBeTrue();
+    expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toMatchObject({
+      id: manual.id,
+      state: "QUEUED",
+      requestAuthority: "auto_self",
+      requestEpoch: request.requestEpoch,
+    });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: manual.id,
+      requestAuthority: "auto_self",
+      requestEpoch: request.requestEpoch,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("auto-self identity recovery with scheduling OFF never rewrites a completed destination", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(autoSelfRepository);
+    const request = autoSelfRequest();
+    repositories.upsertReviewRequest(request);
+    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    const initial = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      request.headSha,
+      autoSelfIdentity(),
+      undefined,
+      false,
+      17,
+      "auto_self",
+    );
+    if (!initial) throw new Error("expected initial auto-self admission");
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected initial auto-self claim");
+    repositories.completeReviewJob(running.id, running.claimToken, "APPROVED", { reason: "analysis completed" });
+    const completed = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(initial.id);
+    const completedRuns = database.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").all(initial.id);
+    const nextConfigId = "f".repeat(64);
+    const nextPolicyDigest = "1".repeat(64);
+    repositories.upsertRepository({
+      ...autoSelfRepository,
+      reviewConfigId: nextConfigId,
+      policyDigest: nextPolicyDigest,
+    });
+    const replacement = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      request.headSha,
+      { ...autoSelfIdentity(), reviewConfigId: nextConfigId, policyDigest: nextPolicyDigest },
+      undefined,
+      false,
+      17,
+      "auto_self",
+    );
+    if (!replacement) throw new Error("expected successor identity admission");
+    repositories.upsertRepository({
+      ...autoSelfRepository,
+      autoSelfReview: false,
+      reviewConfigId: nextConfigId,
+      policyDigest: nextPolicyDigest,
+    });
+    expect(
+      repositories.reconcileRepositoryPolicy(
+        repository.id,
+        reviewIdentity.reviewConfigId,
+        reviewIdentity.reviewConfigId,
+      ),
+    ).toBeTrue();
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(initial.id)).toEqual(completed);
+    expect(database.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").all(initial.id)).toEqual(completedRuns);
+    expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
+    expect(
+      database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(replacement.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "review_config_changed" });
+  } finally {
+    database.close();
+  }
+});
+
+for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "ABSENT"] as const) {
+  test(`auto-self identity recovery with scheduling OFF preserves ${state} owner and proof history`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(autoSelfRepository);
+      const request = autoSelfRequest();
+      repositories.upsertReviewRequest(request);
+      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      const initial = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        request.headSha,
+        autoSelfIdentity(),
+        undefined,
+        false,
+        17,
+        "auto_self",
+      );
+      const running = repositories.claimNextReviewJob();
+      if (!initial || !running?.claimToken || !running.evidenceEpoch) throw new Error("expected publication owner");
+      const identity: PublicationIntentV2Identity = {
+        ...autoSelfIdentity(),
+        channel: "review",
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: request.headSha,
+        verdict: "APPROVED",
+        evidenceEpoch: running.evidenceEpoch,
+        ciFingerprint: running.ciFingerprint!,
+        policyDigest: running.policyDigest!,
+        descriptionSnapshotKey: makeDescriptionSnapshotKey({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: request.headSha,
+          ...reviewIdentity,
+        }),
+      };
+      const action = insertV91PublicationFixture(database, {
+        ...identity,
+        body: `historical auto-self proof\n${publicationMarkerV2(identity)}`,
+      });
+      database.sqlite.query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ?").run(action.intentId);
+      database.sqlite
+        .query(`UPDATE action_reservations SET owner_job_id = ?, owner_job_epoch = ?,
+        owner_claim_token = ?, state = 'RESERVED' WHERE id = ?`)
+        .run(running.id, running.evidenceEpoch, running.claimToken, action.actionId);
+      withV91PublisherRules(database, () =>
+        database.sqlite
+          .query(`UPDATE action_reservations SET state = 'POST_FENCED',
+        publication_target = 'pr_comment', publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?`)
+          .run(new Date().toISOString(), action.actionId),
+      );
+      database.sqlite.query("UPDATE action_reservations SET state = ? WHERE id = ?").run(state, action.actionId);
+      repositories.upsertRepository({ ...autoSelfRepository, autoSelfReview: false });
+      const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+      const runs = database.sqlite.query("SELECT * FROM review_runs").all();
+      const actions = database.sqlite.query("SELECT * FROM action_reservations").all();
+      const intents = database.sqlite.query("SELECT * FROM review_publication_intents").all();
+      expect(repositories.reconcileRepositoryPolicy(repository.id, "f".repeat(64), "1".repeat(64))).toBeTrue();
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+      expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
+      expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual(actions);
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual(intents);
     } finally {
       database.close();
     }
   });
 }
 
-for (const column of ["auto_self_review", "enabled", "listed", "comment_on_self_review"] as const) {
+for (const column of ["enabled", "listed"] as const) {
   test(`auto-self policy replacement back to an old identity cannot bypass ${column} OFF as a retry`, () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -372,16 +617,15 @@ for (const column of ["auto_self_review", "enabled", "listed", "comment_on_self_
         "auto_self",
       );
       if (!initial) throw new Error("expected initial auto-self admission");
-      expect(repositories.reconcileRepositoryPolicy(repository.id, "f".repeat(64), true, "1".repeat(64))).toBeTrue();
+      expect(repositories.reconcileRepositoryPolicy(repository.id, "f".repeat(64), "1".repeat(64))).toBeTrue();
       const replacement = repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha);
       if (!replacement) throw new Error("expected ON policy replacement");
       const retired = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(initial.id);
-      database.sqlite.exec(`UPDATE repositories SET ${column} = 0`);
+      database.sqlite.exec(`UPDATE repositories SET ${column} = 0, auto_self_review = 0`);
       expect(
         repositories.reconcileRepositoryPolicy(
           repository.id,
           reviewIdentity.reviewConfigId,
-          column !== "comment_on_self_review",
           reviewIdentity.reviewConfigId,
         ),
       ).toBeTrue();
@@ -423,7 +667,7 @@ for (const running of [false, true]) {
       const nextPolicyDigest = "1".repeat(64);
       expect(
         repositories.applyRepositoryPolicy(repository.id, (current) => ({
-          input: { ...current, requirePassedCi: true, policyDigest: nextPolicyDigest },
+          input: { ...current, autoSelfReview: false, requirePassedCi: true, policyDigest: nextPolicyDigest },
           nextReviewConfigId: nextConfigId,
           webhookIntent: undefined,
         })),
@@ -439,6 +683,10 @@ for (const running of [false, true]) {
       ).toEqual({ state: "CANCELLED", completion_code: "review_config_changed" });
       expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
       expect(repositories.claimNextReviewJob()).toBeNull();
+      repositories.upsertRepository({
+        ...repositories.getRepository(repository.id)!,
+        autoSelfReview: true,
+      });
       const admitted = repositories.recordCiAndEnqueue(
         repository.id,
         7,
@@ -466,8 +714,8 @@ for (const running of [false, true]) {
   });
 }
 
-for (const mismatch of ["authority", "principal", "cleared"] as const) {
-  test(`auto-self policy replacement rejects durable ${mismatch} mismatch instead of inventing principal evidence`, () => {
+for (const mismatch of ["authority", "principal", "cleared", "host", "coverage"] as const) {
+  test(`auto-self policy replacement with scheduling OFF rejects durable ${mismatch} mismatch instead of inventing evidence`, () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
@@ -486,7 +734,22 @@ for (const mismatch of ["authority", "principal", "cleared"] as const) {
         "auto_self",
       );
       if (!initial) throw new Error("expected initial auto-self admission");
-      if (mismatch === "cleared") {
+      repositories.upsertRepository({ ...autoSelfRepository, autoSelfReview: false });
+      if (mismatch === "host") {
+        database.sqlite.exec("UPDATE repositories SET github_host = 'ghe.example.com'");
+      } else if (mismatch === "coverage") {
+        repositories.recordCompletedReviewSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: request.headSha,
+          status: "RESOLVED",
+          reviewState: "COMMENTED",
+          verifiedCommentReview: true,
+          publisherUserId: autoSelfPrincipal.userId,
+          githubHost: autoSelfPrincipal.host,
+          submittedAt: "2026-11-01T00:00:00.000Z",
+        });
+      } else if (mismatch === "cleared") {
         repositories.clearReviewRequest(repository.id, 7, "projection_hidden", request.headSha, "auto_self");
       } else if (mismatch === "authority") {
         repositories.upsertReviewRequest({
@@ -507,7 +770,7 @@ for (const mismatch of ["authority", "principal", "cleared"] as const) {
           }),
         });
       }
-      expect(repositories.reconcileRepositoryPolicy(repository.id, "2".repeat(64), true, "3".repeat(64))).toBeTrue();
+      expect(repositories.reconcileRepositoryPolicy(repository.id, "2".repeat(64), "3".repeat(64))).toBeTrue();
       expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
       expect(
         database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(initial.id),
@@ -1574,7 +1837,6 @@ test("repository CI policy persists and permits a failing exact head without rev
         webhookAttempts: 0,
         requirePassedCi: false,
         requiredCiChecks: [],
-        commentOnSelfReview: true,
         autoSelfReview: true,
       },
     ]);
@@ -1588,21 +1850,17 @@ test("repository CI policy persists and permits a failing exact head without rev
     database.close();
   }
 });
-test("repository review policy persists durable comment fallback configuration", () => {
+test("repository review policy persists required CI checks", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, requiredCiChecks: ["unit", "lint"], commentOnSelfReview: false });
-    expect(repositories.listRepositories()).toMatchObject([
-      { ...repository, requiredCiChecks: ["unit", "lint"], commentOnSelfReview: false },
-    ]);
+    repositories.upsertRepository({ ...repository, requiredCiChecks: ["unit", "lint"] });
+    expect(repositories.listRepositories()).toMatchObject([{ ...repository, requiredCiChecks: ["unit", "lint"] }]);
     expect(
       database.sqlite
-        .query<{ required_ci_checks: string; comment_on_self_review: number }, [string]>(
-          "SELECT required_ci_checks, comment_on_self_review FROM repositories WHERE id = ?",
-        )
+        .query<{ required_ci_checks: string }, [string]>("SELECT required_ci_checks FROM repositories WHERE id = ?")
         .get(repository.id),
-    ).toEqual({ required_ci_checks: '["unit","lint"]', comment_on_self_review: 0 });
+    ).toEqual({ required_ci_checks: '["unit","lint"]' });
   } finally {
     database.close();
   }
@@ -1671,7 +1929,6 @@ test("contiguous storage migrations preserve existing repositories", async () =>
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({
       requiredCiChecks: [],
-      commentOnSelfReview: true,
       useWebhook: false,
       ciSource: "rest_check_runs",
       webhookState: "disabled",

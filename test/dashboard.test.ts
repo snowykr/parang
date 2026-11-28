@@ -201,23 +201,21 @@ test("Settings renders repository controls and discovery errors without queue co
     "Require passed CI",
     "Webhook",
     "Auto self-review",
-    "Self-review COMMENT",
     "CI source",
     "Required checks",
     "",
   ]);
   const cells = table.children[0]!.children[0]!.children;
-  expect(cells).toHaveLength(9);
+  expect(cells).toHaveLength(8);
   expect(cells[0]!.children[0]!.textContent).toBe("acme/widget");
   expect(cells[0]!.children[1]!.textContent).toBe("Reading CI fails: rate limited");
   expect(cells[1]!.children[0]!.children[0]!.dataset.enabled).toBe("true");
   expect(cells[2]!.dataset.policyCell).toBe("true");
   expect(cells[3]!.dataset.webhookCell).toBe("true");
   expect(cells[4]!.children[0]!.children[0]!.dataset.autoSelfReview).toBe("true");
-  expect(cells[5]!.children[0]!.children[0]!.dataset.commentOnSelfReview).toBe("true");
-  expect(cells[6]!.children[0]!.dataset.ciSource).toBe("true");
-  expect(cells[7]!.children[0]!.dataset.requiredCiChecks).toBe("true");
-  expect(cells[8]!.children[0]!.textContent).toBe("Remove");
+  expect(cells[5]!.children[0]!.dataset.ciSource).toBe("true");
+  expect(cells[6]!.children[0]!.dataset.requiredCiChecks).toBe("true");
+  expect(cells[7]!.children[0]!.textContent).toBe("Remove");
 });
 
 test("Settings retains the repositories panel, hash and navigation behavior", async () => {
@@ -2212,11 +2210,13 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("auto.dataset.autoSelfReview='true'");
   expect(page).toContain("auto.checked=repo.autoSelfReview===true");
   expect(page).toContain("auto.setAttribute('aria-label','Auto self-review for '+label)");
-  expect(page).toContain("<th>Auto self-review</th><th>Self-review COMMENT</th>");
+  expect(page).toContain("<th>Auto self-review</th><th>CI source</th>");
+  expect(page).not.toContain("Self-review COMMENT");
+  expect(page).not.toContain("Comment on self review");
+  expect(page).not.toContain("commentOnSelfReview");
   expect(page).toContain(
     '<label class="check"><input name="autoSelfReview" type="checkbox" checked> Auto self-review</label>',
   );
-  expect(page).toContain("self.dataset.commentOnSelfReview='true'");
   expect(page).toContain("ci.dataset.ciSource='true'");
   expect(page).toContain("checks.dataset.requiredCiChecks='true'");
   expect(page).not.toContain("config.toml is not used for these settings");
@@ -2278,7 +2278,6 @@ test("dashboard exposes strict administration controls and renders the PR card U
           enabled: false,
           requirePassedCi: false,
           autoSelfReview: true,
-          commentOnSelfReview: true,
         }),
       )
     ).status,
@@ -2294,7 +2293,6 @@ test("dashboard exposes strict administration controls and renders the PR card U
       enabled: false,
       requirePassedCi: false,
       autoSelfReview: true,
-      commentOnSelfReview: true,
       useWebhook: false,
       ciSource: "rest_check_runs",
       requiredCiChecks: [],
@@ -2307,7 +2305,6 @@ test("dashboard exposes strict administration controls and renders the PR card U
       enabled: true,
       requirePassedCi: true,
       autoSelfReview: true,
-      commentOnSelfReview: true,
     },
     {
       repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
@@ -2315,7 +2312,6 @@ test("dashboard exposes strict administration controls and renders the PR card U
       enabled: true,
       requirePassedCi: true,
       autoSelfReview: true,
-      commentOnSelfReview: true,
     },
     {
       repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
@@ -2323,7 +2319,6 @@ test("dashboard exposes strict administration controls and renders the PR card U
       enabled: true,
       requirePassedCi: true,
       autoSelfReview: true,
-      commentOnSelfReview: true,
     },
     {
       repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
@@ -2331,7 +2326,6 @@ test("dashboard exposes strict administration controls and renders the PR card U
       enabled: true,
       requirePassedCi: true,
       autoSelfReview: true,
-      commentOnSelfReview: true,
     },
     {
       repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
@@ -2339,7 +2333,6 @@ test("dashboard exposes strict administration controls and renders the PR card U
       enabled: true,
       requirePassedCi: true,
       autoSelfReview: true,
-      commentOnSelfReview: true,
     },
     {
       repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
@@ -2347,11 +2340,24 @@ test("dashboard exposes strict administration controls and renders the PR card U
       enabled: true,
       requirePassedCi: true,
       autoSelfReview: true,
-      commentOnSelfReview: true,
       id: "legacy",
     },
   ]) {
     expect((await dashboard(request("/dashboard/api/repositories", "POST", body))).status).toBe(400);
+  }
+  for (const commentOnSelfReview of [false, true]) {
+    const rejected = await dashboard(
+      request("/dashboard/api/repositories", "POST", {
+        repositoryUrl: "https://github.com/acme/retired-setting",
+        defaultBranch: "main",
+        enabled: true,
+        requirePassedCi: true,
+        autoSelfReview: true,
+        commentOnSelfReview,
+      }),
+    );
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toEqual({ error: "invalid_repository" });
   }
   expect(added).toHaveLength(1);
   expect((await dashboard(request("/dashboard/api/repositories/custom%2Fid", "DELETE"))).status).toBe(200);
@@ -2389,7 +2395,6 @@ test("dashboard repository admission is bound to the configured provider host", 
         enabled: true,
         requirePassedCi: true,
         autoSelfReview: true,
-        commentOnSelfReview: true,
       }),
     });
   expect((await dashboard(post("https://github.com/acme/widget"))).status).toBe(400);
@@ -2412,7 +2417,6 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
       requirePassedCi: true,
       requiredCiChecks: ["security"],
       ciSource: "graphql_status_check_rollup",
-      commentOnSelfReview: true,
       useWebhook: true,
     };
     repositories.createRepository({
@@ -2453,7 +2457,6 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
             enabled: true,
             requirePassedCi: false,
             autoSelfReview: true,
-            commentOnSelfReview: false,
           }),
         }),
       );
@@ -2502,7 +2505,6 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
         requiredCiChecks: ["security"],
         ciSource: "graphql_status_check_rollup",
         autoSelfReview: false,
-        commentOnSelfReview: true,
       };
       const reviewConfigId = policyReviewConfigId(repository, "github.com");
       repositories.createRepository({ ...repository, reviewConfigId, githubHost: "github.com" });
@@ -2543,7 +2545,6 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
             enabled: true,
             requirePassedCi: false,
             autoSelfReview: true,
-            commentOnSelfReview: false,
           }),
         });
       for (const urlExternalId of [externalId.toLowerCase(), externalId]) {
@@ -2567,7 +2568,6 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
             ciSource: "graphql_status_check_rollup",
             useWebhook: disabled.useWebhook,
             autoSelfReview: false,
-            commentOnSelfReview: true,
             reviewConfigId,
           },
         ]);
@@ -2617,7 +2617,6 @@ test("dashboard repository creation never reports a derived ID for a conflicting
           enabled: false,
           requirePassedCi: true,
           autoSelfReview: true,
-          commentOnSelfReview: true,
         }),
       });
 
@@ -2660,7 +2659,6 @@ test("dashboard repository creation enforces canonical GitHub URLs before adapte
     enabled: true,
     requirePassedCi: true,
     autoSelfReview: true,
-    commentOnSelfReview: true,
   });
   const request = (value: Record<string, unknown>) =>
     new Request("http://localhost/dashboard/api/repositories", {
@@ -2717,7 +2715,8 @@ test("dashboard repository creation enforces canonical GitHub URLs before adapte
   expect((await dashboard(request({ ...body("https://github.com/acme/widget"), autoSelfReview: false }))).status).toBe(
     201,
   );
-  expect(added.at(-1)).toMatchObject({ autoSelfReview: false, commentOnSelfReview: true });
+  expect(added.at(-1)).toMatchObject({ autoSelfReview: false });
+  expect(added.at(-1)).not.toHaveProperty("commentOnSelfReview");
 
   const unavailable = handler();
   expect((await unavailable(request({ repositoryUrl: "not a URL" }))).status).toBe(400);
@@ -2739,7 +2738,6 @@ test("dashboard repository form submits only the URL creation contract", async (
       enabled: { checked: false },
       requirePassedCi: { checked: false },
       autoSelfReview: { checked: false },
-      commentOnSelfReview: { checked: false },
     },
     reset: () => resets++,
     onsubmit: undefined as undefined | ((event: { preventDefault(): void; currentTarget: unknown }) => Promise<void>),
@@ -2760,7 +2758,6 @@ test("dashboard repository form submits only the URL creation contract", async (
           enabled: null,
           requirePassedCi: "on",
           autoSelfReview: null,
-          commentOnSelfReview: null,
         }[name] ?? null
       );
     }
@@ -2796,7 +2793,6 @@ test("dashboard repository form submits only the URL creation contract", async (
         enabled: false,
         requirePassedCi: true,
         autoSelfReview: false,
-        commentOnSelfReview: false,
       },
     },
   ]);
@@ -2806,21 +2802,18 @@ test("dashboard repository form submits only the URL creation contract", async (
     enabled: { checked: true },
     requirePassedCi: { checked: true },
     autoSelfReview: { checked: true },
-    commentOnSelfReview: { checked: true },
   });
   expect(refreshes).toBe(1);
   expect(message.error).toBeFalse();
 
   rejectSave = true;
   form.elements.autoSelfReview.checked = false;
-  form.elements.commentOnSelfReview.checked = false;
   event.currentTarget = form;
   await submit(event);
   expect(message).toEqual({ textContent: "Registration failed.", error: true });
   expect(resets).toBe(1);
   expect(refreshes).toBe(1);
   expect(form.elements.autoSelfReview.checked).toBeFalse();
-  expect(form.elements.commentOnSelfReview.checked).toBeFalse();
 });
 
 test("dashboard auto self-review control saves only scheduling, reloads OFF, and rolls back failures independently", async () => {
@@ -2857,13 +2850,8 @@ test("dashboard auto self-review control saves only scheduling, reloads OFF, and
     }
   }
   const descendants = (element: FakeElement): FakeElement[] => [element, ...element.childNodes.flatMap(descendants)];
-  for (const [enabled, commentOnSelfReview] of [
-    [false, true],
-    [true, false],
-    [false, false],
-    [true, true],
-  ] as const) {
-    const repository = { id: "repo", externalId: "acme/repo", enabled, autoSelfReview: false, commentOnSelfReview };
+  for (const enabled of [false, true]) {
+    const repository = { id: "repo", externalId: "acme/repo", enabled, autoSelfReview: false };
     const root = new FakeElement("div");
     const message = new FakeElement("p");
     const messages: Array<{ text: string; error: boolean }> = [];
@@ -2908,7 +2896,7 @@ test("dashboard auto self-review control saves only scheduling, reloads OFF, and
     expect(auto.attributes.get("aria-label")).toBe("Auto self-review for acme/repo");
     expect(auto.checked).toBeFalse();
     expect(auto.disabled).toBeFalse();
-    expect(control("commentOnSelfReview").checked).toBe(commentOnSelfReview);
+    expect(descendants(root).some((node) => node.dataset.commentOnSelfReview !== undefined)).toBeFalse();
     auto.checked = true;
     const saving = change(auto);
     expect(auto.disabled).toBeTrue();
@@ -2916,9 +2904,9 @@ test("dashboard auto self-review control saves only scheduling, reloads OFF, and
     expect(auto.disabled).toBeFalse();
     expect(updates).toEqual([{ repositoryId: "repo", autoSelfReview: true }]);
     expect(control("autoSelfReview").checked).toBeTrue();
-    expect(repository).toMatchObject({ enabled, commentOnSelfReview, autoSelfReview: true });
+    expect(repository).toMatchObject({ enabled, autoSelfReview: true });
     expect(messages.at(-1)).toEqual({
-      text: "Auto self-review on. New self reviews also require Automatic reviews and Self-review COMMENT.",
+      text: "Auto self-review on. New self reviews also require Automatic reviews.",
       error: false,
     });
 
@@ -2930,14 +2918,14 @@ test("dashboard auto self-review control saves only scheduling, reloads OFF, and
     expect(failed.checked).toBeTrue();
     expect(failed.disabled).toBeFalse();
     expect(messages.slice(priorMessages)).toEqual([{ text: "Scheduling save failed.", error: true }]);
-    expect(repository).toMatchObject({ enabled, commentOnSelfReview, autoSelfReview: true });
+    expect(repository).toMatchObject({ enabled, autoSelfReview: true });
 
     rejectSave = false;
     failed.checked = false;
     await change(failed);
     await render();
     expect(control("autoSelfReview").checked).toBeFalse();
-    expect(control("commentOnSelfReview").checked).toBe(commentOnSelfReview);
+    expect(descendants(root).some((node) => node.dataset.commentOnSelfReview !== undefined)).toBeFalse();
     expect(messages.at(-1)).toEqual({
       text: "Auto self-review off. Already admitted queued and running reviews, including retries, continue.",
       error: false,
@@ -2951,13 +2939,8 @@ test("dashboard auto self-review control saves only scheduling, reloads OFF, and
     parent.checked = !enabled;
     await change(parent);
     expect(updates.at(-1)).toEqual({ repositoryId: "repo", enabled: !enabled });
-    expect(repository).toMatchObject({ autoSelfReview: false, commentOnSelfReview });
-    const comment = control("commentOnSelfReview");
-    comment.checked = !commentOnSelfReview;
-    await change(comment);
-    expect(updates.at(-1)).toEqual({ repositoryId: "repo", commentOnSelfReview: !commentOnSelfReview });
+    expect(repository).toMatchObject({ enabled: !enabled, autoSelfReview: false });
     expect(control("autoSelfReview").checked).toBeFalse();
-    expect(repository.autoSelfReview).toBeFalse();
   }
 });
 
@@ -2971,7 +2954,6 @@ test("dashboard settings route persists an auto-only patch and returns saved OFF
     defaultBranch: "main",
     enabled: false,
     autoSelfReview: true,
-    commentOnSelfReview: false,
   };
   const patches: unknown[] = [];
   const dashboard = handler({
@@ -3005,7 +2987,29 @@ test("dashboard settings route persists an auto-only patch and returns saved OFF
   const reloaded = await dashboard(
     new Request("http://localhost/dashboard/api/repositories", { headers: { authorization: auth } }),
   );
-  expect(await reloaded.json()).toMatchObject([{ enabled: false, autoSelfReview: false, commentOnSelfReview: false }]);
+  const listed = await reloaded.json();
+  expect(listed).toMatchObject([{ enabled: false, autoSelfReview: false }]);
+  expect(listed[0]).not.toHaveProperty("commentOnSelfReview");
+  for (const patch of [
+    { commentOnSelfReview: false },
+    { commentOnSelfReview: true, autoSelfReview: true },
+    { unknown: true },
+  ]) {
+    const rejected = await dashboard(
+      new Request("http://localhost/dashboard/api/repositories/settings", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({ repositoryId: "repo", ...patch }),
+      }),
+    );
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toEqual({
+      error:
+        "repositoryId and one of enabled, requirePassedCi, autoSelfReview, ciSource, requiredCiChecks are required",
+    });
+  }
+  expect(patches).toEqual([{ id: "repo", patch: { autoSelfReview: false } }]);
+  expect(repository.autoSelfReview).toBeFalse();
 });
 
 test("dashboard settings route saves require passed CI and reports whether reviews were queued again", async () => {

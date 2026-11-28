@@ -112,12 +112,12 @@ test.each([
   "wrong_state",
   "invalid_time",
   "other_author",
-  "disabled",
+  "auto_off",
 ] as const)("COMMENT review discovery requires self-review evidence: %s", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, commentOnSelfReview: scenario !== "disabled" };
+    const configured = { ...repository, autoSelfReview: scenario !== "auto_off" };
     repositories.upsertRepository(configured);
     const pr = {
       ...pullRequest(1, "OPEN"),
@@ -149,7 +149,7 @@ test.each([
     const observed = await runtime.discoverCompletedReviews!(configured);
     expect(observed).toContainEqual(
       expect.objectContaining(
-        scenario === "qualified" || scenario === "not_requested"
+        scenario === "qualified" || scenario === "not_requested" || scenario === "auto_off"
           ? {
               status: "RESOLVED",
               reviewState: "COMMENTED",

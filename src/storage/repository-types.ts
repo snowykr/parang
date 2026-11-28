@@ -139,7 +139,6 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
     "ci_not_authorized",
     "publication_marker_absent",
     "publication_authority_mismatch",
-    "self_review_unpublishable",
   ]);
   if (
     outcome.kind === "completed_publication" &&
@@ -495,7 +494,6 @@ export interface RepositoryInput {
   readonly requiredCiChecks?: readonly string[];
   /** New automatic self admission defaults ON; OFF leaves admitted work intact. */
   readonly autoSelfReview?: boolean;
-  readonly commentOnSelfReview?: boolean;
 
   readonly reviewConfigId?: string;
   /** Current controller policy identity; omitted only by legacy fixtures. */

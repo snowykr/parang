@@ -1618,8 +1618,10 @@ cancels it as `review_config_changed` if the new policy does not admit it. If a
 posted review turns out wrong, the operator presses Retry.
 Immediately before fencing the POST, a fresh authenticated PR
 read verifies that the head still matches and selects the publication mode.
-A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
-review request to the authenticated viewer uses a GitHub `COMMENT` review.
+A self-authored PR always uses a commit-bound native GitHub `COMMENT` review,
+without a separate permission, even for a manual request while Auto self-review
+is OFF. A non-self PR with no current direct review request to the authenticated
+viewer also uses `COMMENT`, except for the blocking-review case below.
 A requested, non-self PR uses `APPROVE`/`REQUEST_CHANGES`. So does an unrequested,
 non-self PR whose latest non-`COMMENTED` review by the viewer is `CHANGES_REQUESTED`
 (a dismissed latest review does not block, and an older block does not come back):
@@ -1725,16 +1727,18 @@ policy identity, and a worker whose identity differs stops the jobs it claims as
 `controller_policy_changed`. Host implementation source is not part of that
 identity, so a deploy that leaves the protocol, prompt and policy unchanged keeps
 queued and running reviews. Ordinary
-discussion comments do not complete jobs, and disabling self-review comments does
-not disable requests for other authors.
+discussion comments do not complete jobs. Auto self-review controls only new
+automatic self admissions, not manual self-review or requests for other authors.
 
-## Automatic self-review upgrade (schemas 94–96)
+## Automatic self-review upgrade (schemas 94–97)
 
-`autoSelfReview` is database-owned, separate from **Self-review COMMENT** (`commentOnSelfReview`). Both new registrations and **every existing repository row upgrade ON**, including disabled/unlisted rows; existing enabled/listed, authenticated self, non-draft OPEN, exact-head CI and operator-stop gates still apply. Migration never queues work. The first successful discovery can admit previously unrequested authored PRs, so account for the initial queue/API load within existing concurrency and rate-limit bounds. No TOML repository flag or environment switch is introduced.
+`autoSelfReview` is a database-owned scheduling switch only. New registrations default ON, and the initial scheduling-switch migration upgrades **every existing repository row to ON**, including disabled/unlisted rows; later migrations preserve saved OFF preferences. Existing enabled/listed, authenticated self, canonical host, non-draft OPEN, exact-head CI and operator-stop gates still apply to new automatic self admissions. Migration never queues work. The first successful discovery can admit previously unrequested authored PRs, so account for the initial queue/API load within existing concurrency and rate-limit bounds. No TOML repository flag or environment switch is introduced.
 
-Use Settings **Auto self-review**, or `parang repo update <id> --auto-self-review false`, to stop new self admissions. Already-admitted queued/running jobs and their retries continue with their original authority/epoch/claim. An auto-only update does not rotate policy identity or requeue unrelated work. Removing/disabling the repository likewise preserves admitted work. Relisting retains saved policy, including a later OFF preference. Manual requests and genuine requested reviews remain independent. COMMENT OFF remains a distinct pre-fence publication block; no setting can retract an already-fenced remote POST.
+Use Settings **Auto self-review**, or `parang repo update <id> --auto-self-review false`, to stop only new automatic self admissions. Already-admitted queued/running/retrying work continues with its durable authority and epoch, including normal recovery under a changed canonical policy identity while the switch is OFF. An auto-only update does not rotate policy identity or requeue unrelated work. Removing/disabling the repository likewise preserves admitted work. Relisting retains saved policy, including a later OFF preference. Manual self-review remains available while OFF, and genuine requested reviews remain independent. Self-authored reviews always publish as native COMMENT without a separate permission; no setting can retract an already-fenced remote POST.
 
 Automatic self authority is durable `auto_self`; poll/webhook is only transport. A deterministic host/stable-account/repository/PR/head epoch survives rediscovery, restart and toggles. Positively verified same-principal native COMMENT completion is retained across description/base/CI/policy/dismiss/reopen/head cycles and suppresses another automatic review of that head; a new head can qualify. Ordinary comments or missing/ambiguous publication evidence are not completion. Preserve unresolved POST barriers and reconcile read-only rather than changing epochs or retrying another endpoint. Execution and final publication reads still require the authenticated self principal, and COMMENT posts remain commit-bound; GitHub reads and SQLite fences are not a cross-system atomic transaction.
+
+Schema 97 removes the obsolete `repositories.comment_on_self_review` column; the former `commentOnSelfReview` property and `--comment-on-self-review` flag are no longer supported. It does not rewrite historical identities, jobs or publication evidence, and preserves stored `auto_self_review` values. The canonical policy identity no longer includes the removed permission; normal identity recovery must retain previously admitted automatic self work even when Auto self-review is OFF. Principal/host/authority, exact-head CI, operator-stop and durable publication checks remain in force. Unresolved POSTs still permit only read-only reconciliation, never replay.
 
 The authority migration uses a transaction-local ID/authority snapshot and native column replacement, not a dependent-table rebuild: historical jobs/runs/claims, publication intents/actions/fences, indexes/triggers and foreign keys remain intact. Verify `PRAGMA foreign_key_check` and `PRAGMA integrity_check` against a copied database during upgrade qualification, not production mutation tests. Unqualified historical remote snapshots are not assigned guessed publisher provenance.
 

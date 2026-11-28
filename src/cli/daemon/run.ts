@@ -771,7 +771,6 @@ export function reconcileRepositoryPolicies(config: ParangConfig, repositories: 
     repositories.reconcileRepositoryPolicy(
       repository.id,
       policyReviewConfigId(repository, githubHost),
-      repository.commentOnSelfReview,
       policyDigest,
       githubHost,
     );

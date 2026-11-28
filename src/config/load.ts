@@ -113,7 +113,6 @@ export function parseRepository(value: unknown): RepositoryConfig {
       "requirePassedCi",
       "requiredCiChecks",
       "autoSelfReview",
-      "commentOnSelfReview",
     ],
     path,
   );
@@ -132,9 +131,6 @@ export function parseRepository(value: unknown): RepositoryConfig {
   const autoSelfReview = value.autoSelfReview;
   if (autoSelfReview !== undefined && typeof autoSelfReview !== "boolean")
     format(`${path}.autoSelfReview`, "must be a boolean");
-  const commentOnSelfReview = value.commentOnSelfReview;
-  if (commentOnSelfReview !== undefined && typeof commentOnSelfReview !== "boolean")
-    format(`${path}.commentOnSelfReview`, "must be a boolean");
   const requiredCiChecks = value.requiredCiChecks;
   if (
     requiredCiChecks !== undefined &&
@@ -162,7 +158,6 @@ export function parseRepository(value: unknown): RepositoryConfig {
     requirePassedCi: requirePassedCi !== false,
     requiredCiChecks: requiredCiChecks === undefined ? [] : (requiredCiChecks as readonly string[]),
     autoSelfReview: autoSelfReview !== false,
-    commentOnSelfReview: commentOnSelfReview !== false,
   };
 }
 

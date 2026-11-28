@@ -61,9 +61,9 @@ Both processes share the database and configuration. Run one control plane and o
 
 ### Automatic self-review
 
-Registered repositories discover the authenticated GitHub account's own OPEN, non-draft PRs without an assignment. **Auto self-review** (`autoSelfReview`) is an independent database-owned Settings switch, also changed with `parang repo update <id> --auto-self-review true|false`. New registrations and **all existing rows on upgrade default ON**: previously unrequested eligible PRs can enter the queue on the first successful discovery, never during migration. Existing CI, required-check, concurrency and operator-stop rules still apply.
+Registered repositories discover the authenticated GitHub account's own OPEN, non-draft PRs without an assignment. **Auto self-review** (`autoSelfReview`) is a database-owned scheduling switch in Settings, also changed with `parang repo update <id> --auto-self-review true|false`. New registrations default ON. The migration that introduced this setting initialized all existing rows ON; later upgrades preserve saved values, including OFF. Previously unrequested eligible PRs can enter the queue on the first successful discovery with this setting ON, never during migration. Existing CI, required-check, concurrency and operator-stop rules still apply.
 
-Turning it OFF stops only new automatic self admissions; queued/running reviews and their retries continue. Relisting preserves saved policy, including later OFF. **Self-review COMMENT** (`commentOnSelfReview`) independently permits publication and must also be ON for new automatic self admission. Manual requests and genuine GitHub review requests remain independent. A positively verified COMMENT completion covers that account/host/exact head across restarts, toggles and metadata changes; new commits are eligible. Repository settings do not belong in TOML.
+Turning it OFF stops only new automatic self admissions; admitted queued/running reviews and their retries continue, including through review-identity reconciliation. It does not bypass genuine account/host identity, request, head/base/description or CI safety checks. Relisting preserves saved policy, including later OFF. Self-authored reviews always use native `COMMENT`; an explicit manual request for your own PR works with auto self-review OFF. Genuine GitHub review requests remain independent of this scheduling switch. A positively verified COMMENT completion covers that account/host/exact head across restarts, toggles and metadata changes; new commits are eligible. Repository settings do not belong in TOML.
 
 ### Review coverage
 
@@ -82,9 +82,8 @@ The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes.
 | PR state at the final read before the POST | Publication mode |
 | :--- | :--- |
 | Another author's PR with a current review request to the authenticated viewer | `APPROVE` or `REQUEST_CHANGES` |
-| The viewer's own PR with `commentOnSelfReview = true` | A `COMMENT` review with a textual verdict |
+| The viewer's own PR | A `COMMENT` review with a textual verdict |
 | Another author's PR without a current review request to the viewer | A `COMMENT` review with a textual verdict, unless the viewer's latest review on the PR other than a `COMMENT` is a (not dismissed) `CHANGES_REQUESTED`: then `APPROVE` or `REQUEST_CHANGES` |
-| The viewer's own PR with `commentOnSelfReview = false` | Self-review publication is not allowed |
 
 `COMMENT` here means a commit-bound native GitHub review, not an issue comment. GJC and its critics only analyze: Parang validates their result and posts the review itself, once, behind a durable fence. How the critics run, what the sandbox exposes and what is kept for diagnosis are in [How a review runs](docs/architecture.md).
 
@@ -200,7 +199,7 @@ The address above is local to the Parang host. For remote access, use an authent
 
 1. Open **Settings → Add repository** and enter one canonical repository URL on the configured host, for example `https://github.com/Yeachan-Heo/gajae-code`; any repository the account can read works, private ones included. The dashboard derives the local ID, external ID, owner, and repository name from the URL without reading GitHub, so enter the repository's real **Default branch** (the form starts with `main`): turning on its webhook later checks it against GitHub. `parang repo add` reads the default branch from GitHub instead.
 
-   Keep **Automatic reviews** checked. **Require passed CI** and **Comment on self review** are enabled by default; choose the policy you need, then click **Add repository**.
+   Keep **Automatic reviews** checked. **Require passed CI** is enabled by default; choose the policy you need, then click **Add repository**.
 
 2. To request a review explicitly, open **Reviews → Manual review request**, paste the full PR URL, and click **Queue review**. Any pull request the configured GitHub account can read on the configured host works, whether or not its repository is in the list or has automatic reviews on. What a request does when a review of the head already exists is in [Dashboard](docs/dashboard.md#manual-review-requests).
 3. Return to **Overview** to follow **Queued**, **In progress**, **Completed**, and **Inactive** cards. Use the available card controls to stop or retry work, adjust queued-job priority (`parang review priority` from the CLI), or hide completed and stopped cards. You can also adjust the concurrency target here.

@@ -197,7 +197,6 @@ test.each([
   "enabled_off",
   "unlisted",
   "auto_off",
-  "comment_off",
   "wrong_host",
   "unverified",
   "foreign",
@@ -215,7 +214,6 @@ test.each([
       enabled: scenario !== "enabled_off",
       listed: scenario !== "unlisted",
       autoSelfReview: scenario !== "auto_off",
-      commentOnSelfReview: scenario !== "comment_off",
     };
     expect(repositories.createRepository(configured)).toBeTrue();
     const pr = {
@@ -345,7 +343,7 @@ test.each([
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, githubHost: "github.com", autoSelfReview: true, commentOnSelfReview: true };
+    const configured = { ...repository, githubHost: "github.com", autoSelfReview: true };
     repositories.upsertRepository(configured);
     let author = "reviewer";
     let userId = "101";
@@ -450,6 +448,13 @@ test.each([
       state: "QUEUED",
     });
     repositories.upsertRepository({ ...configured, autoSelfReview: false, enabled: false, listed: false });
+    expect(await control.automaticReviewEligibility!(configured, 7, headSha)).toMatchObject({
+      requested: true,
+      requestAuthority: "auto_self",
+      requestEpoch: epoch,
+      autoSelfReviewUserId: "101",
+      autoSelfReviewHost: "github.com",
+    });
     const draining = await control.refreshCi(configured, 7, headSha);
     expect(draining).toMatchObject({ requestAuthority: "auto_self", requestEpoch: epoch, autoSelfReviewUserId: "101" });
     if (scenario === "author_changed") author = "foreign";
@@ -1334,7 +1339,7 @@ for (const scenario of [
   "formal",
   "self",
   "not_requested",
-  "disabled",
+  "self_auto_off",
   "malformed",
   "incomplete",
   "head_drift",
@@ -1355,7 +1360,7 @@ for (const scenario of [
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
-      const configured = { ...repository, commentOnSelfReview: scenario !== "disabled" };
+      const configured = { ...repository, autoSelfReview: scenario !== "self_auto_off" };
       let durableRepository: RepositoryInput = configured;
       if (scenario === "registered_only") {
         const onboarding = createProductionRepositoryCliApi({
@@ -1410,7 +1415,7 @@ for (const scenario of [
       let postedPayload: Record<string, unknown> | undefined;
       const initial = {
         ...pullRequest,
-        authorLogin: scenario === "self" || scenario === "disabled" ? "reviewer" : "contributor",
+        authorLogin: scenario === "self" || scenario === "self_auto_off" ? "reviewer" : "contributor",
         requestedReviewers:
           scenario === "not_requested"
             ? []
@@ -1545,7 +1550,6 @@ for (const scenario of [
       } else {
         const execution = await runtime.executeReview(job);
         const rejected = [
-          "disabled",
           "head_drift",
           "base_drift",
           "author_drift",
@@ -1556,7 +1560,6 @@ for (const scenario of [
         expect(posts).toBe(rejected ? 0 : 1);
         if (rejected) {
           const codes: Record<string, string> = {
-            disabled: "self_review_unpublishable",
             head_drift: "head_changed",
             base_drift: "base_changed",
             author_drift: "request_not_active",
@@ -1589,7 +1592,12 @@ for (const scenario of [
           // it does not discard the attempt. A description edited after the
           // analysis does not discard it either.
           expect(postedPayload?.event).toBe(
-            scenario === "self" || scenario === "not_requested" || scenario === "mode_drift" ? "COMMENT" : "APPROVE",
+            scenario === "self" ||
+              scenario === "self_auto_off" ||
+              scenario === "not_requested" ||
+              scenario === "mode_drift"
+              ? "COMMENT"
+              : "APPROVE",
           );
           expect(postedArgs[1]).toBe(
             scenario === "registered_only" ? "repos/Acme/Widget/pulls/7/reviews" : "repos/acme/widget/pulls/7/reviews",
@@ -1608,7 +1616,7 @@ for (const scenario of [
           expect(fence).toHaveBeenCalledWith(expect.objectContaining({ publisherUserId: "101" }));
         }
       }
-      expect(cleaned).toBe(scenario !== "disabled");
+      expect(cleaned).toBeTrue();
     } finally {
       database.close();
     }
@@ -1662,9 +1670,16 @@ for (const scenario of [
       blocking: true,
       event: "COMMENT",
     },
-    // Self-authored stays COMMENT: GitHub refuses a formal review of one's own PR.
+    // Self-authored stays COMMENT with auto self-review off, for either verdict.
     {
-      name: "self-authored with own block",
+      name: "self-authored approval with own block and auto self-review off",
+      reviews: [own(10, "CHANGES_REQUESTED", 1)],
+      blocking: false,
+      event: "COMMENT",
+      self: true,
+    },
+    {
+      name: "self-authored changes requested with own block and auto self-review off",
       reviews: [own(10, "CHANGES_REQUESTED", 1)],
       blocking: true,
       event: "COMMENT",
@@ -1676,7 +1691,7 @@ for (const scenario of [
       const database = new ParangDatabase(":memory:");
       try {
         const repositories = new Repositories(database);
-        const job = admitNativeJob(repositories);
+        const job = admitNativeJob(repositories, { ...repository, autoSelfReview: !("self" in scenario) });
         const current = {
           ...pullRequest,
           authorLogin: "self" in scenario ? "reviewer" : "contributor",

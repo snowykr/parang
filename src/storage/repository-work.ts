@@ -499,7 +499,6 @@ const INACTIVE_JOB_CODES_SQL = `(${[
   "publication_duplicate_active",
   "publication_reconciliation",
   "publication_retry_exhausted",
-  "self_review_unpublishable",
   "publication_reconciled",
   "legacy_publication_unprovable",
   "head_changed",
@@ -538,7 +537,6 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["pull_request_closed", "Pull request was closed or merged."],
   ["pull_request_draft", "Pull request was converted to a draft."],
   ["ci_not_authorized", "CI no longer authorizes this review."],
-  ["self_review_unpublishable", "Self-review comments are disabled for this repository."],
   ["owner_confirmation_required", "Review requires owner confirmation."],
   ["publication_retry_exhausted", "Review publication retries were exhausted."],
   ["publication_reconciliation", "Review publication requires reconciliation."],
@@ -894,8 +892,21 @@ export class RepositoryWork extends RepositoryLifecycle {
     headSha: string,
     identity: Pick<ReviewIdentity, "requestEpoch" | "autoSelfReviewUserId" | "autoSelfReviewHost" | "policyDigest"> & {
       readonly reviewConfigId?: string;
+      readonly baseSha?: string;
     },
+    continuingJob?: JobRow,
   ): boolean {
+    const continuesAdmission =
+      continuingJob !== undefined &&
+      (continuingJob.state === "QUEUED" || continuingJob.state === "RUNNING") &&
+      continuingJob.request_authority === "auto_self" &&
+      typeof continuingJob.evidence_epoch === "string" &&
+      /^[0-9a-f]{64}$/.test(continuingJob.evidence_epoch) &&
+      continuingJob.repository_id === repositoryId &&
+      continuingJob.pull_request_number === pullRequestNumber &&
+      continuingJob.head_sha.toLowerCase() === headSha.toLowerCase() &&
+      continuingJob.base_sha === identity.baseSha &&
+      continuingJob.request_epoch === identity.requestEpoch;
     const userId = identity.autoSelfReviewUserId;
     const host = identity.autoSelfReviewHost;
     if (typeof userId !== "string" || !/^[1-9][0-9]*$/.test(userId) || typeof host !== "string") return false;
@@ -906,20 +917,18 @@ export class RepositoryWork extends RepositoryLifecycle {
           listed: number;
           enabled: number;
           auto_self_review: number;
-          comment_on_self_review: number;
           review_config_id: string | null;
           policy_digest: string | null;
         },
         [string]
-      >(`SELECT github_host, listed, enabled, auto_self_review, comment_on_self_review,
+      >(`SELECT github_host, listed, enabled, auto_self_review,
       review_config_id, policy_digest FROM repositories WHERE id = ?`)
       .get(repositoryId);
     if (
       !repository ||
       repository.listed !== 1 ||
       repository.enabled !== 1 ||
-      repository.auto_self_review !== 1 ||
-      repository.comment_on_self_review !== 1 ||
+      (!continuesAdmission && repository.auto_self_review !== 1) ||
       repository.github_host !== host ||
       (repository.review_config_id !== null && repository.review_config_id !== identity.reviewConfigId) ||
       (repository.policy_digest !== null &&
@@ -1561,29 +1570,19 @@ export class RepositoryWork extends RepositoryLifecycle {
   reconcileRepositoryPolicy(
     id: string,
     reviewConfigId: string | null,
-    commentOnSelfReview = true,
     policyDigest?: string,
     githubHost?: string,
   ): boolean {
     return this.database.transaction(() => {
       const previous = this.database.sqlite
-        .query<
-          { review_config_id: string | null; comment_on_self_review: number; github_host: string | null },
-          [string]
-        >("SELECT review_config_id, comment_on_self_review, github_host FROM repositories WHERE id = ?")
+        .query<{ review_config_id: string | null; github_host: string | null }, [string]>(
+          "SELECT review_config_id, github_host FROM repositories WHERE id = ?",
+        )
         .get(id);
       const reviewIdentityChanged =
         previous !== null &&
-        (previous.review_config_id !== reviewConfigId ||
-          (previous.comment_on_self_review === 1) !== commentOnSelfReview ||
-          (previous.github_host === null && githubHost !== undefined));
-      const changed = super.reconcileRepositoryPolicy(
-        id,
-        reviewConfigId,
-        commentOnSelfReview,
-        policyDigest,
-        githubHost,
-      );
+        (previous.review_config_id !== reviewConfigId || (previous.github_host === null && githubHost !== undefined));
+      const changed = super.reconcileRepositoryPolicy(id, reviewConfigId, policyDigest, githubHost);
       if (!changed) return false;
       if (!reviewIdentityChanged) return true;
       const timestamp = now();
@@ -1637,6 +1636,18 @@ export class RepositoryWork extends RepositoryLifecycle {
     const rollback = Symbol("review_identity_requeue_rollback");
     try {
       this.database.transaction(() => {
+        const sealedDestination = this.database.sqlite
+          .query<{ id: string }, [string, number, string, string, string, string]>(`SELECT jobs.id
+            FROM review_jobs AS jobs
+            WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND jobs.head_sha = ?
+              AND jobs.base_sha = ? AND jobs.review_config_id = ?
+              AND ((jobs.id <> ? AND (jobs.state <> 'CANCELLED'
+                OR jobs.completion_code IS NOT 'superseded_evidence_epoch'))
+                OR EXISTS (SELECT 1 FROM action_reservations AS actions
+                  WHERE actions.owner_job_id = jobs.id
+                    AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')))`)
+          .get(job.repository_id, job.pull_request_number, job.head_sha, job.base_sha, reviewConfigId, job.id);
+        if (sealedDestination !== null) throw rollback;
         const description =
           typeof job.observed_description_digest === "string" && typeof job.projection_digest === "string"
             ? { observedDescriptionDigest: job.observed_description_digest, projectionDigest: job.projection_digest }
@@ -1664,9 +1675,17 @@ export class RepositoryWork extends RepositoryLifecycle {
             autoSelfReviewUserId: principal.auto_self_review_user_id,
             autoSelfReviewHost: principal.auto_self_review_host,
           };
-          // Even a previously used target row is a NEW policy admission, not
-          // an admitted same-identity retry that can drain after scheduling OFF.
-          if (!this.autoSelfReviewAdmissionAllowed(job.repository_id, job.pull_request_number, job.head_sha, identity))
+          // Only this exact admitted request continues through identity rotation.
+          // Scheduling OFF cannot revoke it; every other admission fence still applies.
+          if (
+            !this.autoSelfReviewAdmissionAllowed(
+              job.repository_id,
+              job.pull_request_number,
+              job.head_sha,
+              identity,
+              job,
+            )
+          )
             throw rollback;
         }
         if (!this.cancelLiveReviewJob(job.id, "superseded_evidence_epoch")) throw rollback;
@@ -1695,7 +1714,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             job.base_sha,
             reviewConfigId,
           );
-        const queued = this.enqueueReviewForPassedHead(
+        const queued = this.enqueueReviewForPassedHeadInternal(
           job.repository_id,
           job.pull_request_number,
           job.head_sha,
@@ -1704,6 +1723,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           true,
           job.priority,
           job.request_authority ?? "assignment",
+          job,
         );
         if (
           queued?.state !== "QUEUED" ||
@@ -5232,6 +5252,29 @@ export class RepositoryWork extends RepositoryLifecycle {
     priority = 0,
     requestAuthority?: "assignment" | "auto_self" | "manual",
   ): ReviewJob | null {
+    return this.enqueueReviewForPassedHeadInternal(
+      repositoryId,
+      pullRequestNumber,
+      headSha,
+      identity,
+      snapshotId,
+      force,
+      priority,
+      requestAuthority,
+    );
+  }
+
+  private enqueueReviewForPassedHeadInternal(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    identity?: ReviewIdentity,
+    snapshotId?: string,
+    force = false,
+    priority = 0,
+    requestAuthority?: "assignment" | "auto_self" | "manual",
+    continuingJob?: JobRow,
+  ): ReviewJob | null {
     if (!identity?.baseSha || !identity.reviewConfigId)
       throw new TypeError("current base SHA and review policy identity are required");
     if (!Number.isSafeInteger(priority) || priority < -100 || priority > 100)
@@ -5253,8 +5296,13 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
         )
         .get(repositoryId, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId);
+      // Identity recovery may temporarily revive an older destination row.
+      // Its old authority/epoch are not the admitted source being continued.
       const admittedLive =
-        existing !== null && existing !== undefined && (existing.state === "QUEUED" || existing.state === "RUNNING");
+        continuingJob === undefined &&
+        existing !== null &&
+        existing !== undefined &&
+        (existing.state === "QUEUED" || existing.state === "RUNNING");
       const projectedAuthority = this.database.sqlite
         .query<{ request_authority: "assignment" | "auto_self" }, [string, number, string]>(
           "SELECT request_authority FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)",
@@ -5287,7 +5335,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (
         effectiveAuthority === "auto_self" &&
         !continuesAuto &&
-        !this.autoSelfReviewAdmissionAllowed(repositoryId, pullRequestNumber, headSha, identity)
+        !this.autoSelfReviewAdmissionAllowed(repositoryId, pullRequestNumber, headSha, identity, continuingJob)
       )
         return null;
       const removedRequest = this.database.sqlite

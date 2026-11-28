@@ -471,7 +471,6 @@ async function createProductionRoleRuntime(
       durable?.listed === true &&
       durable.enabled === true &&
       durable.autoSelfReview === true &&
-      durable.commentOnSelfReview === true &&
       durable.githubHost === identityHost &&
       pr.draft !== true &&
       pr.authorLogin?.toLowerCase() === login
@@ -545,8 +544,6 @@ async function createProductionRoleRuntime(
     if (!candidate || current.state !== "OPEN" || current.isDraft) return notRequested;
     const login = viewer.login.toLowerCase();
     const self = current.authorLogin.toLowerCase() === login;
-    const durable = options.repositories.getRepository(repository.id);
-    if (self && durable?.commentOnSelfReview !== true) return notRequested;
     const admitted = options.repositories.getActiveReviewJobForHead(
       repository.id,
       pullRequestNumber,
@@ -635,17 +632,22 @@ async function createProductionRoleRuntime(
         pr.number === pullRequestNumber &&
         (headSha === undefined || pr.headSha.toLowerCase() === headSha.toLowerCase()),
     );
-    if (!candidate || !relevantCandidate(repository, candidate)) return notRequested;
+    if (!candidate) return notRequested;
+    const admitted = options.repositories.getActiveReviewJobForHead(
+      repository.id,
+      pullRequestNumber,
+      candidate.headSha,
+    );
+    // Admission switches do not revoke an already admitted exact-head identity.
+    if (admitted?.requestAuthority === "auto_self") {
+      if (options.repositories.getRepository(repository.id)?.githubHost !== identityHost) return notRequested;
+    } else if (!relevantCandidate(repository, candidate)) return notRequested;
     // Genuine assignment authority does not require an extra CI observation.
     // The admission refresh supplies coherent CI/description evidence separately.
     if (
       candidate.requestedReviewers?.some((login) => login.toLowerCase() === viewer.login.toLowerCase()) &&
-      options.repositories.getActiveReviewJobForHead(repository.id, pullRequestNumber, candidate.headSha)
-        ?.requestAuthority !== "auto_self"
+      admitted?.requestAuthority !== "auto_self"
     ) {
-      const durable = options.repositories.getRepository(repository.id);
-      if (candidate.authorLogin?.toLowerCase() === viewer.login.toLowerCase() && durable?.commentOnSelfReview !== true)
-        return notRequested;
       const decision = await reviewRequestDecision(
         readGateway,
         repository,
@@ -930,9 +932,8 @@ async function createProductionRoleRuntime(
           gateway.getPullRequestReviewRequests!(pr),
         ]);
         const selfReview = current.authorLogin.toLowerCase() === viewerLogin;
-        const commentReviewAllowed = selfReview
-          ? repository.commentOnSelfReview !== false
-          : !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
+        const commentReviewAllowed =
+          selfReview || !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
         // A later review on H2 must not erase verified COMMENT coverage when
         // the current head returns to H1, even without any prior local history.
         if (commentReviewAllowed) retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews);
@@ -1400,13 +1401,7 @@ async function createProductionRoleRuntime(
           const current = await gateway.getPullRequest(reviewRef);
           const headSha = current.headRefOid.toLowerCase();
           const login = authenticated.login.toLowerCase();
-          if (
-            headSha === job.headSha.toLowerCase() ||
-            current.state !== "OPEN" ||
-            current.isDraft ||
-            (current.authorLogin.toLowerCase() === login && repository.commentOnSelfReview === false)
-          )
-            return;
+          if (headSha === job.headSha.toLowerCase() || current.state !== "OPEN" || current.isDraft) return;
           const admissionRepository: RepositoryConfig = { ...repository, enabled: repository.enabled === true };
           const observation = await refreshCi(admissionRepository, job.pullRequestNumber, headSha, false, gateway);
           if (!observation || observation.status === "CANCELLED") return;
@@ -1428,7 +1423,6 @@ async function createProductionRoleRuntime(
               ? !latest.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login)
               : latest.authorLogin.toLowerCase() !== login) ||
             latest.authorLogin.toLowerCase() !== current.authorLogin.toLowerCase() ||
-            (latest.authorLogin.toLowerCase() === login && repository.commentOnSelfReview === false) ||
             typeof latest.title !== "string" ||
             typeof latest.body !== "string" ||
             createDescriptionObservationV1({ title: latest.title, body: latest.body }).observedDescriptionDigest !==
@@ -1504,13 +1498,6 @@ async function createProductionRoleRuntime(
           "Automatic self-review principal no longer matches.",
           "stale_request",
         );
-      const selfReview = pr.authorLogin.toLowerCase() === viewer.login.toLowerCase();
-      if (selfReview && repository.commentOnSelfReview === false)
-        return detailFailure(
-          "self_review_unpublishable",
-          "Self-review comments are disabled for this repository.",
-          "stale_request",
-        );
       if (pr.isDraft && job.requestAuthority !== "manual")
         return detailFailure("pull_request_draft", "Pull request is a draft.", "stale_request");
       if (pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase())
@@ -1568,15 +1555,6 @@ async function createProductionRoleRuntime(
         );
       if (coherent.pullRequest.isDraft && job.requestAuthority !== "manual")
         return detailFailure("pull_request_draft", "Pull request is a draft.", "stale_request");
-      if (
-        coherent.pullRequest.authorLogin.toLowerCase() === viewer.login.toLowerCase() &&
-        repository.commentOnSelfReview === false
-      )
-        return detailFailure(
-          "self_review_unpublishable",
-          "Self-review comments are disabled for this repository.",
-          "stale_request",
-        );
       if (
         !job.claimToken ||
         !job.evidenceEpoch ||
@@ -2118,8 +2096,6 @@ async function createProductionRoleRuntime(
               return reject("controller_policy_changed");
             const login = authenticated.login.toLowerCase();
             const currentSelf = target.authorLogin.toLowerCase() === login;
-            if (currentSelf && finalRepository.commentOnSelfReview === false)
-              return reject("self_review_unpublishable");
             // Remote completion may arrive after admission while analysis is
             // running. Retain it through the same provenance API used by
             // discovery; the native fence still rechecks local coverage.
@@ -2191,7 +2167,6 @@ async function createProductionRoleRuntime(
                   controller_policy_changed: "policy changed",
                   publication_marker_absent: "request no longer active",
                   publication_authority_mismatch: "request no longer active",
-                  self_review_unpublishable: "self-review issue comments cannot be bound",
                 };
                 throw new PublicationFailure("preflight", reasons[disposition ?? "request_not_active"]);
               }
@@ -2542,7 +2517,7 @@ async function createProductionRoleRuntime(
       const listingKey = (pr: (typeof pullRequests)[number]): string =>
         `${pr.headSha.toLowerCase()}:${pr.baseSha.toLowerCase()}:${pr.draft === true}:${
           pr.requestedReviewers?.some((login) => login.toLowerCase() === viewerLogin) === true
-        }:${pr.authorLogin?.toLowerCase() ?? ""}:${durable?.listed}:${durable?.enabled}:${durable?.autoSelfReview}:${durable?.commentOnSelfReview}:${durable?.githubHost}:${viewer.id ?? ""}`;
+        }:${pr.authorLogin?.toLowerCase() ?? ""}:${durable?.listed}:${durable?.enabled}:${durable?.autoSelfReview}:${durable?.githubHost}:${viewer.id ?? ""}`;
       const toRead = pullRequests
         .filter((pr) => relevantCandidate(repository, pr))
         .filter((pr) => {

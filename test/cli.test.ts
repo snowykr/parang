@@ -224,6 +224,8 @@ test("top-level and nested help expose the command contract without dependencies
   expect(output.stdout.at(-1)).toContain("admitted queued/running reviews and their retries");
   expect(output.stdout.at(-1)).toContain("new and migrated repositories");
   expect(output.stdout.at(-1)).toContain("database-owned");
+  expect(output.stdout.at(-1)).not.toContain("--comment-on-self-review");
+  expect(output.stdout.at(-1)).not.toContain("commentOnSelfReview");
   expect(output.stdout.at(-1)).toContain("parang repo update acme/widget");
   expect(output.stdout.at(-1)).toContain("[] to clear required checks");
   expect(await runCli(["review", "cancel", "--help"], { io: output.io })).toBe(0);
@@ -240,7 +242,7 @@ test("top-level and nested help expose the command contract without dependencies
   for (const command of ["list", "show"]) {
     expect(await runCli(["repo", command, "--help"], dependencies)).toBe(0);
     expect(output.stdout.at(-1)).toContain("autoSelfReview");
-    expect(output.stdout.at(-1)).toContain("commentOnSelfReview");
+    expect(output.stdout.at(-1)).not.toContain("commentOnSelfReview");
   }
   expect(accessed).toBeFalse();
   expect(output.stderr).toEqual([]);
@@ -312,8 +314,6 @@ test("every operational command routes exact protocol operation and payload", as
         "false",
         "--use-webhook",
         "true",
-        "--comment-on-self-review",
-        "false",
         "--ci-source",
         "graphql_status_check_rollup",
         "--required-ci-checks",
@@ -328,7 +328,6 @@ test("every operational command routes exact protocol operation and payload", as
           autoSelfReview: false,
           requirePassedCi: false,
           useWebhook: true,
-          commentOnSelfReview: false,
           ciSource: "graphql_status_check_rollup",
           requiredCiChecks: ["CI", "Lint"],
         },
@@ -454,8 +453,60 @@ test("auto-self policy option accepts only exact booleans before control access"
   for (const line of output.stderr) expect(JSON.parse(line).error.code).toBe("USAGE");
 });
 
-test("repository list and show serialize independent auto-self and COMMENT settings in both output modes", async () => {
-  const saved = { id: "widget", autoSelfReview: false, commentOnSelfReview: true };
+test("retired self-review COMMENT option is unsupported without changing durable policy", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {} },
+      repositories,
+      gateway: {} as GhGateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    await api.add(repository);
+    const before = database.sqlite.query("SELECT * FROM repositories").all();
+    const service = createControlService({} as DashboardControl, api, {} as ControlReviewReader);
+    let controlCalls = 0;
+    const control: ControlService = {
+      execute(operation, input) {
+        controlCalls += 1;
+        return service.execute(operation, input);
+      },
+    };
+    for (const value of ["true", "false"]) {
+      for (const json of [false, true]) {
+        const output = fakeIo();
+        expect(
+          await runCli(
+            [
+              "repo",
+              "update",
+              "widget",
+              "--enabled",
+              "false",
+              "--comment-on-self-review",
+              value,
+              ...(json ? ["--json"] : []),
+            ],
+            { control, io: output.io },
+          ),
+        ).toBe(2);
+        expect(output.stdout).toEqual([]);
+        if (json) expect(jsonError(output).error.code).toBe("USAGE");
+        else expect(output.stderr[0]).toStartWith("USAGE: ");
+        expect(output.stderr[0]).toContain("--comment-on-self-review");
+        expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+      }
+    }
+    expect(controlCalls).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("repository list and show serialize auto-self scheduling settings in both output modes", async () => {
+  const saved = { id: "widget", autoSelfReview: false };
   const { control } = fakeControl((operation) => (operation === "repo.list" ? [saved] : saved));
   for (const command of ["list", "show"]) {
     for (const json of [false, true]) {
@@ -630,7 +681,6 @@ const repository: RepositoryConfig = {
   ciSource: "rest_check_runs",
   requirePassedCi: true,
   requiredCiChecks: [],
-  commentOnSelfReview: true,
 };
 
 const hostBinding: LegacyRepositoryHostBindingRequestV1 = {
@@ -1835,18 +1885,20 @@ test("repo add help and onboarding agree on the generated canonical slug id", as
     expect(await runCli(["repo", "add", "acme/widget", "--json"], { control, io: output.io })).toBe(0);
     expect(JSON.parse(output.stdout[0]!).data).toMatchObject({
       outcome: "added",
-      repository: { id, externalId: "Acme/Widget", autoSelfReview: true, commentOnSelfReview: true },
+      repository: { id, externalId: "Acme/Widget", autoSelfReview: true },
     });
+    expect(JSON.parse(output.stdout[0]!).data.repository).not.toHaveProperty("commentOnSelfReview");
     expect(repositories.getEnabledRepository(id)).toMatchObject({
       id,
       externalId: "Acme/Widget",
       autoSelfReview: true,
-      commentOnSelfReview: true,
     });
     expect(await runCli(["repo", "show", id, "--json"], { control, io: output.io })).toBe(0);
     expect(JSON.parse(output.stdout.at(-1)!).data).toMatchObject({ id, autoSelfReview: true });
+    expect(JSON.parse(output.stdout.at(-1)!).data).not.toHaveProperty("commentOnSelfReview");
     expect(await runCli(["repo", "list", "--json"], { control, io: output.io })).toBe(0);
     expect(JSON.parse(output.stdout.at(-1)!).data).toMatchObject([{ id, autoSelfReview: true }]);
+    expect(JSON.parse(output.stdout.at(-1)!).data[0]).not.toHaveProperty("commentOnSelfReview");
   } finally {
     database.close();
   }
@@ -1937,12 +1989,11 @@ test("remote lifecycle preserves durable policy across CLI instances and re-adds
         "false",
         "--auto-self-review",
         "false",
-        "--comment-on-self-review",
-        "false",
         "--required-ci-checks",
         '["Build","Lint"]',
       ]),
     ).toBe(0);
+    expect(JSON.parse(output.stdout.at(-1)!).data.repository).not.toHaveProperty("commentOnSelfReview");
     expect(await run(["repo", "remove", "widget"])).toBe(0);
     const disabled = repositories.listRepositories()[0]!;
     expect(disabled).toMatchObject({
@@ -1950,7 +2001,6 @@ test("remote lifecycle preserves durable policy across CLI instances and re-adds
       enabled: false,
       autoSelfReview: false,
       requirePassedCi: false,
-      commentOnSelfReview: false,
       requiredCiChecks: ["Build", "Lint"],
     });
     // Not in the list: repo update does not see it.
@@ -1970,7 +2020,6 @@ test("remote lifecycle preserves durable policy across CLI instances and re-adds
     expect(JSON.parse(output.stdout.at(-1)!).data).toMatchObject({
       id: "widget",
       autoSelfReview: false,
-      commentOnSelfReview: false,
     });
     const before = database.sqlite.query("SELECT * FROM repositories").all();
     expect(await run(["repo", "add", "acme/widget", "--id", "widget"])).toBe(4);
@@ -1995,7 +2044,6 @@ test("remote lifecycle preserves durable policy across CLI instances and re-adds
         enabled: true,
         autoSelfReview: false,
         requirePassedCi: false,
-        commentOnSelfReview: false,
         requiredCiChecks: ["Build", "Lint"],
       },
     ]);
@@ -2091,12 +2139,12 @@ test("repository policy patches merge with the authoritative row after interleav
       return apply(id, prepare);
     };
 
-    const updated = await api.update!(repository.id, { commentOnSelfReview: false });
+    const updated = await api.update!(repository.id, { autoSelfReview: false });
     const stored = other.listRepositories().find((item) => item.id === repository.id)!;
     expect(stored).toMatchObject({
       enabled: false,
+      autoSelfReview: false,
       requirePassedCi: false,
-      commentOnSelfReview: false,
       useWebhook: false,
       webhookId: 123,
       webhookUrl: "https://example.com/new-hook",

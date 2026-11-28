@@ -19,7 +19,7 @@
 | `parang version` | 버전과 소스 리비전 |
 | `parang daemon` / `parang review-worker` | 두 서비스 프로세스 |
 
-모든 옵션은 `parang help <command>`로 봅니다. `repo update`는 `--enabled`, `--auto-self-review`, `--require-passed-ci`, `--use-webhook`, `--comment-on-self-review`(각각 정확히 소문자 `true`/`false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, `--required-ci-checks '<json 배열>'`(`'[]'`이면 비움)을 받습니다. `repo add <owner/name>`은 GitHub에서 저장소와 기본 브랜치를 읽습니다(`--default-branch`는 그와 같아야 함). `--id`가 없으면 id는 `github-` 뒤에 소문자 `owner/name`의 SHA-256을 붙인 값이며, 대시보드가 붙이는 id도 같습니다. `repo list`에서 확인할 수 있습니다. `repo bind-host`, `repo recovery-list`, `repo attest-publication`은 아래에서 설명하는 오프라인 복구 명령입니다.
+모든 옵션은 `parang help <command>`로 봅니다. `repo update`는 `--enabled`, `--auto-self-review`, `--require-passed-ci`, `--use-webhook`(각각 정확히 소문자 `true`/`false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, `--required-ci-checks '<json 배열>'`(`'[]'`이면 비움)을 받습니다. `repo add <owner/name>`은 GitHub에서 저장소와 기본 브랜치를 읽습니다(`--default-branch`는 그와 같아야 함). `--id`가 없으면 id는 `github-` 뒤에 소문자 `owner/name`의 SHA-256을 붙인 값이며, 대시보드가 붙이는 id도 같습니다. `repo list`에서 확인할 수 있습니다. `repo bind-host`, `repo recovery-list`, `repo attest-publication`은 아래에서 설명하는 오프라인 복구 명령입니다.
 
 
 배포 호스트에서는 CLI에 따로 설정할 것이 없습니다. 제어 명령(`status`, `review ...`, `repo list|show|add|update|remove`, `runtime concurrency ...`)은 `parang` 프로세스 안에서 배포 DB에 바로 실행되며, 데몬이 대시보드에 제공하는 것과 같은 동작을 씁니다. 토큰도 TLS도 데몬 연결도 없습니다. CLI는 유닛과 같은 방식으로 배포를 찾습니다. 유닛의 환경 파일(`PARANG_ENV_FILE`, 기본값은 있을 경우 `~/.config/parang/parang.env`)에서 `PARANG_DATABASE_PATH`, `PARANG_CONFIG_PATH`(기본값 `/etc/parang/config.toml`), GitHub 계정(`PARANG_GITHUB_USER_TOKEN`)을 읽고, 현재 셸에 설정한 변수가 파일 값보다 우선합니다. 시스템 유닛 호스트에서는 `PARANG_ENV_FILE=/etc/parang/parang.env`를 설정하고, 그 파일을 읽고 DB에 쓸 수 있는 계정으로 실행하세요. help는 이 중 아무것도 없어도 동작합니다.
@@ -75,11 +75,11 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
 
-저장소 정책의 소유자는 DB이며 TOML로 설정하지 않습니다. 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다. `repo list`와 `repo show`는 일반 출력과 `--json` 출력 모두에서 `autoSelfReview`와 독립적인 `commentOnSelfReview` 설정을 반환합니다. `repo update`는 지정한 필드만 바꾸고, 생략한 설정은 저장된 값을 유지합니다. `repo add`는 위의 등록 옵션만 받으며 정책 플래그는 받지 않습니다. 등록 후 `repo update`로 변경하세요.
+저장소 정책의 소유자는 DB이며 TOML로 설정하지 않습니다. 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다. `repo list`와 `repo show`는 일반 출력과 `--json` 출력 모두에서 `autoSelfReview` 스케줄링 설정을 반환합니다. `repo update`는 지정한 필드만 바꾸고, 생략한 설정은 저장된 값을 유지합니다. `repo add`는 위의 등록 옵션만 받으며 정책 플래그는 받지 않습니다. 등록 후 `repo update`로 변경하세요.
 
-**자동 자기 리뷰는 신규 등록과 업그레이드로 마이그레이션된 모든 기존 저장소에서 기본 ON**이며, 비활성화되었거나 목록에서 제거된 행도 포함합니다. 마이그레이션 자체는 작업을 대기열에 넣지 않습니다. 업그레이드 후 첫 탐색이 성공하면, 인증된 GitHub 계정이 작성한 기존 OPEN·비초안 PR도 리뷰 요청 없이 일반 CI·리뷰 경로에 들어갈 수 있어 대기열과 GitHub API 부하가 늘어날 수 있습니다. 목록 등록·enabled·CI·자기 리뷰 COMMENT 조건은 계속 적용됩니다.
+**자동 자기 리뷰는 신규 등록에서 기본 ON**입니다. 이 설정을 처음 도입한 마이그레이션은 비활성화되었거나 목록에서 제거된 행을 포함한 모든 기존 저장소를 ON으로 초기화했지만, 이후 업그레이드는 OFF를 포함한 저장값을 유지합니다. 마이그레이션 자체는 작업을 대기열에 넣지 않습니다. 자동 자기 리뷰가 ON인 상태에서 첫 탐색이 성공하면, 인증된 GitHub 계정이 작성한 기존 OPEN·비초안 PR도 리뷰 요청 없이 일반 CI·리뷰 경로에 들어갈 수 있어 대기열과 GitHub API 부하가 늘어날 수 있습니다. 목록 등록·enabled·CI 조건은 계속 적용됩니다. 자기 리뷰는 항상 일반 이슈 댓글이 아닌, 커밋에 묶인 네이티브 `COMMENT` 리뷰와 본문의 검토 결과를 사용합니다.
 
-`repo update <id> --auto-self-review false`는 **새로운** 자동 자기 리뷰 접수만 막습니다. 이미 접수된 대기·실행 중 리뷰와 정상 재시도는 계속됩니다. 이 스케줄링 설정을 바꿔도 리뷰 식별자는 바뀌지 않고, 작업을 취소하거나 무관한 리뷰를 다시 대기열에 넣지 않습니다. 수동 리뷰와 GitHub 리뷰 요청은 독립적입니다. `--comment-on-self-review`는 자기 PR에 커밋에 바인딩된 COMMENT 리뷰를 게시할 권한을 별도로 제어합니다. 새 자동 자기 리뷰 접수에는 두 설정이 모두 켜져 있어야 하며, COMMENT OFF는 기존 정책대로 자기 PR 게시를 금지합니다. `--enabled`나 COMMENT를 바꿔도 저장된 자동 자기 리뷰 선호값은 바뀌지 않습니다. 저장소를 제거했다가 다시 추가해도 등록 기본값으로 되돌리지 않고, 운영자가 나중에 선택한 자동 자기 리뷰 OFF를 포함한 저장 정책을 유지합니다.
+`repo update <id> --auto-self-review false`는 **새로운** 자동 자기 리뷰 접수만 막습니다. 이미 접수된 대기·실행 중 리뷰와 정상 재시도는 리뷰 식별자 조정 과정에서도 계속됩니다. 이 스케줄링 설정을 바꿔도 리뷰 식별자는 바뀌지 않고, 작업을 취소하거나 무관한 리뷰를 다시 대기열에 넣지 않습니다. 실제 계정·호스트 식별, 리뷰 요청, head·base·설명 및 CI 안전 검사는 그대로 적용됩니다. 자동 자기 리뷰가 OFF여도 내 PR을 명시적으로 수동 요청할 수 있으며, 실제 GitHub 리뷰 요청도 이 스케줄링 스위치와 독립적입니다. `--enabled`를 바꿔도 저장된 자동 자기 리뷰 선호값은 바뀌지 않습니다. 저장소를 제거했다가 다시 추가해도 등록 기본값으로 되돌리지 않고, 운영자가 나중에 선택한 자동 자기 리뷰 OFF를 포함한 저장 정책을 유지합니다.
 
 호스트에서 명령이 만든 변경은 영속 행이고, 데몬과 리뷰 워커는 대시보드의 변경과 똑같이 이를 읽습니다(두 프로세스는 원래 SQLite로만 서로 조율합니다). 그래서 재시작이나 신호 없이 반영됩니다.
 

@@ -663,7 +663,7 @@ for (const authority of ["assignment", "manual"] as const) {
         const repositories = new Repositories(database);
         const policyD1 = { reviewConfigId: repository.reviewConfigId, policyDigest: "d".repeat(64) };
         const policyD2 = { ...policyD1, policyDigest: "e".repeat(64) };
-        repositories.upsertRepository({ ...repository, ...policyD1, requirePassedCi: true, commentOnSelfReview: true });
+        repositories.upsertRepository({ ...repository, ...policyD1, requirePassedCi: true });
         repositories.setDashboardConcurrencyTarget(0);
 
         const queuePassedJob = (
@@ -734,7 +734,7 @@ for (const authority of ["assignment", "manual"] as const) {
         expect(originalRun).toMatchObject({ id: running.claimToken, job_id: running.id, state: "RUNNING" });
 
         expect(
-          repositories.reconcileRepositoryPolicy(repository.id, policyD1.reviewConfigId, true, policyD2.policyDigest),
+          repositories.reconcileRepositoryPolicy(repository.id, policyD1.reviewConfigId, policyD2.policyDigest),
         ).toBeTrue();
         if (freshCi)
           repositories.recordCiSnapshot(

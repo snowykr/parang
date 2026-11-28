@@ -61,9 +61,9 @@ flowchart LR
 
 ### 자동 자체 리뷰
 
-등록한 저장소에서 인증된 GitHub 계정이 작성한 OPEN·비초안 PR은 리뷰 할당 없이도 자동 후보가 됩니다. **Auto self-review** (`autoSelfReview`)는 DB가 관리하는 독립적인 Settings 스위치이며 `parang repo update <id> --auto-self-review true|false`로도 바꿉니다. 신규 등록과 **업그레이드하는 모든 기존 행의 기본값은 ON**입니다. 기존에 요청이 없던 적격 PR도 첫 성공적인 탐색에서 대기열에 들어갈 수 있지만, 마이그레이션 자체는 작업을 접수하지 않습니다. 기존 CI·필수 체크·동시 실행·운영자 Stop 규칙은 그대로 적용됩니다.
+등록한 저장소에서 인증된 GitHub 계정이 작성한 OPEN·비초안 PR은 리뷰 할당 없이도 자동 후보가 됩니다. **Auto self-review** (`autoSelfReview`)는 DB가 관리하는 Settings의 스케줄링 스위치이며 `parang repo update <id> --auto-self-review true|false`로도 바꿉니다. 신규 등록의 기본값은 ON입니다. 이 설정을 처음 도입한 마이그레이션은 모든 기존 행을 ON으로 초기화했지만, 이후 업그레이드는 OFF를 포함한 저장값을 유지합니다. 설정이 ON이면 기존에 요청이 없던 적격 PR도 첫 성공적인 탐색에서 대기열에 들어갈 수 있지만, 마이그레이션 자체는 작업을 접수하지 않습니다. 기존 CI·필수 체크·동시 실행·운영자 Stop 규칙은 그대로 적용됩니다.
 
-OFF는 새 자동 자체 리뷰 접수만 막으며 이미 대기·실행 중인 작업과 그 재시도는 계속됩니다. 재등록은 나중에 저장한 OFF를 포함한 정책을 유지합니다. **Self-review COMMENT** (`commentOnSelfReview`)는 별도의 게시 허용 설정이며 새 자동 자체 리뷰에는 이것도 ON이어야 합니다. 수동 요청과 실제 GitHub 리뷰 요청은 독립적입니다. 확실히 검증된 COMMENT 완료가 있으면 재시작·토글·메타데이터 변경 후에도 같은 계정·호스트·정확한 head를 자동으로 다시 리뷰하지 않으며 새 커밋은 후보가 됩니다. 저장소 설정은 TOML에 넣지 않습니다.
+OFF는 새 자동 자체 리뷰 접수만 막으며 이미 접수된 대기·실행 중 작업과 그 재시도는 리뷰 식별자 조정 과정에서도 계속됩니다. 실제 계정·호스트 식별, 리뷰 요청, head·base·설명 및 CI 안전 검사는 그대로 적용됩니다. 재등록은 나중에 저장한 OFF를 포함한 정책을 유지합니다. 자체 리뷰는 항상 네이티브 `COMMENT`를 사용하며, 자동 자체 리뷰가 OFF여도 내 PR을 명시적으로 수동 요청할 수 있습니다. 실제 GitHub 리뷰 요청도 이 스케줄링 스위치와 독립적입니다. 확실히 검증된 COMMENT 완료가 있으면 재시작·토글·메타데이터 변경 후에도 같은 계정·호스트·정확한 head를 자동으로 다시 리뷰하지 않으며 새 커밋은 후보가 됩니다. 저장소 설정은 TOML에 넣지 않습니다.
 
 ### 검토 범위
 
@@ -82,9 +82,8 @@ OFF는 새 자동 자체 리뷰 접수만 막으며 이미 대기·실행 중인
 | POST 직전 마지막으로 조회한 PR 상태 | 게시 방식 |
 | :--- | :--- |
 | 다른 사람의 PR이고 현재 내게 리뷰가 요청됨 | `APPROVE` 또는 `REQUEST_CHANGES` |
-| 내 PR이고 `commentOnSelfReview = true` | `COMMENT` 리뷰 + 본문의 검토 결과 |
+| 내 PR | `COMMENT` 리뷰 + 본문의 검토 결과 |
 | 다른 사람의 PR이고 현재 내게 리뷰 요청이 없음 | `COMMENT` 리뷰 + 본문의 검토 결과. 단, 그 PR에 내가 남긴 `COMMENT` 외 마지막 리뷰가 dismiss되지 않은 `CHANGES_REQUESTED`면 `APPROVE` 또는 `REQUEST_CHANGES` |
-| 내 PR이고 `commentOnSelfReview = false` | 자체 리뷰 게시를 허용하지 않음 |
 
 여기서 `COMMENT`는 일반 이슈 댓글이 아니라 커밋에 묶인 GitHub 네이티브 리뷰입니다. GJC와 크리틱은 분석만 하고, 결과 검증과 리뷰 게시는 Parang이 직접, 내구성 있는 펜스 뒤에서 한 번만 합니다. 크리틱 실행 방식, 샌드박스가 노출하는 것, 진단용으로 남기는 것은 [리뷰 실행 구조](docs/architecture.ko.md)에 있습니다.
 
@@ -200,7 +199,7 @@ parang review-worker
 
 1. **Settings → Add repository**를 열고 설정된 호스트의 정식 저장소 URL 하나를 입력합니다. 예: `https://github.com/Yeachan-Heo/gajae-code`. 계정이 읽을 수 있는 저장소면 비공개 저장소도 됩니다. 대시보드는 GitHub를 읽지 않고 URL에서 로컬 ID, External ID, Owner, 저장소 이름을 도출하므로, **Default branch**에는 저장소의 실제 기본 브랜치를 입력하세요(입력란은 `main`으로 시작합니다). 나중에 webhook을 켜면 GitHub와 대조합니다. `parang repo add`는 기본 브랜치를 GitHub에서 읽습니다.
 
-   **Automatic reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
+   **Automatic reviews**는 체크해 둡니다. **Require passed CI**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
 
 2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 설정된 GitHub 계정이 읽을 수 있는 설정 호스트의 PR이면 저장소가 목록에 있든 없든, 자동 리뷰가 켜져 있든 꺼져 있든 리뷰합니다. 그 head의 리뷰가 이미 있을 때 요청이 어떻게 처리되는지는 [대시보드](docs/dashboard.ko.md#수동-리뷰-요청)에 있습니다.
 3. **Overview**에서 **Queued**, **In progress**, **Completed**, **Inactive** 카드를 확인합니다. 카드 상태에 따라 중단·재시도, 대기 작업 우선순위 조정(CLI에서는 `parang review priority`), 완료·중단 카드 숨기기를 사용할 수 있습니다. 동시 실행 목표값도 여기서 조정합니다.

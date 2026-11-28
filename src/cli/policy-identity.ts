@@ -17,8 +17,6 @@ export interface PolicyRepositoryIdentityV1 {
   readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
-  /** Self-authored COMMENT publication permission remains part of review identity. */
-  readonly commentOnSelfReview?: boolean;
 }
 
 /**
@@ -42,7 +40,6 @@ export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, git
         // autoSelfReview is scheduling-only: never hash it or revoke/requeue admitted work on a toggle.
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],
-        commentOnSelfReview: repository.commentOnSelfReview !== false,
         ciSource: repository.ciSource ?? "rest_check_runs",
       },
       githubHost,

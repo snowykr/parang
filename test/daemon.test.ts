@@ -407,7 +407,7 @@ test("daemon startup reconciles a stale repository policy identity without chang
       name: repository.name,
       defaultBranch: repository.defaultBranch,
       enabled: true,
-      commentOnSelfReview: false,
+      autoSelfReview: false,
     };
     const config: ParangConfig = {
       providers: { github: { apiUrl: "https://api.github.com" } },
@@ -424,7 +424,7 @@ test("daemon startup reconciles a stale repository policy identity without chang
 
     expect(repositories.listRepositories()[0]).toMatchObject({
       reviewConfigId: policyReviewConfigId(configured, "github.com"),
-      commentOnSelfReview: false,
+      autoSelfReview: false,
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
     });
@@ -538,7 +538,7 @@ test("a start repairs repositories without changing history or operational setti
       ciSource: "graphql_status_check_rollup" as const,
       requirePassedCi: true,
       requiredCiChecks: ["Build"],
-      commentOnSelfReview: false,
+      autoSelfReview: false,
     };
     const disabledSettings = {
       ...activeSettings,
@@ -549,7 +549,7 @@ test("a start repairs repositories without changing history or operational setti
       ciSource: "rest_check_runs" as const,
       requirePassedCi: false,
       requiredCiChecks: ["Legacy"],
-      commentOnSelfReview: true,
+      autoSelfReview: true,
     };
     const activeReviewConfigId = policyReviewConfigId(activeSettings, "github.com");
     const disabledReviewConfigId = policyReviewConfigId(disabledSettings, "github.com");
@@ -610,7 +610,7 @@ test("a start repairs repositories without changing history or operational setti
       ciSource: "graphql_status_check_rollup",
       requirePassedCi: true,
       requiredCiChecks: ["Build"],
-      commentOnSelfReview: false,
+      autoSelfReview: false,
     });
     expect(repairedRepositories.find(({ id }) => id === disabledSettings.id)).toMatchObject({
       reviewConfigId: disabledReviewConfigId,
@@ -620,7 +620,7 @@ test("a start repairs repositories without changing history or operational setti
       ciSource: "rest_check_runs",
       requirePassedCi: false,
       requiredCiChecks: ["Legacy"],
-      commentOnSelfReview: true,
+      autoSelfReview: true,
     });
     expect(database.sqlite.query("SELECT * FROM ci_snapshots WHERE id = ?").get(historicalSnapshotId)).toEqual(
       historicalSnapshotBefore,

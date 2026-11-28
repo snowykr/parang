@@ -2582,7 +2582,7 @@ function setupPublicationAuthority(
   priorCi?: "PENDING" | "FAILED",
   authority: "assignment" | "auto_self" = "assignment",
 ) {
-  repositories.upsertRepository({ ...repository, commentOnSelfReview: true, autoSelfReview: true });
+  repositories.upsertRepository({ ...repository, autoSelfReview: true });
   const epoch =
     authority === "auto_self"
       ? makeAutoSelfReviewEpoch({
