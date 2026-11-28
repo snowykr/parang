@@ -77,6 +77,7 @@ test("cached startup identity re-verifies its stable user ID after the rate gate
     const gate = new RateLimitGate();
     let blocked = true;
     let verifications = 0;
+    let historyReads = 0;
     const sha = "d".repeat(40);
     const pr = {
       number: 7,
@@ -103,10 +104,17 @@ test("cached startup identity re-verifies its stable user ID after the rate gate
       ],
       getPullRequest: async () => pr,
       getPullRequestChecks: async () => [],
+      getPullRequestReviews: async () => {
+        expect(blocked).toBeFalse();
+        expect(verifications).toBe(2);
+        historyReads += 1;
+        return [];
+      },
       run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
     };
     const runtime = await createProductionControlRuntime(runtimeOptions(repositories, gateway));
     expect(await runtime.discoverOpenPullRequests!(repository)).toEqual([]);
+    expect(historyReads).toBe(0);
     expect(verifications).toBe(1);
     blocked = false;
     gate.recordSuccess(gate.generation());
@@ -118,6 +126,7 @@ test("cached startup identity re-verifies its stable user ID after the rate gate
       },
     ]);
     expect(verifications).toBe(2);
+    expect(historyReads).toBe(1);
   } finally {
     database.close();
   }
