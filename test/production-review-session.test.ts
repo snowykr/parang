@@ -15,6 +15,7 @@ import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
+import { renderFormalReview } from "../src/review/renderer.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "../src/runtime/bun-untrusted-cwd.js";
 import {
   controllerWorktreeMarker,
@@ -338,6 +339,8 @@ test.each([
   "author_changed",
   "account_changed",
   "preflight_author_changed",
+  "preflight_remote_completed",
+  "preflight_remote_error",
 ] as const)("auto-self exact-head native COMMENT authority: %s", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -350,6 +353,27 @@ test.each([
     let checks = [{ name: "CI", state: "in_progress", bucket: "pending", running: true, link: null, workflow: null }];
     let posts = 0;
     let launches = 0;
+    let remoteCompletionArrived = false;
+    const completedReview: PullRequestReview = {
+      id: 999,
+      login: "reviewer",
+      state: "COMMENTED",
+      commitId: headSha,
+      submittedAt: "2026-11-01T00:00:00.000Z",
+      body: renderFormalReview({
+        verdict: "APPROVED",
+        summary: "Read-only analysis completed elsewhere.",
+        findings: [],
+        verification: ["Inspected admitted revisions."],
+        limitations: [],
+        axisCoverage: { A1: "Inspected", A2: "Inspected", A3: "Inspected", A4: "Inspected", A5: "Inspected" },
+        axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+        reviewedHeadSha: headSha,
+        baseSha,
+        evidenceDigest: "e".repeat(64),
+        marker: `<!-- parang:pub.v2:${"d".repeat(64)} -->`,
+      }),
+    };
     const description = createDescriptionObservationV1(pullRequest);
     const current = () => ({ ...pullRequest, headRefOid: currentHead, authorLogin: author, requestedReviewers: [] });
     const gateway = nativeGateway({
@@ -360,7 +384,11 @@ test.each([
       getPullRequest: async () => current(),
       getPullRequestChecks: async () => checks,
       getCoherentPullRequestObservation: async () => ({ pullRequest: current(), checks, description }),
-      getPullRequestReviews: async () => [],
+      getPullRequestReviews: async () => {
+        if (!remoteCompletionArrived) return [];
+        if (scenario === "preflight_remote_error") throw new Error("remote review history unavailable");
+        return scenario === "preflight_remote_completed" ? [completedReview] : [];
+      },
       getPullRequestReviewRequests: async () => [],
       run: async (args, stdin) => {
         if (args.includes("POST")) {
@@ -389,6 +417,7 @@ test.each([
         runReviewSession: async () => {
           launches += 1;
           if (scenario === "preflight_author_changed") author = "foreign";
+          remoteCompletionArrived = true;
           return { stdout: analysisOutput(), stderr: "" };
         },
       },
@@ -427,7 +456,25 @@ test.each([
     if (scenario === "account_changed") userId = "202";
     expect(await runOneReview(repositories, worker.executeReview)).toBeTrue();
     expect(posts).toBe(scenario === "drain" ? 1 : 0);
-    expect(launches).toBe(scenario === "drain" || scenario === "preflight_author_changed" ? 1 : 0);
+    expect(launches).toBe(scenario === "author_changed" || scenario === "account_changed" ? 0 : 1);
+    if (scenario === "preflight_remote_completed") {
+      expect(
+        repositories.hasAutoSelfReviewCoverage(repository.id, 7, headSha, { userId: "101", host: "github.com" }),
+      ).toBeTrue();
+      expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs").all()).toEqual([
+        { state: "CANCELLED", completion_code: "request_not_active" },
+      ]);
+      expect(database.sqlite.query("SELECT state FROM action_reservations").all()).toEqual([]);
+    }
+    if (scenario === "preflight_remote_error") {
+      expect(
+        repositories.hasAutoSelfReviewCoverage(repository.id, 7, headSha, { userId: "101", host: "github.com" }),
+      ).toBeFalse();
+      expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs").all()).toEqual([
+        { state: "QUEUED", completion_code: "publication_prepost_transient" },
+      ]);
+      expect(database.sqlite.query("SELECT state FROM action_reservations").all()).toEqual([]);
+    }
     if (scenario === "drain") {
       repositories.upsertRepository(configured);
       expect(await control.discoverOpenPullRequests!(configured)).toEqual([]);

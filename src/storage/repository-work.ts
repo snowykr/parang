@@ -1637,6 +1637,38 @@ export class RepositoryWork extends RepositoryLifecycle {
     const rollback = Symbol("review_identity_requeue_rollback");
     try {
       this.database.transaction(() => {
+        const description =
+          typeof job.observed_description_digest === "string" && typeof job.projection_digest === "string"
+            ? { observedDescriptionDigest: job.observed_description_digest, projectionDigest: job.projection_digest }
+            : {};
+        const digest = policyDigest ?? job.policy_digest ?? undefined;
+        let identity: ReviewIdentity = {
+          baseSha: job.base_sha,
+          reviewConfigId,
+          ...(digest === undefined ? {} : { policyDigest: digest }),
+          ...(typeof job.request_epoch === "string" ? { requestEpoch: job.request_epoch } : {}),
+          ...description,
+        };
+        if (job.request_authority === "auto_self") {
+          const principal = this.database.sqlite
+            .query<
+              { auto_self_review_user_id: string | null; auto_self_review_host: string | null },
+              [string, number, string, string | null]
+            >(`SELECT auto_self_review_user_id, auto_self_review_host FROM review_requests
+              WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+                AND request_epoch = ? AND request_authority = 'auto_self' AND cleared_at IS NULL`)
+            .get(job.repository_id, job.pull_request_number, job.head_sha, job.request_epoch ?? null);
+          if (principal?.auto_self_review_user_id == null || principal.auto_self_review_host == null) throw rollback;
+          identity = {
+            ...identity,
+            autoSelfReviewUserId: principal.auto_self_review_user_id,
+            autoSelfReviewHost: principal.auto_self_review_host,
+          };
+          // Even a previously used target row is a NEW policy admission, not
+          // an admitted same-identity retry that can drain after scheduling OFF.
+          if (!this.autoSelfReviewAdmissionAllowed(job.repository_id, job.pull_request_number, job.head_sha, identity))
+            throw rollback;
+        }
         if (!this.cancelLiveReviewJob(job.id, "superseded_evidence_epoch")) throw rollback;
         // A run that still reaches its POST is refused at the fence; a row
         // that returns to this head and epoch reserves afresh.
@@ -1663,22 +1695,11 @@ export class RepositoryWork extends RepositoryLifecycle {
             job.base_sha,
             reviewConfigId,
           );
-        const description =
-          typeof job.observed_description_digest === "string" && typeof job.projection_digest === "string"
-            ? { observedDescriptionDigest: job.observed_description_digest, projectionDigest: job.projection_digest }
-            : {};
-        const digest = policyDigest ?? job.policy_digest ?? undefined;
         const queued = this.enqueueReviewForPassedHead(
           job.repository_id,
           job.pull_request_number,
           job.head_sha,
-          {
-            baseSha: job.base_sha,
-            reviewConfigId,
-            ...(digest === undefined ? {} : { policyDigest: digest }),
-            ...(typeof job.request_epoch === "string" ? { requestEpoch: job.request_epoch } : {}),
-            ...description,
-          },
+          identity,
           undefined,
           true,
           job.priority,
@@ -5248,6 +5269,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         return null;
       const continuesAuto =
         admittedLive &&
+        existing.evidence_epoch !== null &&
+        existing.evidence_epoch !== undefined &&
         effectiveAuthority === "auto_self" &&
         (existing.state === "RUNNING" ||
           ((existing.policy_digest ?? existing.review_config_id) ===

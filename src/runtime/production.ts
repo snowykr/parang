@@ -477,6 +477,58 @@ async function createProductionRoleRuntime(
       pr.authorLogin?.toLowerCase() === login
     );
   };
+  // Retain exact-head positive history independently of the newest review or
+  // dashboard snapshot. Only authenticated principal/host evidence feeds the
+  // existing admission and atomic publication coverage predicate.
+  const retainHeadCommentCompletion = (
+    repository: Pick<RepositoryConfig, "id">,
+    pullRequestNumber: number,
+    headSha: string,
+    reviews: readonly PullRequestReview[],
+  ): boolean => {
+    if (
+      viewer.id === undefined ||
+      !/^[1-9][0-9]*$/.test(viewer.id) ||
+      options.repositories.getRepository(repository.id)?.githubHost !== identityHost
+    )
+      return false;
+    const completion = newestReviewOccurrence(
+      reviews.filter(
+        (review) =>
+          review.login?.toLowerCase() === viewer.login.toLowerCase() &&
+          review.commitId.toLowerCase() === headSha.toLowerCase() &&
+          isCommentReviewCompletion(review),
+      ),
+    );
+    if (completion === undefined) return false;
+    options.repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "COMMENTED",
+      verifiedCommentReview: true,
+      publisherUserId: viewer.id,
+      githubHost: identityHost,
+      submittedAt: completion.submittedAt,
+    });
+    return true;
+  };
+  const verifyHeadCommentCompletion = async (
+    readGateway: GhGateway,
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
+    pullRequestNumber: number,
+    headSha: string,
+  ): Promise<boolean> => {
+    if (!readGateway.getPullRequestReviews)
+      throw new Error("Authenticated GitHub exact-head completed-review evidence is unavailable");
+    const reviews = await readGateway.getPullRequestReviews({
+      owner: repository.owner,
+      repo: repository.name,
+      number: pullRequestNumber,
+    });
+    return retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews);
+  };
   const automaticDecision = async (
     readGateway: GhGateway,
     repository: RepositoryConfig,
@@ -548,7 +600,8 @@ async function createProductionRoleRuntime(
     }
     const principal = { host: identityHost, userId: viewer.id };
     if (
-      options.repositories.hasAutoSelfReviewCoverage(repository.id, pullRequestNumber, current.headRefOid, principal)
+      options.repositories.hasAutoSelfReviewCoverage(repository.id, pullRequestNumber, current.headRefOid, principal) ||
+      (await verifyHeadCommentCompletion(readGateway, repository, pullRequestNumber, current.headRefOid))
     ) {
       options.metrics?.reviewRequestAuthority("auto_self_completed");
       return notRequested;
@@ -880,6 +933,9 @@ async function createProductionRoleRuntime(
         const commentReviewAllowed = selfReview
           ? repository.commentOnSelfReview !== false
           : !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
+        // A later review on H2 must not erase verified COMMENT coverage when
+        // the current head returns to H1, even without any prior local history.
+        if (commentReviewAllowed) retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews);
         const latestRequest = requests
           .filter((request) => request.login.toLowerCase() === viewerLogin)
           .sort((left, right) => Date.parse(right.requestedAt) - Date.parse(left.requestedAt))[0];
@@ -2064,6 +2120,14 @@ async function createProductionRoleRuntime(
             const currentSelf = target.authorLogin.toLowerCase() === login;
             if (currentSelf && finalRepository.commentOnSelfReview === false)
               return reject("self_review_unpublishable");
+            // Remote completion may arrive after admission while analysis is
+            // running. Retain it through the same provenance API used by
+            // discovery; the native fence still rechecks local coverage.
+            if (
+              job.requestAuthority === "auto_self" &&
+              (await verifyHeadCommentCompletion(gateway, finalRepository, job.pullRequestNumber, job.headSha))
+            )
+              return reject("request_not_active");
             reviewAborter.signal.throwIfAborted();
             if (currentSelf) return { commentReason: "self_authored" };
             if (target.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login))
@@ -2498,13 +2562,12 @@ async function createProductionRoleRuntime(
           const pr = toRead[index];
           if (pr === undefined) return;
           const autoCandidate = !pr.requestedReviewers?.some((login) => login.toLowerCase() === viewerLogin);
-          let coherent: CoherentPullRequestObservation | undefined;
-          try {
-            if (autoCandidate) coherent = await observeCoherentPullRequest(gateway, repository, pr.number, pr.headSha);
-          } catch (error) {
-            if (error instanceof CoherentPullRequestObservationError) continue;
-            throw error;
-          }
+          // An incoherent candidate makes the repository pass uncertain, not
+          // successfully absent. Let the lifecycle preserve its projection,
+          // record failure health and discard the listing cache for retry.
+          const coherent = autoCandidate
+            ? await observeCoherentPullRequest(gateway, repository, pr.number, pr.headSha)
+            : undefined;
           const current =
             coherent?.pullRequest ??
             (await gateway.getPullRequest({

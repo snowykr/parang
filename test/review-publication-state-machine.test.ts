@@ -2677,6 +2677,136 @@ function setupPublicationAuthority(
   return { job, descriptionSnapshotKey };
 }
 
+for (const authority of ["auto_self", "manual"] as const) {
+  test(`description replacement releases only pre-POST auto-self DEFERRED publication, preserving ${authority} custody`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories, undefined, "auto_self");
+      if (authority === "manual")
+        database.sqlite.query("UPDATE review_jobs SET request_authority = 'manual' WHERE id = ?").run(job.id);
+      const { input, owner } = nativePublicationFor(job, descriptionSnapshotKey);
+      const action = repositories.materializePublicationIntentV2(input);
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+      if (!reservation) throw new Error("expected original description reservation");
+      expect(
+        repositories.deferPublicationReservationV2(
+          action.intentId,
+          action.actionId,
+          reservation.claimToken,
+          "2000-01-01T00:00:00.000Z",
+          "transient preflight",
+        ),
+      ).toBeTrue();
+      if (authority === "manual") {
+        repositories.failReviewJob(job.id, job.claimToken!, "prepost_failure");
+      } else {
+        expect(
+          repositories.requeueInterruptedReviewJob(job.id, job.claimToken!, {
+            phase: "operator",
+            code: "claim_cancelled",
+            reason: "review worker shutdown",
+          }),
+        ).toBeTrue();
+      }
+      const oldAction = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId);
+      const oldIntent = database.sqlite
+        .query("SELECT * FROM review_publication_intents WHERE id = ?")
+        .get(action.intentId);
+      expect(oldAction).toMatchObject({
+        state: "DEFERRED",
+        publication_target: null,
+        owner_job_id: job.id,
+        owner_job_epoch: job.evidenceEpoch,
+        owner_claim_token: job.claimToken,
+      });
+      expect(oldIntent).toMatchObject({
+        state: "DEFERRED",
+        body: input.body,
+        observed_description_digest: description.observedDescriptionDigest,
+      });
+      const edited = createDescriptionObservationV1({
+        title: "Edited auto-self description",
+        body: "Fresh authenticated prose",
+      });
+      expect(
+        repositories.reconcileAutomaticDescriptionEdit({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestAuthority: "auto_self",
+          requestEpoch: job.requestEpoch!,
+          autoSelfReviewUserId: "12345",
+          autoSelfReviewHost: "github.com",
+          status: "PASSED",
+          observedDescriptionDigest: edited.observedDescriptionDigest,
+          projectionDigest: edited.projection.projectionDigest,
+          projection: edited.projection,
+        }),
+      ).toMatchObject({
+        outcome: "requeued",
+        job: {
+          requestAuthority: "auto_self",
+          requestEpoch: job.requestEpoch,
+          observedDescriptionDigest: edited.observedDescriptionDigest,
+          projectionDigest: edited.projection.projectionDigest,
+        },
+      });
+      if (authority === "manual") {
+        expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+          oldAction,
+        );
+        expect(
+          database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(action.intentId),
+        ).toEqual(oldIntent);
+      } else {
+        expect(
+          database.sqlite
+            .query(`SELECT state, claim_token, heartbeat_at, lease_expires_at, publication_target,
+          owner_job_id, owner_job_epoch, owner_claim_token, detail_json, released_at FROM action_reservations WHERE id = ?`)
+            .get(action.actionId),
+        ).toEqual({
+          state: "RELEASED",
+          claim_token: null,
+          heartbeat_at: null,
+          lease_expires_at: null,
+          publication_target: null,
+          owner_job_id: job.id,
+          owner_job_epoch: job.evidenceEpoch,
+          owner_claim_token: job.claimToken,
+          detail_json: canonicalizeJson({ phase: "admission", code: "description_changed" }),
+          released_at: expect.any(String),
+        });
+        expect(
+          database.sqlite
+            .query(`SELECT state, body, observed_description_digest, retry_not_before,
+          last_error, released_at FROM review_publication_intents WHERE id = ?`)
+            .get(action.intentId),
+        ).toEqual({
+          state: "RELEASED",
+          body: input.body,
+          observed_description_digest: description.observedDescriptionDigest,
+          retry_not_before: null,
+          last_error: "description_changed",
+          released_at: expect.any(String),
+        });
+      }
+      const replacement = repositories.claimNextReviewJob();
+      expect(replacement).toMatchObject({
+        requestAuthority: "auto_self",
+        observedDescriptionDigest: edited.observedDescriptionDigest,
+      });
+      expect(replacement!.evidenceEpoch).not.toBe(job.evidenceEpoch);
+      expect(repositories.hasLiveReviewClaim(owner.jobId, owner.jobClaimToken)).toBeFalse();
+    } finally {
+      database.close();
+    }
+  });
+}
+
 for (const target of ["pr_comment", "formal_review"] as const) {
   test(`auto-self fence preserves admitted authority after scheduling removal and only permits COMMENT (${target})`, () => {
     const database = new ParangDatabase(":memory:");
@@ -2836,6 +2966,12 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING"] as const) {
       repositories.cancelReviewJob(owner.jobId, owner.jobClaimToken, "publication_ambiguous");
       if (state === "RECONCILING") expect(repositories.claimPublicationReconciliationWork(1)).toHaveLength(1);
       const original = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
+      const originalAction = database.sqlite
+        .query("SELECT * FROM action_reservations WHERE id = ?")
+        .get(action.actionId);
+      const originalIntent = database.sqlite
+        .query("SELECT * FROM review_publication_intents WHERE id = ?")
+        .get(action.intentId);
       const edited = createDescriptionObservationV1({ title: "Auto-self edit", body: "Cannot escape unresolved POST" });
       expect(
         repositories.reconcileAutomaticDescriptionEdit({
@@ -2885,6 +3021,12 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING"] as const) {
         expect(repositories.claimNextReviewJob()).toBeNull();
       }
       expect(database.sqlite.query("SELECT state FROM action_reservations").all()).toEqual([{ state }]);
+      expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+        originalAction,
+      );
+      expect(
+        database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(action.intentId),
+      ).toEqual(originalIntent);
       expect(
         repositories.hasAutoSelfReviewCoverage(repository.id, 7, headSha, { host: "github.com", userId: "12345" }),
       ).toBeFalse();

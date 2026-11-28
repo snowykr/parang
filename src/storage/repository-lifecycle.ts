@@ -157,7 +157,7 @@ export class RepositoryLifecycle {
              AND jobs.evidence_epoch IS action_reservations.owner_job_epoch
              AND jobs.repository_id = ? AND jobs.pull_request_number = ?
              AND lower(jobs.head_sha) = lower(?)
-             AND (jobs.request_authority IS NULL OR jobs.request_authority = 'assignment')
+             AND (jobs.request_authority IS NULL OR jobs.request_authority IN ('assignment','auto_self'))
          ))`,
       [repositoryId, pullRequestNumber, headSha],
     );
@@ -352,7 +352,7 @@ export class RepositoryLifecycle {
       this.upsertRepository({
         ...current,
         ...fields,
-        // The old identity remains authoritative until stale work is revoked below.
+        // Retain the old identity so reconciliation below can select stale work.
         useWebhook: nextWebhookIntent,
       });
       if (webhookIntent !== undefined) {
@@ -418,27 +418,29 @@ export class RepositoryLifecycle {
               )
               .all(id, hostBindingChanged ? 1 : 0, reviewConfigId)
           : [];
+      const updated = this.database.sqlite
+        .query(
+          "UPDATE repositories SET review_config_id = ?, comment_on_self_review = ?, policy_digest = COALESCE(?, policy_digest), github_host = COALESCE(github_host, ?), updated_at = ? WHERE id = ? AND review_config_id IS ? AND comment_on_self_review = ? AND updated_at = ? AND policy_digest IS ? AND github_host IS ?",
+        )
+        .run(
+          reviewConfigId,
+          bool(commentOnSelfReview),
+          policyDigest ?? null,
+          githubHost ?? null,
+          timestamp,
+          id,
+          current.review_config_id,
+          current.comment_on_self_review,
+          current.updated_at,
+          current.policy_digest,
+          current.github_host,
+        ).changes;
+      if (updated !== 1) return false;
+      // Replacements are admitted against the new policy inside this same
+      // transaction; the captured old identity still selects obsolete work.
       for (const stale of staleLive)
         this.supersedeLiveReviewJob(stale.id, reviewConfigId, policyDigest ?? current.policy_digest ?? undefined);
-      return (
-        this.database.sqlite
-          .query(
-            "UPDATE repositories SET review_config_id = ?, comment_on_self_review = ?, policy_digest = COALESCE(?, policy_digest), github_host = COALESCE(github_host, ?), updated_at = ? WHERE id = ? AND review_config_id IS ? AND comment_on_self_review = ? AND updated_at = ? AND policy_digest IS ? AND github_host IS ?",
-          )
-          .run(
-            reviewConfigId,
-            bool(commentOnSelfReview),
-            policyDigest ?? null,
-            githubHost ?? null,
-            timestamp,
-            id,
-            current.review_config_id,
-            current.comment_on_self_review,
-            current.updated_at,
-            current.policy_digest,
-            current.github_host,
-          ).changes === 1
-      );
+      return true;
     });
   }
   /**

@@ -14,7 +14,7 @@ import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError, isGhNotFound } from "../src/github-user/gh-gateway-repository.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
@@ -62,6 +62,8 @@ interface Live {
   fail?: Error | undefined;
   /** Makes only CI reads of the repository throw. */
   ciFail?: Error | undefined;
+  /** Rejects the coherent observation without changing the open PR listing. */
+  coherentFail?: Error | undefined;
 }
 
 async function makeWorld(names: readonly string[], options: { useWebhook?: boolean } = {}) {
@@ -90,14 +92,17 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
   const gateway = {
     verifyUser: async () => ({ login: "reviewer", id: "101" }),
     getPullRequest: async ({ repo }: { repo: string }) => pullRequest(repo),
-    getCoherentPullRequestObservation: async ({ repo }: { repo: string }) => ({
-      pullRequest: pullRequest(repo),
-      checks: (() => {
-        if (state(repo).ciFail !== undefined) throw state(repo).ciFail;
-        return [...state(repo).checks];
-      })(),
-      description: createDescriptionObservationV1({ title: "Fixture", body: state(repo).body ?? "Fixture body" }),
-    }),
+    getCoherentPullRequestObservation: async ({ repo }: { repo: string }) => {
+      if (state(repo).coherentFail !== undefined) throw state(repo).coherentFail;
+      return {
+        pullRequest: pullRequest(repo),
+        checks: (() => {
+          if (state(repo).ciFail !== undefined) throw state(repo).ciFail;
+          return [...state(repo).checks];
+        })(),
+        description: createDescriptionObservationV1({ title: "Fixture", body: state(repo).body ?? "Fixture body" }),
+      };
+    },
     listOpenPullRequests: async ({ repo }: { repo: string }) => {
       listed.push(repo);
       return [
@@ -288,6 +293,89 @@ async function until(condition: () => boolean): Promise<boolean> {
   for (let attempt = 0; attempt < 200 && !condition(); attempt += 1) await Bun.sleep(5);
   return condition();
 }
+
+test.each(["head_drift", "description_drift"] as const)(
+  "an incoherent %s discovery preserves the pending projection, reports failure and retries the next unchanged light pass",
+  async (kind) => {
+    const w = await makeWorld(["widget"]);
+    try {
+      const live = w.live.get("widget")!;
+      live.requested = false;
+      live.authorLogin = "reviewer";
+      live.checks = [...RUNNING];
+      await w.controlPass();
+      const projected = w.repositories.listOpenReviewRequests("repo-0")[0]!;
+      expect(projected.requestAuthority).toBe("auto_self");
+      expect(projected.headSha).toBe(HEAD);
+      expect(w.jobs()).toEqual([]);
+      const failure = new CoherentPullRequestObservationError(kind);
+      live.coherentFail = failure;
+      const passes: { full: boolean; previous: boolean }[] = [];
+      let releaseRetry!: () => void;
+      const retryReady = new Promise<void>((resolve) => {
+        releaseRetry = resolve;
+      });
+      const stop = startDaemonLifecycle(
+        w.repositories,
+        {
+          ...w.control,
+          reconciliationIntervalMs: 10,
+          diagnose: ({ error }) => w.diagnostics.push(String(error)),
+          discoverOpenPullRequests: async (row, pass) => {
+            passes.push({ full: pass!.full, previous: pass!.previous !== undefined });
+            if (passes.length === 2) await retryReady;
+            return w.control.discoverOpenPullRequests!(row, pass);
+          },
+        },
+        createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+      );
+      try {
+        await stop.startupReady;
+        expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([projected]);
+        expect(w.jobs()).toEqual([]);
+        expect(w.diagnostics.some((message) => message.includes(failure.message))).toBeTrue();
+        const failed = (await w.http("/dashboard/api/repositories/status")) as {
+          repositories: {
+            id: string;
+            discoveryErrors: { component: string; kind: string; lastAttemptAt: string; lastSuccessAt: string }[];
+          }[];
+        };
+        expect(failed.repositories[0]?.discoveryErrors).toEqual([
+          {
+            component: "open_prs",
+            kind: "error",
+            lastAttemptAt: expect.any(String),
+            lastSuccessAt: expect.any(String),
+          },
+        ]);
+        // The listing and all scheduling flags stay unchanged. Only the
+        // authenticated coherent read recovers on the very next light cadence.
+        live.coherentFail = undefined;
+        live.checks = [...PASSED];
+        releaseRetry();
+        expect(await until(() => w.jobs().length === 1)).toBeTrue();
+        expect(passes.slice(0, 2)).toEqual([
+          { full: true, previous: false },
+          { full: false, previous: false },
+        ]);
+        expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([
+          { ...projected, observedAt: expect.any(String) },
+        ]);
+        expect(
+          w.database.sqlite.query("SELECT state, request_authority, request_epoch FROM review_jobs").all(),
+        ).toEqual([{ state: "QUEUED", request_authority: "auto_self", request_epoch: projected.requestEpoch }]);
+        const recovered = (await w.http("/dashboard/api/repositories/status")) as typeof failed;
+        expect(recovered.repositories[0]?.discoveryErrors).toEqual([]);
+      } finally {
+        releaseRetry();
+        await stop();
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
 
 test(
   "a check_suite completed webhook admits the requested review without waiting for a poll",
