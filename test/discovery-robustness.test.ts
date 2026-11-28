@@ -10,7 +10,7 @@ import {
 } from "../src/cli/daemon/run.js";
 import { runCli } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
-import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError, isGhNotFound } from "../src/github-user/gh-gateway-repository.js";
@@ -582,7 +582,11 @@ for (const state of ["QUEUED", "RUNNING", "RETRY"] as const) {
         expect(w.repositories.listOpenReviewRequests("repo-1")).toEqual([]);
         expect(w.repositories.getActiveReviewJobForHead("repo-1", 7, HEAD)).toBeUndefined();
         expect(
-          await w.control.automaticReviewEligibility!(w.repositories.getRepository("repo-1")!, 7, HEAD),
+          await w.control.automaticReviewEligibility!(
+            policyRepository(w.repositories.getRepository("repo-1")!),
+            7,
+            HEAD,
+          ),
         ).toMatchObject({ requested: false });
 
         const repository = w.repositories.getRepository("repo-0")!;
@@ -682,10 +686,12 @@ for (const unsafe of [
         if (unsafe === "description") live.coherentFail = new CoherentPullRequestObservationError("description_drift");
         if (unsafe === "ci") live.ciFail = new Error("CI evidence unavailable");
         if (unsafe === "description" || unsafe === "ci")
-          await expect(w.control.discoverOpenPullRequests!(repository)).rejects.toThrow();
-        else expect(await w.control.discoverOpenPullRequests!(repository)).toEqual([]);
+          await expect(w.control.discoverOpenPullRequests!(policyRepository(repository))).rejects.toThrow();
+        else expect(await w.control.discoverOpenPullRequests!(policyRepository(repository))).toEqual([]);
         if (unsafe === "new_head")
-          expect(await w.control.automaticReviewEligibility!(repository, 7, live.headSha!)).toMatchObject({
+          expect(
+            await w.control.automaticReviewEligibility!(policyRepository(repository), 7, live.headSha!),
+          ).toMatchObject({
             requested: false,
           });
         expect(w.jobs()).toHaveLength(1);
