@@ -593,7 +593,13 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
       const failures = object(evidence.criticFailures, ["total", "replacements", "byCause", "byFailureClass"]);
       number(failures.total);
       number(failures.replacements);
-      counters(failures.byCause, REVIEW_CRITIC_FAILURE_CAUSES);
+      // Files written by 0.2.4 and earlier have no `submitted_then_failed` count.
+      const byCauseValues = objectWithOptional(
+        failures.byCause,
+        REVIEW_CRITIC_FAILURE_CAUSES.filter((cause) => cause !== "submitted_then_failed"),
+        ["submitted_then_failed"],
+      );
+      for (const count of Object.values(byCauseValues)) number(count);
       counters(failures.byFailureClass, REVIEW_PROVIDER_FAILURE_CLASSES);
       const byCause = failures.byCause as Record<string, number>;
       const byClass = failures.byFailureClass as Record<string, number>;
