@@ -31,8 +31,8 @@ keeps the listener on loopback for the HTTPS reverse proxy.
 `/etc/parang/config.toml` holds process wiring only: `providers.github.apiUrl`,
 `gjc.preset` and the chat ingress allowlists. Repositories, their settings and
 review concurrency are saved in the database; manage them on the dashboard, or
-with `parang repo ...` and `parang runtime concurrency ...` when the control
-endpoint is configured (`PARANG_CONTROL_TOKEN` and HTTPS; see "Ingress"). If the
+with `parang repo ...` and `parang runtime concurrency ...` on the host (with
+`PARANG_ENV_FILE=/etc/parang/parang.env` on the system units; see "Ingress"). If the
 file still has `[[repositories]]` or `maxConcurrentReviews`, the daemon logs a
 warning and ignores them; the dashboard's repository list (or
 `parang repo list --json`) shows what the database holds.
@@ -775,8 +775,8 @@ v1 증거를 참조하며 과거 행을 변경하거나 ID를 역으로 채우�
 핀은 계속 admission guard이므로 계정 이름 변경 후에는 ID가 같아도 핀을 갱신합니다.
 
 ```sh
-export PARANG_CONTROL_URL=https://localhost:8787
-# Set PARANG_CONTROL_TOKEN to the daemon's dedicated random control token.
+# On the deployment host. From another machine, first export PARANG_CONTROL_URL
+# and PARANG_CONTROL_TOKEN (see docs/cli.md).
 parang repo add example-owner/example-repository --id example-owner/example-repository --json
 parang repo update example-owner/example-repository --use-webhook true --json
 ```
@@ -798,7 +798,8 @@ is not required.
 
 The Reviews tab's **Review executions** table reads durable `review_runs`, not
 the legacy controller-session store. It lists up to 200 worker attempts with
-active work first, exact-attempt start/finish timestamps, safe outcome summaries,
+active work first, each named by its repository's `owner/name`, exact-attempt
+start/finish timestamps, safe outcome summaries,
 and verified GitHub review links. Times are rendered in the browser's local time
 zone; missing terminal timestamps remain explicitly unrecorded. COMMENT reviews
 are not approvals, and execution completion alone is not publication proof.
@@ -826,7 +827,7 @@ The machine endpoint is enabled only when `PARANG_CONTROL_TOKEN` is set; an
 explicit empty token is invalid, and the daemon refuses to start unless the
 token is at least 32 printable ASCII characters without spaces. Use a separate long random token and restrict
 `/control/*` at the proxy/firewall. Browser Origin requests are rejected. There
-is no dashboard-auth or trusted-tailnet bypass. Every CLI connection requires
+is no dashboard-auth or trusted-tailnet bypass. Every remote CLI connection requires
 authenticated HTTPS, including loopback; an untrusted local UID can capture a bearer
 by occupying a stopped daemon's HTTP port. HTTP is rejected before any token is sent.
 Use a trusted HTTPS reverse proxy or configure both `PARANG_TLS_CERT_FILE` and
@@ -861,8 +862,9 @@ restart services, publish a package or require privileged installation. Existing
 paths are refused; upgrades use a fresh prefix. Bun 1.4.0 or newer is required by
 the bundled GJC review engine; CI pins 1.4.2.
 Use `parang config validate <path>`, `parang daemon`, and `parang review-worker`
-outside the checkout; these remain local entrypoints. Operational commands use
-the existing authenticated daemon only. See the README for installed examples.
+outside the checkout; these remain local entrypoints. Operational commands run
+on the host as described above, or through the authenticated daemon from another
+machine. See the README for installed examples.
 
 `parang review list --state RUNNING` and `--state QUEUED` filter durable jobs before
 `--limit`/`--offset` pagination. `parang review status <PR URL>` is read-only local
@@ -880,7 +882,10 @@ and every policy edit survive restart. At start it recomputes each row's review
 identity (repository settings, normalised GitHub host and bundled review policy)
 and puts queued and running work bound to an older identity back in the queue
 under the current one, as a settings change does; work that admission no longer
-accepts is cancelled. Writing the same host
+accepts is cancelled. Such a review, manual or of an unlisted repository too, is
+claimed only once CI of its head has been read under the current identity: each
+CI pass (at startup and on every polling cadence) first reads up to 25 such
+heads, highest priority first. Writing the same host
 differently in `apiUrl` (omitted, `https://api.github.com`, a trailing slash)
 does not change any identity. A repository row records two facts: listed (shown by `repo list` and the
 dashboard) and `enabled` (automatic reviews on). Only automatic paths (open-PR
@@ -1050,7 +1055,8 @@ unknown job is 404 / `NOT_FOUND`. A retried run that fails again stays failed wi
 button; nothing runs it again until the operator retries it or the reviewer is
 requested anew. Apart from this explicit operator action, failed model
 executions are not retried automatically, with bounded exceptions: a review
-that exceeds its deadline, or whose publication check fails before a publication
+whose analysis fails before the POST (`review_analysis_failed`, see "Recovery and
+rollback"), that exceeds its deadline, or whose publication check fails before a publication
 intent exists (for example a configured login pin that no longer matches the
 token's account, `publication_prepost_transient`), or whose read of the pull
 request at admission or after the analysis fails with a transient GitHub error
@@ -1076,17 +1082,21 @@ to a GitHub release by itself. It is refused on the system units, which are
 upgraded by hand (see the appendix). Run it as the service user. The first
 time, run it from the current source tree, the one `PARANG_SOURCE_ROOT` names
 (`<PARANG_BUN_SOURCE> run src/cli/bin.ts update`): a `parang` installed from
-0.1.0 has no `update`. Each update and rollback then ends by writing the
-launcher `~/.local/bin/parang` (next to the stager; `PARANG_UPDATE_LAUNCHER`
-for another path), and an `update` that finds nothing newer writes it too. The
+0.1.0 has no `update`. Each update and rollback started by a 0.2.5 or later
+CLI then ends by writing the launcher `~/.local/bin/parang` (next to the
+stager; `PARANG_UPDATE_LAUNCHER` for another path), and an `update` that finds
+nothing newer writes it too. The CLI that schedules the update decides this, so
+an update to 0.2.5 started from 0.2.4 does not write it: run
+`<PARANG_BUN_SOURCE> run src/cli/bin.ts update` once more in the new tree. The
 launcher is a POSIX `sh` script (`systemd/user/parang` in the tree) that reads
 `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the environment file
 (`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`) at every run and
 execs `"$PARANG_BUN_SOURCE" "$PARANG_SOURCE_ROOT/src/cli/bin.ts"`, so `parang`
 is always the CLI of the deployed version and follows updates and rollbacks
 without being rewritten. A file at that path without the `# parang-launcher-v1`
-line, or a link there, is not replaced: the update reports
-`left ~/.local/bin/parang alone` and completes. The examples below write
+line, or a link there (such as the one `install:local` makes), is not replaced:
+the update reports `left ~/.local/bin/parang alone` and completes; remove it and
+run `update` again to install the launcher. The examples below write
 `parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
 shell, and uses `gh` with that user's login, since the repository is private.
@@ -1322,19 +1332,21 @@ then takes the repository from the `origin` of this clone, so no
 `PARANG_UPDATE_REPOSITORY` is needed:
 
 ```sh
-git clone --branch v0.2.1 https://github.com/<owner>/parang.git ~/.local/share/parang/sources/v0.2.1
-cd ~/.local/share/parang/sources/v0.2.1
+git clone --branch v0.2.5 https://github.com/<owner>/parang.git ~/.local/share/parang/sources/v0.2.5
+cd ~/.local/share/parang/sources/v0.2.5
 <PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts
 <PARANG_BUN_SOURCE> run src/cli/bin.ts update --check
-<PARANG_BUN_SOURCE> run src/cli/bin.ts update --dry-run --to v0.2.1
-<PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.1
+<PARANG_BUN_SOURCE> run src/cli/bin.ts update --dry-run --to v0.2.5
+<PARANG_BUN_SOURCE> run src/cli/bin.ts update --to v0.2.5
 <PARANG_BUN_SOURCE> run src/cli/bin.ts update --status
 ```
 
-After the upgrade, `PARANG_SOURCE_ROOT` is that tree. Run `--status`,
-`--rollback` and later updates the same way, with
-`<PARANG_BUN_SOURCE> run src/cli/bin.ts update …` from the current source tree:
-the installed `parang` is still the 0.1.0 CLI, which has no `update`.
+After the upgrade, `PARANG_SOURCE_ROOT` is that tree, and the update has
+installed the launcher `~/.local/bin/parang`, unless a 0.1.0 `parang` is there
+(the `install:local` link is left alone and reported): remove it and run
+`<PARANG_BUN_SOURCE> run src/cli/bin.ts update` from the current source tree once
+more. Until then run `--status`, `--rollback` and later updates that way: the
+0.1.0 CLI has no `update`.
 
 The 0.1.0 units do not exit on SIGTERM: systemd stops each of them only at its
 90-second stop timeout, with SIGKILL (seen on every stop, in production too). So
@@ -1363,6 +1375,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 | `PARANG_UPDATE_BACKUP_DIR` | `~/.local/share/parang/backups` |
 | `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update`. The control plane reads the hold from here too, with the value in its own environment, so an override must also be in `parang.env` |
 | `PARANG_UPDATE_STAGER` | `~/.local/bin/parang-stage-runtime` |
+| `PARANG_UPDATE_LAUNCHER` | `parang` next to the stager (`~/.local/bin/parang`) |
 | `PARANG_UPDATE_CONTROL_UNIT`, `PARANG_UPDATE_WORKER_UNIT` | `parang.service`, `parang-review-worker.service` |
 | `PARANG_UPDATE_REPOSITORY`, `PARANG_UPDATE_REMOTE` | the first GitHub URL of the `origin` of `PARANG_SOURCE_ROOT`, the `origin` of the tree `update` runs from, and its `package.json` `repository` |
 | `PARANG_UPDATE_STABLE_SECONDS` | `20` |
@@ -1372,7 +1385,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 ## Upgrading a schema-82 deployment
 
 This moves a deployment of the previous release (0.1.0: schema 82, engine
-launched as the `gjc` CLI) to this one (0.2.1: schema 93, sandboxed SDK review
+launched as the `gjc` CLI) to this one (0.2.5: schema 93, sandboxed SDK review
 process). A release is the tag `vX.Y.Z` on `main`; `parang --version` prints the
 version and source revision (0.1.0 has no `--version`). Measured
 against a file-backed database written by the previous release's own storage
@@ -1555,8 +1568,9 @@ with its own checkout and critics, sharing at most three runs with a deadline
 overrun (`review_session_stale`); the job then fails with the code of its last
 run. A failed pre-POST GitHub read, checkout fetch or publication check
 (`github_unavailable`, `publication_*`) gets at most three runs of its own.
-A pending re-run is a queued card with "Retry after", and Retry runs it at
-once with a new budget. A refusal before the review process starts (checkout
+A pending re-run is a queued card tagged `RETRYING` with "Retry after"
+(`RATE LIMITED` only while it waits out a GitHub rate limit), and Retry runs it
+at once with a new budget. A refusal before the review process starts (checkout
 customization, sandbox, provider or worker configuration) is a thrown runtime
 failure, and so is a review process that refuses its own configuration (a
 missing provider directory, a preset the SDK cannot activate, an incomplete
@@ -1631,8 +1645,11 @@ Serialized CI detail is limited to 64 KiB with explicit omitted-record/byte coun
 authorization, source hashing and host rendering still use every observed check.
 Citation validation streams the admitted immutable Git blob and returns only the
 cited line range, rather than imposing a 1 MiB limit on the entire source file.
-The selected range remains bounded to 101 lines and 1 MiB; missing ranges, invalid
-quotes, range overflow, and reader failures fail closed before publication.
+The selected range remains bounded to 101 lines and 1 MiB. When the range does not
+hold the quote, the whole file at that revision (at most 1 MiB) is read and the
+finding is kept at the occurrence nearest the cited start line, within 101 lines;
+a quote the file does not hold, range overflow and reader failures fail closed
+before publication.
 Checkout-owned SDK customization is rejected before starting the coordinator or
 critics: any `.gjc/` entry other than `agents`, a `.gjc` or `.gjc/agents` that is
 not a real directory (a symlink, say), `.agent/SYSTEM.md`, `.agents/SYSTEM.md`,
@@ -1747,10 +1764,10 @@ are in that section.
 
    ```sh
    cd <PARANG_SOURCE_ROOT>
-   git fetch --tags && git checkout v0.2.1    # the release tag (or git pull --ff-only on main)
+   git fetch --tags && git checkout v0.2.5    # the release tag (or git pull --ff-only on main)
    <PARANG_BUN_SOURCE> install --frozen-lockfile --ignore-scripts
    install -m 0755 systemd/user/parang-stage-runtime ~/.local/bin/parang-stage-runtime
-   <PARANG_BUN_SOURCE> run src/cli/bin.ts --version    # parang 0.2.1 (<revision>)
+   <PARANG_BUN_SOURCE> run src/cli/bin.ts --version    # parang 0.2.5 (<revision>)
    ```
 
    System units: update the checkout at `/opt/parang`, run
@@ -1818,10 +1835,11 @@ are in that section.
    fault that fails reviews quickly (a sandbox or credential problem) would run
    through the whole queue and leave every review failed, each needing Retry. If
    nothing is queued, request a review with **Queue review**. If the review goes
-   back to **Queued** (a deferral after the deadline, a publication check or a
-   GitHub read, which waits up to a minute), set 1 again until it runs. Once it has published, set concurrency back to the
-   value noted in step 2. With the control endpoint configured,
-   `parang runtime concurrency set <n>` does the same as the dashboard.
+   back to **Queued** (a deferral after a failed analysis, the deadline, a
+   publication check or a GitHub read, which waits up to a minute), set 1 again until it runs. Once it has published, set concurrency back to the
+   value noted in step 2. On the host, the new release's
+   `runtime concurrency set <n>` (`src/cli/bin.ts`; on the system units with
+   `PARANG_ENV_FILE=/etc/parang/parang.env`) does the same as the dashboard.
    Abort and investigate if either unit restarts, the worker journal shows
    `review-worker failed` (a refused start) or `production review worker failed`,
    or that review ends `FAILED`. A failure of the review process keeps
