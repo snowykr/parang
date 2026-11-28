@@ -565,23 +565,39 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "AB
           ...reviewIdentity,
         }),
       };
-      const action = insertV91PublicationFixture(database, {
+      const body = `historical auto-self proof\n${publicationMarkerV2(identity)}`;
+      const publisher = { publisherUserId: autoSelfPrincipal.userId, publisherHost: autoSelfPrincipal.host };
+      const action = repositories.materializePublicationIntentV2({
         ...identity,
-        body: `historical auto-self proof\n${publicationMarkerV2(identity)}`,
+        ...publisher,
+        publisherLogin: "reviewer",
+        body,
+        nativeAuthority: {
+          jobId: running.id,
+          jobClaimToken: running.claimToken,
+          sourceSnapshotDigest: "2".repeat(64),
+          acceptedSynthesisDigest: "3".repeat(64),
+          bodyDigest: publicationBodyDigestV2(body),
+        },
       });
-      database.sqlite.query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ?").run(action.intentId);
-      database.sqlite
-        .query(`UPDATE action_reservations SET owner_job_id = ?, owner_job_epoch = ?,
-        owner_claim_token = ?, state = 'RESERVED' WHERE id = ?`)
-        .run(running.id, running.evidenceEpoch, running.claimToken, action.actionId);
-      withV91PublisherRules(database, () =>
-        database.sqlite
-          .query(`UPDATE action_reservations SET state = 'POST_FENCED',
-        publication_target = 'pr_comment', publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?`)
-          .run(new Date().toISOString(), action.actionId),
-      );
-      database.sqlite.query("UPDATE action_reservations SET state = ? WHERE id = ?").run(state, action.actionId);
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
+        jobId: running.id,
+        jobEpoch: running.evidenceEpoch,
+        jobClaimToken: running.claimToken,
+      });
+      if (!reservation) throw new Error("expected exact native publication reservation");
       repositories.upsertRepository({ ...autoSelfRepository, autoSelfReview: false });
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          ...publisher,
+          actionKey: publicationActionKeyV2(identity),
+          bodyDigest: publicationBodyDigestV2(body),
+          claimToken: reservation.claimToken,
+          target: "pr_comment",
+        }),
+      ).toBeTrue();
+      database.sqlite.query("UPDATE action_reservations SET state = ? WHERE id = ?").run(state, action.actionId);
       const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
       const runs = database.sqlite.query("SELECT * FROM review_runs").all();
       const actions = database.sqlite.query("SELECT * FROM action_reservations").all();
