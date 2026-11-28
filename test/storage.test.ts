@@ -4541,6 +4541,159 @@ test("claiming never executes queued work whose policy no longer matches the rep
   }
 });
 
+for (const authority of ["manual", "assignment"] as const) {
+  test(`newer ${authority} request survives policy A→B→A after remote completion of an older manual request`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const headSha = "a".repeat(40);
+      const firstRequestEpoch = "2026-08-21T00:00:00.000Z";
+      const submittedAt = "2026-08-21T00:01:00.000Z";
+      const newerRequestEpoch = "2026-08-21T00:02:00.000Z";
+      const policyA = reviewIdentity.reviewConfigId;
+      const policyB = "f".repeat(64);
+      const policyDigestB = "1".repeat(64);
+      repositories.upsertRepository({
+        ...repository,
+        enabled: true,
+        requirePassedCi: true,
+        reviewConfigId: policyA,
+        policyDigest: policyA,
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+      const initial = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        headSha,
+        { ...reviewIdentity, policyDigest: policyA, requestEpoch: firstRequestEpoch },
+        undefined,
+        true,
+        17,
+        "manual",
+      );
+      if (!initial) throw new Error("expected initial manual admission under policy A");
+      const running = repositories.claimNextReviewJob();
+      if (!running?.claimToken) throw new Error("expected initial manual claim");
+      // Preserve real attempt history: the worker failed before a remote
+      // APPROVED observation settled only the older request, e1 < s1 < e2.
+      repositories.failReviewJob(running.id, running.claimToken, "worker failed before observing remote review");
+      const completionId = repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        requestEpoch: firstRequestEpoch,
+        submittedAt,
+      });
+      const completed = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(initial.id);
+      expect(completed).toMatchObject({
+        state: "COMPLETED",
+        completion_code: "remote_review_verified",
+        request_authority: "manual",
+        request_epoch: firstRequestEpoch,
+      });
+      const oldRun = database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(running.claimToken);
+      expect(oldRun).toMatchObject({ job_id: initial.id, state: "FAILED", request_epoch: firstRequestEpoch });
+      const proof = database.sqlite.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get(completionId);
+      expect(proof).toMatchObject({
+        status: "RESOLVED",
+        review_state: "APPROVED",
+        request_epoch: firstRequestEpoch,
+        submitted_at: submittedAt,
+      });
+      expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, firstRequestEpoch)).toBeTrue();
+      expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, newerRequestEpoch)).toBeFalse();
+      expect(repositories.reconcileRepositoryPolicy(repository.id, policyB, policyDigestB)).toBeTrue();
+      if (authority === "assignment") {
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "webhook",
+          requestAuthority: "assignment",
+          requestedAt: newerRequestEpoch,
+          requestEpoch: newerRequestEpoch,
+        });
+        expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([
+          { headSha, requestAuthority: "assignment", requestEpoch: newerRequestEpoch },
+        ]);
+      } else {
+        // Manual authority is admitted by the public API, not a fabricated
+        // assignment projection or a direct mutation of review_jobs.
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      }
+      const newer = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        headSha,
+        {
+          ...reviewIdentity,
+          reviewConfigId: policyB,
+          policyDigest: policyDigestB,
+          requestEpoch: newerRequestEpoch,
+        },
+        undefined,
+        authority === "manual",
+        17,
+        authority,
+      );
+      if (!newer) throw new Error("expected genuine newer request admission under policy B");
+      expect(newer).toMatchObject({
+        state: "QUEUED",
+        reviewConfigId: policyB,
+        requestAuthority: authority,
+        requestEpoch: newerRequestEpoch,
+      });
+      expect(newer.id).not.toBe(initial.id);
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(initial.id)).toEqual(completed);
+      // Neither request crossed a POST boundary; an unresolved publication
+      // must not be mistaken for the reason this newer request disappears.
+      expect(
+        database.sqlite
+          .query(`SELECT COUNT(*) AS count FROM action_reservations
+            WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?
+              AND state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')`)
+          .get(repository.id, 7, headSha),
+      ).toEqual({ count: 0 });
+      expect(repositories.reconcileRepositoryPolicy(repository.id, policyA, policyA)).toBeTrue();
+      expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(running.claimToken)).toEqual(oldRun);
+      expect(database.sqlite.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get(completionId)).toEqual(
+        proof,
+      );
+      expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, newerRequestEpoch)).toBeFalse();
+      // Regression boundary: an unconditional sealed-destination veto instead
+      // cancels B as review_config_changed and leaves no active request job.
+      const returned = repositories.getActiveReviewJobForHead(repository.id, 7, headSha);
+      expect(returned).toMatchObject({
+        id: initial.id,
+        state: "QUEUED",
+        headSha,
+        baseSha: reviewIdentity.baseSha,
+        reviewConfigId: policyA,
+        policyDigest: policyA,
+        observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+        projectionDigest: reviewIdentity.projectionDigest,
+        requestAuthority: authority,
+        requestEpoch: newerRequestEpoch,
+        priority: 17,
+      });
+      expect(repositories.claimNextReviewJob()).toMatchObject({
+        id: initial.id,
+        state: "RUNNING",
+        requestAuthority: authority,
+        requestEpoch: newerRequestEpoch,
+      });
+      expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(running.claimToken)).toEqual(oldRun);
+      expect(database.sqlite.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get(completionId)).toEqual(
+        proof,
+      );
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("manual authority survives claiming without a reviewer-assignment row", () => {
   const database = new ParangDatabase(":memory:");
   try {

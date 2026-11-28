@@ -1638,8 +1638,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     const rollback = Symbol("review_identity_requeue_rollback");
     try {
       this.database.transaction(() => {
-        const sealedDestination = this.database.sqlite
-          .query<{ id: string }, [string, number, string, string, string, string]>(`SELECT jobs.id
+        if (job.request_authority === "auto_self") {
+          const sealedDestination = this.database.sqlite
+            .query<{ id: string }, [string, number, string, string, string, string]>(`SELECT jobs.id
             FROM review_jobs AS jobs
             WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND jobs.head_sha = ?
               AND jobs.base_sha = ? AND jobs.review_config_id = ?
@@ -1648,8 +1649,9 @@ export class RepositoryWork extends RepositoryLifecycle {
                 OR EXISTS (SELECT 1 FROM action_reservations AS actions
                   WHERE actions.owner_job_id = jobs.id
                     AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')))`)
-          .get(job.repository_id, job.pull_request_number, job.head_sha, job.base_sha, reviewConfigId, job.id);
-        if (sealedDestination !== null) throw rollback;
+            .get(job.repository_id, job.pull_request_number, job.head_sha, job.base_sha, reviewConfigId, job.id);
+          if (sealedDestination !== null) throw rollback;
+        }
         const description =
           typeof job.observed_description_digest === "string" && typeof job.projection_digest === "string"
             ? { observedDescriptionDigest: job.observed_description_digest, projectionDigest: job.projection_digest }
