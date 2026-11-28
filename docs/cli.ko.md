@@ -87,7 +87,7 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 | `review request`, `review retry` | 데몬 계정으로 GitHub를 읽고(데몬이 대시보드 요청에 하듯) 리뷰를 대기열에 넣음. 워커가 1초 안에 claim |
 | `repo add`, `repo update`, `repo remove` | 행은 즉시 바뀜. 새로 추가하거나 다시 켠 저장소의 리뷰 요청 탐색은 데몬의 다음 reconciliation(`PARANG_POLL_INTERVAL_MS`, 기본 2분)부터 시작됨. webhook 변경은 명령이 직접 적용하거나, `pending`이면 그 reconciliation에서 적용됨 |
 
-오프라인 복구 명령 `repo bind-host`, `repo recovery-list`, `repo attest-publication`도 같은 환경 파일로 로컬 DB를 엽니다. 사용하기 전에 운영자 복구 절차를 따르세요. 제어 명령과 달리 이 명령들은 DB를 열 때 스키마를 생성하거나 마이그레이션할 수 있습니다. 호스트 바인딩과 게시자 증명은 감사 기록이 남는 영속 증거를 쓰므로, 문서화된 운영자 절차에 따라서만 사용하세요.
+오프라인 복구 명령 `repo bind-host`, `repo recovery-list`, `repo attest-publication`도 로컬 DB를 열지만, 현재 셸의 `PARANG_DATABASE_PATH`가 가리키는 DB만 엽니다(환경 파일은 읽지 않음). 설정 파일은 `PARANG_CONFIG_PATH`로 지정합니다(기본값 `/etc/parang/config.toml`). 사용하기 전에 운영자 복구 절차를 따르세요. 제어 명령과 달리 이 명령들은 DB를 열 때 스키마를 생성하거나 마이그레이션할 수 있습니다. 호스트 바인딩과 게시자 증명은 감사 기록이 남는 영속 증거를 쓰므로, 문서화된 운영자 절차에 따라서만 사용하세요.
 
 원격 모드(`--endpoint` 또는 `PARANG_CONTROL_URL`)의 CLI는 SQLite를 열지 않고 GitHub 자격 증명도 필요 없습니다. **모든 원격 CLI 연결은 루프백을 포함해 인증된 HTTPS가 필요합니다.** 데몬이 멈춘 사이 다른 로컬 UID가 비특권 HTTP 포트를 차지해 bearer 토큰을 가로챌 수 있기 때문입니다. 평문 HTTP는 자격 증명을 보내기 전에 거부합니다. 직접 TLS 연결은 상속된 프록시 설정을 무시하고, 인증서 체인과 호스트 이름을 검증하며, 검증을 건너뛰는 옵션이 없습니다. `--endpoint <URL>`은 `PARANG_CONTROL_URL`보다 우선합니다. 대시보드 Basic 인증과 trusted-tailnet 모드는 `/control/v1`을 인증하지 않습니다.
 
