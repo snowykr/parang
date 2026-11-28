@@ -243,8 +243,14 @@ test("update help explains launcher installation for updates and rollbacks", asy
     expect(help).toContain(
       "next to the stager (normally ~/.local/bin/parang; PARANG_UPDATE_LAUNCHER overrides the path)",
     );
-    expect(help).toContain("reads PARANG_SOURCE_ROOT and PARANG_BUN_SOURCE from the environment file at each run");
-    expect(help).toContain("follows the deployed version through updates and rollbacks");
+    expect(help).toContain(
+      "reads PARANG_SOURCE_ROOT and PARANG_BUN_SOURCE at each run from the file selected by PARANG_ENV_FILE (default ~/.config/parang/parang.env)",
+    );
+    expect(help).toContain("following the deployed version named there through updates and rollbacks");
+    expect(help).toContain(
+      "For a custom update --env-file <path>, set PARANG_ENV_FILE to the same path when running the launcher",
+    );
+    expect(help).toContain("--env-file alone does not configure it");
     expect(help).toContain("An existing file that is not Parang's launcher is left unchanged");
   }
 });
