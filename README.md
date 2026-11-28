@@ -32,7 +32,7 @@ Parang keeps that operational state in SQLite. It checks GitHub publication evid
 | **Request to publication** | Observes review requests, PR heads, and CI, then queues eligible work. |
 | **Multi-perspective GJC review** | Critics cover five axes; GJC returns structured analysis, and Parang renders and publishes one consolidated review. |
 | **Commit-bound decisions** | Validates requests, policy, CI, and publication against the relevant head. Stale observations do not authorize new work. |
-| **Two independent processes** | The control plane handles the web interface and observation; the worker runs models. Restarting one does not require restarting the other. |
+| **Two independent processes** | The control plane handles the web interface and observation; the worker runs models. Same-build restarts are independent; shared-database schema upgrades require stopping and upgrading both roles together. |
 | **Operator controls** | Stop, explicit Retry, priorities, concurrency adjustments, and hiding completed or stopped cards. |
 | **Optional integrations** | Polling by default, with optional GitHub webhooks, signature-verified Slack and Discord ingress, and notification channels. |
 
@@ -241,7 +241,7 @@ Use HTTPS and authentication when exposing it. `PARANG_DASHBOARD_TRUST_TAILNET=t
 
 After configuring credentials, save the environment above in `~/.config/parang/parang.env` using `KEY=value` syntax. Use **literal values and absolute paths**: no `export`, command substitution, or `~`. Restrict the file to mode `0600`.
 
-The stager defaults to `~/coding/parang` as its source checkout. If you cloned elsewhere, set `PARANG_SOURCE_ROOT` in the environment file. Set `PARANG_BUN_SOURCE` too if Bun is not at `~/.bun/bin/bun`. Each service start copies that checkout's sources and `node_modules` into the role's runtime but never installs dependencies: after updating the checkout, run `bun install --frozen-lockfile --ignore-scripts` in it before restarting, or let `parang update` (below) do the whole upgrade.
+The stager defaults to `~/coding/parang` as its source checkout. If you cloned elsewhere, set `PARANG_SOURCE_ROOT` in the environment file. Set `PARANG_BUN_SOURCE` too if Bun is not at `~/.bun/bin/bun`. Each service start copies that checkout's sources and `node_modules` into the role's runtime but never installs dependencies. Prefer `parang update` (below), which coordinates both roles. For a manual checkout upgrade, set concurrency to **0**, let running reviews finish, then stop the worker **and** control plane before updating the checkout or opening the database with new code. Back up the stopped deployment, update both roles to the same build, and run `bun install --frozen-lockfile --ignore-scripts` in the checkout. Start the control plane first, confirm successful migration and startup, then start the matching worker and restore concurrency. Follow [manual shared-database upgrades](docs/rollout-runbook.md#manual-shared-database-upgrades); do not use a control-only restart for a schema upgrade.
 
 ```bash
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
@@ -256,7 +256,7 @@ systemctl --user enable --now parang.service
 systemctl --user enable --now parang-review-worker.service
 ```
 
-Do not run foreground processes and services for the same roles simultaneously. The control plane and worker are staged into separate runtime directories.
+Do not run foreground processes and services for the same roles simultaneously. The control plane and worker are staged into separate runtime directories. The following independent restart commands are for the **same build**, not a checkout/schema upgrade; staging separate runtimes does not make mixed-version database access safe.
 
 ```bash
 systemctl --user restart parang.service               # Restart only the web interface and observation

@@ -32,7 +32,7 @@ Parang은 그 운영 상태를 SQLite에 보관합니다. 모델의 “리뷰를
 | **요청부터 게시까지** | 리뷰 요청·PR head·CI를 관찰하고, 실행 가능한 작업을 큐에 넣습니다. |
 | **다각도 GJC 리뷰** | Critic들이 다섯 축을 검토하고, GJC가 구조화된 분석을 반환하면 Parang이 통합 리뷰를 렌더링하고 게시합니다. |
 | **커밋에 묶인 판단** | 요청·정책·CI·게시 결과를 head와 함께 검증합니다. 오래된 관찰로 새 작업을 승인하지 않습니다. |
-| **독립적인 두 프로세스** | 웹과 관찰은 control plane, 모델 실행은 worker가 맡습니다. 한쪽의 재시작이 다른 쪽의 재시작을 요구하지 않습니다. |
+| **독립적인 두 프로세스** | 웹과 관찰은 control plane, 모델 실행은 worker가 맡습니다. 같은 빌드의 재시작은 독립적이지만, 공유 DB 스키마 업그레이드 때는 두 역할을 함께 중지하고 업그레이드해야 합니다. |
 | **운영자가 잡는 브레이크** | Stop, 명시적 Retry, 우선순위, 동시성 조정, 완료·중단 카드 숨기기를 제공합니다. |
 | **선택적인 연결** | 기본은 polling. GitHub webhook, 서명 검증된 Slack·Discord ingress, 알림 채널을 추가할 수 있습니다. |
 
@@ -241,7 +241,7 @@ Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 R
 
 설정·인증을 마친 뒤, 위 환경값을 `~/.config/parang/parang.env`에 `KEY=value` 형식으로 저장합니다. 이 파일에는 `export`, 명령 치환, `~` 대신 **실제 값과 절대 경로**를 사용하고 권한을 `0600`으로 제한하세요.
 
-Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 체크아웃을 갱신했다면 재시작하기 전에 그 안에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요. 아니면 `parang update`(아래)로 업그레이드 전체를 맡길 수 있습니다.
+Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 두 역할을 조율하는 `parang update`(아래)를 권장합니다. 체크아웃을 직접 업그레이드한다면 동시 실행 수를 **0**으로 설정하고 실행 중인 리뷰가 끝난 뒤 worker와 control plane을 **모두** 중지하세요. 체크아웃 갱신이나 새 코드로 DB를 여는 작업은 그 이후에 합니다. 중지된 배포를 백업하고 두 역할을 같은 빌드로 갱신한 뒤 체크아웃에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요. Control plane을 먼저 시작해 마이그레이션과 정상 기동을 확인하고, 같은 빌드의 worker를 시작한 뒤 동시 실행 수를 복원합니다. [공유 DB 수동 업그레이드 절차](docs/rollout-runbook.md#manual-shared-database-upgrades)를 따르세요. 스키마 업그레이드에 control만 재시작하는 명령을 사용하면 안 됩니다.
 
 ```bash
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
@@ -256,7 +256,7 @@ systemctl --user enable --now parang.service
 systemctl --user enable --now parang-review-worker.service
 ```
 
-직접 띄운 foreground 프로세스와 서비스를 중복 실행하지 마세요. Control과 worker는 별도 runtime 디렉터리로 staging됩니다.
+직접 띄운 foreground 프로세스와 서비스를 중복 실행하지 마세요. Control과 worker는 별도 runtime 디렉터리로 staging됩니다. 아래의 독립적인 재시작 명령은 **같은 빌드**에만 해당하며, 체크아웃·스키마 업그레이드 절차가 아닙니다. 런타임 디렉터리가 분리되어 있어도 서로 다른 버전의 공유 DB 접근이 안전해지는 것은 아닙니다.
 
 ```bash
 systemctl --user restart parang.service               # 웹·관찰만 재시작

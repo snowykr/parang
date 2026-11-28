@@ -534,6 +534,10 @@ the dependencies in that checkout yourself after every update, or let
 `parang update` (see "Updating") prepare a new checkout and switch to it. The stager uses separate disk-backed
 `~/.local/share/parang/runtime/control/current` and `worker/current` roots.
 Restarting one role replaces only its own files, never the sibling's runtime.
+Independent role restarts below are for the **same build**, not a checkout/schema
+upgrade. Separate runtimes still share one database; use the coordinated
+[manual shared-database upgrade procedure](#manual-shared-database-upgrades)
+when updating code, or let `parang update` coordinate both roles.
 
 ```sh
 systemctl --user stop parang-review-worker.service     # Keep web and monitoring
@@ -1114,6 +1118,56 @@ parang update --rollback [--backup <id>] [--now]
 
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
+
+### Manual shared-database upgrades
+
+For a direct-checkout upgrade (user or system units), do not restart only the
+control plane on new code while an old worker remains live. Schema 97 removes
+the independent COMMENT permission column still read by older workers; a new
+control plane migrating the shared database can break their repository reads
+and pre-POST publication fences. Mixed-version operation is not supported.
+`parang update` already coordinates the user-unit upgrade; for a manual upgrade:
+
+1. Record the concurrency target, set it to **0**, and let running reviews finish.
+   Then stop the worker first and the control plane second. Confirm both are
+   stopped, including any direct foreground instances, before changing the
+   checkout or running any new-code command that opens the shared database.
+
+   ```sh
+   systemctl --user stop parang-review-worker.service
+   systemctl --user stop parang.service
+   # For system units instead:
+   # sudo systemctl stop parang-review-worker.service
+   # sudo systemctl stop parang.service
+   ```
+
+2. Retain an offline backup of the database and its `-wal`/`-shm` files, GJC
+   state, configuration and environment. Update both roles to the **same build**
+   and install dependencies with `bun install --frozen-lockfile --ignore-scripts`
+   using the service's Bun in its source checkout. Update the installed stager
+   and service units if changed, and reload systemd after unit changes. Keep
+   both roles stopped throughout; staging one role does not update the other.
+3. Start **only the control plane**, confirm successful migration and stable
+   startup using its status, journal and dashboard, and keep concurrency at 0.
+   Only then start the matching worker, check its status/journal, and restore
+   the recorded concurrency target.
+
+   ```sh
+   systemctl --user start parang.service
+   systemctl --user status parang.service
+   journalctl --user -u parang.service -n 50 --no-pager
+   # After confirming successful migration and startup:
+   systemctl --user start parang-review-worker.service
+   systemctl --user status parang-review-worker.service
+   # For system units, use sudo systemctl/journalctl without --user.
+   ```
+
+If migration or startup fails, keep the worker stopped and investigate; do not
+start an older build against the upgraded database. There is no schema downgrade.
+A post-upgrade database restore needs a separate offline recovery plan with both
+roles stopped: restoring a stale backup can discard later publication evidence
+and cause duplicate reviews. Never remove migration rows or receipts to force a
+rollback. These steps do not deploy anything automatically.
 
 ### Preflight
 
@@ -1738,7 +1792,7 @@ Use Settings **Auto self-review**, or `parang repo update <id> --auto-self-revie
 
 Automatic self authority is durable `auto_self`; poll/webhook is only transport. A deterministic host/stable-account/repository/PR/head epoch survives rediscovery, restart and toggles. Positively verified same-principal native COMMENT completion is retained across description/base/CI/policy/dismiss/reopen/head cycles and suppresses another automatic review of that head; a new head can qualify. Ordinary comments or missing/ambiguous publication evidence are not completion. Preserve unresolved POST barriers and reconcile read-only rather than changing epochs or retrying another endpoint. Execution and final publication reads still require the authenticated self principal, and COMMENT posts remain commit-bound; GitHub reads and SQLite fences are not a cross-system atomic transaction.
 
-Schema 97 removes the obsolete independent COMMENT permission column; its former configuration/API property and CLI flag are no longer supported. It does not rewrite historical identities, jobs or publication evidence, and preserves stored `auto_self_review` values. The canonical policy identity no longer includes the removed permission; normal identity recovery must retain previously admitted automatic self work even when Auto self-review is OFF. Principal/host/authority, exact-head CI, operator-stop and durable publication checks remain in force. Unresolved POSTs still permit only read-only reconciliation, never replay.
+Schema 97 removes the obsolete independent COMMENT permission column; its former configuration/API property and CLI flag are no longer supported. This is a shared-database schema boundary: stop both roles before any new-code database open, then start the migrating control plane and matching worker in that order. Use `parang update` for user units or follow [manual shared-database upgrades](#manual-shared-database-upgrades); restarting control alone leaves an older worker querying the dropped column. It does not rewrite historical identities, jobs or publication evidence, and preserves stored `auto_self_review` values. The canonical policy identity no longer includes the removed permission; normal identity recovery must retain previously admitted automatic self work even when Auto self-review is OFF. Principal/host/authority, exact-head CI, operator-stop and durable publication checks remain in force. Unresolved POSTs still permit only read-only reconciliation, never replay.
 
 The authority migration uses a transaction-local ID/authority snapshot and native column replacement, not a dependent-table rebuild: historical jobs/runs/claims, publication intents/actions/fences, indexes/triggers and foreign keys remain intact. Verify `PRAGMA foreign_key_check` and `PRAGMA integrity_check` against a copied database during upgrade qualification, not production mutation tests. Unqualified historical remote snapshots are not assigned guessed publisher provenance.
 
