@@ -141,6 +141,83 @@ test("dashboard starts with navigation and renders only metric titles and values
   expect(page).toContain("retryAt.className='metric-note'");
 });
 
+test("Settings renders repository controls and discovery errors without queue counters", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
+  if (script === undefined) throw new Error("dashboard script is missing");
+  const start = script.indexOf("function rows(");
+  const end = script.indexOf("$('refresh-repositories').onclick", start);
+  if (start < 0 || end < 0) throw new Error("dashboard repository renderer is missing");
+
+  class Element {
+    children: Element[] = [];
+    dataset: Record<string, string> = {};
+    attributes: Record<string, string> = {};
+    innerHTML = "";
+    textContent = "";
+    constructor(readonly tagName: string) {}
+    append(...children: Element[]) {
+      this.children.push(...children);
+    }
+    replaceChildren(...children: Element[]) {
+      this.children = children;
+    }
+    setAttribute(name: string, value: string) {
+      this.attributes[name] = value;
+    }
+  }
+  const root = new Element("div");
+  const requests: string[] = [];
+  const status = {
+    id: "repo",
+    discoveryErrors: [{ component: "ci", kind: "rate_limited" }],
+    get queuedReviews(): never {
+      throw new Error("Settings must not read queuedReviews");
+    },
+    get pendingCi(): never {
+      throw new Error("Settings must not read pendingCi");
+    },
+  };
+  const render = new Function("$", "document", "call", `${script.slice(start, end)};return refreshRepositories;`)(
+    () => root,
+    { createElement: (tag: string) => new Element(tag) },
+    async (path: string) => {
+      requests.push(path);
+      if (path === "/dashboard/api/repositories/status") return { repositories: [status] };
+      if (path === "/dashboard/api/repositories") {
+        return [{ id: "repo", externalId: "acme/widget", enabled: true }];
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    },
+  ) as () => Promise<void>;
+  await render();
+  expect(requests).toEqual(["/dashboard/api/repositories", "/dashboard/api/repositories/status"]);
+  const table = root.children[0]!;
+  expect([...table.innerHTML.matchAll(/<th(?:\s[^>]*)?>(.*?)<\/th>/g)].map((match) => match[1])).toEqual([
+    "Repository",
+    "Automatic reviews",
+    "Require passed CI",
+    "Webhook",
+    "Self-review COMMENT",
+    "CI source",
+    "Required checks",
+    "",
+  ]);
+  const cells = table.children[0]!.children[0]!.children;
+  expect(cells).toHaveLength(8);
+  expect(cells[0]!.children[0]!.textContent).toBe("acme/widget");
+  expect(cells[0]!.children[1]!.textContent).toBe("Reading CI fails: rate limited");
+  expect(cells[1]!.children[0]!.children[0]!.dataset.enabled).toBe("true");
+  expect(cells[2]!.dataset.policyCell).toBe("true");
+  expect(cells[3]!.dataset.webhookCell).toBe("true");
+  expect(cells[4]!.children[0]!.children[0]!.dataset.commentOnSelfReview).toBe("true");
+  expect(cells[5]!.children[0]!.dataset.ciSource).toBe("true");
+  expect(cells[6]!.children[0]!.dataset.requiredCiChecks).toBe("true");
+  expect(cells[7]!.children[0]!.textContent).toBe("Remove");
+});
+
 test("Settings retains the repositories panel, hash and navigation behavior", async () => {
   const page = await (
     await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
