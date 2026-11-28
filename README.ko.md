@@ -211,7 +211,7 @@ parang review-worker
 
 ### CLI
 
-CLI는 스크립트와 에이전트용 daemon 제어 API 클라이언트입니다. daemon 환경에 별도의 무작위 `PARANG_CONTROL_TOKEN`(32자 이상)을 설정하고, CLI에는 그 토큰과 daemon의 HTTPS URL만 줍니다. `parang --help`와 `parang help <command>`는 daemon 없이도 동작합니다. 명령, 결과, HTTPS 설정은 [CLI](docs/cli.ko.md)에 있습니다.
+배포 호스트에서는 CLI에 따로 설정할 것이 없습니다. `parang status`, `parang review ...`, `parang repo ...`, `parang runtime concurrency ...`는 유닛의 환경 파일(`~/.config/parang/parang.env` 또는 `PARANG_ENV_FILE`)을 읽고, daemon이 대시보드 요청을 처리하듯 배포 DB에 바로 실행되며 토큰도 TLS도 필요 없습니다. 다른 머신의 daemon을 제어하려면 daemon의 `PARANG_CONTROL_TOKEN`과 함께 `--endpoint <https-url>`을 주거나 `PARANG_CONTROL_URL`을 설정합니다. `parang --help`와 `parang help <command>`는 daemon 없이도 동작합니다. 명령, 결과, 각 변경의 반영 시점, 원격 HTTPS 설정은 [CLI](docs/cli.ko.md)에 있습니다.
 
 ## 운영
 

@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Changed
+
+- The CLI's control commands (`parang status`, `review request|status|list|show|cancel|retry|priority`, `repo list|show|add|update|remove`, `runtime concurrency get|set`) now work on the deployment host with no setup. Without `--endpoint` or `PARANG_CONTROL_URL` in the shell, `parang` reads the units' environment file (`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`; shell variables override it) and runs each command in its own process against `PARANG_DATABASE_PATH`, through the operations the daemon serves to the dashboard, with no control token, TLS or connection to the daemon. Until now every such command needed the daemon's `/control/v1` over authenticated HTTPS with a bearer token, even on loopback, so none of them worked on a host that serves the dashboard over plain HTTP without a control token. A change is a durable row that the daemon and the review worker read as they read the dashboard's: a new concurrency target, priority or queued review reaches the worker within its one-second poll, and cancelling a running review revokes its claim so that the worker's ten-second heartbeat aborts the run. The CLI opens the database with the daemon's busy timeout and transactions and never creates or migrates it; a database of another schema version is refused with `UNAVAILABLE`. The remote mode, selected by `--endpoint` or `PARANG_CONTROL_URL`, is unchanged.
+
 ## [0.2.4] - 2026-11-28
 
 A queued manual review now runs after a deploy that changes the review policy, even

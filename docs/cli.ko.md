@@ -22,13 +22,20 @@
 모든 옵션은 `parang help <command>`로 봅니다. `repo update`는 `--enabled`, `--require-passed-ci`, `--use-webhook`, `--comment-on-self-review`(각각 `true`/`false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, `--required-ci-checks '<json 배열>'`(`'[]'`이면 비움)을 받습니다. `repo add <owner/name>`은 GitHub에서 저장소와 기본 브랜치를 읽습니다(`--default-branch`는 그와 같아야 함). `--id`가 없으면 id는 `github-` 뒤에 소문자 `owner/name`의 SHA-256을 붙인 값이며, 대시보드가 붙이는 id도 같습니다. `repo list`에서 확인할 수 있습니다. `repo bind-host`, `repo recovery-list`, `repo attest-publication`은 아래에서 설명하는 오프라인 복구 명령입니다.
 
 
-CLI는 외부 에이전트가 사용할 수 있는 데몬 클라이언트입니다. help는 데몬·설정·DB·자격증명 없이 동작합니다. 데몬 환경에 별도의 긴 무작위 `PARANG_CONTROL_TOKEN`을 설정해 machine API를 활성화한 뒤, CLI에는 해당 토큰과 데몬 URL만 전달하세요.
+배포 호스트에서는 CLI에 따로 설정할 것이 없습니다. 제어 명령(`status`, `review ...`, `repo list|show|add|update|remove`, `runtime concurrency ...`)은 `parang` 프로세스 안에서 배포 DB에 바로 실행되며, 데몬이 대시보드에 제공하는 것과 같은 동작을 씁니다. 토큰도 TLS도 데몬 연결도 없습니다. CLI는 유닛과 같은 방식으로 배포를 찾습니다. 유닛의 환경 파일(`PARANG_ENV_FILE`, 기본값은 있을 경우 `~/.config/parang/parang.env`)에서 `PARANG_DATABASE_PATH`, `PARANG_CONFIG_PATH`(기본값 `/etc/parang/config.toml`), GitHub 계정(`PARANG_GITHUB_USER_TOKEN`)을 읽고, 현재 셸에 설정한 변수가 파일 값보다 우선합니다. 시스템 유닛 호스트에서는 `PARANG_ENV_FILE=/etc/parang/parang.env`를 설정하고, 그 파일을 읽고 DB에 쓸 수 있는 계정으로 실행하세요. help는 이 중 아무것도 없어도 동작합니다.
+
+CLI는 데몬과 워커가 DB를 함께 쓰는 방식 그대로(WAL, 5초 busy timeout, 같은 트랜잭션) DB를 열며, DB를 만들거나 마이그레이션하지 않습니다. 스키마가 이 `parang`이 읽는 버전이 아니면 명령은 `UNAVAILABLE`(종료 코드 5)로 실패합니다. 배포된 버전의 `parang`을 실행하세요. 예를 들어 `PARANG_SOURCE_ROOT` 소스 트리에서 `bun run src/cli/bin.ts`를 씁니다.
+
+다른 머신의 데몬을 제어하려면 `--endpoint <https-url>`을 주거나 셸에 `PARANG_CONTROL_URL`을 설정합니다(환경 파일의 값으로는 선택되지 않습니다). 이 원격 모드는 그대로입니다. 데몬 환경에 별도의 무작위 `PARANG_CONTROL_TOKEN`을 설정해 machine API를 켜고, CLI에는 그 토큰과 데몬의 HTTPS URL을 줍니다. 아래 예시는 호스트에서 그대로 실행됩니다. 원격 데몬이라면 먼저 다음을 설정하세요.
+
+```bash
+export PARANG_CONTROL_URL=https://parang.example:8787
+export PARANG_CONTROL_TOKEN='<데몬과 동일한 전용 토큰>'
+```
 
 ```bash
 parang --help
 parang repo update --help
-export PARANG_CONTROL_URL=https://localhost:8787
-export PARANG_CONTROL_TOKEN='<데몬과 동일한 전용 토큰>'
 parang repo add YOUR_ORG/YOUR_REPO --id YOUR_ORG/YOUR_REPO --json
 parang repo show YOUR_ORG/YOUR_REPO --json
 parang repo list --json
@@ -66,11 +73,25 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
 
-저장소 정책 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다. 일반 원격 제어 명령은 SQLite를 열지 않습니다. 반면 명시적인 오프라인 복구 명령 `repo bind-host`, `repo recovery-list`, `repo attest-publication`은 설정된 로컬 DB를 엽니다. 사용하기 전에 운영자 복구 절차를 따르세요. **모든 원격 CLI 연결은 루프백을 포함해 인증된 HTTPS가 필요합니다.** 데몬이 멈춘 사이 다른 로컬 UID가 비특권 HTTP 포트를 차지해 bearer 토큰을 가로챌 수 있기 때문입니다. 평문 HTTP는 자격 증명을 보내기 전에 거부합니다. 직접 TLS 연결은 상속된 프록시 설정을 무시하고, 인증서 체인과 호스트 이름을 검증하며, 검증을 건너뛰는 옵션이 없습니다. `--endpoint <URL>`은 `PARANG_CONTROL_URL`보다 우선합니다. 대시보드 Basic 인증과 trusted-tailnet 모드는 `/control/v1`을 인증하지 않습니다.
+저장소 정책 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다.
 
-오프라인 복구에는 `PARANG_DATABASE_PATH`가 필요하며, `PARANG_CONFIG_PATH`로 설정 파일을 지정합니다(기본값 `/etc/parang/config.toml`). DB를 열면 스키마가 생성되거나 마이그레이션될 수 있습니다. 호스트 바인딩과 게시자 증명은 감사 기록이 남는 영속 증거를 쓰므로, 문서화된 운영자 절차에 따라서만 사용하세요.
+호스트에서 명령이 만든 변경은 영속 행이고, 데몬과 리뷰 워커는 대시보드의 변경과 똑같이 이를 읽습니다(두 프로세스는 원래 SQLite로만 서로 조율합니다). 그래서 재시작이나 신호 없이 반영됩니다.
 
-신뢰할 수 있는 인증서를 쓰는 기존 HTTPS reverse proxy를 사용하거나, 하나뿐인 데몬을 시작하기 **전에** `PARANG_TLS_CERT_FILE`과 `PARANG_TLS_KEY_FILE`을 모두 설정해 기존 리스너에서 TLS를 켭니다(그러면 대시보드·webhook·제어 URL이 모두 HTTPS가 됩니다). 개인 키는 데몬 소유자만 읽을 수 있게 제한하세요. 사설 CA를 쓴다면 CLI에는 `PARANG_CONTROL_CA_FILE`로 공개 PEM 인증서만 주고, 서버 키는 절대 배포하지 마세요. 로컬 개발 환경에서는 관리자 권한 없이 사설 인증서를 만들 수 있습니다.
+| 명령 | 반영 시점 |
+| :--- | :--- |
+| `status`, `review list/show/status`, `repo list/show`, `runtime concurrency get` | DB를 바로 읽음 |
+| `runtime concurrency set` | 워커가 매 claim 전에 목표값을 읽음(1초마다 poll). 올리면 대기 리뷰가 1초 안에 시작되고, 내리면 실행 중인 리뷰는 끝날 때까지 둠 |
+| `review priority` | 다음 claim, 1초 안 |
+| `review cancel`(대기) | 즉시. 워커가 claim하기 전에 작업이 취소됨 |
+| `review cancel`(실행 중) | claim이 즉시 회수되고, 워커 heartbeat(10초마다)가 이를 보고 실행을 중단함. 아무것도 게시하지 않음 |
+| `review request`, `review retry` | 데몬 계정으로 GitHub를 읽고(데몬이 대시보드 요청에 하듯) 리뷰를 대기열에 넣음. 워커가 1초 안에 claim |
+| `repo add`, `repo update`, `repo remove` | 행은 즉시 바뀜. 새로 추가하거나 다시 켠 저장소의 리뷰 요청 탐색은 데몬의 다음 reconciliation(`PARANG_POLL_INTERVAL_MS`, 기본 2분)부터 시작됨. webhook 변경은 명령이 직접 적용하거나, `pending`이면 그 reconciliation에서 적용됨 |
+
+오프라인 복구 명령 `repo bind-host`, `repo recovery-list`, `repo attest-publication`도 같은 환경 파일로 로컬 DB를 엽니다. 사용하기 전에 운영자 복구 절차를 따르세요. 제어 명령과 달리 이 명령들은 DB를 열 때 스키마를 생성하거나 마이그레이션할 수 있습니다. 호스트 바인딩과 게시자 증명은 감사 기록이 남는 영속 증거를 쓰므로, 문서화된 운영자 절차에 따라서만 사용하세요.
+
+원격 모드(`--endpoint` 또는 `PARANG_CONTROL_URL`)의 CLI는 SQLite를 열지 않고 GitHub 자격 증명도 필요 없습니다. **모든 원격 CLI 연결은 루프백을 포함해 인증된 HTTPS가 필요합니다.** 데몬이 멈춘 사이 다른 로컬 UID가 비특권 HTTP 포트를 차지해 bearer 토큰을 가로챌 수 있기 때문입니다. 평문 HTTP는 자격 증명을 보내기 전에 거부합니다. 직접 TLS 연결은 상속된 프록시 설정을 무시하고, 인증서 체인과 호스트 이름을 검증하며, 검증을 건너뛰는 옵션이 없습니다. `--endpoint <URL>`은 `PARANG_CONTROL_URL`보다 우선합니다. 대시보드 Basic 인증과 trusted-tailnet 모드는 `/control/v1`을 인증하지 않습니다.
+
+원격 모드에서는 신뢰할 수 있는 인증서를 쓰는 기존 HTTPS reverse proxy를 사용하거나, 하나뿐인 데몬을 시작하기 **전에** `PARANG_TLS_CERT_FILE`과 `PARANG_TLS_KEY_FILE`을 모두 설정해 기존 리스너에서 TLS를 켭니다(그러면 대시보드·webhook·제어 URL이 모두 HTTPS가 됩니다). 개인 키는 데몬 소유자만 읽을 수 있게 제한하세요. 사설 CA를 쓴다면 CLI에는 `PARANG_CONTROL_CA_FILE`로 공개 PEM 인증서만 주고, 서버 키는 절대 배포하지 마세요. 로컬 개발 환경에서는 관리자 권한 없이 사설 인증서를 만들 수 있습니다.
 
 ```bash
 mkdir -p "$HOME/.config/parang/tls"
@@ -85,6 +106,6 @@ export PARANG_CONTROL_CA_FILE="$PARANG_TLS_CERT_FILE"
 # 이 변수들로 설정된 데몬 하나를 시작합니다. 두 번째 인스턴스는 띄우지 마세요.
 ```
 
-polling과 대시보드만 쓰는 HTTP 데몬이거나 신뢰하는 HTTPS proxy가 TLS를 종료한다면 TLS 파일은 선택 사항입니다. 다만 CLI 자체는 HTTP를 절대 허용하지 않습니다. SSH 터널을 쓸 때도 터널 안에서 검증된 TLS를 유지해야 합니다. 이는 네이티브 리뷰가 다른 UID의 포트 탈취 가능성을 찾아낸 뒤, #34의 원래 신뢰 루프백 HTTP 예외를 의도적으로 강화한 것입니다.
+polling과 대시보드만 쓰는 HTTP 데몬이거나, CLI를 호스트에서 로컬로 실행하거나, 신뢰하는 HTTPS proxy가 TLS를 종료한다면 TLS 파일은 선택 사항입니다. 다만 원격 CLI는 HTTP를 절대 허용하지 않습니다. SSH 터널을 쓸 때도 터널 안에서 검증된 TLS를 유지해야 합니다. 이는 네이티브 리뷰가 다른 UID의 포트 탈취 가능성을 찾아낸 뒤, #34의 원래 신뢰 루프백 HTTP 예외를 의도적으로 강화한 것입니다.
 
-`--json`은 stdout에 `{ok:true,data}`, 오류 시 stderr에 `{ok:false,error:{code,message,diagnosticId?}}`를 반환합니다. 데몬이 실패를 로그로 남길 수 있을 때는 요청별 임의 `diagnosticId`가 추가되며, 이 값은 데몬 진단 로그 줄의 `[diagnostic …]`과 일치합니다. 텍스트 모드는 같은 접미사를 덧붙이고, 로그가 남지 않은 실패에는 이 필드가 없습니다. 종료 코드는 성공 `0`, 사용법 `2`, 미발견 `3`, 충돌 `4`, 연결·인증 불가 `5`, 예상 밖 오류 `1`입니다. RPC가 성공해도 `data`의 도메인 결과가 `live`나 `pending`일 수 있으므로 확인하세요. 자격증명은 명령 인자가 아닌 환경변수로 전달합니다. MCP, wait/watch, 통신 요청 중복 제거, Unix socket은 구현 범위에 포함하지 않습니다.
+`--json`은 stdout에 `{ok:true,data}`, 오류 시 stderr에 `{ok:false,error:{code,message,diagnosticId?}}`를 반환합니다. 원격 모드에서 데몬이 실패를 로그로 남길 수 있을 때는 요청별 임의 `diagnosticId`가 추가되며, 이 값은 데몬 진단 로그 줄의 `[diagnostic …]`과 일치합니다. 텍스트 모드는 같은 접미사를 덧붙이고, 로그가 남지 않은 실패에는 이 필드가 없습니다. 호스트에서는 예상 밖 실패의 원인을 그대로 출력합니다(`<operation> failed: …`, 알려진 비밀 형식은 가림). 종료 코드는 성공 `0`, 사용법 `2`(`PARANG_DATABASE_PATH` 누락이나 설정 오류 포함), 미발견 `3`, 충돌 `4`, 연결·인증 불가 또는 이 `parang`이 열 수 없는 DB `5`, 예상 밖 오류 `1`입니다. RPC가 성공해도 `data`의 도메인 결과가 `live`나 `pending`일 수 있으므로 확인하세요. 자격증명은 명령 인자가 아닌 환경변수로 전달합니다. MCP, wait/watch, 통신 요청 중복 제거, Unix socket은 구현 범위에 포함하지 않습니다.

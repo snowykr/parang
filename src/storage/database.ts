@@ -16,11 +16,64 @@ function isSqliteBusy(error: unknown): boolean {
   );
 }
 
+/** The database is missing, or its schema is not the one this code reads and writes. */
+export class DatabaseSchemaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DatabaseSchemaError";
+  }
+}
+
 export class ParangDatabase {
   readonly sqlite: Database;
   private transactionDepth = 0;
 
-  constructor(path: string) {
+  /**
+   * Opens the deployment's database as the daemon and the review worker share
+   * it, for a process that runs beside them (the CLI on the host): the same
+   * pragmas and transactions, but it never creates the file, changes its
+   * journal mode or migrates. A schema other than this code's is refused.
+   */
+  static openExisting(path: string): ParangDatabase {
+    let sqlite: Database;
+    try {
+      sqlite = new Database(path, { readwrite: true, create: false, strict: true });
+    } catch (error) {
+      throw new DatabaseSchemaError(
+        `Cannot open the Parang database ${path}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    try {
+      sqlite.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+      const table = sqlite
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+        )
+        .get();
+      const applied =
+        table === null
+          ? []
+          : sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version").all();
+      const current = applied.length === SCHEMA_VERSION && applied.every((row, index) => row.version === index + 1);
+      if (!current) {
+        const version = applied.at(-1)?.version ?? 0;
+        throw new DatabaseSchemaError(
+          `The database ${path} has schema version ${version}; this Parang reads version ${SCHEMA_VERSION}. ` +
+            "Run the parang of the deployed version; only the daemon migrates the database.",
+        );
+      }
+    } catch (error) {
+      sqlite.close();
+      throw error;
+    }
+    return new ParangDatabase(path, sqlite);
+  }
+
+  constructor(path: string, existing?: Database) {
+    if (existing !== undefined) {
+      this.sqlite = existing;
+      return;
+    }
     const created = path !== ":memory:" && !existsSync(path);
     this.sqlite = new Database(path, { create: true, strict: true });
     this.sqlite.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");

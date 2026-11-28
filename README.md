@@ -211,7 +211,7 @@ The saved dashboard target survives restarts; with none saved, the worker runs u
 
 ### CLI
 
-The CLI is a client of the daemon's control API, for scripts and agents. Set a separate random `PARANG_CONTROL_TOKEN` (at least 32 characters) in the daemon environment, then give the CLI only that token and the daemon's HTTPS URL. `parang --help` and `parang help <command>` work without a daemon. The commands, their outcomes and HTTPS setup are in [CLI](docs/cli.md).
+On the deployment host the CLI needs no setup: `parang status`, `parang review ...`, `parang repo ...` and `parang runtime concurrency ...` read the units' environment file (`~/.config/parang/parang.env`, or `PARANG_ENV_FILE`) and run against the deployment's database directly, as the daemon runs the dashboard's requests, with no token or TLS. To control a daemon on another machine, pass `--endpoint <https-url>` (or set `PARANG_CONTROL_URL`) with the daemon's `PARANG_CONTROL_TOKEN`. `parang --help` and `parang help <command>` work without a daemon. The commands, their outcomes, when each change takes effect and the remote HTTPS setup are in [CLI](docs/cli.md).
 
 ## Operations
 
