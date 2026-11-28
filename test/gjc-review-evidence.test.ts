@@ -906,3 +906,19 @@ test("the placeholder check matches the SDK's own", () => {
     expect([data, placeholderYield(data)]).toEqual([data, sdk.stderr.includes(SUBAGENT_WARNING_PLACEHOLDER_YIELD)]);
   }
 });
+
+test("after a terminal failure the SDK keeps a successful yield's data as the failed critic's output", () => {
+  const data = { findings: [], coverage: secret };
+  const sdk = finalizeSubprocessOutput({
+    rawOutput: "",
+    exitCode: 1,
+    stderr: "provider failure",
+    terminalFailure: true,
+    yieldItems: [{ status: "success", data }],
+    doneAborted: true,
+    signalAborted: true,
+    outputSchema: undefined,
+  });
+  expect(sdk.exitCode).not.toBe(0);
+  expect(JSON.parse(sdk.rawOutput)).toEqual(data);
+});

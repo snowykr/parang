@@ -97,7 +97,7 @@ export const REVIEW_CRITIC_FAILURE_CAUSES = [
    * Ended failed after a successful, non-placeholder yield with data, such as a
    * terminal provider failure after the submission or the SDK's output schema
    * check. The submission stands: the axis counts as completed, not replaced.
-   * Absent from files written before 0.2.5.
+   * Absent from files written by 0.2.4 and earlier.
    */
   "submitted_then_failed",
 ] as const;
