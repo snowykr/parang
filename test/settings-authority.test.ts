@@ -235,6 +235,7 @@ test("a dashboard-added repository also listed in the file under another id does
     defaultBranch: "main",
     enabled: true,
     requirePassedCi: true,
+    autoSelfReview: true,
     commentOnSelfReview: true,
   });
   expect(added.status).toBe(201);
@@ -376,6 +377,7 @@ test("settings that change the review identity queue reviews again under it; aut
     defaultBranch: "main",
     enabled: true,
     requirePassedCi: true,
+    autoSelfReview: true,
     commentOnSelfReview: true,
   });
   const id = (added.body as { id: string }).id;
@@ -462,6 +464,7 @@ test("dashboard edits of self-review COMMENT, CI source and required checks are 
     defaultBranch: "main",
     enabled: true,
     requirePassedCi: true,
+    autoSelfReview: true,
     commentOnSelfReview: true,
   });
   const id = (added.body as { id: string }).id;

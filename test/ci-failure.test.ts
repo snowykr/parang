@@ -1121,6 +1121,11 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
       undefined,
     ];
     const runtime = {
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-20T00:00:00Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => observations.shift(),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       publishCiFailure: async () => {
@@ -1142,6 +1147,7 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
 
     await dispatchDaemonWebhook(repositories, runtime, webhook("pending"));
     await dispatchDaemonWebhook(repositories, runtime, webhook("stale"));
+    expect(observations).toEqual([]);
     expect(publications).toBe(0);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
@@ -1155,6 +1161,11 @@ test("cancelled CI observations are recorded without attempting to queue a revie
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const runtime = {
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-08-20T00:00:00Z",
+        requestAuthority: "assignment" as const,
+      }),
       refreshCi: async () => sealedCiObservation(repositories, "CANCELLED"),
       executeReview: async () => {
         throw new Error("cancelled CI must not start a review");

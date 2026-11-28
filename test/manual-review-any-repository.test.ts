@@ -880,6 +880,7 @@ test("removing a repository keeps its reviews and manual reviews; adding it agai
         defaultBranch: "main",
         enabled: true,
         requirePassedCi: true,
+        autoSelfReview: true,
         commentOnSelfReview: true,
       },
     });

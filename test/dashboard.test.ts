@@ -187,7 +187,7 @@ test("Settings renders repository controls and discovery errors without queue co
       requests.push(path);
       if (path === "/dashboard/api/repositories/status") return { repositories: [status] };
       if (path === "/dashboard/api/repositories") {
-        return [{ id: "repo", externalId: "acme/widget", enabled: true }];
+        return [{ id: "repo", externalId: "acme/widget", enabled: true, autoSelfReview: true }];
       }
       throw new Error(`Unexpected request: ${path}`);
     },
@@ -200,22 +200,24 @@ test("Settings renders repository controls and discovery errors without queue co
     "Automatic reviews",
     "Require passed CI",
     "Webhook",
+    "Auto self-review",
     "Self-review COMMENT",
     "CI source",
     "Required checks",
     "",
   ]);
   const cells = table.children[0]!.children[0]!.children;
-  expect(cells).toHaveLength(8);
+  expect(cells).toHaveLength(9);
   expect(cells[0]!.children[0]!.textContent).toBe("acme/widget");
   expect(cells[0]!.children[1]!.textContent).toBe("Reading CI fails: rate limited");
   expect(cells[1]!.children[0]!.children[0]!.dataset.enabled).toBe("true");
   expect(cells[2]!.dataset.policyCell).toBe("true");
   expect(cells[3]!.dataset.webhookCell).toBe("true");
-  expect(cells[4]!.children[0]!.children[0]!.dataset.commentOnSelfReview).toBe("true");
-  expect(cells[5]!.children[0]!.dataset.ciSource).toBe("true");
-  expect(cells[6]!.children[0]!.dataset.requiredCiChecks).toBe("true");
-  expect(cells[7]!.children[0]!.textContent).toBe("Remove");
+  expect(cells[4]!.children[0]!.children[0]!.dataset.autoSelfReview).toBe("true");
+  expect(cells[5]!.children[0]!.children[0]!.dataset.commentOnSelfReview).toBe("true");
+  expect(cells[6]!.children[0]!.dataset.ciSource).toBe("true");
+  expect(cells[7]!.children[0]!.dataset.requiredCiChecks).toBe("true");
+  expect(cells[8]!.children[0]!.textContent).toBe("Remove");
 });
 
 test("Settings retains the repositories panel, hash and navigation behavior", async () => {
