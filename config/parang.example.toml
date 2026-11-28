@@ -2,8 +2,8 @@
 # PARANG_GITHUB_USER_TOKEN, not this file.
 # Notification targets are set in parang.env (PARANG_DISCORD_WEBHOOK_URL and friends).
 # Repositories, their settings and review concurrency live in the database: manage
-# them on the dashboard, or with `parang repo ...` where the control endpoint
-# (PARANG_CONTROL_TOKEN over HTTPS) is configured. This file does not hold them.
+# them on the dashboard, or with `parang repo ...` and `parang runtime concurrency ...`
+# on the deployment host. This file does not hold them.
 # Automatic reviews wait while exact-head CI is running and, in a repository that
 # requires passed CI, until it passes; manual requests and retries do not wait.
 # Omit [gjc] to use the service default preset ("review-luna"), which must then
