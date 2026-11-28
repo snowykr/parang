@@ -5,7 +5,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
@@ -711,6 +713,393 @@ for (const column of ["enabled", "listed"] as const) {
       ).toEqual({ state: "CANCELLED", completion_code: "review_config_changed" });
       expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 2 });
       expect(repositories.claimNextReviewJob()).toBeNull();
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const column of ["enabled", "listed"] as const) {
+  for (const running of [false, true]) {
+    test(`startup alone continues exact ${column} OFF auto-self running=${running} but needs fresh canonical CI to claim`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const policyDigest = gjcReviewPolicyDigest();
+        repositories.upsertRepository({ ...autoSelfRepository, policyDigest });
+        const request = autoSelfRequest();
+        repositories.upsertReviewRequest(request);
+        repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED", undefined, false, undefined, {
+          reviewConfigId: reviewIdentity.reviewConfigId,
+          policyDigest,
+        });
+        const initial = repositories.enqueueReviewForPassedHead(
+          repository.id,
+          7,
+          request.headSha,
+          { ...autoSelfIdentity(), policyDigest },
+          undefined,
+          false,
+          17,
+          "auto_self",
+        );
+        if (!initial) throw new Error("expected initial auto-self admission");
+        const claim = running ? repositories.claimNextReviewJob() : undefined;
+        if (running && !claim?.claimToken) throw new Error("expected source claim");
+        database.sqlite.exec(`UPDATE repositories SET ${column} = 0, auto_self_review = 0`);
+        repositories.clearReviewRequest(repository.id, 7, "Review request is no longer active");
+        const projection = database.sqlite.query("SELECT * FROM review_requests").all();
+        const snapshots = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+        const target = policyReviewConfigId(repositories.getRepository(repository.id)!, autoSelfPrincipal.host);
+        expect(repositories.reconcileRepositoryPolicyAtStartup(repository.id, autoSelfPrincipal.host)).toBeTrue();
+        const replacement = repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha);
+        expect(replacement).toMatchObject({
+          state: "QUEUED",
+          reviewConfigId: target,
+          policyDigest,
+          priority: 17,
+          requestAuthority: "auto_self",
+          requestEpoch: request.requestEpoch,
+          baseSha: reviewIdentity.baseSha,
+          observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+          projectionDigest: reviewIdentity.projectionDigest,
+        });
+        expect(replacement?.id).not.toBe(initial.id);
+        expect(
+          database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(initial.id),
+        ).toEqual({ state: "CANCELLED", completion_code: "superseded_evidence_epoch" });
+        if (claim?.claimToken)
+          expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(claim.claimToken)).toEqual({
+            state: "CANCELLED",
+          });
+        expect(database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(projection);
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(snapshots);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(repositories.reconcileRepositoryPolicyAtStartup(repository.id, autoSelfPrincipal.host)).toBeFalse();
+        repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED", undefined, false, undefined, {
+          reviewConfigId: target,
+          policyDigest,
+        });
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: replacement!.id, requestAuthority: "auto_self" });
+        // The scoped exception is gone; neither fresh nor forced admission can borrow it.
+        const fresh = autoSelfRequest("9".repeat(40), 8);
+        repositories.upsertReviewRequest(fresh);
+        repositories.recordCiSnapshot(repository.id, 8, fresh.headSha, "PASSED");
+        expect(
+          repositories.enqueueReviewForPassedHead(
+            repository.id,
+            8,
+            fresh.headSha,
+            { ...autoSelfIdentity(fresh.headSha, 8), reviewConfigId: target, policyDigest },
+            undefined,
+            true,
+            17,
+            "auto_self",
+          ),
+        ).toBeNull();
+        // The next ordinary policy change must still obey listed/enabled, even with the same GJC digest.
+        expect(
+          repositories.reconcileRepositoryPolicy(repository.id, "f".repeat(64), policyDigest, autoSelfPrincipal.host),
+        ).toBeTrue();
+        expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
+      } finally {
+        database.close();
+      }
+    });
+  }
+  for (const entrypoint of ["reconcile", "apply"] as const) {
+    test(`ordinary ${entrypoint} semantic policy changes retain strict ${column} OFF cancellation with unchanged GJC`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const policyDigest = gjcReviewPolicyDigest();
+        const sourceConfig = policyReviewConfigId(autoSelfRepository, autoSelfPrincipal.host);
+        repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: sourceConfig, policyDigest });
+        const request = autoSelfRequest();
+        repositories.upsertReviewRequest(request);
+        repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+        const initial = repositories.enqueueReviewForPassedHead(
+          repository.id,
+          7,
+          request.headSha,
+          { ...autoSelfIdentity(), reviewConfigId: sourceConfig, policyDigest },
+          undefined,
+          false,
+          17,
+          "auto_self",
+        );
+        if (!initial) throw new Error("expected initial auto-self admission");
+        database.sqlite.exec(`UPDATE repositories SET ${column} = 0`);
+        const current = repositories.getRepository(repository.id)!;
+        const input = { ...current, requiredCiChecks: ["new-required-check"] };
+        const target = policyReviewConfigId(input, autoSelfPrincipal.host);
+        expect(target).not.toBe(sourceConfig);
+        if (entrypoint === "apply") {
+          expect(
+            repositories.applyRepositoryPolicy(repository.id, () => ({
+              input,
+              nextReviewConfigId: target,
+              webhookIntent: undefined,
+            })),
+          ).toEqual({ reviewsRequeued: false });
+        } else {
+          repositories.upsertRepository(input);
+          expect(
+            repositories.reconcileRepositoryPolicy(repository.id, target, policyDigest, autoSelfPrincipal.host),
+          ).toBeTrue();
+        }
+        expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
+        expect(
+          database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(initial.id),
+        ).toEqual({ state: "CANCELLED", completion_code: "review_config_changed" });
+        expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+        expect(repositories.claimNextReviewJob()).toBeNull();
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
+for (const mismatch of [
+  "changed_gjc",
+  "missing_gjc",
+  "unbound_host",
+  "changed_host",
+  "source_config",
+  "source_digest",
+  "source_seal",
+  "source_base",
+  "source_description",
+  "principal",
+  "principal_host",
+  "epoch",
+  "head",
+  "authority",
+  "Stop",
+  "coverage",
+  "ci_failed",
+  "ci_running",
+  "ci_head",
+] as const) {
+  test(`startup continuation cannot bypass ${mismatch} with listed/enabled OFF`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const policyDigest = gjcReviewPolicyDigest();
+      repositories.upsertRepository({ ...autoSelfRepository, policyDigest });
+      const request = autoSelfRequest();
+      repositories.upsertReviewRequest(request);
+      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      const initial = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        request.headSha,
+        { ...autoSelfIdentity(), policyDigest },
+        undefined,
+        false,
+        17,
+        "auto_self",
+      );
+      if (!initial) throw new Error("expected initial auto-self admission");
+      database.sqlite.exec("UPDATE repositories SET listed = 0, enabled = 0, auto_self_review = 0");
+      if (mismatch === "changed_gjc" || mismatch === "missing_gjc") {
+        database.sqlite
+          .query("UPDATE repositories SET policy_digest = ?")
+          .run(mismatch === "changed_gjc" ? "1".repeat(64) : null);
+      } else if (mismatch === "unbound_host" || mismatch === "changed_host") {
+        database.sqlite
+          .query("UPDATE repositories SET github_host = ?")
+          .run(mismatch === "unbound_host" ? null : "ghe.example.com");
+      } else if (mismatch === "source_config") {
+        database.sqlite
+          .query("UPDATE review_jobs SET review_config_id = ? WHERE id = ?")
+          .run("f".repeat(64), initial.id);
+      } else if (mismatch === "source_digest") {
+        database.sqlite.query("UPDATE review_jobs SET policy_digest = ? WHERE id = ?").run("1".repeat(64), initial.id);
+      } else if (mismatch === "source_seal") {
+        database.sqlite.query("UPDATE review_jobs SET evidence_epoch = ? WHERE id = ?").run("9".repeat(64), initial.id);
+      } else if (mismatch === "source_base") {
+        database.sqlite.query("UPDATE review_jobs SET base_sha = ? WHERE id = ?").run("9".repeat(40), initial.id);
+      } else if (mismatch === "source_description") {
+        database.sqlite
+          .query("UPDATE review_jobs SET projection_digest = ? WHERE id = ?")
+          .run("9".repeat(64), initial.id);
+      } else if (mismatch === "principal") {
+        database.sqlite.query("UPDATE review_requests SET auto_self_review_user_id = ?").run("98765");
+      } else if (mismatch === "principal_host") {
+        database.sqlite.query("UPDATE review_requests SET auto_self_review_host = ?").run("ghe.example.com");
+      } else if (mismatch === "epoch") {
+        database.sqlite.query("UPDATE review_requests SET request_epoch = ?").run("2026-11-01T00:00:00.000Z");
+      } else if (mismatch === "head") {
+        database.sqlite.query("UPDATE review_requests SET head_sha = ?").run("9".repeat(40));
+      } else if (mismatch === "authority") {
+        repositories.upsertReviewRequest({
+          ...request,
+          requestAuthority: "assignment",
+          requestEpoch: "2026-11-01T00:00:00.000Z",
+        });
+      } else if (mismatch === "Stop") {
+        expect(repositories.cancelReviewJobById(initial.id, "cancelled_by_dashboard")).toBe("cancelled");
+        // Model a delayed queued writer: the durable operator Stop must still win.
+        database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(initial.id);
+      } else if (mismatch === "ci_failed" || mismatch === "ci_running" || mismatch === "ci_head") {
+        repositories.recordCiSnapshot(
+          repository.id,
+          7,
+          mismatch === "ci_head" ? "9".repeat(40) : request.headSha,
+          mismatch === "ci_failed" ? "FAILED" : "PASSED",
+          undefined,
+          mismatch === "ci_running",
+        );
+      } else {
+        repositories.recordCompletedReviewSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: request.headSha,
+          status: "RESOLVED",
+          reviewState: "COMMENTED",
+          verifiedCommentReview: true,
+          publisherUserId: autoSelfPrincipal.userId,
+          githubHost: autoSelfPrincipal.host,
+          submittedAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      repositories.clearReviewRequest(repository.id, 7, "Review request is no longer active");
+      const projection = database.sqlite.query("SELECT * FROM review_requests").all();
+      const snapshots = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const stops = database.sqlite.query("SELECT * FROM audit_log").all();
+      if (mismatch === "changed_host") {
+        const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+        expect(() => repositories.reconcileRepositoryPolicyAtStartup(repository.id, autoSelfPrincipal.host)).toThrow(
+          "is bound to GitHub host",
+        );
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+        // A failed startup must restore the private scope too.
+        database.sqlite.query("UPDATE repositories SET github_host = ?").run(autoSelfPrincipal.host);
+        expect(
+          repositories.reconcileRepositoryPolicy(repository.id, "f".repeat(64), policyDigest, autoSelfPrincipal.host),
+        ).toBeTrue();
+      } else {
+        expect(repositories.reconcileRepositoryPolicyAtStartup(repository.id, autoSelfPrincipal.host)).toBeTrue();
+      }
+      expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
+      expect(
+        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(initial.id),
+      ).toEqual({ state: "CANCELLED", completion_code: "review_config_changed" });
+      expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+      expect(database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(projection);
+      expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(snapshots);
+      expect(database.sqlite.query("SELECT * FROM audit_log").all()).toEqual(stops);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("startup continuation preserves terminal destination history rather than reopening it", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const policyDigest = gjcReviewPolicyDigest();
+    repositories.upsertRepository({ ...autoSelfRepository, policyDigest });
+    const request = autoSelfRequest();
+    repositories.upsertReviewRequest(request);
+    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    const initial = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      request.headSha,
+      { ...autoSelfIdentity(), policyDigest },
+      undefined,
+      false,
+      17,
+      "auto_self",
+    );
+    if (!initial) throw new Error("expected initial auto-self admission");
+    const target = policyReviewConfigId(repositories.getRepository(repository.id)!, autoSelfPrincipal.host);
+    expect(
+      repositories.reconcileRepositoryPolicy(repository.id, target, policyDigest, autoSelfPrincipal.host),
+    ).toBeTrue();
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected destination claim");
+    repositories.failReviewJob(running.id, running.claimToken, "terminal destination failure");
+    const terminal = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id);
+    const runs = database.sqlite.query("SELECT * FROM review_runs").all();
+    expect(
+      repositories.reconcileRepositoryPolicy(
+        repository.id,
+        reviewIdentity.reviewConfigId,
+        policyDigest,
+        autoSelfPrincipal.host,
+      ),
+    ).toBeTrue();
+    // A genuinely new CI authorization admits a live source under A; B's failed row stays sealed.
+    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED", undefined, false, "8".repeat(64));
+    const source = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      request.headSha,
+      { ...autoSelfIdentity(), policyDigest },
+      undefined,
+      false,
+      17,
+      "auto_self",
+    );
+    if (source?.state !== "QUEUED") throw new Error("expected fresh source admission");
+    database.sqlite.exec("UPDATE repositories SET listed = 0, enabled = 0, auto_self_review = 0");
+    expect(repositories.reconcileRepositoryPolicyAtStartup(repository.id, autoSelfPrincipal.host)).toBeTrue();
+    expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id)).toEqual(terminal);
+    expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(source.id)).toEqual(
+      { state: "CANCELLED", completion_code: "review_config_changed" },
+    );
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 2 });
+  } finally {
+    database.close();
+  }
+});
+
+for (const reason of ["pull_request_closed", "pull_request_draft", "cancelled_by_dashboard"] as const) {
+  test(`startup with unchanged GJC never revives terminal ${reason} history`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const policyDigest = gjcReviewPolicyDigest();
+      repositories.upsertRepository({ ...autoSelfRepository, policyDigest });
+      const request = autoSelfRequest();
+      repositories.upsertReviewRequest(request);
+      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      const initial = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        request.headSha,
+        { ...autoSelfIdentity(), policyDigest },
+        undefined,
+        false,
+        17,
+        "auto_self",
+      );
+      const running = repositories.claimNextReviewJob();
+      if (!initial || !running?.claimToken) throw new Error("expected auto-self claim");
+      if (reason === "cancelled_by_dashboard")
+        expect(repositories.cancelReviewJobById(running.id, reason)).toBe("cancelled");
+      else repositories.cancelReviewJob(running.id, running.claimToken, reason);
+      database.sqlite.exec("UPDATE repositories SET listed = 0, enabled = 0, auto_self_review = 0");
+      repositories.clearReviewRequest(repository.id, 7, "Review request is no longer active");
+      const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+      const runs = database.sqlite.query("SELECT * FROM review_runs").all();
+      const stops = database.sqlite.query("SELECT * FROM audit_log").all();
+      const projection = database.sqlite.query("SELECT * FROM review_requests").all();
+      expect(repositories.reconcileRepositoryPolicyAtStartup(repository.id, autoSelfPrincipal.host)).toBeTrue();
+      expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+      expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
+      expect(database.sqlite.query("SELECT * FROM audit_log").all()).toEqual(stops);
+      expect(database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(projection);
     } finally {
       database.close();
     }

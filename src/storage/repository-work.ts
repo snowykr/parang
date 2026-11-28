@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { policyReviewConfigId } from "../cli/policy-identity.js";
 import { ROLLBACK_CANCEL_CODE } from "../cli/update/live-db.js";
 import { requiresPassedCi } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { isGitHubRepositoryName, isGitHubRepositoryOwner, isGitHubUserLogin } from "../github-user/types.js";
+import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
 import type {
@@ -860,6 +862,17 @@ export function autoSelfReviewCoverageSql(identity: {
 }
 
 export class RepositoryWork extends RepositoryLifecycle {
+  private startupPolicyContinuation:
+    | Readonly<{
+        repositoryId: string;
+        sourceReviewConfigId: string;
+        targetReviewConfigId: string;
+        policyDigest: string;
+        githubHost: string;
+        source?: JobRow;
+      }>
+    | undefined;
+
   hasAutoSelfReviewCoverage(
     repositoryId: string,
     pullRequestNumber: number,
@@ -924,10 +937,20 @@ export class RepositoryWork extends RepositoryLifecycle {
       >(`SELECT github_host, listed, enabled, auto_self_review,
       review_config_id, policy_digest FROM repositories WHERE id = ?`)
       .get(repositoryId);
+    const startup = this.startupPolicyContinuation;
+    const continuesAtStartup =
+      continuesAdmission &&
+      startup !== undefined &&
+      startup.source === continuingJob &&
+      startup.repositoryId === repositoryId &&
+      startup.sourceReviewConfigId === continuingJob.review_config_id &&
+      startup.targetReviewConfigId === identity.reviewConfigId &&
+      startup.policyDigest === continuingJob.policy_digest &&
+      startup.policyDigest === identity.policyDigest &&
+      startup.githubHost === host;
     if (
       !repository ||
-      repository.listed !== 1 ||
-      repository.enabled !== 1 ||
+      (!continuesAtStartup && (repository.listed !== 1 || repository.enabled !== 1)) ||
       (!continuesAdmission && repository.auto_self_review !== 1) ||
       repository.github_host !== host ||
       (repository.review_config_id !== null && repository.review_config_id !== identity.reviewConfigId) ||
@@ -1563,6 +1586,42 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
+   * Startup alone may continue an exact live auto-self admission across canonical
+   * identity rotation while the repository is disabled or unlisted. Derive the
+   * target from the persisted settings in the same transaction, never a caller's
+   * stale repository snapshot. A stable GJC digest is necessary, not proof that
+   * only the schema changed: older rows retain no prior semantic settings. CI
+   * snapshots remain policy-bound; claims still need current canonical evidence.
+   */
+  reconcileRepositoryPolicyAtStartup(id: string, githubHost: string): boolean {
+    return this.database.transaction(() => {
+      const current = this.getRepository(id);
+      if (current === undefined) return false;
+      const reviewConfigId = policyReviewConfigId(current, githubHost);
+      const policyDigest = gjcReviewPolicyDigest();
+      const previous = this.startupPolicyContinuation;
+      this.startupPolicyContinuation =
+        current.reviewConfigId !== undefined &&
+        current.reviewConfigId !== reviewConfigId &&
+        current.policyDigest === policyDigest &&
+        current.githubHost === githubHost
+          ? {
+              repositoryId: id,
+              sourceReviewConfigId: current.reviewConfigId,
+              targetReviewConfigId: reviewConfigId,
+              policyDigest,
+              githubHost,
+            }
+          : undefined;
+      try {
+        return this.reconcileRepositoryPolicy(id, reviewConfigId, policyDigest, githubHost);
+      } finally {
+        this.startupPolicyContinuation = previous;
+      }
+    });
+  }
+
+  /**
    * A review identity change (a repository setting, the review policy, or the
    * binding of a repository to its GitHub host) moves the repository's queued
    * and running reviews back to the queue under the new identity (see
@@ -1631,10 +1690,44 @@ export class RepositoryWork extends RepositoryLifecycle {
   private requeueUnderReviewIdentity(jobId: string, reviewConfigId: string, policyDigest: string | undefined): boolean {
     const job = this.database.sqlite
       .query<JobRow, [string]>(
-        "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, evidence_epoch, request_epoch, policy_digest, observed_description_digest, projection_digest, request_authority FROM review_jobs WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",
+        "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, request_authority FROM review_jobs WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",
       )
       .get(jobId);
     if (job === null || job === undefined) return false;
+    const previous = this.startupPolicyContinuation;
+    // Only this freshly read live source can carry the private startup scope.
+    // A revived destination placeholder never supplies continuation authority.
+    if (
+      previous !== undefined &&
+      previous.repositoryId === job.repository_id &&
+      previous.sourceReviewConfigId === job.review_config_id &&
+      previous.targetReviewConfigId === reviewConfigId &&
+      previous.policyDigest === policyDigest &&
+      previous.policyDigest === job.policy_digest &&
+      job.request_authority === "auto_self" &&
+      typeof job.request_epoch === "string" &&
+      typeof job.ci_fingerprint === "string" &&
+      typeof job.observed_description_digest === "string" &&
+      typeof job.projection_digest === "string" &&
+      descriptionIdentityIsCurrent({
+        observedDescriptionDigest: job.observed_description_digest,
+        projectionDigest: job.projection_digest,
+      }) &&
+      job.evidence_epoch ===
+        evidenceEpoch({
+          repositoryId: job.repository_id,
+          pullRequestNumber: job.pull_request_number,
+          headSha: job.head_sha,
+          baseSha: job.base_sha,
+          reviewConfigId: job.review_config_id,
+          policyDigest: previous.policyDigest,
+          requestEpoch: job.request_epoch,
+          ciFingerprint: job.ci_fingerprint,
+          observedDescriptionDigest: job.observed_description_digest,
+          projectionDigest: job.projection_digest,
+        }).digest
+    )
+      this.startupPolicyContinuation = { ...previous, source: job };
     const rollback = Symbol("review_identity_requeue_rollback");
     try {
       this.database.transaction(() => {
@@ -1741,6 +1834,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     } catch (error) {
       if (error !== rollback) throw error;
       return false;
+    } finally {
+      this.startupPolicyContinuation = previous;
     }
   }
 

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,12 +26,13 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 
 import { ReviewIngressDispatcher, type ReviewIngressOutcome } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
 import {
+  makeAutoSelfReviewEpoch,
   type PublicationIntentV2Identity,
   publicationActionKeyV2,
   publicationBodyDigestV2,
@@ -38,6 +40,7 @@ import {
   type ReviewIdentity,
   ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
+import { migrations } from "../src/storage/schema.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { deferClaimedReview, seedRepositories } from "./fixtures/repositories.js";
 
@@ -642,6 +645,373 @@ test("a start repairs repositories without changing history or operational setti
     database.close();
   }
 });
+
+for (const scheduling of ["disabled", "removed"] as const) {
+  // Historical automatic self-review admission required this permission to be ON.
+  for (const historicalPermission of [true]) {
+    test(`v96 to v97 startup preserves admitted auto-self work when ${scheduling} with historical permission ${historicalPermission}`, async () => {
+      const directory = mkdtempSync(join(tmpdir(), "parang-v96-auto-self-startup-"));
+      const path = join(directory, "parang.sqlite");
+      let legacy: Database | undefined;
+      let database: ParangDatabase | undefined;
+      try {
+        const timestamp = "2026-08-25T00:00:00.000Z";
+        // Build an actual v96 file, including historical triggers and constraints,
+        // using the same migration-72 handling as the live-upgrade fixtures.
+        legacy = new Database(path, { create: true, strict: true });
+        legacy.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE");
+        legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
+        for (const migration of migrations.filter(({ version }) => version <= 96)) {
+          if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+          legacy.exec(migration.sql);
+          if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+          legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+        }
+        legacy.exec("COMMIT; PRAGMA foreign_keys = ON");
+        database = new ParangDatabase(path, legacy);
+        legacy = undefined;
+        let repositories = new Repositories(database);
+        const settings = {
+          ...repository,
+          id: `v96-auto-self-${scheduling}-${historicalPermission}`,
+          externalId: `acme/v96-${scheduling}-${historicalPermission}`,
+          enabled: true,
+          autoSelfReview: true,
+          useWebhook: false,
+          requirePassedCi: true,
+          requiredCiChecks: ["Build"],
+          ciSource: "graphql_status_check_rollup" as const,
+        };
+        const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } } };
+        const policyBinding = gjcReviewPolicyBinding();
+        const policyDigest = gjcReviewPolicyDigest();
+        // Historical policyReviewConfigId from before 7e1639b: only the retired
+        // permission differs from today's canonical identity, not CI or GJC policy.
+        const oldReviewConfigId = canonicalJsonSha256({
+          repository: {
+            id: settings.id,
+            provider: settings.provider,
+            externalId: settings.externalId,
+            owner: settings.owner,
+            name: settings.name,
+            defaultBranch: settings.defaultBranch,
+            enabled: true,
+            requirePassedCi: settings.requirePassedCi,
+            requiredCiChecks: settings.requiredCiChecks,
+            commentOnSelfReview: historicalPermission,
+            ciSource: settings.ciSource,
+          },
+          githubHost: settings.githubHost,
+          reviewPolicy: { policyBinding, policyBindingDigest: policyDigest },
+        });
+        const newReviewConfigId = policyReviewConfigId(settings, settings.githubHost);
+        expect(oldReviewConfigId).not.toBe(newReviewConfigId);
+        repositories.upsertRepository({ ...settings, reviewConfigId: oldReviewConfigId, policyDigest });
+        database.sqlite
+          .query("UPDATE repositories SET comment_on_self_review = ? WHERE id = ?")
+          .run(historicalPermission ? 1 : 0, settings.id);
+        const principal = { host: settings.githubHost, userId: "12345" };
+        const requestEpoch = makeAutoSelfReviewEpoch({
+          ...principal,
+          repositoryId: settings.id,
+          pullRequestNumber: 7,
+          headSha,
+        });
+        repositories.upsertReviewRequest({
+          repositoryId: settings.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestAuthority: "auto_self",
+          requestEpoch,
+          autoSelfReviewUserId: principal.userId,
+          autoSelfReviewHost: principal.host,
+        });
+        const descriptionInput = {
+          title: "Drain exact admitted self-review across the schema upgrade",
+          body: "Disabling or removing scheduling does not retract this admitted request.",
+        };
+        const description = createDescriptionObservationV1(descriptionInput);
+        repositories.insertOrGetReviewDescriptionSnapshot({
+          repositoryId: settings.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+          projection: description.projection,
+        });
+        const checks = [{ name: "Build", state: "success", bucket: "pass", running: false }];
+        const ciFingerprint = ciAuthorizationFingerprint(settings, headSha, baseSha, checks);
+        const identity = {
+          baseSha,
+          reviewConfigId: oldReviewConfigId,
+          policyDigest,
+          requestEpoch,
+          autoSelfReviewUserId: principal.userId,
+          autoSelfReviewHost: principal.host,
+          ciFingerprint,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        };
+        const admitted = repositories.recordCiAndEnqueue(
+          settings.id,
+          7,
+          headSha,
+          "PASSED",
+          undefined,
+          identity,
+          false,
+          false,
+          17,
+          ciFingerprint,
+          identity,
+          "auto_self",
+        );
+        expect(admitted).toMatchObject({
+          state: "QUEUED",
+          reviewConfigId: oldReviewConfigId,
+          requestAuthority: "auto_self",
+          requestEpoch,
+          evidenceEpoch: expect.any(String),
+          ciFingerprint,
+          policyDigest,
+          priority: 17,
+        });
+        if (!admitted) throw new Error("expected v96 auto-self admission before scheduling was disabled");
+        const admittedBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(admitted.id);
+        if (scheduling === "disabled") {
+          // Model the v96 public update: scheduling never rotated its old canonical identity.
+          expect(
+            repositories.applyRepositoryPolicy(settings.id, (current) => ({
+              input: { ...current, enabled: false },
+              nextReviewConfigId: oldReviewConfigId,
+              webhookIntent: false,
+            })),
+          ).toEqual({ reviewsRequeued: false });
+        } else {
+          expect(repositories.removeRepository(settings.id)).toBeTrue();
+        }
+        expect(repositories.getRepository(settings.id)).toMatchObject({
+          enabled: false,
+          listed: scheduling !== "removed",
+          reviewConfigId: oldReviewConfigId,
+        });
+        expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(admitted.id)).toEqual(
+          admittedBefore,
+        );
+        const authorityBefore = database.sqlite
+          .query("SELECT * FROM review_requests ORDER BY pull_request_number")
+          .all();
+        expect(authorityBefore).toMatchObject([
+          {
+            repository_id: settings.id,
+            pull_request_number: 7,
+            head_sha: headSha,
+            source: "poll",
+            request_authority: "auto_self",
+            request_epoch: requestEpoch,
+            auto_self_review_user_id: principal.userId,
+            auto_self_review_host: principal.host,
+          },
+        ]);
+        const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all();
+        const descriptionsBefore = database.sqlite.query("SELECT * FROM review_description_snapshots").all();
+        expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+          version: 96,
+        });
+        expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+        database.close();
+        database = undefined;
+
+        database = new ParangDatabase(path);
+        repositories = new Repositories(database);
+        expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+          version: 97,
+        });
+        expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(admitted.id)).toEqual(
+          admittedBefore,
+        );
+        reconcileRepositoryPolicies(config, repositories);
+        const current = repositories.getRepository(settings.id)!;
+        expect(current).toMatchObject({
+          enabled: false,
+          listed: scheduling !== "removed",
+          autoSelfReview: true,
+          githubHost: principal.host,
+          reviewConfigId: newReviewConfigId,
+          policyDigest,
+          requirePassedCi: settings.requirePassedCi,
+          requiredCiChecks: settings.requiredCiChecks,
+          ciSource: settings.ciSource,
+          useWebhook: false,
+        });
+        expect(policyReviewConfigId(current, principal.host)).toBe(newReviewConfigId);
+        expect(gjcReviewPolicyBinding()).toEqual(policyBinding);
+        expect(gjcReviewPolicyDigest()).toBe(policyDigest);
+        expect(ciAuthorizationFingerprint(current, headSha, baseSha, checks)).toBe(ciFingerprint);
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciBefore);
+        expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(descriptionsBefore);
+        expect(database.sqlite.query("SELECT * FROM review_requests ORDER BY pull_request_number").all()).toEqual(
+          authorityBefore,
+        );
+
+        const replacement = database.sqlite
+          .query<{ id: string; evidence_epoch: string }, [string]>(
+            "SELECT * FROM review_jobs WHERE review_config_id = ?",
+          )
+          .get(newReviewConfigId);
+        // Startup must preserve the admitted source before any current-policy CI refresh.
+        expect(replacement).toMatchObject({
+          id: expect.any(String),
+          state: "QUEUED",
+          repository_id: settings.id,
+          pull_request_number: 7,
+          head_sha: headSha,
+          base_sha: baseSha,
+          review_config_id: newReviewConfigId,
+          policy_digest: policyDigest,
+          request_authority: "auto_self",
+          request_epoch: requestEpoch,
+          observed_description_digest: description.observedDescriptionDigest,
+          projection_digest: description.projection.projectionDigest,
+          ci_fingerprint: ciFingerprint,
+          evidence_epoch: expect.any(String),
+          priority: 17,
+        });
+        expect(replacement?.id).not.toBe(admitted.id);
+        expect(replacement?.evidence_epoch).not.toBe(admitted.evidenceEpoch);
+        expect(
+          database.sqlite.query("SELECT state, error, completion_code FROM review_jobs WHERE id = ?").get(admitted.id),
+        ).toEqual({
+          state: "CANCELLED",
+          error: "superseded_evidence_epoch",
+          completion_code: "superseded_evidence_epoch",
+        });
+        // Historical CI is not relabeled. Claim still requires current-identity CI,
+        // with the exact same head/base/check evidence and GJC policy.
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        const currentDescription = createDescriptionObservationV1(descriptionInput);
+        expect(currentDescription.observedDescriptionDigest).toBe(description.observedDescriptionDigest);
+        expect(currentDescription.projection.projectionDigest).toBe(description.projection.projectionDigest);
+        repositories.insertOrGetReviewDescriptionSnapshot({
+          repositoryId: settings.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+          projectionDigest: currentDescription.projection.projectionDigest,
+          projection: currentDescription.projection,
+        });
+        await createProductionPassedReviewDispatcher(
+          repositories,
+          policyDigest,
+        )({
+          ...identity,
+          repositoryId: settings.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PASSED",
+          requestAuthority: "auto_self",
+          reviewConfigId: newReviewConfigId,
+          observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+          projectionDigest: currentDescription.projection.projectionDigest,
+          intentProjection: currentDescription.projection,
+          snapshotKey: makeDescriptionSnapshotKey({
+            repositoryId: settings.id,
+            pullRequestNumber: 7,
+            headSha,
+            baseSha,
+            observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+          }),
+        });
+        expect(repositories.claimNextReviewJob()).toMatchObject({
+          id: replacement?.id,
+          state: "RUNNING",
+          requestAuthority: "auto_self",
+          requestEpoch,
+          reviewConfigId: newReviewConfigId,
+          policyDigest,
+          ciFingerprint,
+          priority: 17,
+          headSha,
+          baseSha,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+          claimToken: expect.any(String),
+        });
+        expect(database.sqlite.query("SELECT * FROM review_requests WHERE pull_request_number = 7").all()).toEqual(
+          authorityBefore,
+        );
+        expect(
+          database.sqlite
+            .query("SELECT * FROM ci_snapshots WHERE review_config_id = ? ORDER BY rowid")
+            .all(oldReviewConfigId),
+        ).toEqual(ciBefore);
+        expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(descriptionsBefore);
+
+        // Neither the schema upgrade nor continuation grants fresh automatic admission.
+        const freshHead = "f".repeat(40);
+        const freshEpoch = makeAutoSelfReviewEpoch({
+          ...principal,
+          repositoryId: settings.id,
+          pullRequestNumber: 8,
+          headSha: freshHead,
+        });
+        repositories.upsertReviewRequest({
+          repositoryId: settings.id,
+          pullRequestNumber: 8,
+          headSha: freshHead,
+          source: "poll",
+          requestAuthority: "auto_self",
+          requestEpoch: freshEpoch,
+          autoSelfReviewUserId: principal.userId,
+          autoSelfReviewHost: principal.host,
+        });
+        const freshIdentity = {
+          ...identity,
+          reviewConfigId: newReviewConfigId,
+          requestEpoch: freshEpoch,
+          ciFingerprint: ciAuthorizationFingerprint(current, freshHead, baseSha, checks),
+        };
+        expect(
+          repositories.recordCiAndEnqueue(
+            settings.id,
+            8,
+            freshHead,
+            "PASSED",
+            undefined,
+            freshIdentity,
+            false,
+            true,
+            0,
+            freshIdentity.ciFingerprint,
+            freshIdentity,
+            "auto_self",
+          ),
+        ).toBeNull();
+        expect(
+          repositories.enqueueReviewForPassedHead(
+            settings.id,
+            8,
+            freshHead,
+            freshIdentity,
+            undefined,
+            true,
+            0,
+            "auto_self",
+          ),
+        ).toBeNull();
+        expect(database.sqlite.query("SELECT id FROM review_jobs WHERE pull_request_number = 8").all()).toEqual([]);
+        expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      } finally {
+        database?.close();
+        legacy?.close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+  }
+}
 
 test("a start applies review identity transitions by queueing work again under the new identity", () => {
   const database = new ParangDatabase(":memory:");

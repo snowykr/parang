@@ -45,7 +45,6 @@ import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
-import { policyReviewConfigId } from "../policy-identity.js";
 import {
   createProductionRepositoryCliApiFromEnvironment,
   policyRepository,
@@ -760,7 +759,6 @@ function jsonInteractionType(body: string): number | undefined {
  */
 export function reconcileRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config) ?? "github.com";
-  const policyDigest = gjcReviewPolicyDigest();
   for (const repository of repositories.listRepositories()) {
     if (repository.githubHost !== undefined && repository.githubHost !== githubHost)
       throw new Error(
@@ -768,12 +766,7 @@ export function reconcileRepositoryPolicies(config: ParangConfig, repositories: 
       );
   }
   for (const repository of repositories.listRepositories()) {
-    repositories.reconcileRepositoryPolicy(
-      repository.id,
-      policyReviewConfigId(repository, githubHost),
-      policyDigest,
-      githubHost,
-    );
+    repositories.reconcileRepositoryPolicyAtStartup(repository.id, githubHost);
   }
 }
 
