@@ -8,6 +8,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
   type DashboardCard,
+  makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
   type PublicationIntentV2Identity,
   publicationMarkerV2,
@@ -2556,6 +2557,126 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
       expect(cards(repositories)).toMatchObject([{ kind: "COMPLETED", headSha: currentHead, reviewState }]);
       expect(repositories.dismissCompletedCard(repository.id, 40, currentHead)).toBe("dismissed");
       expect(cards(repositories)).toHaveLength(0);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const scenario of [
+  "absent projection",
+  "older opaque identity",
+  "stored opaque identity",
+  "older timestamp",
+  "equal timestamp",
+  "newer timestamp",
+] as const) {
+  test(`legacy completion dismissal compares request identity for ${scenario}`, async () => {
+    const { database, repositories } = fixture(false);
+    try {
+      const number = 351;
+      const submittedAt = new Date(Date.now() + 60_000).toISOString();
+      const principal = { host: "github.com", userId: "12345" };
+      const autoRequests = ["1", "2", "3"]
+        .map((digit) => {
+          const headSha = head(digit);
+          return {
+            repositoryId: repository.id,
+            pullRequestNumber: number,
+            headSha,
+            source: "poll" as const,
+            requestAuthority: "auto_self" as const,
+            autoSelfReviewUserId: principal.userId,
+            autoSelfReviewHost: principal.host,
+            requestEpoch: makeAutoSelfReviewEpoch({
+              ...principal,
+              repositoryId: repository.id,
+              pullRequestNumber: number,
+              headSha,
+            }),
+          };
+        })
+        .sort((left, right) => left.requestEpoch.localeCompare(right.requestEpoch));
+      const lower = autoRequests[0]!;
+      const higher = autoRequests[2]!;
+      const completedHead = head("9");
+      const snapshotId = repositories.recordCiSnapshot(repository.id, number, completedHead, "PASSED");
+      const manual = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        number,
+        completedHead,
+        identity,
+        snapshotId,
+        true,
+        0,
+        "manual",
+      );
+      const claimed = repositories.claimNextReviewJob();
+      if (!manual || claimed?.id !== manual.id || !claimed.claimToken)
+        throw new Error("expected manual self review claim");
+      repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {
+        phase: "publication",
+        code: "publication_confirmed",
+      });
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: completedHead,
+        status: "RESOLVED",
+        reviewState: "COMMENTED",
+        verifiedCommentReview: true,
+        publisherUserId: principal.userId,
+        githubHost: principal.host,
+        submittedAt,
+      });
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      if (scenario === "older opaque identity" || scenario === "stored opaque identity") {
+        repositories.upsertReviewRequest(higher);
+      }
+      const completion = repositories
+        .dashboardStatus()
+        .completedReviews.find((review) => review.pullRequestNumber === number);
+      if (!completion) throw new Error("expected verified manual completion");
+      expect(completion).toMatchObject({ headSha: completedHead, reviewState: "COMMENTED", submittedAt });
+      expect(repositories.dismissCompletedCard(repository.id, number, completedHead)).toBe("dismissed");
+      const visible = () =>
+        repositories.dashboardStatus().completedReviews.filter((review) => review.pullRequestNumber === number);
+      expect(visible()).toEqual([]);
+      if (scenario === "older opaque identity" || scenario === "stored opaque identity") {
+        await Bun.sleep(2);
+        repositories.upsertReviewRequest(higher);
+        expect(visible()).toEqual([]);
+      }
+      if (scenario === "absent projection" || scenario === "older opaque identity") {
+        expect(lower.requestEpoch < higher.requestEpoch).toBeTrue();
+        repositories.upsertReviewRequest(lower);
+      } else {
+        const epoch =
+          scenario === "stored opaque identity"
+            ? "1969-12-31T23:59:59.000Z"
+            : new Date(
+                Date.parse(submittedAt) +
+                  (scenario === "newer timestamp" ? 60_000 : scenario === "equal timestamp" ? 0 : -60_000),
+              ).toISOString();
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: number,
+          headSha: head("8"),
+          source: "poll",
+          requestAuthority: "assignment",
+          requestEpoch: epoch,
+          requestedAt: epoch,
+        });
+      }
+      expect(visible()).toEqual(scenario === "older timestamp" || scenario === "equal timestamp" ? [] : [completion]);
+      // Re-observing an unchanged identity never reopens a newly dismissed completion.
+      if (scenario !== "older timestamp" && scenario !== "equal timestamp") {
+        expect(repositories.dismissCompletedCard(repository.id, number, completedHead)).toBe("dismissed");
+        const request = repositories.listOpenReviewRequests(repository.id)[0]!;
+        await Bun.sleep(2);
+        repositories.upsertReviewRequest(request);
+        expect(visible()).toEqual([]);
+      }
     } finally {
       database.close();
     }

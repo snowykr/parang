@@ -3673,7 +3673,12 @@ export class RepositoryWork extends RepositoryLifecycle {
             SELECT 1 FROM review_requests AS newer_request
             WHERE newer_request.repository_id = dismissed.repository_id
               AND newer_request.pull_request_number = dismissed.pull_request_number
-              AND COALESCE(newer_request.request_epoch, newer_request.requested_at, newer_request.observed_at) > dismissed.request_epoch
+              AND CASE
+                WHEN newer_request.request_epoch GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
+                  OR dismissed.request_epoch GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
+                THEN COALESCE(newer_request.request_epoch, newer_request.requested_at, newer_request.observed_at) <> dismissed.request_epoch
+                ELSE julianday(COALESCE(newer_request.request_epoch, newer_request.requested_at, newer_request.observed_at)) > julianday(dismissed.request_epoch)
+              END
           )
       ) AS dismissed
       FROM completed_review_snapshots AS current
