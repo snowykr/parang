@@ -131,7 +131,7 @@ parang config validate "$HOME/.config/parang/config.toml"
 
 이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다(2분마다, `PARANG_POLL_INTERVAL_MS`, 최소 30초). 고급 설정은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 표는 실제로 사용할 때만 주석을 풉니다. 표가 있으면 그 연동이 켜진 것이고, `parang.env`에 비밀값(`PARANG_DISCORD_PUBLIC_KEY`, 또는 `PARANG_SLACK_SIGNING_SECRET`과 `PARANG_SLACK_BOT_TOKEN`)이 없으면 daemon이 시작하지 않습니다. 서명 검증 엔드포인트는 `/ingress/discord`, `/ingress/slack`입니다. 저장소의 GitHub webhook에는 `PARANG_GITHUB_WEBHOOK_URL`과 `PARANG_GITHUB_WEBHOOK_SECRET`이 필요합니다. 채팅의 `review <PR URL>`은 대시보드의 **Queue review**와 같은 수동 요청입니다(읽을 수 있는 PR이면 무엇이든, CI를 기다리지 않음). `status [job-id]`는 대기·실행 중인 리뷰 작업을 보여 주고, `cancel <job-id>`는 대시보드의 Stop처럼 그 작업을 멈춥니다(이미 GitHub에 리뷰를 게시하고 있는 작업은 멈출 수 없으며, 채팅이 그렇게 알려 줍니다).
 
-저장소와 저장소 설정, 동시 실행 수는 DB에 저장되며 대시보드나 `parang repo ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패로 끝나면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`. 예외는 POST 결과가 아직 확정되지 않은 리뷰(`publication_reconciliation`)입니다. 나중에 게시된 것으로 밝혀질 수 있기 때문이며, reconciliation이 POST가 없었다고 확인하면 그때의 `publication_absent` 실패를 알립니다. 취소된 리뷰는 알리지 않습니다.
+저장소와 저장소 설정, 동시 실행 수는 DB에 저장되며 대시보드나 `parang repo ...`, `parang runtime concurrency ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패로 끝나면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`. 예외는 POST 결과가 아직 확정되지 않은 리뷰(`publication_reconciliation`)입니다. 나중에 게시된 것으로 밝혀질 수 있기 때문이며, reconciliation이 POST가 없었다고 확인하면 그때의 `publication_absent` 실패를 알립니다. 취소된 리뷰는 알리지 않습니다.
 
 ### 3. 인증과 실행 환경
 
@@ -266,7 +266,7 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 
 ### 업데이트
 
-`parang update`는 위의 user unit 배포를 최신 GitHub release로 업데이트합니다. System unit 배포는 거부합니다. `~/.config/parang/parang.env`를 직접 읽고(다른 파일은 `--env-file`), 사용자의 `gh` 로그인을 쓰며, release마다 소스 트리를 `~/.local/share/parang/sources/<tag>`에 둡니다. 처음에는 현재 소스 트리(`PARANG_SOURCE_ROOT`)에서 `bun run src/cli/bin.ts update`로 실행합니다. 0.1.0에서 설치한 `parang`에는 `update`가 없습니다. 업데이트와 롤백은 매번(새 버전이 없다고 끝나는 `update`도) 런처 `~/.local/bin/parang`을 씁니다. 이 런처는 실행할 때마다 환경 파일에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하는 작은 `sh` 스크립트라서, 그 뒤로 `parang`은 롤백 후에도 늘 배포된 버전입니다. 그 경로에 이 런처가 아닌 파일(`# parang-launcher-v1` 줄이 없는 파일)이 있으면 건드리지 않고 업데이트 출력에 알립니다. 아래 명령은 `parang update`로 씁니다. Release 저장소는 실행 중인 트리나 `update`를 실행한 트리의 `origin` 중 첫 GitHub URL이고, 둘 다 아니면 그 트리 `package.json`의 `repository`입니다.
+`parang update`는 위의 user unit 배포를 최신 GitHub release로 업데이트합니다. System unit 배포는 거부합니다. `~/.config/parang/parang.env`를 직접 읽고(다른 파일은 `--env-file`), 사용자의 `gh` 로그인을 쓰며, release마다 소스 트리를 `~/.local/share/parang/sources/<tag>`에 둡니다. 처음에는 현재 소스 트리(`PARANG_SOURCE_ROOT`)에서 `bun run src/cli/bin.ts update`로 실행합니다. 0.1.0에서 설치한 `parang`에는 `update`가 없습니다. 0.2.5 이후의 CLI로 시작한 업데이트와 롤백은 매번(새 버전이 없다고 끝나는 `update`도) 런처 `~/.local/bin/parang`을 씁니다. 이 런처는 실행할 때마다 환경 파일에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하는 작은 `sh` 스크립트라서, 그 뒤로 `parang`은 롤백 후에도 늘 배포된 버전입니다. 이전 버전의 CLI로 시작한 0.2.5 업데이트는 런처를 쓰지 않으므로, 새 트리에서 `bun run src/cli/bin.ts update`를 한 번 더 실행합니다. 새 버전이 없다고 끝나면서 런처를 씁니다. 그 경로에 이 런처가 아닌 것(`install:local`이 만드는 것 같은 링크, 또는 `# parang-launcher-v1` 줄이 없는 파일)이 있으면 건드리지 않고 업데이트 출력에 알립니다. 지우고 `update`를 다시 실행하면 런처가 설치됩니다. 아래 명령은 `parang update`로 씁니다. Release 저장소는 실행 중인 트리나 `update`를 실행한 트리의 `origin` 중 첫 GitHub URL이고, 둘 다 아니면 그 트리 `package.json`의 `repository`입니다.
 
 ```bash
 parang update --check      # 실행 중인 버전과 최신 release
@@ -284,7 +284,7 @@ parang update --rollback   # 실행 중인 배포를 만든 백업으로, 한 �
 
 ## 릴리스
 
-`package.json`의 `version`이 릴리스 버전입니다. `parang --version`은 이 버전을 소스 리비전과 함께 출력합니다(`parang 0.2.0 (725310b)`, `--json`이면 `{version, revision, commit}`). 리비전은 체크아웃의 커밋이거나, staged runtime이면 stager가 기록한 커밋입니다. `install:local`로 설치한 사본은 `(unknown)`을 출력합니다. 릴리스는 `main`에 붙인 annotated tag `vX.Y.Z`와 그 GitHub release이며 빌드 산출물은 없습니다. `parang update`는 최신 GitHub release를 따라갑니다. 변경 사항은 [CHANGELOG.md](CHANGELOG.md)의 `## [Unreleased]` 아래에 적습니다. 두 단계 모두 로컬에서 실행합니다.
+`package.json`의 `version`이 릴리스 버전입니다. `parang --version`은 이 버전을 소스 리비전과 함께 출력합니다(`parang 0.2.5 (7c7d399)`, `--json`이면 `{version, revision, commit}`). 리비전은 체크아웃의 커밋이거나, staged runtime이면 stager가 기록한 커밋입니다. `install:local`로 설치한 사본은 `(unknown)`을 출력합니다. 릴리스는 `main`에 붙인 annotated tag `vX.Y.Z`와 그 GitHub release이며 빌드 산출물은 없습니다. `parang update`는 최신 GitHub release를 따라갑니다. 변경 사항은 [CHANGELOG.md](CHANGELOG.md)의 `## [Unreleased]` 아래에 적습니다. 두 단계 모두 로컬에서 실행합니다.
 
 ```bash
 # develop에서 딴 브랜치에서: 버전을 올리고 [Unreleased]를 [X.Y.Z] - <오늘>로 옮깁니다.
