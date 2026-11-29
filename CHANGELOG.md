@@ -16,7 +16,13 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Changed
 
-- Self-authored reviews always publish as commit-bound native GitHub COMMENT reviews, without a separate permission. Removed the Self-review COMMENT setting, configuration/API property and CLI flag. Schema 97 drops only the obsolete database column, preserving saved Auto self-review preferences, admitted work and durable publication evidence; authenticated principal/host, authority, exact-head CI and publication fences remain enforced.
+- Self-authored reviews always publish as commit-bound native GitHub COMMENT reviews, without a separate permission. Removed the Self-review COMMENT setting, configuration/API property and CLI flag. Schema 97 drops only the obsolete database column, preserving saved Auto self-review preferences, admitted work and durable publication evidence; authenticated principal/host, authority, exact-head CI and publication fences remain enforced. Historical cancellations caused by the removed permission remain in review history; the CLI omits their retired completion code and execution history uses generic cancellation wording. Generic manual-job eligibility can still provide an Inactive/Retry card.
+- The Settings repository table no longer shows Queued/Pending CI counters; Overview queue metrics, repository reconciliation/error status and review scheduling are unchanged (#152).
+- Direct-checkout upgrades must drain and stop both roles before changing code or opening the shared database with a new build, then start control for migration, start the matching worker and restore concurrency last. Independent restarts apply only to the same build; the user-unit updater already coordinates the upgrade (#155).
+
+### Fixed
+
+- Embedded `update` help now documents launcher installation/refresh by update and rollback, the launcher path override and unrelated-file preservation. README, CLI and rollout guidance now also distinguish the launcher's `PARANG_ENV_FILE` selection from the update command's `--env-file`: a custom update file does not configure or persist the launcher's selection (#150, #151).
 
 ## [0.2.5] - 2026-11-28
 
