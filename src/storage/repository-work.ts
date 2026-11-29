@@ -4555,9 +4555,20 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction((): AutomaticDescriptionEditAdmissionOutcome => {
       const repository = this.getEnabledRepository(input.repositoryId);
       if (!repository) return { outcome: "stale" };
+      const current = this.database.sqlite
+        .query<JobRow, [string, number, string]>(
+          "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC, rowid DESC LIMIT 1",
+        )
+        .get(input.repositoryId, input.pullRequestNumber, input.headSha);
       if (
         input.requestAuthority === "auto_self" &&
-        !this.autoSelfReviewAdmissionAllowed(input.repositoryId, input.pullRequestNumber, input.headSha, input)
+        !this.autoSelfReviewAdmissionAllowed(
+          input.repositoryId,
+          input.pullRequestNumber,
+          input.headSha,
+          input,
+          current ?? undefined,
+        )
       )
         return { outcome: "not_admitted" };
       if (
@@ -4590,13 +4601,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       const request = this.database.sqlite
         .query<
-          { request_epoch: string | null; requested_at: string | null; observed_at: string },
+          { request_epoch: string | null; requested_at: string | null; observed_at: string; cleared_at: string | null },
           [string, number, string]
         >(
-          "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND cleared_at IS NULL",
+          "SELECT request_epoch, requested_at, observed_at, cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)",
         )
         .get(input.repositoryId, input.pullRequestNumber, input.headSha);
-      if (!request) return { outcome: "not_admitted" };
+      // The auto-self check above permits hidden projection only for the exact
+      // admitted job. Assignment edits still require an active request.
+      if (!request || (request.cleared_at !== null && input.requestAuthority !== "auto_self"))
+        return { outcome: "not_admitted" };
       const durableRequestEpoch = request.request_epoch ?? request.requested_at ?? request.observed_at;
       const authority = this.database.sqlite
         .query<{ request_authority: string }, [string, number]>(
@@ -4629,11 +4643,6 @@ export class RepositoryWork extends RepositoryLifecycle {
           projection: input.projection,
         });
 
-      const current = this.database.sqlite
-        .query<JobRow, [string, number, string]>(
-          "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC, rowid DESC LIMIT 1",
-        )
-        .get(input.repositoryId, input.pullRequestNumber, input.headSha);
       if (
         current?.state === "QUEUED" &&
         (current.request_authority === "manual" || current.request_authority !== input.requestAuthority)
@@ -4670,6 +4679,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(input.repositoryId, input.pullRequestNumber);
       if (manualLive || input.running === true || (requiresPassedCi(repository) && input.status !== "PASSED"))
+        return { outcome: "not_admitted" };
+      // Retiring superseded queued work is not a fresh scheduling admission.
+      if (
+        input.requestAuthority === "auto_self" &&
+        !this.autoSelfReviewAdmissionAllowed(input.repositoryId, input.pullRequestNumber, input.headSha, input)
+      )
         return { outcome: "not_admitted" };
 
       const requestEpoch = input.requestEpoch;
@@ -4767,6 +4782,65 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       return { outcome: "requeued", job };
     });
+  }
+
+  /**
+   * Fresh description evidence retires an exact queued auto-self attempt, even
+   * when scheduling or CI cannot admit its replacement. A refused proof must
+   * stop admission before any caller substitutes the admitted request epoch.
+   */
+  private reconcileQueuedAutoSelfDescription(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    identity?: ReviewIdentity,
+  ): "unchanged" | "retired" | "refused" {
+    if (identity === undefined || !descriptionIdentityIsCurrent(identity)) return "unchanged";
+    const current = this.database.sqlite
+      .query<JobRow, [string, number, string, string, string, string]>(
+        "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND lower(base_sha) = lower(?) AND review_config_id = ? AND COALESCE(policy_digest, review_config_id) = ? AND state = 'QUEUED' AND request_authority = 'auto_self' ORDER BY requested_at DESC, rowid DESC LIMIT 1",
+      )
+      .get(
+        repositoryId,
+        pullRequestNumber,
+        headSha,
+        identity.baseSha,
+        identity.reviewConfigId,
+        identity.policyDigest ?? identity.reviewConfigId,
+      );
+    if (
+      current == null ||
+      (current.observed_description_digest?.toLowerCase() === identity.observedDescriptionDigest?.toLowerCase() &&
+        current.projection_digest?.toLowerCase() === identity.projectionDigest?.toLowerCase())
+    )
+      return "unchanged";
+    if (
+      typeof current.evidence_epoch !== "string" ||
+      !/^[0-9a-f]{64}$/.test(current.evidence_epoch) ||
+      current.request_epoch !== identity.requestEpoch ||
+      !this.autoSelfReviewAdmissionAllowed(repositoryId, pullRequestNumber, headSha, identity, current)
+    )
+      return "refused";
+    const unresolvedPost = this.database.sqlite
+      .query<{ id: string }, [string, number, string]>(`SELECT actions.id
+        FROM action_reservations AS actions
+        JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
+        WHERE actions.repository_id = ? AND actions.pull_request_number = ?
+          AND lower(actions.head_sha) = lower(?) AND intents.channel = 'review'
+          AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+        LIMIT 1`)
+      .get(repositoryId, pullRequestNumber, headSha);
+    if (unresolvedPost != null) return "refused";
+    if (!this.cancelLiveReviewJob(current.id, "description_changed")) return "refused";
+    this.releaseUnfencedPublicationState(
+      repositoryId,
+      pullRequestNumber,
+      headSha,
+      "description_changed",
+      "owner_job_id = ? AND owner_job_epoch IS ?",
+      [current.id, current.evidence_epoch],
+    );
+    return "retired";
   }
 
   /**
@@ -4952,6 +5026,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       // CI of a stopped head is evidence only: it must not recreate automatic
       // or ordinary manual work for that head. Other heads are admitted as usual.
       if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return null;
+      if (
+        status !== "CANCELLED" &&
+        requestAuthority !== "manual" &&
+        this.reconcileQueuedAutoSelfDescription(repositoryId, pullRequestNumber, headSha, identity) === "refused"
+      )
+        return null;
       const existingRequest = this.database.sqlite
         .query<
           { request_authority: "assignment" | "auto_self" | "manual"; request_epoch: string | null },
@@ -5391,6 +5471,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       const repository = this.getRepository(repositoryId);
       if (!repository) return null;
       if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return null;
+      // Private identity migration carries sealed job metadata, not a fresh
+      // description observation. Read admission state only after retirement.
+      if (
+        continuingJob === undefined &&
+        requestAuthority !== "manual" &&
+        this.reconcileQueuedAutoSelfDescription(repositoryId, pullRequestNumber, headSha, identity) === "refused"
+      )
+        return null;
       const existing = this.database.sqlite
         .query<JobRow, [string, number, string, string, string]>(
           "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",

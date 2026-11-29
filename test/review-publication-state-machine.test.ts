@@ -17,6 +17,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { migrations } from "../src/storage/schema.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -2805,6 +2806,437 @@ for (const authority of ["auto_self", "manual"] as const) {
       database.close();
     }
   });
+}
+
+function setupDeferredAutoSelfPublication(repositories: Repositories, visibility: "visible" | "scheduling-hidden") {
+  const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories, undefined, "auto_self");
+  const { input, owner } = nativePublicationFor(job, descriptionSnapshotKey);
+  const action = repositories.materializePublicationIntentV2(input);
+  const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+  if (!reservation) throw new Error("expected original description reservation");
+  const retryAt = "2000-01-01T00:00:00.000Z";
+  expect(
+    repositories.deferPublicationReservationV2(
+      action.intentId,
+      action.actionId,
+      reservation.claimToken,
+      retryAt,
+      "transient preflight before POST",
+    ),
+  ).toBeTrue();
+  expect(
+    repositories.deferReviewJob(
+      job.id,
+      job.claimToken!,
+      {
+        kind: "retryable_lane_runtime_failure",
+        code: "publication_prepost_transient",
+        detail: { phase: "publication" },
+        retry: "defer",
+        phase: "publication",
+      },
+      retryAt,
+    ),
+  ).toBeTrue();
+  repositories.upsertRepository({ ...repository, autoSelfReview: false });
+  expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
+  if (visibility === "scheduling-hidden") {
+    repositories.clearReviewRequest(repository.id, 7, "projection_hidden", headSha, "auto_self");
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+  }
+  return { job, input, owner, action };
+}
+
+for (const visibility of ["visible", "scheduling-hidden"] as const) {
+  test(`auto-self OFF retires changed-description queued native payload without a successor (${visibility} request)`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { job, input, owner, action } = setupDeferredAutoSelfPublication(repositories, visibility);
+      expect(
+        database.sqlite
+          .query("SELECT auto_self_review, enabled, review_config_id, policy_digest FROM repositories")
+          .get(),
+      ).toEqual({ auto_self_review: 0, enabled: 1, review_config_id: reviewConfigId, policy_digest: policyDigest });
+      expect(database.sqlite.query("SELECT cleared_at FROM review_requests").get()).toEqual({
+        cleared_at: visibility === "visible" ? null : expect.any(String),
+      });
+      // Scheduling and projection visibility alone do not revoke admitted work.
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "QUEUED",
+      });
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state: "DEFERRED",
+      });
+      const edited = createDescriptionObservationV1({ title: "Edited auto-self description", body: "D1 replaces D0" });
+      expect(
+        repositories.reconcileAutomaticDescriptionEdit({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestAuthority: "auto_self",
+          requestEpoch: job.requestEpoch!,
+          autoSelfReviewUserId: input.publisherUserId,
+          autoSelfReviewHost: input.publisherHost,
+          status: "PASSED",
+          ciFingerprint,
+          observedDescriptionDigest: edited.observedDescriptionDigest,
+          projectionDigest: edited.projection.projectionDigest,
+          projection: edited.projection,
+        }),
+      ).toEqual({ outcome: "not_admitted" });
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "CANCELLED",
+      });
+      expect(
+        database.sqlite
+          .query(`SELECT state, claim_token, publication_target, post_fenced_at, owner_job_id,
+        owner_job_epoch, owner_claim_token, detail_json FROM action_reservations WHERE id = ?`)
+          .get(action.actionId),
+      ).toEqual({
+        state: "RELEASED",
+        claim_token: null,
+        publication_target: null,
+        post_fenced_at: null,
+        owner_job_id: job.id,
+        owner_job_epoch: job.evidenceEpoch,
+        owner_claim_token: job.claimToken,
+        detail_json: canonicalizeJson({ phase: "admission", code: "description_changed" }),
+      });
+      expect(
+        database.sqlite
+          .query("SELECT state, body, last_error, retry_not_before FROM review_publication_intents WHERE id = ?")
+          .get(action.intentId),
+      ).toEqual({ state: "RELEASED", body: input.body, last_error: "description_changed", retry_not_before: null });
+      expect(repositories.readSealedNativePublicationV2({ ...input, ...owner })).toBeNull();
+      expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+        count: 1,
+      });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+function autoSelfDescriptionObservation(
+  job: NonNullable<ReturnType<Repositories["claimNextReviewJob"]>>,
+  observed: ReturnType<typeof createDescriptionObservationV1>,
+) {
+  const identity = {
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    reviewConfigId,
+    policyDigest,
+    requestAuthority: "auto_self" as const,
+    requestEpoch: job.requestEpoch!,
+    autoSelfReviewUserId: "12345",
+    autoSelfReviewHost: "github.com",
+    status: "PASSED" as const,
+    ciFingerprint,
+    observedDescriptionDigest: observed.observedDescriptionDigest,
+    projectionDigest: observed.projection.projectionDigest,
+  };
+  return { ...identity, snapshotKey: makeDescriptionSnapshotKey(identity), intentProjection: observed.projection };
+}
+
+for (const visibility of ["visible", "scheduling-hidden"] as const) {
+  test(`auto-self OFF direct passed-head enqueue retires changed-description deferred payload (${visibility} request)`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { job, input, owner, action } = setupDeferredAutoSelfPublication(repositories, visibility);
+      const edited = createDescriptionObservationV1({
+        title: "Publication state",
+        body: "D1 observed by direct enqueue",
+      });
+      const observation = autoSelfDescriptionObservation(job, edited);
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        ...observation,
+        projection: edited.projection,
+      });
+      expect(job.ciFingerprint).toBe(ciFingerprint);
+      expect(
+        repositories.enqueueReviewForPassedHead(
+          repository.id,
+          7,
+          headSha,
+          observation,
+          undefined,
+          false,
+          0,
+          "auto_self",
+        ),
+      ).toBeNull();
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "CANCELLED",
+      });
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state: "RELEASED",
+      });
+      expect(
+        database.sqlite
+          .query("SELECT state, body, last_error FROM review_publication_intents WHERE id = ?")
+          .get(action.intentId),
+      ).toEqual({ state: "RELEASED", body: input.body, last_error: "description_changed" });
+      expect(repositories.readSealedNativePublicationV2({ ...input, ...owner })).toBeNull();
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    } finally {
+      database.close();
+    }
+  });
+
+  test(`auto-self OFF restart generic CI retires D0 after D1 webhook already processed (${visibility} request)`, () => {
+    const directory = mkdtempSync(join(tmpdir(), "parang-description-restart-"));
+    const path = join(directory, "publication.sqlite");
+    let database: ParangDatabase | undefined;
+    try {
+      database = new ParangDatabase(path);
+      let repositories = new Repositories(database);
+      const { job, input, owner, action } = setupDeferredAutoSelfPublication(repositories, visibility);
+      const edited = createDescriptionObservationV1({
+        title: "Publication state",
+        body: "D1 processed before restart",
+      });
+      const observation = autoSelfDescriptionObservation(job, edited);
+      const deliveryId = "processed-description-edit";
+      const payloadHash = sha256Hex(
+        canonicalizeJson({
+          action: "edited",
+          number: 7,
+          title: "Publication state",
+          body: "D1 processed before restart",
+        }),
+      );
+      const claimToken = repositories.claimWebhookDelivery("github", deliveryId, payloadHash, 60_000);
+      if (!claimToken) throw new Error("expected original webhook delivery claim");
+      // Valid legacy state: the old controller persisted authenticated D1 and
+      // consumed its delivery, but rejected fresh OFF admission before retiring
+      // queued D0. Do not run the repaired handler and then restore stale rows.
+      repositories.insertOrGetReviewDescriptionSnapshot({ ...observation, projection: edited.projection });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, ciFingerprint, observation);
+      repositories.markWebhookProcessed(deliveryId, claimToken);
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "QUEUED",
+      });
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state: "DEFERRED",
+      });
+      database.close();
+      database = undefined;
+      database = new ParangDatabase(path);
+      repositories = new Repositories(database);
+      expect(repositories.claimWebhookDelivery("github", deliveryId, payloadHash, 60_000)).toBeFalsy();
+      expect(database.sqlite.query("SELECT cleared_at FROM review_requests").get()).toEqual({
+        cleared_at: visibility === "visible" ? null : expect.any(String),
+      });
+      expect(job.ciFingerprint).toBe(ciFingerprint);
+      expect(
+        database.sqlite.query("SELECT state, observed_description_digest FROM review_jobs WHERE id = ?").get(job.id),
+      ).toEqual({ state: "QUEUED", observed_description_digest: description.observedDescriptionDigest });
+      expect(
+        database.sqlite.query("SELECT state, body FROM review_publication_intents WHERE id = ?").get(action.intentId),
+      ).toEqual({
+        state: "DEFERRED",
+        body: input.body,
+      });
+      // A fresh poll/startup read, not a webhook replay, must finish cleanup.
+      expect(processCiObservation(repositories, observation)).toEqual({ job: null });
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "CANCELLED",
+      });
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state: "RELEASED",
+      });
+      expect(
+        database.sqlite
+          .query("SELECT state, body, last_error FROM review_publication_intents WHERE id = ?")
+          .get(action.intentId),
+      ).toEqual({ state: "RELEASED", body: input.body, last_error: "description_changed" });
+      expect(repositories.readSealedNativePublicationV2({ ...input, ...owner })).toBeNull();
+      expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    } finally {
+      database?.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const visibility of ["visible", "scheduling-hidden"] as const) {
+  for (const [status, running] of [
+    ["PENDING", false],
+    ["PASSED", true],
+  ] as const) {
+    test(`auto-self OFF generic CI ${running ? "running" : "PENDING"} retires changed-description payload before eligibility (${visibility} request)`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const { job, input, owner, action } = setupDeferredAutoSelfPublication(repositories, visibility);
+        const edited = createDescriptionObservationV1({
+          title: "Publication state",
+          body: "D1 while checks are unfinished",
+        });
+        const observation = {
+          ...autoSelfDescriptionObservation(job, edited),
+          status,
+          running,
+          ciFingerprint: sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status, running })),
+        };
+        expect(processCiObservation(repositories, observation)).toEqual({ job: null });
+        // Claim refusal alone is insufficient: unfinished CI already blocks it.
+        // The obsolete queued incarnation and sealed D0 must actually retire.
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+          state: "CANCELLED",
+        });
+        expect(
+          database.sqlite
+            .query("SELECT state, publication_target, post_fenced_at FROM action_reservations WHERE id = ?")
+            .get(action.actionId),
+        ).toEqual({ state: "RELEASED", publication_target: null, post_fenced_at: null });
+        expect(
+          database.sqlite
+            .query("SELECT state, body, last_error FROM review_publication_intents WHERE id = ?")
+            .get(action.intentId),
+        ).toEqual({ state: "RELEASED", body: input.body, last_error: "description_changed" });
+        expect(repositories.readSealedNativePublicationV2({ ...input, ...owner })).toBeNull();
+        expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
+for (const ingress of ["generic CI", "direct enqueue"] as const) {
+  test(`auto-self ON ${ingress} replaces deferred D0 with fresh D1 admission`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { job, input, owner, action } = setupDeferredAutoSelfPublication(repositories, "visible");
+      repositories.upsertRepository({ ...repository, autoSelfReview: true });
+      const edited = createDescriptionObservationV1({ title: "Publication state", body: "Fresh admitted D1" });
+      const observation = autoSelfDescriptionObservation(job, edited);
+      repositories.insertOrGetReviewDescriptionSnapshot({ ...observation, projection: edited.projection });
+      const result =
+        ingress === "generic CI"
+          ? processCiObservation(repositories, observation).job
+          : repositories.enqueueReviewForPassedHead(
+              repository.id,
+              7,
+              headSha,
+              observation,
+              undefined,
+              false,
+              0,
+              "auto_self",
+            );
+      expect(result).toMatchObject({
+        state: "QUEUED",
+        requestAuthority: "auto_self",
+        requestEpoch: job.requestEpoch,
+        observedDescriptionDigest: edited.observedDescriptionDigest,
+        projectionDigest: edited.projection.projectionDigest,
+      });
+      expect(result!.evidenceEpoch).not.toBe(job.evidenceEpoch);
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state: "RELEASED",
+      });
+      expect(
+        database.sqlite
+          .query("SELECT state, body, last_error FROM review_publication_intents WHERE id = ?")
+          .get(action.intentId),
+      ).toEqual({
+        state: "RELEASED",
+        body: input.body,
+        last_error: "description_changed",
+      });
+      expect(repositories.readSealedNativePublicationV2({ ...input, ...owner })).toBeNull();
+      expect(repositories.claimNextReviewJob()).toMatchObject({
+        evidenceEpoch: result!.evidenceEpoch,
+        observedDescriptionDigest: edited.observedDescriptionDigest,
+      });
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const [enabled, visibility] of [
+  [false, "scheduling-hidden"],
+  [true, "visible"],
+] as const) {
+  for (const [mismatch, ingress] of [
+    ["user ID", "description edit"],
+    ["host", "description edit"],
+    ["request epoch", "description edit"],
+    ["user ID", "generic CI"],
+    ["host", "generic CI"],
+    ["request epoch", "generic CI"],
+  ] as const) {
+    test(`auto-self ${enabled ? "ON visible" : "OFF hidden"} ${ingress === "generic CI" ? "generic CI " : ""}deferred cleanup rejects wrong ${mismatch} without mutation`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const { job, action } = setupDeferredAutoSelfPublication(repositories, visibility);
+        if (enabled) repositories.upsertRepository({ ...repository, autoSelfReview: true });
+        expect(database.sqlite.query("SELECT cleared_at FROM review_requests").get()).toEqual({
+          cleared_at: enabled ? null : expect.any(String),
+        });
+        const originalJob = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
+        const originalIntent = database.sqlite
+          .query("SELECT * FROM review_publication_intents WHERE id = ?")
+          .get(action.intentId);
+        const originalAction = database.sqlite
+          .query("SELECT * FROM action_reservations WHERE id = ?")
+          .get(action.actionId);
+        const edited = createDescriptionObservationV1({
+          title: "Edited auto-self description",
+          body: "D1 replaces D0",
+        });
+        const wrongAuthority =
+          mismatch === "user ID"
+            ? { autoSelfReviewUserId: "98765" }
+            : mismatch === "host"
+              ? { autoSelfReviewHost: "ghe.example.com" }
+              : { requestEpoch: new Date(Date.parse(job.requestEpoch!) + 1_000).toISOString() };
+        const observation = { ...autoSelfDescriptionObservation(job, edited), ...wrongAuthority };
+        if (ingress === "generic CI") {
+          expect(processCiObservation(repositories, observation)).toEqual({ job: null });
+        } else {
+          expect(
+            repositories.reconcileAutomaticDescriptionEdit({ ...observation, projection: edited.projection }),
+          ).toEqual({ outcome: "not_admitted" });
+        }
+        expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(originalJob);
+        expect(
+          database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(action.intentId),
+        ).toEqual(originalIntent);
+        expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+          originalAction,
+        );
+        expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+        expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+          count: 1,
+        });
+        expect(database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get()).toEqual({ count: 1 });
+      } finally {
+        database.close();
+      }
+    });
+  }
 }
 
 for (const target of ["pr_comment", "formal_review"] as const) {
