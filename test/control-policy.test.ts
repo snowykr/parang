@@ -7,11 +7,13 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
 import { githubRepositoryId } from "../src/config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
+import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
 import { ControlError } from "../src/control/protocol.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { GhRateLimitedError } from "../src/github-user/rate-limit.js";
+import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -104,7 +106,6 @@ test("repository onboarding reads canonical GitHub metadata and applies parseRep
         requirePassedCi: true,
         requiredCiChecks: [],
         autoSelfReview: true,
-        commentOnSelfReview: true,
       },
     });
     expect((await api.update!(result.repository.id, { requiredCiChecks: ["CI"] })).repository.requiredCiChecks).toEqual(
@@ -116,11 +117,32 @@ test("repository onboarding reads canonical GitHub metadata and applies parseRep
   }
 });
 
-test("auto-self scheduling is excluded from review identity while COMMENT permission remains included", () => {
+test("review identity hashes the canonical policy without scheduling or retired COMMENT fields", () => {
   const identity = policyReviewConfigId(baseRepository, "github.com");
+  expect(identity).toBe(
+    canonicalJsonSha256({
+      repository: {
+        id: baseRepository.id,
+        provider: baseRepository.provider,
+        externalId: baseRepository.externalId,
+        owner: baseRepository.owner,
+        name: baseRepository.name,
+        defaultBranch: baseRepository.defaultBranch,
+        enabled: true,
+        requirePassedCi: true,
+        requiredCiChecks: [],
+        ciSource: "rest_check_runs",
+      },
+      githubHost: "github.com",
+      reviewPolicy: {
+        policyBinding: gjcReviewPolicyBinding(),
+        policyBindingDigest: gjcReviewPolicyDigest(),
+      },
+    }),
+  );
+  expect(policyReviewConfigId({ ...baseRepository, enabled: false, useWebhook: true }, "github.com")).toBe(identity);
   expect(policyReviewConfigId({ ...baseRepository, autoSelfReview: true }, "github.com")).toBe(identity);
   expect(policyReviewConfigId({ ...baseRepository, autoSelfReview: false }, "github.com")).toBe(identity);
-  expect(policyReviewConfigId({ ...baseRepository, commentOnSelfReview: false }, "github.com")).not.toBe(identity);
   expect(policyRepository(baseRepository).autoSelfReview).toBe(true);
   expect(policyRepository({ ...baseRepository, autoSelfReview: false }).autoSelfReview).toBe(false);
 });
@@ -175,7 +197,6 @@ test("auto-self toggles preserve admitted queued and running work without identi
       expect(result.reviewsRequeued).toBe(false);
       expect(result.repository).toMatchObject({
         autoSelfReview,
-        commentOnSelfReview: true,
         reviewConfigId: initial.reviewConfigId,
         policyDigest: initial.policyDigest,
       });
@@ -214,7 +235,6 @@ for (const registration of ["slug", "config"] as const) {
         id: registered.id,
         enabled: true,
         autoSelfReview: false,
-        commentOnSelfReview: true,
         reviewConfigId: before.reviewConfigId,
       });
       expect(repositories.listRepositories()[0]).toMatchObject({ listed: true, autoSelfReview: false });
@@ -257,6 +277,8 @@ test("control policy patches strictly validate auto-self and expose saved values
       { autoSelfReview: 0 },
       { autoSelfReview: undefined },
       { autoSelfReview: false, unknownPolicy: true },
+      { commentOnSelfReview: false },
+      { autoSelfReview: false, commentOnSelfReview: true },
       { autoSelfReview: false, [Symbol("unknown")]: true },
     ]) {
       await expect(service.execute("repo.update", { id: baseRepository.id, patch })).rejects.toMatchObject({
@@ -427,9 +449,15 @@ test("policy updates reject unknown and malformed fields without changing durabl
       { autoSelfReview: 0 },
       { autoSelfReview: undefined },
       { autoSelfReview: false, unknownPolicy: true },
+      { commentOnSelfReview: false },
+      { autoSelfReview: false, commentOnSelfReview: true },
       { autoSelfReview: false, [Symbol("unknown")]: true },
     ]) {
-      await expect(api.update!("widget", patch as never)).rejects.toMatchObject({ code: "USAGE" });
+      await expect(api.update!("widget", patch as never)).rejects.toMatchObject({
+        code: "USAGE",
+        message: "patch is not a valid repository policy patch",
+      });
+      expect(repositories.listRepositories()).toEqual(before);
     }
     expect(repositories.listRepositories()).toEqual(before);
     await expect(api.update!("widget", { requiredCiChecks: ["", "CI"] })).rejects.toMatchObject({
@@ -455,7 +483,6 @@ test("a start keeps durable repository settings and rejects provider host rebind
       useWebhook: true,
       requirePassedCi: false,
       requiredCiChecks: ["Durable CI"],
-      commentOnSelfReview: false,
       ciSource: "graphql_status_check_rollup" as const,
     };
     repositories.upsertRepository({ ...mutated, githubHost: "github.com", reviewConfigId: "stale" });
@@ -466,7 +493,6 @@ test("a start keeps durable repository settings and rejects provider host rebind
       useWebhook: true,
       requirePassedCi: false,
       requiredCiChecks: ["Durable CI"],
-      commentOnSelfReview: false,
       ciSource: "graphql_status_check_rollup",
     });
     expect(first.reviewConfigId).toBe(policyReviewConfigId(first, "github.com"));
@@ -519,7 +545,6 @@ test("a start queues stale work again under the current identity", async () => {
       ciSource: "graphql_status_check_rollup" as const,
       requirePassedCi: false,
       requiredCiChecks: ["Durable CI"],
-      commentOnSelfReview: false,
     };
     repositories.upsertRepository({
       ...durableRepository,
@@ -550,7 +575,6 @@ test("a start queues stale work again under the current identity", async () => {
       ciSource: "graphql_status_check_rollup",
       requirePassedCi: false,
       requiredCiChecks: ["Durable CI"],
-      commentOnSelfReview: false,
       useWebhook: true,
     });
     expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted, "github.com"));
@@ -877,7 +901,7 @@ test("policy A B A queues the manual review again under each identity, back on i
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const initial = { ...baseRepository, requirePassedCi: false, commentOnSelfReview: true };
+    const initial = { ...baseRepository, requirePassedCi: false };
     const identityA = policyReviewConfigId(initial, "github.com");
     repositories.upsertRepository({ ...initial, reviewConfigId: identityA, githubHost: "github.com" });
     const api = apiFor(repositories, reviewGateway());
@@ -901,14 +925,14 @@ test("policy A B A queues the manual review again under each identity, back on i
         )
         .all();
     const original = jobs()[0]!;
-    await api.update!(baseRepository.id, { commentOnSelfReview: false });
+    await api.update!(baseRepository.id, { requiredCiChecks: ["Durable CI"] });
     const identityB = repositories.listRepositories()[0]!.reviewConfigId!;
     const [, underB] = jobs();
     expect(jobs()).toEqual([
       { ...original, state: "CANCELLED" },
       { id: expect.any(String), state: "QUEUED", review_config_id: identityB },
     ]);
-    await api.update!(baseRepository.id, { commentOnSelfReview: true });
+    await api.update!(baseRepository.id, { requiredCiChecks: [] });
     const stored = repositories.listRepositories()[0]!;
     expect(stored.reviewConfigId).toBe(identityA);
     expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored, "github.com"));
@@ -968,15 +992,14 @@ for (const transition of ["disable", "enable", "ci"] as const) {
         database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log").get()!.count;
       const beforeAudit = auditCount();
       const reconcile = repositories.reconcileRepositoryPolicy.bind(repositories);
-      repositories.reconcileRepositoryPolicy = (id, hash, comment) => {
-        reconcile(id, hash, comment);
+      repositories.reconcileRepositoryPolicy = (id, hash, policyDigest, githubHost) => {
+        reconcile(id, hash, policyDigest, githubHost);
         throw new Error("injected reconcile failure after revocation");
       };
       await expect(
         apiFor(repositories).update!(baseRepository.id, {
           enabled: transition !== "disable",
           requiredCiChecks: ["Changed CI"],
-          commentOnSelfReview: false,
           useWebhook: !enabled,
         }),
       ).rejects.toThrow("injected reconcile failure");

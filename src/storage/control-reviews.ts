@@ -129,7 +129,6 @@ const safeCompletionCodes = new Set([
   "review_session_stale",
   "runtime_failure",
   "runtime_recovery",
-  "self_review_unpublishable",
   "superseded_evidence_epoch",
 ]);
 

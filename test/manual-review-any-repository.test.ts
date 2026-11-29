@@ -411,7 +411,7 @@ const listedIds = (body: unknown) => (body as { id: string }[]).map((repository)
 test("default auto self-review discovers only the authenticated author's unassigned PR, independently of assignments and manual work", async () => {
   const w = await makeWorld();
   try {
-    expect(stored(w, listed.id)).toMatchObject({ autoSelfReview: true, commentOnSelfReview: true });
+    expect(stored(w, listed.id)).toMatchObject({ autoSelfReview: true });
     w.pull("acme/widget", 7, "1".repeat(40), false);
     w.pulls.get("acme/widget#7")!.authorLogin = "ReViEwEr";
     w.pull("acme/widget", 8, "2".repeat(40), false);
@@ -444,6 +444,44 @@ test("default auto self-review discovers only the authenticated author's unassig
   }
 });
 
+test("manual self reviews publish COMMENT with auto self-review off, even when the author is requested", async () => {
+  const w = await makeWorld();
+  try {
+    expect(
+      await w.http("/dashboard/api/repositories/settings", {
+        body: { repositoryId: listed.id, autoSelfReview: false },
+      }),
+    ).toMatchObject({ status: 200 });
+    for (const [number, requested] of [
+      [7, false],
+      [8, true],
+    ] as const) {
+      w.pull("acme/widget", number, String(number).repeat(40), requested);
+      const pr = w.pulls.get(`acme/widget#${number}`)!;
+      pr.authorLogin = "ReViEwEr";
+      pr.checks = [...FAILED_CI];
+      expect(
+        await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url("acme/widget", number) } }),
+      ).toMatchObject({ status: 202 });
+    }
+    expect(w.jobs()).toMatchObject([
+      { pull_request_number: 7, request_authority: "manual", state: "QUEUED" },
+      { pull_request_number: 8, request_authority: "manual", state: "QUEUED" },
+    ]);
+    expect(await w.work()).toBe(true);
+    expect(await w.work()).toBe(true);
+    expect(await w.work()).toBe(false);
+    expect(w.posts).toEqual([
+      { slug: "acme/widget", number: 7, event: "COMMENT" },
+      { slug: "acme/widget", number: 8, event: "COMMENT" },
+    ]);
+    expect(stored(w, listed.id)).toMatchObject({ autoSelfReview: false });
+    expect(w.jobs().every((job) => job.state === "COMPLETED")).toBe(true);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("a manual review of an unregistered repository records it once, unlisted, and publishes COMMENT or a formal review", async () => {
   const w = await makeWorld();
   try {
@@ -461,7 +499,6 @@ test("a manual review of an unregistered repository records it once, unlisted, a
       enabled: false,
       requirePassedCi: true,
       autoSelfReview: true,
-      commentOnSelfReview: true,
       useWebhook: false,
       githubHost: "github.com",
     });
@@ -881,7 +918,6 @@ test("removing a repository keeps its reviews and manual reviews; adding it agai
         enabled: true,
         requirePassedCi: true,
         autoSelfReview: true,
-        commentOnSelfReview: true,
       },
     });
     expect(form).toEqual({ status: 201, body: { status: "added", id: listed.id } });
@@ -1274,19 +1310,20 @@ async function reviewsQueuedAgainAfterIdentityChange(
   expect((await cards(w)).filter((card) => card.kind === "INACTIVE")).toEqual([]);
 }
 
-for (const setting of [{ requirePassedCi: false }, { commentOnSelfReview: false }] as const)
-  test(`a dashboard change of ${Object.keys(setting)[0]} queues the queued and running reviews again under the new settings`, async () => {
-    const w = await makeWorld();
-    try {
-      await reviewsQueuedAgainAfterIdentityChange(w, async () => {
-        expect(
-          await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, ...setting } }),
-        ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
-      });
-    } finally {
-      w.database.close();
-    }
-  });
+test("a dashboard CI-setting change queues the queued and running reviews again under the new settings", async () => {
+  const w = await makeWorld();
+  try {
+    await reviewsQueuedAgainAfterIdentityChange(w, async () => {
+      expect(
+        await w.http("/dashboard/api/repositories/settings", {
+          body: { repositoryId: listed.id, requirePassedCi: false },
+        }),
+      ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
+    });
+  } finally {
+    w.database.close();
+  }
+});
 
 test("a deploy with another review policy queues the queued and running reviews again under the new identity", async () => {
   const w = await makeWorld();

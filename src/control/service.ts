@@ -75,11 +75,10 @@ function isPolicyPatch(value: unknown): value is RepositoryPolicyPatch {
     "useWebhook",
     "requirePassedCi",
     "requiredCiChecks",
-    "commentOnSelfReview",
     "ciSource",
   ] as const;
   if (!exactKeys(value, allowed, []) || Object.keys(value).length === 0) return false;
-  for (const key of ["enabled", "autoSelfReview", "useWebhook", "requirePassedCi", "commentOnSelfReview"] as const) {
+  for (const key of ["enabled", "autoSelfReview", "useWebhook", "requirePassedCi"] as const) {
     if (Object.hasOwn(value, key) && typeof value[key] !== "boolean") return false;
   }
   if (Object.hasOwn(value, "requiredCiChecks")) {

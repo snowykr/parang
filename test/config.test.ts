@@ -105,7 +105,7 @@ test("configuration accepts GitHub as the only provider", () => {
   });
   expect(repository.requirePassedCi).toBeTrue();
   expect(repository.autoSelfReview).toBeTrue();
-  expect(repository.commentOnSelfReview).toBeTrue();
+  expect(repository).not.toHaveProperty("commentOnSelfReview");
   expect(repository.useWebhook).toBeFalse();
   expect(repository.ciSource).toBe("rest_check_runs");
 });
@@ -130,10 +130,6 @@ test("repository CI policy defaults to passed checks and accepts only booleans",
   expect(() => parseRepository({ ...repository, requirePassedCi: "false" })).toThrow(
     new ConfigError("repository.requirePassedCi: must be a boolean"),
   );
-  expect(parseRepository({ ...repository, commentOnSelfReview: false }).commentOnSelfReview).toBeFalse();
-  expect(() => parseRepository({ ...repository, commentOnSelfReview: "false" })).toThrow(
-    new ConfigError("repository.commentOnSelfReview: must be a boolean"),
-  );
   expect(() => parseRepository({ ...repository, requiredCiChecks: ["lint", "lint"] })).toThrow(
     new ConfigError("repository.requiredCiChecks: must be an array of unique non-empty exact check names"),
   );
@@ -149,7 +145,7 @@ test("repository CI policy defaults to passed checks and accepts only booleans",
   );
 });
 
-test("auto self-review is a strict database-owned scheduling setting independent of COMMENT permission", () => {
+test("auto self-review is a strict database-owned scheduling setting with no COMMENT permission", () => {
   const repository = {
     id: "acme/widget",
     provider: "github",
@@ -159,15 +155,13 @@ test("auto self-review is a strict database-owned scheduling setting independent
     defaultBranch: "main",
     enabled: true,
   };
-  expect(parseRepository({ ...repository, autoSelfReview: false })).toMatchObject({
-    autoSelfReview: false,
-    commentOnSelfReview: true,
-  });
-  expect(parseRepository({ ...repository, autoSelfReview: true, commentOnSelfReview: false })).toMatchObject({
-    autoSelfReview: true,
-    commentOnSelfReview: false,
-  });
-  expect(parseRepository({ ...repository, commentOnSelfReview: false }).autoSelfReview).toBeTrue();
+  expect(parseRepository({ ...repository, autoSelfReview: false }).autoSelfReview).toBeFalse();
+  expect(parseRepository({ ...repository, autoSelfReview: true }).autoSelfReview).toBeTrue();
+  for (const commentOnSelfReview of [true, false, undefined, null, "false", 0, [], {}]) {
+    expect(() => parseRepository({ ...repository, commentOnSelfReview })).toThrow(
+      new ConfigError("repository.commentOnSelfReview: is not supported"),
+    );
+  }
   for (const autoSelfReview of [null, "true", "false", 0, 1, [], {}]) {
     expect(() => parseRepository({ ...repository, autoSelfReview })).toThrow(
       new ConfigError("repository.autoSelfReview: must be a boolean"),

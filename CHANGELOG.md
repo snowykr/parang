@@ -11,8 +11,12 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Added
 
-- Independent database-owned **Auto self-review** Settings switch and `repo update --auto-self-review true|false`. Authenticated authored OPEN, non-draft PRs can follow the existing automatic CI and commit-bound COMMENT review path without an assignment. New registrations and all existing repository rows upgrade ON; migration schedules nothing, but the first successful discovery can queue eligible existing PRs. OFF stops only new admissions; admitted work/retries continue, and relisting preserves saved OFF. Self-review COMMENT permission remains independent.
+- Database-owned **Auto self-review** Settings switch and `repo update --auto-self-review true|false`. Authenticated authored OPEN, non-draft PRs can follow the existing automatic CI and commit-bound COMMENT review path without an assignment. New registrations default ON, and the initial scheduling-switch migration enables all existing repository rows; later upgrades preserve saved OFF. Migration schedules nothing, but the first successful discovery can queue eligible existing PRs. OFF stops only new automatic self admissions; admitted queued/running/retrying work continues, including recovery under a changed canonical policy identity, and relisting preserves saved OFF. Manual self-review remains available while OFF.
 - Durable `auto_self` authority and stable principal/host/exact-head identity, with positively verified COMMENT history checked at admission and the native publication fence to prevent automatic same-head repeats across restart, toggle and metadata changes. Manual and genuinely requested re-reviews remain available; unresolved POSTs retain read-only reconciliation barriers.
+
+### Changed
+
+- Self-authored reviews always publish as commit-bound native GitHub COMMENT reviews, without a separate permission. Removed the Self-review COMMENT setting, configuration/API property and CLI flag. Schema 97 drops only the obsolete database column, preserving saved Auto self-review preferences, admitted work and durable publication evidence; authenticated principal/host, authority, exact-head CI and publication fences remain enforced.
 
 ## [0.2.5] - 2026-11-28
 

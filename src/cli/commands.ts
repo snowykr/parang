@@ -404,7 +404,7 @@ const controlCommands: readonly OperationalCommand[] = [
     summary: "List repositories.",
     details: [
       "Lists repositories in the repository list; one-off repositories reviewed only manually are not shown.",
-      "Saved policy includes autoSelfReview (new automatic self-review admission) and independent commentOnSelfReview publication permission.",
+      "Saved policy includes autoSelfReview, which controls only new automatic self-review admission.",
     ],
     operation: "repo.list",
     positionals: noPositionals,
@@ -418,7 +418,7 @@ const controlCommands: readonly OperationalCommand[] = [
     summary: "Show one repository.",
     details: [
       "Returns saved policy and, when available, runtime reconciliation status including webhookState.",
-      "autoSelfReview controls new automatic self-review admission; commentOnSelfReview independently permits self-authored COMMENT publication.",
+      "autoSelfReview controls only new automatic self-review admission; admitted queued/running reviews and their retries continue when it is off.",
     ],
     operation: "repo.show",
     positionals: [positional("id", "Repository id")],
@@ -434,7 +434,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "Example: parang repo add acme/widget --json",
       "Default id is github- followed by the SHA-256 hex digest of the canonical GitHub owner/name in lowercase.",
       "The default branch is discovered from GitHub; an explicit branch must match.",
-      "Creates a listed repository with automatic reviews and auto self-review on, passed CI required, REST checks, no webhook, and self-review COMMENT allowed.",
+      "Creates a listed repository with automatic reviews and auto self-review on, passed CI required, REST checks, and no webhook.",
       "A removed or manually reviewed repository is listed again with automatic reviews on, keeping its id, saved settings (including autoSelfReview OFF) and history.",
       "Returns {repository, outcome}. A listed repository with the same id or identity conflicts; it is never overwritten.",
     ],
@@ -454,7 +454,7 @@ const controlCommands: readonly OperationalCommand[] = [
     kind: "control",
     path: ["repo", "update"],
     usage:
-      "repo update <id> [--enabled <bool>] [--auto-self-review <bool>] [--require-passed-ci <bool>] [--use-webhook <bool>] [--comment-on-self-review <bool>] [--ci-source <source>] [--required-ci-checks <json-array>]",
+      "repo update <id> [--enabled <bool>] [--auto-self-review <bool>] [--require-passed-ci <bool>] [--use-webhook <bool>] [--ci-source <source>] [--required-ci-checks <json-array>]",
     summary: "Update repository policy fields.",
     details: [
       "Example: parang repo update acme/widget --enabled true --required-ci-checks '[\"CI\"]'",
@@ -464,7 +464,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "--enabled turns automatic reviews on or off. Off stops new automatic reviews and the webhook; queued and running reviews continue and manual reviews still work.",
       "--auto-self-review controls only NEW automatic self-review admission. Off leaves admitted queued/running reviews and their retries alone; it does not rotate review identity or affect manual/requested reviews.",
       "Auto self-review defaults ON for new and migrated repositories. The first successful discovery after upgrade can queue existing eligible authored PRs and increase queue/API load.",
-      "Repository policy is database-owned, not configured in TOML. --comment-on-self-review independently permits self-authored COMMENT publication; both permissions must allow new auto-self admission.",
+      "Repository policy is database-owned, not configured in TOML. Self reviews publish COMMENT inherently.",
       "Webhook enable/disable creates or deletes known GitHub hooks; a repository with automatic reviews off cannot enable hooks.",
     ],
     operation: "repo.update",
@@ -474,7 +474,6 @@ const controlCommands: readonly OperationalCommand[] = [
       option("auto-self-review", "Admit new automatic self-reviews (OFF drains admitted work)", booleanValue, "bool"),
       option("require-passed-ci", "Require passing CI", booleanValue, "bool"),
       option("use-webhook", "Enable or disable webhook delivery", booleanValue, "bool"),
-      option("comment-on-self-review", "Allow self-authored COMMENT publication", booleanValue, "bool"),
       option(
         "ci-source",
         "CI source",
@@ -492,8 +491,6 @@ const controlCommands: readonly OperationalCommand[] = [
       if (options["auto-self-review"] !== undefined) patch.autoSelfReview = options["auto-self-review"];
       if (options["require-passed-ci"] !== undefined) patch.requirePassedCi = options["require-passed-ci"];
       if (options["use-webhook"] !== undefined) patch.useWebhook = options["use-webhook"];
-      if (options["comment-on-self-review"] !== undefined)
-        patch.commentOnSelfReview = options["comment-on-self-review"];
       if (options["ci-source"] !== undefined) patch.ciSource = options["ci-source"];
       if (options["required-ci-checks"] !== undefined) patch.requiredCiChecks = options["required-ci-checks"];
       return { id: positionals[0] as string, patch };

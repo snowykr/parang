@@ -243,11 +243,10 @@ export class RepositoryLifecycle {
       const policyDigest = input.policyDigest ?? null;
       const timestamp = now();
       this.database.sqlite
-        .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, auto_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, auto_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, external_id) DO UPDATE SET owner = excluded.owner, name = excluded.name,
         default_branch = excluded.default_branch, enabled = excluded.enabled, use_webhook = excluded.use_webhook, ci_source = excluded.ci_source, require_passed_ci = excluded.require_passed_ci, required_ci_checks = excluded.required_ci_checks,
-        comment_on_self_review = excluded.comment_on_self_review,
         auto_self_review = CASE WHEN ? IS NULL THEN repositories.auto_self_review ELSE excluded.auto_self_review END,
         review_config_id = excluded.review_config_id, policy_digest = excluded.policy_digest, github_host = repositories.github_host, webhook_url = COALESCE(excluded.webhook_url, webhook_url), webhook_id = COALESCE(excluded.webhook_id, webhook_id),
         updated_at = excluded.updated_at`)
@@ -263,7 +262,6 @@ export class RepositoryLifecycle {
           input.ciSource ?? "rest_check_runs",
           bool(input.requirePassedCi),
           ciChecks(input.requiredCiChecks),
-          bool(input.commentOnSelfReview),
           bool(input.autoSelfReview),
           input.reviewConfigId ?? null,
           policyDigest,
@@ -295,8 +293,8 @@ export class RepositoryLifecycle {
       // A row inserted by another process since the check above is left as it is.
       return (
         this.database.sqlite
-          .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, auto_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at, listed)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, auto_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at, listed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(provider, external_id) DO NOTHING`)
           .run(
             input.id,
@@ -310,7 +308,6 @@ export class RepositoryLifecycle {
             input.ciSource ?? "rest_check_runs",
             bool(input.requirePassedCi),
             ciChecks(input.requiredCiChecks),
-            bool(input.commentOnSelfReview),
             bool(input.autoSelfReview),
             input.reviewConfigId ?? null,
             input.policyDigest ?? null,
@@ -365,7 +362,7 @@ export class RepositoryLifecycle {
         )
         .all(input.id, nextReviewConfigId)
         .map((job) => job.pull_request_number);
-      this.reconcileRepositoryPolicy(input.id, nextReviewConfigId, input.commentOnSelfReview, input.policyDigest);
+      this.reconcileRepositoryPolicy(input.id, nextReviewConfigId, input.policyDigest);
       if (
         this.listRepositories().find((repository) => repository.id === input.id)?.reviewConfigId !== nextReviewConfigId
       )
@@ -382,7 +379,6 @@ export class RepositoryLifecycle {
   reconcileRepositoryPolicy(
     id: string,
     reviewConfigId: string | null,
-    commentOnSelfReview = true,
     policyDigest?: string,
     githubHost?: string,
   ): boolean {
@@ -393,19 +389,15 @@ export class RepositoryLifecycle {
             review_config_id: string | null;
             policy_digest: string | null;
             updated_at: string;
-            comment_on_self_review: number;
             github_host: string | null;
           },
           [string]
-        >(
-          "SELECT review_config_id, policy_digest, updated_at, comment_on_self_review, github_host FROM repositories WHERE id = ?",
-        )
+        >("SELECT review_config_id, policy_digest, updated_at, github_host FROM repositories WHERE id = ?")
         .get(id);
       if (current === null) return false;
       if (githubHost !== undefined && current.github_host !== null && current.github_host !== githubHost)
         throw new Error(`Repository ${id} is bound to GitHub host ${current.github_host}, not ${githubHost}`);
-      const reviewIdentityChanged =
-        current.review_config_id !== reviewConfigId || current.comment_on_self_review !== bool(commentOnSelfReview);
+      const reviewIdentityChanged = current.review_config_id !== reviewConfigId;
       const policyDigestChanged = policyDigest !== undefined && current.policy_digest !== policyDigest;
       const hostBindingChanged = current.github_host === null && githubHost !== undefined;
       if (!reviewIdentityChanged && !policyDigestChanged && !hostBindingChanged) return false;
@@ -420,17 +412,15 @@ export class RepositoryLifecycle {
           : [];
       const updated = this.database.sqlite
         .query(
-          "UPDATE repositories SET review_config_id = ?, comment_on_self_review = ?, policy_digest = COALESCE(?, policy_digest), github_host = COALESCE(github_host, ?), updated_at = ? WHERE id = ? AND review_config_id IS ? AND comment_on_self_review = ? AND updated_at = ? AND policy_digest IS ? AND github_host IS ?",
+          "UPDATE repositories SET review_config_id = ?, policy_digest = COALESCE(?, policy_digest), github_host = COALESCE(github_host, ?), updated_at = ? WHERE id = ? AND review_config_id IS ? AND updated_at = ? AND policy_digest IS ? AND github_host IS ?",
         )
         .run(
           reviewConfigId,
-          bool(commentOnSelfReview),
           policyDigest ?? null,
           githubHost ?? null,
           timestamp,
           id,
           current.review_config_id,
-          current.comment_on_self_review,
           current.updated_at,
           current.policy_digest,
           current.github_host,
@@ -568,7 +558,6 @@ export class RepositoryLifecycle {
           ci_source: "rest_check_runs" | "graphql_status_check_rollup";
           require_passed_ci: number;
           required_ci_checks: string;
-          comment_on_self_review: number;
           auto_self_review: number;
           review_config_id: string | null;
           policy_digest: string | null;
@@ -582,7 +571,7 @@ export class RepositoryLifecycle {
         },
         []
       >(
-        "SELECT id, provider, external_id, owner, name, default_branch, enabled, listed, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, auto_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at FROM repositories ORDER BY id",
+        "SELECT id, provider, external_id, owner, name, default_branch, enabled, listed, use_webhook, ci_source, require_passed_ci, required_ci_checks, auto_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at FROM repositories ORDER BY id",
       )
       .all();
     return rows.map((row) => ({
@@ -596,7 +585,6 @@ export class RepositoryLifecycle {
       listed: row.listed === 1,
       requirePassedCi: row.require_passed_ci === 1,
       requiredCiChecks: parseCiChecks(row.required_ci_checks),
-      commentOnSelfReview: row.comment_on_self_review === 1,
       autoSelfReview: row.auto_self_review === 1,
       useWebhook: row.use_webhook === 1,
       ciSource: row.ci_source,

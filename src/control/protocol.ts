@@ -93,6 +93,5 @@ export type RepositoryPolicyPatch = {
   readonly useWebhook?: boolean;
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
-  readonly commentOnSelfReview?: boolean;
   readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
 };

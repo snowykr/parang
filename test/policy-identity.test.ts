@@ -33,23 +33,25 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
   expect(binding.promptDigest).toBe(GJC_REVIEW_PROMPT_DIGEST);
   expect(binding.executionPolicy.spawns).toBe("critic");
   expect(Object.keys(binding).sort()).toEqual(["executionPolicy", "promptDigest", "protocol"]);
-  const expected = sha256Hex(
-    canonicalizeJson({
-      repository: {
-        ...repository,
-        requirePassedCi: true,
-        requiredCiChecks: [],
-        commentOnSelfReview: true,
-        ciSource: "rest_check_runs",
-      },
-      githubHost: "github.com",
-      reviewPolicy: {
-        policyBinding: binding,
-        policyBindingDigest: gjcReviewPolicyDigest(),
-      },
-    } as unknown as JsonValue),
-  );
-  expect(policyReviewConfigId(repository, "github.com")).toBe(expected);
+  const canonicalPolicy = canonicalizeJson({
+    repository: {
+      ...repository,
+      requirePassedCi: true,
+      requiredCiChecks: [],
+      ciSource: "rest_check_runs",
+    },
+    githubHost: "github.com",
+    reviewPolicy: {
+      policyBinding: binding,
+      policyBindingDigest: gjcReviewPolicyDigest(),
+    },
+  } as unknown as JsonValue);
+  expect(canonicalPolicy).not.toContain('"commentOnSelfReview"');
+  expect(canonicalPolicy).not.toContain('"autoSelfReview"');
+  expect(policyReviewConfigId(repository, "github.com")).toBe(sha256Hex(canonicalPolicy));
+  const retiredPolicy = JSON.parse(canonicalPolicy);
+  retiredPolicy.repository.commentOnSelfReview = true;
+  expect(policyReviewConfigId(repository, "github.com")).not.toBe(sha256Hex(canonicalizeJson(retiredPolicy)));
 });
 
 test("a deploy that only changes host source keeps queued and running reviews; a prompt change queues them again", () => {
@@ -159,14 +161,21 @@ test("policy identity rotates when passed-CI admission changes", () => {
     policyReviewConfigId({ ...repository, requiredCiChecks: ["required"] }, "github.com"),
   );
   expect(policyReviewConfigId(repository, "github.com")).not.toBe(
-    policyReviewConfigId({ ...repository, commentOnSelfReview: false }, "github.com"),
-  );
-  expect(policyReviewConfigId(repository, "github.com")).not.toBe(
     policyReviewConfigId({ ...repository, ciSource: "graphql_status_check_rollup" }, "github.com"),
   );
-  expect(policyReviewConfigId(repository, "github.com")).toBe(
-    policyReviewConfigId({ ...repository, useWebhook: true }, "github.com"),
-  );
+});
+
+test("policy identity excludes listing, automatic admission and webhook acceleration", () => {
+  const expected = policyReviewConfigId(repository, "github.com");
+  for (const scheduling of [
+    { enabled: false },
+    { autoSelfReview: false },
+    { autoSelfReview: true },
+    { useWebhook: true },
+    { enabled: false, autoSelfReview: false, useWebhook: true },
+  ]) {
+    expect(policyReviewConfigId({ ...repository, ...scheduling }, "github.com")).toBe(expected);
+  }
 });
 
 test("policy identity binds the normalised GitHub host, not the apiUrl text", () => {

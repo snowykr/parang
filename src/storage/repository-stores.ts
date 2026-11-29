@@ -177,12 +177,11 @@ export class Repositories extends RepositoryWork {
             external_id: string;
             github_host: string | null;
             review_config_id: string | null;
-            comment_on_self_review: number;
             policy_digest: string | null;
           },
           [string]
         >(`SELECT id, provider, external_id, github_host, review_config_id,
-        comment_on_self_review, policy_digest FROM repositories WHERE id = ?`)
+        policy_digest FROM repositories WHERE id = ?`)
         .get(input.repositoryId);
       if (!current) throw new Error("Legacy host binding repository does not exist");
       if (
@@ -248,7 +247,6 @@ export class Repositories extends RepositoryWork {
           !this.reconcileRepositoryPolicy(
             current.id,
             current.review_config_id,
-            current.comment_on_self_review === 1,
             current.policy_digest ?? undefined,
             input.toHost,
           )
@@ -1110,19 +1108,16 @@ export class Repositories extends RepositoryWork {
             head_sha: string;
             request_epoch: string | null;
             request_authority: string;
-            comment_on_self_review: number;
           },
           [string, string]
         >(`SELECT jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.request_epoch,
-          jobs.request_authority, repositories.comment_on_self_review
+          jobs.request_authority
         FROM action_reservations AS actions JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
-        JOIN repositories ON repositories.id = jobs.repository_id
         WHERE actions.id = ? AND actions.publication_intent_id = ?`)
         .get(input.actionId, input.intentId);
       if (automaticOwner?.request_authority === "auto_self") {
         if (
           input.target !== "pr_comment" ||
-          automaticOwner.comment_on_self_review !== 1 ||
           automaticOwner.request_epoch !==
             makeAutoSelfReviewEpoch({
               host: input.publisherHost,

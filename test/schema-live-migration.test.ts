@@ -24,6 +24,266 @@ const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
 
+test("latest schema has no independent self-review comment permission", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+      version: 97,
+    });
+    expect(
+      database.sqlite
+        .query<{ name: string }, []>("PRAGMA table_info(repositories)")
+        .all()
+        .map(({ name }) => name),
+    ).not.toContain("comment_on_self_review");
+    expect(() => database.sqlite.query("SELECT comment_on_self_review FROM repositories").all()).toThrow();
+    expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(database.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+  } finally {
+    database.close();
+  }
+});
+
+for (const failUpgrade of [false, true]) {
+  test(`v97 ${failUpgrade ? "rolls back a failed upgrade of" : "drops only the permission from"} real v96 saved-false state`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-v97-comment-migration-"));
+    const path = join(root, "parang.sqlite");
+    const tables = [
+      "review_jobs",
+      "review_runs",
+      "review_requests",
+      "review_publication_intents",
+      "action_reservations",
+    ];
+    const schemaObjects = (sqlite: Database) =>
+      sqlite
+        .query(
+          "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_master WHERE name <> 'repositories' ORDER BY type, name",
+        )
+        .all();
+    const repositoryRows = (sqlite: Database) =>
+      sqlite.query<Record<string, unknown>, []>("SELECT rowid, * FROM repositories ORDER BY id").all();
+    let database: ParangDatabase | undefined;
+    let legacy: Database | undefined;
+    try {
+      legacy = new Database(path, { create: true, strict: true });
+      legacy.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE");
+      legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
+      for (const migration of migrations.filter((candidate) => candidate.version <= 96)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+      }
+      legacy
+        .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch,
+          enabled, listed, auto_self_review, comment_on_self_review, review_config_id, policy_digest, github_host,
+          require_passed_ci, required_ci_checks, use_webhook, ci_source, webhook_id, webhook_url,
+          created_at, updated_at)
+          VALUES (?, 'github', 'acme/v97', 'acme', 'v97', 'trunk', 0, 0, 0, 0, ?, ?, 'github.com',
+            1, '["Build"]', 1, 'graphql_status_check_rollup', 42, 'https://parang.example/hook', ?, ?)`)
+        .run(repositoryId, reviewConfigId, "d".repeat(64), timestamp, timestamp);
+      for (const [index, authority] of ["auto_self", "assignment", "manual"].entries()) {
+        const running = authority === "auto_self";
+        legacy
+          .query(`INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha,
+            review_config_id, policy_digest, observed_description_digest, projection_digest, evidence_epoch,
+            request_epoch, request_authority, state, requested_at, started_at, claim_token, heartbeat_at, lease_expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(
+            authority,
+            repositoryId,
+            index + 7,
+            headSha,
+            baseSha,
+            reviewConfigId,
+            "d".repeat(64),
+            "e".repeat(64),
+            "f".repeat(64),
+            "1".repeat(64),
+            timestamp,
+            authority,
+            running ? "RUNNING" : "QUEUED",
+            timestamp,
+            running ? timestamp : null,
+            running ? "v97-claim" : null,
+            running ? timestamp : null,
+            running ? "2999-01-01T00:00:00.000Z" : null,
+          );
+      }
+      legacy
+        .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch)
+          VALUES ('v97-claim', 'auto_self', 1, 'RUNNING', ?, ?)`)
+        .run(timestamp, "1".repeat(64));
+      legacy
+        .query(`INSERT INTO review_requests (repository_id, pull_request_number, head_sha, requested_at,
+          source, observed_at, request_epoch, request_authority, auto_self_review_user_id, auto_self_review_host)
+          VALUES (?, 7, ?, ?, 'poll', ?, ?, 'auto_self', '12345', 'github.com')`)
+        .run(repositoryId, headSha, timestamp, timestamp, timestamp);
+      const identity: PublicationIntentV2Identity = {
+        channel: "review",
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        verdict: "APPROVED",
+        evidenceEpoch: "1".repeat(64),
+        requestEpoch: timestamp,
+        reviewConfigId,
+        policyDigest: "d".repeat(64),
+        observedDescriptionDigest: "e".repeat(64),
+        projectionDigest: "f".repeat(64),
+        descriptionSnapshotKey: `${repositoryId}:7:${headSha}:${baseSha}:${"e".repeat(64)}`,
+      };
+      const digest = publicationIdentityDigestV2(identity);
+      const actionKey = publicationActionKeyV2(identity);
+      const marker = publicationMarkerV2(identity);
+      const body = `admitted self review\n${marker}`;
+      legacy
+        .query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel,
+          repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, request_epoch,
+          review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key,
+          action_key, marker, body, body_digest, source_snapshot_digest, accepted_synthesis_digest,
+          publisher_login, publisher_host, publisher_user_id, state, created_at, updated_at)
+          VALUES ('v97-intent', 2, ?, 'review', ?, 7, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            'publisher', 'github.com', '12345', 'PENDING', ?, ?)`)
+        .run(
+          digest,
+          repositoryId,
+          headSha,
+          baseSha,
+          identity.evidenceEpoch,
+          timestamp,
+          reviewConfigId,
+          identity.policyDigest,
+          identity.observedDescriptionDigest,
+          identity.projectionDigest,
+          identity.descriptionSnapshotKey,
+          actionKey,
+          marker,
+          body,
+          publicationBodyDigestV2(body),
+          "2".repeat(64),
+          "3".repeat(64),
+          timestamp,
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO action_reservations (id, publication_intent_id, identity_digest, repository_id,
+          pull_request_number, head_sha, action_key, state, created_at, updated_at)
+          VALUES ('v97-action', 'v97-intent', ?, ?, 7, ?, ?, 'PENDING', ?, ?)`)
+        .run(digest, repositoryId, headSha, actionKey, timestamp, timestamp);
+      legacy
+        .query(`UPDATE action_reservations SET state = 'RESERVED', owner_job_id = 'auto_self',
+          owner_job_epoch = ?, owner_claim_token = 'v97-claim' WHERE id = 'v97-action'`)
+        .run(identity.evidenceEpoch);
+      legacy.exec("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = 'v97-intent'");
+      legacy
+        .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'formal_review',
+          publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = 'v97-action'`)
+        .run(timestamp);
+      legacy.exec("UPDATE action_reservations SET state = 'AMBIGUOUS' WHERE id = 'v97-action'");
+      if (failUpgrade)
+        legacy.exec(`CREATE TRIGGER reject_v97_marker BEFORE INSERT ON schema_migrations WHEN NEW.version = 97
+          BEGIN SELECT RAISE(ABORT, 'injected v97 marker failure'); END`);
+      legacy.exec("COMMIT; PRAGMA foreign_keys = ON");
+      const repositoriesBefore = repositoryRows(legacy);
+      expect(repositoriesBefore).toMatchObject([{ comment_on_self_review: 0, auto_self_review: 0 }]);
+      const rowsBefore = tables.map((table) => legacy!.query(`SELECT rowid, * FROM ${table} ORDER BY rowid`).all());
+      const objectsBefore = schemaObjects(legacy);
+      const rootpageBefore = legacy.query("SELECT rootpage FROM sqlite_master WHERE name = 'repositories'").get();
+      const migrationsBefore = legacy.query("SELECT * FROM schema_migrations ORDER BY version").all();
+      if (failUpgrade) {
+        database = new ParangDatabase(path, legacy);
+        const migration = migrations.find(({ version }) => version === 97)!;
+        // Fail after the actual DROP succeeds, at the migration marker write.
+        expect(() =>
+          database!.transaction(() => {
+            database!.sqlite.exec(migration.sql);
+            expect(() => database!.sqlite.query("SELECT comment_on_self_review FROM repositories").all()).toThrow();
+            database!.sqlite.query("INSERT INTO schema_migrations VALUES (97, ?)").run(timestamp);
+          }),
+        ).toThrow("injected v97 marker failure");
+        expect(repositoryRows(database.sqlite)).toEqual(repositoriesBefore);
+        expect(database.sqlite.query("SELECT * FROM schema_migrations ORDER BY version").all()).toEqual(
+          migrationsBefore,
+        );
+      } else {
+        legacy.close();
+        legacy = undefined;
+        database = new ParangDatabase(path);
+        expect(repositoryRows(database.sqlite)).toEqual(
+          repositoriesBefore.map(({ comment_on_self_review: _removed, ...row }) => row),
+        );
+        expect(() => database!.sqlite.query("SELECT comment_on_self_review FROM repositories").all()).toThrow();
+        expect(new Repositories(database).getRepository(repositoryId)).toMatchObject({
+          autoSelfReview: false,
+          enabled: false,
+          listed: false,
+          defaultBranch: "trunk",
+          reviewConfigId,
+          policyDigest: identity.policyDigest,
+          githubHost: "github.com",
+          requirePassedCi: true,
+          requiredCiChecks: ["Build"],
+          useWebhook: true,
+          ciSource: "graphql_status_check_rollup",
+          webhookId: 42,
+          webhookUrl: "https://parang.example/hook",
+        });
+        expect(
+          database.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 96 ORDER BY version").all(),
+        ).toEqual(migrationsBefore);
+        expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+          version: 97,
+        });
+      }
+      expect(
+        tables.map((table) => database!.sqlite.query(`SELECT rowid, * FROM ${table} ORDER BY rowid`).all()),
+      ).toEqual(rowsBefore);
+      expect(schemaObjects(database.sqlite)).toEqual(objectsBefore);
+      expect(database.sqlite.query("SELECT rootpage FROM sqlite_master WHERE name = 'repositories'").get()).toEqual(
+        rootpageBefore,
+      );
+      expect(() =>
+        database!.sqlite.exec("UPDATE review_publication_intents SET body = 'rewritten' WHERE id = 'v97-intent'"),
+      ).toThrow();
+      expect(() =>
+        database!.sqlite.exec("UPDATE action_reservations SET owner_claim_token = 'other' WHERE id = 'v97-action'"),
+      ).toThrow();
+      expect(() =>
+        database!.sqlite.exec(
+          "UPDATE action_reservations SET state = 'RESERVED', publication_target = NULL WHERE id = 'v97-action'",
+        ),
+      ).toThrow();
+      expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(database.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      database.close();
+      database = undefined;
+      legacy = undefined;
+      const reopened = new Database(path, { readwrite: true, strict: true });
+      try {
+        expect(repositoryRows(reopened)).toEqual(
+          failUpgrade
+            ? repositoriesBefore
+            : repositoriesBefore.map(({ comment_on_self_review: _removed, ...row }) => row),
+        );
+        expect(reopened.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+          version: failUpgrade ? 96 : 97,
+        });
+        expect(reopened.query("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(reopened.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      if (database) database.close();
+      else legacy?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("v94-v96 enable existing rows without admission and preserve native jobs and schema objects", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-auto-self-migration-"));
   const path = join(root, "parang.sqlite");

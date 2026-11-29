@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
-import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
-import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { createProductionPassedReviewDispatcher, reconcileRepositoryPolicies } from "../src/cli/daemon/run.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
@@ -197,7 +198,6 @@ test.each([
   "enabled_off",
   "unlisted",
   "auto_off",
-  "comment_off",
   "wrong_host",
   "unverified",
   "foreign",
@@ -215,7 +215,6 @@ test.each([
       enabled: scenario !== "enabled_off",
       listed: scenario !== "unlisted",
       autoSelfReview: scenario !== "auto_off",
-      commentOnSelfReview: scenario !== "comment_off",
     };
     expect(repositories.createRepository(configured)).toBeTrue();
     const pr = {
@@ -336,6 +335,8 @@ test("auto-self light discovery invalidates flags and author without reading unr
 
 test.each([
   "drain",
+  "startup_disabled",
+  "startup_removed",
   "author_changed",
   "account_changed",
   "preflight_author_changed",
@@ -345,7 +346,13 @@ test.each([
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, githubHost: "github.com", autoSelfReview: true, commentOnSelfReview: true };
+    const startupRebind = scenario === "startup_disabled" || scenario === "startup_removed";
+    const configured = {
+      ...repository,
+      githubHost: "github.com",
+      autoSelfReview: true,
+      ...(startupRebind ? { requirePassedCi: true, requiredCiChecks: ["CI"] } : {}),
+    };
     repositories.upsertRepository(configured);
     let author = "reviewer";
     let userId = "101";
@@ -444,19 +451,182 @@ test.each([
     expect(processCiObservation(repositories, waiting!).job).toBeNull();
     checks = [{ name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null }];
     const ready = await control.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
-    expect(processCiObservation(repositories, ready.get(`7:${headSha}`)!).job).toMatchObject({
+    const readyObservation = ready.get(`7:${headSha}`)!;
+    const readyFingerprint = readyObservation.ciFingerprint;
+    if (readyFingerprint === undefined) throw new Error("expected exact-head CI authorization fingerprint");
+    const admitted = processCiObservation(repositories, readyObservation).job;
+    if (!admitted) throw new Error("expected exact-head auto-self admission before disabling scheduling");
+    expect(admitted).toMatchObject({
       requestAuthority: "auto_self",
       requestEpoch: epoch,
       state: "QUEUED",
     });
-    repositories.upsertRepository({ ...configured, autoSelfReview: false, enabled: false, listed: false });
-    const draining = await control.refreshCi(configured, 7, headSha);
+    let drainingRepository = policyRepository(configured);
+    let drainingJob = admitted;
+    if (startupRebind) {
+      // The source seal includes its old policy's pending-CI revocation.
+      // Canonical requeue reseals the same raw CI observation under the new
+      // policy; old policy-bound snapshots and the source seal stay historical.
+      const source = repositories.getActiveReviewJobForHead(configured.id, 7, headSha)!;
+      expect(source.id).toBe(admitted.id);
+      expect(source.ciFingerprint).not.toBe(readyFingerprint);
+      expect(source.evidenceEpoch).toBe(
+        repositories.getReviewEvidenceEpoch(configured.id, 7, headSha, {
+          ...source,
+          baseSha,
+          reviewConfigId: configured.reviewConfigId,
+        }).digest,
+      );
+      if (scenario === "startup_disabled") {
+        expect(
+          repositories.applyRepositoryPolicy(configured.id, (current) => ({
+            input: { ...current, enabled: false },
+            nextReviewConfigId: configured.reviewConfigId,
+            webhookIntent: false,
+          })),
+        ).toEqual({ reviewsRequeued: false });
+      } else {
+        expect(repositories.removeRepository(configured.id)).toBeTrue();
+      }
+      expect(repositories.getActiveReviewJobForHead(configured.id, 7, headSha)).toEqual(source);
+      // The admitted fixture hash predates canonical startup reconciliation;
+      // its GJC policy, principal, exact revisions and required CI are unchanged.
+      const canonicalReviewConfigId = policyReviewConfigId(configured, configured.githubHost);
+      expect(canonicalReviewConfigId).not.toBe(configured.reviewConfigId);
+      reconcileRepositoryPolicies(common.config, repositories);
+      const current = repositories.getRepository(configured.id)!;
+      expect(current).toMatchObject({
+        enabled: false,
+        listed: scenario !== "startup_removed",
+        githubHost: "github.com",
+        reviewConfigId: canonicalReviewConfigId,
+        policyDigest: gjcReviewPolicyDigest(),
+        requirePassedCi: true,
+        requiredCiChecks: ["CI"],
+      });
+      const replacements = activeReviewJobs(database, repositories, configured.id);
+      expect(replacements).toHaveLength(1);
+      expect(replacements[0]).toMatchObject({
+        repositoryId: configured.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        state: "QUEUED",
+        reviewConfigId: canonicalReviewConfigId,
+        policyDigest: configured.policyDigest,
+        requestAuthority: "auto_self",
+        requestEpoch: epoch,
+        ciFingerprint: readyFingerprint,
+        observedDescriptionDigest: source.observedDescriptionDigest,
+        projectionDigest: source.projectionDigest,
+        evidenceEpoch: repositories.getReviewEvidenceEpoch(configured.id, 7, headSha, {
+          ...source,
+          baseSha,
+          reviewConfigId: canonicalReviewConfigId,
+          ciFingerprint: readyFingerprint,
+        }).digest,
+      });
+      expect(replacements[0]!.id).not.toBe(admitted.id);
+      expect(
+        database.sqlite.query("SELECT evidence_epoch, ci_fingerprint FROM review_jobs WHERE id = ?").get(source.id),
+      ).toEqual({ evidence_epoch: source.evidenceEpoch, ci_fingerprint: source.ciFingerprint });
+      drainingJob = replacements[0]!;
+      expect(repositories.listOpenReviewRequests(configured.id)).toMatchObject([
+        {
+          pullRequestNumber: 7,
+          headSha,
+          requestAuthority: "auto_self",
+          requestEpoch: epoch,
+          autoSelfReviewUserId: "101",
+          autoSelfReviewHost: "github.com",
+        },
+      ]);
+      drainingRepository = policyRepository(current);
+      expect(await control.discoverOpenPullRequests!(drainingRepository)).toEqual([]);
+    } else {
+      repositories.upsertRepository({ ...configured, autoSelfReview: false, enabled: false, listed: false });
+    }
+    expect(await control.automaticReviewEligibility!(drainingRepository, 7, headSha)).toMatchObject({
+      requested: true,
+      requestAuthority: "auto_self",
+      requestEpoch: epoch,
+      autoSelfReviewUserId: "101",
+      autoSelfReviewHost: "github.com",
+    });
+    const draining = await control.refreshCi(drainingRepository, 7, headSha);
     expect(draining).toMatchObject({ requestAuthority: "auto_self", requestEpoch: epoch, autoSelfReviewUserId: "101" });
+    if (startupRebind) {
+      expect(draining).toMatchObject({
+        status: "PASSED",
+        running: false,
+        reviewConfigId: drainingRepository.reviewConfigId,
+        policyDigest: gjcReviewPolicyDigest(),
+        autoSelfReviewHost: "github.com",
+        ciFingerprint: readyFingerprint,
+      });
+      expect(processCiObservation(repositories, draining!).job).toMatchObject({
+        id: drainingJob.id,
+        state: "QUEUED",
+        ciFingerprint: drainingJob.ciFingerprint,
+        evidenceEpoch: drainingJob.evidenceEpoch,
+        reviewConfigId: drainingRepository.reviewConfigId,
+        requestAuthority: "auto_self",
+        requestEpoch: epoch,
+      });
+      expect(
+        database.sqlite
+          .query(
+            "SELECT head_sha, status, running, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+          )
+          .get(),
+      ).toEqual({
+        head_sha: headSha,
+        status: "PASSED",
+        running: 0,
+        review_config_id: drainingRepository.reviewConfigId,
+        policy_digest: gjcReviewPolicyDigest(),
+      });
+    }
     if (scenario === "author_changed") author = "foreign";
     if (scenario === "account_changed") userId = "202";
     expect(await runOneReview(repositories, worker.executeReview)).toBeTrue();
-    expect(posts).toBe(scenario === "drain" ? 1 : 0);
+    expect(posts).toBe(scenario === "drain" || startupRebind ? 1 : 0);
     expect(launches).toBe(scenario === "author_changed" || scenario === "account_changed" ? 0 : 1);
+    if (startupRebind) {
+      expect(database.sqlite.query("SELECT state, publication_target FROM action_reservations").all()).toEqual([
+        { state: "CONFIRMED", publication_target: "pr_comment" },
+      ]);
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(drainingJob.id)).toEqual({
+        state: "COMPLETED",
+      });
+      expect(
+        database.sqlite
+          .query(
+            "SELECT review_state FROM completed_review_snapshots WHERE review_state IN ('APPROVED', 'CHANGES_REQUESTED')",
+          )
+          .all(),
+      ).toEqual([]);
+      expect(repositories.getRepository(configured.id)).toMatchObject({
+        enabled: false,
+        listed: scenario !== "startup_removed",
+        reviewConfigId: drainingRepository.reviewConfigId,
+      });
+      expect(await runOneReview(repositories, worker.executeReview)).toBeFalse();
+      expect(posts).toBe(1);
+      currentHead = "d".repeat(40);
+      expect(await control.discoverOpenPullRequests!(drainingRepository)).toEqual([]);
+      expect(await control.automaticReviewEligibility!(drainingRepository, 7, currentHead)).toMatchObject({
+        requested: false,
+      });
+      const fresh = await control.refreshCi(drainingRepository, 7, currentHead);
+      expect(fresh).toMatchObject({ headSha: currentHead, status: "PASSED" });
+      expect(fresh!.requestAuthority).toBeUndefined();
+      expect(fresh!.requestEpoch).toBeUndefined();
+      expect(() => processCiObservation(repositories, fresh!)).toThrow(
+        "CI admission requires complete sealed identity and request/CI epochs",
+      );
+      expect(activeReviewJobs(database, repositories, configured.id)).toEqual([]);
+    }
     if (scenario === "preflight_remote_completed") {
       expect(
         repositories.hasAutoSelfReviewCoverage(repository.id, 7, headSha, { userId: "101", host: "github.com" }),
@@ -1334,7 +1504,7 @@ for (const scenario of [
   "formal",
   "self",
   "not_requested",
-  "disabled",
+  "self_auto_off",
   "malformed",
   "incomplete",
   "head_drift",
@@ -1355,7 +1525,7 @@ for (const scenario of [
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
-      const configured = { ...repository, commentOnSelfReview: scenario !== "disabled" };
+      const configured = { ...repository, autoSelfReview: scenario !== "self_auto_off" };
       let durableRepository: RepositoryInput = configured;
       if (scenario === "registered_only") {
         const onboarding = createProductionRepositoryCliApi({
@@ -1410,7 +1580,7 @@ for (const scenario of [
       let postedPayload: Record<string, unknown> | undefined;
       const initial = {
         ...pullRequest,
-        authorLogin: scenario === "self" || scenario === "disabled" ? "reviewer" : "contributor",
+        authorLogin: scenario === "self" || scenario === "self_auto_off" ? "reviewer" : "contributor",
         requestedReviewers:
           scenario === "not_requested"
             ? []
@@ -1545,7 +1715,6 @@ for (const scenario of [
       } else {
         const execution = await runtime.executeReview(job);
         const rejected = [
-          "disabled",
           "head_drift",
           "base_drift",
           "author_drift",
@@ -1556,7 +1725,6 @@ for (const scenario of [
         expect(posts).toBe(rejected ? 0 : 1);
         if (rejected) {
           const codes: Record<string, string> = {
-            disabled: "self_review_unpublishable",
             head_drift: "head_changed",
             base_drift: "base_changed",
             author_drift: "request_not_active",
@@ -1589,7 +1757,12 @@ for (const scenario of [
           // it does not discard the attempt. A description edited after the
           // analysis does not discard it either.
           expect(postedPayload?.event).toBe(
-            scenario === "self" || scenario === "not_requested" || scenario === "mode_drift" ? "COMMENT" : "APPROVE",
+            scenario === "self" ||
+              scenario === "self_auto_off" ||
+              scenario === "not_requested" ||
+              scenario === "mode_drift"
+              ? "COMMENT"
+              : "APPROVE",
           );
           expect(postedArgs[1]).toBe(
             scenario === "registered_only" ? "repos/Acme/Widget/pulls/7/reviews" : "repos/acme/widget/pulls/7/reviews",
@@ -1608,7 +1781,7 @@ for (const scenario of [
           expect(fence).toHaveBeenCalledWith(expect.objectContaining({ publisherUserId: "101" }));
         }
       }
-      expect(cleaned).toBe(scenario !== "disabled");
+      expect(cleaned).toBeTrue();
     } finally {
       database.close();
     }
@@ -1662,9 +1835,16 @@ for (const scenario of [
       blocking: true,
       event: "COMMENT",
     },
-    // Self-authored stays COMMENT: GitHub refuses a formal review of one's own PR.
+    // Self-authored stays COMMENT with auto self-review off, for either verdict.
     {
-      name: "self-authored with own block",
+      name: "self-authored approval with own block and auto self-review off",
+      reviews: [own(10, "CHANGES_REQUESTED", 1)],
+      blocking: false,
+      event: "COMMENT",
+      self: true,
+    },
+    {
+      name: "self-authored changes requested with own block and auto self-review off",
       reviews: [own(10, "CHANGES_REQUESTED", 1)],
       blocking: true,
       event: "COMMENT",
@@ -1676,7 +1856,7 @@ for (const scenario of [
       const database = new ParangDatabase(":memory:");
       try {
         const repositories = new Repositories(database);
-        const job = admitNativeJob(repositories);
+        const job = admitNativeJob(repositories, { ...repository, autoSelfReview: !("self" in scenario) });
         const current = {
           ...pullRequest,
           authorLogin: "self" in scenario ? "reviewer" : "contributor",
