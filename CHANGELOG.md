@@ -9,6 +9,17 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-11-29
+
+Self-authored PRs can now follow automatic review. New repository registrations
+start with Auto self-review ON, and the introductory migration enables existing
+registrations; later upgrades preserve saved OFF. Migration queues nothing, but
+the next discovery can admit eligible existing PRs. COMMENT publication no longer
+requires a separate permission, and the retired permission inputs are rejected.
+Update from 0.2.5 with `parang update` for a coordinated user-unit upgrade. For a
+direct-checkout upgrade, drain and stop both roles before changing code, start
+control for migration, then the matching worker, and restore concurrency last.
+
 ### Added
 
 - Database-owned **Auto self-review** Settings switch and `repo update --auto-self-review true|false`. Authenticated authored OPEN, non-draft PRs can follow the existing automatic CI and commit-bound COMMENT review path without an assignment. New registrations default ON, and the initial scheduling-switch migration enables all existing repository rows; later upgrades preserve saved OFF. Migration schedules nothing, but the first successful discovery can queue eligible existing PRs. OFF stops only new automatic self admissions; admitted queued/running/retrying work continues, including recovery under a changed canonical policy identity, and relisting preserves saved OFF. Manual self-review remains available while OFF.
@@ -22,7 +33,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Fixed
 
-- Embedded `update` help now documents launcher installation/refresh by update and rollback, the launcher path override and unrelated-file preservation. README, CLI and rollout guidance now also distinguish the launcher's `PARANG_ENV_FILE` selection from the update command's `--env-file`: a custom update file does not configure or persist the launcher's selection (#150, #151).
+- Embedded `update` help now documents launcher installation/refresh by update and rollback, the launcher path override and unrelated-file preservation. README, CLI and rollout guidance now also distinguish the launcher's `PARANG_ENV_FILE` selection from the update command's `--env-file`: a custom update file does not configure or persist the launcher's selection. Custom deployments must also configure the matching `EnvironmentFile` in both installed user units and reload systemd before update or rollback (#150, #151, #156).
 
 ## [0.2.5] - 2026-11-28
 
