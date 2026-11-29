@@ -33,7 +33,7 @@ control for migration, then the matching worker, and restore concurrency last.
 
 ### Fixed
 
-- PR description edits retire superseded queued auto-self reviews and their deferred pre-POST payloads even when Auto self-review is OFF. This does not admit replacement work while OFF or cancel unchanged admitted work; running reviews and unresolved POST ownership fences remain protected.
+- Authenticated PR description changes retire superseded queued auto-self reviews and their deferred pre-POST payloads through webhook, polling and restart discovery, even when Auto self-review is OFF or replacement CI is not ready. This does not admit replacement work while OFF or cancel unchanged admitted work; running reviews and unresolved POST ownership fences remain protected.
 - Embedded `update` help now documents launcher installation/refresh by update and rollback, the launcher path override and unrelated-file preservation. README, CLI and rollout guidance now also distinguish the launcher's `PARANG_ENV_FILE` selection from the update command's `--env-file`: a custom update file does not configure or persist the launcher's selection. Custom deployments must also configure the matching `EnvironmentFile` in both installed user units and reload systemd before update or rollback (#150, #151, #156).
 
 ## [0.2.5] - 2026-11-28

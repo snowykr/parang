@@ -11,6 +11,7 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
 import { publishReview } from "../src/workers/publication.js";
 
 const headSha = "a".repeat(40);
@@ -727,9 +728,14 @@ test("a disallowed mutation before the synchronous fence defers with zero POST i
   }
 });
 
-for (const visibility of ["visible", "scheduling-hidden"] as const) {
+for (const [visibility, ingress] of [
+  ["visible", "description edit"],
+  ["scheduling-hidden", "description edit"],
+  ["visible", "generic CI"],
+  ["scheduling-hidden", "generic CI"],
+] as const) {
   for (const edit of ["changed", "unchanged"] as const) {
-    test(`auto-self OFF ${edit} description ${edit === "changed" ? "prevents stale native POST" : "resumes admitted native COMMENT"} (${visibility} request)`, async () => {
+    test(`auto-self OFF ${ingress === "generic CI" ? "generic CI " : ""}${edit} description ${edit === "changed" ? "prevents stale native POST" : "resumes admitted native COMMENT"} (${visibility} request)`, async () => {
       const database = new ParangDatabase(":memory:");
       try {
         const repositories = new Repositories(database);
@@ -856,24 +862,39 @@ for (const visibility of ["visible", "scheduling-hidden"] as const) {
         expect(current.authorLogin).toBe(authenticated.login);
         expect(current).toMatchObject({ state: "OPEN", isDraft: false, headRefOid: headSha, baseRefOid: baseSha });
         const observed = createDescriptionObservationV1({ title: current.title, body: current.body });
-        const observation = repositories.reconcileAutomaticDescriptionEdit({
+        const observationInput = {
           repositoryId: repository.id,
           pullRequestNumber: pr.number,
           headSha: current.headRefOid,
           baseSha: current.baseRefOid,
           reviewConfigId,
           policyDigest,
-          requestAuthority: "auto_self",
+          requestAuthority: "auto_self" as const,
           requestEpoch: job.requestEpoch!,
           autoSelfReviewUserId: authenticated.id,
           autoSelfReviewHost: "github.com",
-          status: "PASSED",
+          status: "PASSED" as const,
           ciFingerprint,
           observedDescriptionDigest: observed.observedDescriptionDigest,
           projectionDigest: observed.projection.projectionDigest,
-          projection: observed.projection,
-        });
-        if (edit === "changed") expect(observation).toEqual({ outcome: "not_admitted" });
+        };
+        if (ingress === "generic CI") {
+          // Poll/startup observations do not invoke the edited-webhook reconciler.
+          // CI authority is deliberately identical to D0: only description changed.
+          const observation = processCiObservation(repositories, {
+            ...observationInput,
+            snapshotKey: makeDescriptionSnapshotKey(observationInput),
+            intentProjection: observed.projection,
+          });
+          if (edit === "changed") expect(observation).toEqual({ job: null });
+        } else {
+          const observation = repositories.reconcileAutomaticDescriptionEdit({
+            ...observationInput,
+            projection: observed.projection,
+          });
+          if (edit === "changed") expect(observation).toEqual({ outcome: "not_admitted" });
+        }
+        expect(job.ciFingerprint).toBe(ciFingerprint);
         // Exercise the worker's sealed-payload replay path before asserting storage
         // retirement, so the buggy implementation exposes its actual stale POST.
         const resumed = repositories.claimNextReviewJob();
