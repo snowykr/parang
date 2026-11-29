@@ -28,6 +28,8 @@ The CLI opens the database as the daemon and the worker share it (WAL, a 5 s bus
 
 For a custom deployment file, set `PARANG_ENV_FILE` to that path before every launcher invocation, including rollback. `update --env-file <path>` chooses the update's file only; it does not configure or persist the launcher's selection. The launcher reads its selected file before forwarding CLI arguments, so `--env-file` alone cannot correct a missing or stale selection.
 
+The shipped `parang.service` and `parang-review-worker.service` still load `%h/.config/parang/parang.env`. For a custom file, replace the `EnvironmentFile` entry in **both installed user units** with the same absolute path (clear the old entry first when using drop-ins), then run `systemctl --user daemon-reload` before updating or rolling back. `PARANG_ENV_FILE` does not reconfigure these units.
+
 To control a daemon on another machine instead, pass `--endpoint <https-url>` or set `PARANG_CONTROL_URL` in the shell (a value in the environment file does not select it). For remote mode, set a separate random `PARANG_CONTROL_TOKEN` in the daemon environment to enable its machine API, then give the CLI that token and the daemon's HTTPS URL. The examples below run on the host as they are; for a remote daemon, first:
 
 ```bash

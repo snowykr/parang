@@ -28,6 +28,8 @@ CLI는 데몬과 워커가 DB를 함께 쓰는 방식 그대로(WAL, 5초 busy t
 
 사용자 지정 배포 파일을 쓴다면 롤백을 포함해 런처를 실행할 때마다 `PARANG_ENV_FILE`을 그 경로로 설정하세요. `update --env-file <path>`는 해당 업데이트의 파일만 선택하며 런처의 파일 선택을 설정하거나 저장하지 않습니다. 런처는 CLI 인자를 전달하기 전에 선택한 파일을 읽으므로, `--env-file`만으로는 누락되었거나 오래된 선택을 바로잡을 수 없습니다.
 
+제공되는 `parang.service`와 `parang-review-worker.service`는 여전히 `%h/.config/parang/parang.env`를 읽습니다. 사용자 지정 파일을 쓴다면 **설치된 두 user unit 모두**의 `EnvironmentFile` 항목을 같은 절대 경로로 교체하고(drop-in을 쓰면 기존 항목을 먼저 비움), 업데이트나 롤백 전에 `systemctl --user daemon-reload`를 실행하세요. `PARANG_ENV_FILE`은 이 유닛들을 재설정하지 않습니다.
+
 다른 머신의 데몬을 제어하려면 `--endpoint <https-url>`을 주거나 셸에 `PARANG_CONTROL_URL`을 설정합니다(환경 파일의 값으로는 선택되지 않습니다). 원격 모드에서는 데몬 환경에 별도의 무작위 `PARANG_CONTROL_TOKEN`을 설정해 machine API를 켜고, CLI에는 그 토큰과 데몬의 HTTPS URL을 줍니다. 아래 예시는 호스트에서 그대로 실행됩니다. 원격 데몬이라면 먼저 다음을 설정하세요.
 
 ```bash

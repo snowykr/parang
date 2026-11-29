@@ -1111,6 +1111,13 @@ selects the file for that update only; it does not configure or persist the
 launcher's selection. The launcher reads its selected file before forwarding
 CLI arguments, so `--env-file` alone cannot correct a missing or stale selection.
 
+The shipped `parang.service` and `parang-review-worker.service` still load
+`%h/.config/parang/parang.env`. For a custom file, replace the `EnvironmentFile`
+entry in **both installed user units** with the same absolute path (clear the old
+entry first when using drop-ins), then run `systemctl --user daemon-reload`
+before updating or rolling back. `PARANG_ENV_FILE` does not reconfigure these
+units.
+
 ```sh
 parang update --check               # running version and revision, latest release
 parang update --dry-run             # the whole preflight; changes nothing in the running deployment
@@ -1430,7 +1437,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 
 | Variable | Default |
 | --- | --- |
-| `PARANG_ENV_FILE` | `~/.config/parang/parang.env`. `--env-file` overrides it for that update only; the launcher still selects its file with `PARANG_ENV_FILE` |
+| `PARANG_ENV_FILE` | `~/.config/parang/parang.env`. `--env-file` overrides it for that update only; the launcher still selects its file with `PARANG_ENV_FILE`. Neither changes the units' `EnvironmentFile`; configure both installed units for a custom file |
 | `PARANG_UPDATE_SOURCES_DIR` | `~/.local/share/parang/sources` (`--source-root-dir` wins) |
 | `PARANG_UPDATE_BACKUP_DIR` | `~/.local/share/parang/backups` |
 | `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update`. The control plane reads the hold from here too, with the value in its own environment, so an override must also be in `parang.env` |

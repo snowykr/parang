@@ -275,6 +275,8 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 
 For a custom deployment file, set `PARANG_ENV_FILE` to the same path before every launcher invocation, including rollback. `update --env-file <path>` selects the file for that update only; it does not configure or persist the launcher's file selection. The launcher selects its file before forwarding CLI arguments, so `--env-file` cannot repair a missing or stale launcher configuration.
 
+The shipped `parang.service` and `parang-review-worker.service` still load `%h/.config/parang/parang.env`. For a custom file, replace the `EnvironmentFile` entry in **both installed user units** with the same absolute path (clear the old entry first when using drop-ins), then run `systemctl --user daemon-reload` before updating or rolling back. `PARANG_ENV_FILE` does not reconfigure these units.
+
 ```bash
 parang update --check      # the running version and the latest release
 parang update --dry-run    # the whole preflight, including a migration of a copy of the database; changes nothing
