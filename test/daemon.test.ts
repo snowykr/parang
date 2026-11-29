@@ -159,6 +159,7 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   const calls: string[] = [];
+  let completedRead = 0;
   let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
   try {
     repositories.upsertRepository(repository);
@@ -183,7 +184,19 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
       },
       discoverCompletedReviews: async () => {
         calls.push("completed");
-        return [];
+        completedRead += 1;
+        return completedRead === 1
+          ? []
+          : [
+              {
+                repositoryId: repository.id,
+                pullRequestNumber: 8,
+                headSha,
+                status: "RESOLVED" as const,
+                reviewState: "APPROVED" as const,
+                submittedAt: "2026-11-29T00:01:00.000Z",
+              },
+            ];
       },
       refreshCi: async () => {
         calls.push("ci");
@@ -202,8 +215,15 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
       stop.refresh,
     );
     expect(controls.repositories?.refresh).toBe(stop.refresh);
+    expect(repositories.dashboardStatus().completedReviews).toEqual([]);
     await controls.repositories!.refresh!();
     expect(calls).toEqual(["publications", "open", "completed", "ci"]);
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([
+      { repositoryId: repository.id, pullRequestNumber: 8, headSha, reviewState: "APPROVED" },
+    ]);
+    expect(repositories.dashboardStatus().cards).toContainEqual(
+      expect.objectContaining({ pullRequestNumber: 8, kind: "COMPLETED", tag: "APPROVED" }),
+    );
     expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
     calls.length = 0;
     await stop.refresh();
