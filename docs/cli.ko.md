@@ -24,7 +24,9 @@
 
 배포 호스트에서는 CLI에 따로 설정할 것이 없습니다. 제어 명령(`status`, `review ...`, `repo list|show|add|update|remove`, `runtime concurrency ...`)은 `parang` 프로세스 안에서 배포 DB에 바로 실행되며, 데몬이 대시보드에 제공하는 것과 같은 동작을 씁니다. 토큰도 TLS도 데몬 연결도 없습니다. CLI는 유닛과 같은 방식으로 배포를 찾습니다. 유닛의 환경 파일(`PARANG_ENV_FILE`, 기본값은 있을 경우 `~/.config/parang/parang.env`)에서 `PARANG_DATABASE_PATH`, `PARANG_CONFIG_PATH`(기본값 `/etc/parang/config.toml`), GitHub 계정(`PARANG_GITHUB_USER_TOKEN`)을 읽고, 현재 셸에 설정한 변수가 파일 값보다 우선합니다. 시스템 유닛 호스트에서는 `PARANG_ENV_FILE=/etc/parang/parang.env`를 설정하고, 그 파일을 읽고 DB에 쓸 수 있는 계정으로 실행하세요. help는 이 중 아무것도 없어도 동작합니다.
 
-CLI는 데몬과 워커가 DB를 함께 쓰는 방식 그대로(WAL, 5초 busy timeout, 같은 트랜잭션) DB를 열며, DB를 만들거나 마이그레이션하지 않습니다. 스키마가 이 `parang`이 읽는 버전이 아니면 명령은 `UNAVAILABLE`(종료 코드 5)로 실패합니다. user unit 호스트에서는 `parang update`가 `~/.local/bin/parang` 런처를 설치합니다. 이 런처는 실행할 때마다 환경 파일에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하므로, `parang`을 입력하면 업데이트와 롤백 뒤에도 늘 배포된 버전이 실행됩니다([README](../README.ko.md#업데이트)). 런처가 설치되기 전에는(0.2.5보다 이전 CLI로 시작한 업데이트는 런처를 설치하지 않습니다) `PARANG_SOURCE_ROOT` 소스 트리에서 `bun run src/cli/bin.ts`를 실행하세요.
+CLI는 데몬과 워커가 DB를 함께 쓰는 방식 그대로(WAL, 5초 busy timeout, 같은 트랜잭션) DB를 열며, DB를 만들거나 마이그레이션하지 않습니다. 스키마가 이 `parang`이 읽는 버전이 아니면 명령은 `UNAVAILABLE`(종료 코드 5)로 실패합니다. user unit 호스트에서는 `parang update`가 `~/.local/bin/parang` 런처를 설치합니다. 이 런처는 실행할 때마다 `PARANG_ENV_FILE`이 선택한 파일(기본값 `~/.config/parang/parang.env`)에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하며, 그 파일에 지정된 배포를 업데이트·롤백 뒤에도 따라갑니다([README](../README.ko.md#업데이트)). 런처가 설치되기 전에는(0.2.5보다 이전 CLI로 시작한 업데이트는 런처를 설치하지 않습니다) `PARANG_SOURCE_ROOT` 소스 트리에서 `bun run src/cli/bin.ts`를 실행하세요.
+
+사용자 지정 배포 파일을 쓴다면 롤백을 포함해 런처를 실행할 때마다 `PARANG_ENV_FILE`을 그 경로로 설정하세요. `update --env-file <path>`는 해당 업데이트의 파일만 선택하며 런처의 파일 선택을 설정하거나 저장하지 않습니다. 런처는 CLI 인자를 전달하기 전에 선택한 파일을 읽으므로, `--env-file`만으로는 누락되었거나 오래된 선택을 바로잡을 수 없습니다.
 
 다른 머신의 데몬을 제어하려면 `--endpoint <https-url>`을 주거나 셸에 `PARANG_CONTROL_URL`을 설정합니다(환경 파일의 값으로는 선택되지 않습니다). 원격 모드에서는 데몬 환경에 별도의 무작위 `PARANG_CONTROL_TOKEN`을 설정해 machine API를 켜고, CLI에는 그 토큰과 데몬의 HTTPS URL을 줍니다. 아래 예시는 호스트에서 그대로 실행됩니다. 원격 데몬이라면 먼저 다음을 설정하세요.
 

@@ -1096,14 +1096,20 @@ launcher is a POSIX `sh` script (`systemd/user/parang` in the tree) that reads
 `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the environment file
 (`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`) at every run and
 execs `"$PARANG_BUN_SOURCE" "$PARANG_SOURCE_ROOT/src/cli/bin.ts"`, so `parang`
-is always the CLI of the deployed version and follows updates and rollbacks
-without being rewritten. A file at that path without the `# parang-launcher-v1`
+runs the CLI of the deployment selected by that file and follows its updates
+and rollbacks without being rewritten. A file at that path without the `# parang-launcher-v1`
 line, or a link there (such as the one `install:local` makes), is not replaced:
 the update reports `left ~/.local/bin/parang alone` and completes; remove it and
 run `update` again to install the launcher. The examples below write
 `parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
 shell, and uses `gh` with that user's login, since the repository is private.
+
+For a custom deployment file, set `PARANG_ENV_FILE` to the same path before
+every launcher invocation, including rollback. `update --env-file <path>`
+selects the file for that update only; it does not configure or persist the
+launcher's selection. The launcher reads its selected file before forwarding
+CLI arguments, so `--env-file` alone cannot correct a missing or stale selection.
 
 ```sh
 parang update --check               # running version and revision, latest release
@@ -1424,7 +1430,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 
 | Variable | Default |
 | --- | --- |
-| `PARANG_ENV_FILE` | `~/.config/parang/parang.env` (`--env-file` wins) |
+| `PARANG_ENV_FILE` | `~/.config/parang/parang.env`. `--env-file` overrides it for that update only; the launcher still selects its file with `PARANG_ENV_FILE` |
 | `PARANG_UPDATE_SOURCES_DIR` | `~/.local/share/parang/sources` (`--source-root-dir` wins) |
 | `PARANG_UPDATE_BACKUP_DIR` | `~/.local/share/parang/backups` |
 | `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update`. The control plane reads the hold from here too, with the value in its own environment, so an override must also be in `parang.env` |
@@ -1793,6 +1799,8 @@ Use Settings **Auto self-review**, or `parang repo update <id> --auto-self-revie
 Automatic self authority is durable `auto_self`; poll/webhook is only transport. A deterministic host/stable-account/repository/PR/head epoch survives rediscovery, restart and toggles. Positively verified same-principal native COMMENT completion is retained across description/base/CI/policy/dismiss/reopen/head cycles and suppresses another automatic review of that head; a new head can qualify. Ordinary comments or missing/ambiguous publication evidence are not completion. Preserve unresolved POST barriers and reconcile read-only rather than changing epochs or retrying another endpoint. Execution and final publication reads still require the authenticated self principal, and COMMENT posts remain commit-bound; GitHub reads and SQLite fences are not a cross-system atomic transaction.
 
 Schema 97 removes the obsolete independent COMMENT permission column; its former configuration/API property and CLI flag are no longer supported. This is a shared-database schema boundary: stop both roles before any new-code database open, then start the migrating control plane and matching worker in that order. Use `parang update` for user units or follow [manual shared-database upgrades](#manual-shared-database-upgrades); restarting control alone leaves an older worker querying the dropped column. It does not rewrite historical identities, jobs or publication evidence, and preserves stored `auto_self_review` values. The canonical policy identity no longer includes the removed permission; normal identity recovery must retain previously admitted automatic self work even when Auto self-review is OFF. Principal/host/authority, exact-head CI, operator-stop and durable publication checks remain in force. Unresolved POSTs still permit only read-only reconciliation, never replay.
+
+Historical reviews cancelled by the removed permission keep their database rows and remain accessible through `parang review list`, `review show <job-id>` and `review status <url>`. The CLI omits the retired `self_review_unpublishable` completion code, and execution history uses a generic cancellation diagnosis rather than the removed permission-specific wording. Inactive/Retry cards are not universally removed: generic manual-job eligibility can still show a historical cancellation. Normal CLI Retry or a fresh manual request remains subject to current-head, publication and unresolved-POST safeguards. The migration itself does not replay those jobs; newly eligible automatic admissions still follow the discovery rules above.
 
 The authority migration uses a transaction-local ID/authority snapshot and native column replacement, not a dependent-table rebuild: historical jobs/runs/claims, publication intents/actions/fences, indexes/triggers and foreign keys remain intact. Verify `PRAGMA foreign_key_check` and `PRAGMA integrity_check` against a copied database during upgrade qualification, not production mutation tests. Unqualified historical remote snapshots are not assigned guessed publisher provenance.
 
