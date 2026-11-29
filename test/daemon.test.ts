@@ -22,6 +22,7 @@ import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
 import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 
 import { ReviewIngressDispatcher, type ReviewIngressOutcome } from "../src/ingress/dispatch.js";
@@ -148,6 +149,370 @@ test("control lifecycle reconciles fenced publications at startup and periodical
     const stoppedCalls = calls;
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(calls).toBe(stoppedCalls);
+  } finally {
+    await stop?.();
+    database.close();
+  }
+});
+
+test("manual dashboard synchronization bypasses completed cadence and keeps the existing policy and CI passes", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const calls: string[] = [];
+  let completedRead = 0;
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    repositories.upsertRepository(repository);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PENDING", undefined, true);
+    const runtime: ControlPlaneRuntime = {
+      reconciliationIntervalMs: 120_000,
+      reconcilePublications: async () => {
+        calls.push("publications");
+      },
+      discoverOpenPullRequests: async (_repository, pass) => {
+        calls.push("open");
+        pass?.listing.set(7, headSha);
+        pass?.unchanged.add(`7:${headSha}`);
+        return [];
+      },
+      discoverCompletedReviews: async () => {
+        calls.push("completed");
+        completedRead += 1;
+        return completedRead === 1
+          ? []
+          : [
+              {
+                repositoryId: repository.id,
+                pullRequestNumber: 8,
+                headSha,
+                status: "RESOLVED" as const,
+                reviewState: "APPROVED" as const,
+                submittedAt: "2026-11-29T00:01:00.000Z",
+              },
+            ];
+      },
+      refreshCi: async () => {
+        calls.push("ci");
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING", running: true };
+      },
+    };
+    stop = startControlPlaneLifecycle(repositories, runtime);
+    await stop.startupReady;
+    expect(calls).toEqual(["publications", "completed", "open", "ci"]);
+    calls.length = 0;
+    const controls = createDashboardControls(
+      repositories,
+      { list: () => [], status: () => [], add: () => {}, remove: () => true },
+      createReviewIngress(repositories, runtime),
+      undefined,
+      stop.refresh,
+    );
+    expect(controls.repositories?.refresh).toBe(stop.refresh);
+    expect(repositories.dashboardStatus().completedReviews).toEqual([]);
+    await controls.repositories!.refresh!();
+    expect(calls).toEqual(["publications", "open", "completed", "ci"]);
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([
+      { repositoryId: repository.id, pullRequestNumber: 8, headSha, reviewState: "APPROVED" },
+    ]);
+    expect(repositories.dashboardStatus().cards).toContainEqual(
+      expect.objectContaining({ pullRequestNumber: 8, kind: "COMPLETED", tag: "APPROVED" }),
+    );
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    calls.length = 0;
+    await stop.refresh();
+    expect(calls).toEqual(["publications", "open", "completed", "ci"]);
+  } finally {
+    await stop?.();
+    database.close();
+  }
+});
+
+test("manual refresh during startup queues one forced follow-up and coalesces callers", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let publications = 0;
+  let completed = 0;
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    repositories.upsertRepository(repository);
+    stop = startControlPlaneLifecycle(repositories, {
+      reconciliationIntervalMs: 120_000,
+      refreshCi: async () => undefined,
+      reconcilePublications: async () => {
+        publications++;
+        if (publications === 1) {
+          started.resolve();
+          await release.promise;
+        }
+      },
+      discoverCompletedReviews: async () => {
+        completed++;
+        return [];
+      },
+    });
+    await started.promise;
+    const first = stop.refresh();
+    const second = stop.refresh();
+    expect(second).toBe(first);
+    let settled = false;
+    void first.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBeFalse();
+    expect(publications).toBe(1);
+    release.resolve();
+    await first;
+    expect(publications).toBe(2);
+    expect(completed).toBe(2);
+  } finally {
+    release.resolve();
+    await stop?.();
+    database.close();
+  }
+});
+
+test("manual refresh waits for a background pass and forces completed discovery without overlap", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const backgroundStarted = Promise.withResolvers<void>();
+  const releaseBackground = Promise.withResolvers<void>();
+  const manualStarted = Promise.withResolvers<void>();
+  const releaseManual = Promise.withResolvers<void>();
+  let publications = 0;
+  let completed = 0;
+  let active = 0;
+  let maximumActive = 0;
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    repositories.upsertRepository(repository);
+    stop = startControlPlaneLifecycle(repositories, {
+      reconciliationIntervalMs: 1_000,
+      refreshCi: async () => undefined,
+      reconcilePublications: async () => {
+        publications++;
+        active++;
+        maximumActive = Math.max(maximumActive, active);
+        try {
+          if (publications === 2) {
+            backgroundStarted.resolve();
+            await releaseBackground.promise;
+          }
+          if (publications === 3) {
+            manualStarted.resolve();
+            await releaseManual.promise;
+          }
+        } finally {
+          active--;
+        }
+      },
+      discoverCompletedReviews: async () => {
+        completed++;
+        return [];
+      },
+    });
+    await stop.startupReady;
+    await backgroundStarted.promise;
+    const first = stop.refresh();
+    expect(stop.refresh()).toBe(first);
+    let settled = false;
+    void first.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBeFalse();
+    expect(publications).toBe(2);
+    releaseBackground.resolve();
+    await manualStarted.promise;
+    expect(completed).toBe(1); // The background pass still respects the completed cadence.
+    expect(settled).toBeFalse();
+    releaseManual.resolve();
+    await first;
+    expect(completed).toBe(2);
+    expect(publications).toBe(3);
+    expect(maximumActive).toBe(1);
+  } finally {
+    releaseBackground.resolve();
+    releaseManual.resolve();
+    await stop?.();
+    database.close();
+  }
+});
+
+test("shutdown drains an active manual refresh and cancels a queued startup follow-up", async () => {
+  for (const duringStartup of [true, false]) {
+    const database = new ParangDatabase(":memory:");
+    const repositories = new Repositories(database);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let publications = 0;
+    let completed = 0;
+    let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+    try {
+      repositories.upsertRepository(repository);
+      stop = startControlPlaneLifecycle(repositories, {
+        reconciliationIntervalMs: 120_000,
+        refreshCi: async () => undefined,
+        reconcilePublications: async () => {
+          publications++;
+          if (publications === (duringStartup ? 1 : 2)) {
+            started.resolve();
+            await release.promise;
+          }
+        },
+        discoverCompletedReviews: async () => {
+          completed++;
+          return [];
+        },
+      });
+      if (!duringStartup) await stop.startupReady;
+      const refresh = stop.refresh();
+      await started.promise;
+      let stopped = false;
+      const shutdown = stop().then(() => {
+        stopped = true;
+      });
+      await Promise.resolve();
+      expect(stopped).toBeFalse();
+      await stop.refresh();
+      release.resolve();
+      await Promise.all([refresh, shutdown]);
+      expect(publications).toBe(duringStartup ? 1 : 2);
+      expect(completed).toBe(duringStartup ? 0 : 1);
+      await stop.refresh();
+      expect(publications).toBe(duringStartup ? 1 : 2);
+    } finally {
+      release.resolve();
+      await stop?.();
+      database.close();
+    }
+  }
+});
+
+test("rate-limit gate prevents work before and during manual synchronization", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const rateLimitGate = new RateLimitGate();
+  rateLimitGate.recordBlocked("rest_primary");
+  const calls: string[] = [];
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    repositories.upsertRepository(repository);
+    stop = startControlPlaneLifecycle(repositories, {
+      reconciliationIntervalMs: 120_000,
+      rateLimitGate,
+      reconcilePublications: async () => {
+        calls.push("publications");
+        started.resolve();
+        await release.promise;
+      },
+      discoverOpenPullRequests: async () => {
+        calls.push("open");
+        return [];
+      },
+      discoverCompletedReviews: async () => {
+        calls.push("completed");
+        return [];
+      },
+      refreshCi: async () => {
+        calls.push("ci");
+        return undefined;
+      },
+    });
+    await stop.startupReady;
+    await stop.refresh();
+    expect(calls).toEqual([]);
+    rateLimitGate.recordSuccess(rateLimitGate.generation());
+    const first = stop.refresh();
+    await started.promise;
+    rateLimitGate.recordBlocked("rest_primary");
+    await stop.refresh();
+    release.resolve();
+    await first;
+    expect(calls).toEqual(["publications"]);
+    await stop.refresh();
+    expect(calls).toEqual(["publications"]);
+  } finally {
+    release.resolve();
+    await stop?.();
+    database.close();
+  }
+});
+
+test("a manual follow-up checks the rate-limit gate again after startup", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const rateLimitGate = new RateLimitGate();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    repositories.upsertRepository(repository);
+    stop = startControlPlaneLifecycle(repositories, {
+      reconciliationIntervalMs: 120_000,
+      rateLimitGate,
+      reconcilePublications: async () => {
+        calls.push("publications");
+        started.resolve();
+        await release.promise;
+      },
+      discoverOpenPullRequests: async () => {
+        calls.push("open");
+        return [];
+      },
+      discoverCompletedReviews: async () => {
+        calls.push("completed");
+        return [];
+      },
+      refreshCi: async () => {
+        calls.push("ci");
+        return undefined;
+      },
+    });
+    await started.promise;
+    const refresh = stop.refresh();
+    rateLimitGate.recordBlocked("rest_primary");
+    release.resolve();
+    await refresh;
+    expect(calls).toEqual(["publications"]);
+  } finally {
+    release.resolve();
+    await stop?.();
+    database.close();
+  }
+});
+
+test("manual refresh leaves failed discovery warnings in persisted repository status", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    repositories.upsertRepository(repository);
+    stop = startControlPlaneLifecycle(repositories, {
+      reconciliationIntervalMs: 120_000,
+      refreshCi: async () => undefined,
+      discoverCompletedReviews: async () => {
+        throw new Error("GitHub read failed");
+      },
+      diagnose: () => {},
+    });
+    await stop.startupReady;
+    await stop.refresh();
+    expect(repositories.repositoryStatus(repository.id)[0]?.discoveryErrors).toMatchObject([
+      { component: "completed_reviews", kind: "error" },
+    ]);
   } finally {
     await stop?.();
     database.close();
