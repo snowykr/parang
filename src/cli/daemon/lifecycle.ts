@@ -449,7 +449,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   repositories: Repositories,
   runtime: Runtime,
   dispatchPassedReview?: (observation: CiObservation) => Promise<void>,
-): DaemonLifecycleStop {
+): DaemonLifecycleStop & { readonly refresh: () => Promise<void> } {
   const retainedWebhookState = webhookRefreshStates.get(runtime as object);
   if (retainedWebhookState !== undefined) retainedWebhookState.stopped = false;
   let stopped = false;
@@ -878,11 +878,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       refreshingCi = false;
     }
   };
-  const refreshCompletedReviews = async (): Promise<void> => {
+  const refreshCompletedReviews = async (force = false): Promise<void> => {
     if (stopped || refreshingCompleted || !runtime.discoverCompletedReviews || runtime.rateLimitGate?.isBlocked())
       return;
     const startedAt = Date.now();
-    if (lastCompletedRefreshAt > 0 && startedAt - lastCompletedRefreshAt < reconciliationCadenceMs * 10) return;
+    if (!force && lastCompletedRefreshAt > 0 && startedAt - lastCompletedRefreshAt < reconciliationCadenceMs * 10)
+      return;
     lastCompletedRefreshAt = startedAt;
     refreshingCompleted = true;
     try {
@@ -973,7 +974,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       refreshingCompleted = false;
     }
   };
-  const reconcilePeriodically = async (): Promise<void> => {
+  const reconcilePeriodically = async (force = false): Promise<void> => {
     if (stopped || periodicReconciliation) return;
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
@@ -988,7 +989,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads));
       // A newer request/head must become a queued card before completed-review
       // discovery can retire the prior exact-head completion.
-      await observeIndependently(refreshCompletedReviews);
+      await observeIndependently(() => refreshCompletedReviews(force));
       await observeIndependently(() => refreshPendingCi(refreshedExactHeads));
     } catch (error) {
       // Observation and pagination failures are independently diagnosed and
@@ -1011,9 +1012,29 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       periodicReconciliation = false;
     }
   })();
-  track(startupReady);
+  let reconciliation: Promise<void> | undefined;
+  let manualRefresh: Promise<void> | undefined;
+  const trackReconciliation = (work: Promise<void>): Promise<void> => {
+    reconciliation = work;
+    track(work);
+    const clear = (): void => {
+      if (reconciliation === work) reconciliation = undefined;
+      if (manualRefresh === work) manualRefresh = undefined;
+    };
+    void work.then(clear, clear);
+    return work;
+  };
+  trackReconciliation(startupReady);
+  const refresh = (): Promise<void> => {
+    if (stopped || runtime.rateLimitGate?.isBlocked()) return Promise.resolve();
+    if (manualRefresh !== undefined) return manualRefresh;
+    // A click during startup or a background pass needs its own forced pass.
+    // Concurrent clicks share that pass, and timers cannot overlap either one.
+    manualRefresh = (reconciliation ?? Promise.resolve()).then(() => reconcilePeriodically(true));
+    return trackReconciliation(manualRefresh);
+  };
   const reconciliationTimer = setInterval(() => {
-    if (!stopped) track(reconcilePeriodically());
+    if (!stopped && reconciliation === undefined) trackReconciliation(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? 30_000);
   const stop = async (): Promise<void> => {
     stopped = true;
@@ -1044,7 +1065,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
   };
-  return Object.assign(stop, { startupReady });
+  return Object.assign(stop, { startupReady, refresh });
 }
 
 export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>(

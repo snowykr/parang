@@ -53,7 +53,6 @@ import {
 import { readUpdateHold, saveHeldConcurrency, updateDirectories } from "../update/state.js";
 import {
   type ControlPlaneRuntime,
-  type DaemonLifecycleStop,
   dispatchDaemonWebhook,
   startDaemonLifecycle,
   withReviewAdmissionAuthority,
@@ -133,7 +132,13 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
       const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
       const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
       const updateStateDir = updateDirectories().stateDir;
-      const controls = createDashboardControls(repositories, repositoryLifecycle, ingress, updateStateDir);
+      const controls = createDashboardControls(
+        repositories,
+        repositoryLifecycle,
+        ingress,
+        updateStateDir,
+        reviewPaths.stop.refresh,
+      );
       const control =
         controlToken === undefined
           ? undefined
@@ -195,7 +200,7 @@ export function startDaemonReviewPaths(
   ingress: ReviewIngress,
   reviewPolicyDigest: string,
 ): {
-  readonly stop: DaemonLifecycleStop;
+  readonly stop: ReturnType<typeof startDaemonLifecycle>;
   readonly dispatchWebhook: (webhook: VerifiedGitHubWebhook) => Promise<void>;
 } {
   const dispatchPassedReview = createProductionPassedReviewDispatcher(repositories, reviewPolicyDigest);
@@ -220,6 +225,7 @@ export function createDashboardControls(
   ingress: ReviewIngress,
   /** The state directory of `parang update`, whose unfinished update may hold the concurrency target at 0. */
   updateStateDir?: string,
+  refreshRepositories?: () => Promise<void>,
 ): DashboardControl {
   // The saved dashboard target, or three when none has been saved.
   const status = (): DashboardStatus => {
@@ -271,6 +277,7 @@ export function createDashboardControls(
       };
     },
     repositories: {
+      ...(refreshRepositories === undefined ? {} : { refresh: refreshRepositories }),
       list: () => repositoryLifecycle.list(),
       status: (id?: string) => ({ repositories: repositories.repositoryStatus(id) }),
       add: async (input: RepositoryConfig) => await repositoryLifecycle.add(parseRepository(input)),

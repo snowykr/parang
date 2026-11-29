@@ -2729,7 +2729,7 @@ test("dashboard repository form submits only the URL creation contract", async (
   ).text();
   const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
   if (script === undefined) throw new Error("dashboard script is missing");
-  const start = script.indexOf("$('refresh-repositories').onclick=refreshRepositories;$('repository-form').onsubmit");
+  const start = script.indexOf("$('repository-form').onsubmit");
   const end = script.indexOf("function executionTime", start);
   if (start < 0 || end < 0) throw new Error("dashboard repository form handler is missing");
 
@@ -3074,6 +3074,203 @@ test("dashboard settings route saves require passed CI and reports whether revie
     }),
   );
   expect(removed.status).toBe(404);
+});
+
+test("dashboard repository refresh rejects invalid requests without invoking adapters", async () => {
+  let refreshes = 0;
+  let removals = 0;
+  const dashboard = handler({
+    repositories: {
+      list: () => [],
+      status: () => [],
+      add: () => undefined,
+      remove: () => {
+        removals++;
+        return true;
+      },
+      refresh: () => {
+        refreshes++;
+      },
+    },
+  });
+  const request = (method: string, body?: string, headers: Record<string, string> = {}) =>
+    new Request("http://localhost/dashboard/api/repositories/refresh", {
+      method,
+      headers: { authorization: auth, origin: "http://localhost", "content-type": "application/json", ...headers },
+      ...(body === undefined ? {} : { body }),
+    });
+  for (const method of ["GET", "DELETE", "PUT"]) {
+    const response = await dashboard(request(method));
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBe("POST");
+  }
+  expect((await dashboard(request("POST", "{}", { authorization: "" }))).status).toBe(401);
+  expect((await dashboard(request("POST", "{}", { origin: "https://evil.example" }))).status).toBe(403);
+  expect((await dashboard(request("POST", "{}", { "content-type": "text/plain" }))).status).toBe(400);
+  for (const body of [
+    undefined,
+    "{",
+    "null",
+    "[]",
+    "true",
+    '{"force":true}',
+    JSON.stringify({ value: "x".repeat(16 * 1024) }),
+  ]) {
+    expect((await dashboard(request("POST", body))).status).toBe(400);
+  }
+  expect(refreshes).toBe(0);
+  expect(removals).toBe(0);
+  const unavailable = await handler()(request("POST", "{}"));
+  expect(unavailable.status).toBe(503);
+  expect(await unavailable.json()).toEqual({ error: "repository_refresh_adapter_unavailable" });
+  expect(
+    (
+      await handler({ repositories: { list: () => [], status: () => [], add: () => undefined, remove: () => false } })(
+        request("POST", "{}"),
+      )
+    ).status,
+  ).toBe(503);
+});
+
+test("dashboard repository refresh waits for synchronization and reports callback failure safely", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let fail = false;
+  let refreshes = 0;
+  const dashboard = handler({
+    repositories: {
+      list: () => [],
+      status: () => ({ repositories: [{ id: "repo", discoveryErrors: [{ component: "ci", kind: "error" }] }] }),
+      add: () => undefined,
+      remove: () => false,
+      refresh: async () => {
+        refreshes++;
+        started.resolve();
+        await release.promise;
+        if (fail) throw new Error("private upstream failure");
+      },
+    },
+  });
+  for (const path of ["/dashboard/api/repositories", "/dashboard/api/repositories/status", "/dashboard/api/status"]) {
+    expect((await dashboard(new Request(`http://localhost${path}`, { headers: { authorization: auth } }))).status).toBe(
+      200,
+    );
+  }
+  expect(refreshes).toBe(0);
+  const request = () =>
+    new Request("http://localhost/dashboard/api/repositories/refresh", {
+      method: "POST",
+      headers: { authorization: auth, origin: "http://localhost", "content-type": "application/json" },
+      body: "{}",
+    });
+  let settled = false;
+  const response = dashboard(request()).then((value) => {
+    settled = true;
+    return value;
+  });
+  await started.promise;
+  expect(settled).toBeFalse();
+  release.resolve();
+  expect((await response).status).toBe(200);
+  expect(await (await response).json()).toEqual({ status: "refreshed" });
+  const status = await dashboard(
+    new Request("http://localhost/dashboard/api/repositories/status", { headers: { authorization: auth } }),
+  );
+  expect(await status.json()).toMatchObject({
+    repositories: [{ discoveryErrors: [{ component: "ci", kind: "error" }] }],
+  });
+  fail = true;
+  const failure = await dashboard(request());
+  expect(failure.status).toBe(502);
+  expect(await failure.json()).toEqual({ error: "Unable to refresh repositories" });
+  expect(refreshes).toBe(2);
+});
+
+test("only the explicit repository refresh click synchronizes before the existing read-only reload", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
+  if (script === undefined) throw new Error("dashboard script is missing");
+  const start = script.indexOf("$('refresh-repositories').onclick");
+  const end = script.indexOf(";$('repository-form').onsubmit", start);
+  const wrapperStart = script.indexOf("const baseRefreshRepositories=refreshRepositories;");
+  const wrapperEnd = script.indexOf(";selectTab(", wrapperStart);
+  if (start < 0 || end < 0 || wrapperStart < 0 || wrapperEnd < 0)
+    throw new Error("repository refresh handlers are missing");
+  const button: { onclick?: () => Promise<void> } = {};
+  const message = { text: "Stored warning", error: true };
+  const requests: Array<{ path: string; method: string; body?: string }> = [];
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  let fail = false;
+  const read = async (path: string, options: RequestInit) => {
+    requests.push({
+      path,
+      method: String(options.method),
+      ...(options.body === undefined ? {} : { body: String(options.body) }),
+    });
+    if (options.method === "POST") {
+      started.resolve();
+      await release.promise;
+      if (fail) throw new Error("Synchronization failed");
+    }
+  };
+  const passive = new Function(
+    "$",
+    "call",
+    "jsonOptions",
+    "say",
+    "refreshRepositories",
+    "syncRepositoryPolicies",
+    "syncWebhookPolicies",
+    "refresh",
+    `${script.slice(start, end)};${script.slice(wrapperStart, wrapperEnd)};return refreshRepositories;`,
+  )(
+    (id: string) => (id === "refresh-repositories" ? button : message),
+    read,
+    (body: unknown) => ({ method: "POST", body: JSON.stringify(body) }),
+    (node: typeof message, text: string, error = false) => {
+      node.text = text;
+      node.error = error;
+    },
+    async () => {
+      await read("/dashboard/api/repositories", { method: "GET" });
+      await read("/dashboard/api/repositories/status", { method: "GET" });
+    },
+    async () => {
+      await read("/dashboard/api/repositories", { method: "GET" });
+    },
+    async () => {
+      await read("/dashboard/api/repositories/status", { method: "GET" });
+    },
+    async () => {
+      await read("/dashboard/api/status", { method: "GET" });
+    },
+  ) as () => Promise<void>;
+  await passive();
+  expect(requests.every(({ method }) => method === "GET")).toBeTrue();
+  requests.length = 0;
+  const click = button.onclick;
+  if (click === undefined) throw new Error("repository refresh click handler is missing");
+  const pending = click();
+  await started.promise;
+  expect(requests).toEqual([{ path: "/dashboard/api/repositories/refresh", method: "POST", body: "{}" }]);
+  release.resolve();
+  await pending;
+  expect(requests.slice(1).map(({ path }) => path)).toEqual([
+    "/dashboard/api/repositories",
+    "/dashboard/api/repositories/status",
+    "/dashboard/api/repositories",
+    "/dashboard/api/repositories/status",
+    "/dashboard/api/status",
+  ]);
+  expect(message).toEqual({ text: "Stored warning", error: true });
+  requests.length = 0;
+  fail = true;
+  await click();
+  expect(requests).toHaveLength(1);
+  expect(message).toEqual({ text: "Synchronization failed", error: true });
 });
 
 test("dashboard webhook toggle is strict, same-origin, and reports convergence", async () => {
