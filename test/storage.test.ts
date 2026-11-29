@@ -1707,10 +1707,17 @@ test("auto-self description replacement is a NEW admission, while a claimed desc
     repositories.upsertReviewRequest(request);
     database.sqlite.exec("UPDATE repositories SET auto_self_review = 0");
     expect(repositories.reconcileAutomaticDescriptionEdit(edit)).toEqual({ outcome: "not_admitted" });
-    expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toMatchObject({
-      id: queued.id,
-      observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+    expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
+    expect(
+      database.sqlite
+        .query("SELECT state, error, observed_description_digest FROM review_jobs WHERE id = ?")
+        .get(queued.id),
+    ).toEqual({
+      state: "CANCELLED",
+      error: "description_changed",
+      observed_description_digest: reviewIdentity.observedDescriptionDigest,
     });
+    expect(repositories.claimNextReviewJob()).toBeNull();
     database.sqlite.exec("UPDATE repositories SET auto_self_review = 1");
     expect(repositories.reconcileAutomaticDescriptionEdit(edit)).toMatchObject({
       outcome: "requeued",

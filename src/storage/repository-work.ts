@@ -4555,9 +4555,20 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction((): AutomaticDescriptionEditAdmissionOutcome => {
       const repository = this.getEnabledRepository(input.repositoryId);
       if (!repository) return { outcome: "stale" };
+      const current = this.database.sqlite
+        .query<JobRow, [string, number, string]>(
+          "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC, rowid DESC LIMIT 1",
+        )
+        .get(input.repositoryId, input.pullRequestNumber, input.headSha);
       if (
         input.requestAuthority === "auto_self" &&
-        !this.autoSelfReviewAdmissionAllowed(input.repositoryId, input.pullRequestNumber, input.headSha, input)
+        !this.autoSelfReviewAdmissionAllowed(
+          input.repositoryId,
+          input.pullRequestNumber,
+          input.headSha,
+          input,
+          current ?? undefined,
+        )
       )
         return { outcome: "not_admitted" };
       if (
@@ -4590,13 +4601,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       const request = this.database.sqlite
         .query<
-          { request_epoch: string | null; requested_at: string | null; observed_at: string },
+          { request_epoch: string | null; requested_at: string | null; observed_at: string; cleared_at: string | null },
           [string, number, string]
         >(
-          "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND cleared_at IS NULL",
+          "SELECT request_epoch, requested_at, observed_at, cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)",
         )
         .get(input.repositoryId, input.pullRequestNumber, input.headSha);
-      if (!request) return { outcome: "not_admitted" };
+      // The auto-self check above permits hidden projection only for the exact
+      // admitted job. Assignment edits still require an active request.
+      if (!request || (request.cleared_at !== null && input.requestAuthority !== "auto_self"))
+        return { outcome: "not_admitted" };
       const durableRequestEpoch = request.request_epoch ?? request.requested_at ?? request.observed_at;
       const authority = this.database.sqlite
         .query<{ request_authority: string }, [string, number]>(
@@ -4629,11 +4643,6 @@ export class RepositoryWork extends RepositoryLifecycle {
           projection: input.projection,
         });
 
-      const current = this.database.sqlite
-        .query<JobRow, [string, number, string]>(
-          "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC, rowid DESC LIMIT 1",
-        )
-        .get(input.repositoryId, input.pullRequestNumber, input.headSha);
       if (
         current?.state === "QUEUED" &&
         (current.request_authority === "manual" || current.request_authority !== input.requestAuthority)
@@ -4670,6 +4679,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(input.repositoryId, input.pullRequestNumber);
       if (manualLive || input.running === true || (requiresPassedCi(repository) && input.status !== "PASSED"))
+        return { outcome: "not_admitted" };
+      // Retiring superseded queued work is not a fresh scheduling admission.
+      if (
+        input.requestAuthority === "auto_self" &&
+        !this.autoSelfReviewAdmissionAllowed(input.repositoryId, input.pullRequestNumber, input.headSha, input)
+      )
         return { outcome: "not_admitted" };
 
       const requestEpoch = input.requestEpoch;
