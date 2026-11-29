@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- The existing Settings Refresh button manually synchronizes GitHub state, including completed-review discovery, before reloading the dashboard. Passive refresh remains read-only; existing UI text and layout are unchanged (#162).
+
 ## [0.2.6] - 2026-11-29
 
 Self-authored PRs can now follow automatic review. New repository registrations
