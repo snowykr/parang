@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { canonicalGitHubHost } from "../src/github-user/gh-gateway.js";
-import { getPullRequest, getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
+import { canonicalGitHubHost, createGhGateway } from "../src/github-user/gh-gateway.js";
+import { getPullRequest, getPullRequestRestChecks, listOpenPullRequests } from "../src/github-user/gh-gateway-pr.js";
 import { ciAuthorizationFingerprint, ciStatus } from "../src/runtime/production-command.js";
 
 const HEAD_SHA = "a".repeat(40);
@@ -100,6 +100,215 @@ test.each([
   "https://github.com/path",
   "https://github.com?x=1",
 ])("GitHub host validation rejects %p", (host) => expect(() => canonicalGitHubHost(host)).toThrow());
+
+function restPullRequest(number = 42, overrides: Readonly<Record<string, unknown>> = {}) {
+  return {
+    number,
+    user: { login: "octo_admin" },
+    head: { sha: HEAD_SHA },
+    base: { sha: BASE_SHA },
+    requested_reviewers: [],
+    requested_teams: [],
+    draft: false,
+    ...overrides,
+  };
+}
+
+async function listRestPullRequests(values: unknown) {
+  return listOpenPullRequests(async () => ({ exitCode: 0, stdout: JSON.stringify(values), stderr: "" }), {
+    owner: "acme",
+    repo: "widget",
+  });
+}
+
+test("open PR gateway lists unassigned, reviewer-requested and team-requested PRs with author metadata", async () => {
+  const calls: string[][] = [];
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    calls.push([...input.args]);
+    expect(input.env.GH_TOKEN).toBe("test-token");
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify([
+        restPullRequest(1),
+        restPullRequest(2, { requested_reviewers: [{ login: "reviewer" }], draft: true }),
+        restPullRequest(3, { requested_teams: [{ slug: "team" }] }),
+      ]),
+      stderr: "",
+    };
+  });
+
+  await expect(gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
+    {
+      number: 1,
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      authorLogin: "octo_admin",
+      requestedReviewers: [],
+      draft: false,
+    },
+    {
+      number: 2,
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      authorLogin: "octo_admin",
+      requestedReviewers: ["reviewer"],
+      draft: true,
+    },
+    {
+      number: 3,
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      authorLogin: "octo_admin",
+      requestedReviewers: [],
+      draft: false,
+    },
+  ]);
+  expect(calls).toEqual([["api", "repos/acme/widget/pulls?state=open&per_page=100&page=1", "--method", "GET"]]);
+});
+
+test.each([
+  "Octo-Admin",
+  "octo_admin",
+  "mona-cat_octo",
+])("open PR listing retains valid author login %p", async (login) => {
+  const pulls = await listRestPullRequests([restPullRequest(42, { user: { login } })]);
+  expect(pulls[0]?.authorLogin).toBe(login);
+});
+
+test.each([
+  undefined,
+  null,
+  {},
+  [],
+  "octo_admin",
+  { login: null },
+  { login: 42 },
+  { login: "" },
+  { login: "-bad" },
+  { login: "bad name" },
+  { login: "bad/name" },
+  { login: "bad\n--repo=other" },
+  { login: "a".repeat(40) },
+  { login: "dependabot[bot]" },
+])("open PR listing preserves assignments with unavailable or invalid author %p without self evidence", async (user) => {
+  const pulls = await listRestPullRequests([
+    restPullRequest(42, { user, requested_reviewers: [{ login: "reviewer" }] }),
+  ]);
+  expect(pulls).toEqual([
+    {
+      number: 42,
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      requestedReviewers: ["reviewer"],
+      draft: false,
+    },
+  ]);
+  expect(pulls[0]).not.toHaveProperty("authorLogin");
+});
+
+test("open PR listing paginates beyond 200 unassigned PRs without dropping entries", async () => {
+  const calls: string[] = [];
+  const pulls = await listOpenPullRequests(
+    async (args) => {
+      const endpoint = args[1] ?? "";
+      calls.push(endpoint);
+      const page = Number(endpoint.match(/&page=(\d+)$/)?.[1]);
+      if (![1, 2, 3].includes(page)) throw new Error(`unexpected page: ${endpoint}`);
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify(
+          Array.from({ length: page === 3 ? 1 : 100 }, (_, index) => restPullRequest((page - 1) * 100 + index + 1)),
+        ),
+        stderr: "",
+      };
+    },
+    { owner: "acme", repo: "widget" },
+  );
+  expect(calls).toEqual([
+    "repos/acme/widget/pulls?state=open&per_page=100&page=1",
+    "repos/acme/widget/pulls?state=open&per_page=100&page=2",
+    "repos/acme/widget/pulls?state=open&per_page=100&page=3",
+  ]);
+  expect(pulls.map((pull) => pull.number)).toEqual(Array.from({ length: 201 }, (_, index) => index + 1));
+  expect(pulls[200]).toMatchObject({ authorLogin: "octo_admin", requestedReviewers: [] });
+});
+
+test("open PR listing accepts the last bounded short page and fails closed on an unterminated tenth page", async () => {
+  for (const lastPageLength of [99, 100]) {
+    let pages = 0;
+    const listing = listOpenPullRequests(
+      async () => {
+        pages += 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            Array.from({ length: pages === 10 ? lastPageLength : 100 }, (_, index) =>
+              restPullRequest((pages - 1) * 100 + index + 1),
+            ),
+          ),
+          stderr: "",
+        };
+      },
+      { owner: "acme", repo: "widget" },
+    );
+    if (lastPageLength === 99) expect(await listing).toHaveLength(999);
+    else await expect(listing).rejects.toThrow("pagination exceeded the supported page limit");
+    expect(pages).toBe(10);
+  }
+});
+
+test("open PR listing rejects an oversized page", async () => {
+  await expect(
+    listRestPullRequests(Array.from({ length: 101 }, (_, index) => restPullRequest(index + 1))),
+  ).rejects.toThrow("page exceeds the supported page size");
+});
+
+test("open PR listing deduplicates matching exact heads without dropping request metadata", async () => {
+  await expect(
+    listRestPullRequests([
+      restPullRequest(),
+      restPullRequest(42, { requested_reviewers: [{ login: "reviewer" }], draft: true }),
+    ]),
+  ).resolves.toEqual([
+    {
+      number: 42,
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      authorLogin: "octo_admin",
+      requestedReviewers: ["reviewer"],
+      draft: true,
+    },
+  ]);
+});
+
+test.each(["head", "base"])("open PR listing rejects duplicate PRs with conflicting %s SHAs", async (field) => {
+  await expect(
+    listRestPullRequests([restPullRequest(), restPullRequest(42, { [field]: { sha: "c".repeat(40) } })]),
+  ).rejects.toThrow("Duplicate open pull request has conflicting exact SHAs");
+});
+
+test.each(["head", "base"])("open PR listing validates exact %s SHAs even without assignment", async (field) => {
+  await expect(listRestPullRequests([restPullRequest(42, { [field]: { sha: "bad" } })])).rejects.toThrow();
+  const pulls = await listRestPullRequests([restPullRequest(42, { [field]: { sha: "c".repeat(64) } })]);
+  expect(field === "head" ? pulls[0]?.headSha : pulls[0]?.baseSha).toBe("c".repeat(64));
+});
+
+test.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])("open PR listing rejects invalid PR number %p", async (number) => {
+  await expect(listRestPullRequests([restPullRequest(number)])).rejects.toThrow();
+});
+
+test.each([
+  { requested_reviewers: {} },
+  { requested_teams: {} },
+  { requested_reviewers: [{ login: null }] },
+])("open PR listing rejects malformed request metadata %p", async (overrides) => {
+  await expect(listRestPullRequests([restPullRequest(42, overrides)])).rejects.toThrow();
+});
+
+test("open PR listing handles empty and malformed top-level responses", async () => {
+  await expect(listRestPullRequests([])).resolves.toEqual([]);
+  await expect(listRestPullRequests({})).rejects.toThrow("REST open pull requests JSON must be an array");
+});
 
 test("REST exact-head check observation paginates more than 200 runs within its maintained bound", async () => {
   const requestedPages: number[] = [];

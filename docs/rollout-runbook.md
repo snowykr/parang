@@ -534,6 +534,10 @@ the dependencies in that checkout yourself after every update, or let
 `parang update` (see "Updating") prepare a new checkout and switch to it. The stager uses separate disk-backed
 `~/.local/share/parang/runtime/control/current` and `worker/current` roots.
 Restarting one role replaces only its own files, never the sibling's runtime.
+Independent role restarts below are for the **same build**, not a checkout/schema
+upgrade. Separate runtimes still share one database; use the coordinated
+[manual shared-database upgrade procedure](#manual-shared-database-upgrades)
+when updating code, or let `parang update` coordinate both roles.
 
 ```sh
 systemctl --user stop parang-review-worker.service     # Keep web and monitoring
@@ -1092,14 +1096,27 @@ launcher is a POSIX `sh` script (`systemd/user/parang` in the tree) that reads
 `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the environment file
 (`PARANG_ENV_FILE`, default `~/.config/parang/parang.env`) at every run and
 execs `"$PARANG_BUN_SOURCE" "$PARANG_SOURCE_ROOT/src/cli/bin.ts"`, so `parang`
-is always the CLI of the deployed version and follows updates and rollbacks
-without being rewritten. A file at that path without the `# parang-launcher-v1`
+runs the CLI of the deployment selected by that file and follows its updates
+and rollbacks without being rewritten. A file at that path without the `# parang-launcher-v1`
 line, or a link there (such as the one `install:local` makes), is not replaced:
 the update reports `left ~/.local/bin/parang alone` and completes; remove it and
 run `update` again to install the launcher. The examples below write
 `parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
 shell, and uses `gh` with that user's login, since the repository is private.
+
+For a custom deployment file, set `PARANG_ENV_FILE` to the same path before
+every launcher invocation, including rollback. `update --env-file <path>`
+selects the file for that update only; it does not configure or persist the
+launcher's selection. The launcher reads its selected file before forwarding
+CLI arguments, so `--env-file` alone cannot correct a missing or stale selection.
+
+The shipped `parang.service` and `parang-review-worker.service` still load
+`%h/.config/parang/parang.env`. For a custom file, replace the `EnvironmentFile`
+entry in **both installed user units** with the same absolute path (clear the old
+entry first when using drop-ins), then run `systemctl --user daemon-reload`
+before updating or rolling back. `PARANG_ENV_FILE` does not reconfigure these
+units.
 
 ```sh
 parang update --check               # running version and revision, latest release
@@ -1114,6 +1131,56 @@ parang update --rollback [--backup <id>] [--now]
 
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
+
+### Manual shared-database upgrades
+
+For a direct-checkout upgrade (user or system units), do not restart only the
+control plane on new code while an old worker remains live. Schema 97 removes
+the independent COMMENT permission column still read by older workers; a new
+control plane migrating the shared database can break their repository reads
+and pre-POST publication fences. Mixed-version operation is not supported.
+`parang update` already coordinates the user-unit upgrade; for a manual upgrade:
+
+1. Record the concurrency target, set it to **0**, and let running reviews finish.
+   Then stop the worker first and the control plane second. Confirm both are
+   stopped, including any direct foreground instances, before changing the
+   checkout or running any new-code command that opens the shared database.
+
+   ```sh
+   systemctl --user stop parang-review-worker.service
+   systemctl --user stop parang.service
+   # For system units instead:
+   # sudo systemctl stop parang-review-worker.service
+   # sudo systemctl stop parang.service
+   ```
+
+2. Retain an offline backup of the database and its `-wal`/`-shm` files, GJC
+   state, configuration and environment. Update both roles to the **same build**
+   and install dependencies with `bun install --frozen-lockfile --ignore-scripts`
+   using the service's Bun in its source checkout. Update the installed stager
+   and service units if changed, and reload systemd after unit changes. Keep
+   both roles stopped throughout; staging one role does not update the other.
+3. Start **only the control plane**, confirm successful migration and stable
+   startup using its status, journal and dashboard, and keep concurrency at 0.
+   Only then start the matching worker, check its status/journal, and restore
+   the recorded concurrency target.
+
+   ```sh
+   systemctl --user start parang.service
+   systemctl --user status parang.service
+   journalctl --user -u parang.service -n 50 --no-pager
+   # After confirming successful migration and startup:
+   systemctl --user start parang-review-worker.service
+   systemctl --user status parang-review-worker.service
+   # For system units, use sudo systemctl/journalctl without --user.
+   ```
+
+If migration or startup fails, keep the worker stopped and investigate; do not
+start an older build against the upgraded database. There is no schema downgrade.
+A post-upgrade database restore needs a separate offline recovery plan with both
+roles stopped: restoring a stale backup can discard later publication evidence
+and cause duplicate reviews. Never remove migration rows or receipts to force a
+rollback. These steps do not deploy anything automatically.
 
 ### Preflight
 
@@ -1370,7 +1437,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 
 | Variable | Default |
 | --- | --- |
-| `PARANG_ENV_FILE` | `~/.config/parang/parang.env` (`--env-file` wins) |
+| `PARANG_ENV_FILE` | `~/.config/parang/parang.env`. `--env-file` overrides it for that update only; the launcher still selects its file with `PARANG_ENV_FILE`. Neither changes the units' `EnvironmentFile`; configure both installed units for a custom file |
 | `PARANG_UPDATE_SOURCES_DIR` | `~/.local/share/parang/sources` (`--source-root-dir` wins) |
 | `PARANG_UPDATE_BACKUP_DIR` | `~/.local/share/parang/backups` |
 | `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update`. The control plane reads the hold from here too, with the value in its own environment, so an override must also be in `parang.env` |
@@ -1618,8 +1685,10 @@ cancels it as `review_config_changed` if the new policy does not admit it. If a
 posted review turns out wrong, the operator presses Retry.
 Immediately before fencing the POST, a fresh authenticated PR
 read verifies that the head still matches and selects the publication mode.
-A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
-review request to the authenticated viewer uses a GitHub `COMMENT` review.
+A self-authored PR always uses a commit-bound native GitHub `COMMENT` review,
+without a separate permission, even for a manual request while Auto self-review
+is OFF. A non-self PR with no current direct review request to the authenticated
+viewer also uses `COMMENT`, except for the blocking-review case below.
 A requested, non-self PR uses `APPROVE`/`REQUEST_CHANGES`. So does an unrequested,
 non-self PR whose latest non-`COMMENTED` review by the viewer is `CHANGES_REQUESTED`
 (a dismissed latest review does not block, and an older block does not come back):
@@ -1725,8 +1794,22 @@ policy identity, and a worker whose identity differs stops the jobs it claims as
 `controller_policy_changed`. Host implementation source is not part of that
 identity, so a deploy that leaves the protocol, prompt and policy unchanged keeps
 queued and running reviews. Ordinary
-discussion comments do not complete jobs, and disabling self-review comments does
-not disable requests for other authors.
+discussion comments do not complete jobs. Auto self-review controls only new
+automatic self admissions, not manual self-review or requests for other authors.
+
+## Automatic self-review upgrade (schemas 94–97)
+
+`autoSelfReview` is a database-owned scheduling switch only. New registrations default ON, and the initial scheduling-switch migration upgrades **every existing repository row to ON**, including disabled/unlisted rows; later migrations preserve saved OFF preferences. Existing enabled/listed, authenticated self, canonical host, non-draft OPEN, exact-head CI and operator-stop gates still apply to new automatic self admissions. Migration never queues work. The first successful discovery can admit previously unrequested authored PRs, so account for the initial queue/API load within existing concurrency and rate-limit bounds. No TOML repository flag or environment switch is introduced.
+
+Use Settings **Auto self-review**, or `parang repo update <id> --auto-self-review false`, to stop only new automatic self admissions. Already-admitted queued/running/retrying work continues with its durable authority and epoch, including normal recovery under a changed canonical policy identity while the switch is OFF. An auto-only update does not rotate policy identity or requeue unrelated work. Removing/disabling the repository likewise preserves admitted work. Relisting retains saved policy, including a later OFF preference. Manual self-review remains available while OFF, and genuine requested reviews remain independent. Self-authored reviews always publish as native COMMENT without a separate permission; no setting can retract an already-fenced remote POST.
+
+Automatic self authority is durable `auto_self`; poll/webhook is only transport. A deterministic host/stable-account/repository/PR/head epoch survives rediscovery, restart and toggles. Positively verified same-principal native COMMENT completion is retained across description/base/CI/policy/dismiss/reopen/head cycles and suppresses another automatic review of that head; a new head can qualify. Ordinary comments or missing/ambiguous publication evidence are not completion. Preserve unresolved POST barriers and reconcile read-only rather than changing epochs or retrying another endpoint. Execution and final publication reads still require the authenticated self principal, and COMMENT posts remain commit-bound; GitHub reads and SQLite fences are not a cross-system atomic transaction.
+
+Schema 97 removes the obsolete independent COMMENT permission column; its former configuration/API property and CLI flag are no longer supported. This is a shared-database schema boundary: stop both roles before any new-code database open, then start the migrating control plane and matching worker in that order. Use `parang update` for user units or follow [manual shared-database upgrades](#manual-shared-database-upgrades); restarting control alone leaves an older worker querying the dropped column. It does not rewrite historical identities, jobs or publication evidence, and preserves stored `auto_self_review` values. The canonical policy identity no longer includes the removed permission; normal identity recovery must retain previously admitted automatic self work even when Auto self-review is OFF. Principal/host/authority, exact-head CI, operator-stop and durable publication checks remain in force. Unresolved POSTs still permit only read-only reconciliation, never replay.
+
+Historical reviews cancelled by the removed permission keep their database rows and remain accessible through `parang review list`, `review show <job-id>` and `review status <url>`. The CLI omits the retired `self_review_unpublishable` completion code, and execution history uses a generic cancellation diagnosis rather than the removed permission-specific wording. Inactive/Retry cards are not universally removed: generic manual-job eligibility can still show a historical cancellation. Normal CLI Retry or a fresh manual request remains subject to current-head, publication and unresolved-POST safeguards. The migration itself does not replay those jobs; newly eligible automatic admissions still follow the discovery rules above.
+
+The authority migration uses a transaction-local ID/authority snapshot and native column replacement, not a dependent-table rebuild: historical jobs/runs/claims, publication intents/actions/fences, indexes/triggers and foreign keys remain intact. Verify `PRAGMA foreign_key_check` and `PRAGMA integrity_check` against a copied database during upgrade qualification, not production mutation tests. Unqualified historical remote snapshots are not assigned guessed publisher provenance.
 
 ## Appendix: upgrading a schema-82 deployment by hand
 

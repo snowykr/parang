@@ -235,7 +235,7 @@ test("a dashboard-added repository also listed in the file under another id does
     defaultBranch: "main",
     enabled: true,
     requirePassedCi: true,
-    commentOnSelfReview: true,
+    autoSelfReview: true,
   });
   expect(added.status).toBe(201);
   await first.stop();
@@ -368,7 +368,7 @@ process.exitCode = await runCli(["daemon"], { startDaemon: (path) => runDaemon(p
   expect(await stderr).toContain("PARANG_SLACK_BOT_TOKEN must be set");
 }, 30_000);
 
-test("settings that change the review identity queue reviews again under it; automatic reviews off does not", async () => {
+test("settings that change the review identity queue reviews again under it; scheduling switches do not", async () => {
   await writeFile(configPath, "[providers.github]\n");
   const daemon = await startDaemon();
   const added = await daemon.http("/dashboard/api/repositories", {
@@ -376,7 +376,7 @@ test("settings that change the review identity queue reviews again under it; aut
     defaultBranch: "main",
     enabled: true,
     requirePassedCi: true,
-    commentOnSelfReview: true,
+    autoSelfReview: true,
   });
   const id = (added.body as { id: string }).id;
   let pullRequestNumber = 0;
@@ -429,7 +429,8 @@ test("settings that change the review identity queue reviews again under it; aut
       [{ enabled: true }, false],
       [{ requiredCiChecks: [] }, false],
       [{ requirePassedCi: false }, true],
-      [{ commentOnSelfReview: false }, true],
+      [{ autoSelfReview: false }, false],
+      [{ autoSelfReview: true }, false],
       [{ ciSource: "graphql_status_check_rollup" }, true],
       [{ requiredCiChecks: ["build"] }, true],
       [{ requiredCiChecks: ["build"] }, false],
@@ -454,7 +455,7 @@ test("settings that change the review identity queue reviews again under it; aut
   }
 }, 60_000);
 
-test("dashboard edits of self-review COMMENT, CI source and required checks are saved and survive a restart", async () => {
+test("dashboard scheduling, CI source and required checks are saved and survive a restart", async () => {
   await writeFile(configPath, "[providers.github]\n");
   const first = await startDaemon();
   const added = await first.http("/dashboard/api/repositories", {
@@ -462,11 +463,11 @@ test("dashboard edits of self-review COMMENT, CI source and required checks are 
     defaultBranch: "main",
     enabled: true,
     requirePassedCi: true,
-    commentOnSelfReview: true,
+    autoSelfReview: true,
   });
   const id = (added.body as { id: string }).id;
   for (const setting of [
-    { commentOnSelfReview: false },
+    { autoSelfReview: false },
     { ciSource: "graphql_status_check_rollup" },
     { requiredCiChecks: ["build", "lint, strict"] },
   ])
@@ -477,6 +478,26 @@ test("dashboard edits of self-review COMMENT, CI source and required checks are 
     400,
   );
   const edited = withRepositories((repositories) => repositories.getRepository(id));
+  const invalidScheduling = await first.http("/dashboard/api/repositories/settings", {
+    repositoryId: id,
+    autoSelfReview: "false",
+  });
+  expect(invalidScheduling.status).toBe(400);
+  for (const patch of [
+    { commentOnSelfReview: false },
+    { commentOnSelfReview: true, autoSelfReview: true },
+    { unknownSetting: false },
+  ]) {
+    const rejected = await first.http("/dashboard/api/repositories/settings", { repositoryId: id, ...patch });
+    expect(rejected).toEqual({
+      status: 400,
+      body: {
+        error:
+          "repositoryId and one of enabled, requirePassedCi, autoSelfReview, ciSource, requiredCiChecks are required",
+      },
+    });
+  }
+  expect(withRepositories((repositories) => repositories.getRepository(id))).toEqual(edited);
   await first.stop();
 
   const second = await startDaemon();
@@ -484,9 +505,10 @@ test("dashboard edits of self-review COMMENT, CI source and required checks are 
   await second.stop();
   expect(listed).toMatchObject({
     id,
-    commentOnSelfReview: false,
+    autoSelfReview: false,
     ciSource: "graphql_status_check_rollup",
     requiredCiChecks: ["build", "lint, strict"],
   });
+  expect(listed).not.toHaveProperty("commentOnSelfReview");
   expect(withRepositories((repositories) => repositories.getRepository(id))).toEqual(edited);
 }, 60_000);

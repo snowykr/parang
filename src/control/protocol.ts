@@ -89,9 +89,9 @@ export interface ControlReviewReader {
 }
 export type RepositoryPolicyPatch = {
   readonly enabled?: boolean;
+  readonly autoSelfReview?: boolean;
   readonly useWebhook?: boolean;
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
-  readonly commentOnSelfReview?: boolean;
   readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
 };

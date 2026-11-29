@@ -71,6 +71,7 @@ function requestPublication(
   const requestEpoch = "2026-10-13T00:00:00.000Z";
   const description = createDescriptionObservationV1({ title: "Publication", body: "Review publication fence" });
   repositories.upsertReviewRequest({
+    requestAuthority: "assignment",
     repositoryId: configured.id,
     pullRequestNumber,
     headSha,
@@ -800,6 +801,7 @@ test("PR status selects observed head independently of bounded historic pages wi
     });
     expect(await status(1, 500)).toMatchObject({ currentJob: { id: ids[2] }, history: { jobs: [], hasMore: false } });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 7,
       headSha: "f".repeat(40),
@@ -813,6 +815,7 @@ test("PR status selects observed head independently of bounded historic pages wi
       observedHead: { sha: "f".repeat(40) },
     });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: configured.id,
       pullRequestNumber: 9,
       headSha: heads[2]!,

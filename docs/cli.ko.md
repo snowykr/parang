@@ -19,12 +19,16 @@
 | `parang version` | 버전과 소스 리비전 |
 | `parang daemon` / `parang review-worker` | 두 서비스 프로세스 |
 
-모든 옵션은 `parang help <command>`로 봅니다. `repo update`는 `--enabled`, `--require-passed-ci`, `--use-webhook`, `--comment-on-self-review`(각각 `true`/`false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, `--required-ci-checks '<json 배열>'`(`'[]'`이면 비움)을 받습니다. `repo add <owner/name>`은 GitHub에서 저장소와 기본 브랜치를 읽습니다(`--default-branch`는 그와 같아야 함). `--id`가 없으면 id는 `github-` 뒤에 소문자 `owner/name`의 SHA-256을 붙인 값이며, 대시보드가 붙이는 id도 같습니다. `repo list`에서 확인할 수 있습니다. `repo bind-host`, `repo recovery-list`, `repo attest-publication`은 아래에서 설명하는 오프라인 복구 명령입니다.
+모든 옵션은 `parang help <command>`로 봅니다. `repo update`는 `--enabled`, `--auto-self-review`, `--require-passed-ci`, `--use-webhook`(각각 정확히 소문자 `true`/`false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, `--required-ci-checks '<json 배열>'`(`'[]'`이면 비움)을 받습니다. `repo add <owner/name>`은 GitHub에서 저장소와 기본 브랜치를 읽습니다(`--default-branch`는 그와 같아야 함). `--id`가 없으면 id는 `github-` 뒤에 소문자 `owner/name`의 SHA-256을 붙인 값이며, 대시보드가 붙이는 id도 같습니다. `repo list`에서 확인할 수 있습니다. `repo bind-host`, `repo recovery-list`, `repo attest-publication`은 아래에서 설명하는 오프라인 복구 명령입니다.
 
 
 배포 호스트에서는 CLI에 따로 설정할 것이 없습니다. 제어 명령(`status`, `review ...`, `repo list|show|add|update|remove`, `runtime concurrency ...`)은 `parang` 프로세스 안에서 배포 DB에 바로 실행되며, 데몬이 대시보드에 제공하는 것과 같은 동작을 씁니다. 토큰도 TLS도 데몬 연결도 없습니다. CLI는 유닛과 같은 방식으로 배포를 찾습니다. 유닛의 환경 파일(`PARANG_ENV_FILE`, 기본값은 있을 경우 `~/.config/parang/parang.env`)에서 `PARANG_DATABASE_PATH`, `PARANG_CONFIG_PATH`(기본값 `/etc/parang/config.toml`), GitHub 계정(`PARANG_GITHUB_USER_TOKEN`)을 읽고, 현재 셸에 설정한 변수가 파일 값보다 우선합니다. 시스템 유닛 호스트에서는 `PARANG_ENV_FILE=/etc/parang/parang.env`를 설정하고, 그 파일을 읽고 DB에 쓸 수 있는 계정으로 실행하세요. help는 이 중 아무것도 없어도 동작합니다.
 
-CLI는 데몬과 워커가 DB를 함께 쓰는 방식 그대로(WAL, 5초 busy timeout, 같은 트랜잭션) DB를 열며, DB를 만들거나 마이그레이션하지 않습니다. 스키마가 이 `parang`이 읽는 버전이 아니면 명령은 `UNAVAILABLE`(종료 코드 5)로 실패합니다. user unit 호스트에서는 `parang update`가 `~/.local/bin/parang` 런처를 설치합니다. 이 런처는 실행할 때마다 환경 파일에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하므로, `parang`을 입력하면 업데이트와 롤백 뒤에도 늘 배포된 버전이 실행됩니다([README](../README.ko.md#업데이트)). 런처가 설치되기 전에는(0.2.5보다 이전 CLI로 시작한 업데이트는 런처를 설치하지 않습니다) `PARANG_SOURCE_ROOT` 소스 트리에서 `bun run src/cli/bin.ts`를 실행하세요.
+CLI는 데몬과 워커가 DB를 함께 쓰는 방식 그대로(WAL, 5초 busy timeout, 같은 트랜잭션) DB를 열며, DB를 만들거나 마이그레이션하지 않습니다. 스키마가 이 `parang`이 읽는 버전이 아니면 명령은 `UNAVAILABLE`(종료 코드 5)로 실패합니다. user unit 호스트에서는 `parang update`가 `~/.local/bin/parang` 런처를 설치합니다. 이 런처는 실행할 때마다 `PARANG_ENV_FILE`이 선택한 파일(기본값 `~/.config/parang/parang.env`)에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하며, 그 파일에 지정된 배포를 업데이트·롤백 뒤에도 따라갑니다([README](../README.ko.md#업데이트)). 런처가 설치되기 전에는(0.2.5보다 이전 CLI로 시작한 업데이트는 런처를 설치하지 않습니다) `PARANG_SOURCE_ROOT` 소스 트리에서 `bun run src/cli/bin.ts`를 실행하세요.
+
+사용자 지정 배포 파일을 쓴다면 롤백을 포함해 런처를 실행할 때마다 `PARANG_ENV_FILE`을 그 경로로 설정하세요. `update --env-file <path>`는 해당 업데이트의 파일만 선택하며 런처의 파일 선택을 설정하거나 저장하지 않습니다. 런처는 CLI 인자를 전달하기 전에 선택한 파일을 읽으므로, `--env-file`만으로는 누락되었거나 오래된 선택을 바로잡을 수 없습니다.
+
+제공되는 `parang.service`와 `parang-review-worker.service`는 여전히 `%h/.config/parang/parang.env`를 읽습니다. 사용자 지정 파일을 쓴다면 **설치된 두 user unit 모두**의 `EnvironmentFile` 항목을 같은 절대 경로로 교체하고(drop-in을 쓰면 기존 항목을 먼저 비움), 업데이트나 롤백 전에 `systemctl --user daemon-reload`를 실행하세요. `PARANG_ENV_FILE`은 이 유닛들을 재설정하지 않습니다.
 
 다른 머신의 데몬을 제어하려면 `--endpoint <https-url>`을 주거나 셸에 `PARANG_CONTROL_URL`을 설정합니다(환경 파일의 값으로는 선택되지 않습니다). 원격 모드에서는 데몬 환경에 별도의 무작위 `PARANG_CONTROL_TOKEN`을 설정해 machine API를 켜고, CLI에는 그 토큰과 데몬의 HTTPS URL을 줍니다. 아래 예시는 호스트에서 그대로 실행됩니다. 원격 데몬이라면 먼저 다음을 설정하세요.
 
@@ -39,6 +43,8 @@ parang repo update --help
 parang repo add YOUR_ORG/YOUR_REPO --id YOUR_ORG/YOUR_REPO --json
 parang repo show YOUR_ORG/YOUR_REPO --json
 parang repo list --json
+parang repo update YOUR_ORG/YOUR_REPO --auto-self-review false --json
+parang repo update YOUR_ORG/YOUR_REPO --auto-self-review true --json
 parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci true --json
 parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci false --json
 parang repo update YOUR_ORG/YOUR_REPO --use-webhook true --json
@@ -73,7 +79,11 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
 
-저장소 정책 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다.
+저장소 정책의 소유자는 DB이며 TOML로 설정하지 않습니다. 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다. `repo list`와 `repo show`는 일반 출력과 `--json` 출력 모두에서 `autoSelfReview` 스케줄링 설정을 반환합니다. `repo update`는 지정한 필드만 바꾸고, 생략한 설정은 저장된 값을 유지합니다. `repo add`는 위의 등록 옵션만 받으며 정책 플래그는 받지 않습니다. 등록 후 `repo update`로 변경하세요.
+
+**자동 자기 리뷰는 신규 등록에서 기본 ON**입니다. 이 설정을 처음 도입한 마이그레이션은 비활성화되었거나 목록에서 제거된 행을 포함한 모든 기존 저장소를 ON으로 초기화했지만, 이후 업그레이드는 OFF를 포함한 저장값을 유지합니다. 마이그레이션 자체는 작업을 대기열에 넣지 않습니다. 자동 자기 리뷰가 ON인 상태에서 첫 탐색이 성공하면, 인증된 GitHub 계정이 작성한 기존 OPEN·비초안 PR도 리뷰 요청 없이 일반 CI·리뷰 경로에 들어갈 수 있어 대기열과 GitHub API 부하가 늘어날 수 있습니다. 목록 등록·enabled·CI 조건은 계속 적용됩니다. 자기 리뷰는 항상 일반 이슈 댓글이 아닌, 커밋에 묶인 네이티브 `COMMENT` 리뷰와 본문의 검토 결과를 사용합니다.
+
+`repo update <id> --auto-self-review false`는 **새로운** 자동 자기 리뷰 접수만 막습니다. 이미 접수된 대기·실행 중 리뷰와 정상 재시도는 리뷰 식별자 조정 과정에서도 계속됩니다. 이 스케줄링 설정을 바꿔도 리뷰 식별자는 바뀌지 않고, 작업을 취소하거나 무관한 리뷰를 다시 대기열에 넣지 않습니다. 실제 계정·호스트 식별, 리뷰 요청, head·base·설명 및 CI 안전 검사는 그대로 적용됩니다. 자동 자기 리뷰가 OFF여도 내 PR을 명시적으로 수동 요청할 수 있으며, 실제 GitHub 리뷰 요청도 이 스케줄링 스위치와 독립적입니다. `--enabled`를 바꿔도 저장된 자동 자기 리뷰 선호값은 바뀌지 않습니다. 저장소를 제거했다가 다시 추가해도 등록 기본값으로 되돌리지 않고, 운영자가 나중에 선택한 자동 자기 리뷰 OFF를 포함한 저장 정책을 유지합니다.
 
 호스트에서 명령이 만든 변경은 영속 행이고, 데몬과 리뷰 워커는 대시보드의 변경과 똑같이 이를 읽습니다(두 프로세스는 원래 SQLite로만 서로 조율합니다). 그래서 재시작이나 신호 없이 반영됩니다.
 
@@ -85,7 +95,7 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 | `review cancel`(대기) | 즉시. 워커가 claim하기 전에 작업이 취소됨 |
 | `review cancel`(실행 중) | claim이 즉시 회수되고, 워커 heartbeat(10초마다)가 이를 보고 실행을 중단함. 아무것도 게시하지 않음 |
 | `review request`, `review retry` | 데몬 계정으로 GitHub를 읽고(데몬이 대시보드 요청에 하듯) 리뷰를 대기열에 넣음. 워커가 1초 안에 claim |
-| `repo add`, `repo update`, `repo remove` | 행은 즉시 바뀜. 새로 추가하거나 다시 켠 저장소의 리뷰 요청 탐색은 데몬의 다음 reconciliation(`PARANG_POLL_INTERVAL_MS`, 기본 2분)부터 시작됨. webhook 변경은 명령이 직접 적용하거나, `pending`이면 그 reconciliation에서 적용됨 |
+| `repo add`, `repo update`, `repo remove` | 행은 즉시 바뀜. 새로 추가하거나 다시 켠 저장소의 리뷰 요청·조건에 맞는 자동 자기 리뷰 탐색은 데몬의 다음 reconciliation(`PARANG_POLL_INTERVAL_MS`, 기본 2분)부터 시작됨. webhook 변경은 명령이 직접 적용하거나, `pending`이면 그 reconciliation에서 적용됨 |
 
 오프라인 복구 명령 `repo bind-host`, `repo recovery-list`, `repo attest-publication`도 로컬 DB를 열지만, 현재 셸의 `PARANG_DATABASE_PATH`가 가리키는 DB만 엽니다(환경 파일은 읽지 않음). 설정 파일은 `PARANG_CONFIG_PATH`로 지정합니다(기본값 `/etc/parang/config.toml`). 사용하기 전에 운영자 복구 절차를 따르세요. 제어 명령과 달리 이 명령들은 DB를 열 때 스키마를 생성하거나 마이그레이션할 수 있습니다. 호스트 바인딩과 게시자 증명은 감사 기록이 남는 영속 증거를 쓰므로, 문서화된 운영자 절차에 따라서만 사용하세요.
 

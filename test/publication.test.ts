@@ -6,10 +6,12 @@ import { publishVerdict, reconcilePublishedVerdict } from "../src/github-user/pu
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
+  makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
 import { publishReview } from "../src/workers/publication.js";
 
 const headSha = "a".repeat(40);
@@ -48,15 +50,28 @@ function descriptionIdentity() {
   };
 }
 
-function setupPublicationAuthority(repositories: Repositories) {
-  repositories.upsertRepository(repository);
+function setupPublicationAuthority(repositories: Repositories, authority: "assignment" | "auto_self" = "assignment") {
+  repositories.upsertRepository({ ...repository, autoSelfReview: authority === "auto_self" });
+  const epoch =
+    authority === "auto_self"
+      ? makeAutoSelfReviewEpoch({
+          host: "github.com",
+          userId: "123",
+          repositoryId: repository.id,
+          pullRequestNumber: pr.number,
+          headSha,
+        })
+      : requestEpoch;
+  const principal = authority === "auto_self" ? { autoSelfReviewUserId: "123", autoSelfReviewHost: "github.com" } : {};
   repositories.upsertReviewRequest({
+    requestAuthority: authority,
     repositoryId: repository.id,
     pullRequestNumber: pr.number,
     headSha,
     source: "poll",
     requestedAt: requestEpoch,
-    requestEpoch,
+    requestEpoch: epoch,
+    ...principal,
   });
   repositories.insertOrGetReviewDescriptionSnapshot({
     repositoryId: repository.id,
@@ -77,7 +92,8 @@ function setupPublicationAuthority(repositories: Repositories) {
       baseSha,
       reviewConfigId,
       policyDigest,
-      requestEpoch,
+      requestEpoch: epoch,
+      ...principal,
       ciFingerprint,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
@@ -86,6 +102,8 @@ function setupPublicationAuthority(repositories: Repositories) {
     false,
     0,
     ciFingerprint,
+    undefined,
+    authority,
   );
   if (!queued) throw new Error("expected publication job to be queued");
   const job = repositories.claimNextReviewJob();
@@ -709,6 +727,213 @@ test("a disallowed mutation before the synchronous fence defers with zero POST i
     database.close();
   }
 });
+
+for (const [visibility, ingress] of [
+  ["visible", "description edit"],
+  ["scheduling-hidden", "description edit"],
+  ["visible", "generic CI"],
+  ["scheduling-hidden", "generic CI"],
+] as const) {
+  for (const edit of ["changed", "unchanged"] as const) {
+    test(`auto-self OFF ${ingress === "generic CI" ? "generic CI " : ""}${edit} description ${edit === "changed" ? "prevents stale native POST" : "resumes admitted native COMMENT"} (${visibility} request)`, async () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const job = setupPublicationAuthority(repositories, "auto_self");
+        const identity = {
+          channel: "review" as const,
+          repositoryId: repository.id,
+          pullRequestNumber: pr.number,
+          headSha,
+          baseSha,
+          verdict: "APPROVED" as const,
+          evidenceEpoch: job.evidenceEpoch!,
+          requestEpoch: job.requestEpoch!,
+          ciFingerprint: job.ciFingerprint!,
+          reviewConfigId,
+          policyDigest,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+          descriptionSnapshotKey: descriptionIdentity().snapshotKey,
+        };
+        const body = `Native D0 review\n${publicationMarkerV2(identity)}`;
+        const sourceSnapshotDigest = "e".repeat(64);
+        const acceptedSynthesisDigest = "f".repeat(64);
+        let prose = { title: "Publication fence", body: "Exact publication authority" };
+        const postedBodies: string[] = [];
+        const api = {
+          ...gateway(async (args, stdin) => {
+            expect(args).toEqual(["api", "repos/acme/widget/pulls/7/reviews", "--method", "POST", "--input", "-"]);
+            const posted = JSON.parse(String(stdin)) as { body: string; event: string; commit_id: string };
+            postedBodies.push(posted.body);
+            expect(posted).toEqual({ body, event: "COMMENT", commit_id: headSha });
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                id: 555,
+                commit_id: headSha,
+                state: "COMMENTED",
+                submitted_at: new Date().toISOString(),
+              }),
+              stderr: "",
+            };
+          }),
+          getPullRequest: async () => ({
+            number: pr.number,
+            authorLogin: "owner",
+            requestedReviewers: [],
+            headRefOid: headSha,
+            baseRefOid: baseSha,
+            state: "OPEN" as const,
+            isDraft: false,
+            mergeable: "MERGEABLE" as const,
+            ...prose,
+          }),
+        };
+        const nativeWork = (claim: typeof job) => ({
+          ...dependencies(repositories, claim, body, api, "pr_comment"),
+          channel: "review" as const,
+          sourceSnapshotDigest,
+          acceptedSynthesisDigest,
+          nativeAuthority: {
+            jobId: claim.id,
+            jobClaimToken: claim.claimToken!,
+            sourceSnapshotDigest,
+            acceptedSynthesisDigest,
+            bodyDigest: publicationBodyDigestV2(body),
+          },
+          allowCommentTarget: true,
+          isCurrent: async () => repositories.hasLiveReviewClaim(claim.id, claim.claimToken!),
+          verifyMutationTarget: async () => {
+            const authenticated = await api.verifyUser("owner");
+            const current = await api.getPullRequest();
+            expect(current.authorLogin).toBe(authenticated.login);
+            expect(current).toMatchObject({ state: "OPEN", isDraft: false, headRefOid: headSha, baseRefOid: baseSha });
+            return "pr_comment" as const;
+          },
+        });
+        // Persist the real native payload, but stop strictly before the durable POST fence.
+        await expect(
+          publishReview("APPROVED", { ...nativeWork(job), mutationAllowed: () => false }),
+        ).resolves.toMatchObject({ kind: "deferred", code: "publication_prepost_transient" });
+        expect(postedBodies).toEqual([]);
+        expect(database.sqlite.query("SELECT state, body FROM review_publication_intents").all()).toEqual([
+          { state: "DEFERRED", body },
+        ]);
+        expect(
+          database.sqlite.query("SELECT state, publication_target, post_fenced_at FROM action_reservations").all(),
+        ).toEqual([{ state: "DEFERRED", publication_target: null, post_fenced_at: null }]);
+        expect(
+          repositories.deferReviewJob(
+            job.id,
+            job.claimToken!,
+            {
+              kind: "retryable_lane_runtime_failure",
+              code: "publication_prepost_transient",
+              detail: { phase: "publication" },
+              retry: "defer",
+              phase: "publication",
+            },
+            "2000-01-01T00:00:00.000Z",
+          ),
+        ).toBeTrue();
+        repositories.upsertRepository({ ...repository, autoSelfReview: false });
+        expect(
+          database.sqlite
+            .query("SELECT auto_self_review, enabled, review_config_id, policy_digest FROM repositories")
+            .get(),
+        ).toEqual({ auto_self_review: 0, enabled: 1, review_config_id: reviewConfigId, policy_digest: policyDigest });
+        expect(database.sqlite.query("SELECT cleared_at FROM review_requests").get()).toEqual({ cleared_at: null });
+        if (visibility === "scheduling-hidden") {
+          repositories.clearReviewRequest(repository.id, pr.number, "projection_hidden", headSha, "auto_self");
+          expect(database.sqlite.query("SELECT cleared_at FROM review_requests").get()).toEqual({
+            cleared_at: expect.any(String),
+          });
+        }
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+          state: "QUEUED",
+        });
+        if (edit === "changed")
+          prose = { ...prose, body: "Authenticated D1 description edit at the same head and base" };
+        // Match production's admitted auto-self observation authority: authenticated
+        // self-author identity plus the still-open exact head/base, not an assignment.
+        const authenticated = await api.verifyUser("owner");
+        const current = await api.getPullRequest();
+        expect(current.authorLogin).toBe(authenticated.login);
+        expect(current).toMatchObject({ state: "OPEN", isDraft: false, headRefOid: headSha, baseRefOid: baseSha });
+        const observed = createDescriptionObservationV1({ title: current.title, body: current.body });
+        const observationInput = {
+          repositoryId: repository.id,
+          pullRequestNumber: pr.number,
+          headSha: current.headRefOid,
+          baseSha: current.baseRefOid,
+          reviewConfigId,
+          policyDigest,
+          requestAuthority: "auto_self" as const,
+          requestEpoch: job.requestEpoch!,
+          autoSelfReviewUserId: authenticated.id,
+          autoSelfReviewHost: "github.com",
+          status: "PASSED" as const,
+          ciFingerprint,
+          observedDescriptionDigest: observed.observedDescriptionDigest,
+          projectionDigest: observed.projection.projectionDigest,
+        };
+        if (ingress === "generic CI") {
+          // Poll/startup observations do not invoke the edited-webhook reconciler.
+          // CI authority is deliberately identical to D0: only description changed.
+          const observation = processCiObservation(repositories, {
+            ...observationInput,
+            snapshotKey: makeDescriptionSnapshotKey(observationInput),
+            intentProjection: observed.projection,
+          });
+          if (edit === "changed") expect(observation).toEqual({ job: null });
+        } else {
+          const observation = repositories.reconcileAutomaticDescriptionEdit({
+            ...observationInput,
+            projection: observed.projection,
+          });
+          if (edit === "changed") expect(observation).toEqual({ outcome: "not_admitted" });
+        }
+        expect(job.ciFingerprint).toBe(ciFingerprint);
+        // Exercise the worker's sealed-payload replay path before asserting storage
+        // retirement, so the buggy implementation exposes its actual stale POST.
+        const resumed = repositories.claimNextReviewJob();
+        if (resumed?.claimToken) {
+          expect(resumed).toMatchObject({
+            id: job.id,
+            evidenceEpoch: job.evidenceEpoch,
+            requestAuthority: "auto_self",
+          });
+          const sealed = repositories.readSealedNativePublicationV2({
+            ...identity,
+            jobId: resumed.id,
+            jobClaimToken: resumed.claimToken,
+          });
+          if (!sealed) throw new Error("expected deferred native payload for the claimed job");
+          expect(sealed).toEqual({ verdict: "APPROVED", body, sourceSnapshotDigest, acceptedSynthesisDigest });
+          await expect(
+            publishReview(sealed.verdict, { ...nativeWork(resumed), body: sealed.body }),
+          ).resolves.toMatchObject({
+            kind: "published",
+            publication: { publication: "pr_comment", body },
+          });
+        }
+        expect(postedBodies).toEqual(edit === "changed" ? [] : [body]);
+        expect(resumed === null).toBe(edit === "changed");
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+          state: edit === "changed" ? "CANCELLED" : "COMPLETED",
+        });
+        expect(database.sqlite.query("SELECT state, body FROM review_publication_intents").all()).toEqual([
+          { state: edit === "changed" ? "RELEASED" : "CONFIRMED", body },
+        ]);
+        expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+        expect(repositories.claimNextReviewJob()).toBeNull();
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
 
 test("pre-fence AbortError makes zero POST invocations", async () => {
   const database = new ParangDatabase(":memory:");

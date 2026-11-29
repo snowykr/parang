@@ -32,7 +32,7 @@ Parang은 그 운영 상태를 SQLite에 보관합니다. 모델의 “리뷰를
 | **요청부터 게시까지** | 리뷰 요청·PR head·CI를 관찰하고, 실행 가능한 작업을 큐에 넣습니다. |
 | **다각도 GJC 리뷰** | Critic들이 다섯 축을 검토하고, GJC가 구조화된 분석을 반환하면 Parang이 통합 리뷰를 렌더링하고 게시합니다. |
 | **커밋에 묶인 판단** | 요청·정책·CI·게시 결과를 head와 함께 검증합니다. 오래된 관찰로 새 작업을 승인하지 않습니다. |
-| **독립적인 두 프로세스** | 웹과 관찰은 control plane, 모델 실행은 worker가 맡습니다. 한쪽의 재시작이 다른 쪽의 재시작을 요구하지 않습니다. |
+| **독립적인 두 프로세스** | 웹과 관찰은 control plane, 모델 실행은 worker가 맡습니다. 같은 빌드의 재시작은 독립적이지만, 공유 DB 스키마 업그레이드 때는 두 역할을 함께 중지하고 업그레이드해야 합니다. |
 | **운영자가 잡는 브레이크** | Stop, 명시적 Retry, 우선순위, 동시성 조정, 완료·중단 카드 숨기기를 제공합니다. |
 | **선택적인 연결** | 기본은 polling. GitHub webhook, 서명 검증된 Slack·Discord ingress, 알림 채널을 추가할 수 있습니다. |
 
@@ -59,6 +59,12 @@ flowchart LR
 
 두 프로세스는 같은 DB와 설정을 사용합니다. DB 하나당 control plane 하나와 worker 하나를 운영하며, 중복 worker는 파일 잠금으로 차단합니다.
 
+### 자동 자체 리뷰
+
+등록한 저장소에서 인증된 GitHub 계정이 작성한 OPEN·비초안 PR은 리뷰 할당 없이도 자동 후보가 됩니다. **Auto self-review** (`autoSelfReview`)는 DB가 관리하는 Settings의 스케줄링 스위치이며 `parang repo update <id> --auto-self-review true|false`로도 바꿉니다. 신규 등록의 기본값은 ON입니다. 이 설정을 처음 도입한 마이그레이션은 모든 기존 행을 ON으로 초기화했지만, 이후 업그레이드는 OFF를 포함한 저장값을 유지합니다. 설정이 ON이면 기존에 요청이 없던 적격 PR도 첫 성공적인 탐색에서 대기열에 들어갈 수 있지만, 마이그레이션 자체는 작업을 접수하지 않습니다. 기존 CI·필수 체크·동시 실행·운영자 Stop 규칙은 그대로 적용됩니다.
+
+OFF는 새 자동 자체 리뷰 접수만 막으며 이미 접수된 대기·실행 중 작업과 그 재시도는 리뷰 식별자 조정 과정에서도 계속됩니다. 실제 계정·호스트 식별, 리뷰 요청, head·base·설명 및 CI 안전 검사는 그대로 적용됩니다. 재등록은 나중에 저장한 OFF를 포함한 정책을 유지합니다. 자체 리뷰는 항상 네이티브 `COMMENT`를 사용하며, 자동 자체 리뷰가 OFF여도 내 PR을 명시적으로 수동 요청할 수 있습니다. 실제 GitHub 리뷰 요청도 이 스케줄링 스위치와 독립적입니다. 확실히 검증된 COMMENT 완료가 있으면 재시작·토글·메타데이터 변경 후에도 같은 계정·호스트·정확한 head를 자동으로 다시 리뷰하지 않으며 새 커밋은 후보가 됩니다. 저장소 설정은 TOML에 넣지 않습니다.
+
 ### 검토 범위
 
 기본 [리뷰 프롬프트](src/runtime/gjc-review-prompt.txt)는 다음 다섯 축을 다룹니다. 축은 꼭 살펴야 할 범위이지 지적 할당량이 아닙니다. 축마다 지적을 만들어 내는 방식이 아니라, **근거가 있는 실제 결함만** 최종 finding으로 남기도록 지시합니다.
@@ -76,9 +82,8 @@ flowchart LR
 | POST 직전 마지막으로 조회한 PR 상태 | 게시 방식 |
 | :--- | :--- |
 | 다른 사람의 PR이고 현재 내게 리뷰가 요청됨 | `APPROVE` 또는 `REQUEST_CHANGES` |
-| 내 PR이고 `commentOnSelfReview = true` | `COMMENT` 리뷰 + 본문의 검토 결과 |
+| 내 PR | `COMMENT` 리뷰 + 본문의 검토 결과 |
 | 다른 사람의 PR이고 현재 내게 리뷰 요청이 없음 | `COMMENT` 리뷰 + 본문의 검토 결과. 단, 그 PR에 내가 남긴 `COMMENT` 외 마지막 리뷰가 dismiss되지 않은 `CHANGES_REQUESTED`면 `APPROVE` 또는 `REQUEST_CHANGES` |
-| 내 PR이고 `commentOnSelfReview = false` | 자체 리뷰 게시를 허용하지 않음 |
 
 여기서 `COMMENT`는 일반 이슈 댓글이 아니라 커밋에 묶인 GitHub 네이티브 리뷰입니다. GJC와 크리틱은 분석만 하고, 결과 검증과 리뷰 게시는 Parang이 직접, 내구성 있는 펜스 뒤에서 한 번만 합니다. 크리틱 실행 방식, 샌드박스가 노출하는 것, 진단용으로 남기는 것은 [리뷰 실행 구조](docs/architecture.ko.md)에 있습니다.
 
@@ -194,7 +199,7 @@ parang review-worker
 
 1. **Settings → Add repository**를 열고 설정된 호스트의 정식 저장소 URL 하나를 입력합니다. 예: `https://github.com/Yeachan-Heo/gajae-code`. 계정이 읽을 수 있는 저장소면 비공개 저장소도 됩니다. 대시보드는 GitHub를 읽지 않고 URL에서 로컬 ID, External ID, Owner, 저장소 이름을 도출하므로, **Default branch**에는 저장소의 실제 기본 브랜치를 입력하세요(입력란은 `main`으로 시작합니다). 나중에 webhook을 켜면 GitHub와 대조합니다. `parang repo add`는 기본 브랜치를 GitHub에서 읽습니다.
 
-   **Automatic reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
+   **Automatic reviews**는 체크해 둡니다. **Require passed CI**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
 
 2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 설정된 GitHub 계정이 읽을 수 있는 설정 호스트의 PR이면 저장소가 목록에 있든 없든, 자동 리뷰가 켜져 있든 꺼져 있든 리뷰합니다. 그 head의 리뷰가 이미 있을 때 요청이 어떻게 처리되는지는 [대시보드](docs/dashboard.ko.md#수동-리뷰-요청)에 있습니다.
 3. **Overview**에서 **Queued**, **In progress**, **Completed**, **Inactive** 카드를 확인합니다. 카드 상태에 따라 중단·재시도, 대기 작업 우선순위 조정(CLI에서는 `parang review priority`), 완료·중단 카드 숨기기를 사용할 수 있습니다. 동시 실행 목표값도 여기서 조정합니다.
@@ -236,7 +241,7 @@ Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 R
 
 설정·인증을 마친 뒤, 위 환경값을 `~/.config/parang/parang.env`에 `KEY=value` 형식으로 저장합니다. 이 파일에는 `export`, 명령 치환, `~` 대신 **실제 값과 절대 경로**를 사용하고 권한을 `0600`으로 제한하세요.
 
-Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 체크아웃을 갱신했다면 재시작하기 전에 그 안에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요. 아니면 `parang update`(아래)로 업그레이드 전체를 맡길 수 있습니다.
+Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 두 역할을 조율하는 `parang update`(아래)를 권장합니다. 체크아웃을 직접 업그레이드한다면 동시 실행 수를 **0**으로 설정하고 실행 중인 리뷰가 끝난 뒤 worker와 control plane을 **모두** 중지하세요. 체크아웃 갱신이나 새 코드로 DB를 여는 작업은 그 이후에 합니다. 중지된 배포를 백업하고 두 역할을 같은 빌드로 갱신한 뒤 체크아웃에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요. Control plane을 먼저 시작해 마이그레이션과 정상 기동을 확인하고, 같은 빌드의 worker를 시작한 뒤 동시 실행 수를 복원합니다. [공유 DB 수동 업그레이드 절차](docs/rollout-runbook.md#manual-shared-database-upgrades)를 따르세요. 스키마 업그레이드에 control만 재시작하는 명령을 사용하면 안 됩니다.
 
 ```bash
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
@@ -251,7 +256,7 @@ systemctl --user enable --now parang.service
 systemctl --user enable --now parang-review-worker.service
 ```
 
-직접 띄운 foreground 프로세스와 서비스를 중복 실행하지 마세요. Control과 worker는 별도 runtime 디렉터리로 staging됩니다.
+직접 띄운 foreground 프로세스와 서비스를 중복 실행하지 마세요. Control과 worker는 별도 runtime 디렉터리로 staging됩니다. 아래의 독립적인 재시작 명령은 **같은 빌드**에만 해당하며, 체크아웃·스키마 업그레이드 절차가 아닙니다. 런타임 디렉터리가 분리되어 있어도 서로 다른 버전의 공유 DB 접근이 안전해지는 것은 아닙니다.
 
 ```bash
 systemctl --user restart parang.service               # 웹·관찰만 재시작
@@ -266,7 +271,11 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 
 ### 업데이트
 
-`parang update`는 위의 user unit 배포를 최신 GitHub release로 업데이트합니다. System unit 배포는 거부합니다. `~/.config/parang/parang.env`를 직접 읽고(다른 파일은 `--env-file`), 사용자의 `gh` 로그인을 쓰며, release마다 소스 트리를 `~/.local/share/parang/sources/<tag>`에 둡니다. 처음에는 현재 소스 트리(`PARANG_SOURCE_ROOT`)에서 `bun run src/cli/bin.ts update`로 실행합니다. 0.1.0에서 설치한 `parang`에는 `update`가 없습니다. 0.2.5 이후의 CLI로 시작한 업데이트와 롤백은 매번(새 버전이 없다고 끝나는 `update`도) 런처 `~/.local/bin/parang`을 씁니다. 이 런처는 실행할 때마다 환경 파일에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하는 작은 `sh` 스크립트라서, 그 뒤로 `parang`은 롤백 후에도 늘 배포된 버전입니다. 이전 버전의 CLI로 시작한 0.2.5 업데이트는 런처를 쓰지 않으므로, 새 트리에서 `bun run src/cli/bin.ts update`를 한 번 더 실행합니다. 새 버전이 없다고 끝나면서 런처를 씁니다. 그 경로에 이 런처가 아닌 것(`install:local`이 만드는 것 같은 링크, 또는 `# parang-launcher-v1` 줄이 없는 파일)이 있으면 건드리지 않고 업데이트 출력에 알립니다. 지우고 `update`를 다시 실행하면 런처가 설치됩니다. 아래 명령은 `parang update`로 씁니다. Release 저장소는 실행 중인 트리나 `update`를 실행한 트리의 `origin` 중 첫 GitHub URL이고, 둘 다 아니면 그 트리 `package.json`의 `repository`입니다.
+`parang update`는 위의 user unit 배포를 최신 GitHub release로 업데이트합니다. System unit 배포는 거부합니다. `~/.config/parang/parang.env`를 직접 읽고(다른 파일은 `--env-file`), 사용자의 `gh` 로그인을 쓰며, release마다 소스 트리를 `~/.local/share/parang/sources/<tag>`에 둡니다. 처음에는 현재 소스 트리(`PARANG_SOURCE_ROOT`)에서 `bun run src/cli/bin.ts update`로 실행합니다. 0.1.0에서 설치한 `parang`에는 `update`가 없습니다. 0.2.5 이후의 CLI로 시작한 업데이트와 롤백은 매번(새 버전이 없다고 끝나는 `update`도) 런처 `~/.local/bin/parang`을 씁니다. 이 런처는 실행할 때마다 `PARANG_ENV_FILE`이 선택한 파일(기본값 `~/.config/parang/parang.env`)에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하는 작은 `sh` 스크립트이며, 그 파일에 지정된 배포를 업데이트·롤백 뒤에도 따라갑니다. 이전 버전의 CLI로 시작한 0.2.5 업데이트는 런처를 쓰지 않으므로, 새 트리에서 `bun run src/cli/bin.ts update`를 한 번 더 실행합니다. 새 버전이 없다고 끝나면서 런처를 씁니다. 그 경로에 이 런처가 아닌 것(`install:local`이 만드는 것 같은 링크, 또는 `# parang-launcher-v1` 줄이 없는 파일)이 있으면 건드리지 않고 업데이트 출력에 알립니다. 지우고 `update`를 다시 실행하면 런처가 설치됩니다. 아래 명령은 `parang update`로 씁니다. Release 저장소는 실행 중인 트리나 `update`를 실행한 트리의 `origin` 중 첫 GitHub URL이고, 둘 다 아니면 그 트리 `package.json`의 `repository`입니다.
+
+사용자 지정 배포 파일을 쓴다면 롤백을 포함해 런처를 실행할 때마다 `PARANG_ENV_FILE`을 같은 경로로 설정하세요. `update --env-file <path>`는 해당 업데이트의 파일만 선택하며 런처의 파일 선택을 설정하거나 저장하지 않습니다. 런처는 CLI 인자를 전달하기 전에 파일을 선택하므로, `--env-file`만으로는 누락되었거나 오래된 런처 설정을 바로잡을 수 없습니다.
+
+제공되는 `parang.service`와 `parang-review-worker.service`는 여전히 `%h/.config/parang/parang.env`를 읽습니다. 사용자 지정 파일을 쓴다면 **설치된 두 user unit 모두**의 `EnvironmentFile` 항목을 같은 절대 경로로 교체하고(drop-in을 쓰면 기존 항목을 먼저 비움), 업데이트나 롤백 전에 `systemctl --user daemon-reload`를 실행하세요. `PARANG_ENV_FILE`은 이 유닛들을 재설정하지 않습니다.
 
 ```bash
 parang update --check      # 실행 중인 버전과 최신 release

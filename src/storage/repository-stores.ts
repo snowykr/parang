@@ -11,6 +11,7 @@ import {
   type LegacyPublicationPublisherAttestationV2,
   type LegacyRepositoryHostBindingRequestV1,
   type LegacyRepositoryHostBindingV1,
+  makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
   type OutboxMessage,
   PublicationIdentityConflictError,
@@ -176,12 +177,11 @@ export class Repositories extends RepositoryWork {
             external_id: string;
             github_host: string | null;
             review_config_id: string | null;
-            comment_on_self_review: number;
             policy_digest: string | null;
           },
           [string]
         >(`SELECT id, provider, external_id, github_host, review_config_id,
-        comment_on_self_review, policy_digest FROM repositories WHERE id = ?`)
+        policy_digest FROM repositories WHERE id = ?`)
         .get(input.repositoryId);
       if (!current) throw new Error("Legacy host binding repository does not exist");
       if (
@@ -247,7 +247,6 @@ export class Repositories extends RepositoryWork {
           !this.reconcileRepositoryPolicy(
             current.id,
             current.review_config_id,
-            current.comment_on_self_review === 1,
             current.policy_digest ?? undefined,
             input.toHost,
           )
@@ -1101,6 +1100,41 @@ export class Repositories extends RepositoryWork {
     const timestamp = now();
     return this.database.transaction(() => {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
+      const automaticOwner = this.database.sqlite
+        .query<
+          {
+            repository_id: string;
+            pull_request_number: number;
+            head_sha: string;
+            request_epoch: string | null;
+            request_authority: string;
+          },
+          [string, string]
+        >(`SELECT jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.request_epoch,
+          jobs.request_authority
+        FROM action_reservations AS actions JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
+        WHERE actions.id = ? AND actions.publication_intent_id = ?`)
+        .get(input.actionId, input.intentId);
+      if (automaticOwner?.request_authority === "auto_self") {
+        if (
+          input.target !== "pr_comment" ||
+          automaticOwner.request_epoch !==
+            makeAutoSelfReviewEpoch({
+              host: input.publisherHost,
+              userId: input.publisherUserId,
+              repositoryId: automaticOwner.repository_id,
+              pullRequestNumber: automaticOwner.pull_request_number,
+              headSha: automaticOwner.head_sha,
+            }) ||
+          this.hasAutoSelfReviewCoverage(
+            automaticOwner.repository_id,
+            automaticOwner.pull_request_number,
+            automaticOwner.head_sha,
+            { host: input.publisherHost, userId: input.publisherUserId },
+          )
+        )
+          return false;
+      }
       const fenceDetail = canonicalizeJson({
         event: "post-fenced",
         actionId: input.actionId,
@@ -1185,7 +1219,7 @@ export class Repositories extends RepositoryWork {
                   AND jobs.observed_description_digest = intents.observed_description_digest
                   AND jobs.projection_digest = intents.projection_digest
                   AND jobs.state = 'RUNNING' AND jobs.claim_token IS NOT NULL AND jobs.lease_expires_at > ?
-                  AND (jobs.request_authority = 'manual' OR (
+                  AND (jobs.request_authority IN ('manual','auto_self') OR (
                     -- A predecessor can reconcile while the successor awaits
                     -- its last GitHub read. Recheck exact completion atomically.
                     intents.channel <> 'review' OR (
@@ -1371,9 +1405,11 @@ export class Repositories extends RepositoryWork {
             repository_id: string;
             pull_request_number: number;
             channel: string;
+            publisher_user_id: string | null;
+            publisher_host: string | null;
           },
           [string, string]
-        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.head_sha, publication.request_epoch, publication.repository_id, publication.pull_request_number, publication.channel
+        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.head_sha, publication.request_epoch, publication.repository_id, publication.pull_request_number, publication.channel, publication.publisher_user_id, publication.publisher_host
         FROM action_reservations action JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
         WHERE action.id = ? AND publication.id = ? AND action.state = 'CONFIRMED' AND publication.state = 'CONFIRMED'
           AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key`)
@@ -1436,6 +1472,12 @@ export class Repositories extends RepositoryWork {
           status: "RESOLVED",
           reviewState: review.reviewState,
           verifiedCommentReview: review.reviewState === "COMMENTED",
+          ...(proof.publisher_user_id === null || proof.publisher_host === null
+            ? {}
+            : {
+                publisherUserId: proof.publisher_user_id,
+                githubHost: proof.publisher_host,
+              }),
           submittedAt: review.submittedAt,
         });
         this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);
@@ -1882,10 +1924,12 @@ export class Repositories extends RepositoryWork {
               verdict: string;
               repository_id: string;
               pull_request_number: number;
+              publisher_user_id: string | null;
+              publisher_host: string | null;
             },
             [string, string, string, string]
           >(
-            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.channel, intents.head_sha, intents.request_epoch, intents.verdict, intents.repository_id, intents.pull_request_number
+            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.channel, intents.head_sha, intents.request_epoch, intents.verdict, intents.repository_id, intents.pull_request_number, intents.publisher_user_id, intents.publisher_host
             FROM action_reservations AS actions
             JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
             WHERE actions.id = ? AND actions.publication_intent_id = ? AND actions.identity_digest = ? AND actions.publication_target = ?`,
@@ -1957,6 +2001,12 @@ export class Repositories extends RepositoryWork {
             status: "RESOLVED",
             reviewState: review.reviewState,
             verifiedCommentReview: review.reviewState === "COMMENTED",
+            ...(authority.publisher_user_id === null || authority.publisher_host === null
+              ? {}
+              : {
+                  publisherUserId: authority.publisher_user_id,
+                  githubHost: authority.publisher_host,
+                }),
             submittedAt: review.submittedAt,
           });
           this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);

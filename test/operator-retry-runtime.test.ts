@@ -289,9 +289,18 @@ async function makeWorld(
         description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
       };
     },
-    listReviewRequestedPullRequests: async () =>
-      live.requested && live.state === "OPEN"
-        ? [{ number: 7, headSha: live.headSha, baseSha: live.baseSha, requestedReviewers: ["reviewer"] }]
+    listOpenPullRequests: async () =>
+      live.state === "OPEN"
+        ? [
+            {
+              number: 7,
+              headSha: live.headSha,
+              baseSha: live.baseSha,
+              authorLogin: "contributor",
+              requestedReviewers: live.requested ? ["reviewer"] : [],
+              draft: live.isDraft,
+            },
+          ]
         : [],
     getPullRequestReviewRequests: async () =>
       live.requested ? [{ login: "reviewer", requestedAt: live.requestedAt }] : [],
@@ -444,6 +453,7 @@ async function makeWorld(
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: live.headSha,
+      requestAuthority: "assignment",
       source: "poll",
       requestedAt,
     });
@@ -657,7 +667,7 @@ const retryable: Record<string, { build: () => Promise<Built>; state: string; co
       const { w } = built;
       // The durable policy digest moves while the worker is mid-analysis, and is this build's digest again afterwards.
       const reseed = (digest: string) =>
-        w.repositories.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId, true, digest);
+        w.repositories.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId, digest);
       w.session.hook = () => {
         reseed("e".repeat(64));
       };
@@ -3911,8 +3921,8 @@ for (const sequence of ["Stop then Retry", "a setting changed and changed back"]
             body: { status: "requeued", jobId },
           });
         } else {
-          expect(w.repositories.reconcileRepositoryPolicy(repository.id, "d".repeat(64), true)).toBeTrue();
-          expect(w.repositories.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId, true)).toBeTrue();
+          expect(w.repositories.reconcileRepositoryPolicy(repository.id, "d".repeat(64))).toBeTrue();
+          expect(w.repositories.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId)).toBeTrue();
         }
         await until(() => w.posts.length === 1);
         // Several heartbeats of both runs pass.

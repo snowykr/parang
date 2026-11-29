@@ -2,14 +2,19 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { reconcileRepositoryPolicies } from "../src/cli/daemon/run.js";
+import { createDashboardControls, createReviewIngress, reconcileRepositoryPolicies } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
-import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
 import { githubRepositoryId } from "../src/config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
+import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
 import { ControlError } from "../src/control/protocol.js";
+import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { GhRateLimitedError } from "../src/github-user/rate-limit.js";
+import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -100,13 +105,201 @@ test("repository onboarding reads canonical GitHub metadata and applies parseRep
         ciSource: "rest_check_runs",
         requirePassedCi: true,
         requiredCiChecks: [],
-        commentOnSelfReview: true,
+        autoSelfReview: true,
       },
     });
     expect((await api.update!(result.repository.id, { requiredCiChecks: ["CI"] })).repository.requiredCiChecks).toEqual(
       ["CI"],
     );
     await expect(api.addFromSlug!("acme/widget", "another-id")).rejects.toMatchObject({ code: "CONFLICT" });
+  } finally {
+    database.close();
+  }
+});
+
+test("review identity hashes the canonical policy without scheduling or retired COMMENT fields", () => {
+  const identity = policyReviewConfigId(baseRepository, "github.com");
+  expect(identity).toBe(
+    canonicalJsonSha256({
+      repository: {
+        id: baseRepository.id,
+        provider: baseRepository.provider,
+        externalId: baseRepository.externalId,
+        owner: baseRepository.owner,
+        name: baseRepository.name,
+        defaultBranch: baseRepository.defaultBranch,
+        enabled: true,
+        requirePassedCi: true,
+        requiredCiChecks: [],
+        ciSource: "rest_check_runs",
+      },
+      githubHost: "github.com",
+      reviewPolicy: {
+        policyBinding: gjcReviewPolicyBinding(),
+        policyBindingDigest: gjcReviewPolicyDigest(),
+      },
+    }),
+  );
+  expect(policyReviewConfigId({ ...baseRepository, enabled: false, useWebhook: true }, "github.com")).toBe(identity);
+  expect(policyReviewConfigId({ ...baseRepository, autoSelfReview: true }, "github.com")).toBe(identity);
+  expect(policyReviewConfigId({ ...baseRepository, autoSelfReview: false }, "github.com")).toBe(identity);
+  expect(policyRepository(baseRepository).autoSelfReview).toBe(true);
+  expect(policyRepository({ ...baseRepository, autoSelfReview: false }).autoSelfReview).toBe(false);
+});
+
+test("auto-self toggles preserve admitted queued and running work without identity rotation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const api = apiFor(repositories);
+    const initial = await api.add({ ...baseRepository, requirePassedCi: false });
+    if (initial?.reviewConfigId === undefined || initial.policyDigest === undefined)
+      throw new Error("expected the registered policy identity and digest");
+    const description = createDescriptionObservationV1({ title: "Toggle regression", body: "Admitted work survives" });
+    for (const number of [7, 8]) {
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: baseRepository.id,
+        pullRequestNumber: number,
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      });
+      const snapshot = repositories.recordCiSnapshot(baseRepository.id, number, "a".repeat(40), "PASSED");
+      expect(
+        repositories.enqueueReviewForPassedHead(
+          baseRepository.id,
+          number,
+          "a".repeat(40),
+          {
+            baseSha: "b".repeat(40),
+            reviewConfigId: initial.reviewConfigId,
+            policyDigest: initial.policyDigest,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+          },
+          snapshot,
+          true,
+          0,
+          "manual",
+        ),
+      ).not.toBeNull();
+    }
+    expect(repositories.claimNextReviewJob()).not.toBeNull();
+    const jobs = () => database.sqlite.query<{ state: string }, []>("SELECT * FROM review_jobs ORDER BY rowid").all();
+    const before = jobs();
+    expect(before.map((job) => job.state).sort()).toEqual(["QUEUED", "RUNNING"]);
+    const storedBefore = repositories.listRepositories()[0]!;
+
+    for (const autoSelfReview of [false, true, false]) {
+      const result = await api.update!(baseRepository.id, { autoSelfReview });
+      expect(result.reviewsRequeued).toBe(false);
+      expect(result.repository).toMatchObject({
+        autoSelfReview,
+        reviewConfigId: initial.reviewConfigId,
+        policyDigest: initial.policyDigest,
+      });
+      expect(repositories.listRepositories()[0]).toMatchObject({
+        autoSelfReview,
+        reviewConfigId: storedBefore.reviewConfigId,
+        policyDigest: storedBefore.policyDigest,
+      });
+      expect(jobs()).toEqual(before);
+    }
+    const partial = await api.update!(baseRepository.id, { requiredCiChecks: [] });
+    expect(partial.repository.autoSelfReview).toBe(false);
+    expect(partial.reviewsRequeued).toBe(false);
+    expect(jobs()).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
+for (const registration of ["slug", "config"] as const) {
+  test(`${registration} relisting retains stored auto-self OFF instead of registration defaults`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const api = apiFor(repositories);
+      const registered = (await api.addFromSlug!("acme/widget")).repository;
+      await api.update!(registered.id, { autoSelfReview: false });
+      const before = repositories.listRepositories()[0]!;
+      await api.remove(registered.id);
+      expect(await api.list()).toEqual([]);
+      const relisted =
+        registration === "slug"
+          ? (await api.addFromSlug!("acme/widget")).repository
+          : await api.add({ ...registered, autoSelfReview: true });
+      expect(relisted).toMatchObject({
+        id: registered.id,
+        enabled: true,
+        autoSelfReview: false,
+        reviewConfigId: before.reviewConfigId,
+      });
+      expect(repositories.listRepositories()[0]).toMatchObject({ listed: true, autoSelfReview: false });
+      expect(await api.list()).toMatchObject([{ id: registered.id, autoSelfReview: false }]);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("control policy patches strictly validate auto-self and expose saved values in list and show", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const api = apiFor(repositories);
+    await api.add(baseRepository);
+    let updates = 0;
+    const lifecycle = {
+      ...api,
+      update: async (...args: Parameters<NonNullable<typeof api.update>>) => {
+        updates += 1;
+        return await api.update!(...args);
+      },
+    };
+    const controls = createDashboardControls(
+      repositories,
+      lifecycle,
+      createReviewIngress(repositories, { refreshCi: async () => undefined }),
+    );
+    const service = createControlService(controls, lifecycle, createControlReviewReader(database));
+    const before = repositories.listRepositories();
+    for (const patch of [
+      null,
+      "false",
+      [],
+      {},
+      { autoSelfReview: null },
+      { autoSelfReview: "false" },
+      { autoSelfReview: "" },
+      { autoSelfReview: 0 },
+      { autoSelfReview: undefined },
+      { autoSelfReview: false, unknownPolicy: true },
+      { commentOnSelfReview: false },
+      { autoSelfReview: false, commentOnSelfReview: true },
+      { autoSelfReview: false, [Symbol("unknown")]: true },
+    ]) {
+      await expect(service.execute("repo.update", { id: baseRepository.id, patch })).rejects.toMatchObject({
+        code: "USAGE",
+      });
+    }
+    expect(updates).toBe(0);
+    expect(repositories.listRepositories()).toEqual(before);
+
+    for (const autoSelfReview of [false, true]) {
+      expect(await service.execute("repo.update", { id: baseRepository.id, patch: { autoSelfReview } })).toMatchObject({
+        repository: { autoSelfReview },
+        reviewsRequeued: false,
+      });
+      expect(await service.execute("repo.list", {})).toMatchObject([{ id: baseRepository.id, autoSelfReview }]);
+      expect(await service.execute("repo.show", { id: baseRepository.id })).toMatchObject({
+        id: baseRepository.id,
+        autoSelfReview,
+      });
+    }
+    expect(updates).toBe(2);
   } finally {
     database.close();
   }
@@ -243,9 +436,30 @@ test("policy updates reject unknown and malformed fields without changing durabl
     });
     const api = apiFor(repositories);
 
-    await expect(api.update!("widget", { unknownPolicy: true } as never)).rejects.toMatchObject({
-      code: "USAGE",
-    });
+    const before = repositories.listRepositories();
+    for (const patch of [
+      null,
+      "false",
+      [],
+      {},
+      { unknownPolicy: true },
+      { autoSelfReview: null },
+      { autoSelfReview: "false" },
+      { autoSelfReview: "" },
+      { autoSelfReview: 0 },
+      { autoSelfReview: undefined },
+      { autoSelfReview: false, unknownPolicy: true },
+      { commentOnSelfReview: false },
+      { autoSelfReview: false, commentOnSelfReview: true },
+      { autoSelfReview: false, [Symbol("unknown")]: true },
+    ]) {
+      await expect(api.update!("widget", patch as never)).rejects.toMatchObject({
+        code: "USAGE",
+        message: "patch is not a valid repository policy patch",
+      });
+      expect(repositories.listRepositories()).toEqual(before);
+    }
+    expect(repositories.listRepositories()).toEqual(before);
     await expect(api.update!("widget", { requiredCiChecks: ["", "CI"] })).rejects.toMatchObject({
       code: "USAGE",
     });
@@ -269,7 +483,6 @@ test("a start keeps durable repository settings and rejects provider host rebind
       useWebhook: true,
       requirePassedCi: false,
       requiredCiChecks: ["Durable CI"],
-      commentOnSelfReview: false,
       ciSource: "graphql_status_check_rollup" as const,
     };
     repositories.upsertRepository({ ...mutated, githubHost: "github.com", reviewConfigId: "stale" });
@@ -280,7 +493,6 @@ test("a start keeps durable repository settings and rejects provider host rebind
       useWebhook: true,
       requirePassedCi: false,
       requiredCiChecks: ["Durable CI"],
-      commentOnSelfReview: false,
       ciSource: "graphql_status_check_rollup",
     });
     expect(first.reviewConfigId).toBe(policyReviewConfigId(first, "github.com"));
@@ -333,7 +545,6 @@ test("a start queues stale work again under the current identity", async () => {
       ciSource: "graphql_status_check_rollup" as const,
       requirePassedCi: false,
       requiredCiChecks: ["Durable CI"],
-      commentOnSelfReview: false,
     };
     repositories.upsertRepository({
       ...durableRepository,
@@ -364,7 +575,6 @@ test("a start queues stale work again under the current identity", async () => {
       ciSource: "graphql_status_check_rollup",
       requirePassedCi: false,
       requiredCiChecks: ["Durable CI"],
-      commentOnSelfReview: false,
       useWebhook: true,
     });
     expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted, "github.com"));
@@ -691,7 +901,7 @@ test("policy A B A queues the manual review again under each identity, back on i
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const initial = { ...baseRepository, requirePassedCi: false, commentOnSelfReview: true };
+    const initial = { ...baseRepository, requirePassedCi: false };
     const identityA = policyReviewConfigId(initial, "github.com");
     repositories.upsertRepository({ ...initial, reviewConfigId: identityA, githubHost: "github.com" });
     const api = apiFor(repositories, reviewGateway());
@@ -715,14 +925,14 @@ test("policy A B A queues the manual review again under each identity, back on i
         )
         .all();
     const original = jobs()[0]!;
-    await api.update!(baseRepository.id, { commentOnSelfReview: false });
+    await api.update!(baseRepository.id, { requiredCiChecks: ["Durable CI"] });
     const identityB = repositories.listRepositories()[0]!.reviewConfigId!;
     const [, underB] = jobs();
     expect(jobs()).toEqual([
       { ...original, state: "CANCELLED" },
       { id: expect.any(String), state: "QUEUED", review_config_id: identityB },
     ]);
-    await api.update!(baseRepository.id, { commentOnSelfReview: true });
+    await api.update!(baseRepository.id, { requiredCiChecks: [] });
     const stored = repositories.listRepositories()[0]!;
     expect(stored.reviewConfigId).toBe(identityA);
     expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored, "github.com"));
@@ -782,15 +992,14 @@ for (const transition of ["disable", "enable", "ci"] as const) {
         database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log").get()!.count;
       const beforeAudit = auditCount();
       const reconcile = repositories.reconcileRepositoryPolicy.bind(repositories);
-      repositories.reconcileRepositoryPolicy = (id, hash, comment) => {
-        reconcile(id, hash, comment);
+      repositories.reconcileRepositoryPolicy = (id, hash, policyDigest, githubHost) => {
+        reconcile(id, hash, policyDigest, githubHost);
         throw new Error("injected reconcile failure after revocation");
       };
       await expect(
         apiFor(repositories).update!(baseRepository.id, {
           enabled: transition !== "disable",
           requiredCiChecks: ["Changed CI"],
-          commentOnSelfReview: false,
           useWebhook: !enabled,
         }),
       ).rejects.toThrow("injected reconcile failure");

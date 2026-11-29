@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_GJC_PRESET, resolveValidatedGjcPreset } from "../src/config/gjc-preset.js";
 import { ConfigError, githubApiHost, loadConfigText, parseConfig, parseRepository } from "../src/config/load.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { validateConfiguredGjcPreset } from "../src/runtime/gjc-profiles.js";
 import {
   bunCommandRunner,
@@ -11,6 +12,7 @@ import {
   ciStatus,
   isReviewGeneratedCheck,
 } from "../src/runtime/production-command.js";
+import { makeAutoSelfReviewEpoch } from "../src/storage/repository-types.js";
 
 test("GJC has one global preset and rejects per-axis execution selectors", () => {
   const base = { providers: {} };
@@ -76,6 +78,9 @@ test("[[repositories]] and maxConcurrentReviews are ignored with one warning and
     "maxConcurrentReviews in the config file is ignored",
   );
   expect(parseConfig({ providers: {} }).warnings).toBeUndefined();
+  const legacyToml = loadConfigText('[providers.github]\n[[repositories]]\nautoSelfReview = "unchecked"');
+  expect(legacyToml).not.toHaveProperty("repositories");
+  expect(legacyToml.warnings?.[0]).toStartWith("[[repositories]] in the config file is ignored");
 });
 
 test("[notifications] in the file is ignored with a warning that names the environment variables", () => {
@@ -99,7 +104,8 @@ test("configuration accepts GitHub as the only provider", () => {
     enabled: true,
   });
   expect(repository.requirePassedCi).toBeTrue();
-  expect(repository.commentOnSelfReview).toBeTrue();
+  expect(repository.autoSelfReview).toBeTrue();
+  expect(repository).not.toHaveProperty("commentOnSelfReview");
   expect(repository.useWebhook).toBeFalse();
   expect(repository.ciSource).toBe("rest_check_runs");
 });
@@ -124,10 +130,6 @@ test("repository CI policy defaults to passed checks and accepts only booleans",
   expect(() => parseRepository({ ...repository, requirePassedCi: "false" })).toThrow(
     new ConfigError("repository.requirePassedCi: must be a boolean"),
   );
-  expect(parseRepository({ ...repository, commentOnSelfReview: false }).commentOnSelfReview).toBeFalse();
-  expect(() => parseRepository({ ...repository, commentOnSelfReview: "false" })).toThrow(
-    new ConfigError("repository.commentOnSelfReview: must be a boolean"),
-  );
   expect(() => parseRepository({ ...repository, requiredCiChecks: ["lint", "lint"] })).toThrow(
     new ConfigError("repository.requiredCiChecks: must be an array of unique non-empty exact check names"),
   );
@@ -141,6 +143,104 @@ test("repository CI policy defaults to passed checks and accepts only booleans",
   expect(() => parseRepository({ ...repository, ciSource: "graphql" })).toThrow(
     new ConfigError("repository.ciSource: must be rest_check_runs or graphql_status_check_rollup"),
   );
+});
+
+test("auto self-review is a strict database-owned scheduling setting with no COMMENT permission", () => {
+  const repository = {
+    id: "acme/widget",
+    provider: "github",
+    externalId: "acme/widget",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+    enabled: true,
+  };
+  expect(parseRepository({ ...repository, autoSelfReview: false }).autoSelfReview).toBeFalse();
+  expect(parseRepository({ ...repository, autoSelfReview: true }).autoSelfReview).toBeTrue();
+  for (const commentOnSelfReview of [true, false, undefined, null, "false", 0, [], {}]) {
+    expect(() => parseRepository({ ...repository, commentOnSelfReview })).toThrow(
+      new ConfigError("repository.commentOnSelfReview: is not supported"),
+    );
+  }
+  for (const autoSelfReview of [null, "true", "false", 0, 1, [], {}]) {
+    expect(() => parseRepository({ ...repository, autoSelfReview })).toThrow(
+      new ConfigError("repository.autoSelfReview: must be a boolean"),
+    );
+  }
+  expect(() => parseConfig({ providers: {}, autoSelfReview: true })).toThrow(
+    new ConfigError("config.autoSelfReview: is not supported"),
+  );
+});
+
+test("auto-self epochs retain the full canonical digest in a Date.parse-compatible identity", () => {
+  const identity = {
+    host: "github.com",
+    userId: "9007199254740993",
+    repositoryId: "acme/widget",
+    pullRequestNumber: 7,
+    headSha: "a".repeat(40),
+  };
+  const epoch = makeAutoSelfReviewEpoch(identity);
+  const digest = sha256Hex(canonicalizeJson({ schemaVersion: 1, authority: "auto_self", ...identity }));
+  expect(epoch).toBe(`1970-01-01T00:00:00.${BigInt(`0x${digest}`).toString().padStart(78, "0")}Z`);
+  expect(Number.isFinite(Date.parse(epoch))).toBeTrue();
+  expect(
+    makeAutoSelfReviewEpoch({
+      ...identity,
+      host: "GitHub.COM",
+      userId: "0009007199254740993",
+      headSha: identity.headSha.toUpperCase(),
+    }),
+  ).toBe(epoch);
+  const changedExecutionEvidence = {
+    ...identity,
+    login: "renamed-account",
+    baseSha: "b".repeat(40),
+    observedDescriptionDigest: "c".repeat(64),
+    ciFingerprint: "d".repeat(64),
+    policyDigest: "e".repeat(64),
+    autoSelfReview: false,
+    requestedAt: "2099-01-01T00:00:00Z",
+  };
+  expect(makeAutoSelfReviewEpoch(changedExecutionEvidence)).toBe(epoch);
+  for (const changed of [
+    { ...identity, userId: "9007199254740994" },
+    { ...identity, host: "github.example.com" },
+    { ...identity, repositoryId: "acme/other" },
+    { ...identity, pullRequestNumber: 8 },
+    { ...identity, headSha: "b".repeat(40) },
+    { ...identity, headSha: "a".repeat(64) },
+  ]) {
+    expect(makeAutoSelfReviewEpoch(changed)).not.toBe(epoch);
+    expect(Number.isFinite(Date.parse(makeAutoSelfReviewEpoch(changed)))).toBeTrue();
+  }
+});
+
+test("auto-self epochs reject incomplete principal and exact-head evidence", () => {
+  const identity = {
+    host: "github.com",
+    userId: "42",
+    repositoryId: "acme/widget",
+    pullRequestNumber: 7,
+    headSha: "a".repeat(40),
+  };
+  for (const changed of [
+    { ...identity, host: "" },
+    { ...identity, host: " github.com" },
+    { ...identity, userId: "" },
+    { ...identity, userId: "0" },
+    { ...identity, userId: "-1" },
+    { ...identity, userId: "1.5" },
+    { ...identity, userId: "octocat" },
+    { ...identity, repositoryId: "" },
+    { ...identity, pullRequestNumber: 0 },
+    { ...identity, pullRequestNumber: 1.5 },
+    { ...identity, pullRequestNumber: Number.MAX_SAFE_INTEGER + 1 },
+    { ...identity, headSha: "a".repeat(39) },
+    { ...identity, headSha: "z".repeat(40) },
+  ]) {
+    expect(() => makeAutoSelfReviewEpoch(changed)).toThrow("invalid auto-self review identity");
+  }
 });
 
 test("required CI proof rejects absent or duplicate required checks while optional gating checks remain mandatory", () => {

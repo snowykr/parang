@@ -32,6 +32,7 @@ import {
 } from "../review/analysis.js";
 import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
 import {
+  makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
   type PublicationIntentV2Identity,
   publicationBodyDigestV2,
@@ -70,6 +71,7 @@ import {
 } from "./production-command.js";
 import { createReviewDiagnosticStore, type ReviewDiagnosticOutcome } from "./review-diagnostic-store.js";
 
+export { makeAutoSelfReviewEpoch } from "../storage/repository-types.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
 /** Active analysis sessions observe PR closure, never remote publication success. */
@@ -371,6 +373,7 @@ async function createProductionRoleRuntime(
       after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
       after.state !== before.state ||
       after.isDraft !== before.isDraft ||
+      after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase() ||
       typeof after.title !== "string" ||
       typeof after.body !== "string"
     ) {
@@ -442,44 +445,303 @@ async function createProductionRoleRuntime(
     options.metrics?.reviewRequestAuthority(decision.reason);
     return decision;
   };
-  const reviewRequestAuthority = async (
-    repository: Pick<RepositoryConfig, "owner" | "name">,
+  type AutomaticEligibility = {
+    readonly requested: boolean;
+    readonly requestEpoch: string;
+    readonly requestAuthority?: "assignment" | "auto_self";
+    readonly autoSelfReviewUserId?: string;
+    readonly autoSelfReviewHost?: string;
+  };
+  const notRequested: AutomaticEligibility = { requested: false, requestEpoch: "" };
+  // A cached login is useful for assignment discovery, but never authorizes self
+  // scheduling. Recover the stable identity once the shared rate gate opens.
+  const ensureSelfIdentity = async (readGateway: GhGateway): Promise<void> => {
+    if (viewer.id !== undefined || startupGate.isBlocked()) return;
+    const authenticated = await readGateway.verifyUser(credential.login);
+    if (authenticated.login.toLowerCase() !== viewer.login.toLowerCase())
+      throw new Error("Authenticated GitHub identity changed after cached startup");
+    viewer = authenticated;
+    options.repositories.recordGitHubIdentity(identityHost, viewer.login);
+  };
+  const relevantCandidate = (repository: RepositoryConfig, pr: OpenPullRequest): boolean => {
+    const login = viewer.login.toLowerCase();
+    if (pr.requestedReviewers?.some((reviewer) => reviewer.toLowerCase() === login)) return true;
+    const durable = options.repositories.getRepository(repository.id);
+    if (
+      durable?.listed !== true ||
+      durable.enabled !== true ||
+      durable.githubHost !== identityHost ||
+      pr.draft === true ||
+      pr.authorLogin?.toLowerCase() !== login
+    )
+      return false;
+    if (durable.autoSelfReview === true) return true;
+    // OFF prevents admission, not discovery of already admitted exact-head work.
+    // Request visibility is not its authority; retain the authenticated principal/epoch.
+    const admitted = options.repositories.getActiveReviewJobForHead(repository.id, pr.number, pr.headSha);
+    const userId = viewer.id;
+    return (
+      admitted?.requestAuthority === "auto_self" &&
+      userId !== undefined &&
+      /^[1-9][0-9]*$/.test(userId) &&
+      admitted.requestEpoch ===
+        makeAutoSelfReviewEpoch({
+          host: identityHost,
+          userId,
+          repositoryId: repository.id,
+          pullRequestNumber: pr.number,
+          headSha: pr.headSha,
+        })
+    );
+  };
+  // Retain exact-head positive history independently of the newest review or
+  // dashboard snapshot. Only authenticated principal/host evidence feeds the
+  // existing admission and atomic publication coverage predicate.
+  const retainHeadCommentCompletion = (
+    repository: Pick<RepositoryConfig, "id">,
     pullRequestNumber: number,
-    headSha?: string,
-  ): Promise<{ readonly requested: boolean; readonly requestEpoch: string }> => {
-    if (!gateway.listReviewRequestedPullRequests)
-      throw new Error("Authenticated GitHub review-request evidence is unavailable");
-    const requestedList = await gateway.listReviewRequestedPullRequests({
+    headSha: string,
+    reviews: readonly PullRequestReview[],
+  ): boolean => {
+    if (
+      viewer.id === undefined ||
+      !/^[1-9][0-9]*$/.test(viewer.id) ||
+      options.repositories.getRepository(repository.id)?.githubHost !== identityHost
+    )
+      return false;
+    const completion = newestReviewOccurrence(
+      reviews.filter(
+        (review) =>
+          review.login?.toLowerCase() === viewer.login.toLowerCase() &&
+          review.commitId.toLowerCase() === headSha.toLowerCase() &&
+          isCommentReviewCompletion(review),
+      ),
+    );
+    if (completion === undefined) return false;
+    options.repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "COMMENTED",
+      verifiedCommentReview: true,
+      publisherUserId: viewer.id,
+      githubHost: identityHost,
+      submittedAt: completion.submittedAt,
+    });
+    return true;
+  };
+  const verifyHeadCommentCompletion = async (
+    readGateway: GhGateway,
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
+    pullRequestNumber: number,
+    headSha: string,
+  ): Promise<boolean> => {
+    if (!readGateway.getPullRequestReviews)
+      throw new Error("Authenticated GitHub exact-head completed-review evidence is unavailable");
+    const reviews = await readGateway.getPullRequestReviews({
       owner: repository.owner,
       repo: repository.name,
+      number: pullRequestNumber,
     });
-    const decision = await reviewRequestDecision(gateway, repository, pullRequestNumber, requestedList, headSha);
-    return decision.kind === "requested"
-      ? { requested: true, requestEpoch: decision.requestEpoch }
-      : { requested: false, requestEpoch: "" };
+    return retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews);
+  };
+  const automaticDecision = async (
+    readGateway: GhGateway,
+    repository: RepositoryConfig,
+    pullRequestNumber: number,
+    listed: readonly OpenPullRequest[],
+    current: CoherentPullRequestObservation["pullRequest"],
+  ): Promise<AutomaticEligibility> => {
+    const candidate = listed.find(
+      (pr) =>
+        pr.number === pullRequestNumber &&
+        pr.headSha.toLowerCase() === current.headRefOid.toLowerCase() &&
+        pr.baseSha.toLowerCase() === current.baseRefOid.toLowerCase(),
+    );
+    if (!candidate || current.state !== "OPEN" || current.isDraft) return notRequested;
+    const login = viewer.login.toLowerCase();
+    const self = current.authorLogin.toLowerCase() === login;
+    const admitted = options.repositories.getActiveReviewJobForHead(
+      repository.id,
+      pullRequestNumber,
+      current.headRefOid,
+    );
+    if (admitted?.requestAuthority === "auto_self") {
+      await ensureSelfIdentity(readGateway);
+      if (
+        !self ||
+        viewer.id === undefined ||
+        !/^[1-9][0-9]*$/.test(viewer.id) ||
+        admitted.requestEpoch !==
+          makeAutoSelfReviewEpoch({
+            host: identityHost,
+            userId: viewer.id,
+            repositoryId: repository.id,
+            pullRequestNumber,
+            headSha: current.headRefOid,
+          })
+      )
+        return notRequested;
+      return {
+        requested: true,
+        requestAuthority: "auto_self",
+        requestEpoch: admitted.requestEpoch,
+        autoSelfReviewUserId: viewer.id,
+        autoSelfReviewHost: identityHost,
+      };
+    }
+    if (
+      current.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login) &&
+      candidate.requestedReviewers?.some((reviewer) => reviewer.toLowerCase() === login)
+    ) {
+      const assigned = await reviewRequestDecision(
+        readGateway,
+        repository,
+        pullRequestNumber,
+        listed,
+        current.headRefOid,
+      );
+      return assigned.kind === "requested"
+        ? { requested: true, requestEpoch: assigned.requestEpoch, requestAuthority: "assignment" }
+        : notRequested;
+    }
+    if (!self || !relevantCandidate(repository, candidate) || candidate.authorLogin?.toLowerCase() !== login)
+      return notRequested;
+    await ensureSelfIdentity(readGateway);
+    if (viewer.id === undefined || !/^[1-9][0-9]*$/.test(viewer.id)) {
+      options.metrics?.reviewRequestAuthority("auto_self_identity_unverified");
+      return notRequested;
+    }
+    const principal = { host: identityHost, userId: viewer.id };
+    if (
+      options.repositories.hasAutoSelfReviewCoverage(repository.id, pullRequestNumber, current.headRefOid, principal) ||
+      (await verifyHeadCommentCompletion(readGateway, repository, pullRequestNumber, current.headRefOid))
+    ) {
+      options.metrics?.reviewRequestAuthority("auto_self_completed");
+      return notRequested;
+    }
+    options.metrics?.reviewRequestAuthority("auto_self_eligible");
+    return {
+      requested: true,
+      requestAuthority: "auto_self",
+      requestEpoch: makeAutoSelfReviewEpoch({
+        ...principal,
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha: current.headRefOid,
+      }),
+      autoSelfReviewUserId: viewer.id,
+      autoSelfReviewHost: identityHost,
+    };
   };
   /** Exact-head admission bypasses discovery's short-lived list cache. */
   const freshReviewRequestAuthority = async (
     readGateway: GhGateway,
-    repository: Pick<RepositoryConfig, "owner" | "name">,
+    repository: RepositoryConfig,
     pullRequestNumber: number,
     headSha?: string,
-    authenticatedLogin = viewer.login,
-  ): Promise<ReviewRequestAuthorityDecision> => {
-    if (!readGateway.listReviewRequestedPullRequests)
-      throw new Error("Authenticated GitHub review-request discovery is unavailable");
-    const requestedList = await readGateway.listReviewRequestedPullRequests({
-      owner: repository.owner,
-      repo: repository.name,
-    });
-    return reviewRequestDecision(
-      readGateway,
-      repository,
-      pullRequestNumber,
-      requestedList,
-      headSha,
-      authenticatedLogin,
+  ): Promise<AutomaticEligibility> => {
+    if (!readGateway.listOpenPullRequests)
+      throw new Error("Authenticated GitHub automatic review discovery is unavailable");
+    const listed = await readGateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name });
+    const candidate = listed.find(
+      (pr) =>
+        pr.number === pullRequestNumber &&
+        (headSha === undefined || pr.headSha.toLowerCase() === headSha.toLowerCase()),
     );
+    if (!candidate) return notRequested;
+    const admitted = options.repositories.getActiveReviewJobForHead(
+      repository.id,
+      pullRequestNumber,
+      candidate.headSha,
+    );
+    // Admission switches do not revoke an already admitted exact-head identity.
+    if (admitted?.requestAuthority === "auto_self") {
+      if (options.repositories.getRepository(repository.id)?.githubHost !== identityHost) return notRequested;
+    } else if (!relevantCandidate(repository, candidate)) return notRequested;
+    // Genuine assignment authority does not require an extra CI observation.
+    // The admission refresh supplies coherent CI/description evidence separately.
+    if (
+      candidate.requestedReviewers?.some((login) => login.toLowerCase() === viewer.login.toLowerCase()) &&
+      admitted?.requestAuthority !== "auto_self"
+    ) {
+      const decision = await reviewRequestDecision(
+        readGateway,
+        repository,
+        pullRequestNumber,
+        listed,
+        candidate.headSha,
+      );
+      return decision.kind === "requested"
+        ? { requested: true, requestEpoch: decision.requestEpoch, requestAuthority: "assignment" }
+        : notRequested;
+    }
+    const coherent = await observeCoherentPullRequest(readGateway, repository, pullRequestNumber, candidate.headSha);
+    return automaticDecision(readGateway, repository, pullRequestNumber, listed, coherent.pullRequest);
+  };
+  const reviewRequestAuthority = (repository: RepositoryConfig, pullRequestNumber: number, headSha?: string) =>
+    freshReviewRequestAuthority(gateway, repository, pullRequestNumber, headSha);
+  const observationAuthority = async (
+    readGateway: GhGateway,
+    repository: RepositoryConfig,
+    pullRequestNumber: number,
+    headSha: string,
+    current: CoherentPullRequestObservation["pullRequest"],
+  ): Promise<Partial<CiObservation>> => {
+    const admitted = options.repositories.getActiveReviewJobForHead(repository.id, pullRequestNumber, headSha);
+    if (admitted?.requestAuthority === "manual")
+      return {
+        requestAuthority: "manual",
+        ...(admitted.requestEpoch === undefined
+          ? {}
+          : { requestEpoch: admitted.requestEpoch, reviewRequestAt: admitted.requestEpoch }),
+      };
+    if (admitted?.requestAuthority === "auto_self") {
+      await ensureSelfIdentity(readGateway);
+      if (
+        viewer.id === undefined ||
+        !/^[1-9][0-9]*$/.test(viewer.id) ||
+        current.authorLogin.toLowerCase() !== viewer.login.toLowerCase() ||
+        admitted.requestEpoch !==
+          makeAutoSelfReviewEpoch({
+            host: identityHost,
+            userId: viewer.id,
+            repositoryId: repository.id,
+            pullRequestNumber,
+            headSha,
+          })
+      )
+        return {};
+      return {
+        requestAuthority: "auto_self",
+        requestEpoch: admitted.requestEpoch,
+        autoSelfReviewUserId: viewer.id,
+        autoSelfReviewHost: identityHost,
+      };
+    }
+    if (admitted?.requestAuthority === "assignment")
+      return {
+        requestAuthority: "assignment",
+        ...(admitted.requestEpoch === undefined ? {} : { requestEpoch: admitted.requestEpoch }),
+      };
+    const projection = options.repositories
+      .listOpenReviewRequests(repository.id)
+      .find(
+        (request) =>
+          request.pullRequestNumber === pullRequestNumber && request.headSha.toLowerCase() === headSha.toLowerCase(),
+      );
+    if (projection?.requestAuthority === "assignment")
+      return {
+        requestAuthority: "assignment",
+        ...(projection.requestEpoch === undefined ? {} : { requestEpoch: projection.requestEpoch }),
+      };
+    if (!readGateway.listOpenPullRequests) return {};
+    const listed = await readGateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name });
+    const decision = await automaticDecision(readGateway, repository, pullRequestNumber, listed, current);
+    if (!decision.requested) return {};
+    const { requested: _, ...authority } = decision;
+    return authority;
   };
   /**
    * What completed-review discovery records for a pull request GitHub reports
@@ -586,6 +848,7 @@ async function createProductionRoleRuntime(
     ) {
       throw new Error("Authenticated GitHub completed-review evidence is unavailable");
     }
+    await ensureSelfIdentity(gateway);
     const storedSnapshots = options.repositories.listOpenCompletedReviewSnapshots();
     const terminalCandidates = options.repositories.listTerminalReviewCandidates(repository.id);
     const candidates = new Map<number, string>();
@@ -623,11 +886,11 @@ async function createProductionRoleRuntime(
       }
     }
     const candidateClasses: Array<Array<readonly [number, string]>> = [];
-    if (scope === "all" && gateway.listReviewRequestedPullRequests) {
+    if (scope === "all" && gateway.listOpenPullRequests) {
       candidateClasses.push(
-        (await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name })).map(
-          (pullRequest) => [pullRequest.number, pullRequest.headSha] as const,
-        ),
+        (await gateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name }))
+          .filter((pr) => relevantCandidate(repository, pr))
+          .map((pullRequest) => [pullRequest.number, pullRequest.headSha] as const),
       );
     }
     candidateClasses.push(
@@ -649,6 +912,16 @@ async function createProductionRoleRuntime(
         ),
       );
     }
+    // Listing order is stable, not a discovery cursor. Revisit least recently
+    // observed heads first in every class so followed PRs cannot starve behind
+    // repeatedly listed requests or remote completions.
+    const observedAt = new Map(
+      repositorySnapshots.map((snapshot) => [snapshot.pullRequestNumber, snapshot.observedAt ?? ""]),
+    );
+    for (const candidateClass of candidateClasses)
+      candidateClass.sort((left, right) =>
+        (observedAt.get(left[0]) ?? "").localeCompare(observedAt.get(right[0]) ?? ""),
+      );
     for (
       let index = 0;
       candidates.size < 100 && candidateClasses.some((candidateClass) => index < candidateClass.length);
@@ -677,9 +950,11 @@ async function createProductionRoleRuntime(
           gateway.getPullRequestReviewRequests!(pr),
         ]);
         const selfReview = current.authorLogin.toLowerCase() === viewerLogin;
-        const commentReviewAllowed = selfReview
-          ? repository.commentOnSelfReview !== false
-          : !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
+        const commentReviewAllowed =
+          selfReview || !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
+        // A later review on H2 must not erase verified COMMENT coverage when
+        // the current head returns to H1, even without any prior local history.
+        if (commentReviewAllowed) retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews);
         const latestRequest = requests
           .filter((request) => request.login.toLowerCase() === viewerLogin)
           .sort((left, right) => Date.parse(right.requestedAt) - Date.parse(left.requestedAt))[0];
@@ -732,7 +1007,9 @@ async function createProductionRoleRuntime(
             headSha,
             status: "RESOLVED" as const,
             reviewState,
-            ...(reviewState === "COMMENTED" ? { verifiedCommentReview: true } : {}),
+            ...(reviewState === "COMMENTED" && viewer.id !== undefined
+              ? { verifiedCommentReview: true, publisherUserId: viewer.id, githubHost: identityHost }
+              : {}),
             submittedAt: latestReview.submittedAt,
           };
         }
@@ -765,7 +1042,9 @@ async function createProductionRoleRuntime(
           headSha,
           status: "RESOLVED" as const,
           reviewState,
-          ...(reviewState === "COMMENTED" ? { verifiedCommentReview: true } : {}),
+          ...(reviewState === "COMMENTED" && viewer.id !== undefined
+            ? { verifiedCommentReview: true, publisherUserId: viewer.id, githubHost: identityHost }
+            : {}),
           submittedAt: latestReview.submittedAt,
         };
       } catch (error) {
@@ -836,6 +1115,13 @@ async function createProductionRoleRuntime(
           continue;
         }
         const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
+        const authority = await observationAuthority(
+          gateway,
+          repository,
+          entry.pullRequestNumber,
+          entry.headSha,
+          observed,
+        );
         options.repositories.insertOrGetReviewDescriptionSnapshot({
           repositoryId: repository.id,
           pullRequestNumber: entry.pullRequestNumber,
@@ -846,6 +1132,7 @@ async function createProductionRoleRuntime(
           projection: coherent.description.projection,
         });
         output.set(key, {
+          ...authority,
           repositoryId: repository.id,
           pullRequestNumber: entry.pullRequestNumber,
           headSha: entry.headSha,
@@ -924,6 +1211,20 @@ async function createProductionRoleRuntime(
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
       options.metrics?.api("refresh_ci", "success");
       const description = coherent.description;
+      const admittedManual = allowDraft
+        ? options.repositories.getActiveReviewJobForHead(repository.id, pullRequestNumber, headSha)
+        : undefined;
+      const authority = allowDraft
+        ? {
+            requestAuthority: "manual" as const,
+            ...(admittedManual?.requestEpoch === undefined
+              ? {}
+              : {
+                  requestEpoch: admittedManual.requestEpoch,
+                  reviewRequestAt: admittedManual.requestEpoch,
+                }),
+          }
+        : await observationAuthority(readGateway, repository, pullRequestNumber, headSha, observed);
       options.repositories.insertOrGetReviewDescriptionSnapshot({
         repositoryId: repository.id,
         pullRequestNumber,
@@ -934,6 +1235,7 @@ async function createProductionRoleRuntime(
         projection: description.projection,
       });
       return {
+        ...authority,
         repositoryId: repository.id,
         pullRequestNumber,
         headSha,
@@ -1117,24 +1419,17 @@ async function createProductionRoleRuntime(
           const current = await gateway.getPullRequest(reviewRef);
           const headSha = current.headRefOid.toLowerCase();
           const login = authenticated.login.toLowerCase();
-          if (
-            headSha === job.headSha.toLowerCase() ||
-            current.state !== "OPEN" ||
-            current.isDraft ||
-            !current.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login) ||
-            (current.authorLogin.toLowerCase() === login && repository.commentOnSelfReview === false)
-          )
-            return;
-          const observation = await refreshCi(
-            { ...repository, enabled: true },
+          if (headSha === job.headSha.toLowerCase() || current.state !== "OPEN" || current.isDraft) return;
+          const admissionRepository: RepositoryConfig = { ...repository, enabled: repository.enabled === true };
+          const observation = await refreshCi(admissionRepository, job.pullRequestNumber, headSha, false, gateway);
+          if (!observation || observation.status === "CANCELLED") return;
+          const request = await freshReviewRequestAuthority(
+            gateway,
+            admissionRepository,
             job.pullRequestNumber,
             headSha,
-            false,
-            gateway,
           );
-          if (!observation || observation.status === "CANCELLED") return;
-          const request = await freshReviewRequestAuthority(gateway, repository, job.pullRequestNumber, headSha, login);
-          if (request.kind !== "requested") return;
+          if (!request.requested || request.requestAuthority === undefined) return;
           const latest = await gateway.getPullRequest(reviewRef);
           signal.throwIfAborted();
           if (
@@ -1142,8 +1437,10 @@ async function createProductionRoleRuntime(
             latest.baseRefOid.toLowerCase() !== observation.baseSha?.toLowerCase() ||
             latest.state !== "OPEN" ||
             latest.isDraft ||
-            !latest.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login) ||
-            (latest.authorLogin.toLowerCase() === login && repository.commentOnSelfReview === false) ||
+            (request.requestAuthority === "assignment"
+              ? !latest.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login)
+              : latest.authorLogin.toLowerCase() !== login) ||
+            latest.authorLogin.toLowerCase() !== current.authorLogin.toLowerCase() ||
             typeof latest.title !== "string" ||
             typeof latest.body !== "string" ||
             createDescriptionObservationV1({ title: latest.title, body: latest.body }).observedDescriptionDigest !==
@@ -1156,17 +1453,49 @@ async function createProductionRoleRuntime(
             repositoryId: repository.id,
             pullRequestNumber: job.pullRequestNumber,
             headSha,
-            requestedAt: request.requestEpoch,
+            requestEpoch: request.requestEpoch,
+            requestAuthority: request.requestAuthority,
+            ...(request.requestAuthority === "assignment" ? { requestedAt: request.requestEpoch } : {}),
+            ...(request.autoSelfReviewUserId === undefined
+              ? {}
+              : { autoSelfReviewUserId: request.autoSelfReviewUserId }),
+            ...(request.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: request.autoSelfReviewHost }),
             source: "poll",
           });
-          processCiObservation(options.repositories, { ...observation, reviewRequestAt: request.requestEpoch });
+          const { requested: _, ...authority } = request;
+          processCiObservation(options.repositories, { ...observation, ...authority });
         } catch (error) {
           if (!reviewAborter.signal.aborted)
             new StructuredLogger().error("unable to admit replacement review head", { error, jobId: job.id });
         }
       };
+      const matchesAutoPrincipal = (
+        target: CoherentPullRequestObservation["pullRequest"],
+        authenticated: { readonly id?: string; readonly login: string },
+      ): boolean =>
+        authenticated.id !== undefined &&
+        /^[1-9][0-9]*$/.test(authenticated.id) &&
+        target.authorLogin.toLowerCase() === authenticated.login.toLowerCase() &&
+        job.requestEpoch ===
+          makeAutoSelfReviewEpoch({
+            host: identityHost,
+            userId: authenticated.id,
+            repositoryId: repository.id,
+            pullRequestNumber: job.pullRequestNumber,
+            headSha: job.headSha,
+          });
       let pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
       try {
+        if (job.requestAuthority === "auto_self") {
+          const authenticated = await gateway.verifyUser(credential.login);
+          if (authenticated.id !== viewer.id || !authenticated.id)
+            return detailFailure(
+              "request_not_active",
+              "Automatic self-review publisher identity changed.",
+              "stale_request",
+            );
+          viewer = authenticated;
+        }
         pr = await gateway.getPullRequest(reviewRef);
       } catch (error) {
         const deferred = deferredGitHubRead(error);
@@ -1181,11 +1510,10 @@ async function createProductionRoleRuntime(
         await admitLatestHead();
         return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
       }
-      const selfReview = pr.authorLogin.toLowerCase() === viewer.login.toLowerCase();
-      if (selfReview && repository.commentOnSelfReview === false)
+      if (job.requestAuthority === "auto_self" && !matchesAutoPrincipal(pr, viewer))
         return detailFailure(
-          "self_review_unpublishable",
-          "Self-review comments are disabled for this repository.",
+          "request_not_active",
+          "Automatic self-review principal no longer matches.",
           "stale_request",
         );
       if (pr.isDraft && job.requestAuthority !== "manual")
@@ -1194,6 +1522,7 @@ async function createProductionRoleRuntime(
         return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
       if (
         job.requestAuthority !== "manual" &&
+        job.requestAuthority !== "auto_self" &&
         options.repositories.hasEffectiveFormalReview(
           repository.id,
           job.pullRequestNumber,
@@ -1236,17 +1565,14 @@ async function createProductionRoleRuntime(
         await recordEndedPullRequest(gateway, repository, job.pullRequestNumber, coherent.pullRequest);
         return detailFailure("pull_request_closed", "Pull request was closed or merged.", "stale_request");
       }
-      if (coherent.pullRequest.isDraft && job.requestAuthority !== "manual")
-        return detailFailure("pull_request_draft", "Pull request is a draft.", "stale_request");
-      if (
-        coherent.pullRequest.authorLogin.toLowerCase() === viewer.login.toLowerCase() &&
-        repository.commentOnSelfReview === false
-      )
+      if (job.requestAuthority === "auto_self" && !matchesAutoPrincipal(coherent.pullRequest, viewer))
         return detailFailure(
-          "self_review_unpublishable",
-          "Self-review comments are disabled for this repository.",
+          "request_not_active",
+          "Automatic self-review principal changed during observation.",
           "stale_request",
         );
+      if (coherent.pullRequest.isDraft && job.requestAuthority !== "manual")
+        return detailFailure("pull_request_draft", "Pull request is a draft.", "stale_request");
       if (
         !job.claimToken ||
         !job.evidenceEpoch ||
@@ -1766,8 +2092,11 @@ async function createProductionRoleRuntime(
               return reject("pull_request_closed");
             }
             if (target.isDraft && job.requestAuthority !== "manual") return reject("pull_request_draft");
+            if (job.requestAuthority === "auto_self" && !matchesAutoPrincipal(target, authenticated))
+              return reject("request_not_active");
             if (
               job.requestAuthority !== "manual" &&
+              job.requestAuthority !== "auto_self" &&
               options.repositories.hasEffectiveFormalReview(
                 repository.id,
                 job.pullRequestNumber,
@@ -1785,8 +2114,14 @@ async function createProductionRoleRuntime(
               return reject("controller_policy_changed");
             const login = authenticated.login.toLowerCase();
             const currentSelf = target.authorLogin.toLowerCase() === login;
-            if (currentSelf && finalRepository.commentOnSelfReview === false)
-              return reject("self_review_unpublishable");
+            // Remote completion may arrive after admission while analysis is
+            // running. Retain it through the same provenance API used by
+            // discovery; the native fence still rechecks local coverage.
+            if (
+              job.requestAuthority === "auto_self" &&
+              (await verifyHeadCommentCompletion(gateway, finalRepository, job.pullRequestNumber, job.headSha))
+            )
+              return reject("request_not_active");
             reviewAborter.signal.throwIfAborted();
             if (currentSelf) return { commentReason: "self_authored" };
             if (target.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login))
@@ -1850,7 +2185,6 @@ async function createProductionRoleRuntime(
                   controller_policy_changed: "policy changed",
                   publication_marker_absent: "request no longer active",
                   publication_authority_mismatch: "request no longer active",
-                  self_review_unpublishable: "self-review issue comments cannot be bound",
                 };
                 throw new PublicationFailure("preflight", reasons[disposition ?? "request_not_active"]);
               }
@@ -2139,7 +2473,7 @@ async function createProductionRoleRuntime(
       if (failure !== undefined) throw failure;
     },
     reconcileClosedPullRequest,
-    isReviewRequested: reviewRequestAuthority,
+    automaticReviewEligibility: reviewRequestAuthority,
     refreshCi,
     refreshCiBatch,
     discoverCompletedReviews,
@@ -2186,28 +2520,32 @@ async function createProductionRoleRuntime(
       };
     },
     async discoverOpenPullRequests(repository, pass): Promise<readonly CiObservation[]> {
-      if (repository.provider !== "github" || !gateway.listReviewRequestedPullRequests)
+      if (repository.provider !== "github" || !gateway.listOpenPullRequests)
         throw new Error("Authenticated GitHub review-request discovery is unavailable");
-      const pullRequests = await gateway.listReviewRequestedPullRequests({
+      const pullRequests = await gateway.listOpenPullRequests({
         owner: repository.owner,
         repo: repository.name,
       });
+      await ensureSelfIdentity(gateway);
       const viewerLogin = viewer.login.toLowerCase();
+      const durable = options.repositories.getRepository(repository.id);
       // A light pass re-reads only listed entries whose head, base, draft state or viewer
       // assignment differs from the listing the lifecycle last applied. Callers without
       // a pass read everything.
       const listingKey = (pr: (typeof pullRequests)[number]): string =>
         `${pr.headSha.toLowerCase()}:${pr.baseSha.toLowerCase()}:${pr.draft === true}:${
           pr.requestedReviewers?.some((login) => login.toLowerCase() === viewerLogin) === true
-        }`;
-      const toRead = pullRequests.filter((pr) => {
-        if (pass === undefined || pass.full || pass.previous?.get(pr.number) !== listingKey(pr)) return true;
-        pass.unchanged.add(`${pr.number}:${pr.headSha.toLowerCase()}`);
-        return false;
-      });
+        }:${pr.authorLogin?.toLowerCase() ?? ""}:${durable?.listed}:${durable?.enabled}:${durable?.autoSelfReview}:${durable?.githubHost}:${viewer.id ?? ""}`;
+      const toRead = pullRequests
+        .filter((pr) => relevantCandidate(repository, pr))
+        .filter((pr) => {
+          if (pass === undefined || pass.full || pass.previous?.get(pr.number) !== listingKey(pr)) return true;
+          pass.unchanged.add(`${pr.number}:${pr.headSha.toLowerCase()}`);
+          return false;
+        });
       const requested: {
         readonly pr: (typeof pullRequests)[number];
-        readonly requestedAt: string | undefined;
+        readonly authority: AutomaticEligibility;
         readonly description?: ReturnType<typeof createDescriptionObservationV1>;
       }[] = [];
       let next = 0;
@@ -2216,11 +2554,20 @@ async function createProductionRoleRuntime(
           const index = next++;
           const pr = toRead[index];
           if (pr === undefined) return;
-          const current = await gateway.getPullRequest({
-            owner: repository.owner,
-            repo: repository.name,
-            number: pr.number,
-          });
+          const autoCandidate = !pr.requestedReviewers?.some((login) => login.toLowerCase() === viewerLogin);
+          // An incoherent candidate makes the repository pass uncertain, not
+          // successfully absent. Let the lifecycle preserve its projection,
+          // record failure health and discard the listing cache for retry.
+          const coherent = autoCandidate
+            ? await observeCoherentPullRequest(gateway, repository, pr.number, pr.headSha)
+            : undefined;
+          const current =
+            coherent?.pullRequest ??
+            (await gateway.getPullRequest({
+              owner: repository.owner,
+              repo: repository.name,
+              number: pr.number,
+            }));
           options.repositories.recordPullRequestAuthor(repository.id, pr.number, current.authorLogin);
           const exactOpen =
             current.state.toUpperCase() === "OPEN" &&
@@ -2231,12 +2578,12 @@ async function createProductionRoleRuntime(
             typeof current.title === "string" && typeof current.body === "string"
               ? createDescriptionObservationV1({ title: current.title, body: current.body })
               : undefined;
-          const decision = exactOpen
-            ? await reviewRequestDecision(gateway, repository, pr.number, pullRequests, pr.headSha)
-            : undefined;
+          const authority = exactOpen
+            ? await automaticDecision(gateway, repository, pr.number, pullRequests, current)
+            : notRequested;
           requested.push({
             pr,
-            requestedAt: decision?.kind === "requested" ? decision.requestEpoch : undefined,
+            authority,
             ...(description === undefined ? {} : { description }),
           });
           await new Promise<void>((resolve) => setImmediate(resolve));
@@ -2244,32 +2591,41 @@ async function createProductionRoleRuntime(
       };
       await Promise.all(Array.from({ length: Math.min(4, toRead.length) }, () => worker()));
       for (const pr of pullRequests) pass?.listing.set(pr.number, listingKey(pr));
-      return requested
-        .filter(({ requestedAt }) => requestedAt !== undefined)
-        .map(({ pr, requestedAt, description }) => ({
-          repositoryId: repository.id,
-          pullRequestNumber: pr.number,
-          headSha: pr.headSha,
-          status: "PENDING" as const,
-          ...(requestedAt === undefined ? {} : { reviewRequestAt: requestedAt }),
-          baseSha: pr.baseSha,
-          reviewConfigId: storedReviewConfigId(repository),
-          policyDigest,
-          ...(description === undefined
-            ? {}
-            : {
-                snapshotKey: makeDescriptionSnapshotKey({
-                  repositoryId: repository.id,
-                  pullRequestNumber: pr.number,
-                  headSha: pr.headSha,
-                  baseSha: pr.baseSha,
+      return requested.flatMap(({ pr, authority, description }) => {
+        if (!authority.requested || authority.requestAuthority === undefined) return [];
+        return [
+          {
+            repositoryId: repository.id,
+            pullRequestNumber: pr.number,
+            headSha: pr.headSha,
+            status: "PENDING" as const,
+            requestEpoch: authority.requestEpoch,
+            requestAuthority: authority.requestAuthority,
+            ...(authority.requestAuthority === "assignment" ? { reviewRequestAt: authority.requestEpoch } : {}),
+            ...(authority.autoSelfReviewUserId === undefined
+              ? {}
+              : { autoSelfReviewUserId: authority.autoSelfReviewUserId }),
+            ...(authority.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: authority.autoSelfReviewHost }),
+            baseSha: pr.baseSha,
+            reviewConfigId: storedReviewConfigId(repository),
+            policyDigest,
+            ...(description === undefined
+              ? {}
+              : {
+                  snapshotKey: makeDescriptionSnapshotKey({
+                    repositoryId: repository.id,
+                    pullRequestNumber: pr.number,
+                    headSha: pr.headSha,
+                    baseSha: pr.baseSha,
+                    observedDescriptionDigest: description.observedDescriptionDigest,
+                  }),
                   observedDescriptionDigest: description.observedDescriptionDigest,
+                  projectionDigest: description.projection.projectionDigest,
+                  intentProjection: description.projection,
                 }),
-                observedDescriptionDigest: description.observedDescriptionDigest,
-                projectionDigest: description.projection.projectionDigest,
-                intentProjection: description.projection,
-              }),
-        }));
+          },
+        ];
+      });
     },
     diagnose: ({ component, error }) =>
       new StructuredLogger().error("production daemon worker failed", { component, error }),

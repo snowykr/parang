@@ -9,17 +9,19 @@ import {
   startDaemonReviewPaths,
 } from "../src/cli/daemon/run.js";
 import { runCli } from "../src/cli/main.js";
-import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError, isGhNotFound } from "../src/github-user/gh-gateway-repository.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { deferClaimedReview } from "./fixtures/repositories.js";
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
@@ -47,7 +49,6 @@ const repositoryRow = (id: string, name: string, useWebhook = false) => ({
   defaultBranch: "main",
   enabled: true,
   githubHost: "github.com",
-  reviewConfigId: "c".repeat(64),
   policyDigest: gjcReviewPolicyDigest(),
   requirePassedCi: true,
   useWebhook,
@@ -56,13 +57,22 @@ const repositoryRow = (id: string, name: string, useWebhook = false) => ({
 /** What GitHub says about pull request 7 of one repository; `fail` makes every read of the repository throw. */
 interface Live {
   requested: boolean;
+  authorLogin?: string;
+  listedAuthorLogin?: string;
+  listedBaseSha?: string;
+  headSha?: string;
+  draft?: boolean;
+  pullRequestState?: string;
+  body?: string;
   checks: Check[];
   fail?: Error | undefined;
   /** Makes only CI reads of the repository throw. */
   ciFail?: Error | undefined;
+  /** Rejects the coherent observation without changing the open PR listing. */
+  coherentFail?: Error | undefined;
 }
 
-async function makeWorld(names: readonly string[], options: { useWebhook?: boolean } = {}) {
+async function makeWorld(names: readonly string[], options: { useWebhook?: boolean; reviewConfigId?: string } = {}) {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   const live = new Map<string, Live>(names.map((name) => [name, { requested: true, checks: [...PASSED] }]));
@@ -74,33 +84,42 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
   };
   const pullRequest = (repo: string) => ({
     number: 7,
-    headRefOid: HEAD,
+    headRefOid: state(repo).headSha ?? HEAD,
     baseRefOid: BASE,
     baseRefName: "main",
     title: "Fixture",
-    body: "Fixture body",
-    authorLogin: "contributor",
+    body: state(repo).body ?? "Fixture body",
+    authorLogin: state(repo).authorLogin ?? "contributor",
     requestedReviewers: state(repo).requested ? ["reviewer"] : [],
-    state: "OPEN",
-    isDraft: false,
+    state: state(repo).pullRequestState ?? "OPEN",
+    isDraft: state(repo).draft ?? false,
     mergeable: "MERGEABLE" as const,
   });
   const gateway = {
     verifyUser: async () => ({ login: "reviewer", id: "101" }),
     getPullRequest: async ({ repo }: { repo: string }) => pullRequest(repo),
-    getCoherentPullRequestObservation: async ({ repo }: { repo: string }) => ({
-      pullRequest: pullRequest(repo),
-      checks: (() => {
-        if (state(repo).ciFail !== undefined) throw state(repo).ciFail;
-        return [...state(repo).checks];
-      })(),
-      description: createDescriptionObservationV1({ title: "Fixture", body: "Fixture body" }),
-    }),
-    listReviewRequestedPullRequests: async ({ repo }: { repo: string }) => {
+    getCoherentPullRequestObservation: async ({ repo }: { repo: string }) => {
+      if (state(repo).coherentFail !== undefined) throw state(repo).coherentFail;
+      return {
+        pullRequest: pullRequest(repo),
+        checks: (() => {
+          if (state(repo).ciFail !== undefined) throw state(repo).ciFail;
+          return [...state(repo).checks];
+        })(),
+        description: createDescriptionObservationV1({ title: "Fixture", body: state(repo).body ?? "Fixture body" }),
+      };
+    },
+    listOpenPullRequests: async ({ repo }: { repo: string }) => {
       listed.push(repo);
-      return state(repo).requested
-        ? [{ number: 7, headSha: HEAD, baseSha: BASE, requestedReviewers: ["reviewer"] }]
-        : [];
+      return [
+        {
+          number: 7,
+          headSha: state(repo).headSha ?? HEAD,
+          baseSha: state(repo).listedBaseSha ?? BASE,
+          authorLogin: state(repo).listedAuthorLogin ?? state(repo).authorLogin ?? "contributor",
+          requestedReviewers: state(repo).requested ? ["reviewer"] : [],
+        },
+      ];
     },
     getPullRequestReviewRequests: async ({ repo }: { repo: string }) =>
       state(repo).requested ? [{ login: "reviewer", requestedAt: "2026-09-03T00:00:00.000Z" }] : [],
@@ -111,7 +130,10 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
     getPullRequestCommitShas: async () => [HEAD],
     run: async () => ({ exitCode: 0, stdout: JSON.stringify([[]]), stderr: "" }),
   } as unknown as GhGateway;
-  const rows = names.map((name, index) => repositoryRow(`repo-${index}`, name, options.useWebhook));
+  const rows = names.map((name, index) => {
+    const row = repositoryRow(`repo-${index}`, name, options.useWebhook);
+    return { ...row, reviewConfigId: options.reviewConfigId ?? policyReviewConfigId(row, "github.com") };
+  });
   for (const row of rows) repositories.upsertRepository(row);
   const config = { providers: { github: {} }, repositories: rows };
   const control = await createProductionControlRuntime({
@@ -278,6 +300,89 @@ async function until(condition: () => boolean): Promise<boolean> {
   return condition();
 }
 
+test.each(["head_drift", "description_drift"] as const)(
+  "an incoherent %s discovery preserves the pending projection, reports failure and retries the next unchanged light pass",
+  async (kind) => {
+    const w = await makeWorld(["widget"]);
+    try {
+      const live = w.live.get("widget")!;
+      live.requested = false;
+      live.authorLogin = "reviewer";
+      live.checks = [...RUNNING];
+      await w.controlPass();
+      const projected = w.repositories.listOpenReviewRequests("repo-0")[0]!;
+      expect(projected.requestAuthority).toBe("auto_self");
+      expect(projected.headSha).toBe(HEAD);
+      expect(w.jobs()).toEqual([]);
+      const failure = new CoherentPullRequestObservationError(kind);
+      live.coherentFail = failure;
+      const passes: { full: boolean; previous: boolean }[] = [];
+      let releaseRetry!: () => void;
+      const retryReady = new Promise<void>((resolve) => {
+        releaseRetry = resolve;
+      });
+      const stop = startDaemonLifecycle(
+        w.repositories,
+        {
+          ...w.control,
+          reconciliationIntervalMs: 10,
+          diagnose: ({ error }) => w.diagnostics.push(String(error)),
+          discoverOpenPullRequests: async (row, pass) => {
+            passes.push({ full: pass!.full, previous: pass!.previous !== undefined });
+            if (passes.length === 2) await retryReady;
+            return w.control.discoverOpenPullRequests!(row, pass);
+          },
+        },
+        createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+      );
+      try {
+        await stop.startupReady;
+        expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([projected]);
+        expect(w.jobs()).toEqual([]);
+        expect(w.diagnostics.some((message) => message.includes(failure.message))).toBeTrue();
+        const failed = (await w.http("/dashboard/api/repositories/status")) as {
+          repositories: {
+            id: string;
+            discoveryErrors: { component: string; kind: string; lastAttemptAt: string; lastSuccessAt: string }[];
+          }[];
+        };
+        expect(failed.repositories[0]?.discoveryErrors).toEqual([
+          {
+            component: "open_prs",
+            kind: "error",
+            lastAttemptAt: expect.any(String),
+            lastSuccessAt: expect.any(String),
+          },
+        ]);
+        // The listing and all scheduling flags stay unchanged. Only the
+        // authenticated coherent read recovers on the very next light cadence.
+        live.coherentFail = undefined;
+        live.checks = [...PASSED];
+        releaseRetry();
+        expect(await until(() => w.jobs().length === 1)).toBeTrue();
+        expect(passes.slice(0, 2)).toEqual([
+          { full: true, previous: false },
+          { full: false, previous: false },
+        ]);
+        expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([
+          { ...projected, observedAt: expect.any(String) },
+        ]);
+        expect(
+          w.database.sqlite.query("SELECT state, request_authority, request_epoch FROM review_jobs").all(),
+        ).toEqual([{ state: "QUEUED", request_authority: "auto_self", request_epoch: projected.requestEpoch }]);
+        const recovered = (await w.http("/dashboard/api/repositories/status")) as typeof failed;
+        expect(recovered.repositories[0]?.discoveryErrors).toEqual([]);
+      } finally {
+        releaseRetry();
+        await stop();
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
 test(
   "a check_suite completed webhook admits the requested review without waiting for a poll",
   async () => {
@@ -343,6 +448,365 @@ test(
         await daemon.stop();
       }
     } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "self-authored discovery carries automatic authority through running CI and a passed check webhook",
+  async () => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    w.live.get("widget")!.authorLogin = "reviewer";
+    w.live.get("widget")!.checks = [...RUNNING];
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      expect(w.jobs()).toEqual([]);
+      const projected = w.repositories.listOpenReviewRequests("repo-0")[0]!;
+      expect(projected).toMatchObject({
+        requestAuthority: "auto_self",
+        autoSelfReviewUserId: "101",
+        autoSelfReviewHost: "github.com",
+      });
+      expect(Number.isFinite(Date.parse(projected.requestEpoch!))).toBeTrue();
+      w.live.get("widget")!.checks = [...PASSED];
+      await daemon.dispatchWebhook({
+        deliveryId: "self-ci-passed",
+        event: "check_run",
+        payload: {
+          action: "completed",
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          check_run: { head_sha: HEAD },
+        },
+      } as never);
+      expect(await until(() => w.jobs().length === 1)).toBeTrue();
+      expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toMatchObject({
+        requestAuthority: "auto_self",
+        requestEpoch: projected.requestEpoch,
+        state: "QUEUED",
+      });
+      expect(w.diagnostics).toEqual([]);
+    } finally {
+      await daemon.stop();
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "auto scheduling OFF preserves admitted self authority, epoch and claim while CI still refreshes",
+  async () => {
+    const w = await makeWorld(["widget"]);
+    try {
+      w.live.get("widget")!.requested = false;
+      w.live.get("widget")!.authorLogin = "reviewer";
+      await w.controlPass();
+      const before = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
+      expect(before).toMatchObject({ requestAuthority: "auto_self", state: "QUEUED" });
+      expect((await w.cli(["repo", "update", "repo-0", "--auto-self-review", "false"])).exit).toBe(0);
+      await w.controlPass();
+      expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toEqual(before);
+      expect(w.repositories.listOpenReviewRequests("repo-0")).toMatchObject([
+        {
+          headSha: HEAD,
+          requestAuthority: "auto_self",
+          requestEpoch: before.requestEpoch,
+          autoSelfReviewUserId: "101",
+          autoSelfReviewHost: "github.com",
+        },
+      ]);
+      const claimed = w.repositories.claimNextReviewJob();
+      expect(claimed).toMatchObject({
+        id: before.id,
+        requestAuthority: "auto_self",
+        requestEpoch: before.requestEpoch,
+        state: "RUNNING",
+      });
+      w.live.get("widget")!.checks = [...RUNNING];
+      await w.controlPass();
+      expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toMatchObject({
+        id: before.id,
+        requestAuthority: "auto_self",
+        requestEpoch: before.requestEpoch,
+        state: "RUNNING",
+      });
+      // The active-head projection deliberately omits the lease token; inspect
+      // its durable owner to prove scheduling OFF did not revoke the claim.
+      expect(w.database.sqlite.query("SELECT claim_token FROM review_jobs WHERE id = ?").get(before.id)).toEqual({
+        claim_token: claimed!.claimToken,
+      });
+      expect(
+        w.database.sqlite.query("SELECT status, running FROM ci_snapshots WHERE repository_id = 'repo-0'").get(),
+      ).toEqual({ status: "PENDING", running: 1 });
+      expect(w.diagnostics).toEqual([]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const state of ["QUEUED", "RUNNING", "RETRY"] as const) {
+  test(
+    `OFF discovery preserves admitted ${state} self work through canonical identity recovery`,
+    async () => {
+      const w = await makeWorld(["widget", "fresh"], { reviewConfigId: "0".repeat(64) });
+      try {
+        for (const live of w.live.values()) {
+          live.requested = false;
+          live.authorLogin = "reviewer";
+        }
+        w.live.get("fresh")!.checks = [...RUNNING];
+        await w.controlPass();
+        const admitted = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
+        expect(admitted).toMatchObject({ requestAuthority: "auto_self", state: "QUEUED" });
+        const claimed = state === "QUEUED" ? undefined : w.repositories.claimNextReviewJob();
+        if (state !== "QUEUED" && !claimed?.claimToken) throw new Error("expected admitted self claim");
+        if (state === "RETRY") expect(deferClaimedReview(w.repositories, claimed!)).toBeTrue();
+        const before = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
+        const projected = w.repositories.listOpenReviewRequests("repo-0")[0]!;
+        for (const repository of w.repositories.listRepositories())
+          w.repositories.upsertRepository({ ...repository, autoSelfReview: false });
+        w.live.get("fresh")!.checks = [...PASSED];
+
+        // The real lifecycle must retain the projection before canonical startup recovery.
+        await w.controlPass();
+        expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toEqual(before);
+        expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([
+          { ...projected, observedAt: expect.any(String) },
+        ]);
+        expect(w.repositories.listOpenReviewRequests("repo-1")).toEqual([]);
+        expect(w.repositories.getActiveReviewJobForHead("repo-1", 7, HEAD)).toBeUndefined();
+        expect(
+          await w.control.automaticReviewEligibility!(
+            policyRepository(w.repositories.getRepository("repo-1")!),
+            7,
+            HEAD,
+          ),
+        ).toMatchObject({ requested: false });
+
+        const repository = w.repositories.getRepository("repo-0")!;
+        const canonical = policyReviewConfigId(repository, "github.com");
+        expect(
+          w.repositories.reconcileRepositoryPolicy("repo-0", canonical, gjcReviewPolicyDigest(), "github.com"),
+        ).toBeTrue();
+        const replacement = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
+        expect(replacement).toMatchObject({
+          state: "QUEUED",
+          headSha: HEAD,
+          baseSha: BASE,
+          requestAuthority: "auto_self",
+          requestEpoch: before.requestEpoch,
+          reviewConfigId: canonical,
+          policyDigest: before.policyDigest,
+          ciFingerprint: before.ciFingerprint,
+          observedDescriptionDigest: before.observedDescriptionDigest,
+          projectionDigest: before.projectionDigest,
+        });
+        expect(replacement.id).not.toBe(before.id);
+        expect(replacement.evidenceEpoch).not.toBe(before.evidenceEpoch);
+        expect(w.repositories.listOpenReviewRequests("repo-0")[0]).toMatchObject({
+          requestAuthority: "auto_self",
+          requestEpoch: before.requestEpoch,
+          autoSelfReviewUserId: "101",
+          autoSelfReviewHost: "github.com",
+        });
+        if (state === "RUNNING")
+          expect(w.repositories.heartbeatReviewJob(claimed!.id, claimed!.claimToken!)).toBe("revoked");
+        await w.controlPass();
+        const running = w.repositories.claimNextReviewJob();
+        expect(running).toMatchObject({
+          id: replacement.id,
+          state: "RUNNING",
+          requestAuthority: "auto_self",
+          requestEpoch: before.requestEpoch,
+          evidenceEpoch: replacement.evidenceEpoch,
+        });
+        expect(w.jobs()).toEqual([
+          { repository_id: "repo-0", state: "CANCELLED" },
+          { repository_id: "repo-0", state: "RUNNING" },
+        ]);
+        expect(w.diagnostics).toEqual([]);
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+}
+
+for (const unsafe of [
+  "new_head",
+  "base",
+  "author",
+  "host",
+  "closed",
+  "draft",
+  "disabled",
+  "unlisted",
+  "principal",
+  "description",
+  "ci",
+] as const) {
+  test(
+    `OFF discovery continuation rejects ${unsafe} instead of admitting fresh self work`,
+    async () => {
+      const w = await makeWorld(["widget"]);
+      try {
+        const live = w.live.get("widget")!;
+        live.requested = false;
+        live.authorLogin = "reviewer";
+        await w.controlPass();
+        const admitted = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
+        const repository = w.repositories.getRepository("repo-0")!;
+        w.repositories.upsertRepository({ ...repository, autoSelfReview: false });
+        if (unsafe === "new_head") live.headSha = "f".repeat(40);
+        if (unsafe === "base") live.listedBaseSha = "f".repeat(40);
+        if (unsafe === "author") {
+          live.listedAuthorLogin = "reviewer";
+          live.authorLogin = "contributor";
+        }
+        if (unsafe === "host")
+          w.database.sqlite
+            .query("UPDATE repositories SET github_host = ? WHERE id = ?")
+            .run("github.example", "repo-0");
+        if (unsafe === "closed") live.pullRequestState = "CLOSED";
+        if (unsafe === "draft") live.draft = true;
+        if (unsafe === "disabled")
+          w.repositories.upsertRepository({ ...repository, autoSelfReview: false, enabled: false });
+        if (unsafe === "unlisted") w.repositories.removeRepository("repo-0");
+        if (unsafe === "principal")
+          w.database.sqlite
+            .query("UPDATE review_jobs SET request_epoch = ? WHERE id = ?")
+            .run("wrong-principal", admitted.id);
+        if (unsafe === "description") live.coherentFail = new CoherentPullRequestObservationError("description_drift");
+        if (unsafe === "ci") live.ciFail = new Error("CI evidence unavailable");
+        if (unsafe === "description" || unsafe === "ci")
+          await expect(w.control.discoverOpenPullRequests!(policyRepository(repository))).rejects.toThrow();
+        else expect(await w.control.discoverOpenPullRequests!(policyRepository(repository))).toEqual([]);
+        if (unsafe === "new_head")
+          expect(
+            await w.control.automaticReviewEligibility!(policyRepository(repository), 7, live.headSha!),
+          ).toMatchObject({
+            requested: false,
+          });
+        expect(w.jobs()).toHaveLength(1);
+        expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, live.headSha ?? HEAD)?.id).toBe(
+          unsafe === "new_head" ? undefined : admitted.id,
+        );
+      } finally {
+        w.close();
+      }
+    },
+    T,
+  );
+}
+
+test(
+  "assignment withdrawal retains an independent self projection and never changes its admitted authority",
+  async () => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    w.live.get("widget")!.authorLogin = "reviewer";
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      const before = w.repositories.listOpenReviewRequests("repo-0")[0]!;
+      const admitted = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
+      await daemon.dispatchWebhook({
+        deliveryId: "self-assignment-withdrawal",
+        event: "pull_request",
+        payload: {
+          action: "review_request_removed",
+          requested_reviewer: { login: "reviewer" },
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: HEAD } },
+        },
+      } as never);
+      expect(w.repositories.listOpenReviewRequests("repo-0")[0]).toMatchObject({
+        requestAuthority: "auto_self",
+        requestEpoch: before.requestEpoch,
+        autoSelfReviewUserId: "101",
+        autoSelfReviewHost: "github.com",
+      });
+      expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toEqual(admitted);
+      expect(w.jobs()).toHaveLength(1);
+    } finally {
+      await daemon.stop();
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "description edits retain automatic self authority and deterministic epoch",
+  async () => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    w.live.get("widget")!.authorLogin = "reviewer";
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      const before = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
+      w.live.get("widget")!.body = "Updated authenticated intent";
+      await daemon.dispatchWebhook({
+        deliveryId: "self-description-edited",
+        event: "pull_request",
+        payload: {
+          action: "edited",
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: HEAD }, body: "Untrusted webhook body" },
+        },
+      } as never);
+      const after = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
+      expect(after).toMatchObject({
+        requestAuthority: "auto_self",
+        requestEpoch: before.requestEpoch,
+        state: "QUEUED",
+      });
+      expect(after.observedDescriptionDigest).toBe(
+        createDescriptionObservationV1({
+          title: "Fixture",
+          body: "Updated authenticated intent",
+        }).observedDescriptionDigest,
+      );
+      expect(after.observedDescriptionDigest).not.toBe(before.observedDescriptionDigest);
+      expect(w.jobs()).toHaveLength(1);
+      expect(w.diagnostics).toEqual([]);
+    } finally {
+      await daemon.stop();
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "webhook self-author payload cannot authorize a PR whose authenticated author is someone else",
+  async () => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      await daemon.dispatchWebhook({
+        deliveryId: "untrusted-self-author",
+        event: "pull_request",
+        payload: {
+          action: "opened",
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: HEAD }, user: { login: "reviewer", id: 101 } },
+        },
+      } as never);
+      expect(w.jobs()).toEqual([]);
+      expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([]);
+    } finally {
+      await daemon.stop();
       w.close();
     }
   },

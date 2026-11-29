@@ -28,6 +28,15 @@ async function capture(command: string[], cwd: string, env: Record<string, strin
 }
 
 test("isolated user-prefix executable supports every command outside the checkout and durable authenticated operations", async () => {
+  const source = new URL("..", import.meta.url).pathname;
+  const packageCache = Bun.spawnSync([process.execPath, "pm", "cache"], {
+    cwd: source,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (packageCache.exitCode !== 0) {
+    throw new Error(`Cannot locate Bun package cache: ${packageCache.stderr.toString()}`);
+  }
   const root = mkdtempSync(join(tmpdir(), "parang-installed-"));
   const home = join(root, "home");
   const prefix = join(home, "local");
@@ -41,11 +50,12 @@ test("isolated user-prefix executable supports every command outside the checkou
   const env = {
     HOME: home,
     PATH: `${join(prefix, "bin")}:${runtime}`,
+    // Isolate runtime HOME, not the locked-package cache populated by CI setup.
+    BUN_INSTALL_CACHE_DIR: packageCache.stdout.toString().trim(),
     PARANG_CONFIG_PATH: join(outside, "missing.toml"),
     PARANG_DATABASE_PATH: join(outside, "must-not-create.sqlite"),
     PARANG_CONTROL_CA_FILE: caPath,
   };
-  const source = new URL("..", import.meta.url).pathname;
   const installed = await capture([process.execPath, "run", "install:local", "--prefix", prefix], source, env);
   expect(installed.code).toBe(0);
   const executable = join(prefix, "bin", "parang");

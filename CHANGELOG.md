@@ -9,6 +9,33 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-11-29
+
+Self-authored PRs can now follow automatic review. New repository registrations
+start with Auto self-review ON, and the introductory migration enables existing
+registrations; later upgrades preserve saved OFF. Migration queues nothing, but
+the next discovery can admit eligible existing PRs. COMMENT publication no longer
+requires a separate permission, and the retired permission inputs are rejected.
+Update from 0.2.5 with `parang update` for a coordinated user-unit upgrade. For a
+direct-checkout upgrade, drain and stop both roles before changing code, start
+control for migration, then the matching worker, and restore concurrency last.
+
+### Added
+
+- Database-owned **Auto self-review** Settings switch and `repo update --auto-self-review true|false`. Authenticated authored OPEN, non-draft PRs can follow the existing automatic CI and commit-bound COMMENT review path without an assignment. New registrations default ON, and the initial scheduling-switch migration enables all existing repository rows; later upgrades preserve saved OFF. Migration schedules nothing, but the first successful discovery can queue eligible existing PRs. OFF stops only new automatic self admissions; admitted queued/running/retrying work continues, including recovery under a changed canonical policy identity, and relisting preserves saved OFF. Manual self-review remains available while OFF.
+- Durable `auto_self` authority and stable principal/host/exact-head identity, with positively verified COMMENT history checked at admission and the native publication fence to prevent automatic same-head repeats across restart, toggle and metadata changes. Manual and genuinely requested re-reviews remain available; unresolved POSTs retain read-only reconciliation barriers.
+
+### Changed
+
+- Self-authored reviews always publish as commit-bound native GitHub COMMENT reviews, without a separate permission. Removed the Self-review COMMENT setting, configuration/API property and CLI flag. Schema 97 drops only the obsolete database column, preserving saved Auto self-review preferences, admitted work and durable publication evidence; authenticated principal/host, authority, exact-head CI and publication fences remain enforced. Historical cancellations caused by the removed permission remain in review history; the CLI omits their retired completion code and execution history uses generic cancellation wording. Generic manual-job eligibility can still provide an Inactive/Retry card.
+- The Settings repository table no longer shows Queued/Pending CI counters; Overview queue metrics, repository reconciliation/error status and review scheduling are unchanged (#152).
+- Direct-checkout upgrades must drain and stop both roles before changing code or opening the shared database with a new build, then start control for migration, start the matching worker and restore concurrency last. Independent restarts apply only to the same build; the user-unit updater already coordinates the upgrade (#155).
+
+### Fixed
+
+- Authenticated PR description changes retire superseded queued auto-self reviews and their deferred pre-POST payloads through webhook, polling and restart discovery, even when Auto self-review is OFF or replacement CI is not ready. This does not admit replacement work while OFF or cancel unchanged admitted work; running reviews and unresolved POST ownership fences remain protected.
+- Embedded `update` help now documents launcher installation/refresh by update and rollback, the launcher path override and unrelated-file preservation. README, CLI and rollout guidance now also distinguish the launcher's `PARANG_ENV_FILE` selection from the update command's `--env-file`: a custom update file does not configure or persist the launcher's selection. Custom deployments must also configure the matching `EnvironmentFile` in both installed user units and reload systemd before update or rollback (#150, #151, #156).
+
 ## [0.2.5] - 2026-11-28
 
 `parang` now works on the host without a token: control commands run against the

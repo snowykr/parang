@@ -51,8 +51,7 @@ export type PublicationOutcome =
         | "review_config_changed"
         | "controller_policy_changed"
         | "publication_marker_absent"
-        | "publication_authority_mismatch"
-        | "self_review_unpublishable";
+        | "publication_authority_mismatch";
       readonly detail?: JsonValue;
     };
 
@@ -165,7 +164,6 @@ function preflightStaleCode(
   if (!(error instanceof PublicationFailure) || error.phase !== "preflight" || transientFailure(error))
     return undefined;
   const message = error.message;
-  if (/self-review issue comments cannot be bound/i.test(message)) return "self_review_unpublishable";
   if (/base(?:\s|$)/i.test(message)) return "base_changed";
   if (/request|no longer active|claim is no longer live/i.test(message)) return "request_not_active";
   if (/configuration changed/i.test(message)) return "review_config_changed";

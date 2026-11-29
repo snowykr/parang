@@ -664,7 +664,7 @@ test("repository operations validate before delegation and report removal as rem
     repository,
     outcome: "pending",
   });
-  expect(await service.execute("repo.update", { id: repository.id, patch: { commentOnSelfReview: false } })).toEqual({
+  expect(await service.execute("repo.update", { id: repository.id, patch: { autoSelfReview: false } })).toEqual({
     repository,
     outcome: "pending",
   });
@@ -702,6 +702,37 @@ test("repository operations validate before delegation and report removal as rem
     `remove:${repository.id}`,
     "remove:absent",
   ]);
+});
+
+test("repository policy updates reject the retired key and delegate automatic self-review scheduling", async () => {
+  const patches: unknown[] = [];
+  const { service } = fixture({
+    lifecycle: {
+      update: async (_id, patch) => {
+        patches.push(patch);
+        return { repository: { ...repository, ...patch }, outcome: "updated" };
+      },
+    },
+  });
+
+  for (const patch of [
+    { commentOnSelfReview: false },
+    { commentOnSelfReview: true },
+    { autoSelfReview: false, commentOnSelfReview: true },
+    { autoSelfReview: true, commentOnSelfReview: false },
+    { autoSelfReview: "false" },
+  ]) {
+    await expectControlError("repo.update", { id: repository.id, patch }, "USAGE", service);
+  }
+  expect(patches).toEqual([]);
+
+  for (const autoSelfReview of [false, true]) {
+    expect(await service.execute("repo.update", { id: repository.id, patch: { autoSelfReview } })).toEqual({
+      repository: { ...repository, autoSelfReview },
+      outcome: "updated",
+    });
+  }
+  expect(patches).toEqual([{ autoSelfReview: false }, { autoSelfReview: true }]);
 });
 
 test("control onboarding persists managed-owner repositories using canonical gateway metadata", async () => {

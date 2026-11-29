@@ -100,9 +100,9 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     name: repository.name,
     defaultBranch: repository.defaultBranch,
     enabled: repository.enabled ?? true,
+    autoSelfReview: repository.autoSelfReview !== false,
     requirePassedCi: requiresPassedCi(repository),
     requiredCiChecks: repository.requiredCiChecks ?? [],
-    commentOnSelfReview: repository.commentOnSelfReview !== false,
     useWebhook: repository.useWebhook === true,
     ciSource: repository.ciSource ?? "rest_check_runs",
 
@@ -135,10 +135,10 @@ export function createRepositoryHostBindingCliApi(
 
 const policyPatchKeys = [
   "enabled",
+  "autoSelfReview",
   "useWebhook",
   "requirePassedCi",
   "requiredCiChecks",
-  "commentOnSelfReview",
   "ciSource",
 ] as const;
 
@@ -152,7 +152,7 @@ function invalidPolicyPatch(patch: unknown): boolean {
   )
     return true;
   if (Object.keys(value).length === 0) return true;
-  for (const key of ["enabled", "useWebhook", "requirePassedCi", "commentOnSelfReview"] as const)
+  for (const key of ["enabled", "autoSelfReview", "useWebhook", "requirePassedCi"] as const)
     if (Object.hasOwn(value, key) && typeof value[key] !== "boolean") return true;
   if (Object.hasOwn(value, "requiredCiChecks")) {
     const checks = value.requiredCiChecks;
@@ -539,7 +539,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       const existingRepository = repositoryByIdentity(parsed);
       if (existingRepository !== undefined) {
         // An unlisted row (removed, or created by a manual review) goes back in
-        // the list as it is: same id, settings, identity and history.
+        // the list as it is: same id, settings (including autoSelfReview OFF),
+        // identity and history. Parsed defaults apply only to new registrations.
         if (
           existingRepository.listed !== false ||
           existingRepository.externalId.toLowerCase() !== parsed.externalId.toLowerCase() ||
@@ -620,8 +621,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           );
         // A repository that is not in the list (removed, or reviewed once
         // manually) is listed again as it is: same id, saved settings, review
-        // identity and history. Only the automatic-review switch is taken from
-        // the request; repo update changes the rest.
+        // identity and history, including autoSelfReview OFF. Only enabled is
+        // taken from the request; repo update changes the rest.
         options.repositories.relistRepository(existing.id, repository.enabled);
         return policy(repositoryById(existing.id)!);
       }

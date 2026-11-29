@@ -8,6 +8,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
   type DashboardCard,
+  makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
   type PublicationIntentV2Identity,
   publicationMarkerV2,
@@ -83,6 +84,7 @@ test("card status uses repository metadata casing and hyphens without changing d
   try {
     repositories.upsertRepository(policy);
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: policy.id,
       pullRequestNumber: 7,
       headSha: head("a"),
@@ -139,6 +141,7 @@ test("same-head CI readiness requires the policy that evaluated the observation"
     const nextConfig = policyReviewConfigId(nextPolicy, "github.com");
     repositories.upsertRepository({ ...originalPolicy, reviewConfigId: originalConfig });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 620,
       headSha: sha,
@@ -183,6 +186,7 @@ test("unknown latest CI provenance cannot reuse older authorized evidence", () =
   try {
     const sha = head("b");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 621,
       headSha: sha,
@@ -213,6 +217,7 @@ test("controller policy changes require both observation policy identities to ma
     const currentDigest = "1".repeat(64);
     repositories.upsertRepository({ ...repository, policyDigest: oldDigest });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 622,
       headSha: sha,
@@ -255,6 +260,7 @@ test("a fresh policy-bound observation updates readiness and the CI change times
     const nextObservedAt = "2026-08-20T00:02:00.000Z";
     const nextConfig = "1".repeat(64);
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 624,
       headSha: sha,
@@ -380,6 +386,7 @@ function queueAutomaticJob(
 ) {
   repositories.upsertRepository({ ...repository, requirePassedCi, policyDigest: "f".repeat(64) });
   repositories.upsertReviewRequest({
+    requestAuthority: "assignment",
     repositoryId: repository.id,
     pullRequestNumber,
     headSha: sha,
@@ -500,6 +507,7 @@ test("dashboard emits one queued CI-running card for a deferred row", async () =
   try {
     const sha = head("a");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha: sha,
@@ -692,7 +700,13 @@ test("deferred automatic publication cannot borrow a same-ID manual replacement 
     const policy = { ...repository, requiredCiChecks: ["Required check"], policyDigest };
     const currentReviewConfigId = policyReviewConfigId(policy, "github.com");
     repositories.upsertRepository({ ...policy, reviewConfigId: currentReviewConfigId });
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber, headSha: sha, source: "poll" });
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha: sha,
+      source: "poll",
+    });
     const description = createDescriptionObservationV1({ title: "Automatic request", body: "Current description." });
     repositories.insertOrGetReviewDescriptionSnapshot({
       repositoryId: repository.id,
@@ -1080,6 +1094,7 @@ test("only an exact owner binding retains pending manual CI bypass apart from de
     const pullRequestNumber = 624;
     const sha = head("8");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber,
       headSha: sha,
@@ -1212,6 +1227,7 @@ test("owner confirmation without publication is terminal and not scheduler-retry
   try {
     const sha = head("f");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 4934,
       headSha: sha,
@@ -1237,6 +1253,7 @@ test("CI discovery changes do not hide an owned Running card before cancellation
   try {
     const sha = head("a");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 8,
       headSha: sha,
@@ -1262,6 +1279,7 @@ test("a changed exact CI fingerprint does not hide an owned Running card", () =>
   try {
     const sha = head("b");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 81,
       headSha: sha,
@@ -1285,6 +1303,7 @@ test("a live default-policy claim is projected as the single active review", () 
   try {
     const sha = head("8");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 82,
       headSha: sha,
@@ -1360,6 +1379,7 @@ test("a same-head assignment rerequest remains In progress while refreshed ident
   try {
     const sha = head("a");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 91,
       headSha: sha,
@@ -1463,6 +1483,7 @@ test("terminal cancellation resumes inactive projection after a live claim settl
   try {
     const sha = head("e");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 94,
       headSha: sha,
@@ -1540,6 +1561,7 @@ test("an operator stop holds the stopped head across CI, policy rows, and comple
 
     // A push with the review request open: the new head is admitted and claimed, and its card replaces the stop.
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 101,
       headSha: newHead,
@@ -1899,6 +1921,7 @@ test("a live claim remains active when its CI epoch includes a revocation transi
   try {
     const sha = head("7");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 82,
       headSha: sha,
@@ -2044,6 +2067,7 @@ test("a closed pull request stops its requested queued review as no longer activ
   try {
     const sha = head("6");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 17,
       headSha: sha,
@@ -2092,6 +2116,7 @@ test("superseded running jobs revoke their claim and run", () => {
     const oldHead = head("a");
     const newHead = head("d");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 111,
       headSha: oldHead,
@@ -2101,6 +2126,7 @@ test("superseded running jobs revoke their claim and run", () => {
     const running = repositories.claimNextReviewJob();
     expect(running?.claimToken).toBeTruthy();
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 111,
       headSha: newHead,
@@ -2131,6 +2157,7 @@ test("head rollover, request clear, and re-upsert preserve one current card", ()
     const oldHead = head("1");
     const currentHead = head("2");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 12,
       headSha: oldHead,
@@ -2139,6 +2166,7 @@ test("head rollover, request clear, and re-upsert preserve one current card", ()
     });
     repositories.recordCiAndEnqueue(repository.id, 12, oldHead, "PASSED", undefined, identity);
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 12,
       headSha: currentHead,
@@ -2151,6 +2179,7 @@ test("head rollover, request clear, and re-upsert preserve one current card", ()
     repositories.clearReviewRequest(repository.id, 12, "closed", currentHead);
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 12)).toHaveLength(0);
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 12,
       headSha: currentHead,
@@ -2167,6 +2196,7 @@ test("historical exact-head completion cannot consume a newer request", () => {
   try {
     const sha = head("e");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 13,
       headSha: sha,
@@ -2193,6 +2223,7 @@ test("same-head failed CI is a typed blocked queue card, never an Inactive dupli
   try {
     const sha = head("f");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 14,
       headSha: sha,
@@ -2321,6 +2352,7 @@ test("current B publication outranks historical A across every durable auxiliary
       const sha = head(String(index + 5));
       const requestEpoch = `2026-08-29T10:0${index}:00.000Z`;
       repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
         repositoryId: repository.id,
         pullRequestNumber,
         headSha: sha,
@@ -2531,6 +2563,126 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
   });
 }
 
+for (const scenario of [
+  "absent projection",
+  "older opaque identity",
+  "stored opaque identity",
+  "older timestamp",
+  "equal timestamp",
+  "newer timestamp",
+] as const) {
+  test(`legacy completion dismissal compares request identity for ${scenario}`, async () => {
+    const { database, repositories } = fixture(false);
+    try {
+      const number = 351;
+      const submittedAt = new Date(Date.now() + 60_000).toISOString();
+      const principal = { host: "github.com", userId: "12345" };
+      const autoRequests = ["1", "2", "3"]
+        .map((digit) => {
+          const headSha = head(digit);
+          return {
+            repositoryId: repository.id,
+            pullRequestNumber: number,
+            headSha,
+            source: "poll" as const,
+            requestAuthority: "auto_self" as const,
+            autoSelfReviewUserId: principal.userId,
+            autoSelfReviewHost: principal.host,
+            requestEpoch: makeAutoSelfReviewEpoch({
+              ...principal,
+              repositoryId: repository.id,
+              pullRequestNumber: number,
+              headSha,
+            }),
+          };
+        })
+        .sort((left, right) => left.requestEpoch.localeCompare(right.requestEpoch));
+      const lower = autoRequests[0]!;
+      const higher = autoRequests[2]!;
+      const completedHead = head("9");
+      const snapshotId = repositories.recordCiSnapshot(repository.id, number, completedHead, "PASSED");
+      const manual = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        number,
+        completedHead,
+        identity,
+        snapshotId,
+        true,
+        0,
+        "manual",
+      );
+      const claimed = repositories.claimNextReviewJob();
+      if (!manual || claimed?.id !== manual.id || !claimed.claimToken)
+        throw new Error("expected manual self review claim");
+      repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {
+        phase: "publication",
+        code: "publication_confirmed",
+      });
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: completedHead,
+        status: "RESOLVED",
+        reviewState: "COMMENTED",
+        verifiedCommentReview: true,
+        publisherUserId: principal.userId,
+        githubHost: principal.host,
+        submittedAt,
+      });
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      if (scenario === "older opaque identity" || scenario === "stored opaque identity") {
+        repositories.upsertReviewRequest(higher);
+      }
+      const completion = repositories
+        .dashboardStatus()
+        .completedReviews.find((review) => review.pullRequestNumber === number);
+      if (!completion) throw new Error("expected verified manual completion");
+      expect(completion).toMatchObject({ headSha: completedHead, reviewState: "COMMENTED", submittedAt });
+      expect(repositories.dismissCompletedCard(repository.id, number, completedHead)).toBe("dismissed");
+      const visible = () =>
+        repositories.dashboardStatus().completedReviews.filter((review) => review.pullRequestNumber === number);
+      expect(visible()).toEqual([]);
+      if (scenario === "older opaque identity" || scenario === "stored opaque identity") {
+        await Bun.sleep(2);
+        repositories.upsertReviewRequest(higher);
+        expect(visible()).toEqual([]);
+      }
+      if (scenario === "absent projection" || scenario === "older opaque identity") {
+        expect(lower.requestEpoch < higher.requestEpoch).toBeTrue();
+        repositories.upsertReviewRequest(lower);
+      } else {
+        const epoch =
+          scenario === "stored opaque identity"
+            ? "1969-12-31T23:59:59.000Z"
+            : new Date(
+                Date.parse(submittedAt) +
+                  (scenario === "newer timestamp" ? 60_000 : scenario === "equal timestamp" ? 0 : -60_000),
+              ).toISOString();
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: number,
+          headSha: head("8"),
+          source: "poll",
+          requestAuthority: "assignment",
+          requestEpoch: epoch,
+          requestedAt: epoch,
+        });
+      }
+      expect(visible()).toEqual(scenario === "older timestamp" || scenario === "equal timestamp" ? [] : [completion]);
+      // Re-observing an unchanged identity never reopens a newly dismissed completion.
+      if (scenario !== "older timestamp" && scenario !== "equal timestamp") {
+        expect(repositories.dismissCompletedCard(repository.id, number, completedHead)).toBe("dismissed");
+        const request = repositories.listOpenReviewRequests(repository.id)[0]!;
+        await Bun.sleep(2);
+        repositories.upsertReviewRequest(request);
+        expect(visible()).toEqual([]);
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("completed-card dismissal targets the exact locally verified projection", () => {
   const { database, repositories } = fixture(false);
   try {
@@ -2644,6 +2796,7 @@ test("failed current job without unresolved publication is inactive rather than 
   try {
     const sha = head("e");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 36,
       headSha: sha,
@@ -2714,6 +2867,7 @@ test("cards include the observed pull request author handle", () => {
     const sha = head("f");
     repositories.recordPullRequestAuthor(repository.id, 37, "octocat");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 37,
       headSha: sha,
@@ -3207,6 +3361,7 @@ test("a genuinely newer request epoch supersedes the prior exact-head completion
       submittedAt: "2026-08-22T00:01:00.000Z",
     });
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 31,
       headSha: sha,
@@ -3340,6 +3495,7 @@ test("long unchanged CI histories resolve the current change boundary without qu
       requestedAt = "2026-08-22T00:01:00.000Z",
       changedAt = "2026-08-22T00:02:00.000Z";
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 412,
       headSha: sha,
@@ -3364,6 +3520,7 @@ test("same-head failed CI that is still running keeps the CI-running gate when C
   try {
     const sha = head("b");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 413,
       headSha: sha,
@@ -3387,6 +3544,7 @@ test.each(["PASSED", "FAILED"] as const)("non-running optional %s CI is observed
   try {
     const sha = head("b");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 416,
       headSha: sha,
@@ -3406,6 +3564,7 @@ test("wrong-head running CI and stale request CI status do not override the curr
   try {
     const currentHead = head("c");
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 414,
       headSha: currentHead,
@@ -3430,6 +3589,7 @@ test("an unobserved current head is explicitly not shown as running CI", () => {
   const { database, repositories } = fixture(false);
   try {
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 415,
       headSha: head("e"),
@@ -3446,7 +3606,13 @@ test("request and displayed CI changes have stable first-observed times across u
   const { database, repositories } = fixture();
   try {
     const sha = head("b");
-    const request = { repositoryId: repository.id, pullRequestNumber: 402, headSha: sha, source: "poll" as const };
+    const request = {
+      requestAuthority: "assignment" as const,
+      repositoryId: repository.id,
+      pullRequestNumber: 402,
+      headSha: sha,
+      source: "poll" as const,
+    };
     repositories.upsertReviewRequest(request);
     const requestedAt = "2026-08-22T00:01:00.000Z";
     database.sqlite
@@ -3514,6 +3680,7 @@ test("timestamps do not borrow from another head or a previous request's run", (
     if (!claimed?.claimToken) throw new Error("expected old claim");
     repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {});
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 403,
       headSha: head("d"),
@@ -3718,6 +3885,7 @@ test("missing or invalid RFC 3339 event evidence stays absent and valid dates no
     database.sqlite.query("UPDATE review_jobs SET requested_at = '' WHERE pull_request_number = 409").run();
     expect(cards(repositories).every((card) => card.updatedAt === undefined)).toBeTrue();
     repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
       repositoryId: repository.id,
       pullRequestNumber: 410,
       headSha: head("d"),

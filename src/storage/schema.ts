@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 93;
+export const SCHEMA_VERSION = 97;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -3235,6 +3235,47 @@ WHEN NEW.channel = 'review' AND NEW.source_tree_id IS NULL AND (
   ))
 BEGIN SELECT RAISE(ABORT, 'native publication requires exact live job authority'); END;
 `,
+  },
+  {
+    version: 94,
+    sql: `
+-- Existing and genuinely new repositories opt in. Migration never admits jobs.
+ALTER TABLE repositories ADD COLUMN auto_self_review INTEGER NOT NULL DEFAULT 1 CHECK (auto_self_review IN (0, 1));
+`,
+  },
+  {
+    version: 95,
+    sql: `
+-- Native SQLite column replacement preserves dependent tables, row IDs,
+-- leases, publication fences, indexes and triggers without a table rebuild.
+CREATE TEMP TABLE review_job_authorities AS SELECT id, request_authority FROM review_jobs;
+ALTER TABLE review_jobs DROP COLUMN request_authority;
+ALTER TABLE review_jobs ADD COLUMN request_authority TEXT NOT NULL DEFAULT 'assignment'
+  CHECK (request_authority IN ('assignment', 'auto_self', 'manual'));
+UPDATE review_jobs SET request_authority = (SELECT request_authority FROM review_job_authorities saved WHERE saved.id = review_jobs.id);
+DROP TABLE review_job_authorities;
+ALTER TABLE review_requests ADD COLUMN request_authority TEXT NOT NULL DEFAULT 'assignment'
+  CHECK (request_authority IN ('assignment', 'auto_self'));
+ALTER TABLE review_requests ADD COLUMN auto_self_review_user_id TEXT;
+ALTER TABLE review_requests ADD COLUMN auto_self_review_host TEXT;
+`,
+  },
+  {
+    version: 96,
+    sql: `
+-- Retain verified remote completion provenance across later snapshot/head cycles.
+-- Unqualified historical snapshots deliberately do not gain a guessed publisher.
+ALTER TABLE completed_review_snapshots ADD COLUMN publisher_user_id TEXT
+  CHECK (publisher_user_id IS NULL OR (publisher_user_id GLOB '[1-9]*' AND publisher_user_id NOT GLOB '*[^0-9]*'));
+ALTER TABLE completed_review_snapshots ADD COLUMN github_host TEXT;
+CREATE INDEX completed_review_snapshots_auto_coverage
+  ON completed_review_snapshots(repository_id, pull_request_number, head_sha, github_host, publisher_user_id)
+  WHERE verified_comment_review = 1;
+`,
+  },
+  {
+    version: 97,
+    sql: "ALTER TABLE repositories DROP COLUMN comment_on_self_review;",
   },
 ];
 /*

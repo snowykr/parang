@@ -4,6 +4,19 @@
 # Repositories, their settings and review concurrency live in the database: manage
 # them on the dashboard, or with `parang repo ...` and `parang runtime concurrency ...`
 # on the deployment host. This file does not hold them.
+# Auto self-review (autoSelfReview) defaults ON for new registrations. Its
+# introductory migration initialized existing rows ON; later upgrades preserve
+# saved values, including OFF. With it ON, the first successful discovery can
+# queue eligible authored OPEN non-draft PRs, never the migration itself.
+# Normal automatic CI gates still apply. Self-authored reviews always use
+# native COMMENT.
+# `parang repo update <id> --auto-self-review false` stops only NEW automatic
+# self admissions; admitted queued/running work and retries continue, including
+# through review-identity reconciliation. Genuine account/host identity, request,
+# head/base/description and CI safety checks remain unchanged.
+# Relist preserves saved OFF. Explicit manual self requests work with auto
+# self-review OFF; genuine GitHub-requested reviews are also independent.
+# No repository setting belongs in TOML.
 # Automatic reviews wait while exact-head CI is running and, in a repository that
 # requires passed CI, until it passes; manual requests and retries do not wait.
 # Omit [gjc] to use the service default preset ("review-luna"), which must then

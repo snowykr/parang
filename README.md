@@ -32,7 +32,7 @@ Parang keeps that operational state in SQLite. It checks GitHub publication evid
 | **Request to publication** | Observes review requests, PR heads, and CI, then queues eligible work. |
 | **Multi-perspective GJC review** | Critics cover five axes; GJC returns structured analysis, and Parang renders and publishes one consolidated review. |
 | **Commit-bound decisions** | Validates requests, policy, CI, and publication against the relevant head. Stale observations do not authorize new work. |
-| **Two independent processes** | The control plane handles the web interface and observation; the worker runs models. Restarting one does not require restarting the other. |
+| **Two independent processes** | The control plane handles the web interface and observation; the worker runs models. Same-build restarts are independent; shared-database schema upgrades require stopping and upgrading both roles together. |
 | **Operator controls** | Stop, explicit Retry, priorities, concurrency adjustments, and hiding completed or stopped cards. |
 | **Optional integrations** | Polling by default, with optional GitHub webhooks, signature-verified Slack and Discord ingress, and notification channels. |
 
@@ -59,6 +59,12 @@ flowchart LR
 
 Both processes share the database and configuration. Run one control plane and one worker per database. A file lock rejects a second worker.
 
+### Automatic self-review
+
+Registered repositories discover the authenticated GitHub account's own OPEN, non-draft PRs without an assignment. **Auto self-review** (`autoSelfReview`) is a database-owned scheduling switch in Settings, also changed with `parang repo update <id> --auto-self-review true|false`. New registrations default ON. The migration that introduced this setting initialized all existing rows ON; later upgrades preserve saved values, including OFF. Previously unrequested eligible PRs can enter the queue on the first successful discovery with this setting ON, never during migration. Existing CI, required-check, concurrency and operator-stop rules still apply.
+
+Turning it OFF stops only new automatic self admissions; admitted queued/running reviews and their retries continue, including through review-identity reconciliation. It does not bypass genuine account/host identity, request, head/base/description or CI safety checks. Relisting preserves saved policy, including later OFF. Self-authored reviews always use native `COMMENT`; an explicit manual request for your own PR works with auto self-review OFF. Genuine GitHub review requests remain independent of this scheduling switch. A positively verified COMMENT completion covers that account/host/exact head across restarts, toggles and metadata changes; new commits are eligible. Repository settings do not belong in TOML.
+
 ### Review coverage
 
 The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes. These are coverage requirements, not finding quotas: the prompt asks for **real defects supported by evidence**, not a complaint for every category.
@@ -76,9 +82,8 @@ The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes.
 | PR state at the final read before the POST | Publication mode |
 | :--- | :--- |
 | Another author's PR with a current review request to the authenticated viewer | `APPROVE` or `REQUEST_CHANGES` |
-| The viewer's own PR with `commentOnSelfReview = true` | A `COMMENT` review with a textual verdict |
+| The viewer's own PR | A `COMMENT` review with a textual verdict |
 | Another author's PR without a current review request to the viewer | A `COMMENT` review with a textual verdict, unless the viewer's latest review on the PR other than a `COMMENT` is a (not dismissed) `CHANGES_REQUESTED`: then `APPROVE` or `REQUEST_CHANGES` |
-| The viewer's own PR with `commentOnSelfReview = false` | Self-review publication is not allowed |
 
 `COMMENT` here means a commit-bound native GitHub review, not an issue comment. GJC and its critics only analyze: Parang validates their result and posts the review itself, once, behind a durable fence. How the critics run, what the sandbox exposes and what is kept for diagnosis are in [How a review runs](docs/architecture.md).
 
@@ -194,7 +199,7 @@ The address above is local to the Parang host. For remote access, use an authent
 
 1. Open **Settings → Add repository** and enter one canonical repository URL on the configured host, for example `https://github.com/Yeachan-Heo/gajae-code`; any repository the account can read works, private ones included. The dashboard derives the local ID, external ID, owner, and repository name from the URL without reading GitHub, so enter the repository's real **Default branch** (the form starts with `main`): turning on its webhook later checks it against GitHub. `parang repo add` reads the default branch from GitHub instead.
 
-   Keep **Automatic reviews** checked. **Require passed CI** and **Comment on self review** are enabled by default; choose the policy you need, then click **Add repository**.
+   Keep **Automatic reviews** checked. **Require passed CI** is enabled by default; choose the policy you need, then click **Add repository**.
 
 2. To request a review explicitly, open **Reviews → Manual review request**, paste the full PR URL, and click **Queue review**. Any pull request the configured GitHub account can read on the configured host works, whether or not its repository is in the list or has automatic reviews on. What a request does when a review of the head already exists is in [Dashboard](docs/dashboard.md#manual-review-requests).
 3. Return to **Overview** to follow **Queued**, **In progress**, **Completed**, and **Inactive** cards. Use the available card controls to stop or retry work, adjust queued-job priority (`parang review priority` from the CLI), or hide completed and stopped cards. You can also adjust the concurrency target here.
@@ -236,7 +241,7 @@ Use HTTPS and authentication when exposing it. `PARANG_DASHBOARD_TRUST_TAILNET=t
 
 After configuring credentials, save the environment above in `~/.config/parang/parang.env` using `KEY=value` syntax. Use **literal values and absolute paths**: no `export`, command substitution, or `~`. Restrict the file to mode `0600`.
 
-The stager defaults to `~/coding/parang` as its source checkout. If you cloned elsewhere, set `PARANG_SOURCE_ROOT` in the environment file. Set `PARANG_BUN_SOURCE` too if Bun is not at `~/.bun/bin/bun`. Each service start copies that checkout's sources and `node_modules` into the role's runtime but never installs dependencies: after updating the checkout, run `bun install --frozen-lockfile --ignore-scripts` in it before restarting, or let `parang update` (below) do the whole upgrade.
+The stager defaults to `~/coding/parang` as its source checkout. If you cloned elsewhere, set `PARANG_SOURCE_ROOT` in the environment file. Set `PARANG_BUN_SOURCE` too if Bun is not at `~/.bun/bin/bun`. Each service start copies that checkout's sources and `node_modules` into the role's runtime but never installs dependencies. Prefer `parang update` (below), which coordinates both roles. For a manual checkout upgrade, set concurrency to **0**, let running reviews finish, then stop the worker **and** control plane before updating the checkout or opening the database with new code. Back up the stopped deployment, update both roles to the same build, and run `bun install --frozen-lockfile --ignore-scripts` in the checkout. Start the control plane first, confirm successful migration and startup, then start the matching worker and restore concurrency. Follow [manual shared-database upgrades](docs/rollout-runbook.md#manual-shared-database-upgrades); do not use a control-only restart for a schema upgrade.
 
 ```bash
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
@@ -251,7 +256,7 @@ systemctl --user enable --now parang.service
 systemctl --user enable --now parang-review-worker.service
 ```
 
-Do not run foreground processes and services for the same roles simultaneously. The control plane and worker are staged into separate runtime directories.
+Do not run foreground processes and services for the same roles simultaneously. The control plane and worker are staged into separate runtime directories. The following independent restart commands are for the **same build**, not a checkout/schema upgrade; staging separate runtimes does not make mixed-version database access safe.
 
 ```bash
 systemctl --user restart parang.service               # Restart only the web interface and observation
@@ -266,7 +271,11 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 
 ### Updating
 
-`parang update` upgrades the user-unit deployment above to the latest GitHub release; system units are refused. It reads `~/.config/parang/parang.env` itself (`--env-file` for another file), uses `gh` with your login, and keeps each release's source tree in `~/.local/share/parang/sources/<tag>`. The first time, run it as `bun run src/cli/bin.ts update` in the current source tree (`PARANG_SOURCE_ROOT`); a `parang` installed from 0.1.0 has no `update`. Every update and rollback started by a 0.2.5 or later CLI (and an `update` that finds nothing newer) writes the launcher `~/.local/bin/parang`, a small `sh` script that reads `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the environment file at each run and runs the CLI of that tree, so from then on `parang` is always the deployed version, also after a rollback. An update to 0.2.5 started by an older CLI does not write it: run `bun run src/cli/bin.ts update` once more in the new tree, which finds nothing newer and writes it. A `~/.local/bin/parang` that is not this launcher (a link, such as the one `install:local` makes, or a file without the `# parang-launcher-v1` line) is left alone and reported in the update's output; remove it and run `update` again to install the launcher. The commands below write `parang update`. The release repository is the first GitHub `origin` of the running tree or of the tree `update` runs from, else the `repository` in its `package.json`.
+`parang update` upgrades the user-unit deployment above to the latest GitHub release; system units are refused. It reads `~/.config/parang/parang.env` itself (`--env-file` for another file), uses `gh` with your login, and keeps each release's source tree in `~/.local/share/parang/sources/<tag>`. The first time, run it as `bun run src/cli/bin.ts update` in the current source tree (`PARANG_SOURCE_ROOT`); a `parang` installed from 0.1.0 has no `update`. Every update and rollback started by a 0.2.5 or later CLI (and an `update` that finds nothing newer) writes the launcher `~/.local/bin/parang`, a small `sh` script that reads `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` at each run from the file selected by `PARANG_ENV_FILE` (default `~/.config/parang/parang.env`) and runs that tree's CLI, following the deployment named by that file through updates and rollbacks. An update to 0.2.5 started by an older CLI does not write it: run `bun run src/cli/bin.ts update` once more in the new tree, which finds nothing newer and writes it. A `~/.local/bin/parang` that is not this launcher (a link, such as the one `install:local` makes, or a file without the `# parang-launcher-v1` line) is left alone and reported in the update's output; remove it and run `update` again to install the launcher. The commands below write `parang update`. The release repository is the first GitHub `origin` of the running tree or of the tree `update` runs from, else the `repository` in its `package.json`.
+
+For a custom deployment file, set `PARANG_ENV_FILE` to the same path before every launcher invocation, including rollback. `update --env-file <path>` selects the file for that update only; it does not configure or persist the launcher's file selection. The launcher selects its file before forwarding CLI arguments, so `--env-file` cannot repair a missing or stale launcher configuration.
+
+The shipped `parang.service` and `parang-review-worker.service` still load `%h/.config/parang/parang.env`. For a custom file, replace the `EnvironmentFile` entry in **both installed user units** with the same absolute path (clear the old entry first when using drop-ins), then run `systemctl --user daemon-reload` before updating or rolling back. `PARANG_ENV_FILE` does not reconfigure these units.
 
 ```bash
 parang update --check      # the running version and the latest release
