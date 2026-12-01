@@ -220,7 +220,7 @@ parang review-worker
 
 ## 운영
 
-**Metrics:** 위 로컬 기본 설정 기준으로 control plane은 `http://127.0.0.1:8787/metrics`, worker는 `http://127.0.0.1:8788/metrics`에서 제공합니다.
+**Metrics:** 위 로컬 기본 설정 기준으로 control plane은 `http://127.0.0.1:8787/metrics`, worker는 `http://127.0.0.1:8788/metrics`에서 제공합니다. `parang_api_requests_total`은 HTTP 요청 수가 아니라 논리 작업 수입니다. `pr_check_observation`은 GraphQL rollup과 필요한 REST 진단을 포함하고, `refresh_ci_batch`는 배치 결과를 셉니다. 이 라벨로 REST와 GraphQL의 실제 요청량을 비교할 수는 없습니다.
 
 ### 기억할 네 가지
 

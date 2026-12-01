@@ -65,6 +65,7 @@ const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
                     completedAt
                     detailsUrl
                     checkSuite {
+                      app { id }
                       workflowRun {
                         event
                         workflow { name }
@@ -104,6 +105,7 @@ const ROLLUP_PAGE_QUERY = `query($id:ID!, $after:String) {
               completedAt
               detailsUrl
               checkSuite {
+                app { id }
                 workflowRun {
                   event
                   workflow { name }
@@ -670,8 +672,8 @@ type SelectedRollupContext = Readonly<{
   databaseId: number | null;
 }>;
 
-// gh 2.106 identifies check runs by name/workflow/event, and legacy statuses
-// separately by context. workflow_dispatch is not excluded from the PR rollup.
+// Keep check-run providers distinct within name/workflow/event, and legacy
+// statuses separate by context. workflow_dispatch remains in the PR rollup.
 function selectRollupContexts(values: readonly unknown[]): readonly SelectedRollupContext[] {
   const occurrences = values.map((value) => {
     const context = object(value);
@@ -688,21 +690,42 @@ function selectRollupContexts(values: readonly unknown[]): readonly SelectedRoll
     const suite = context.checkSuite === null ? null : object(context.checkSuite);
     const workflowRun = suite === null || suite.workflowRun === null ? null : object(suite.workflowRun);
     const event = workflowRun === null ? "" : string(workflowRun.event, "checkSuite.workflowRun.event");
-    return { check, databaseId, startedAt, key: JSON.stringify([typeName, check.name, check.workflow ?? "", event]) };
+    const appId = suite === null || suite.app === null ? null : string(object(suite.app).id, "checkSuite.app.id");
+    if (appId === "") throw new Error("checkSuite.app.id must not be empty");
+    // A nullable app cannot establish shared provider identity: keep each run.
+    const provider = appId === null ? ["unknown", databaseId] : ["app", appId];
+    return {
+      check,
+      databaseId,
+      startedAt,
+      key: JSON.stringify([typeName, provider, check.name, check.workflow ?? "", event]),
+    };
   });
   occurrences.sort((left, right) =>
     left.startedAt === right.startedAt ? 0 : left.startedAt > right.startedAt ? -1 : 1,
   );
-  const seen = new Set<string>();
+  const latest = new Map<string, (typeof occurrences)[number]>();
+  for (const occurrence of occurrences) {
+    const { key, check, databaseId, startedAt } = occurrence;
+    // An unfinished null-start check cannot be proved stale: CheckRun has no
+    // creation timestamp. Preserve it alongside the latest dated occurrence.
+    if (databaseId !== null && check.running && startedAt === -Infinity) continue;
+    const selected = latest.get(key);
+    if (
+      selected === undefined ||
+      (startedAt === selected.startedAt &&
+        databaseId !== null &&
+        selected.databaseId !== null &&
+        databaseId > selected.databaseId)
+    )
+      latest.set(key, occurrence);
+  }
   return occurrences
-    .filter(({ key, check, databaseId, startedAt }) => {
-      // An unfinished null-start check cannot be proved stale: CheckRun has no
-      // creation timestamp. Preserve it alongside the latest dated occurrence.
-      if (databaseId !== null && check.running && startedAt === -Infinity) return true;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
+    .filter(
+      (occurrence) =>
+        (occurrence.databaseId !== null && occurrence.check.running && occurrence.startedAt === -Infinity) ||
+        latest.get(occurrence.key) === occurrence,
+    )
     .map(({ check, databaseId }) => ({ check, databaseId }));
 }
 

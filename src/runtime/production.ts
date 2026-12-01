@@ -335,13 +335,10 @@ async function createProductionRoleRuntime(
         ? await readGateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha)
         : await (readGateway.getPullRequestRestChecks?.(pr, expectedHeadSha) ??
             readGateway.getPullRequestChecks(pr, expectedHeadSha));
-      options.metrics?.api(explicitGraphQl ? "graphql_check_rollup" : "rest_check_runs", "success");
+      options.metrics?.api("pr_check_observation", "success");
       return checks;
     } catch (error) {
-      options.metrics?.api(
-        explicitGraphQl ? "graphql_check_rollup" : "rest_check_runs",
-        classifyGhError(error) ? "rate_limited" : "failure",
-      );
+      options.metrics?.api("pr_check_observation", classifyGhError(error) ? "rate_limited" : "failure");
       throw error;
     }
   };
@@ -1162,10 +1159,10 @@ async function createProductionRoleRuntime(
             })),
         });
       }
-      options.metrics?.api("rest_check_runs", "success");
+      options.metrics?.api("refresh_ci_batch", "success");
       return output;
     } catch (error) {
-      options.metrics?.api("rest_check_runs", classifyGhError(error) ? "rate_limited" : "failure");
+      options.metrics?.api("refresh_ci_batch", classifyGhError(error) ? "rate_limited" : "failure");
       throw error;
     }
   };

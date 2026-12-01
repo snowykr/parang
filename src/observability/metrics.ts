@@ -134,12 +134,13 @@ export class ControlPlaneMetrics {
       | "publish"
       | "discover_open"
       | "discover_completed"
-      | "rollup_batch"
-      | "rest_check_runs"
-      | "graphql_check_rollup",
+      | "refresh_ci_batch"
+      | "pr_check_observation",
     outcome: "success" | "failure" | "rate_limited",
   ): void {
-    this.registry.counter("parang_api_requests_total", "External API operations", { operation, outcome });
+    // Logical operations may include pagination and optional REST diagnostics;
+    // this counter is not a count of transport-level HTTP requests.
+    this.registry.counter("parang_api_requests_total", "External API logical operations", { operation, outcome });
   }
   reviewRequestAuthority(
     outcome:

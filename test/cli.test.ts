@@ -2430,7 +2430,10 @@ test("REST needs-human annotation does not turn a failed GitHub Actions check in
                               startedAt: "2026-10-13T05:00:00Z",
                               completedAt: "2026-10-13T05:01:00Z",
                               detailsUrl: null,
-                              checkSuite: { workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+                              checkSuite: {
+                                app: { id: "app-id" },
+                                workflowRun: { event: "pull_request", workflow: { name: "CI" } },
+                              },
                             })),
                           },
                         },

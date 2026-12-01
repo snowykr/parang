@@ -5747,6 +5747,69 @@ test("review worker rejects a reloaded provider-host change before GitHub reads"
   }
 });
 
+test.each(
+  (["rest_check_runs", "graphql_status_check_rollup"] as const).flatMap((ciSource) =>
+    (["success", "failure", "rate_limited"] as const).flatMap((outcome) =>
+      (["single", "batch"] as const).map((entrypoint) => [ciSource, outcome, entrypoint] as const),
+    ),
+  ),
+)("production records logical CI metrics for %s %s %s", async (ciSource, outcome, entrypoint) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, ciSource, githubHost: "github.com" };
+    repositories.upsertRepository(configured);
+    const registry = new PrometheusMetrics();
+    const calls: string[] = [];
+    const readChecks = async (mode: string) => {
+      calls.push(mode);
+      if (outcome !== "success")
+        throw new Error(outcome === "rate_limited" ? "API rate limit exceeded" : "check observation failed");
+      return [{ name: "CI", state: "success", bucket: "pass", running: false, link: null }];
+    };
+    const coherent: NonNullable<GhGateway["getCoherentPullRequestObservation"]> = async (pr, sha, observe) => ({
+      pullRequest,
+      checks: await observe(pr, sha),
+      description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+    });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getPullRequestReviews: async () => [],
+      getPullRequestReviewRequests: async () => [],
+      getCoherentPullRequestObservation: coherent,
+      getPullRequestRestChecks: () => readChecks("rest_check_runs"),
+      getPullRequestGraphQlChecks: () => readChecks("graphql_status_check_rollup"),
+    } as unknown as GhGateway);
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} }, gjc: { preset: "review-luna" } },
+      repositories,
+      metrics: new ControlPlaneMetrics(registry),
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    const result =
+      entrypoint === "batch"
+        ? runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }])
+        : runtime.refreshCi(configured, 7, headSha);
+    if (outcome === "success") await result;
+    else
+      await expect(result).rejects.toThrow(
+        outcome === "rate_limited" ? "API rate limit exceeded" : "check observation failed",
+      );
+    expect(calls).toEqual([ciSource]);
+    const metrics = registry.render();
+    expect(metrics).toContain(`parang_api_requests_total{operation="pr_check_observation",outcome="${outcome}"} 1`);
+    expect(metrics).toContain(
+      `operation="${entrypoint === "batch" ? "refresh_ci_batch" : "refresh_ci"}",outcome="${outcome}"`,
+    );
+    expect(metrics).not.toContain('operation="rest_check_runs"');
+    expect(metrics).not.toContain('operation="graphql_check_rollup"');
+  } finally {
+    database.close();
+  }
+});
+
 test("production isolates a drifting PR from the remaining CI refresh batch", async () => {
   const database = new ParangDatabase(":memory:");
   try {

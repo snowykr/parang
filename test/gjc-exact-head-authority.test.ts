@@ -271,7 +271,10 @@ test("review admission preserves the effective-review guard despite epoch diverg
                                     startedAt: "2026-08-24T22:00:00Z",
                                     completedAt: "2026-08-24T22:01:00Z",
                                     detailsUrl: "https://github.com/acme/widget/actions/runs/1",
-                                    checkSuite: { workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+                                    checkSuite: {
+                                      app: { id: "app-id" },
+                                      workflowRun: { event: "pull_request", workflow: { name: "CI" } },
+                                    },
                                   },
                                 ],
                               },

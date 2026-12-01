@@ -220,7 +220,7 @@ On the deployment host the CLI needs no setup: `parang status`, `parang review .
 
 ## Operations
 
-**Metrics:** control-plane metrics are available at `http://127.0.0.1:8787/metrics`; worker metrics are at `http://127.0.0.1:8788/metrics` with the default local setup above.
+**Metrics:** control-plane metrics are available at `http://127.0.0.1:8787/metrics`; worker metrics are at `http://127.0.0.1:8788/metrics` with the default local setup above. `parang_api_requests_total` counts logical operations, not HTTP requests: `pr_check_observation` includes the GraphQL rollup and any REST diagnostics, while `refresh_ci_batch` counts a batch outcome. These labels do not measure REST-versus-GraphQL traffic.
 
 ### Four things to remember
 
