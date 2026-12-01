@@ -359,6 +359,8 @@ type ActiveOperatorStop = {
 
 /** Authenticated exact-head observation used only by the edited lifecycle admission. */
 export interface AutomaticDescriptionEditAdmission {
+  /** Latest PR-wide CI row captured before refresh; null explicitly means no row. */
+  readonly ciSnapshotCursor?: string | null;
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
@@ -387,6 +389,8 @@ export type AutomaticDescriptionEditAdmissionOutcome =
   | { readonly outcome: "stale" };
 
 export interface CiObservationAdmissionInput {
+  /** Undefined is direct-event input; null explicitly captures an empty CI history. */
+  readonly ciSnapshotCursor?: string | null;
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
@@ -4077,6 +4081,49 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  captureCiObservationCursor(repositoryId: string, pullRequestNumber: number): string | null {
+    return (
+      this.database.sqlite
+        .query<{ id: string }, [string, number]>(
+          "SELECT id FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(repositoryId, pullRequestNumber)?.id ?? null
+    );
+  }
+
+  recordCiSnapshotIfCurrent(
+    input: Pick<
+      CiObservationAdmissionInput,
+      | "repositoryId"
+      | "pullRequestNumber"
+      | "headSha"
+      | "status"
+      | "sourceUrl"
+      | "running"
+      | "authorizationFingerprint"
+      | "observationPolicy"
+      | "ciSnapshotCursor"
+    >,
+  ): string | undefined {
+    return this.database.transaction(() => {
+      if (
+        input.ciSnapshotCursor !== undefined &&
+        this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
+      )
+        return undefined;
+      return this.recordCiSnapshot(
+        input.repositoryId,
+        input.pullRequestNumber,
+        input.headSha,
+        input.status,
+        input.sourceUrl,
+        input.running === true,
+        input.authorizationFingerprint,
+        input.observationPolicy,
+      );
+    });
+  }
+
   captureQueuedCiRefreshAuthority(
     input: Omit<QueuedCiRefreshAuthority, "snapshotId">,
   ): QueuedCiRefreshAuthority | undefined {
@@ -4627,6 +4674,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       boundedReviewDescriptionProjection(input.projection, input.projectionDigest);
     }
     return this.database.transaction((): AutomaticDescriptionEditAdmissionOutcome => {
+      if (
+        input.ciSnapshotCursor !== undefined &&
+        this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
+      )
+        return { outcome: "stale" };
       const repository = this.getEnabledRepository(input.repositoryId);
       if (!repository) return { outcome: "stale" };
       const current = this.database.sqlite
@@ -4946,6 +4998,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       throw new TypeError("current base SHA and review policy identity are required");
 
     return this.database.transaction((): CiObservationAdmissionOutcome => {
+      if (
+        input.ciSnapshotCursor !== undefined &&
+        this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
+      )
+        return { job: null };
       const repository =
         this.getEnabledRepository(input.repositoryId) ??
         (this.hasLiveAutoSelfReview(input.repositoryId, input.pullRequestNumber, input.headSha)

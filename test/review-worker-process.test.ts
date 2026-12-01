@@ -46,6 +46,8 @@ test.each([
   "pre_marker",
   "pr_rollup_v1_default",
   "pr_rollup_v1_graphql",
+  "pr_rollup_v2_default",
+  "pr_rollup_v2_graphql",
   "both_null",
   "config_null",
   "digest_null",
@@ -66,21 +68,25 @@ test.each([
       name: "widget",
       defaultBranch: "main",
       enabled: true,
-      ciSource:
-        legacyCiIdentity === "pr_rollup_v1_default"
-          ? ("rest_check_runs" as const)
-          : ("graphql_status_check_rollup" as const),
+      ciSource: legacyCiIdentity.endsWith("_default")
+        ? ("rest_check_runs" as const)
+        : ("graphql_status_check_rollup" as const),
     };
     const policyDigest = gjcReviewPolicyDigest();
-    // Reconstruct the previous payload explicitly: either unversioned CI or
-    // v1 client-side supersession. Never derive historical identity from the current helper.
+    // Reconstruct unversioned, supersession-derived, or unguarded buffered CI
+    // explicitly. Never derive historical identity from the current helper.
+    const previousContract = legacyCiIdentity.startsWith("pr_rollup_v1")
+      ? "pr-rollup-v1"
+      : legacyCiIdentity.startsWith("pr_rollup_v2")
+        ? "pr-rollup-v2"
+        : undefined;
     const previousConfigId = sha256Hex(
       canonicalizeJson({
         repository: {
           ...repository,
           requirePassedCi: true,
           requiredCiChecks: [],
-          ...(legacyCiIdentity.startsWith("pr_rollup_v1") ? { ciObservationContract: "pr-rollup-v1" } : {}),
+          ...(previousContract === undefined ? {} : { ciObservationContract: previousContract }),
         },
         githubHost: "github.com",
         reviewPolicy: { policyBinding: gjcReviewPolicyBinding(), policyBindingDigest: policyDigest },

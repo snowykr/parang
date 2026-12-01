@@ -6205,6 +6205,344 @@ test.each([
   }
 });
 
+test.each([
+  ["detail", "dispatcher", false],
+  ["annotation", "dispatcher", false],
+  ["detail", "snapshot_only", false],
+  ["annotation", "snapshot_only", false],
+  ["detail", "dispatcher", true],
+  ["annotation", "dispatcher", true],
+  ["detail", "snapshot_only", true],
+  ["annotation", "snapshot_only", true],
+] as const)("lifecycle discards buffered PASS after real %s rate fence (%s, initially pending=%s)", async (diagnostic, persistence, initiallyPending) => {
+  const database = new ParangDatabase(":memory:");
+  const finalViewAdmitted = Promise.withResolvers<void>();
+  const releaseFinalView = Promise.withResolvers<void>();
+  let stop: ReturnType<typeof startDaemonLifecycle> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const settings = { ...repository, requirePassedCi: true, githubHost: "github.com", listed: true, useWebhook: true };
+    const configured = { ...settings, reviewConfigId: policyReviewConfigId(settings, "github.com") };
+    repositories.upsertRepository(configured);
+    const requestedAt = new Date().toISOString();
+    for (const number of [7, 8])
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
+    let phase: "seed" | "batch" | "webhook" | "recovery" = "seed";
+    let failed = false;
+    let limited = false;
+    let secondViews = 0;
+    let limitedCommandCount: number | undefined;
+    let checkError: unknown;
+    const commands: string[][] = [];
+    const coherentPasses: number[] = [];
+    const batches: number[][] = [];
+    const returnedBatches: ReadonlyMap<string, CiObservation | undefined>[] = [];
+    const dispatched: CiObservation[] = [];
+    const diagnoses: unknown[] = [];
+    const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+    const observedGateway = createGhGateway(
+      { kind: "github_user", token: "github-token" },
+      async ({ args }) => {
+        commands.push([...args]);
+        if (args[1] === "graphql") {
+          const number = Number(args.find((arg) => arg.startsWith("number="))!.slice("number=".length));
+          return result({
+            data: {
+              repository: {
+                pullRequest: {
+                  headRefOid: headSha,
+                  baseRefOid: baseSha,
+                  commits: {
+                    nodes: [
+                      {
+                        commit: {
+                          id: `commit-node-${number}`,
+                          oid: headSha,
+                          statusCheckRollup: {
+                            contexts: {
+                              pageInfo: { hasNextPage: false, endCursor: null },
+                              nodes: [
+                                {
+                                  __typename: "CheckRun",
+                                  id: `check-node-${number}`,
+                                  databaseId: number,
+                                  name: "CI",
+                                  status: "COMPLETED",
+                                  conclusion: failed && number === 7 ? "FAILURE" : "SUCCESS",
+                                  startedAt: "2026-08-31T08:00:00Z",
+                                  detailsUrl: null,
+                                  checkSuite: { app: { id: "app-ci" }, workflowRun: null },
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (args[0] === "pr" && args[1] === "view") {
+          const number = Number(args[2]);
+          // Checks have their own confirmation; the third PR view is the
+          // coherent helper's final read, physically admitted before the 403.
+          if (phase === "batch" && number === 8 && ++secondViews === 3) {
+            expect(coherentPasses).toEqual([7]);
+            finalViewAdmitted.resolve();
+            await releaseFinalView.promise;
+          }
+          return result({
+            ...pullRequest,
+            number,
+            author: { login: pullRequest.authorLogin },
+            reviewRequests: [{ __typename: "User", login: "reviewer" }],
+          });
+        }
+        if (args[1] === "repos/acme/widget/check-runs/7" && diagnostic === "annotation")
+          return result({
+            id: 7,
+            head_sha: headSha,
+            output: { title: null, summary: null, text: null, annotations_count: 1 },
+          });
+        if (limited && (args[1] === "repos/acme/widget/check-runs/7" || args[1]?.includes("/annotations?"))) {
+          limitedCommandCount = commands.length;
+          return { exitCode: 1, stdout: "", stderr: "HTTP 403: API rate limit exceeded; retry after 60" };
+        }
+        throw new Error(`unexpected buffered CI command: ${args.join(" ")}`);
+      },
+      {},
+    );
+    const gateway = nativeGateway({
+      run: observedGateway.run,
+      rateLimitGate: observedGateway.rateLimitGate!,
+      verifyUser: async () => ({ id: "101", login: "reviewer" }),
+      getPullRequest: observedGateway.getPullRequest,
+      getPullRequestChecks: observedGateway.getPullRequestChecks,
+      getCoherentPullRequestObservation: async (pr, sha, observe) => {
+        const observation = await observedGateway.getCoherentPullRequestObservation!(pr, sha, observe);
+        if (phase === "batch") {
+          expect(observation.checks).toMatchObject([{ name: "CI", bucket: "pass", running: false }]);
+          coherentPasses.push(pr.number);
+        }
+        return observation;
+      },
+      getPullRequestRestChecks: async (pr, sha) => {
+        try {
+          return await observedGateway.getPullRequestRestChecks!(pr, sha);
+        } catch (error) {
+          checkError = error;
+          throw error;
+        }
+      },
+      listOpenPullRequests: async () =>
+        [7, 8].map((number) => ({
+          number,
+          headSha,
+          baseSha,
+          authorLogin: pullRequest.authorLogin,
+          requestedReviewers: ["reviewer"],
+          draft: false,
+        })),
+      getPullRequestReviews: async () => [],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+    });
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    const queuedJobs: ReviewJob[] = [];
+    for (const number of [7, 8]) {
+      const observation = await control.refreshCi(configured, number, headSha);
+      expect(observation).toMatchObject({ status: "PASSED", running: false, policyDigest: configured.policyDigest });
+      const queued = processCiObservation(repositories, observation!).job;
+      expect(queued).toMatchObject({ state: "QUEUED", requestAuthority: "assignment" });
+      queuedJobs.push(queued!);
+    }
+    const firstJob = () => database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queuedJobs[0]!.id);
+    const latest = () =>
+      database.sqlite
+        .query("SELECT * FROM ci_snapshots WHERE pull_request_number = 7 ORDER BY rowid DESC LIMIT 1")
+        .get();
+    if (initiallyPending) {
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "PENDING", undefined, false, undefined, configured);
+      // The poller orders candidates by latest snapshot row. Advance B with
+      // a real PASS so A's new PENDING is still selected first in this batch.
+      const second = await control.refreshCi(configured, 8, headSha);
+      expect(second).toMatchObject({ status: "PASSED", running: false });
+      expect(processCiObservation(repositories, second!).job).toMatchObject({ id: queuedJobs[1]!.id });
+    }
+    expect(latest()).toMatchObject({ status: initiallyPending ? "PENDING" : "PASSED", running: 0 });
+    expect(repositories.listPendingCiObservations(4, true).map((pending) => pending.pullRequestNumber)).toEqual([7, 8]);
+    const production = createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest());
+    const dispatchPassedReview = async (observation: CiObservation) => {
+      dispatched.push(observation);
+      await production(observation);
+    };
+    // Isolate the actual lifecycle pending-CI poller. Discovery/publication
+    // scans are unrelated to this already-admitted pair; all CI reads stay real.
+    const pollingRuntime = {
+      refreshCi: control.refreshCi,
+      refreshCiBatch: async (...args: Parameters<NonNullable<typeof control.refreshCiBatch>>) => {
+        batches.push(args[1].map((entry) => entry.pullRequestNumber));
+        const observations = await control.refreshCiBatch!(...args);
+        returnedBatches.push(observations);
+        return observations;
+      },
+      rateLimitGate: observedGateway.rateLimitGate!,
+      reconciliationIntervalMs: 600_000,
+      diagnose: ({ error }: { error: unknown }) => {
+        diagnoses.push(error);
+      },
+    };
+    phase = "batch";
+    stop = startDaemonLifecycle(
+      repositories,
+      pollingRuntime,
+      persistence === "dispatcher" ? dispatchPassedReview : undefined,
+    );
+    await Promise.race([
+      finalViewAdmitted.promise,
+      Bun.sleep(5_000).then(() => {
+        throw new Error("batch never admitted B's final coherent PR view");
+      }),
+    ]);
+    expect(batches).toEqual([[7, 8]]);
+    expect(returnedBatches).toEqual([]);
+    if (initiallyPending) {
+      // The old success began from PENDING. A newer real PASS and then the
+      // webhook fence must still defeat it, not only a prior-PASS cursor.
+      phase = "seed";
+      const newer = await control.refreshCi(configured, 7, headSha);
+      expect(newer).toMatchObject({ status: "PASSED", running: false });
+      expect(processCiObservation(repositories, newer!).job).toMatchObject({ id: queuedJobs[0]!.id, state: "QUEUED" });
+    }
+    const originalJob = firstJob();
+    expect(originalJob).toMatchObject({ state: "QUEUED", claim_token: null });
+    phase = "webhook";
+    failed = true;
+    limited = true;
+    let webhookError: unknown;
+    await dispatchDaemonWebhook(
+      repositories,
+      {
+        ...control,
+        diagnose: ({ error }) => {
+          diagnoses.push(error);
+        },
+      },
+      {
+        deliveryId: `buffered-pass-${diagnostic}-${persistence}-${initiallyPending}`,
+        event: "pull_request",
+        payload: {
+          action: "synchronize",
+          repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+        },
+      },
+      persistence === "dispatcher" ? dispatchPassedReview : undefined,
+    ).catch((error: unknown) => {
+      webhookError = error;
+    });
+    expect(webhookError).toBeInstanceOf(GhRateLimitedError);
+    expect(webhookError).toBe(checkError);
+    expect(latest()).toMatchObject({
+      head_sha: headSha,
+      status: "PENDING",
+      running: 0,
+      review_config_id: configured.reviewConfigId,
+      policy_digest: configured.policyDigest,
+    });
+    const fence = latest();
+    expect(observedGateway.rateLimitGate!.isBlocked()).toBeTrue();
+    expect(limitedCommandCount).toBeDefined();
+    releaseFinalView.resolve();
+    await stop.startupReady;
+    expect(returnedBatches).toHaveLength(1);
+    expect(returnedBatches[0]!.get(`7:${headSha}`)).toMatchObject({ status: "PASSED", running: false });
+    expect(returnedBatches[0]!.get(`8:${headSha}`)).toMatchObject({ status: "PASSED", running: false });
+    expect(dispatched.map((observation) => observation.pullRequestNumber)).toEqual(
+      persistence === "dispatcher" ? [7, 8] : [],
+    );
+    repositories.setDashboardConcurrencyTarget(2);
+    const possibleOtherClaim = repositories.claimNextReviewJob();
+    // B may legitimately remain claimable. Remove only B from contention;
+    // the next claim must not reclaim A from the lifecycle's stale PASS.
+    if (possibleOtherClaim?.id === queuedJobs[1]!.id) expect(repositories.claimNextReviewJob()).toBeNull();
+    else expect(possibleOtherClaim).toBeNull();
+    expect(latest()).toEqual(fence);
+    expect(firstJob()).toEqual(originalJob);
+    expect(database.sqlite.query("SELECT id FROM review_runs WHERE job_id = ?").all(queuedJobs[0]!.id)).toEqual([]);
+    expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT * FROM controller_worktree_executions_v1").all()).toEqual([]);
+    expect(observedGateway.rateLimitGate!.isBlocked()).toBeTrue();
+    expect(commands.slice(limitedCommandCount!)).toEqual([]);
+    expect(diagnoses).toEqual([webhookError]);
+    await stop();
+    stop = undefined;
+    if (possibleOtherClaim) expect(deferClaimedReview(repositories, possibleOtherClaim)).toBeTrue();
+    const clock = spyOn(Date, "now").mockReturnValue(observedGateway.rateLimitGate!.blockedUntil()! + 1);
+    try {
+      phase = "recovery";
+      failed = false;
+      limited = false;
+      for (const job of queuedJobs) {
+        const fresh = await control.refreshCi(configured, job.pullRequestNumber, headSha);
+        expect(fresh).toMatchObject({ status: "PASSED", running: false });
+        expect(processCiObservation(repositories, fresh!).job).toMatchObject({ id: job.id, state: "QUEUED" });
+      }
+      expect(observedGateway.rateLimitGate!.isBlocked()).toBeFalse();
+      // Recovery may refresh requested_at independently for each job. Claim
+      // priority then follows those timestamps, not PR-number fixture order.
+      const runsBeforeRecoveryClaims = database.sqlite.query("SELECT id FROM review_runs").all();
+      expect(database.sqlite.query("SELECT id, state FROM review_jobs ORDER BY pull_request_number").all()).toEqual(
+        queuedJobs.map((job) => ({ id: job.id, state: "QUEUED" })),
+      );
+      const recoveryClaims = queuedJobs.map(() => repositories.claimNextReviewJob());
+      expect(recoveryClaims.map((claim) => claim?.id).sort()).toEqual(queuedJobs.map((job) => job.id).sort());
+      for (const claim of recoveryClaims) {
+        expect(claim).toMatchObject({ state: "RUNNING" });
+        expect(claim?.claimToken).toBeString();
+      }
+      expect(new Set(recoveryClaims.map((claim) => claim!.claimToken)).size).toBe(queuedJobs.length);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query("SELECT id FROM review_runs").all()).toHaveLength(
+        runsBeforeRecoveryClaims.length + queuedJobs.length,
+      );
+      expect(
+        database.sqlite
+          .query("SELECT job_id, id, state FROM review_runs WHERE state = 'RUNNING' ORDER BY job_id")
+          .all(),
+      ).toEqual(
+        recoveryClaims
+          .map((claim) => ({ job_id: claim!.id, id: claim!.claimToken, state: "RUNNING" }))
+          .sort((left, right) => left.job_id.localeCompare(right.job_id)),
+      );
+      expect(database.sqlite.query("SELECT id FROM review_jobs ORDER BY pull_request_number").all()).toEqual(
+        queuedJobs.map((job) => ({ id: job.id })),
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  } finally {
+    releaseFinalView.resolve();
+    await stop?.();
+    database.close();
+  }
+});
+
 test("production isolates a drifting PR from the remaining CI refresh batch", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -6458,7 +6796,12 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
       expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
       expect(launched).toBe(0);
 
-      const recovered = processCiObservation(repositories, observation).job;
+      // The rejected policy observation still recorded evidence, so the old
+      // batch cursor cannot authorize admission. Read fresh runtime evidence.
+      const freshBatch = await control.refreshCiBatch!(repository, [{ pullRequestNumber: 7, headSha }]);
+      const freshObservation = freshBatch.get(`7:${headSha}`)!;
+      expect(freshObservation.policyDigest).toBe(gjcReviewPolicyDigest());
+      const recovered = processCiObservation(repositories, freshObservation).job;
       expect(recovered).toMatchObject({
         state: "QUEUED",
         policyDigest: gjcReviewPolicyDigest(),
@@ -6467,7 +6810,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
       expect(
         database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(recovered!.id),
       ).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
-      processCiObservation(repositories, observation).job;
+      processCiObservation(repositories, freshObservation).job;
       expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
       expect(launched).toBe(1);
       expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
@@ -6485,7 +6828,9 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         requestedAt,
       });
       for (const status of ["PENDING", "FAILED", "PASSED"] as const) {
-        processCiObservation(repositories, { ...observation, status, ciFingerprint: "f".repeat(64) }).job;
+        const refreshed = await control.refreshCiBatch!(repository, [{ pullRequestNumber: 7, headSha }]);
+        processCiObservation(repositories, { ...refreshed.get(`7:${headSha}`)!, status, ciFingerprint: "f".repeat(64) })
+          .job;
         expect(repositories.claimNextReviewJob()).toBeNull();
       }
       // Simulate the already-corrupted rows seen in production, including a
@@ -6511,9 +6856,13 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         source: "poll",
         requestedAt: nextRequest,
       });
+      const nextBatch = await control.refreshCiBatch!(repository, [{ pullRequestNumber: 7, headSha }]);
       expect(
-        processCiObservation(repositories, { ...observation, reviewRequestAt: nextRequest, requestEpoch: nextRequest })
-          .job?.state,
+        processCiObservation(repositories, {
+          ...nextBatch.get(`7:${headSha}`)!,
+          reviewRequestAt: nextRequest,
+          requestEpoch: nextRequest,
+        }).job?.state,
       ).toBe("QUEUED");
       // Late discovery of the older review cannot consume a fresh request.
       repositories.recordCompletedReviewSnapshot(completed);

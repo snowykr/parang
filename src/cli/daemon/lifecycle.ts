@@ -9,7 +9,7 @@ import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
 import type { CompletedReviewObservation, PendingCiObservation } from "../../storage/repository-types.js";
 import { type DiscoveryHealthComponent, REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
-import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
+import { type CiObservation, persistCiObservationSnapshot, processCiObservation } from "../../workers/ci-gate.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 export interface DaemonDiagnostic {
@@ -704,32 +704,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     const effective = withReviewAdmissionAuthority(repositories, observation, pending);
     if (effective.status === "CANCELLED") {
       if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
-      else
-        repositories.recordCiSnapshot(
-          effective.repositoryId,
-          effective.pullRequestNumber,
-          effective.headSha,
-          effective.status,
-          undefined,
-          false,
-          undefined,
-          effective,
-        );
+      else persistCiObservationSnapshot(repositories, effective);
     } else if (effective.status === "PASSED" && !effective.running) {
       if (dispatchPassedReview) {
         await dispatchPassedReview(effective);
         if (stopped) return;
-      } else
-        repositories.recordCiSnapshot(
-          effective.repositoryId,
-          effective.pullRequestNumber,
-          effective.headSha,
-          effective.status,
-          undefined,
-          false,
-          undefined,
-          effective,
-        );
+      } else persistCiObservationSnapshot(repositories, effective);
     } else processCiObservation(repositories, effective);
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
@@ -1284,6 +1264,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       : { autoSelfReviewHost: authority.autoSelfReviewHost }),
                     ...(refreshed.ciFingerprint === undefined ? {} : { ciFingerprint: refreshed.ciFingerprint }),
                     status: refreshed.status,
+                    ...(refreshed.ciSnapshotCursor === undefined
+                      ? {}
+                      : { ciSnapshotCursor: refreshed.ciSnapshotCursor }),
                     ...(refreshed.running === undefined ? {} : { running: refreshed.running }),
                     ...(refreshed.sourceUrl === undefined ? {} : { sourceUrl: refreshed.sourceUrl }),
                     observedDescriptionDigest: refreshed.observedDescriptionDigest ?? "",
@@ -1318,30 +1301,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 });
                 if (effective.status === "CANCELLED") {
                   if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
-                  else
-                    repositories.recordCiSnapshot(
-                      effective.repositoryId,
-                      effective.pullRequestNumber,
-                      effective.headSha,
-                      effective.status,
-                      undefined,
-                      false,
-                      undefined,
-                      effective,
-                    );
+                  else persistCiObservationSnapshot(repositories, effective);
                 } else if (effective.status === "PASSED" && !effective.running) {
                   if (dispatchPassedReview) await dispatchPassedReview(effective);
-                  else
-                    repositories.recordCiSnapshot(
-                      effective.repositoryId,
-                      effective.pullRequestNumber,
-                      effective.headSha,
-                      effective.status,
-                      undefined,
-                      false,
-                      undefined,
-                      effective,
-                    );
+                  else persistCiObservationSnapshot(repositories, effective);
                 } else processCiObservation(repositories, effective);
                 repositories.appendAudit(
                   effective.repositoryId,
@@ -1443,17 +1406,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     const effective = withReviewAdmissionAuthority(repositories, observation);
                     if (effective.status === "PASSED" && !effective.running) {
                       if (dispatchPassedReview) await dispatchPassedReview(effective);
-                      else
-                        repositories.recordCiSnapshot(
-                          effective.repositoryId,
-                          effective.pullRequestNumber,
-                          effective.headSha,
-                          effective.status,
-                          effective.sourceUrl,
-                          effective.running,
-                          undefined,
-                          effective,
-                        );
+                      else persistCiObservationSnapshot(repositories, effective);
                     } else processCiObservation(repositories, effective);
                   })
                   .catch((error) => {

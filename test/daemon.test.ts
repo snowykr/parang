@@ -6345,6 +6345,7 @@ test("production refresh persists a closed exact head without querying checks", 
       },
     });
     expect(await runtime.refreshCi(repository, 7, headSha)).toEqual({
+      ciSnapshotCursor: null,
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,

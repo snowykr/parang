@@ -16,6 +16,8 @@ export interface CiCheckFailure {
   readonly link?: string;
 }
 export interface CiObservation {
+  /** PR-wide CI row captured before refresh; undefined is direct input, null is no row. */
+  readonly ciSnapshotCursor?: string | null;
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
@@ -54,18 +56,22 @@ export interface CiObservation {
   readonly endedPullRequest?: CompletedReviewObservation;
 }
 
-/** Retains captured evidence without asserting that it belongs to current policy. */
-function persistCiObservationSnapshot(repositories: Repositories, observation: CiObservation): void {
-  repositories.recordCiSnapshot(
-    observation.repositoryId,
-    observation.pullRequestNumber,
-    observation.headSha,
-    observation.status,
-    observation.sourceUrl,
-    observation.running === true,
-    observation.ciFingerprint,
-    observation,
-  );
+/** Retains captured evidence only while its PR-wide CI cursor is current. */
+export function persistCiObservationSnapshot(
+  repositories: Repositories,
+  observation: CiObservation,
+): string | undefined {
+  return repositories.recordCiSnapshotIfCurrent({
+    repositoryId: observation.repositoryId,
+    pullRequestNumber: observation.pullRequestNumber,
+    headSha: observation.headSha,
+    status: observation.status,
+    ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
+    running: observation.running === true,
+    ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
+    observationPolicy: observation,
+    ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
+  });
 }
 
 export interface CiObservationProcessingOutcome {
@@ -197,6 +203,7 @@ export function processCiObservation(
     running: observation.running === true,
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
     observationPolicy: observation,
+    ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
     ...(descriptionSnapshot === undefined ? {} : { descriptionSnapshot }),
     ...(observation.status === "CANCELLED" && observation.endedPullRequest !== undefined
       ? { endedPullRequest: observation.endedPullRequest }

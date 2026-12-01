@@ -1117,12 +1117,18 @@ async function createProductionRoleRuntime(
     pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[],
   ): Promise<ReadonlyMap<string, CiObservation | undefined>> => {
     if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
+    // Capture every PR before reading the batch; buffered results retain this
+    // cursor even while later entries await their final coherent view.
+    const captured = pending.map((entry) => ({
+      ...entry,
+      ciSnapshotCursor: options.repositories.captureCiObservationCursor(repository.id, entry.pullRequestNumber),
+    }));
     const authorities = pending.map((entry) =>
       captureQueuedCiRefreshAuthority(repository, entry.pullRequestNumber, entry.headSha),
     );
     const output = new Map<string, CiObservation | undefined>();
     try {
-      for (const entry of pending) {
+      for (const entry of captured) {
         const key = `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`;
         let coherent: CoherentPullRequestObservation;
         try {
@@ -1144,6 +1150,7 @@ async function createProductionRoleRuntime(
             pullRequestNumber: entry.pullRequestNumber,
             headSha: entry.headSha,
             status: "CANCELLED",
+            ciSnapshotCursor: entry.ciSnapshotCursor,
             endedPullRequest: await endedPullRequestObservation(gateway, repository, entry.pullRequestNumber, observed),
           });
           continue;
@@ -1160,21 +1167,13 @@ async function createProductionRoleRuntime(
           entry.headSha,
           observed,
         );
-        options.repositories.insertOrGetReviewDescriptionSnapshot({
-          repositoryId: repository.id,
-          pullRequestNumber: entry.pullRequestNumber,
-          headSha: entry.headSha,
-          baseSha: observed.baseRefOid,
-          observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-          projectionDigest: coherent.description.projection.projectionDigest,
-          projection: coherent.description.projection,
-        });
         output.set(key, {
           ...authority,
           repositoryId: repository.id,
           pullRequestNumber: entry.pullRequestNumber,
           headSha: entry.headSha,
           status: ciStatus(repository, checks),
+          ciSnapshotCursor: entry.ciSnapshotCursor,
           running: checks.some((check) => check.running === true),
           ciFingerprint: ciAuthorizationFingerprint(repository, entry.headSha, observed.baseRefOid, checks),
           baseSha: observed.baseRefOid,
@@ -1217,6 +1216,7 @@ async function createProductionRoleRuntime(
     allowDraft = false,
     readGateway = gateway,
   ): Promise<CiObservation | undefined> => {
+    const ciSnapshotCursor = options.repositories.captureCiObservationCursor(repository.id, pullRequestNumber);
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, headSha);
     try {
       if (repository.provider !== "github")
@@ -1234,6 +1234,7 @@ async function createProductionRoleRuntime(
           pullRequestNumber,
           headSha,
           status: "CANCELLED",
+          ciSnapshotCursor,
           endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, pr),
         };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
@@ -1248,6 +1249,7 @@ async function createProductionRoleRuntime(
           pullRequestNumber,
           headSha,
           status: "CANCELLED",
+          ciSnapshotCursor,
           endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, observed),
         };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
@@ -1267,21 +1269,13 @@ async function createProductionRoleRuntime(
                 }),
           }
         : await observationAuthority(readGateway, repository, pullRequestNumber, headSha, observed);
-      options.repositories.insertOrGetReviewDescriptionSnapshot({
-        repositoryId: repository.id,
-        pullRequestNumber,
-        headSha,
-        baseSha: observed.baseRefOid,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-        projection: description.projection,
-      });
       return {
         ...authority,
         repositoryId: repository.id,
         pullRequestNumber,
         headSha,
         status: ciStatus(repository, checks),
+        ciSnapshotCursor,
         running: checks.some((check) => check.running === true),
         ciFingerprint: ciAuthorizationFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,
@@ -2538,15 +2532,6 @@ async function createProductionRoleRuntime(
       const pullRequest = coherent.pullRequest;
       if (pullRequest.state !== "OPEN") return { closed: true } as const;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pullRequest.authorLogin);
-      options.repositories.insertOrGetReviewDescriptionSnapshot({
-        repositoryId: repository.id,
-        pullRequestNumber,
-        headSha: pullRequest.headRefOid,
-        baseSha: pullRequest.baseRefOid,
-        observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-        projectionDigest: coherent.description.projection.projectionDigest,
-        projection: coherent.description.projection,
-      });
       return {
         headSha: pullRequest.headRefOid,
         baseSha: pullRequest.baseRefOid,

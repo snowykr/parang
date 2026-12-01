@@ -25,7 +25,7 @@ import {
   ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
+import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { deferClaimedReview, recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
 const repositorySettings = {
@@ -435,6 +435,317 @@ function queuedCiRefreshWorkState(database: ParangDatabase) {
     "controller_worktree_executions_v1",
   ].map((table) => database.sqlite.query(`SELECT * FROM ${table} ORDER BY rowid`).all());
 }
+
+function ciCursorAdmissionState(database: ParangDatabase) {
+  return [
+    queuedCiRefreshWorkState(database),
+    database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all(),
+    database.sqlite.query("SELECT * FROM review_description_snapshots ORDER BY rowid").all(),
+    database.sqlite.query("SELECT * FROM completed_review_snapshots ORDER BY rowid").all(),
+  ];
+}
+
+test("CI snapshot cursor preserves captured no-row, direct input, and unrelated PR isolation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const observation = {
+      repositoryId: repository.id,
+      pullRequestNumber: 701,
+      headSha: "a".repeat(40),
+      status: "PASSED" as const,
+      running: true,
+      ciFingerprint: "f".repeat(64),
+      sourceUrl: "https://github.com/acme/widget/actions/runs/701",
+      ciSnapshotCursor: repositories.captureCiObservationCursor(repository.id, 701),
+    };
+    expect(observation.ciSnapshotCursor).toBeNull();
+    repositories.recordCiSnapshot(repository.id, 702, "b".repeat(40), "PENDING");
+    const first = persistCiObservationSnapshot(repositories, observation);
+    expect(typeof first).toBe("string");
+    expect(repositories.captureCiObservationCursor(repository.id, 701)).toBe(first!);
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots WHERE id = ?").get(first!)).toMatchObject({
+      running: 1,
+      authorization_fingerprint: observation.ciFingerprint,
+      source_url: observation.sourceUrl,
+      review_config_id: null,
+      policy_digest: null,
+    });
+    const before = ciCursorAdmissionState(database);
+    expect(persistCiObservationSnapshot(repositories, observation)).toBeUndefined();
+    expect(ciCursorAdmissionState(database)).toEqual(before);
+    // Undefined is deliberately unguarded direct-event input, not captured null.
+    const direct = repositories.recordCiSnapshotIfCurrent({
+      repositoryId: repository.id,
+      pullRequestNumber: 701,
+      headSha: observation.headSha,
+      status: "FAILED",
+    });
+    expect(typeof direct).toBe("string");
+    expect(repositories.captureCiObservationCursor(repository.id, 701)).toBe(direct!);
+    // Cursor comparison must not recheck after its own successful append.
+    const current = repositories.recordCiSnapshotIfCurrent({
+      repositoryId: repository.id,
+      pullRequestNumber: 701,
+      headSha: observation.headSha,
+      status: "PASSED",
+      ciSnapshotCursor: direct!,
+    });
+    expect(typeof current).toBe("string");
+    expect(repositories.captureCiObservationCursor(repository.id, 701)).toBe(current!);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "identical_pass",
+  "new_head",
+  "different_policy",
+] as const)("guarded CI snapshot discards buffered PASS after %s append", (replacement) => {
+  const { database, repositories, input } = queuedCiRefreshFixture();
+  try {
+    const cursor = repositories.captureCiObservationCursor(repository.id, 7);
+    const latest = repositories.recordCiSnapshot(
+      repository.id,
+      7,
+      replacement === "new_head" ? "9".repeat(40) : input.headSha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      replacement === "different_policy" ? { reviewConfigId: "f".repeat(64), policyDigest: "e".repeat(64) } : input,
+    );
+    // The cursor includes all heads and policies, not just claim-compatible CI.
+    expect(repositories.captureCiObservationCursor(repository.id, 7)).toBe(latest);
+    const before = ciCursorAdmissionState(database);
+    expect(
+      repositories.recordCiSnapshotIfCurrent({
+        ...input,
+        status: "PASSED",
+        observationPolicy: input,
+        ciSnapshotCursor: cursor,
+      }),
+    ).toBeUndefined();
+    expect(ciCursorAdmissionState(database)).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
+test("PENDING-start buffered PASS cannot undo a later failure fence and fresh refresh recovers", () => {
+  const { database, repositories, input, identity, queued } = queuedCiRefreshFixture();
+  try {
+    repositories.recordCiSnapshot(repository.id, 7, input.headSha, "PENDING", undefined, false, undefined, input);
+    const buffered = {
+      ...input,
+      status: "PASSED" as const,
+      ciSnapshotCursor: repositories.captureCiObservationCursor(repository.id, 7),
+    };
+    repositories.recordCiSnapshot(repository.id, 7, input.headSha, "PASSED", undefined, false, undefined, input);
+    const authority = repositories.captureQueuedCiRefreshAuthority(input);
+    if (!authority) throw new Error("expected passing authority for independent unresolved refresh");
+    expect(repositories.fenceUnresolvedQueuedCiRefresh(authority)).toBeTrue();
+    const fenced = ciCursorAdmissionState(database);
+    expect(persistCiObservationSnapshot(repositories, buffered)).toBeUndefined();
+    expect(ciCursorAdmissionState(database)).toEqual(fenced);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const fresh = persistCiObservationSnapshot(repositories, {
+      ...buffered,
+      ciFingerprint: "f".repeat(64),
+      ciSnapshotCursor: repositories.captureCiObservationCursor(repository.id, 7),
+      ...identity,
+    });
+    expect(typeof fresh).toBe("string");
+    expect(repositories.claimNextReviewJob()?.id).toBe(queued.id);
+    expect(database.sqlite.query("SELECT ci_snapshot_id FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+      ci_snapshot_id: fresh,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "PASSED",
+  "CANCELLED",
+] as const)("stale atomic %s CI admission has no snapshot, request, job, description or closure effects", (status) => {
+  const { database, repositories, input, identity } = queuedCiRefreshFixture();
+  try {
+    const description = createDescriptionObservationV1({ title: "Stale refresh", body: "Do not admit" });
+    const snapshot = {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: input.headSha,
+      baseSha: identity.baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    };
+    const cursor = repositories.captureCiObservationCursor(repository.id, 7);
+    repositories.recordCiSnapshot(repository.id, 7, input.headSha, "PENDING", undefined, false, undefined, input);
+    const before = ciCursorAdmissionState(database);
+    expect(
+      processCiObservation(repositories, {
+        ...input,
+        ...snapshot,
+        intentProjection: description.projection,
+        snapshotKey: makeDescriptionSnapshotKey(snapshot),
+        requestAuthority: "assignment",
+        requestEpoch: "2026-11-01T00:00:00.000Z",
+        ciFingerprint: "f".repeat(64),
+        ciSnapshotCursor: cursor,
+        status,
+        ...(status === "CANCELLED"
+          ? { endedPullRequest: { ...input, status: "STALE" as const, staleReason: "closed" } }
+          : {}),
+      }),
+    ).toEqual({ job: null });
+    expect(ciCursorAdmissionState(database)).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
+test("captured no-row atomic admission becomes stale when any CI row arrives", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const cursor = repositories.captureCiObservationCursor(repository.id, 703);
+    expect(cursor).toBeNull();
+    repositories.recordCiSnapshot(repository.id, 703, "9".repeat(40), "FAILED");
+    const before = ciCursorAdmissionState(database);
+    expect(
+      processCiObservation(repositories, {
+        repositoryId: repository.id,
+        pullRequestNumber: 703,
+        headSha: "a".repeat(40),
+        status: "PASSED",
+        baseSha: reviewIdentity.baseSha,
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
+        ciSnapshotCursor: cursor,
+      }),
+    ).toEqual({ job: null });
+    expect(ciCursorAdmissionState(database)).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
+test("current no-row cursor admits sealed CI once without rejecting its own append", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: "First refresh", body: "Current empty history" });
+    const snapshot = {
+      repositoryId: repository.id,
+      pullRequestNumber: 704,
+      headSha: "a".repeat(40),
+      baseSha: reviewIdentity.baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    const requestEpoch = "2026-11-01T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: snapshot.repositoryId,
+      pullRequestNumber: snapshot.pullRequestNumber,
+      headSha: snapshot.headSha,
+      requestAuthority: "assignment",
+      requestEpoch,
+      source: "poll",
+    });
+    const observation = {
+      ...snapshot,
+      status: "PASSED" as const,
+      reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
+      requestEpoch,
+      ciFingerprint: "f".repeat(64),
+      intentProjection: description.projection,
+      snapshotKey: makeDescriptionSnapshotKey(snapshot),
+      ciSnapshotCursor: repositories.captureCiObservationCursor(repository.id, 704),
+    };
+    expect(observation.ciSnapshotCursor).toBeNull();
+    expect(processCiObservation(repositories, observation).job).toMatchObject({ state: "QUEUED" });
+    expect(database.sqlite.query("SELECT id FROM ci_snapshots").all()).toHaveLength(1);
+    expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toHaveLength(1);
+    const admitted = ciCursorAdmissionState(database);
+    expect(processCiObservation(repositories, observation)).toEqual({ job: null });
+    expect(ciCursorAdmissionState(database)).toEqual(admitted);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "assignment",
+  "auto_self",
+] as const)("stale %s description edit cannot append CI, replace identity or cancel queued work", (mode) => {
+  const { database, repositories, input, identity } = queuedCiRefreshFixture(mode);
+  try {
+    const requestEpoch = mode === "auto_self" ? autoSelfRequest().requestEpoch : "2026-11-01T00:00:00.000Z";
+    if (mode === "assignment")
+      repositories.upsertReviewRequest({ ...input, requestAuthority: mode, requestEpoch, source: "poll" });
+    const description = createDescriptionObservationV1({ title: "Edited description", body: "Stale refresh" });
+    const cursor = repositories.captureCiObservationCursor(repository.id, 7);
+    repositories.recordCiSnapshot(repository.id, 7, input.headSha, "PENDING", undefined, false, undefined, input);
+    const before = ciCursorAdmissionState(database);
+    const edit = {
+      ...input,
+      ...identity,
+      requestAuthority: mode,
+      requestEpoch,
+      status: "PASSED" as const,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+      ciSnapshotCursor: cursor,
+    };
+    expect(repositories.reconcileAutomaticDescriptionEdit(edit)).toEqual({ outcome: "stale" });
+    expect(ciCursorAdmissionState(database)).toEqual(before);
+    expect(
+      repositories.reconcileAutomaticDescriptionEdit({
+        ...edit,
+        ciSnapshotCursor: repositories.captureCiObservationCursor(repository.id, 7),
+      }),
+    ).toMatchObject({ outcome: "requeued" });
+  } finally {
+    database.close();
+  }
+});
+
+test("effective formal-review snapshot-only processing also rejects a stale refresh cursor", () => {
+  const { database, repositories, input } = queuedCiRefreshFixture();
+  try {
+    const requestEpoch = "2026-11-01T00:00:00.000Z";
+    repositories.recordCompletedReviewSnapshot({
+      ...input,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      requestEpoch,
+      submittedAt: "2026-11-01T00:01:00.000Z",
+    });
+    expect(repositories.hasEffectiveFormalReview(repository.id, 7, input.headSha, requestEpoch)).toBeTrue();
+    const cursor = repositories.captureCiObservationCursor(repository.id, 7);
+    repositories.recordCiSnapshot(repository.id, 7, input.headSha, "PENDING", undefined, false, undefined, input);
+    const before = ciCursorAdmissionState(database);
+    expect(
+      processCiObservation(repositories, {
+        ...input,
+        requestEpoch,
+        status: "PASSED",
+        ciSnapshotCursor: cursor,
+      }),
+    ).toEqual({ job: null });
+    expect(ciCursorAdmissionState(database)).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
 
 test.each([
   "assignment",
