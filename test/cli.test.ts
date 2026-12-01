@@ -2405,32 +2405,51 @@ test("REST needs-human annotation does not turn a failed GitHub Actions check in
         };
       } else if (args[0] === "api" && args[1]?.includes("/annotations?")) {
         response = [{ title: null, message: "needs-human", raw_details: null }];
-      } else if (args[0] === "api" && args[1]?.includes("/check-runs?")) {
+      } else if (args[0] === "api" && args[1] === "graphql") {
         response = {
-          total_count: 2,
-          check_runs: [
-            {
-              id: 1,
-              name: "Tests",
-              status: "COMPLETED",
-              conclusion: "FAILURE",
-              started_at: "2026-10-13T05:00:00Z",
-              details_url: null,
-              html_url: null,
-              app: { slug: "github-actions" },
-              output: { annotations_count: 1 },
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: headSha,
+                baseRefOid: baseSha,
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        id: "commit-node",
+                        oid: headSha,
+                        statusCheckRollup: {
+                          contexts: {
+                            pageInfo: { hasNextPage: false, endCursor: null },
+                            nodes: ["Tests", "Lint"].map((name, index) => ({
+                              __typename: "CheckRun",
+                              databaseId: index + 1,
+                              name,
+                              status: "COMPLETED",
+                              conclusion: index === 0 ? "FAILURE" : "SUCCESS",
+                              startedAt: "2026-10-13T05:00:00Z",
+                              completedAt: "2026-10-13T05:01:00Z",
+                              detailsUrl: null,
+                              checkSuite: { workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+                            })),
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
             },
-            {
-              id: 2,
-              name: "Lint",
-              status: "COMPLETED",
-              conclusion: "SUCCESS",
-              started_at: "2026-10-13T05:00:00Z",
-              details_url: null,
-              html_url: null,
-              app: { slug: "github-actions" },
-            },
-          ],
+          },
+        };
+      } else if (args[0] === "api" && args[1] === "repos/acme/widget/check-runs/1") {
+        response = {
+          id: 1,
+          head_sha: headSha,
+          name: "Tests",
+          status: "completed",
+          conclusion: "failure",
+          output: { annotations_count: 1 },
         };
       } else throw new Error(`Unexpected gateway read: ${args.join(" ")}`);
       return { exitCode: 0, stdout: JSON.stringify(response), stderr: "" };

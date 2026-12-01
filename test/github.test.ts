@@ -232,6 +232,7 @@ function rollupResponse(
       repository: {
         pullRequest: {
           headRefOid,
+          baseRefOid: "b".repeat(40),
           commits: {
             nodes: [
               {
@@ -242,7 +243,14 @@ function rollupResponse(
                     contexts === null
                       ? null
                       : {
-                          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: contexts },
+                          contexts: {
+                            pageInfo: { hasNextPage: false, endCursor: null },
+                            nodes: contexts.map((context, index) =>
+                              context.__typename === "CheckRun"
+                                ? { databaseId: index + 1, startedAt: "2026-08-31T08:00:00Z", ...context }
+                                : context,
+                            ),
+                          },
                         },
                 },
               },
@@ -284,7 +292,7 @@ test("GitHub gateway forwards request bodies through stdin without placing them 
   expect(request?.stdin).toBe(body);
 });
 
-test("routine pull request checks use bounded REST check-runs pagination", async () => {
+test("routine pull request checks use the PR rollup and selected failed-run diagnostics", async () => {
   const calls: string[][] = [];
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     calls.push([...input.args]);
@@ -306,44 +314,39 @@ test("routine pull request checks use bounded REST check-runs pagination", async
         }),
         stderr: "",
       };
-    if (input.args[1]?.includes("check-runs?per_page=100&page=1"))
+    if (input.args[1] === "graphql")
       return {
         exitCode: 0,
-        stdout: JSON.stringify({
-          total_count: 2,
-          check_runs: [
-            {
-              id: 123,
-              name: "unit",
-              started_at: "2026-08-31T08:00:00Z",
-              status: "COMPLETED",
-              conclusion: "FAILURE",
-              details_url: "https://ci/unit",
-              html_url: null,
-              app: null,
-              output: { title: null, summary: null, text: null, annotations_count: 1 },
-            },
-          ],
-        }),
+        stdout: rollupResponse([
+          {
+            __typename: "CheckRun",
+            databaseId: 123,
+            name: "unit",
+            status: "COMPLETED",
+            conclusion: "FAILURE",
+            detailsUrl: "https://ci/unit",
+            checkSuite: null,
+          },
+          {
+            __typename: "CheckRun",
+            databaseId: 124,
+            name: "lint",
+            startedAt: "2026-08-31T08:00:01Z",
+            status: "IN_PROGRESS",
+            conclusion: null,
+            detailsUrl: "https://ci/lint",
+            checkSuite: null,
+          },
+        ]),
         stderr: "",
       };
-    if (input.args[1]?.includes("check-runs?per_page=100&page=2"))
+    if (input.args[1] === "repos/acme/widget/check-runs/123")
       return {
         exitCode: 0,
         stdout: JSON.stringify({
-          total_count: 2,
-          check_runs: [
-            {
-              id: 124,
-              name: "lint",
-              started_at: "2026-08-31T08:00:01Z",
-              status: "IN_PROGRESS",
-              conclusion: null,
-              details_url: null,
-              html_url: "https://ci/lint",
-              app: null,
-            },
-          ],
+          id: 123,
+          head_sha: HEAD_SHA,
+          output: { title: null, summary: null, text: null, annotations_count: 1 },
         }),
         stderr: "",
       };
@@ -369,7 +372,12 @@ test("routine pull request checks use bounded REST check-runs pagination", async
       needsHuman: true,
     },
   ]);
-  expect(calls.some((args) => args.includes("graphql"))).toBeFalse();
+  expect(calls.map((args) => args.slice(0, 2))).toEqual([
+    ["api", "graphql"],
+    ["api", "repos/acme/widget/check-runs/123"],
+    ["api", "repos/acme/widget/check-runs/123/annotations?per_page=100&page=1"],
+    ["pr", "view"],
+  ]);
 });
 
 test("coherent PR/CI observation returns canonical description evidence on stable reads", async () => {
@@ -480,7 +488,9 @@ test("webhooks require a valid raw-body HMAC before parsing", () => {
 test("pull request checks are parsed from the GraphQL status-check rollup", async () => {
   let request: CommandRequest | undefined;
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
-    request = input;
+    if (input.args[1] === "graphql") request = input;
+    if (input.args[0] === "pr" && input.args[1] === "view")
+      return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
     if (input.args[0] === "api" && input.args[1] === "graphql")
       return {
         exitCode: 0,
@@ -617,6 +627,8 @@ test("pull request metadata rejects malformed or unrecognized review request ent
 
 test("a rollup with no contexts is treated as an empty check list", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "pr" && input.args[1] === "view")
+      return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
     if (input.args[0] === "api" && input.args[1] === "graphql")
       return { exitCode: 0, stdout: rollupResponse(null), stderr: "" };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
@@ -632,6 +644,8 @@ test("a rollup with no contexts is treated as an empty check list", async () => 
 });
 test("all non-completed GraphQL check runs are marked running", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "pr" && input.args[1] === "view")
+      return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
     if (input.args[0] === "api" && input.args[1] === "graphql")
       return {
         exitCode: 0,
@@ -677,6 +691,8 @@ test("all non-completed GraphQL check runs are marked running", async () => {
 
 test("stale check runs in the current rollup do not remain running", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "pr" && input.args[1] === "view")
+      return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
     if (input.args[0] === "api" && input.args[1] === "graphql")
       return {
         exitCode: 0,
@@ -701,6 +717,8 @@ test("stale check runs in the current rollup do not remain running", async () =>
 
 test("completed rollup failures remain reviewable when passed-CI policy is disabled", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "pr" && input.args[1] === "view")
+      return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
     if (input.args[0] === "api" && input.args[1] === "graphql")
       return {
         exitCode: 0,
@@ -733,6 +751,8 @@ test("completed rollup failures remain reviewable when passed-CI policy is disab
 test("status-check rollup contexts are paginated from the pinned commit", async () => {
   let calls = 0;
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "pr" && input.args[1] === "view")
+      return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
     calls += 1;
     if (calls === 1)
       return {
@@ -742,6 +762,7 @@ test("status-check rollup contexts are paginated from the pinned commit", async 
             repository: {
               pullRequest: {
                 headRefOid: HEAD_SHA,
+                baseRefOid: "b".repeat(40),
                 commits: {
                   nodes: [
                     {

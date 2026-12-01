@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
 import { canonicalGitHubHost, createGhGateway } from "../src/github-user/gh-gateway.js";
-import { getPullRequest, getPullRequestRestChecks, listOpenPullRequests } from "../src/github-user/gh-gateway-pr.js";
+import {
+  getPullRequest,
+  getPullRequestGraphQlChecks,
+  getPullRequestRestChecks,
+  listOpenPullRequests,
+} from "../src/github-user/gh-gateway-pr.js";
+import type { CommandResult } from "../src/github-user/types.js";
 import { ciAuthorizationFingerprint, ciStatus } from "../src/runtime/production-command.js";
 
 const HEAD_SHA = "a".repeat(40);
@@ -310,113 +316,528 @@ test("open PR listing handles empty and malformed top-level responses", async ()
   await expect(listRestPullRequests({})).rejects.toThrow("REST open pull requests JSON must be an array");
 });
 
-test("REST exact-head check observation paginates more than 200 runs within its maintained bound", async () => {
-  const requestedPages: number[] = [];
-  let pullRequestReads = 0;
-  const checks = await getPullRequestRestChecks(
-    async (args) => {
-      if (args[0] === "pr" && args[1] === "view") {
-        pullRequestReads += 1;
-        return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
-      }
-      const endpoint = args[1];
-      if (args[0] !== "api" || typeof endpoint !== "string") throw new Error(`unexpected command: ${args.join(" ")}`);
-      const match = endpoint.match(
-        new RegExp(`^repos/acme/widget/commits/${HEAD_SHA}/check-runs\\?per_page=100&page=(\\d+)$`),
-      );
-      if (!match) throw new Error(`unexpected endpoint: ${endpoint}`);
-      const page = Number(match[1]);
-      requestedPages.push(page);
-      const start = (page - 1) * 100;
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
-          total_count: 201,
-          check_runs: Array.from({ length: Math.max(0, Math.min(100, 201 - start)) }, (_, index) => ({
-            id: start + index + 1,
-            name: `check-${start + index + 1}`,
-            status: "COMPLETED",
-            conclusion: "SUCCESS",
-            started_at: "2026-08-31T08:00:00Z",
-            details_url: null,
-            html_url: null,
-            app: null,
-          })),
+const PR = { owner: "acme", repo: "widget", number: 42 };
+const checkObservers = [getPullRequestRestChecks, getPullRequestGraphQlChecks] as const;
+
+function result(value: unknown): CommandResult {
+  return { exitCode: 0, stdout: JSON.stringify(value), stderr: "" };
+}
+
+function checkRun(id: number, name: string, overrides: Readonly<Record<string, unknown>> = {}) {
+  return {
+    __typename: "CheckRun",
+    databaseId: id,
+    name,
+    startedAt: "2026-08-31T08:00:00Z",
+    completedAt: "2026-08-31T08:01:00Z",
+    status: "COMPLETED",
+    conclusion: "SUCCESS",
+    detailsUrl: null,
+    checkSuite: null,
+    ...overrides,
+  };
+}
+
+function legacyStatus(context: string, state = "SUCCESS") {
+  return { __typename: "StatusContext", context, state, targetUrl: null };
+}
+
+function rollup(
+  nodes: readonly unknown[] | null,
+  hasNextPage = false,
+  endCursor: string | null = null,
+  overrides: Readonly<Record<string, unknown>> = {},
+) {
+  return {
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid: HEAD_SHA,
+          baseRefOid: BASE_SHA,
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  id: "commit-id",
+                  oid: HEAD_SHA,
+                  statusCheckRollup:
+                    nodes === null ? null : { contexts: { nodes, pageInfo: { hasNextPage, endCursor } } },
+                },
+              },
+            ],
+          },
+          ...overrides,
+        },
+      },
+    },
+  };
+}
+
+function rollupPage(nodes: readonly unknown[], hasNextPage = false, endCursor: string | null = null) {
+  return {
+    data: {
+      node: {
+        oid: HEAD_SHA,
+        statusCheckRollup: { contexts: { nodes, pageInfo: { hasNextPage, endCursor } } },
+      },
+    },
+  };
+}
+
+function fixtureRunner(
+  nodes: readonly unknown[] | null,
+  extra?: (args: readonly string[]) => CommandResult | undefined,
+) {
+  return async (args: readonly string[]): Promise<CommandResult> => {
+    const response = extra?.(args);
+    if (response !== undefined) return response;
+    if (args[0] === "api" && args[1] === "graphql") return result(rollup(nodes));
+    if (args[0] === "pr" && args[1] === "view") return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
+    throw new Error(`unexpected command: ${args.join(" ")}`);
+  };
+}
+
+function failedDetail(id: number, output: Readonly<Record<string, unknown>> = {}) {
+  return {
+    id,
+    head_sha: HEAD_SHA,
+    output: { title: null, summary: null, text: null, annotations_count: 0, ...output },
+  };
+}
+
+test("PR checks ignore a commit-wide manual failure when the PR rollup selects the matching PR success", async () => {
+  // The manual suite is present in raw commit checks but absent from the PR display.
+  const rawCommitChecks = [
+    checkRun(1, "build", {
+      conclusion: "FAILURE",
+      checkSuite: { workflowRun: { event: "workflow_dispatch", workflow: { name: "CI" } } },
+    }),
+    checkRun(2, "build", { checkSuite: { workflowRun: { event: "pull_request", workflow: { name: "CI" } } } }),
+  ];
+  for (const observe of checkObservers) {
+    const calls: string[][] = [];
+    const checks = await observe(
+      fixtureRunner([rawCommitChecks[1]], (args) => {
+        calls.push([...args]);
+        return undefined;
+      }),
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks).toEqual([
+      { name: "build", state: "SUCCESS", bucket: "pass", link: null, workflow: "CI", running: false },
+    ]);
+    expect(ciStatus({ requiredCiChecks: ["build"] }, checks)).toBe("PASSED");
+    expect(calls.map((args) => args.slice(0, 2))).toEqual([
+      ["api", "graphql"],
+      ["pr", "view"],
+    ]);
+  }
+});
+
+test("manual workflows selected by the PR rollup still count and retain their workflow and event identity", async () => {
+  const nodes = [
+    checkRun(1, "build", {
+      conclusion: "FAILURE",
+      checkSuite: { workflowRun: { event: "workflow_dispatch", workflow: { name: "CI" } } },
+    }),
+    checkRun(2, "build", { checkSuite: { workflowRun: { event: "pull_request", workflow: { name: "CI" } } } }),
+    checkRun(3, "build", { checkSuite: { workflowRun: { event: "pull_request", workflow: { name: "Other CI" } } } }),
+  ];
+  for (const observe of checkObservers) {
+    const details: string[] = [];
+    const checks = await observe(
+      fixtureRunner(nodes, (args) => {
+        if (args[1] === "repos/acme/widget/check-runs/1") {
+          details.push(args[1]);
+          return result(failedDetail(1));
+        }
+        return undefined;
+      }),
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks.map((check) => [check.name, check.workflow, check.bucket])).toEqual([
+      ["build", "CI", "fail"],
+      ["build", "CI", "pass"],
+      ["build", "Other CI", "pass"],
+    ]);
+    expect(ciStatus({ requiredCiChecks: ["build"] }, checks)).toBe("FAILED");
+    expect(details).toHaveLength(observe === getPullRequestRestChecks ? 1 : 0);
+  }
+});
+
+test("PR check normalization keeps the newest occurrence and ignores historical duplicates in CI authority", async () => {
+  const newest = checkRun(102, "build", { startedAt: "2026-08-31T08:01:00Z", conclusion: "SKIPPED" });
+  const historical = checkRun(101, "build", { conclusion: "FAILURE" });
+  for (const observe of checkObservers) {
+    const normalized = await observe(fixtureRunner([historical, newest]), PR, HEAD_SHA);
+    const withoutHistory = await observe(fixtureRunner([newest]), PR, HEAD_SHA);
+    expect(normalized).toEqual([
+      { name: "build", state: "SKIPPED", bucket: "skipping", link: null, workflow: null, running: false },
+    ]);
+    expect(ciStatus({ requiredCiChecks: ["build"] }, normalized)).toBe("PASSED");
+    expect(normalized.filter((check) => check.bucket === "fail")).toEqual([]);
+    expect(ciAuthorizationFingerprint({ requiredCiChecks: ["build"] }, HEAD_SHA, BASE_SHA, normalized)).toBe(
+      ciAuthorizationFingerprint({ requiredCiChecks: ["build"] }, HEAD_SHA, BASE_SHA, withoutHistory),
+    );
+  }
+});
+
+test("legacy statuses count separately from same-named check runs and preserve the first duplicate context", async () => {
+  for (const observe of checkObservers) {
+    const checks = await observe(
+      fixtureRunner([
+        legacyStatus("build", "FAILURE"),
+        { ...legacyStatus("build"), createdAt: "2026-08-31T09:00:00Z" },
+        checkRun(1, "build"),
+        legacyStatus("pending", "PENDING"),
+        legacyStatus("expected", "EXPECTED"),
+        legacyStatus("error", "ERROR"),
+      ]),
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks.map((check) => [check.name, check.bucket, check.running])).toEqual([
+      ["build", "pass", false],
+      ["build", "fail", false],
+      ["pending", "pending", true],
+      ["expected", "pending", true],
+      ["error", "fail", false],
+    ]);
+    expect(ciStatus({ requiredCiChecks: ["build"] }, checks)).toBe("FAILED");
+  }
+});
+
+test("PR queued and waiting check occurrences with null start times remain active", async () => {
+  for (const observe of checkObservers) {
+    const checks = await observe(
+      fixtureRunner([
+        checkRun(301, "queued", { startedAt: null, status: "QUEUED", conclusion: null }),
+        checkRun(302, "waiting", { startedAt: null, status: "WAITING", conclusion: null }),
+      ]),
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks).toEqual([
+      { name: "queued", state: "QUEUED", bucket: "pending", link: null, workflow: null, running: true },
+      { name: "waiting", state: "WAITING", bucket: "pending", link: null, workflow: null, running: true },
+    ]);
+  }
+});
+
+test("both modes paginate more than 200 PR contexts from the pinned head without REST passing-check reads", async () => {
+  for (const observe of checkObservers) {
+    const calls: string[][] = [];
+    let pages = 0;
+    const checks = await observe(
+      fixtureRunner([], (args) => {
+        calls.push([...args]);
+        if (args[1] !== "graphql") return undefined;
+        pages += 1;
+        const nodes = Array.from({ length: pages === 3 ? 1 : 100 }, (_, index) =>
+          checkRun((pages - 1) * 100 + index + 1, `check-${(pages - 1) * 100 + index + 1}`),
+        );
+        if (pages === 1) {
+          expect(args.join(" ")).toContain("commits(last:1)");
+          expect(args.join(" ")).not.toContain("potentialMergeCommit");
+          return result(rollup(nodes, true, "cursor-1"));
+        }
+        expect(args).toContain("id=commit-id");
+        expect(args).toContain(`after=cursor-${pages - 1}`);
+        return result(rollupPage(nodes, pages < 3, pages === 3 ? null : "cursor-2"));
+      }),
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks).toHaveLength(201);
+    expect(checks[0]).toMatchObject({ name: "check-1", bucket: "pass" });
+    expect(checks[200]).toMatchObject({ name: "check-201", bucket: "pass" });
+    expect(calls.map((args) => args.slice(0, 2))).toEqual([
+      ["api", "graphql"],
+      ["api", "graphql"],
+      ["api", "graphql"],
+      ["pr", "view"],
+    ]);
+  }
+});
+
+test("both modes fail closed on missing, repeated and unterminated rollup cursors", async () => {
+  for (const observe of checkObservers) {
+    for (const cursor of [null, "", "repeat"]) {
+      let pages = 0;
+      await expect(
+        observe(
+          fixtureRunner([], (args) => {
+            if (args[1] !== "graphql") return undefined;
+            pages += 1;
+            return result(pages === 1 ? rollup([], true, cursor) : rollupPage([], true, cursor));
+          }),
+          PR,
+          HEAD_SHA,
+        ),
+      ).rejects.toThrow("cursor");
+      expect(pages).toBe(cursor === "repeat" ? 2 : 1);
+    }
+    let pages = 0;
+    await expect(
+      observe(
+        fixtureRunner([], (args) => {
+          if (args[1] !== "graphql") return undefined;
+          pages += 1;
+          return result(pages === 1 ? rollup([], true, "1") : rollupPage([], true, String(pages)));
         }),
-        stderr: "",
-      };
-    },
-    { owner: "acme", repo: "widget", number: 42 },
+        PR,
+        HEAD_SHA,
+      ),
+    ).rejects.toThrow("supported page limit");
+    expect(pages).toBe(10);
+  }
+});
+
+test("both modes reject disappearing or changed commits during rollup pagination and revalidate PR refs after it", async () => {
+  for (const observe of checkObservers) {
+    for (const next of [
+      { data: { node: null } },
+      { data: { node: { oid: "c".repeat(40), statusCheckRollup: null } } },
+      { data: { node: { oid: HEAD_SHA, statusCheckRollup: null } } },
+      { errors: [{ message: "forbidden" }], ...rollupPage([]) },
+    ]) {
+      let pages = 0;
+      await expect(
+        observe(
+          fixtureRunner([], (args) => {
+            if (args[1] !== "graphql") return undefined;
+            pages += 1;
+            return result(pages === 1 ? rollup([], true, "cursor") : next);
+          }),
+          PR,
+          HEAD_SHA,
+        ),
+      ).rejects.toThrow();
+      expect(pages).toBe(2);
+    }
+    for (const field of ["headRefOid", "baseRefOid"]) {
+      let pages = 0;
+      await expect(
+        observe(
+          fixtureRunner([], (args) => {
+            if (args[1] === "graphql") {
+              pages += 1;
+              return result(pages === 1 ? rollup([], true, "cursor") : rollupPage([legacyStatus("CI")]));
+            }
+            if (args[0] === "pr") {
+              expect(pages).toBe(2);
+              return result({ ...JSON.parse(pullRequestResponse()), [field]: "c".repeat(40) });
+            }
+            return undefined;
+          }),
+          PR,
+          HEAD_SHA,
+        ),
+      ).rejects.toThrow("head or base changed");
+    }
+  }
+});
+
+test("selected failed CheckRuns alone receive exact-ID REST output and annotation diagnostics", async () => {
+  const calls: string[][] = [];
+  const checks = await getPullRequestRestChecks(
+    fixtureRunner(
+      [
+        checkRun(1, "historical", { conclusion: "FAILURE" }),
+        checkRun(2, "historical", { startedAt: "2026-08-31T08:01:00Z" }),
+        checkRun(3, "failed", {
+          conclusion: "FAILURE",
+          detailsUrl: "https://selected",
+          checkSuite: { workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+        }),
+        checkRun(4, "output", { conclusion: "FAILURE" }),
+        legacyStatus("legacy", "FAILURE"),
+      ],
+      (args) => {
+        calls.push([...args]);
+        if (args[1] === "repos/acme/widget/check-runs/3")
+          return result({
+            ...failedDetail(3, { annotations_count: 1 }),
+            name: "ignored",
+            conclusion: "SUCCESS",
+            details_url: "https://ignored",
+          });
+        if (args[1] === "repos/acme/widget/check-runs/3/annotations?per_page=100&page=1")
+          return result([{ title: null, message: "Verdict: needs-human", raw_details: null }]);
+        if (args[1] === "repos/acme/widget/check-runs/4")
+          return result(failedDetail(4, { summary: "Verdict: needs-human" }));
+        return undefined;
+      },
+    ),
+    PR,
     HEAD_SHA,
   );
-
-  expect(requestedPages).toEqual([1, 2, 3]);
-  expect(pullRequestReads).toBe(2);
-  expect(checks).toHaveLength(201);
-  expect(checks[0]).toMatchObject({ name: "check-1", bucket: "pass" });
-  expect(checks).toContainEqual(expect.objectContaining({ name: "check-201", bucket: "pass" }));
+  expect(checks.find((check) => check.name === "failed")).toEqual({
+    name: "failed",
+    state: "FAILURE",
+    bucket: "fail",
+    link: "https://selected",
+    workflow: "CI",
+    running: false,
+    needsHuman: true,
+  });
+  expect(checks.find((check) => check.name === "output")).toMatchObject({ bucket: "fail", needsHuman: true });
+  expect(checks.find((check) => check.name === "legacy")).not.toHaveProperty("needsHuman");
+  expect(calls.map((args) => args.slice(0, 2))).toEqual([
+    ["api", "graphql"],
+    ["api", "repos/acme/widget/check-runs/3"],
+    ["api", "repos/acme/widget/check-runs/3/annotations?per_page=100&page=1"],
+    ["api", "repos/acme/widget/check-runs/4"],
+    ["pr", "view"],
+  ]);
 });
 
-async function observeRestChecks(checkRuns: readonly Record<string, unknown>[]) {
-  return getPullRequestRestChecks(
-    async (args) => {
-      if (args[0] === "pr" && args[1] === "view") return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
-      if (args[0] === "api" && args[1]?.includes("check-runs?per_page=100&page=1"))
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({ total_count: checkRuns.length, check_runs: checkRuns }),
-          stderr: "",
-        };
-      throw new Error(`unexpected command: ${args.join(" ")}`);
-    },
-    { owner: "acme", repo: "widget", number: 42 },
+test("selected failure enrichment rejects wrong identity, wrong head and incomplete annotations", async () => {
+  for (const detail of [
+    { ...failedDetail(1), id: 2 },
+    { ...failedDetail(1), head_sha: "c".repeat(40) },
+    { id: 1, head_sha: HEAD_SHA },
+    failedDetail(1, { annotations_count: 1 }),
+  ]) {
+    await expect(
+      getPullRequestRestChecks(
+        fixtureRunner([checkRun(1, "failed", { conclusion: "FAILURE" })], (args) => {
+          if (args[1] === "repos/acme/widget/check-runs/1") return result(detail);
+          if (args[1]?.includes("/annotations?")) return result([]);
+          return undefined;
+        }),
+        PR,
+        HEAD_SHA,
+      ),
+    ).rejects.toThrow();
+  }
+});
+
+test("selected failure annotations paginate within their bound without querying other checks", async () => {
+  const pages: number[] = [];
+  const checks = await getPullRequestRestChecks(
+    fixtureRunner([checkRun(1, "CI", { conclusion: "FAILURE" })], (args) => {
+      if (args[1] === "repos/acme/widget/check-runs/1") return result(failedDetail(1, { annotations_count: 101 }));
+      if (args[1]?.includes("/annotations?")) {
+        const page = Number(args[1].match(/&page=(\d+)$/)?.[1]);
+        pages.push(page);
+        return result(
+          page === 1
+            ? Array.from({ length: 100 }, () => ({ title: null, message: "failure", raw_details: null }))
+            : [{ title: "needs-human", message: null, raw_details: null }],
+        );
+      }
+      return undefined;
+    }),
+    PR,
     HEAD_SHA,
   );
-}
-
-function restCheck(
-  id: number,
-  name: string,
-  startedAt: string,
-  status: string,
-  conclusion: string | null,
-): Record<string, unknown> {
-  return { id, name, started_at: startedAt, status, conclusion, details_url: null, html_url: null, app: null };
-}
-
-test("REST check normalization keeps the newest occurrence by start time and ignores historical duplicates in CI authority", async () => {
-  const newest = restCheck(102, "build", "2026-08-31T08:01:00Z", "COMPLETED", "SKIPPED");
-  const historical = restCheck(101, "build", "2026-08-31T08:00:00Z", "COMPLETED", "CANCELLED");
-  const normalized = await observeRestChecks([historical, newest]);
-  const withoutHistory = await observeRestChecks([newest]);
-
-  expect(normalized).toEqual([
-    { name: "build", state: "SKIPPED", bucket: "skipping", link: null, workflow: null, running: false },
+  expect(pages).toEqual([1, 2]);
+  expect(checks).toEqual([
+    { name: "CI", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false, needsHuman: true },
   ]);
-  expect(ciStatus({ requiredCiChecks: ["build"] }, normalized)).toBe("PASSED");
-  expect(normalized.filter((check) => check.bucket === "fail" || check.bucket === "FAIL")).toEqual([]);
-  expect(ciAuthorizationFingerprint({ requiredCiChecks: ["build"] }, HEAD_SHA, BASE_SHA, normalized)).toBe(
-    ciAuthorizationFingerprint({ requiredCiChecks: ["build"] }, HEAD_SHA, BASE_SHA, withoutHistory),
-  );
+  await expect(
+    getPullRequestRestChecks(
+      fixtureRunner([checkRun(1, "CI", { conclusion: "FAILURE" })], (args) => {
+        if (args[1] === "repos/acme/widget/check-runs/1") return result(failedDetail(1, { annotations_count: 1_001 }));
+        return undefined;
+      }),
+      PR,
+      HEAD_SHA,
+    ),
+  ).rejects.toThrow("annotations exceed the supported limit");
 });
 
-test("REST check normalization breaks equal start-time ties with the higher numeric run ID", async () => {
-  const checks = await observeRestChecks([
-    restCheck(200, "unit", "2026-08-31T08:00:00Z", "COMPLETED", "FAILURE"),
-    restCheck(201, "unit", "2026-08-31T08:00:00Z", "COMPLETED", "SUCCESS"),
-  ]);
-  expect(checks).toEqual([
-    { name: "unit", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
-  ]);
+test("both modes reject head and base drift after collection, including null and empty rollups", async () => {
+  for (const observe of checkObservers) {
+    for (const nodes of [null, [], [checkRun(1, "CI")]]) {
+      for (const field of ["headRefOid", "baseRefOid"]) {
+        await expect(
+          observe(
+            fixtureRunner(nodes, (args) => {
+              if (args[0] === "pr") return result({ ...JSON.parse(pullRequestResponse()), [field]: "c".repeat(40) });
+              return undefined;
+            }),
+            PR,
+            HEAD_SHA,
+          ),
+        ).rejects.toThrow("head or base changed");
+      }
+    }
+  }
 });
 
-test("REST queued and waiting check occurrences are active", async () => {
-  const checks = await observeRestChecks([
-    restCheck(301, "queued", "2026-08-31T08:00:00Z", "QUEUED", null),
-    restCheck(302, "waiting", "2026-08-31T08:00:01Z", "WAITING", null),
-  ]);
-  expect(checks).toEqual([
-    { name: "queued", state: "QUEUED", bucket: "pending", link: null, workflow: null, running: true },
-    { name: "waiting", state: "WAITING", bucket: "pending", link: null, workflow: null, running: true },
-  ]);
+test("head and base are revalidated after failure annotation enrichment, not before", async () => {
+  for (const field of ["headRefOid", "baseRefOid"]) {
+    let enriched = false;
+    await expect(
+      getPullRequestRestChecks(
+        fixtureRunner([checkRun(1, "CI", { conclusion: "FAILURE" })], (args) => {
+          if (args[1] === "repos/acme/widget/check-runs/1") return result(failedDetail(1, { annotations_count: 1 }));
+          if (args[1]?.includes("/annotations?")) {
+            enriched = true;
+            return result([{ message: "needs-human" }]);
+          }
+          if (args[0] === "pr") {
+            expect(enriched).toBeTrue();
+            return result({ ...JSON.parse(pullRequestResponse()), [field]: "c".repeat(40) });
+          }
+          return undefined;
+        }),
+        PR,
+        HEAD_SHA,
+      ),
+    ).rejects.toThrow("head or base changed");
+  }
+});
+
+test("gateway routine checks propagate expectedHeadSha and reject a stale requested head before enrichment", async () => {
+  const calls: string[][] = [];
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async ({ args }) => {
+    calls.push([...args]);
+    return result(rollup([checkRun(1, "CI", { conclusion: "FAILURE" })]));
+  });
+  await expect(gateway.getPullRequestChecks(PR, "c".repeat(40))).rejects.toThrow("requested exact SHA");
+  expect(calls).toHaveLength(1);
+});
+
+test("null and empty PR rollups cannot satisfy required-check policy", async () => {
+  for (const observe of checkObservers) {
+    for (const nodes of [null, []]) {
+      const checks = await observe(fixtureRunner(nodes), PR, HEAD_SHA);
+      expect(checks).toEqual([]);
+      expect(ciStatus({ requiredCiChecks: ["CI"] }, checks)).toBe("PENDING");
+    }
+  }
+});
+
+test("both modes reject malformed selection inputs and partial GraphQL responses without REST fallback", async () => {
+  for (const observe of checkObservers) {
+    for (const response of [
+      { errors: [{ message: "forbidden" }], ...rollup([]) },
+      rollup([], false, null, { baseRefOid: undefined }),
+      rollup([], false, null, { headRefOid: "bad" }),
+      rollup([], false, null, { commits: { nodes: [] } }),
+      rollup([checkRun(1, "CI", { databaseId: null })]),
+      rollup([checkRun(1, "CI", { startedAt: undefined })]),
+      rollup([checkRun(1, "CI", { startedAt: "invalid" })]),
+      rollup([checkRun(1, "CI", { checkSuite: { workflowRun: { workflow: { name: "CI" } } } })]),
+      rollup(Array.from({ length: 101 }, (_, index) => checkRun(index + 1, `check-${index}`))),
+    ]) {
+      let calls = 0;
+      await expect(
+        observe(
+          async () => {
+            calls += 1;
+            return result(response);
+          },
+          PR,
+          HEAD_SHA,
+        ),
+      ).rejects.toThrow();
+      expect(calls).toBe(1);
+    }
+  }
 });

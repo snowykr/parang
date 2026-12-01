@@ -2662,7 +2662,7 @@ process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
         return identityReads === 1 ? JSON.stringify({ login: "reviewer", id: 101 }) : undefined;
       }
       if (args[0] === "pr" && args[1] === "view") return prView;
-      if (args.some((arg) => arg.includes("/check-runs"))) return JSON.stringify({ total_count: 0, check_runs: [] });
+      if (args[0] === "api" && args[1] === "graphql") return emptyPullRequestRollup(prView);
       if (args.some((arg) => arg.includes("/reviews?"))) return "[]";
       throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
     };
@@ -2793,10 +2793,25 @@ function heldReviewPullRequestJson(
   });
 }
 
+function emptyPullRequestRollup(prView: string): string {
+  const { headRefOid, baseRefOid } = JSON.parse(prView);
+  return JSON.stringify({
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid,
+          baseRefOid,
+          commits: { nodes: [{ commit: { id: "commit-node", oid: headRefOid, statusCheckRollup: null } }] },
+        },
+      },
+    },
+  });
+}
+
 function cannedHeldReadResponse(args: readonly string[], prView: string): string | undefined {
   if (args[0] === "api" && args[1] === "user") return JSON.stringify({ login: "reviewer", id: 101 });
   if (args[0] === "pr" && args[1] === "view") return prView;
-  if (args.some((arg) => arg.includes("/check-runs"))) return JSON.stringify({ total_count: 0, check_runs: [] });
+  if (args[0] === "api" && args[1] === "graphql") return emptyPullRequestRollup(prView);
   if (args.some((arg) => arg.includes("/reviews?"))) return "[]";
   if (args.some((arg) => arg.includes("/timeline?"))) return "[]";
   if (args.some((arg) => arg.includes("/pulls?state=open")))
@@ -3496,7 +3511,7 @@ test("an abort inside admission CI binds every review read and terminates its su
     const prepare = (request: Parameters<CommandRunner>[0]): Parameters<CommandRunner>[0] => {
       if (request.command !== "gh") throw new Error(`unexpected command ${request.command}`);
       const args = request.args.join(" ");
-      currentIsStall = args.includes("/check-runs");
+      currentIsStall = request.args[0] === "api" && request.args[1] === "graphql";
       const stalled = currentIsStall;
       reads.push({ args, at: Date.now(), bound: request.signal !== undefined, stalled });
       if (stalled && abortedAt === undefined)
@@ -3585,7 +3600,8 @@ test("an abort inside admission CI binds every review read and terminates its su
       settledUnderBudget: true,
       terminated: true,
       afterAbort: 0,
-      reviewPathReads: 4,
+      // The PR rollup supplies its own head/base identity, replacing the extra REST pre-read.
+      reviewPathReads: 3,
       unboundReviewPathReads: 0,
       stalled: 1,
       boundStalled: 1,
@@ -6107,8 +6123,7 @@ test("an abort inside the final PR read terminates its supervised child and star
       if (request.args[0] === "api" && request.args[1] === "user")
         response = JSON.stringify({ login: "reviewer", id: 101 });
       else if (isPrView) response = prView;
-      else if (request.args.some((arg) => arg.includes("/check-runs")))
-        response = JSON.stringify({ total_count: 0, check_runs: [] });
+      else if (request.args[0] === "api" && request.args[1] === "graphql") response = emptyPullRequestRollup(prView);
       if (response === undefined) throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
       return {
         ...request,
@@ -6222,8 +6237,8 @@ test("a 403 through the review-path gateway blocks the worker startup gate", asy
         }
         return { exitCode: 0, stdout: prView, stderr: "" };
       }
-      if (request.args.some((arg) => arg.includes("/check-runs")))
-        return { exitCode: 0, stdout: JSON.stringify({ total_count: 0, check_runs: [] }), stderr: "" };
+      if (request.args[0] === "api" && request.args[1] === "graphql")
+        return { exitCode: 0, stdout: emptyPullRequestRollup(prView), stderr: "" };
       throw new Error(`unexpected gh invocation: ${request.args.join(" ")}`);
     };
     const runtime = await createProductionReviewWorkerRuntime({

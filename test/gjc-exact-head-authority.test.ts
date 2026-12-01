@@ -243,23 +243,46 @@ test("review admission preserves the effective-review guard despite epoch diverg
             stdout: JSON.stringify([requestEvents]),
             stderr: "",
           };
-        if (target.includes("/check-runs"))
+        if (target === "graphql")
           return {
             exitCode: 0,
             stdout: JSON.stringify({
-              total_count: 1,
-              check_runs: [
-                {
-                  id: 1,
-                  name: "ci",
-                  started_at: "2026-08-24T22:00:00Z",
-                  status: "completed",
-                  conclusion: "success",
-                  details_url: "https://github.com/acme/widget/actions/runs/1",
-                  html_url: "https://github.com/acme/widget/actions/runs/1",
-                  app: null,
+              data: {
+                repository: {
+                  pullRequest: {
+                    headRefOid: head,
+                    baseRefOid: baseSha,
+                    commits: {
+                      nodes: [
+                        {
+                          commit: {
+                            id: "head-commit",
+                            oid: head,
+                            statusCheckRollup: {
+                              contexts: {
+                                pageInfo: { hasNextPage: false, endCursor: null },
+                                nodes: [
+                                  {
+                                    __typename: "CheckRun",
+                                    databaseId: 1,
+                                    name: "ci",
+                                    status: "COMPLETED",
+                                    conclusion: "SUCCESS",
+                                    startedAt: "2026-08-24T22:00:00Z",
+                                    completedAt: "2026-08-24T22:01:00Z",
+                                    detailsUrl: "https://github.com/acme/widget/actions/runs/1",
+                                    checkSuite: { workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+                                  },
+                                ],
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
                 },
-              ],
+              },
             }),
             stderr: "",
           };

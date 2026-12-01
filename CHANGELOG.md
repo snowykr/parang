@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- CI admission now uses the PR status-check rollup scope shown by default `gh pr checks`, including legacy status contexts, instead of all check runs attached to the commit. Both CI modes retain exact-head/base validation; the default enriches selected failed checks with REST diagnostics. Unselected workflow failures no longer keep an otherwise green PR blocked (#166).
+
 ## [0.2.7] - 2026-11-30
 
 ### Fixed

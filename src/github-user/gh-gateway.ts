@@ -257,9 +257,9 @@ export function createGhGateway(
         throw error;
       }
     },
-    async getPullRequestChecks(pr): Promise<readonly PullRequestCheck[]> {
+    async getPullRequestChecks(pr, expectedHeadSha): Promise<readonly PullRequestCheck[]> {
       try {
-        return await getPullRequestRestChecks(run, pr);
+        return await getPullRequestRestChecks(run, pr, expectedHeadSha);
       } catch (error) {
         const blocked = await tripGate(error);
         if (blocked) throw blocked;
