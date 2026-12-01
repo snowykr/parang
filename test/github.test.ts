@@ -247,7 +247,12 @@ function rollupResponse(
                             pageInfo: { hasNextPage: false, endCursor: null },
                             nodes: contexts.map((context, index) =>
                               context.__typename === "CheckRun"
-                                ? { databaseId: index + 1, startedAt: "2026-08-31T08:00:00Z", ...context }
+                                ? {
+                                    id: `check-run-${index + 1}`,
+                                    databaseId: index + 1,
+                                    startedAt: "2026-08-31T08:00:00Z",
+                                    ...context,
+                                  }
                                 : context,
                             ),
                           },

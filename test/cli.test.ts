@@ -2423,6 +2423,7 @@ test("REST needs-human annotation does not turn a failed GitHub Actions check in
                             pageInfo: { hasNextPage: false, endCursor: null },
                             nodes: ["Tests", "Lint"].map((name, index) => ({
                               __typename: "CheckRun",
+                              id: `check-run-${index + 1}`,
                               databaseId: index + 1,
                               name,
                               status: "COMPLETED",
@@ -2432,7 +2433,7 @@ test("REST needs-human annotation does not turn a failed GitHub Actions check in
                               detailsUrl: null,
                               checkSuite: {
                                 app: { id: "app-id" },
-                                workflowRun: { event: "pull_request", workflow: { name: "CI" } },
+                                workflowRun: { event: "pull_request", workflow: { id: "workflow-ci", name: "CI" } },
                               },
                             })),
                           },

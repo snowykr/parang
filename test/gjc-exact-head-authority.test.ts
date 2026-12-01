@@ -264,6 +264,7 @@ test("review admission preserves the effective-review guard despite epoch diverg
                                 nodes: [
                                   {
                                     __typename: "CheckRun",
+                                    id: "check-run-1",
                                     databaseId: 1,
                                     name: "ci",
                                     status: "COMPLETED",
@@ -273,7 +274,10 @@ test("review admission preserves the effective-review guard despite epoch diverg
                                     detailsUrl: "https://github.com/acme/widget/actions/runs/1",
                                     checkSuite: {
                                       app: { id: "app-id" },
-                                      workflowRun: { event: "pull_request", workflow: { name: "CI" } },
+                                      workflowRun: {
+                                        event: "pull_request",
+                                        workflow: { id: "workflow-ci", name: "CI" },
+                                      },
                                     },
                                   },
                                 ],

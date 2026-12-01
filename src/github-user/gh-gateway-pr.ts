@@ -57,6 +57,7 @@ const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
                 nodes {
                   __typename
                   ... on CheckRun {
+                    id
                     databaseId
                     name
                     startedAt
@@ -68,7 +69,7 @@ const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
                       app { id }
                       workflowRun {
                         event
-                        workflow { name }
+                        workflow { id name }
                       }
                     }
                   }
@@ -97,6 +98,7 @@ const ROLLUP_PAGE_QUERY = `query($id:ID!, $after:String) {
           nodes {
             __typename
             ... on CheckRun {
+              id
               databaseId
               name
               startedAt
@@ -108,7 +110,7 @@ const ROLLUP_PAGE_QUERY = `query($id:ID!, $after:String) {
                 app { id }
                 workflowRun {
                   event
-                  workflow { name }
+                  workflow { id name }
                 }
               }
             }
@@ -672,7 +674,7 @@ type SelectedRollupContext = Readonly<{
   databaseId: number | null;
 }>;
 
-// Keep check-run providers distinct within name/workflow/event, and legacy
+// Keep check-run providers distinct within name/workflow ID/event, and legacy
 // statuses separate by context. workflow_dispatch remains in the PR rollup.
 function selectRollupContexts(values: readonly unknown[]): readonly SelectedRollupContext[] {
   const occurrences = values.map((value) => {
@@ -680,9 +682,17 @@ function selectRollupContexts(values: readonly unknown[]): readonly SelectedRoll
     const check = mapRollupContext(context);
     const typeName = string(context.__typename, "context.__typename");
     if (typeName === "StatusContext")
-      return { check, databaseId: null, startedAt: -Infinity, key: JSON.stringify([typeName, check.name]) };
-    const databaseId = number(context.databaseId, "CheckRun.databaseId");
-    if (databaseId < 1) throw new Error("CheckRun.databaseId must be a positive integer");
+      return {
+        check,
+        nodeId: null,
+        databaseId: null,
+        startedAt: -Infinity,
+        key: JSON.stringify([typeName, check.name]),
+      };
+    const nodeId = string(context.id, "CheckRun.id");
+    if (nodeId === "") throw new Error("CheckRun.id must not be empty");
+    const databaseId = context.databaseId === null ? null : number(context.databaseId, "CheckRun.databaseId");
+    if (databaseId !== null && databaseId < 1) throw new Error("CheckRun.databaseId must be a positive integer");
     if (context.startedAt === undefined) throw new Error("CheckRun.startedAt is missing");
     const startedAtValue = nullableString(context.startedAt, "CheckRun.startedAt");
     const startedAt = startedAtValue === null ? -Infinity : Date.parse(startedAtValue);
@@ -690,42 +700,52 @@ function selectRollupContexts(values: readonly unknown[]): readonly SelectedRoll
     const suite = context.checkSuite === null ? null : object(context.checkSuite);
     const workflowRun = suite === null || suite.workflowRun === null ? null : object(suite.workflowRun);
     const event = workflowRun === null ? "" : string(workflowRun.event, "checkSuite.workflowRun.event");
+    const workflowId = workflowRun === null ? null : string(object(workflowRun.workflow).id, "workflow.id");
+    if (workflowId === "") throw new Error("workflow.id must not be empty");
     const appId = suite === null || suite.app === null ? null : string(object(suite.app).id, "checkSuite.app.id");
     if (appId === "") throw new Error("checkSuite.app.id must not be empty");
     // A nullable app cannot establish shared provider identity: keep each run.
-    const provider = appId === null ? ["unknown", databaseId] : ["app", appId];
+    const provider = appId === null ? ["unknown", nodeId] : ["app", appId];
     return {
       check,
+      nodeId,
       databaseId,
       startedAt,
-      key: JSON.stringify([typeName, provider, check.name, check.workflow ?? "", event]),
+      key: JSON.stringify([typeName, provider, check.name, workflowId, event]),
     };
   });
   occurrences.sort((left, right) =>
     left.startedAt === right.startedAt ? 0 : left.startedAt > right.startedAt ? -1 : 1,
   );
-  const latest = new Map<string, (typeof occurrences)[number]>();
+  const selected = new Set<(typeof occurrences)[number]>();
+  const latest = new Map<string, typeof occurrences>();
   for (const occurrence of occurrences) {
-    const { key, check, databaseId, startedAt } = occurrence;
-    // An unfinished null-start check cannot be proved stale: CheckRun has no
-    // creation timestamp. Preserve it alongside the latest dated occurrence.
-    if (databaseId !== null && check.running && startedAt === -Infinity) continue;
-    const selected = latest.get(key);
-    if (
-      selected === undefined ||
-      (startedAt === selected.startedAt &&
-        databaseId !== null &&
-        selected.databaseId !== null &&
-        databaseId > selected.databaseId)
-    )
-      latest.set(key, occurrence);
+    const { key, nodeId, startedAt } = occurrence;
+    // No start time means no reliable chronology, even for terminal checks.
+    if (nodeId !== null && startedAt === -Infinity) {
+      selected.add(occurrence);
+      continue;
+    }
+    const contenders = latest.get(key);
+    if (contenders === undefined) latest.set(key, [occurrence]);
+    else if (startedAt === contenders[0]!.startedAt) contenders.push(occurrence);
+  }
+  for (const contenders of latest.values()) {
+    const first = contenders[0]!;
+    if (first.nodeId === null) {
+      // Legacy statuses preserve the first duplicate context.
+      selected.add(first);
+    } else if (contenders.some(({ databaseId }) => databaseId === null)) {
+      // A missing numeric tie-break cannot establish which dated run is newer.
+      for (const contender of contenders) selected.add(contender);
+    } else {
+      selected.add(
+        contenders.reduce((newest, contender) => (contender.databaseId! > newest.databaseId! ? contender : newest)),
+      );
+    }
   }
   return occurrences
-    .filter(
-      (occurrence) =>
-        (occurrence.databaseId !== null && occurrence.check.running && occurrence.startedAt === -Infinity) ||
-        latest.get(occurrence.key) === occurrence,
-    )
+    .filter((occurrence) => selected.has(occurrence))
     .map(({ check, databaseId }) => ({ check, databaseId }));
 }
 

@@ -326,6 +326,7 @@ function result(value: unknown): CommandResult {
 function checkRun(id: number, name: string, overrides: Readonly<Record<string, unknown>> = {}) {
   return {
     __typename: "CheckRun",
+    id: `check-run-${id}`,
     databaseId: id,
     name,
     startedAt: "2026-08-31T08:00:00Z",
@@ -410,10 +411,16 @@ test("PR checks ignore a commit-wide manual failure when the PR rollup selects t
   const rawCommitChecks = [
     checkRun(1, "build", {
       conclusion: "FAILURE",
-      checkSuite: { app: { id: "app-id" }, workflowRun: { event: "workflow_dispatch", workflow: { name: "CI" } } },
+      checkSuite: {
+        app: { id: "app-id" },
+        workflowRun: { event: "workflow_dispatch", workflow: { id: "workflow-ci", name: "CI" } },
+      },
     }),
     checkRun(2, "build", {
-      checkSuite: { app: { id: "app-id" }, workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+      checkSuite: {
+        app: { id: "app-id" },
+        workflowRun: { event: "pull_request", workflow: { id: "workflow-ci", name: "CI" } },
+      },
     }),
   ];
   for (const observe of checkObservers) {
@@ -441,13 +448,22 @@ test("manual workflows selected by the PR rollup still count and retain their wo
   const nodes = [
     checkRun(1, "build", {
       conclusion: "FAILURE",
-      checkSuite: { app: { id: "app-id" }, workflowRun: { event: "workflow_dispatch", workflow: { name: "CI" } } },
+      checkSuite: {
+        app: { id: "app-id" },
+        workflowRun: { event: "workflow_dispatch", workflow: { id: "workflow-ci", name: "CI" } },
+      },
     }),
     checkRun(2, "build", {
-      checkSuite: { app: { id: "app-id" }, workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+      checkSuite: {
+        app: { id: "app-id" },
+        workflowRun: { event: "pull_request", workflow: { id: "workflow-ci", name: "CI" } },
+      },
     }),
     checkRun(3, "build", {
-      checkSuite: { app: { id: "app-id" }, workflowRun: { event: "pull_request", workflow: { name: "Other CI" } } },
+      checkSuite: {
+        app: { id: "app-id" },
+        workflowRun: { event: "pull_request", workflow: { id: "workflow-other", name: "Other CI" } },
+      },
     }),
   ];
   for (const observe of checkObservers) {
@@ -493,11 +509,17 @@ test("PR check normalization keeps the newest occurrence and ignores historical 
 test("both modes retain same-named checks from distinct Apps regardless of response order or pagination", async () => {
   const failure = checkRun(101, "build", {
     conclusion: "FAILURE",
-    checkSuite: { app: { id: "app-a" }, workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+    checkSuite: {
+      app: { id: "app-a" },
+      workflowRun: { event: "pull_request", workflow: { id: "workflow-ci", name: "CI" } },
+    },
   });
   const success = checkRun(102, "build", {
     startedAt: "2026-08-31T08:01:00Z",
-    checkSuite: { app: { id: "app-b" }, workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+    checkSuite: {
+      app: { id: "app-b" },
+      workflowRun: { event: "pull_request", workflow: { id: "workflow-ci", name: "CI" } },
+    },
   });
   for (const observe of checkObservers) {
     for (const nodes of [
@@ -537,46 +559,219 @@ test("both modes retain same-named checks from distinct Apps regardless of respo
   }
 });
 
-test("both modes break same-App equal-start ties by newer database ID, not response order or outcome", async () => {
+test("both modes retain distinct workflow IDs sharing a display name across response orders and pages", async () => {
+  const failure = checkRun(101, "build", {
+    conclusion: "FAILURE",
+    checkSuite: {
+      app: { id: "app-id" },
+      workflowRun: { event: "pull_request", workflow: { id: "workflow-a", name: "CI" } },
+    },
+  });
+  const success = checkRun(102, "build", {
+    startedAt: "2026-08-31T08:01:00Z",
+    checkSuite: {
+      app: { id: "app-id" },
+      workflowRun: { event: "pull_request", workflow: { id: "workflow-b", name: "CI" } },
+    },
+  });
   for (const observe of checkObservers) {
-    for (const startedAt of ["2026-08-31T08:00:00Z", null]) {
-      for (const conclusion of ["FAILURE", "SUCCESS"]) {
-        const newest = checkRun(102, "build", { startedAt, conclusion });
-        const historical = checkRun(101, "build", {
-          startedAt,
-          conclusion: conclusion === "SUCCESS" ? "FAILURE" : "SUCCESS",
-        });
+    for (const nodes of [
+      [failure, success],
+      [success, failure],
+    ]) {
+      for (const paginated of [false, true]) {
+        let pages = 0;
+        const checks = await observe(
+          fixtureRunner(nodes, (args) => {
+            if (args[1] === "graphql" && paginated) {
+              pages += 1;
+              return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+            }
+            return args[1] === "repos/acme/widget/check-runs/101" ? result(failedDetail(101)) : undefined;
+          }),
+          PR,
+          HEAD_SHA,
+        );
+        expect(checks.map((check) => [check.workflow, check.bucket])).toEqual([
+          ["CI", "pass"],
+          ["CI", "fail"],
+        ]);
+        for (const policy of [{ requiredCiChecks: ["build"] }, { requiredCiChecks: [] }]) {
+          expect(ciStatus(policy, checks)).toBe("FAILED");
+          expect(ciProofPassed(policy, checks)).toBeFalse();
+        }
+      }
+    }
+  }
+});
+
+test("both modes break same-App dated equal-start ties by newer database ID, not response order or outcome", async () => {
+  for (const observe of checkObservers) {
+    for (const conclusion of ["FAILURE", "SUCCESS"]) {
+      const newest = checkRun(102, "build", { conclusion });
+      const historical = checkRun(101, "build", {
+        conclusion: conclusion === "SUCCESS" ? "FAILURE" : "SUCCESS",
+      });
+      for (const nodes of [
+        [historical, newest],
+        [newest, historical],
+      ]) {
+        const details: string[] = [];
+        const checks = await observe(
+          fixtureRunner(nodes, (args) => {
+            if (args[1] === "repos/acme/widget/check-runs/102") {
+              details.push(args[1]);
+              return result(failedDetail(102));
+            }
+            return undefined;
+          }),
+          PR,
+          HEAD_SHA,
+        );
+        expect(checks).toEqual([
+          {
+            name: "build",
+            state: conclusion,
+            bucket: conclusion === "SUCCESS" ? "pass" : "fail",
+            link: null,
+            workflow: null,
+            running: false,
+          },
+        ]);
+        for (const policy of [{ requiredCiChecks: ["build"] }, { requiredCiChecks: [] }]) {
+          expect(ciStatus(policy, checks)).toBe(conclusion === "SUCCESS" ? "PASSED" : "FAILED");
+          expect(ciProofPassed(policy, checks)).toBe(conclusion === "SUCCESS");
+        }
+        expect(details).toHaveLength(observe === getPullRequestRestChecks && conclusion === "FAILURE" ? 1 : 0);
+      }
+    }
+  }
+});
+
+test("both modes retain ambiguous null-start terminal checks beside dated success and each other", async () => {
+  for (const observe of checkObservers) {
+    for (const conclusion of ["FAILURE", "CANCELLED"]) {
+      for (const successStart of ["2026-08-31T08:00:00Z", null]) {
+        const terminal = checkRun(101, "build", { startedAt: null, conclusion });
+        const success = checkRun(102, "build", { startedAt: successStart });
         for (const nodes of [
-          [historical, newest],
-          [newest, historical],
+          [terminal, success],
+          [success, terminal],
         ]) {
-          const details: string[] = [];
-          const checks = await observe(
-            fixtureRunner(nodes, (args) => {
-              if (args[1] === "repos/acme/widget/check-runs/102") {
-                details.push(args[1]);
-                return result(failedDetail(102));
-              }
-              return undefined;
-            }),
-            PR,
-            HEAD_SHA,
-          );
-          expect(checks).toEqual([
-            {
-              name: "build",
-              state: conclusion,
-              bucket: conclusion === "SUCCESS" ? "pass" : "fail",
-              link: null,
-              workflow: null,
-              running: false,
-            },
-          ]);
-          for (const policy of [{ requiredCiChecks: ["build"] }, { requiredCiChecks: [] }]) {
-            expect(ciStatus(policy, checks)).toBe(conclusion === "SUCCESS" ? "PASSED" : "FAILED");
-            expect(ciProofPassed(policy, checks)).toBe(conclusion === "SUCCESS");
+          for (const paginated of [false, true]) {
+            let pages = 0;
+            const checks = await observe(
+              fixtureRunner(nodes, (args) => {
+                if (args[1] === "graphql" && paginated) {
+                  pages += 1;
+                  return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+                }
+                return args[1] === "repos/acme/widget/check-runs/101" ? result(failedDetail(101)) : undefined;
+              }),
+              PR,
+              HEAD_SHA,
+            );
+            expect(checks).toHaveLength(2);
+            expect(checks.map((check) => check.state).sort()).toEqual([conclusion, "SUCCESS"].sort());
+            for (const policy of [{ requiredCiChecks: ["build"] }, { requiredCiChecks: [] }]) {
+              expect(ciStatus(policy, checks)).toBe(conclusion === "FAILURE" ? "FAILED" : "PENDING");
+              expect(ciProofPassed(policy, checks)).toBeFalse();
+            }
           }
-          expect(details).toHaveLength(observe === getPullRequestRestChecks && conclusion === "FAILURE" ? 1 : 0);
+        }
+      }
+    }
+  }
+});
+
+test("both modes accept nullable database IDs without diagnostics or needs-human exemptions", async () => {
+  for (const observe of checkObservers) {
+    for (const conclusion of ["SUCCESS", "FAILURE"]) {
+      const calls: string[][] = [];
+      const checks = await observe(
+        fixtureRunner([checkRun(101, "build", { databaseId: null, conclusion })], (args) => {
+          calls.push([...args]);
+          return undefined;
+        }),
+        PR,
+        HEAD_SHA,
+      );
+      expect(checks).toEqual([
+        {
+          name: "build",
+          state: conclusion,
+          bucket: conclusion === "SUCCESS" ? "pass" : "fail",
+          link: null,
+          workflow: null,
+          running: false,
+        },
+      ]);
+      expect(calls.map((args) => args.slice(0, 2))).toEqual([
+        ["api", "graphql"],
+        ["pr", "view"],
+      ]);
+      for (const policy of [{ requiredCiChecks: ["build"] }, { requiredCiChecks: [] }]) {
+        expect(ciStatus(policy, checks)).toBe(conclusion === "SUCCESS" ? "PASSED" : "FAILED");
+        expect(ciProofPassed(policy, checks)).toBe(conclusion === "SUCCESS");
+      }
+    }
+  }
+});
+
+test("both modes still reject final ref drift after observing a check without a numeric ID", async () => {
+  for (const observe of checkObservers) {
+    for (const field of ["headRefOid", "baseRefOid"]) {
+      await expect(
+        observe(
+          fixtureRunner([checkRun(101, "build", { databaseId: null, conclusion: "FAILURE" })], (args) =>
+            args[0] === "pr" ? result({ ...JSON.parse(pullRequestResponse()), [field]: "c".repeat(40) }) : undefined,
+          ),
+          PR,
+          HEAD_SHA,
+        ),
+      ).rejects.toThrow("head or base changed");
+    }
+  }
+});
+
+test("both modes retain equal-time contenders when either numeric tie-break ID is null", async () => {
+  for (const observe of checkObservers) {
+    for (const failureId of [101, null]) {
+      for (const successId of [102, null]) {
+        if (failureId !== null && successId !== null) continue;
+        const failure = checkRun(101, "build", { databaseId: failureId, conclusion: "FAILURE" });
+        const success = checkRun(102, "build", { databaseId: successId });
+        for (const nodes of [
+          [failure, success],
+          [success, failure],
+        ]) {
+          for (const paginated of [false, true]) {
+            let pages = 0;
+            const details: string[] = [];
+            const checks = await observe(
+              fixtureRunner(nodes, (args) => {
+                if (args[1] === "graphql" && paginated) {
+                  pages += 1;
+                  return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+                }
+                if (args[1] === "repos/acme/widget/check-runs/101") {
+                  details.push(args[1]);
+                  return result(failedDetail(101));
+                }
+                return undefined;
+              }),
+              PR,
+              HEAD_SHA,
+            );
+            expect(checks).toHaveLength(2);
+            expect(checks.map((check) => check.bucket).sort()).toEqual(["fail", "pass"]);
+            expect(checks.every((check) => check.needsHuman === undefined)).toBeTrue();
+            expect(details).toHaveLength(observe === getPullRequestRestChecks && failureId !== null ? 1 : 0);
+            for (const policy of [{ requiredCiChecks: ["build"] }, { requiredCiChecks: [] }]) {
+              expect(ciStatus(policy, checks)).toBe("FAILED");
+              expect(ciProofPassed(policy, checks)).toBeFalse();
+            }
+          }
         }
       }
     }
@@ -586,8 +781,8 @@ test("both modes break same-App equal-start ties by newer database ID, not respo
 test("both modes preserve completed checks whose nullable App identity cannot establish a shared provider", async () => {
   for (const observe of checkObservers) {
     for (const checkSuite of [null, { app: null, workflowRun: null }]) {
-      const failure = checkRun(101, "build", { checkSuite, conclusion: "FAILURE" });
-      const success = checkRun(102, "build", { checkSuite, startedAt: "2026-08-31T08:01:00Z" });
+      const failure = checkRun(101, "build", { checkSuite, databaseId: null, conclusion: "FAILURE" });
+      const success = checkRun(102, "build", { checkSuite, databaseId: null, startedAt: "2026-08-31T08:01:00Z" });
       const knownProvider = checkRun(103, "build", { startedAt: "2026-08-31T08:02:00Z" });
       for (const nodes of [
         [failure, success, knownProvider],
@@ -663,7 +858,10 @@ test("both modes paginate more than 200 PR contexts from the pinned head without
       fixtureRunner([], (args) => {
         calls.push([...args]);
         if (args[1] !== "graphql") return undefined;
-        expect(args.find((arg) => arg.startsWith("query="))).toMatch(/checkSuite\s*\{\s*app\s*\{\s*id\s*\}/);
+        const query = args.find((arg) => arg.startsWith("query="));
+        expect(query).toMatch(/checkSuite\s*\{\s*app\s*\{\s*id\s*\}/);
+        expect(query).toMatch(/workflow\s*\{\s*id\s+name\s*\}/);
+        expect(query).toMatch(/on CheckRun\s*\{\s*id\s+databaseId/);
         pages += 1;
         const nodes = Array.from({ length: pages === 3 ? 1 : 100 }, (_, index) =>
           checkRun((pages - 1) * 100 + index + 1, `check-${(pages - 1) * 100 + index + 1}`),
@@ -780,7 +978,10 @@ test("selected failed CheckRuns alone receive exact-ID REST output and annotatio
         checkRun(3, "failed", {
           conclusion: "FAILURE",
           detailsUrl: "https://selected",
-          checkSuite: { app: { id: "app-id" }, workflowRun: { event: "pull_request", workflow: { name: "CI" } } },
+          checkSuite: {
+            app: { id: "app-id" },
+            workflowRun: { event: "pull_request", workflow: { id: "workflow-ci", name: "CI" } },
+          },
         }),
         checkRun(4, "output", { conclusion: "FAILURE" }),
         legacyStatus("legacy", "FAILURE"),
@@ -1018,6 +1219,23 @@ test("null and empty PR rollups cannot satisfy required-check policy", async () 
   }
 });
 
+test("both modes reject schemas without WorkflowRun.event instead of falling back to REST or passing CI", async () => {
+  for (const observe of checkObservers) {
+    const calls: string[][] = [];
+    await expect(
+      observe(
+        async (args) => {
+          calls.push([...args]);
+          return result({ errors: [{ message: "Field 'event' doesn't exist on type 'WorkflowRun'" }] });
+        },
+        PR,
+        HEAD_SHA,
+      ),
+    ).rejects.toThrow("GraphQL query returned errors");
+    expect(calls.map((args) => args.slice(0, 2))).toEqual([["api", "graphql"]]);
+  }
+});
+
 test("both modes reject malformed selection inputs and partial GraphQL responses without REST fallback", async () => {
   for (const observe of checkObservers) {
     for (const response of [
@@ -1025,7 +1243,20 @@ test("both modes reject malformed selection inputs and partial GraphQL responses
       rollup([], false, null, { baseRefOid: undefined }),
       rollup([], false, null, { headRefOid: "bad" }),
       rollup([], false, null, { commits: { nodes: [] } }),
-      rollup([checkRun(1, "CI", { databaseId: null })]),
+      ...[undefined, null, "", 1, {}].map((id) => rollup([checkRun(1, "CI", { id })])),
+      ...[undefined, "1", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1].map((databaseId) =>
+        rollup([checkRun(1, "CI", { databaseId })]),
+      ),
+      ...[undefined, null, "", 1].map((id) =>
+        rollup([
+          checkRun(1, "CI", {
+            checkSuite: {
+              app: { id: "app-id" },
+              workflowRun: { event: "pull_request", workflow: { id, name: "CI" } },
+            },
+          }),
+        ]),
+      ),
       rollup([checkRun(1, "CI", { startedAt: undefined })]),
       rollup([checkRun(1, "CI", { startedAt: "invalid" })]),
       ...[
@@ -1035,7 +1266,7 @@ test("both modes reject malformed selection inputs and partial GraphQL responses
         { app: { id: "" }, workflowRun: null },
         { app: { id: 1 }, workflowRun: null },
       ].map((checkSuite) => rollup([checkRun(1, "CI", { checkSuite })])),
-      rollup([checkRun(1, "CI", { checkSuite: { workflowRun: { workflow: { name: "CI" } } } })]),
+      rollup([checkRun(1, "CI", { checkSuite: { workflowRun: { workflow: { id: "workflow-ci", name: "CI" } } } })]),
       rollup(Array.from({ length: 101 }, (_, index) => checkRun(index + 1, `check-${index}`))),
     ]) {
       let calls = 0;
