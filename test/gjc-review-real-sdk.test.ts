@@ -377,10 +377,10 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return (await new Response(child.stdout).text()).trim();
 }
 
-// Runs share the machine: more than a few at once slow the SDK past its own
-// bounded deadlines (session disposal, subagent await), which changes what a
-// run observes. Each test's timeout covers its wait for a slot.
-const RUN_SLOTS = 6;
+// Each run starts five real critics. Keep at most two cohorts active so a
+// two-core runner does not spend the SDK's bounded disposal/await deadlines
+// servicing unrelated fixtures. Each test's timeout covers its wait for a slot.
+const RUN_SLOTS = 2;
 const RUN_TIMEOUT = 900_000;
 let freeSlots = RUN_SLOTS;
 const waitingRuns: Array<() => void> = [];
@@ -579,6 +579,13 @@ function expectAdmitted(
   /** False when a critic answered prose and the SDK reminded it to yield: those reminders are requests too. */
   oneRequestPerCritic = true,
 ): void {
+  // Report the actual rejected axis/termination counts before the generic process error.
+  expect(result.snapshot.criticEvidence).toEqual({
+    rejection: null,
+    unscheduledInitialCalls,
+    lastRefusal,
+    criticFailures,
+  });
   expect(result.stderr).toBe("");
   expect(result.exitCode).toBe(0);
   const criticRequests = result.requests.filter((request) => request.critic).length;
@@ -591,12 +598,6 @@ function expectAdmitted(
   expect(result.snapshot.aggregates[1]?.lifecycle.completed).toBe(
     5 + criticFailures.byCause.no_submission - criticFailures.byCause.submitted_then_failed,
   );
-  expect(result.snapshot.criticEvidence).toEqual({
-    rejection: null,
-    unscheduledInitialCalls,
-    lastRefusal,
-    criticFailures,
-  });
   expect(result.snapshot.steering).toEqual(steering);
   expect(steeringSent(result)).toHaveLength(steering.turns);
 }
@@ -1119,6 +1120,9 @@ test.concurrent(
 );
 
 // The critic watchdog, with small limits (production: REVIEW_CRITIC_WATCHDOG_LIMITS).
+// Short-deadline scenarios below run sequentially: SDK runtime limits include setup
+// and apply to every critic. Competing review sessions can otherwise abort healthy
+// siblings before the intentionally slow critic is exercised.
 const cancelled = (counts: Partial<ReviewCriticWatchdogCounts> = {}): ReviewCriticWatchdogCounts => ({
   stall: 0,
   runtime: 0,
@@ -1180,7 +1184,7 @@ const countercheck: Turn = {
   ],
 };
 
-test.concurrent(
+test(
   "an initial critic whose held-back codex response shows no activity is cancelled for a stall, relaunched after steering and admitted",
   async () => {
     const result = await runRealReview(
@@ -1199,7 +1203,7 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
-test.concurrent(
+test(
   "a critic that keeps streaming is not stalled but is cancelled by the timer at its runtime limit",
   async () => {
     const result = await runRealReview(
@@ -1216,7 +1220,7 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
-test.concurrent(
+test(
   "a large yield delivered in one burst is cancelled from the event listener while no timer can run",
   async () => {
     // A1 answers once the other critics were answered, so the burst blocks no
@@ -1273,7 +1277,7 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
-test.concurrent(
+test(
   "a countercheck critic that stalls after every axis completed is cancelled; the coordinator's await returns and the run is admitted",
   async () => {
     const result = await runRealReview(
@@ -1312,7 +1316,7 @@ test.concurrent(
   RUN_TIMEOUT,
 );
 
-test.concurrent(
+test(
   "the SDK's own per-critic runtime limit, set in the review process, aborts a silent critic when the watchdog does not",
   async () => {
     const result = await runRealReview(
