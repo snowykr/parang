@@ -513,7 +513,10 @@ export function createReviewIngress(
           (resolvedIdentity.projectionDigest !== undefined && resolvedIdentity.projectionDigest !== projectionDigest))
       )
         return undefined;
-      if (persistCiObservationSnapshot(repositories, observation) === undefined) return undefined;
+      const ciSnapshotId = persistCiObservationSnapshot(repositories, observation);
+      // Stale CI cannot authorize an automatic request. An explicit manual
+      // request remains CI-exempt, without publishing its discarded CI read.
+      if (ciSnapshotId === undefined && intent.headSha !== undefined) return undefined;
       repositories.insertOrGetReviewDescriptionSnapshot({
         repositoryId: observation.repositoryId,
         pullRequestNumber: observation.pullRequestNumber,
