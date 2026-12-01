@@ -1754,7 +1754,11 @@ test("bin Enterprise host binding and recovery are tokenless, pre-seed and prese
   // runner default 5s budget (measured 5.5s locally). Assertions are unchanged.
 }, 30_000);
 
-function productionCliRequestFixture(checks: readonly PullRequestCheck[], requirePassedCi = false) {
+function productionCliRequestFixture(
+  checks: readonly PullRequestCheck[],
+  requirePassedCi = false,
+  beforeConfirmation?: () => Promise<void>,
+) {
   const database = new ParangDatabase(":memory:");
   const configuredRepository: RepositoryConfig = { ...repository, requirePassedCi };
   const config: ParangConfig = { providers: {} };
@@ -1762,20 +1766,24 @@ function productionCliRequestFixture(checks: readonly PullRequestCheck[], requir
   seedRepositories(repositories, [configuredRepository]);
   const headSha = "a".repeat(40);
   const baseSha = "b".repeat(40);
+  let pullRequestReads = 0;
   const gateway = {
-    getPullRequest: async () => ({
-      number: 7,
-      headRefOid: headSha,
-      baseRefOid: baseSha,
-      baseRefName: "main",
-      title: "CI observation",
-      body: "Manual request shares exact-head evidence.",
-      authorLogin: "author",
-      requestedReviewers: [],
-      state: "OPEN",
-      isDraft: false,
-      mergeable: "MERGEABLE",
-    }),
+    getPullRequest: async () => {
+      if (++pullRequestReads % 2 === 0) await beforeConfirmation?.();
+      return {
+        number: 7,
+        headRefOid: headSha,
+        baseRefOid: baseSha,
+        baseRefName: "main",
+        title: "CI observation",
+        body: "Manual request shares exact-head evidence.",
+        authorLogin: "author",
+        requestedReviewers: [],
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+      };
+    },
     getPullRequestChecks: async () => checks,
   } as unknown as GhGateway;
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
@@ -1791,10 +1799,10 @@ function productionCliRequestFixture(checks: readonly PullRequestCheck[], requir
 }
 
 /**
- * Retries a failed manual review of PR 7. Retry is the path on which this adapter observes
- * the pull request afresh (its head, description and CI) and queues it again.
+ * Seeds a failed manual review of PR 7. Retry observes the pull request afresh
+ * (its head, description and CI) before queuing it again.
  */
-async function retryFailedManualReview(fixture: ReturnType<typeof productionCliRequestFixture>) {
+function seedFailedManualReview(fixture: ReturnType<typeof productionCliRequestFixture>) {
   const description = createDescriptionObservationV1({
     title: "CI observation",
     body: "Manual request shares exact-head evidence.",
@@ -1819,7 +1827,11 @@ async function retryFailedManualReview(fixture: ReturnType<typeof productionCliR
   const claimed = fixture.repositories.claimNextReviewJob();
   if (!job || claimed?.id !== job.id || !claimed.claimToken) throw new Error("expected a claimed manual review");
   fixture.repositories.failReviewJob(claimed.id, claimed.claimToken, "runtime_failure");
-  return await fixture.api.retryReview!(job.id);
+  return job;
+}
+
+async function retryFailedManualReview(fixture: ReturnType<typeof productionCliRequestFixture>) {
+  return await fixture.api.retryReview!(seedFailedManualReview(fixture).id);
 }
 
 test("legacy add rejects a concurrently created repository while preserving disabled re-enable", async () => {
@@ -2187,6 +2199,123 @@ test("repository policy patches merge with the authoritative row after interleav
   }
 });
 
+test("operator retry cannot overwrite newer CI or description evidence while its coherent PASS is buffered", async () => {
+  const checks: readonly PullRequestCheck[] = [
+    { name: "Unit tests", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
+  ];
+  let release!: () => void;
+  let reached!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const confirming = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  const fixture = productionCliRequestFixture(checks, true, async () => {
+    reached();
+    await held;
+  });
+  let retrySettled: Promise<void> | undefined;
+  try {
+    const failed = seedFailedManualReview(fixture);
+    // Enter while the failed job is retryable; automatic work arriving during
+    // this read makes the later retry queue refuse the now-live pull request.
+    const retry = fixture.api.retryReview!(failed.id);
+    retrySettled = retry.then(
+      () => undefined,
+      () => undefined,
+    );
+    await confirming;
+    const description = createDescriptionObservationV1({
+      title: "CI observation",
+      body: "Manual request shares exact-head evidence.",
+    });
+    const policyDigest = gjcReviewPolicyDigest();
+    expect(fixture.storedRepository.policyDigest).toBe(policyDigest);
+    const ciFingerprint = ciAuthorizationFingerprint(fixture.repository, fixture.headSha, fixture.baseSha, checks);
+    const snapshotId = fixture.repositories.recordCiSnapshot(
+      fixture.repository.id,
+      7,
+      fixture.headSha,
+      "PASSED",
+      undefined,
+      false,
+      ciFingerprint,
+      fixture.storedRepository,
+    );
+    const requestEpoch = "2026-12-01T00:00:00.000Z";
+    fixture.repositories.upsertReviewRequest({
+      repositoryId: fixture.repository.id,
+      pullRequestNumber: 7,
+      headSha: fixture.headSha,
+      requestEpoch,
+      requestedAt: requestEpoch,
+      requestAuthority: "assignment",
+      source: "poll",
+    });
+    fixture.repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: fixture.repository.id,
+      pullRequestNumber: 7,
+      headSha: fixture.headSha,
+      baseSha: fixture.baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const automatic = fixture.repositories.enqueueReviewForPassedHead(
+      fixture.repository.id,
+      7,
+      fixture.headSha,
+      {
+        baseSha: fixture.baseSha,
+        reviewConfigId: fixture.storedRepository.reviewConfigId!,
+        policyDigest,
+        requestEpoch,
+        ciFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      },
+      snapshotId,
+      true,
+      0,
+      "assignment",
+    );
+    expect(automatic).toMatchObject({ state: "QUEUED", requestAuthority: "assignment" });
+    const fenceId = fixture.repositories.recordCiSnapshot(
+      fixture.repository.id,
+      7,
+      fixture.headSha,
+      "PENDING",
+      undefined,
+      false,
+      undefined,
+      fixture.storedRepository,
+    );
+    expect(fixture.repositories.claimNextReviewJob()).toBeNull();
+    const jobsBefore = fixture.database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all();
+    const ciBefore = fixture.database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all();
+    let descriptionWrites = 0;
+    const insertDescription = fixture.repositories.insertOrGetReviewDescriptionSnapshot.bind(fixture.repositories);
+    fixture.repositories.insertOrGetReviewDescriptionSnapshot = (input) => {
+      descriptionWrites += 1;
+      return insertDescription(input);
+    };
+
+    release();
+    const outcome = await retry;
+    expect(fixture.repositories.captureCiObservationCursor(fixture.repository.id, 7)).toBe(fenceId);
+    expect(fixture.database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciBefore);
+    expect(descriptionWrites).toBe(0);
+    expect(fixture.database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all()).toEqual(jobsBefore);
+    expect(fixture.repositories.claimNextReviewJob()).toBeNull();
+    expect(outcome).toBe("blocked_stale");
+  } finally {
+    release();
+    await retrySettled;
+    fixture.database.close();
+  }
+});
+
 test("operator retry persists running CI independently of manual admission and publication authority", async () => {
   const checks: readonly PullRequestCheck[] = [
     { name: "Unit tests", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false },
@@ -2405,32 +2534,55 @@ test("REST needs-human annotation does not turn a failed GitHub Actions check in
         };
       } else if (args[0] === "api" && args[1]?.includes("/annotations?")) {
         response = [{ title: null, message: "needs-human", raw_details: null }];
-      } else if (args[0] === "api" && args[1]?.includes("/check-runs?")) {
+      } else if (args[0] === "api" && args[1] === "graphql") {
         response = {
-          total_count: 2,
-          check_runs: [
-            {
-              id: 1,
-              name: "Tests",
-              status: "COMPLETED",
-              conclusion: "FAILURE",
-              started_at: "2026-10-13T05:00:00Z",
-              details_url: null,
-              html_url: null,
-              app: { slug: "github-actions" },
-              output: { annotations_count: 1 },
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: headSha,
+                baseRefOid: baseSha,
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        id: "commit-node",
+                        oid: headSha,
+                        statusCheckRollup: {
+                          contexts: {
+                            pageInfo: { hasNextPage: false, endCursor: null },
+                            nodes: ["Tests", "Lint"].map((name, index) => ({
+                              __typename: "CheckRun",
+                              id: `check-run-${index + 1}`,
+                              databaseId: index + 1,
+                              name,
+                              status: "COMPLETED",
+                              conclusion: index === 0 ? "FAILURE" : "SUCCESS",
+                              startedAt: "2026-10-13T05:00:00Z",
+                              completedAt: "2026-10-13T05:01:00Z",
+                              detailsUrl: null,
+                              checkSuite: {
+                                app: { id: "app-id" },
+                                workflowRun: { event: "pull_request", workflow: { id: "workflow-ci", name: "CI" } },
+                              },
+                            })),
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
             },
-            {
-              id: 2,
-              name: "Lint",
-              status: "COMPLETED",
-              conclusion: "SUCCESS",
-              started_at: "2026-10-13T05:00:00Z",
-              details_url: null,
-              html_url: null,
-              app: { slug: "github-actions" },
-            },
-          ],
+          },
+        };
+      } else if (args[0] === "api" && args[1] === "repos/acme/widget/check-runs/1") {
+        response = {
+          id: 1,
+          head_sha: headSha,
+          name: "Tests",
+          status: "completed",
+          conclusion: "failure",
+          output: { annotations_count: 1 },
         };
       } else throw new Error(`Unexpected gateway read: ${args.join(" ")}`);
       return { exitCode: 0, stdout: JSON.stringify(response), stderr: "" };

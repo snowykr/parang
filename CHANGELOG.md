@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- CI admission now uses the PR status-check rollup scope shown by default `gh pr checks`, including legacy status contexts, instead of all check runs attached to the commit. Both CI modes retain exact-head/base validation, preserve every returned context without inferring supersession from names, metadata, timestamps or numeric IDs, and version CI selection in durable review identity so old PASS snapshots cannot authorize new-policy automatic work. Automatic required-CI claims and publication reject unbound migrated policy identities; newer unbound observations cannot resurrect older PASS evidence and remain refreshable. Manual and CI-disabled exceptions, valid same-head analysis, and publication custody are preserved. Legacy status duplicates retain all failure evidence. The default enriches selected failed checks with bounded REST diagnostics; optional diagnostic errors preserve the observed failure and final ref checks, rather than leaving an obsolete PASS claimable. Unresolved refreshes conditionally block queued automatic CI-required work with awaiting-observation evidence, without bypassing rate limits, overwriting newer proof, or claiming upstream CI is running. Successful refreshes atomically compare their pre-read PR snapshot cursor before persistence/admission, so buffered PASS cannot overwrite intervening evidence or a failure fence. API metrics label logical check observations and refresh batches rather than misclassifying default rollups as REST requests. Unselected workflow failures no longer keep an otherwise green PR blocked (#166).
+
 ## [0.2.7] - 2026-11-30
 
 ### Fixed

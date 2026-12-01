@@ -41,6 +41,8 @@ export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, git
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],
         ciSource: repository.ciSource ?? "rest_check_runs",
+        // Reject evidence from older selectors or unguarded buffered-refresh persistence.
+        ciObservationContract: "pr-rollup-v3",
       },
       githubHost,
       reviewPolicy: {

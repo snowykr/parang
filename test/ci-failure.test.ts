@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 
 import { dispatchDaemonWebhook } from "../src/cli/main.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { renderFormalReview } from "../src/review/renderer.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -15,9 +17,9 @@ import {
 import type { CiObservation } from "../src/workers/ci-gate.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
-import { activeReviewJobs } from "./fixtures/repositories.js";
+import { activeReviewJobs, seedRepositories } from "./fixtures/repositories.js";
 
-const repository = {
+const repositoryConfig = {
   id: "repo-1",
   provider: "github" as const,
   externalId: "123",
@@ -26,7 +28,11 @@ const repository = {
   defaultBranch: "main",
   enabled: true,
   githubHost: "github.com",
-  reviewConfigId: "c".repeat(64),
+};
+const repository = {
+  ...repositoryConfig,
+  reviewConfigId: policyReviewConfigId(repositoryConfig, repositoryConfig.githubHost),
+  policyDigest: gjcReviewPolicyDigest(),
 };
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -125,6 +131,9 @@ function sealedDescriptionIdentity(
   const pullRequestNumber = input.pullRequestNumber ?? 7;
   const exactHeadSha = input.headSha ?? headSha;
   const exactBaseSha = input.baseSha ?? baseSha;
+  const currentRepository = repositories.getRepository(repositoryId);
+  if (!currentRepository?.reviewConfigId || !currentRepository.policyDigest)
+    throw new Error("expected current repository policy");
   const description = createDescriptionObservationV1({
     title: input.title ?? "CI review",
     body: input.body ?? "CI review body",
@@ -140,7 +149,8 @@ function sealedDescriptionIdentity(
   });
   return {
     baseSha: exactBaseSha,
-    reviewConfigId: repository.reviewConfigId,
+    reviewConfigId: currentRepository.reviewConfigId,
+    policyDigest: currentRepository.policyDigest,
     snapshotKey: makeDescriptionSnapshotKey({
       repositoryId,
       pullRequestNumber,
@@ -203,6 +213,7 @@ function recordSealedCi(
     {
       baseSha: observation.baseSha!,
       reviewConfigId: observation.reviewConfigId!,
+      policyDigest: observation.policyDigest!,
       ciFingerprint: observation.ciFingerprint!,
       observedDescriptionDigest: observation.observedDescriptionDigest!,
       projectionDigest: observation.projectionDigest!,
@@ -437,10 +448,14 @@ test("claim selection does not fall back past a compatible wrong-head or unknown
     readonly headSha: string;
     readonly status: CiObservation["status"];
     readonly running: boolean;
-    readonly policy?: typeof policy;
+    readonly policy?: Partial<typeof policy>;
   }[] = [
     { headSha: "f".repeat(40), status: "PASSED", running: false, policy },
     { headSha, status: "PENDING", running: true },
+    { headSha, status: "PASSED", running: false },
+    { headSha, status: "PASSED", running: false, policy: { reviewConfigId: policy.reviewConfigId } },
+    { headSha, status: "PASSED", running: false, policy: { policyDigest: policy.policyDigest } },
+    { headSha: "f".repeat(40), status: "PASSED", running: false },
   ];
   for (const scenario of scenarios) {
     const database = new ParangDatabase(":memory:");
@@ -502,6 +517,13 @@ test("claim selection does not fall back past a compatible wrong-head or unknown
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)).toMatchObject({
         state: "QUEUED",
       });
+      const missingIdentity = !scenario.policy?.reviewConfigId || !scenario.policy.policyDigest;
+      expect(repositories.listQueuedHeadsAwaitingCurrentIdentityCi()).toHaveLength(missingIdentity ? 1 : 0);
+      if (missingIdentity) {
+        repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, undefined, policy);
+        expect(repositories.listQueuedHeadsAwaitingCurrentIdentityCi()).toEqual([]);
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: queued.id });
+      }
     } finally {
       database.close();
     }
@@ -939,6 +961,7 @@ const dispatchPassedReview =
       {
         baseSha: observation.baseSha,
         reviewConfigId: observation.reviewConfigId,
+        policyDigest: observation.policyDigest!,
         ...(observation.reviewRequestAt === undefined ? {} : { requestEpoch: observation.reviewRequestAt }),
         ciFingerprint: observation.ciFingerprint!,
         observedDescriptionDigest: observation.observedDescriptionDigest,
@@ -1067,7 +1090,7 @@ test("an operator stop blocks CI rediscovery of the stopped head; a later head i
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: false }]);
     const original = sealedCiObservation(repositories, "PASSED");
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
@@ -1080,6 +1103,7 @@ test("an operator stop blocks CI rediscovery of the stopped head; a later head i
     repositories.recordCiAndEnqueue(repository.id, 7, original.headSha, "PASSED", undefined, {
       baseSha: original.baseSha!,
       reviewConfigId: original.reviewConfigId!,
+      policyDigest: original.policyDigest!,
       ciFingerprint: original.ciFingerprint!,
       observedDescriptionDigest: original.observedDescriptionDigest!,
       projectionDigest: original.projectionDigest!,
@@ -1200,7 +1224,7 @@ test("an in-progress check defers review until the exact head has no running che
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: false }]);
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -1233,7 +1257,7 @@ test("a fresh review request requeues a failed review even when CI failed", () =
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: false }]);
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -1276,7 +1300,7 @@ test("current request evidence is carried into pending FAILED CI admission", () 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: false }]);
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,

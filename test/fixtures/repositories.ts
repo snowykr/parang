@@ -19,6 +19,27 @@ export function seedRepositories(
     });
 }
 
+/** Ordinary CI fixtures carry the observed policy; explicit legacy bindings stay untouched. */
+export function recordCurrentCiSnapshot(
+  repositories: Repositories,
+  ...args: Parameters<Repositories["recordCiSnapshot"]>
+): string {
+  const current = repositories.getRepository(args[0]);
+  return repositories.recordCiSnapshot(
+    args[0],
+    args[1],
+    args[2],
+    args[3],
+    args[4],
+    args[5],
+    args[6],
+    args[7] ?? {
+      ...(current?.reviewConfigId === undefined ? {} : { reviewConfigId: current.reviewConfigId }),
+      ...(current?.policyDigest === undefined ? {} : { policyDigest: current.policyDigest }),
+    },
+  );
+}
+
 /** The repository's queued and running reviews, oldest request first, as the claim path reads them. */
 export function activeReviewJobs(
   database: ParangDatabase,

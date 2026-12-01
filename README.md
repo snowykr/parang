@@ -138,6 +138,8 @@ This setup needs no chat or webhook secrets. Repositories added through the dash
 
 Repositories, their settings and review concurrency are saved in the database and managed only through the dashboard, `parang repo ...` or `parang runtime concurrency ...`; `config.toml` holds process wiring (`providers.github.apiUrl`, `gjc.preset`, chat ingress allowlists). `[[repositories]]` or `maxConcurrentReviews` left in an older file are ignored with a warning. Notification targets go in `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with `PARANG_TELEGRAM_CHAT_ID`), not in a `[notifications]` table. Each configured target gets one message per review that ends failed: `Review failed: <PR URL> (job <id>, <code>)`. The exception is a review whose POST is unresolved (`publication_reconciliation`), since it may still turn out published; if reconciliation proves the POST absent, that `publication_absent` failure is notified. Cancelled reviews are not notified.
 
+**GitHub Enterprise:** both CI modes require GraphQL access to the PR status-check rollup. Configuring `providers.github.apiUrl` does not certify server compatibility; unsupported queries fail CI observation without REST fallback or passing evidence. `config validate` checks local configuration, not the remote schema.
+
 ### 3. Set up credentials and the environment
 
 Apply the same environment in **both execution terminals**. For production, use a dedicated service account and a protected environment file. [`systemd/parang.env.example`](systemd/parang.env.example) lists the service settings with their defaults. Without `PARANG_HTTP_HOST` the daemon listens on all interfaces, so keep it set. `PARANG_GITHUB_USER_LOGIN` optionally pins the account the token must belong to.
@@ -220,7 +222,7 @@ On the deployment host the CLI needs no setup: `parang status`, `parang review .
 
 ## Operations
 
-**Metrics:** control-plane metrics are available at `http://127.0.0.1:8787/metrics`; worker metrics are at `http://127.0.0.1:8788/metrics` with the default local setup above.
+**Metrics:** control-plane metrics are available at `http://127.0.0.1:8787/metrics`; worker metrics are at `http://127.0.0.1:8788/metrics` with the default local setup above. `parang_api_requests_total` counts logical operations, not HTTP requests: `pr_check_observation` includes the GraphQL rollup and any REST diagnostics, while `refresh_ci_batch` counts a batch outcome. These labels do not measure REST-versus-GraphQL traffic.
 
 ### Four things to remember
 

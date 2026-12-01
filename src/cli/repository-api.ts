@@ -26,6 +26,7 @@ import type {
   LegacyRepositoryHostBindingV1,
   RetryReviewOutcome,
 } from "../storage/repository-types.js";
+import { persistCiObservationSnapshot } from "../workers/ci-gate.js";
 import { policyReviewConfigId } from "./policy-identity.js";
 
 export interface RepositoryHostBindingCliApi {
@@ -214,6 +215,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           const repository = options.repositories.getRepository(request.repositoryId);
           if (!repository || repository.reviewConfigId !== request.presetId) return undefined;
           const pr = { owner: repository.owner, repo: repository.name, number: request.pullRequestNumber };
+          const ciSnapshotCursor = options.repositories.captureCiObservationCursor(
+            repository.id,
+            request.pullRequestNumber,
+          );
           const initial = await options.gateway.getPullRequest(pr);
           if (initial.state !== "OPEN") {
             closed = true;
@@ -264,6 +269,12 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           // Required CI is not consulted: this is the operator's explicit,
           // manual-authority request, which the claim does not hold for CI.
           const status = ciStatus(repository, checks);
+          resolvedCiFingerprint = ciAuthorizationFingerprint(
+            repository,
+            pullRequest.headRefOid,
+            pullRequest.baseRefOid,
+            checks,
+          );
           const observation = {
             repositoryId: repository.id,
             pullRequestNumber: request.pullRequestNumber,
@@ -272,16 +283,14 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             reviewConfigId: repository.reviewConfigId,
             policyDigest,
             status,
+            ciSnapshotCursor,
+            running: checks.some((check) => check.running === true),
+            ciFingerprint: resolvedCiFingerprint,
             observedDescriptionDigest: coherent.description.observedDescriptionDigest,
             projectionDigest: coherent.description.projection.projectionDigest,
             intentProjection: coherent.description.projection,
           };
-          resolvedCiFingerprint = ciAuthorizationFingerprint(
-            repository,
-            pullRequest.headRefOid,
-            pullRequest.baseRefOid,
-            checks,
-          );
+          if (persistCiObservationSnapshot(options.repositories, observation) === undefined) return undefined;
           options.repositories.insertOrGetReviewDescriptionSnapshot({
             repositoryId: observation.repositoryId,
             pullRequestNumber: observation.pullRequestNumber,
@@ -291,16 +300,6 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             projectionDigest: observation.projectionDigest,
             projection: observation.intentProjection,
           });
-          options.repositories.recordCiSnapshot(
-            observation.repositoryId,
-            observation.pullRequestNumber,
-            observation.headSha,
-            observation.status,
-            undefined,
-            checks.some((check) => check.running === true),
-            resolvedCiFingerprint,
-            observation,
-          );
           return {
             repositoryId: repository.id,
             pullRequestNumber: request.pullRequestNumber,

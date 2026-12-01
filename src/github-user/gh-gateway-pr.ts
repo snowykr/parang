@@ -36,10 +36,6 @@ export type CoherentPullRequestObservation = Readonly<{
 
 const ROLLUP_PAGE_SIZE = 100;
 const ROLLUP_PAGE_LIMIT = 10;
-const CHECK_RUN_PAGE_SIZE = 100;
-// GitHub returns at most 100 runs per page. Keep REST observation bounded at
-// the same maintained 1,000-item ceiling as the explicit GraphQL rollup.
-const CHECK_RUN_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
 const OPEN_PULL_REQUEST_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_ITEM_LIMIT = OPEN_PULL_REQUEST_PAGE_SIZE * OPEN_PULL_REQUEST_PAGE_LIMIT;
@@ -48,6 +44,7 @@ const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
       headRefOid
+      baseRefOid
       commits(last:1) {
         nodes {
           commit {
@@ -60,6 +57,7 @@ const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
                 nodes {
                   __typename
                   ... on CheckRun {
+                    databaseId
                     name
                     status
                     conclusion
@@ -96,6 +94,7 @@ const ROLLUP_PAGE_QUERY = `query($id:ID!, $after:String) {
           nodes {
             __typename
             ... on CheckRun {
+              databaseId
               name
               status
               conclusion
@@ -143,176 +142,78 @@ function nullableStringRest(value: unknown, field: string): string | null {
   return value;
 }
 
-type RestCheckRunOccurrence = Readonly<{
-  readonly value: unknown;
-  readonly name: string;
-  readonly startedAt: number;
-  readonly id: number;
-}>;
-
-function restCheckRunOccurrence(value: unknown): RestCheckRunOccurrence {
-  const check = object(value);
-  const name = string(check.name, "check_run.name");
-  const id = number(check.id, "check_run.id");
-  if (id < 1) throw new Error("gh REST check_run.id must be a positive integer");
-  const startedAtValue =
-    nullableStringRest(check.started_at, "check_run.started_at") ??
-    nullableStringRest(check.created_at, "check_run.created_at");
-  if (startedAtValue === null) throw new Error("gh REST check_run.started_at or check_run.created_at must be present");
-  const startedAt = Date.parse(startedAtValue);
-  if (!Number.isFinite(startedAt)) throw new Error("gh REST check-run occurrence timestamp must be valid");
-  return { value, name, startedAt, id };
-}
-
-function latestRestCheckRunOccurrences(values: readonly unknown[]): readonly RestCheckRunOccurrence[] {
-  const latestByName = new Map<string, RestCheckRunOccurrence>();
-  for (const value of values) {
-    const occurrence = restCheckRunOccurrence(value);
-    const current = latestByName.get(occurrence.name);
-    if (
-      current === undefined ||
-      occurrence.startedAt > current.startedAt ||
-      (occurrence.startedAt === current.startedAt && occurrence.id > current.id)
-    )
-      latestByName.set(occurrence.name, occurrence);
-  }
-  return [...latestByName.values()].sort((left, right) =>
-    left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
-  );
-}
-
-function mapRestCheckRun(value: unknown): PullRequestCheck {
-  const check = object(value);
-  const name = string(check.name, "check_run.name");
-  const status = string(check.status, "check_run.status").toUpperCase();
-  const conclusionValue = nullableStringRest(check.conclusion, "check_run.conclusion");
-  const conclusion = conclusionValue?.toUpperCase();
-  const link =
-    nullableStringRest(check.details_url, "check_run.details_url") ??
-    nullableStringRest(check.html_url, "check_run.html_url");
-  const app = check.app === null || check.app === undefined ? null : object(check.app);
-  const workflow = app === null ? null : nullableStringRest(app.name, "check_run.app.name");
-  const output = check.output === null || check.output === undefined ? undefined : object(check.output);
-  const needsHuman =
-    output !== undefined &&
-    [
-      nullableStringRest(output.title, "check_run.output.title"),
-      nullableStringRest(output.summary, "check_run.output.summary"),
-      nullableStringRest(output.text, "check_run.output.text"),
-    ].some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)));
-  const humanMarker = needsHuman ? { needsHuman: true as const } : {};
-  if (status === "COMPLETED") {
-    if (conclusion === undefined) throw new Error("gh REST check_run.conclusion must be present for completed checks");
-    if (conclusion === "SUCCESS")
-      return { name, state: conclusion, bucket: "pass", link, workflow, running: false, ...humanMarker };
-    if (["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "ACTION_REQUIRED"].includes(conclusion))
-      return { name, state: conclusion, bucket: "fail", link, workflow, running: false, ...humanMarker };
-    if (["SKIPPED", "NEUTRAL"].includes(conclusion))
-      return { name, state: conclusion, bucket: "skipping", link, workflow, running: false, ...humanMarker };
-    if (["CANCELLED", "STALE"].includes(conclusion))
-      return { name, state: conclusion, bucket: "cancel", link, workflow, running: false, ...humanMarker };
-    throw new Error(`Unsupported REST check-run conclusion ${conclusion}`);
-  }
-  if (["QUEUED", "WAITING", "PENDING", "REQUESTED"].includes(status))
-    return { name, state: status, bucket: "pending", link, workflow, running: true, ...humanMarker };
-  if (status === "IN_PROGRESS")
-    return { name, state: status, bucket: "pending", link, workflow, running: true, ...humanMarker };
-  throw new Error(`Unsupported REST check-run status ${status}`);
-}
-
-/** Bounded REST check-runs truth for one exact pull-request head. */
+/** PR-selected CI truth with REST diagnostics for selected failed check runs only. */
 export async function getPullRequestRestChecks(
   run: Run,
   pr: PullRequestRef,
   headSha?: string,
 ): Promise<readonly PullRequestCheck[]> {
-  assertPullRequestRef(pr);
-  const pullRequest = await getPullRequest(run, pr);
-  const expectedHead = headSha ?? pullRequest.headRefOid;
-  assertHeadSha(expectedHead);
-  if (pullRequest.headRefOid.toLowerCase() !== expectedHead.toLowerCase())
-    throw new Error("Pull request head does not match the requested exact SHA");
-  const values: unknown[] = [];
-  let totalCount: number | undefined;
-  for (let page = 1; page <= CHECK_RUN_PAGE_LIMIT; page += 1) {
-    const payload = object(
+  return observePullRequestChecks(run, pr, headSha, true);
+}
+
+async function enrichFailedCheckRun(
+  run: Run,
+  pr: PullRequestRef,
+  headSha: string,
+  id: number,
+  mapped: PullRequestCheck,
+  budget: { remaining: number },
+): Promise<PullRequestCheck> {
+  budget.remaining -= 1;
+  const check = object(
+    parseJson((await run(["api", `repos/${repositorySlug(pr)}/check-runs/${id}`, "--method", "GET"])).stdout),
+  );
+  const returnedHead = string(check.head_sha, "check_run.head_sha");
+  assertHeadSha(returnedHead);
+  if (number(check.id, "check_run.id") !== id || returnedHead.toLowerCase() !== headSha)
+    throw new Error("gh REST check-run diagnostics do not match the selected exact-head check");
+  const output = object(check.output);
+  const needsHuman = [
+    nullableStringRest(output.title, "check_run.output.title"),
+    nullableStringRest(output.summary, "check_run.output.summary"),
+    nullableStringRest(output.text, "check_run.output.text"),
+  ].some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)));
+  const annotationsCount = number(output.annotations_count, "check_run.output.annotations_count");
+  if (annotationsCount < 0) throw new Error("check-run annotation count must not be negative");
+  if (annotationsCount > 1_000) throw new Error("check-run annotations exceed the supported limit");
+  if (needsHuman) return { ...mapped, needsHuman: true };
+  if (annotationsCount === 0) return mapped;
+  const annotations: unknown[] = [];
+  for (let page = 1; annotations.length < annotationsCount; page += 1) {
+    if (page > 10) throw new Error("check-run annotation pagination exceeded the supported limit");
+    // Diagnostics are optional: unclassified failures remain failures, never passes.
+    if (budget.remaining === 0) return mapped;
+    budget.remaining -= 1;
+    const pageValues = array(
       parseJson(
         (
           await run([
             "api",
-            `repos/${repositorySlug(pr)}/commits/${expectedHead}/check-runs?per_page=${CHECK_RUN_PAGE_SIZE}&page=${page}`,
+            `repos/${repositorySlug(pr)}/check-runs/${id}/annotations?per_page=100&page=${page}`,
             "--method",
             "GET",
           ])
         ).stdout,
       ),
+      "gh check-run annotations must be an array",
     );
-    const pageRuns = array(payload.check_runs, "gh REST check-runs check_runs must be an array");
-    if (pageRuns.length > CHECK_RUN_PAGE_SIZE)
-      throw new Error("gh REST check-runs page exceeds the supported page size");
-    const pageTotal = number(payload.total_count, "check-runs.total_count");
-    if (totalCount === undefined) totalCount = pageTotal;
-    else if (pageTotal !== totalCount) throw new Error("gh REST check-runs total_count changed during pagination");
-    if (totalCount > CHECK_RUN_PAGE_SIZE * CHECK_RUN_PAGE_LIMIT)
-      throw new Error("gh REST check-runs exceed the supported page limit");
-    values.push(...pageRuns);
-    if (values.length >= totalCount) break;
-    if (page === CHECK_RUN_PAGE_LIMIT)
-      throw new Error("gh REST check-runs pagination exceeded the supported page limit");
+    if (pageValues.length > 100) throw new Error("check-run annotations page exceeds the supported page size");
+    annotations.push(...pageValues);
+    if (pageValues.length < 100) break;
   }
-  if (totalCount === undefined || values.length < totalCount)
-    throw new Error("gh REST check-runs response was incomplete");
-  const occurrences = latestRestCheckRunOccurrences(values);
-  const confirmed = await getPullRequest(run, pr);
-  if (
-    confirmed.headRefOid.toLowerCase() !== expectedHead.toLowerCase() ||
-    confirmed.baseRefOid.toLowerCase() !== pullRequest.baseRefOid.toLowerCase()
-  )
-    throw new Error("Pull request head or base changed while observing CI");
-  return Promise.all(
-    occurrences.map(async ({ value }) => {
-      const mapped = mapRestCheckRun(value);
-      if (mapped.needsHuman === true || mapped.bucket !== "fail") return mapped;
-      const check = object(value);
-      const output = check.output === null || check.output === undefined ? undefined : object(check.output);
-      const annotationsCount =
-        output === undefined || output.annotations_count === undefined
-          ? 0
-          : number(output.annotations_count, "check_run.output.annotations_count");
-      if (annotationsCount === 0) return mapped;
-      if (annotationsCount > 1_000) throw new Error("check-run annotations exceed the supported limit");
-      const id = number(check.id, "check_run.id");
-      const annotations: unknown[] = [];
-      for (let page = 1; annotations.length < annotationsCount; page += 1) {
-        if (page > 10) throw new Error("check-run annotation pagination exceeded the supported limit");
-        const pageValues = array(
-          parseJson(
-            (
-              await run([
-                "api",
-                `repos/${repositorySlug(pr)}/check-runs/${id}/annotations?per_page=100&page=${page}`,
-                "--method",
-                "GET",
-              ])
-            ).stdout,
-          ),
-          "gh check-run annotations must be an array",
-        );
-        annotations.push(...pageValues);
-        if (pageValues.length < 100) break;
-      }
-      if (annotations.length < annotationsCount) throw new Error("check-run annotations response was incomplete");
-      const humanBlocked = annotations.some((value) => {
-        const annotation = object(value);
-        return [
-          nullableStringRest(annotation.title, "check_run.annotation.title"),
-          nullableStringRest(annotation.message, "check_run.annotation.message"),
-          nullableStringRest(annotation.raw_details, "check_run.annotation.raw_details"),
-        ].some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)));
-      });
-      return humanBlocked ? { ...mapped, needsHuman: true as const } : mapped;
-    }),
-  );
+  if (annotations.length < annotationsCount) throw new Error("check-run annotations response was incomplete");
+  // Validate every annotation before accepting a marker from any of them.
+  let humanBlocked = false;
+  for (const value of annotations) {
+    const annotation = object(value);
+    const parts = [
+      nullableStringRest(annotation.title, "check_run.annotation.title"),
+      nullableStringRest(annotation.message, "check_run.annotation.message"),
+      nullableStringRest(annotation.raw_details, "check_run.annotation.raw_details"),
+    ];
+    if (parts.some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)))) humanBlocked = true;
+  }
+  return humanBlocked ? { ...mapped, needsHuman: true as const } : mapped;
 }
 
 function rollupPage(value: unknown): {
@@ -322,6 +223,8 @@ function rollupPage(value: unknown): {
 } {
   const contexts = object(value);
   const nodes = array(contexts.nodes, "gh GraphQL status-check rollup nodes must be an array");
+  if (nodes.length > ROLLUP_PAGE_SIZE)
+    throw new Error("gh GraphQL status-check rollup page exceeds the supported page size");
   const pageInfo = object(contexts.pageInfo);
   const hasNextPage = pageInfo.hasNextPage;
   if (typeof hasNextPage !== "boolean")
@@ -752,13 +655,40 @@ export async function getPullRequestReviewRequests(
   return requests;
 }
 
-/** Explicit opt-in GraphQL exception path. Routine callers must use REST. */
+/** Explicit rollup-only mode, without REST check-run diagnostics. */
 export async function getPullRequestGraphQlChecks(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
 ): Promise<readonly PullRequestCheck[]> {
+  return observePullRequestChecks(run, pr, expectedHeadSha, false);
+}
+
+type MappedRollupContext = Readonly<{
+  check: PullRequestCheck;
+  databaseId: number | null;
+}>;
+
+// GitHub's PR rollup is the selection authority. Display names and timestamps
+// cannot establish job identity or prove that another context supersedes it.
+function mapRollupContexts(values: readonly unknown[]): readonly MappedRollupContext[] {
+  return values.map((value) => {
+    const context = object(value);
+    const check = mapRollupContext(context);
+    if (context.__typename === "StatusContext") return { check, databaseId: null };
+    const databaseId = context.databaseId === null ? null : number(context.databaseId, "CheckRun.databaseId");
+    if (databaseId !== null && databaseId < 1) throw new Error("CheckRun.databaseId must be a positive integer");
+    return { check, databaseId };
+  });
+}
+
+async function collectPullRequestRollup(
+  run: Run,
+  pr: PullRequestRef,
+  expectedHeadSha?: string,
+): Promise<Readonly<{ head: string; base: string; contexts: readonly MappedRollupContext[] }>> {
   assertPullRequestRef(pr);
+  if (expectedHeadSha !== undefined) assertHeadSha(expectedHeadSha);
   const first = graphQlPayload(
     (
       await run([
@@ -779,6 +709,8 @@ export async function getPullRequestGraphQlChecks(
   const pullRequest = object(repository.pullRequest);
   const headRefOid = string(pullRequest.headRefOid, "pullRequest.headRefOid").toLowerCase();
   assertHeadSha(headRefOid);
+  const baseRefOid = string(pullRequest.baseRefOid, "pullRequest.baseRefOid").toLowerCase();
+  assertHeadSha(baseRefOid);
   if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha.toLowerCase())
     throw new Error("Pull request head does not match the requested exact SHA");
   const commits = object(pullRequest.commits);
@@ -786,18 +718,22 @@ export async function getPullRequestGraphQlChecks(
   if (commitNodes.length !== 1) throw new Error("gh GraphQL pull request head commit is missing");
   const commit = object(object(commitNodes[0]).commit);
   const commitId = string(commit.id, "commit.id");
+  if (commitId.length === 0) throw new Error("gh GraphQL pull request head commit ID is missing");
   const commitOid = string(commit.oid, "commit.oid").toLowerCase();
   assertHeadSha(commitOid);
   if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
   const rollup = commit.statusCheckRollup;
-  if (rollup === null) return [];
+  if (rollup === null) return { head: headRefOid, base: baseRefOid, contexts: [] };
   let page = rollupPage(object(rollup).contexts);
   const contexts = [...page.nodes];
   let pages = 1;
+  const cursors = new Set<string>();
   while (page.hasNextPage) {
     if (pages >= ROLLUP_PAGE_LIMIT) throw new Error("gh GraphQL status-check rollup exceeds the supported page limit");
     if (page.endCursor === null || page.endCursor.length === 0)
       throw new Error("gh GraphQL status-check rollup pagination cursor is missing");
+    if (cursors.has(page.endCursor)) throw new Error("gh GraphQL status-check rollup pagination cursor repeated");
+    cursors.add(page.endCursor);
     const next = graphQlPayload(
       (
         await run([
@@ -823,10 +759,39 @@ export async function getPullRequestGraphQlChecks(
     contexts.push(...page.nodes);
     pages += 1;
   }
-  return contexts.map(mapRollupContext);
+  return { head: headRefOid, base: baseRefOid, contexts: mapRollupContexts(contexts) };
 }
 
-/** Routine CI observation always uses bounded REST check-runs. */
+async function observePullRequestChecks(
+  run: Run,
+  pr: PullRequestRef,
+  expectedHeadSha: string | undefined,
+  enrich: boolean,
+): Promise<readonly PullRequestCheck[]> {
+  const rollup = await collectPullRequestRollup(run, pr, expectedHeadSha);
+  const checks: PullRequestCheck[] = [];
+  // Share the cap across detail and annotation requests, not separately per check.
+  const diagnosticBudget = { remaining: 10 };
+  for (const { check, databaseId } of rollup.contexts) {
+    let observed = check;
+    if (enrich && check.bucket === "fail" && databaseId !== null && diagnosticBudget.remaining > 0) {
+      try {
+        observed = await enrichFailedCheckRun(run, pr, rollup.head, databaseId, check, diagnosticBudget);
+      } catch {
+        // Diagnostics cannot erase a trusted rollup failure or grant an exemption.
+        // Stop after one error rather than retrying an auth/quota failure per check.
+        diagnosticBudget.remaining = 0;
+      }
+    }
+    checks.push(observed);
+  }
+  const confirmed = await getPullRequest(run, pr);
+  if (confirmed.headRefOid.toLowerCase() !== rollup.head || confirmed.baseRefOid.toLowerCase() !== rollup.base)
+    throw new Error("Pull request head or base changed while observing CI");
+  return checks;
+}
+
+/** Routine CI uses PR-selected contexts with REST failure diagnostics. */
 export async function getPullRequestChecks(
   run: Run,
   pr: PullRequestRef,

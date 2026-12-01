@@ -435,8 +435,24 @@ test("a 403 on a review-path read blocks the gate and pauses the worker pump", a
           return { exitCode: 0, stdout: JSON.stringify({ login: "reviewer", id: 101 }), stderr: "" };
         if (request.args[0] === "pr" && request.args[1] === "view")
           return sessionStarted ? rateLimitedResponse() : { exitCode: 0, stdout: workerPullRequestView, stderr: "" };
-        if (args.includes("/check-runs"))
-          return { exitCode: 0, stdout: JSON.stringify({ total_count: 0, check_runs: [] }), stderr: "" };
+        if (request.args[0] === "api" && request.args[1] === "graphql")
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              data: {
+                repository: {
+                  pullRequest: {
+                    headRefOid: workerHeadSha,
+                    baseRefOid: workerBaseSha,
+                    commits: {
+                      nodes: [{ commit: { id: "head-commit", oid: workerHeadSha, statusCheckRollup: null } }],
+                    },
+                  },
+                },
+              },
+            }),
+            stderr: "",
+          };
         // No other read or publication may happen: a POST here would be the very
         // follow-on the gate exists to prevent, and it must fail loudly.
         throw new Error(`unexpected gh invocation: ${args}`);

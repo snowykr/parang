@@ -3,8 +3,9 @@ import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -40,6 +41,240 @@ async function exited(child: ReturnType<typeof Bun.spawn>): Promise<number> {
     clearTimeout(timer);
   }
 }
+
+test.each([
+  "pre_marker",
+  "pr_rollup_v1_default",
+  "pr_rollup_v1_graphql",
+  "pr_rollup_v2_default",
+  "pr_rollup_v2_graphql",
+  "both_null",
+  "config_null",
+  "digest_null",
+] as const)("worker-first startup requires fresh non-running passing CI with %s legacy evidence", async (legacyCiIdentity) => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-worker-first-"));
+  const children: ReturnType<typeof Bun.spawn>[] = [];
+  const databasePath = join(directory, "state.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const repositories = new Repositories(database);
+  try {
+    const configPath = join(directory, "config.toml");
+    await writeFile(configPath, '[providers.github]\napiUrl = "https://api.github.com"\n');
+    const repository = {
+      id: "worker-first-repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      ciSource: legacyCiIdentity.endsWith("_default")
+        ? ("rest_check_runs" as const)
+        : ("graphql_status_check_rollup" as const),
+    };
+    const policyDigest = gjcReviewPolicyDigest();
+    // Reconstruct unversioned, supersession-derived, or unguarded buffered CI
+    // explicitly. Never derive historical identity from the current helper.
+    const previousContract = legacyCiIdentity.startsWith("pr_rollup_v1")
+      ? "pr-rollup-v1"
+      : legacyCiIdentity.startsWith("pr_rollup_v2")
+        ? "pr-rollup-v2"
+        : undefined;
+    const previousConfigId = sha256Hex(
+      canonicalizeJson({
+        repository: {
+          ...repository,
+          requirePassedCi: true,
+          requiredCiChecks: [],
+          ...(previousContract === undefined ? {} : { ciObservationContract: previousContract }),
+        },
+        githubHost: "github.com",
+        reviewPolicy: { policyBinding: gjcReviewPolicyBinding(), policyBindingDigest: policyDigest },
+      }),
+    );
+    const reviewConfigId = policyReviewConfigId(repository, "github.com");
+    repositories.upsertRepository({
+      ...repository,
+      githubHost: "github.com",
+      reviewConfigId: previousConfigId,
+      policyDigest,
+    });
+    const description = createDescriptionObservationV1({ title: "Worker first", body: "Do not trust pre-rollup CI" });
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    const initial = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: previousConfigId,
+      policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!initial) throw new Error("Fixture did not enqueue a pre-rollup automatic review");
+    expect(initial).toMatchObject({ state: "QUEUED", requestAuthority: "assignment" });
+    // v83 added nullable snapshot policy columns without backfilling old CI.
+    // Keep the valid admitted job and old repository identity intact: startup
+    // must rotate that job without treating any unbound PASS as current CI.
+    if (["both_null", "config_null", "digest_null"].includes(legacyCiIdentity)) {
+      database.sqlite
+        .query("UPDATE ci_snapshots SET review_config_id = ?, policy_digest = ?")
+        .run(
+          legacyCiIdentity === "digest_null" ? reviewConfigId : null,
+          legacyCiIdentity === "config_null" ? policyDigest : null,
+        );
+    }
+    const oldSnapshots = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const eventsPath = join(directory, "worker.events");
+    const fixturePath = join(directory, "worker-first.ts");
+    const workerPort = availablePort();
+    await writeFile(
+      fixturePath,
+      `
+import { appendFileSync } from "node:fs";
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+const event = (value) => appendFileSync(process.env.EVENTS, JSON.stringify(value) + "\\n");
+let release;
+const held = new Promise((resolve) => { release = resolve; });
+try {
+  await runReviewWorker(process.env.CONFIG, {
+    reviewPollIntervalMs: 20,
+    reviewHeartbeatIntervalMs: 20,
+    // Observe actual pump turns rather than using a sleep as proof of no claim.
+    rateLimitGate: { isBlocked: () => { event({ type: "poll" }); return false; } },
+    executeReview: async (job) => {
+      event({ type: "execute", id: job.id, claimToken: job.claimToken, headSha: job.headSha,
+        baseSha: job.baseSha, reviewConfigId: job.reviewConfigId, policyDigest: job.policyDigest,
+        requestAuthority: job.requestAuthority });
+      await held;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    stopReviewRuntime: async () => { event({ type: "stop" }); release(); },
+    isWorktreeReclaimable: () => false,
+    diagnose: (diagnostic) => console.error(String(diagnostic.error)),
+  });
+} catch (error) { console.error(String(error)); process.exitCode = 1; }
+`,
+    );
+    // No daemon process runs: policy reconciliation must belong to worker startup too.
+    const child = Bun.spawn([process.execPath, fixturePath], {
+      env: {
+        ...process.env,
+        EVENTS: eventsPath,
+        CONFIG: configPath,
+        PARANG_DATABASE_PATH: databasePath,
+        PARANG_WORKSPACE_ROOT: join(directory, "workspaces"),
+        PARANG_GJC_AGENT_DIR: directory,
+        PARANG_WORKER_METRICS_PORT: String(workerPort),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    children.push(child);
+    const stdout = new Response(child.stdout).text();
+    const stderr = new Response(child.stderr).text();
+    const records = async (): Promise<
+      Array<{ type: string; id?: string; claimToken?: string; reviewConfigId?: string }>
+    > => {
+      const text = await readFile(eventsPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
+      return text
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    };
+    await until(async () => {
+      try {
+        return (await fetch(`http://127.0.0.1:${workerPort}/metrics`, { signal: AbortSignal.timeout(500) })).ok;
+      } catch {
+        return false;
+      }
+    }, "worker-only metrics readiness");
+    await until(
+      async () => (await records()).filter((event) => event.type === "poll").length >= 6,
+      "initial worker claim pump turns",
+    );
+    expect(repositories.getRepository(repository.id)?.reviewConfigId).toBe(reviewConfigId);
+    const replacement = repositories.getActiveReviewJobForHead(repository.id, 7, headSha);
+    expect(replacement).toMatchObject({
+      state: "QUEUED",
+      reviewConfigId,
+      policyDigest,
+      headSha,
+      baseSha,
+      requestAuthority: "assignment",
+    });
+    expect(reviewConfigId).not.toBe(previousConfigId);
+    expect(replacement?.id).not.toBe(initial.id);
+    expect(
+      database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(initial.id),
+    ).toEqual({
+      state: "CANCELLED",
+      completion_code: "superseded_evidence_epoch",
+    });
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(oldSnapshots);
+    const waitForPolls = async () => {
+      const before = (await records()).filter((event) => event.type === "poll").length;
+      await until(
+        async () => (await records()).filter((event) => event.type === "poll").length >= before + 6,
+        "worker claim pump turns",
+      );
+    };
+    const expectNoClaim = async () => {
+      await waitForPolls();
+      expect((await records()).filter((event) => event.type === "execute")).toEqual([]);
+      expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual([]);
+      expect(repositories.getActiveReviewJobForHead(repository.id, 7, headSha)).toMatchObject({
+        id: replacement!.id,
+        state: "QUEUED",
+      });
+    };
+    await expectNoClaim(); // The retained older-contract PASSED must not unlock the new policy.
+    for (const [status, running] of [
+      ["FAILED", false],
+      ["PENDING", false],
+      ["PASSED", true],
+    ] as const) {
+      repositories.recordCiSnapshot(repository.id, 7, headSha, status, undefined, running, undefined, {
+        reviewConfigId,
+        policyDigest,
+      });
+      await expectNoClaim();
+    }
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest,
+    });
+    await until(async () => (await records()).some((event) => event.type === "execute"), "fresh-policy exact claim");
+    await waitForPolls();
+    const executions = (await records()).filter((event) => event.type === "execute");
+    expect(executions).toHaveLength(1);
+    expect(executions[0]).toMatchObject({
+      id: replacement!.id,
+      headSha,
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      requestAuthority: "assignment",
+    });
+    expect(executions[0]?.claimToken).toBeString();
+    expect(database.sqlite.query("SELECT job_id, state FROM review_runs").all()).toEqual([
+      { job_id: replacement!.id, state: "RUNNING" },
+    ]);
+    child.kill("SIGTERM");
+    expect(await exited(child)).toBe(0);
+    expect((await records()).filter((event) => event.type === "stop")).toHaveLength(1);
+    expect((await records()).filter((event) => event.type === "execute")).toHaveLength(1);
+    expect(await stderr).toBe("");
+    await stdout;
+  } finally {
+    for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
+    await Promise.all(children.map((child) => child.exited));
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("separate entrypoints isolate signals and exact claims, and reject a second worker on the database inode", async () => {
   const directory = await mkdtemp(join(tmpdir(), "parang-process-"));

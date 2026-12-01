@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import {
   type ClaimedOutboxMessage,
@@ -10,9 +11,11 @@ import {
   SlackReplyTransport,
   SlackTransport,
 } from "../src/notifications/outbox.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { seedRepositories } from "./fixtures/repositories.js";
 
 class FakeOutboxStore implements OutboxStore {
   readonly heartbeats: string[] = [];
@@ -303,20 +306,21 @@ test("one failing target does not stop delivery to the others, and each failed d
 /** One queued review of acme/widget#7. */
 function queueOneReview(repositories: Repositories): string {
   const description = createDescriptionObservationV1({ title: "Failing", body: "Review" });
-  repositories.upsertRepository({
+  const repository = {
     id: "widget",
-    provider: "github",
+    provider: "github" as const,
     externalId: "acme/widget",
     owner: "acme",
     name: "widget",
     defaultBranch: "main",
     enabled: true,
-    reviewConfigId: "c".repeat(64),
     githubHost: "github.com",
-  });
+  };
+  seedRepositories(repositories, [repository]);
   const job = repositories.recordCiAndEnqueue("widget", 7, "a".repeat(40), "PASSED", undefined, {
     baseSha: "b".repeat(40),
-    reviewConfigId: "c".repeat(64),
+    reviewConfigId: policyReviewConfigId(repository, repository.githubHost),
+    policyDigest: gjcReviewPolicyDigest(),
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
   });

@@ -17,9 +17,11 @@ import { join } from "node:path";
 import { type DaemonLifecycleStop, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
 import { createReviewDiagnosticStore, REVIEW_DIAGNOSTIC_MAX_AGE_MS } from "../src/runtime/review-diagnostic-store.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -27,7 +29,7 @@ import { makeDescriptionSnapshotKey, Repositories, type ReviewJob } from "../src
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { type ReviewExecution, runOneReview } from "../src/workers/scheduler.js";
 
-const repository = {
+const repositorySettings = {
   id: "worker-repo",
   provider: "github" as const,
   externalId: "acme/widget",
@@ -35,12 +37,18 @@ const repository = {
   name: "widget",
   defaultBranch: "main",
   enabled: true,
-  reviewConfigId: "c".repeat(64),
+};
+const repository = {
+  ...repositorySettings,
+  githubHost: "github.com",
+  policyDigest: gjcReviewPolicyDigest(),
+  reviewConfigId: policyReviewConfigId(repositorySettings, "github.com"),
 };
 const description = createDescriptionObservationV1({ title: "Worker split", body: "Durable execution" });
 const identity = {
   baseSha: "b".repeat(40),
   reviewConfigId: repository.reviewConfigId,
+  policyDigest: repository.policyDigest,
   observedDescriptionDigest: description.observedDescriptionDigest,
   projectionDigest: description.projection.projectionDigest,
 };
@@ -1826,6 +1834,7 @@ async function pollCiOnce(repositories: Repositories, live: LiveCi): Promise<voi
     ciFingerprint: live.ciFingerprint,
     baseSha,
     reviewConfigId: repository.reviewConfigId,
+    policyDigest: live.policyDigest ?? repository.policyDigest,
     snapshotKey: makeDescriptionSnapshotKey({
       repositoryId: repository.id,
       pullRequestNumber: polledPullRequest,
@@ -1838,7 +1847,10 @@ async function pollCiOnce(repositories: Repositories, live: LiveCi): Promise<voi
     intentProjection: observed.projection,
   };
   if (live.status === "PASSED")
-    await createProductionPassedReviewDispatcher(repositories, live.policyDigest ?? "9".repeat(64))(observation);
+    await createProductionPassedReviewDispatcher(
+      repositories,
+      live.policyDigest ?? repository.policyDigest,
+    )(observation);
   else processCiObservation(repositories, observation);
 }
 
@@ -1985,6 +1997,8 @@ for (const priorCi of [undefined, "PENDING"] as const)
             requestedAt: "2026-09-02T00:00:00.000Z",
             source: "poll",
           });
+        if (change === "policy")
+          t.f.control.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId, live.policyDigest);
         await pollCiOnce(t.f.control, live);
         // A changed base is a different durable job; everything else re-admits the same row.
         const admitted = added
