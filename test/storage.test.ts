@@ -26,9 +26,9 @@ import {
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
-import { deferClaimedReview } from "./fixtures/repositories.js";
+import { deferClaimedReview, recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
-const repository = {
+const repositorySettings = {
   id: "repo-1",
   provider: "github" as const,
   externalId: "123",
@@ -36,9 +36,29 @@ const repository = {
   name: "widget",
   defaultBranch: "main",
 };
+const repository = {
+  ...repositorySettings,
+  reviewConfigId: policyReviewConfigId(repositorySettings, "github.com"),
+  policyDigest: gjcReviewPolicyDigest(),
+};
+// The actual canonical payload before CI observations were bound to PR-rollup v1.
+const preMarkerReviewConfigId = sha256Hex(
+  canonicalizeJson({
+    repository: {
+      ...repositorySettings,
+      enabled: true,
+      requirePassedCi: true,
+      requiredCiChecks: [],
+      ciSource: "rest_check_runs",
+    },
+    githubHost: "github.com",
+    reviewPolicy: { policyBinding: gjcReviewPolicyBinding(), policyBindingDigest: repository.policyDigest },
+  }),
+);
 const reviewIdentity = {
   baseSha: "b".repeat(40),
-  reviewConfigId: "c".repeat(64),
+  reviewConfigId: repository.reviewConfigId,
+  policyDigest: repository.policyDigest,
   observedDescriptionDigest: "d".repeat(64),
   projectionDigest: "e".repeat(64),
 };
@@ -46,6 +66,188 @@ const legacyReviewIdentity = { baseSha: reviewIdentity.baseSha, reviewConfigId: 
 const LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE = "lane_context_undefined_field_v1";
 
 const publisherIdentity = { publisherUserId: "12345678901234567890", publisherHost: "github.com" };
+
+test.each(
+  (["assignment", "auto_self"] as const).flatMap((authority) =>
+    (
+      [
+        "both_null",
+        "config_null",
+        "digest_null",
+        "wrong_config",
+        "wrong_digest",
+        "repository_config_null",
+        "repository_digest_null",
+        "repository_both_null",
+      ] as const
+    ).map((missing) => [authority, missing] as const),
+  ),
+)("automatic required-CI %s claim and refresh fail closed on %s identity", (authority, missing) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...autoSelfRepository, policyDigest: reviewIdentity.policyDigest });
+    const request = autoSelfRequest();
+    if (authority === "auto_self") repositories.upsertReviewRequest(request);
+    const identity = authority === "auto_self" ? autoSelfIdentity() : reviewIdentity;
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      request.headSha,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      undefined,
+      authority,
+    );
+    if (!queued) throw new Error("expected valid automatic fixture");
+    const snapshot = database.sqlite.query<{ id: string }, []>("SELECT id FROM ci_snapshots").get()!;
+    if (missing.startsWith("repository_")) {
+      database.sqlite
+        .query("UPDATE repositories SET review_config_id = ?, policy_digest = ?")
+        .run(
+          missing === "repository_digest_null" ? reviewIdentity.reviewConfigId : null,
+          missing === "repository_config_null" ? reviewIdentity.policyDigest : null,
+        );
+    } else {
+      database.sqlite
+        .query("UPDATE ci_snapshots SET review_config_id = ?, policy_digest = ? WHERE id = ?")
+        .run(
+          missing === "wrong_config"
+            ? "f".repeat(64)
+            : missing === "config_null" || missing === "both_null"
+              ? null
+              : reviewIdentity.reviewConfigId,
+          missing === "wrong_digest"
+            ? "f".repeat(64)
+            : missing === "digest_null" || missing === "both_null"
+              ? null
+              : reviewIdentity.policyDigest,
+          snapshot.id,
+        );
+    }
+    const retained = database.sqlite.query("SELECT * FROM ci_snapshots WHERE id = ?").get(snapshot.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual([]);
+    const pending = {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: request.headSha,
+      requestAuthority: authority,
+    };
+    expect(repositories.listPendingCiObservations(100, true)).toMatchObject([pending]);
+    expect(repositories.listQueuedHeadsAwaitingCurrentIdentityCi()).toMatchObject([pending]);
+    // Canonical identity recovery cannot relabel the retained observation.
+    database.sqlite
+      .query("UPDATE repositories SET review_config_id = ?, policy_digest = ?")
+      .run(reviewIdentity.reviewConfigId, reviewIdentity.policyDigest);
+    for (const [status, running] of [
+      ["FAILED", false],
+      ["PENDING", false],
+      ["PASSED", true],
+    ] as const) {
+      repositories.recordCiSnapshot(
+        repository.id,
+        7,
+        request.headSha,
+        status,
+        undefined,
+        running,
+        undefined,
+        reviewIdentity,
+      );
+      expect(repositories.claimNextReviewJob()).toBeNull();
+    }
+    const fresh = repositories.recordCiSnapshot(
+      repository.id,
+      7,
+      request.headSha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      reviewIdentity,
+    );
+    expect(repositories.listQueuedHeadsAwaitingCurrentIdentityCi()).toEqual([]);
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: queued.id, requestAuthority: authority });
+    expect(database.sqlite.query("SELECT ci_snapshot_id FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+      ci_snapshot_id: fresh,
+    });
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots WHERE id = ?").get(snapshot.id)).toEqual(retained);
+  } finally {
+    database.close();
+  }
+});
+
+test("a newer unbound head cannot hide required-CI queued-head refresh, but a current-policy newer head does", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const headSha = "a".repeat(40);
+    const newerHead = "9".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
+    if (!queued) throw new Error("expected queued automatic fixture");
+    database.sqlite.exec("UPDATE ci_snapshots SET review_config_id = NULL, policy_digest = NULL");
+    repositories.recordCiSnapshot(repository.id, 7, newerHead, "PASSED");
+    expect(repositories.listQueuedHeadsAwaitingCurrentIdentityCi()).toMatchObject([{ headSha }]);
+    expect(repositories.listPendingCiObservations(100, true)).toContainEqual({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      requestAuthority: "assignment",
+      ...(queued.ciFingerprint === undefined ? {} : { ciFingerprint: queued.ciFingerprint }),
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    repositories.recordCiSnapshot(repository.id, 7, newerHead, "PASSED", undefined, false, undefined, reviewIdentity);
+    expect(repositories.listQueuedHeadsAwaitingCurrentIdentityCi()).toEqual([]);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test.each(
+  (["manual", "optional"] as const).flatMap((mode) =>
+    (["both_null", "config_null", "digest_null"] as const).map((missing) => [mode, missing] as const),
+  ),
+)("%s claim retains the %s legacy-CI exemption", (mode, missing) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: mode !== "optional" });
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+      false,
+      false,
+      0,
+      undefined,
+      undefined,
+      mode === "manual" ? "manual" : "assignment",
+    );
+    if (!queued) throw new Error("expected exempt fixture");
+    database.sqlite
+      .query("UPDATE ci_snapshots SET review_config_id = ?, policy_digest = ?, status = 'FAILED', running = ?")
+      .run(
+        missing === "digest_null" ? reviewIdentity.reviewConfigId : null,
+        missing === "config_null" ? reviewIdentity.policyDigest : null,
+        mode === "manual" ? 1 : 0,
+      );
+    expect(repositories.listQueuedHeadsAwaitingCurrentIdentityCi()).toEqual([]);
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: queued.id });
+  } finally {
+    database.close();
+  }
+});
 
 /** Seed historical v91 rows without weakening the guards used by the test itself. */
 function withV91PublisherRules<T>(database: ParangDatabase, seed: () => T): T {
@@ -165,6 +367,179 @@ function autoSelfIdentity(headSha = "a".repeat(40), pullRequestNumber = 7) {
   };
 }
 
+test.each(
+  (["assignment", "auto_self", "manual", "optional"] as const).flatMap((mode) =>
+    (
+      [
+        "both_null",
+        "config_null",
+        "digest_null",
+        "repository_config_null",
+        "repository_digest_null",
+        "current",
+      ] as const
+    ).flatMap((evidence) =>
+      (["bound", "unbound_same_head", "unbound_new_head"] as const).map((latest) => [mode, evidence, latest] as const),
+    ),
+  ),
+)("%s publication checks actual claimed %s CI identity with %s latest evidence", (mode, evidence, latest) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...autoSelfRepository, requirePassedCi: mode !== "optional" });
+    const request = autoSelfRequest();
+    if (mode === "auto_self") repositories.upsertReviewRequest(request);
+    const description = createDescriptionObservationV1({ title: "Claimed CI identity", body: "Exact evidence only" });
+    const identity = {
+      ...(mode === "auto_self" ? autoSelfIdentity() : reviewIdentity),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    const descriptionSnapshot = {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: request.headSha,
+      baseSha: identity.baseSha,
+      observedDescriptionDigest: identity.observedDescriptionDigest,
+      projectionDigest: identity.projectionDigest,
+      projection: description.projection,
+    };
+    repositories.insertOrGetReviewDescriptionSnapshot(descriptionSnapshot);
+    const authority = mode === "optional" ? "assignment" : mode;
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      request.headSha,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      undefined,
+      authority,
+    );
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken || !running.evidenceEpoch) throw new Error("expected valid publication owner");
+    const claimedSnapshot = database.sqlite
+      .query<{ ci_snapshot_id: string }, [string]>("SELECT ci_snapshot_id FROM review_jobs WHERE id = ?")
+      .get(running.id)!.ci_snapshot_id;
+    const publication: PublicationIntentV2Identity = {
+      ...identity,
+      channel: "review",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: request.headSha,
+      verdict: "APPROVED",
+      evidenceEpoch: running.evidenceEpoch,
+      ...(running.ciFingerprint === undefined ? {} : { ciFingerprint: running.ciFingerprint }),
+      ...(running.requestEpoch === undefined ? {} : { requestEpoch: running.requestEpoch }),
+      descriptionSnapshotKey: makeDescriptionSnapshotKey(descriptionSnapshot),
+    };
+    const publisher =
+      mode === "auto_self"
+        ? { publisherUserId: autoSelfPrincipal.userId, publisherHost: autoSelfPrincipal.host }
+        : publisherIdentity;
+    const body = `Claimed policy proof\n${publicationMarkerV2(publication)}`;
+    const action = repositories.materializePublicationIntentV2({
+      ...publication,
+      ...publisher,
+      publisherLogin: "reviewer",
+      body,
+      nativeAuthority: {
+        jobId: running.id,
+        jobClaimToken: running.claimToken,
+        sourceSnapshotDigest: "2".repeat(64),
+        acceptedSynthesisDigest: "3".repeat(64),
+        bodyDigest: publicationBodyDigestV2(body),
+      },
+    });
+    const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
+      jobId: running.id,
+      jobEpoch: running.evidenceEpoch,
+      jobClaimToken: running.claimToken,
+    });
+    if (!reservation) throw new Error("expected exact native reservation");
+    // Reproduce an owner claimed by the old wildcard SQL without changing its
+    // epoch, authority, native provenance or publication custody.
+    if (evidence.startsWith("repository_")) {
+      database.sqlite
+        .query("UPDATE repositories SET review_config_id = ?, policy_digest = ?")
+        .run(
+          evidence === "repository_digest_null" ? identity.reviewConfigId : null,
+          evidence === "repository_config_null" ? identity.policyDigest : null,
+        );
+    } else if (evidence !== "current") {
+      database.sqlite
+        .query("UPDATE ci_snapshots SET review_config_id = ?, policy_digest = ? WHERE id = ?")
+        .run(
+          evidence === "digest_null" ? identity.reviewConfigId : null,
+          evidence === "config_null" ? identity.policyDigest : null,
+          claimedSnapshot,
+        );
+    }
+    // A fresh matching observation must not launder a legacy claimed snapshot.
+    // Conversely FAILED/running updates cannot revoke a valid same-head claim.
+    for (const [status, ciRunning] of [
+      ["PASSED", false],
+      ["FAILED", false],
+      ["PASSED", true],
+    ] as const) {
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        request.headSha,
+        status,
+        undefined,
+        identity,
+        ciRunning,
+        false,
+        0,
+        undefined,
+        undefined,
+        authority,
+      );
+      expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
+      expect(database.sqlite.query("SELECT ci_snapshot_id FROM review_jobs WHERE id = ?").get(running.id)).toEqual({
+        ci_snapshot_id: claimedSnapshot,
+      });
+    }
+    const before = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId);
+    if (latest !== "bound") {
+      repositories.recordCiSnapshot(
+        repository.id,
+        7,
+        latest === "unbound_new_head" ? "9".repeat(40) : request.headSha,
+        "PENDING",
+        undefined,
+        true,
+      );
+    }
+    const permitted =
+      (mode === "manual" || mode === "optional" || evidence === "current") &&
+      (latest !== "unbound_new_head" || mode === "manual");
+    expect(
+      repositories.fencePublicationV2({
+        ...action,
+        ...publisher,
+        actionKey: publicationActionKeyV2(publication),
+        bodyDigest: publicationBodyDigestV2(body),
+        claimToken: reservation.claimToken,
+        target: mode === "auto_self" ? "pr_comment" : "formal_review",
+      }),
+    ).toBe(permitted);
+    if (!permitted) {
+      expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+        before,
+      );
+    }
+    expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
 for (const column of ["auto_self_review", "enabled", "listed"] as const) {
   test(`auto-self ${column} OFF fences fresh CI and forced direct admission but not admitted retry/claim`, () => {
     const database = new ParangDatabase(":memory:");
@@ -246,7 +621,7 @@ for (const column of ["auto_self_review", "enabled", "listed"] as const) {
           "auto_self",
         ),
       ).toBeNull();
-      repositories.recordCiSnapshot(repository.id, 8, next.headSha, "PASSED");
+      recordCurrentCiSnapshot(repositories, repository.id, 8, next.headSha, "PASSED");
       expect(
         repositories.enqueueReviewForPassedHead(
           repository.id,
@@ -285,7 +660,7 @@ for (const [state, autoSelfReview, cleared] of [
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
-      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
@@ -355,6 +730,8 @@ for (const [state, autoSelfReview, cleared] of [
           },
         ]);
       }
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
       expect(repositories.claimNextReviewJob()).toMatchObject({
         id: replacement!.id,
         requestAuthority: "auto_self",
@@ -367,7 +744,7 @@ for (const [state, autoSelfReview, cleared] of [
         repositories.reconcileRepositoryPolicy(
           repository.id,
           reviewIdentity.reviewConfigId,
-          reviewIdentity.reviewConfigId,
+          reviewIdentity.policyDigest,
         ),
       ).toBeTrue();
       const returned = repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha);
@@ -387,7 +764,7 @@ for (const [state, autoSelfReview, cleared] of [
         const fresh = autoSelfRequest("9".repeat(40), 8);
         repositories.upsertReviewRequest(fresh);
         repositories.clearReviewRequest(repository.id, 8, "Review request is no longer active");
-        repositories.recordCiSnapshot(repository.id, 8, fresh.headSha, "PASSED");
+        recordCurrentCiSnapshot(repositories, repository.id, 8, fresh.headSha, "PASSED");
         for (const scheduling of [false, true]) {
           repositories.upsertRepository({ ...autoSelfRepository, autoSelfReview: scheduling });
           expect(
@@ -446,7 +823,7 @@ test("auto-self identity recovery with scheduling OFF uses the admitted source, 
     repositories.upsertRepository(autoSelfRepository);
     const request = autoSelfRequest();
     repositories.upsertReviewRequest(request);
-    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
     const manual = repositories.enqueueReviewForPassedHead(
       repository.id,
       7,
@@ -461,6 +838,7 @@ test("auto-self identity recovery with scheduling OFF uses the admitted source, 
     const nextConfigId = "f".repeat(64);
     const nextPolicyDigest = "1".repeat(64);
     expect(repositories.reconcileRepositoryPolicy(repository.id, nextConfigId, nextPolicyDigest)).toBeTrue();
+    recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken) throw new Error("expected successor manual claim");
     repositories.cancelReviewJob(running.id, running.claimToken, "pull_request_draft");
@@ -486,11 +864,7 @@ test("auto-self identity recovery with scheduling OFF uses the admitted source, 
       policyDigest: nextPolicyDigest,
     });
     expect(
-      repositories.reconcileRepositoryPolicy(
-        repository.id,
-        reviewIdentity.reviewConfigId,
-        reviewIdentity.reviewConfigId,
-      ),
+      repositories.reconcileRepositoryPolicy(repository.id, reviewIdentity.reviewConfigId, reviewIdentity.policyDigest),
     ).toBeTrue();
     expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toMatchObject({
       id: manual.id,
@@ -515,7 +889,7 @@ test("auto-self identity recovery with scheduling OFF never rewrites a completed
     repositories.upsertRepository(autoSelfRepository);
     const request = autoSelfRequest();
     repositories.upsertReviewRequest(request);
-    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
     const initial = repositories.enqueueReviewForPassedHead(
       repository.id,
       7,
@@ -557,11 +931,7 @@ test("auto-self identity recovery with scheduling OFF never rewrites a completed
       policyDigest: nextPolicyDigest,
     });
     expect(
-      repositories.reconcileRepositoryPolicy(
-        repository.id,
-        reviewIdentity.reviewConfigId,
-        reviewIdentity.reviewConfigId,
-      ),
+      repositories.reconcileRepositoryPolicy(repository.id, reviewIdentity.reviewConfigId, reviewIdentity.policyDigest),
     ).toBeTrue();
     expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(initial.id)).toEqual(completed);
     expect(database.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").all(initial.id)).toEqual(completedRuns);
@@ -597,7 +967,7 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "AB
         projection: description.projection,
       });
       repositories.upsertReviewRequest(request);
-      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
@@ -683,7 +1053,7 @@ for (const column of ["enabled", "listed"] as const) {
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
-      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
@@ -704,7 +1074,7 @@ for (const column of ["enabled", "listed"] as const) {
         repositories.reconcileRepositoryPolicy(
           repository.id,
           reviewIdentity.reviewConfigId,
-          reviewIdentity.reviewConfigId,
+          reviewIdentity.policyDigest,
         ),
       ).toBeTrue();
       expect(repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha)).toBeUndefined();
@@ -729,26 +1099,24 @@ for (const column of ["enabled", "listed"] as const) {
         const policyDigest = gjcReviewPolicyDigest();
         // Reproduce the actual canonical identity before the observation contract
         // marker, including ciSource, rather than seeding an arbitrary old hash.
-        const preMarkerConfigId = sha256Hex(
-          canonicalizeJson({
-            repository: {
-              ...repository,
-              enabled: true,
-              requirePassedCi: true,
-              requiredCiChecks: [],
-              ciSource: "rest_check_runs",
-            },
-            githubHost: autoSelfPrincipal.host,
-            reviewPolicy: { policyBinding: gjcReviewPolicyBinding(), policyBindingDigest: policyDigest },
-          }),
-        );
+        const preMarkerConfigId = preMarkerReviewConfigId;
         repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: preMarkerConfigId, policyDigest });
         const request = autoSelfRequest();
         repositories.upsertReviewRequest(request);
-        repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED", undefined, false, undefined, {
-          reviewConfigId: preMarkerConfigId,
-          policyDigest,
-        });
+        recordCurrentCiSnapshot(
+          repositories,
+          repository.id,
+          7,
+          request.headSha,
+          "PASSED",
+          undefined,
+          false,
+          undefined,
+          {
+            reviewConfigId: preMarkerConfigId,
+            policyDigest,
+          },
+        );
         const initial = repositories.enqueueReviewForPassedHead(
           repository.id,
           7,
@@ -799,21 +1167,41 @@ for (const column of ["enabled", "listed"] as const) {
           ["PENDING", true],
           ["PASSED", true],
         ] as const) {
-          repositories.recordCiSnapshot(repository.id, 7, request.headSha, status, undefined, ciRunning, undefined, {
-            reviewConfigId: target,
-            policyDigest,
-          });
+          recordCurrentCiSnapshot(
+            repositories,
+            repository.id,
+            7,
+            request.headSha,
+            status,
+            undefined,
+            ciRunning,
+            undefined,
+            {
+              reviewConfigId: target,
+              policyDigest,
+            },
+          );
           expect(repositories.claimNextReviewJob()).toBeNull();
         }
-        repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED", undefined, false, undefined, {
-          reviewConfigId: target,
-          policyDigest,
-        });
+        recordCurrentCiSnapshot(
+          repositories,
+          repository.id,
+          7,
+          request.headSha,
+          "PASSED",
+          undefined,
+          false,
+          undefined,
+          {
+            reviewConfigId: target,
+            policyDigest,
+          },
+        );
         expect(repositories.claimNextReviewJob()).toMatchObject({ id: replacement!.id, requestAuthority: "auto_self" });
         // The scoped exception is gone; neither fresh nor forced admission can borrow it.
         const fresh = autoSelfRequest("9".repeat(40), 8);
         repositories.upsertReviewRequest(fresh);
-        repositories.recordCiSnapshot(repository.id, 8, fresh.headSha, "PASSED");
+        recordCurrentCiSnapshot(repositories, repository.id, 8, fresh.headSha, "PASSED");
         expect(
           repositories.enqueueReviewForPassedHead(
             repository.id,
@@ -846,7 +1234,7 @@ for (const column of ["enabled", "listed"] as const) {
         repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: sourceConfig, policyDigest });
         const request = autoSelfRequest();
         repositories.upsertReviewRequest(request);
-        repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+        recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
         const initial = repositories.enqueueReviewForPassedHead(
           repository.id,
           7,
@@ -916,15 +1304,26 @@ for (const mismatch of [
     try {
       const repositories = new Repositories(database);
       const policyDigest = gjcReviewPolicyDigest();
-      repositories.upsertRepository({ ...autoSelfRepository, policyDigest });
+      const sourceIdentity = { ...autoSelfIdentity(), reviewConfigId: preMarkerReviewConfigId, policyDigest };
+      repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: preMarkerReviewConfigId, policyDigest });
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
-      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      recordCurrentCiSnapshot(
+        repositories,
+        repository.id,
+        7,
+        request.headSha,
+        "PASSED",
+        undefined,
+        false,
+        undefined,
+        sourceIdentity,
+      );
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
         request.headSha,
-        { ...autoSelfIdentity(), policyDigest },
+        sourceIdentity,
         undefined,
         false,
         17,
@@ -973,7 +1372,8 @@ for (const mismatch of [
         // Model a delayed queued writer: the durable operator Stop must still win.
         database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(initial.id);
       } else if (mismatch === "ci_failed" || mismatch === "ci_running" || mismatch === "ci_head") {
-        repositories.recordCiSnapshot(
+        recordCurrentCiSnapshot(
+          repositories,
           repository.id,
           7,
           mismatch === "ci_head" ? "9".repeat(40) : request.headSha,
@@ -1032,15 +1432,26 @@ test("startup continuation preserves terminal destination history rather than re
   try {
     const repositories = new Repositories(database);
     const policyDigest = gjcReviewPolicyDigest();
-    repositories.upsertRepository({ ...autoSelfRepository, policyDigest });
+    const sourceIdentity = { ...autoSelfIdentity(), reviewConfigId: preMarkerReviewConfigId, policyDigest };
+    repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: preMarkerReviewConfigId, policyDigest });
     const request = autoSelfRequest();
     repositories.upsertReviewRequest(request);
-    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      7,
+      request.headSha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      sourceIdentity,
+    );
     const initial = repositories.enqueueReviewForPassedHead(
       repository.id,
       7,
       request.headSha,
-      { ...autoSelfIdentity(), policyDigest },
+      sourceIdentity,
       undefined,
       false,
       17,
@@ -1051,6 +1462,10 @@ test("startup continuation preserves terminal destination history rather than re
     expect(
       repositories.reconcileRepositoryPolicy(repository.id, target, policyDigest, autoSelfPrincipal.host),
     ).toBeTrue();
+    recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED", undefined, false, undefined, {
+      reviewConfigId: target,
+      policyDigest,
+    });
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken) throw new Error("expected destination claim");
     repositories.failReviewJob(running.id, running.claimToken, "terminal destination failure");
@@ -1059,18 +1474,27 @@ test("startup continuation preserves terminal destination history rather than re
     expect(
       repositories.reconcileRepositoryPolicy(
         repository.id,
-        reviewIdentity.reviewConfigId,
+        preMarkerReviewConfigId,
         policyDigest,
         autoSelfPrincipal.host,
       ),
     ).toBeTrue();
     // A genuinely new CI authorization admits a live source under A; B's failed row stays sealed.
-    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED", undefined, false, "8".repeat(64));
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      7,
+      request.headSha,
+      "PASSED",
+      undefined,
+      false,
+      "8".repeat(64),
+    );
     const source = repositories.enqueueReviewForPassedHead(
       repository.id,
       7,
       request.headSha,
-      { ...autoSelfIdentity(), policyDigest },
+      sourceIdentity,
       undefined,
       false,
       17,
@@ -1097,15 +1521,26 @@ for (const reason of ["pull_request_closed", "pull_request_draft", "cancelled_by
     try {
       const repositories = new Repositories(database);
       const policyDigest = gjcReviewPolicyDigest();
-      repositories.upsertRepository({ ...autoSelfRepository, policyDigest });
+      const sourceIdentity = { ...autoSelfIdentity(), reviewConfigId: preMarkerReviewConfigId, policyDigest };
+      repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: preMarkerReviewConfigId, policyDigest });
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
-      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      recordCurrentCiSnapshot(
+        repositories,
+        repository.id,
+        7,
+        request.headSha,
+        "PASSED",
+        undefined,
+        false,
+        undefined,
+        sourceIdentity,
+      );
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
         request.headSha,
-        { ...autoSelfIdentity(), policyDigest },
+        sourceIdentity,
         undefined,
         false,
         17,
@@ -1143,7 +1578,7 @@ for (const running of [false, true]) {
       repositories.upsertRepository({ ...autoSelfRepository, requirePassedCi: false });
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
-      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "FAILED");
+      recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "FAILED");
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
@@ -1155,7 +1590,7 @@ for (const running of [false, true]) {
         "auto_self",
       );
       if (!initial) throw new Error("expected CI-optional auto-self admission");
-      if (running) repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED", undefined, true);
+      if (running) recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED", undefined, true);
       const nextConfigId = "f".repeat(64);
       const nextPolicyDigest = "1".repeat(64);
       expect(
@@ -1225,7 +1660,7 @@ for (const mismatch of [
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
-      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
@@ -1306,7 +1741,7 @@ test("cleared assignment identity recovery cannot use the private auto-self cont
       requestEpoch: "2026-11-01T00:00:00.000Z",
     };
     repositories.upsertReviewRequest(request);
-    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
     const initial = repositories.enqueueReviewForPassedHead(
       repository.id,
       7,
@@ -1342,7 +1777,7 @@ for (const reason of ["pull_request_closed", "pull_request_draft", "cancelled_by
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
-      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+      recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
@@ -1404,7 +1839,7 @@ test("auto-self NEW admission rejects missing, foreign, stale and cleared projec
     const repositories = new Repositories(database);
     repositories.upsertRepository(autoSelfRepository);
     const request = autoSelfRequest();
-    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
     expect(
       repositories.enqueueReviewForPassedHead(
         repository.id,
@@ -1658,7 +2093,7 @@ test("auto-self retained COMMENT coverage requires exact positive principal/host
     expect(repositories.hasAutoSelfReviewCoverage(repository.id, 7, "c".repeat(40), autoSelfPrincipal)).toBeFalse();
     repositories.upsertReviewRequest(request);
     expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
-    repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED");
+    recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
     expect(
       repositories.enqueueReviewForPassedHead(
         repository.id,
@@ -1809,7 +2244,7 @@ for (const reason of ["pull_request_draft", "pull_request_closed"] as const) {
       const running = repositories.claimNextReviewJob();
       if (!running?.claimToken) throw new Error("expected automatic claim");
       repositories.cancelReviewJob(running.id, running.claimToken, reason);
-      repositories.recordCiSnapshot(repository.id, 7, request.headSha, "CANCELLED");
+      recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "CANCELLED");
       repositories.clearReviewRequest(repository.id, 7, reason, request.headSha);
       repositories.upsertReviewRequest(request);
       expect(repositories.listReviewRequestsNeedingCi(repository.id)).toMatchObject([request]);
@@ -1962,7 +2397,17 @@ test("a manual admission holds the writer lock; a competing request then finds t
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, enabled: true, reviewConfigId: reviewIdentity.reviewConfigId });
     const headSha = "a".repeat(40);
-    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, undefined, reviewIdentity);
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      reviewIdentity,
+    );
     const queue = (requestEpoch: string) =>
       repositories.enqueueReviewForPassedHead(
         repository.id,
@@ -2325,7 +2770,8 @@ test("jobless CI failure fence loses request, repository config, and policy revo
         source: "poll",
         requestedAt: requestEpoch,
       });
-      const snapshotId = repositories.recordCiSnapshot(
+      const snapshotId = recordCurrentCiSnapshot(
+        repositories,
         configured.id,
         pullRequestNumber,
         headSha,
@@ -2431,7 +2877,7 @@ test("CI schedules only a passed current head and delivery recording is idempote
     expect(
       repositories.recordCiAndEnqueue(repository.id, 7, "current-head", "PASSED", undefined, reviewIdentity)?.id,
     ).toBe(job?.id);
-    repositories.recordCiSnapshot(repository.id, 7, "new-head", "PENDING");
+    recordCurrentCiSnapshot(repositories, repository.id, 7, "new-head", "PENDING");
     database.sqlite
       .query(
         "UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
@@ -3328,6 +3774,7 @@ test("description edits do not release CI publication state and preserve ambiguo
     const initial = repositories.recordCiAndEnqueue(configured.id, 301, headSha, "PASSED", undefined, {
       baseSha,
       reviewConfigId: configured.reviewConfigId!,
+      policyDigest: configured.policyDigest,
       observedDescriptionDigest: firstObservation.observedDescriptionDigest,
       projectionDigest: firstObservation.projection.projectionDigest,
     });
@@ -3342,7 +3789,7 @@ test("description edits do not release CI publication state and preserve ambiguo
       evidenceEpoch,
       requestEpoch,
       reviewConfigId: configured.reviewConfigId!,
-      policyDigest: "4".repeat(64),
+      policyDigest: configured.policyDigest,
       observedDescriptionDigest: firstObservation.observedDescriptionDigest,
       projectionDigest: firstObservation.projection.projectionDigest,
       descriptionSnapshotKey: makeDescriptionSnapshotKey({
@@ -3408,6 +3855,7 @@ test("description edits do not release CI publication state and preserve ambiguo
       headSha,
       baseSha,
       reviewConfigId: configured.reviewConfigId!,
+      policyDigest: configured.policyDigest,
       requestAuthority: "assignment",
       requestEpoch,
       status: "PASSED",
@@ -3759,7 +4207,7 @@ test("repository identity conflicts preserve the original row and its foreign-ke
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PENDING");
+    recordCurrentCiSnapshot(repositories, repository.id, 7, "a".repeat(40), "PENDING");
 
     expect(() => repositories.upsertRepository({ ...repository, id: "repo-2", owner: "other" })).toThrow(
       RepositoryIdentityConflictError,
@@ -3809,7 +4257,12 @@ test("legacy host binding preserves NULL policy and repository settings with an 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, enabled: false, useWebhook: true, webhookId: 17 });
+    repositories.upsertRepository({
+      ...repositorySettings,
+      enabled: false,
+      useWebhook: true,
+      webhookId: 17,
+    });
     repositories.failWebhookLifecycle(repository.id, "existing webhook error", true);
     const before = database.sqlite.query<Record<string, unknown>, []>("SELECT * FROM repositories").get();
     const receipt = repositories.bindLegacyRepositoryHostV1(legacyHostBinding);
@@ -3979,6 +4432,8 @@ test("legacy host binding stops live work through policy reconciliation and roll
     if (!job) throw new Error("expected queued legacy work");
     const running = repositories.claimNextReviewJob();
     if (!running) throw new Error("expected running legacy work");
+    // Retain the genuinely unbound repository shape of an already-running legacy job.
+    database.sqlite.exec("UPDATE repositories SET review_config_id = NULL, policy_digest = NULL");
     const before = database.sqlite.query("SELECT * FROM review_jobs").all();
     database.sqlite.exec(`CREATE TRIGGER reject_host_binding_audit BEFORE INSERT ON legacy_repository_host_bindings_v1
       BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;`);
@@ -4017,6 +4472,9 @@ test.each([
     const job = queueDashboardJob(repositories);
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken || !running.evidenceEpoch) throw new Error("expected publication owner");
+    // Model legacy repository metadata only after obtaining a policy-bound claim.
+    // Host binding must preserve the NULL policy and already-committed custody.
+    database.sqlite.exec("UPDATE repositories SET review_config_id = NULL, policy_digest = NULL");
     const identity: PublicationIntentV2Identity = {
       channel: "ci_failure",
       repositoryId: repository.id,
@@ -4985,7 +5443,7 @@ for (const authority of ["manual", "assignment"] as const) {
         reviewConfigId: policyA,
         policyDigest: policyA,
       });
-      repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+      recordCurrentCiSnapshot(repositories, repository.id, 7, headSha, "PASSED");
       const initial = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
@@ -5124,7 +5582,7 @@ test("manual authority survives claiming without a reviewer-assignment row", () 
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
-    repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+    recordCurrentCiSnapshot(repositories, repository.id, 7, "a".repeat(40), "PASSED");
     const requestEpoch = new Date().toISOString();
     const job = repositories.enqueueReviewForPassedHead(
       repository.id,
@@ -5176,7 +5634,7 @@ test("idle claims and heartbeats release the WAL writer with accumulated CI hist
     controlRepositories.setDashboardConcurrencyTarget(1);
     control.transaction(() => {
       for (let index = 0; index < 4_000; index += 1)
-        controlRepositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+        recordCurrentCiSnapshot(controlRepositories, repository.id, 7, "a".repeat(40), "PASSED");
     });
     const assertOtherCanWrite = (): void => {
       expect(worker.sqlite.inTransaction).toBeFalse();
@@ -5214,14 +5672,14 @@ test("idle claims and heartbeats release the WAL writer with accumulated CI hist
       undefined,
       reviewIdentity,
     );
-    const failedCi = controlRepositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "FAILED");
+    const failedCi = recordCurrentCiSnapshot(controlRepositories, repository.id, 7, "a".repeat(40), "FAILED");
     control.sqlite.query("UPDATE ci_snapshots SET observed_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(failedCi);
     // Newest insertion, not greatest observed_at or id, authorizes this head.
     const blockedStartedAt = performance.now();
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(performance.now() - blockedStartedAt).toBeLessThan(1_000);
     assertOtherCanWrite();
-    controlRepositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+    recordCurrentCiSnapshot(controlRepositories, repository.id, 7, "a".repeat(40), "PASSED");
     const claimStartedAt = performance.now();
     const claimed = repositories.claimNextReviewJob();
     expect(performance.now() - claimStartedAt).toBeLessThan(1_000);
@@ -5491,7 +5949,7 @@ function claimDashboardExecution(repositories: Repositories, pullRequestNumber =
 
 function queueDashboardJob(repositories: Repositories) {
   const headSha = "a".repeat(40);
-  const snapshotId = repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+  const snapshotId = recordCurrentCiSnapshot(repositories, repository.id, 7, headSha, "PASSED");
   const job = repositories.enqueueReviewForPassedHead(
     repository.id,
     7,
@@ -6738,7 +7196,7 @@ test("current review request projection keeps one exact-head dashboard card acro
     const transitionedCards = transitioned.cards.filter((card) => card.pullRequestNumber === 7);
     expect(transitionedCards).toHaveLength(1);
     expect(transitioned.requested).toMatchObject([{ pullRequestNumber: 7, headSha: currentHead }]);
-    repositories.recordCiSnapshot("projection-repo", 7, currentHead, "PENDING", undefined, true);
+    recordCurrentCiSnapshot(repositories, "projection-repo", 7, currentHead, "PENDING", undefined, true);
     expect(repositories.dashboardStatus().waitingForCi).toMatchObject([{ pullRequestNumber: 7, headSha: currentHead }]);
     expect(repositories.dashboardStatus().requested).toEqual([]);
     repositories.clearReviewRequest("projection-repo", 7, "old head removal", oldHead);
@@ -6828,7 +7286,7 @@ test("dashboard request projection reports observed terminal CI as awaiting admi
       headSha: "a".repeat(40),
       source: "poll",
     });
-    repositories.recordCiSnapshot(configured.id, 7, "a".repeat(40), "FAILED", undefined, false);
+    recordCurrentCiSnapshot(repositories, configured.id, 7, "a".repeat(40), "FAILED", undefined, false);
     expect(repositories.dashboardStatus().requested).toMatchObject([
       { pullRequestNumber: 7, ciStatus: "FAILED", ciDisposition: "awaiting_admission" },
     ]);
@@ -6913,7 +7371,7 @@ for (const authority of ["assignment", "manual"] as const) {
       const repositories = new Repositories(database);
       repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId, enabled: true });
       repositories.setDashboardConcurrencyTarget(0);
-      const snapshotId = repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+      const snapshotId = recordCurrentCiSnapshot(repositories, repository.id, 7, "a".repeat(40), "PASSED");
       const job = repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
@@ -6962,7 +7420,7 @@ for (const retry of ["execution", "operator"] as const) {
         expect(deferClaimedReview(repositories, running)).toBeTrue();
       } else {
         repositories.failReviewJob(running.id, running.claimToken, "transient lane failure");
-        const snapshotId = repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+        const snapshotId = recordCurrentCiSnapshot(repositories, repository.id, 7, "a".repeat(40), "PASSED");
         expect(
           repositories.retryOperatorReview(running.id, undefined, "a".repeat(40), () =>
             repositories.enqueueReviewForPassedHead(

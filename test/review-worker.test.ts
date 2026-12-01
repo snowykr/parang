@@ -1834,6 +1834,7 @@ async function pollCiOnce(repositories: Repositories, live: LiveCi): Promise<voi
     ciFingerprint: live.ciFingerprint,
     baseSha,
     reviewConfigId: repository.reviewConfigId,
+    policyDigest: live.policyDigest ?? repository.policyDigest,
     snapshotKey: makeDescriptionSnapshotKey({
       repositoryId: repository.id,
       pullRequestNumber: polledPullRequest,

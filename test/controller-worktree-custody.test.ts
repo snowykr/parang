@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
-const repository = {
+const repositoryConfig = {
   id: "custody-repository",
   provider: "github" as const,
   externalId: "acme/widget",
@@ -12,7 +14,11 @@ const repository = {
   defaultBranch: "main",
   githubHost: "github.com",
   enabled: true,
-  reviewConfigId: "c".repeat(64),
+};
+const repository = {
+  ...repositoryConfig,
+  reviewConfigId: policyReviewConfigId(repositoryConfig, repositoryConfig.githubHost),
+  policyDigest: gjcReviewPolicyDigest(),
 };
 const description = createDescriptionObservationV1({ title: "Custody", body: "Durable checkout authority" });
 
@@ -23,6 +29,7 @@ function runningFixture() {
   const queued = repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, {
     baseSha: "b".repeat(40),
     reviewConfigId: repository.reviewConfigId,
+    policyDigest: repository.policyDigest,
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
   });

@@ -5237,14 +5237,25 @@ export class RepositoryWork extends RepositoryLifecycle {
       WHERE jobs.state = 'QUEUED'
         AND (repositories.review_config_id IS NULL OR jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR jobs.policy_digest IS NULL OR jobs.policy_digest = repositories.policy_digest)
-        -- Not observed at its head under the current identity...
+        -- The latest compatible observation does not bind this head to the current identity...
         AND NOT EXISTS (
           SELECT 1 FROM ci_snapshots AS current
           WHERE current.repository_id = jobs.repository_id
             AND current.pull_request_number = jobs.pull_request_number
             AND lower(current.head_sha) = lower(jobs.head_sha)
+            AND current.rowid = (
+              SELECT MAX(observed.rowid) FROM ci_snapshots AS observed
+              WHERE observed.repository_id = jobs.repository_id
+                AND observed.pull_request_number = jobs.pull_request_number
+                AND (repositories.review_config_id IS NULL OR observed.review_config_id IS NULL OR observed.review_config_id = repositories.review_config_id)
+                AND (repositories.policy_digest IS NULL OR observed.policy_digest IS NULL OR observed.policy_digest = repositories.policy_digest)
+            )
             AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
             AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
+            AND (jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
+              current.review_config_id = repositories.review_config_id
+              AND current.policy_digest = repositories.policy_digest
+            ))
         )
         -- ...and not left behind by a newer head observed under it, whose review this is not.
         AND NOT EXISTS (
@@ -5253,6 +5264,10 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND newer.pull_request_number = jobs.pull_request_number
             AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
             AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest)
+            AND (jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
+              newer.review_config_id = repositories.review_config_id
+              AND newer.policy_digest = repositories.policy_digest
+            ))
             AND newer.rowid > COALESCE((SELECT MAX(at_head.rowid) FROM ci_snapshots AS at_head
               WHERE at_head.repository_id = jobs.repository_id AND at_head.pull_request_number = jobs.pull_request_number
                 AND lower(at_head.head_sha) = lower(jobs.head_sha)), 0)
@@ -6012,12 +6027,19 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND current.pull_request_number = review_jobs.pull_request_number
           AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
           AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
+
       )
       WHERE review_jobs.state = 'QUEUED'
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
         AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
         AND lower(latest_ci.head_sha) = lower(review_jobs.head_sha)
+        -- Select the latest compatible observation before checking its authority:
+        -- an unbound observation must not resurrect an older passing snapshot.
+        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
+          latest_ci.review_config_id = repositories.review_config_id
+          AND latest_ci.policy_digest = repositories.policy_digest
+        ))
         AND (review_jobs.request_authority = 'manual' OR latest_ci.running = 0)
         AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
         AND (review_jobs.request_authority = 'auto_self' OR NOT EXISTS (

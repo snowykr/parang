@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import { provisionRepositoryWebhooks } from "../src/cli/daemon/run.js";
 import { type ControlPlaneRuntime, startDaemonLifecycle } from "../src/cli/main.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -12,8 +14,9 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { reconcileExpiredLeases } from "../src/workers/reconciler.js";
+import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
-const repository = {
+const repositorySettings = {
   id: "repo-1",
   provider: "github" as const,
   externalId: "123",
@@ -22,10 +25,16 @@ const repository = {
   defaultBranch: "main",
   githubHost: "github.com",
 };
+const repository = {
+  ...repositorySettings,
+  reviewConfigId: policyReviewConfigId(repositorySettings, "github.com"),
+  policyDigest: gjcReviewPolicyDigest(),
+};
 const head = "a".repeat(40);
 const reviewIdentity = {
   baseSha: "b".repeat(40),
-  reviewConfigId: "c".repeat(64),
+  reviewConfigId: repository.reviewConfigId,
+  policyDigest: repository.policyDigest,
   observedDescriptionDigest: "d".repeat(64),
   projectionDigest: "e".repeat(64),
 };
@@ -212,6 +221,8 @@ test("lifecycle keeps a recovered review claimed when its exact head becomes PEN
         headSha: head,
         status: "PENDING",
         running: true,
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
       }),
       reconciliationIntervalMs: 5,
     };
@@ -230,7 +241,7 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING");
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING", undefined, reviewIdentity);
 
     expect(repositories.listPendingCiObservations()).toEqual([
       {
@@ -257,7 +268,7 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
       },
     ]);
 
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING");
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING", undefined, reviewIdentity);
     expect(repositories.claimNextReviewJob()).toBeNull();
     const rerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(rerun?.id).toBe(first?.id);
@@ -274,7 +285,7 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
       source: "poll",
       requestedAt: "2999-01-01T00:00:00.000Z",
     });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);
     const failedRerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(failedRerun?.id).toBe(first?.id);
     expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
@@ -289,7 +300,7 @@ test("CI polling prioritizes active review requests over orphaned historical hea
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiSnapshot(repository.id, 1, "1".repeat(40), "PENDING");
+    recordCurrentCiSnapshot(repositories, repository.id, 1, "1".repeat(40), "PENDING");
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -298,7 +309,7 @@ test("CI polling prioritizes active review requests over orphaned historical hea
       source: "poll",
       requestedAt: "2026-09-02T00:00:00.000Z",
     });
-    repositories.recordCiSnapshot(repository.id, 2, "2".repeat(40), "PENDING");
+    recordCurrentCiSnapshot(repositories, repository.id, 2, "2".repeat(40), "PENDING");
 
     expect(repositories.listPendingCiObservations(1)).toEqual([
       {
@@ -321,7 +332,7 @@ test("CI polling does not starve an admitted withdrawn head behind orphaned snap
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    for (const number of [1, 2, 3, 4]) repositories.recordCiSnapshot(repository.id, number, head, "PENDING");
+    for (const number of [1, 2, 3, 4]) recordCurrentCiSnapshot(repositories, repository.id, number, head, "PENDING");
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -345,7 +356,7 @@ test("CI polling does not starve an admitted withdrawn head behind orphaned snap
     ]);
     expect(repositories.claimNextReviewJob()?.id).toBe(job?.id);
     // A later failure is recorded; the claimed review keeps running.
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);
     expect(repositories.getActiveReviewJobForHead(repository.id, 7, head)).toMatchObject({
       id: job?.id,
       state: "RUNNING",
@@ -368,7 +379,7 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
       verdict: "CHANGES_REQUESTED",
       evidenceEpoch: "1".repeat(64),
       reviewConfigId: reviewIdentity.reviewConfigId,
-      policyDigest: "2".repeat(64),
+      policyDigest: reviewIdentity.policyDigest,
       observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
       projectionDigest: reviewIdentity.projectionDigest,
       descriptionSnapshotKey: descriptionIdentity.snapshotKey,

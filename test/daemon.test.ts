@@ -43,7 +43,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { migrations } from "../src/storage/schema.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
-import { deferClaimedReview, seedRepositories } from "./fixtures/repositories.js";
+import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 // Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
 function startDaemonLifecycle(
@@ -70,7 +70,7 @@ function startDaemonLifecycle(
   );
 }
 
-const repository = {
+const repositorySettings = {
   id: "repo-1",
   provider: "github" as const,
   externalId: "123",
@@ -79,7 +79,11 @@ const repository = {
   defaultBranch: "main",
   enabled: true,
   githubHost: "github.com",
-  reviewConfigId: "c".repeat(64),
+};
+const repository = {
+  ...repositorySettings,
+  reviewConfigId: policyReviewConfigId(repositorySettings, "github.com"),
+  policyDigest: gjcReviewPolicyDigest(),
 };
 const headSha = "a".repeat(40);
 const reviewDescription = createDescriptionObservationV1({ title: "Fixture review", body: "Fixture review body" });
@@ -90,6 +94,7 @@ const reviewDescriptionIdentity = {
 const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({
   baseSha,
   reviewConfigId,
+  policyDigest: repository.policyDigest,
   ...reviewDescriptionIdentity,
 });
 const reviewObservationIdentity = (
@@ -101,6 +106,7 @@ const reviewObservationIdentity = (
 ) => ({
   baseSha,
   reviewConfigId,
+  policyDigest: repository.policyDigest,
   snapshotKey: makeDescriptionSnapshotKey({
     repositoryId,
     pullRequestNumber,
@@ -170,7 +176,7 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
       headSha,
       source: "poll",
     });
-    repositories.recordCiSnapshot(repository.id, 7, headSha, "PENDING", undefined, true);
+    recordCurrentCiSnapshot(repositories, repository.id, 7, headSha, "PENDING", undefined, true);
     const runtime: ControlPlaneRuntime = {
       reconciliationIntervalMs: 120_000,
       reconcilePublications: async () => {
@@ -200,7 +206,15 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
       },
       refreshCi: async () => {
         calls.push("ci");
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING", running: true };
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PENDING",
+          running: true,
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
+        };
       },
     };
     stop = startControlPlaneLifecycle(repositories, runtime);
@@ -210,7 +224,7 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
     const controls = createDashboardControls(
       repositories,
       { list: () => [], status: () => [], add: () => {}, remove: () => true },
-      createReviewIngress(repositories, runtime),
+      createReviewIngress(repositories, runtime, repository.policyDigest),
       undefined,
       stop.refresh,
     );
@@ -538,7 +552,7 @@ test("control observations survive a separate SQLite writer and converge after r
       headSha,
       source: "poll",
     });
-    repositories.recordCiSnapshot(repository.id, 7, headSha, "PENDING", undefined, true);
+    recordCurrentCiSnapshot(repositories, repository.id, 7, headSha, "PENDING", undefined, true);
     database.sqlite.exec("PRAGMA busy_timeout = 0");
     writer.sqlite.exec("BEGIN IMMEDIATE");
     locked = true;
@@ -566,6 +580,8 @@ test("control observations survive a separate SQLite writer and converge after r
           repositoryId: repository.id,
           pullRequestNumber,
           headSha: observedHead,
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
           status: "PASSED",
           running: false,
         };
@@ -654,10 +670,11 @@ test("daemon binds unbound legacy repositories to the configured host and keeps 
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
-      const existing = { ...repository, id: "existing", githubHost: host, reviewConfigId: "0".repeat(64) };
-      const { githubHost: _githubHost, ...legacyPolicy } = repository;
+      const existing = { ...repositorySettings, id: "existing", githubHost: host, reviewConfigId: "0".repeat(64) };
+      const { githubHost: _githubHost, ...legacyPolicy } = repositorySettings;
       const legacy = {
         ...legacyPolicy,
+        reviewConfigId: "c".repeat(64),
         id: "legacy",
         externalId: "legacy",
         enabled: legacyEnabled,
@@ -898,7 +915,7 @@ test("a start repairs repositories without changing history or operational setti
       providers: { github: { apiUrl: "https://api.github.com" } },
     };
     const activeSettings = {
-      ...repository,
+      ...repositorySettings,
       id: "db-only-old-digest",
       externalId: "acme/old-digest",
       enabled: true,
@@ -1658,6 +1675,7 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
     const oldJob = repositories.recordCiAndEnqueue(configured.id, 4669, headSha, "PASSED", undefined, {
       baseSha: "b".repeat(40),
       reviewConfigId: configured.reviewConfigId,
+      policyDigest: configured.policyDigest,
       requestEpoch: "2026-08-23T00:00:00Z",
       observedDescriptionDigest: manualDescription.observedDescriptionDigest,
       projectionDigest: manualDescription.projection.projectionDigest,
@@ -1671,38 +1689,43 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
     ).toBe("QUEUED");
     let resolved = 0;
     let discovered = 0;
-    const ingress = createReviewIngress(repositories, {
-      resolvePullRequest: async (_repository: unknown, pullRequestNumber: number) => {
-        resolved += 1;
-        return pullRequestNumber === 4669
-          ? {
-              headSha,
-              baseSha: "b".repeat(40),
-              observedDescriptionDigest: manualDescription.observedDescriptionDigest,
-              projectionDigest: manualDescription.projection.projectionDigest,
-              intentProjection: manualDescription.projection,
-            }
-          : undefined;
-      },
-      discoverOpenPullRequests: async () => {
-        discovered += 1;
-        return [];
-      },
-      refreshCi: async () => ({
-        repositoryId: configured.id,
-        pullRequestNumber: 4669,
-        headSha,
-        baseSha: "b".repeat(40),
-        reviewConfigId: configured.reviewConfigId,
-        status: "FAILED",
-        running: true,
-        ciFingerprint: "f".repeat(64),
-        observedDescriptionDigest: manualDescription.observedDescriptionDigest,
-        projectionDigest: manualDescription.projection.projectionDigest,
-        intentProjection: manualDescription.projection,
-      }),
-      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" }),
-    } as never);
+    const ingress = createReviewIngress(
+      repositories,
+      {
+        resolvePullRequest: async (_repository: unknown, pullRequestNumber: number) => {
+          resolved += 1;
+          return pullRequestNumber === 4669
+            ? {
+                headSha,
+                baseSha: "b".repeat(40),
+                observedDescriptionDigest: manualDescription.observedDescriptionDigest,
+                projectionDigest: manualDescription.projection.projectionDigest,
+                intentProjection: manualDescription.projection,
+              }
+            : undefined;
+        },
+        discoverOpenPullRequests: async () => {
+          discovered += 1;
+          return [];
+        },
+        refreshCi: async () => ({
+          repositoryId: configured.id,
+          pullRequestNumber: 4669,
+          headSha,
+          baseSha: "b".repeat(40),
+          reviewConfigId: configured.reviewConfigId,
+          policyDigest: configured.policyDigest,
+          status: "FAILED",
+          running: true,
+          ciFingerprint: "f".repeat(64),
+          observedDescriptionDigest: manualDescription.observedDescriptionDigest,
+          projectionDigest: manualDescription.projection.projectionDigest,
+          intentProjection: manualDescription.projection,
+        }),
+        executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" }),
+      } as never,
+      repository.policyDigest,
+    );
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/4669", "dashboard", ingress.targets);
     expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
     expect(resolved).toBe(1);
@@ -1824,6 +1847,7 @@ test.each([
       headSha,
       baseSha,
       reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
       intentProjection: description.projection,
@@ -1832,7 +1856,7 @@ test.each([
       resolvePullRequest: async () => identity(),
       refreshCi: async () => ({ ...identity(), repositoryId: repository.id, pullRequestNumber: 7, status: "PASSED" }),
     } as never;
-    const ingress = createReviewIngress(repositories, runtime);
+    const ingress = createReviewIngress(repositories, runtime, repository.policyDigest);
     const controls = createDashboardControls(
       repositories,
       { list: () => [], status: () => [], add: () => {}, remove: () => true },
@@ -1938,16 +1962,21 @@ test.each(
         projectionDigest: description.projection.projectionDigest,
         intentProjection: description.projection,
       });
-      const ingress = createReviewIngress(repositories, {
-        resolvePullRequest: async () => identity(),
-        refreshCi: async () => ({
-          ...identity(),
-          repositoryId: repository.id,
-          pullRequestNumber: 7,
-          reviewConfigId: repository.reviewConfigId,
-          status: "PASSED",
-        }),
-      } as never);
+      const ingress = createReviewIngress(
+        repositories,
+        {
+          resolvePullRequest: async () => identity(),
+          refreshCi: async () => ({
+            ...identity(),
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            reviewConfigId: repository.reviewConfigId,
+            policyDigest: repository.policyDigest,
+            status: "PASSED",
+          }),
+        } as never,
+        repository.policyDigest,
+      );
       const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
       expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
       const originalReceipt = database.sqlite
@@ -1959,6 +1988,7 @@ test.each(
           {
             ...identity(),
             reviewConfigId: repository.reviewConfigId,
+            policyDigest: repository.policyDigest,
           },
           // The reviewer is requested after the failed manual attempt; an older request would not re-admit it.
           new Date(Date.now() + 30_000).toISOString(),
@@ -2051,16 +2081,21 @@ test.each(
       projectionDigest: description.projection.projectionDigest,
       intentProjection: description.projection,
     });
-    const ingress = createReviewIngress(repositories, {
-      resolvePullRequest: async () => identity(),
-      refreshCi: async () => ({
-        ...identity(),
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        reviewConfigId: repository.reviewConfigId,
-        status: "PASSED",
-      }),
-    } as never);
+    const ingress = createReviewIngress(
+      repositories,
+      {
+        resolvePullRequest: async () => identity(),
+        refreshCi: async () => ({
+          ...identity(),
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
+          status: "PASSED",
+        }),
+      } as never,
+      repository.policyDigest,
+    );
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
     expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
     if (authority === "assignment")
@@ -2069,6 +2104,7 @@ test.each(
         {
           ...identity(),
           reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
         },
         // The reviewer is requested after the failed manual attempt; an older request would not re-admit it.
         new Date(Date.now() + 30_000).toISOString(),
@@ -2128,22 +2164,27 @@ test.each(
     };
     let racing = false;
     const ingresses = stores.map((store, index) =>
-      createReviewIngress(store, {
-        resolvePullRequest: async () => {
-          if (racing) {
-            ready[index]!.resolve();
-            await release[index]!.promise;
-          }
-          return identity;
-        },
-        refreshCi: async () => ({
-          ...identity,
-          repositoryId: repository.id,
-          pullRequestNumber: 7,
-          reviewConfigId: repository.reviewConfigId,
-          status: "PASSED",
-        }),
-      } as never),
+      createReviewIngress(
+        store,
+        {
+          resolvePullRequest: async () => {
+            if (racing) {
+              ready[index]!.resolve();
+              await release[index]!.promise;
+            }
+            return identity;
+          },
+          refreshCi: async () => ({
+            ...identity,
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            reviewConfigId: repository.reviewConfigId,
+            policyDigest: repository.policyDigest,
+            status: "PASSED",
+          }),
+        } as never,
+        repository.policyDigest,
+      ),
     );
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "initial", ingresses[0]!.targets);
     expect(await ingresses[0]!.reviews.dispatch(intent)).toBe("accepted");
@@ -2153,6 +2194,7 @@ test.each(
         {
           ...identity,
           reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
         },
         // The reviewer is requested after the failed manual attempt; an older request would not re-admit it.
         new Date(Date.now() + 30_000).toISOString(),
@@ -2328,10 +2370,11 @@ test.each(
         repositoryId: repository.id,
         pullRequestNumber: 7,
         reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
         status: "PASSED" as const,
       }),
     };
-    const ingress = createReviewIngress(repositories, runtime);
+    const ingress = createReviewIngress(repositories, runtime, repository.policyDigest);
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
@@ -2571,16 +2614,21 @@ test("manual admission rolls back dedupe when enqueue refuses or returns termina
         projectionDigest: description.projection.projectionDigest,
         intentProjection: description.projection,
       };
-      const ingress = createReviewIngress(repositories, {
-        resolvePullRequest: async () => identity,
-        refreshCi: async () => ({
-          ...identity,
-          repositoryId: configured.id,
-          pullRequestNumber: 7,
-          reviewConfigId: configured.reviewConfigId,
-          status: "PASSED",
-        }),
-      } as never);
+      const ingress = createReviewIngress(
+        repositories,
+        {
+          resolvePullRequest: async () => identity,
+          refreshCi: async () => ({
+            ...identity,
+            repositoryId: configured.id,
+            pullRequestNumber: 7,
+            reviewConfigId: configured.reviewConfigId,
+            policyDigest: configured.policyDigest,
+            status: "PASSED",
+          }),
+        } as never,
+        repository.policyDigest,
+      );
       const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
       const enqueue = repositories.enqueueReviewForPassedHead.bind(repositories);
       repositories.enqueueReviewForPassedHead = (...args) => {
@@ -2647,17 +2695,22 @@ test("manual admission rejects incoherent refreshed head, base, description, or 
       { repositoryId: "other" },
       { pullRequestNumber: 8 },
     ]) {
-      const ingress = createReviewIngress(repositories, {
-        resolvePullRequest: async () => identity,
-        refreshCi: async () => ({
-          ...identity,
-          repositoryId: configured.id,
-          pullRequestNumber: 7,
-          reviewConfigId: configured.reviewConfigId,
-          status: "PASSED",
-          ...mismatch,
-        }),
-      } as never);
+      const ingress = createReviewIngress(
+        repositories,
+        {
+          resolvePullRequest: async () => identity,
+          refreshCi: async () => ({
+            ...identity,
+            repositoryId: configured.id,
+            pullRequestNumber: 7,
+            reviewConfigId: configured.reviewConfigId,
+            policyDigest: configured.policyDigest,
+            status: "PASSED",
+            ...mismatch,
+          }),
+        } as never,
+        repository.policyDigest,
+      );
       const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
       expect(await ingress.reviews.dispatch(intent)).toBe("stale");
     }
@@ -2683,18 +2736,23 @@ test("manual admission rejects a head/base-only resolution", async () => {
       requirePassedCi: false,
     };
     repositories.upsertRepository(configured);
-    const ingress = createReviewIngress(repositories, {
-      resolvePullRequest: async () => ({ headSha, baseSha: "b".repeat(40) }),
-      refreshCi: async () => ({
-        repositoryId: configured.id,
-        pullRequestNumber: 4669,
-        headSha,
-        baseSha: "b".repeat(40),
-        reviewConfigId: configured.reviewConfigId,
-        status: "PASSED",
-      }),
-      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" }),
-    } as never);
+    const ingress = createReviewIngress(
+      repositories,
+      {
+        resolvePullRequest: async () => ({ headSha, baseSha: "b".repeat(40) }),
+        refreshCi: async () => ({
+          repositoryId: configured.id,
+          pullRequestNumber: 4669,
+          headSha,
+          baseSha: "b".repeat(40),
+          reviewConfigId: configured.reviewConfigId,
+          policyDigest: configured.policyDigest,
+          status: "PASSED",
+        }),
+        executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" }),
+      } as never,
+      repository.policyDigest,
+    );
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/4669", "dashboard", ingress.targets);
     expect(await ingress.reviews.dispatch(intent)).toBe("stale");
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
@@ -2711,14 +2769,15 @@ test("composed dashboard execution list uses actual runs and stops through job c
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, externalId: "acme/widget", reviewConfigId: "c".repeat(64) });
+    const configured = { ...repositorySettings, externalId: "acme/widget" };
+    seedRepositories(repositories, [configured]);
     const queued = repositories.recordCiAndEnqueue(
       repository.id,
       7,
       headSha,
       "PASSED",
       undefined,
-      reviewJobIdentity(baseSha, repository.reviewConfigId!),
+      reviewJobIdentity(baseSha, policyReviewConfigId(configured, "github.com")),
     );
     if (!queued) throw new Error("expected queued dashboard execution");
     const claimed = repositories.claimNextReviewJob();
@@ -2943,7 +3002,7 @@ test("with no saved target the daemon runs at most three reviews concurrently an
 
 const reviewIdentity = reviewJobIdentity(baseSha, repository.reviewConfigId);
 const dispatchPassedReview = (repositories: Repositories) =>
-  createProductionPassedReviewDispatcher(repositories, "p".repeat(64));
+  createProductionPassedReviewDispatcher(repositories, repository.policyDigest);
 
 test("stale negative CI evidence cannot insert a description or alter a current-policy running job", () => {
   const database = new ParangDatabase(":memory:");
@@ -3031,7 +3090,8 @@ test("CI policy digests remain opaque while base and review-config identities st
   const database = new ParangDatabase(":memory:");
   try {
     const opaquePolicyDigest = "controller-policy:release/v2";
-    const configured = { ...repository };
+    // Repository digests are hash-constrained; this observation-only fixture intentionally leaves it unbound.
+    const configured = { ...repositorySettings, reviewConfigId: repository.reviewConfigId };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
@@ -3843,7 +3903,14 @@ test("webhook events are ignored for the default polling-only repository", async
       {
         refreshCi: async () => {
           refreshes += 1;
-          return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const };
+          return {
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            reviewConfigId: repository.reviewConfigId,
+            policyDigest: repository.policyDigest,
+            status: "PASSED" as const,
+          };
         },
         executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       },
@@ -3921,7 +3988,12 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
 test("edited lifecycle ignores generic ingress and is idempotent for unchanged description identity", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const settings = { ...repositorySettings, externalId: "acme/widget", useWebhook: true };
+    const configured = {
+      ...settings,
+      reviewConfigId: policyReviewConfigId(settings, "github.com"),
+      policyDigest: repository.policyDigest,
+    };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     const observation = createDescriptionObservationV1({ title: "Title", body: "Body" });
@@ -3936,6 +4008,7 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
     const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
       baseSha,
       reviewConfigId: configured.reviewConfigId!,
+      policyDigest: configured.policyDigest,
       observedDescriptionDigest: observation.observedDescriptionDigest,
       projectionDigest: observation.projection.projectionDigest,
     });
@@ -3976,6 +4049,7 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
             headSha,
             baseSha,
             reviewConfigId: configured.reviewConfigId,
+            policyDigest: configured.policyDigest,
             status: "PASSED" as const,
             observedDescriptionDigest: observation.observedDescriptionDigest,
             projectionDigest: observation.projection.projectionDigest,
@@ -4115,7 +4189,12 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
 test("edited lifecycle rejects assignment removal observed after the initial check", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const settings = { ...repositorySettings, externalId: "acme/widget", useWebhook: true };
+    const configured = {
+      ...settings,
+      reviewConfigId: policyReviewConfigId(settings, "github.com"),
+      policyDigest: repository.policyDigest,
+    };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     const firstObservation = createDescriptionObservationV1({ title: "Title", body: "First" });
@@ -4132,6 +4211,7 @@ test("edited lifecycle rejects assignment removal observed after the initial che
     const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
       baseSha,
       reviewConfigId: configured.reviewConfigId!,
+      policyDigest: configured.policyDigest,
       observedDescriptionDigest: firstObservation.observedDescriptionDigest,
       projectionDigest: firstObservation.projection.projectionDigest,
     });
@@ -4163,6 +4243,7 @@ test("edited lifecycle rejects assignment removal observed after the initial che
           headSha,
           baseSha,
           reviewConfigId: configured.reviewConfigId,
+          policyDigest: configured.policyDigest,
           status: "PASSED" as const,
           observedDescriptionDigest: secondObservation.observedDescriptionDigest,
           projectionDigest: secondObservation.projection.projectionDigest,
@@ -4191,7 +4272,12 @@ test("edited lifecycle rejects assignment removal observed after the initial che
 test("edited lifecycle does not queue an automatic draft when the authoritative refresh is absent", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const settings = { ...repositorySettings, externalId: "acme/widget", useWebhook: true };
+    const configured = {
+      ...settings,
+      reviewConfigId: policyReviewConfigId(settings, "github.com"),
+      policyDigest: repository.policyDigest,
+    };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     repositories.upsertReviewRequest({
@@ -4237,7 +4323,12 @@ test("edited lifecycle does not queue an automatic draft when the authoritative 
 test("edited lifecycle remains ignored and idempotent when assignment is absent", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const settings = { ...repositorySettings, externalId: "acme/widget", useWebhook: true };
+    const configured = {
+      ...settings,
+      reviewConfigId: policyReviewConfigId(settings, "github.com"),
+      policyDigest: repository.policyDigest,
+    };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     let refreshes = 0;
@@ -4430,6 +4521,7 @@ test("periodic new-head discovery survives a stale old-head closure observation"
             headSha: head,
             baseSha,
             reviewConfigId: repository.reviewConfigId,
+            policyDigest: repository.policyDigest,
             status: "PENDING" as const,
             requestAuthority: "assignment" as const,
             reviewRequestAt: new Date(Date.parse("2026-08-24T00:00:00Z") + openCalls * 1_000).toISOString(),
@@ -4456,6 +4548,7 @@ test("periodic new-head discovery survives a stale old-head closure observation"
         headSha,
         baseSha,
         reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
         status: "PENDING" as const,
         running: true,
       }),
@@ -4505,6 +4598,7 @@ test("request discovery bootstraps exact-head CI and admits the review", async (
         status: "PASSED" as const,
         baseSha,
         reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
         ...reviewDescriptionIdentity,
       }),
       executeReview: async () => {
@@ -4541,7 +4635,7 @@ test("a newer request revalidates a stranded prior-head snapshot and queues the 
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+    recordCurrentCiSnapshot(repositories, repository.id, 7, headSha, "PASSED");
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -4578,6 +4672,7 @@ test("a newer request revalidates a stranded prior-head snapshot and queues the 
           status: "PASSED" as const,
           baseSha,
           reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
           ...reviewDescriptionIdentity,
         };
       },
@@ -4613,7 +4708,7 @@ test("current review request admits a failed CI observation when passed CI is di
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected prior job claim");
     repositories.failReviewJob(claimed.id, claimed.claimToken, "prior failed attempt");
-    repositories.recordCiSnapshot(configured.id, 7, headSha, "FAILED");
+    recordCurrentCiSnapshot(repositories, configured.id, 7, headSha, "FAILED");
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: configured.id,
@@ -4678,7 +4773,7 @@ test("stale pull request webhooks preserve the current head's pending CI observa
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const currentHead = "c".repeat(40);
-    repositories.recordCiAndEnqueue(repository.id, 7, currentHead, "PENDING");
+    repositories.recordCiAndEnqueue(repository.id, 7, currentHead, "PENDING", undefined, reviewIdentity);
     const pendingBefore = repositories.listPendingCiObservations();
     const webhook = {
       deliveryId: "stale-delivery",
@@ -4789,7 +4884,14 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
       refreshCi: async () => {
         attempts += 1;
         if (attempts === 1) throw new Error("transient review failure");
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const };
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
+          status: "PENDING" as const,
+        };
       },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       diagnose: () => {},
@@ -4871,6 +4973,8 @@ test("production PASSED callback binds a PENDING-to-PASSED admission to its fres
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
+    const policyDigest = "2".repeat(64);
+    repositories.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId, policyDigest);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
@@ -4881,13 +4985,17 @@ test("production PASSED callback binds a PENDING-to-PASSED admission to its fres
       requestedAt: requestEpoch,
       requestEpoch,
     });
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING");
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING", undefined, {
+      ...reviewIdentity,
+      policyDigest,
+    });
     const ciFingerprint = "1".repeat(64);
     await createProductionPassedReviewDispatcher(
       repositories,
-      "2".repeat(64),
+      policyDigest,
     )({
       ...reviewObservationIdentity(repository.id, 7, headSha, baseSha, repository.reviewConfigId!),
+      policyDigest,
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -4944,7 +5052,9 @@ test("production PASSED callback replaces a materially changed PASSED authorizat
       requestedAt: requestEpoch,
       requestEpoch,
     });
-    const dispatcher = createProductionPassedReviewDispatcher(repositories, "3".repeat(64));
+    const policyDigest = "3".repeat(64);
+    repositories.reconcileRepositoryPolicy(repository.id, repository.reviewConfigId, policyDigest);
+    const dispatcher = createProductionPassedReviewDispatcher(repositories, policyDigest);
     const first = createDescriptionObservationV1({ title: "First title", body: "First body" });
     const second = createDescriptionObservationV1({ title: "Second title", body: "Second body" });
     await dispatcher({
@@ -4956,6 +5066,7 @@ test("production PASSED callback replaces a materially changed PASSED authorizat
       ciFingerprint: "4".repeat(64),
       baseSha,
       reviewConfigId: repository.reviewConfigId,
+      policyDigest,
       snapshotKey: makeDescriptionSnapshotKey({
         repositoryId: repository.id,
         pullRequestNumber: 7,
@@ -4976,6 +5087,7 @@ test("production PASSED callback replaces a materially changed PASSED authorizat
       ciFingerprint: "5".repeat(64),
       baseSha,
       reviewConfigId: repository.reviewConfigId,
+      policyDigest,
       snapshotKey: makeDescriptionSnapshotKey({
         repositoryId: repository.id,
         pullRequestNumber: 7,
@@ -5087,7 +5199,14 @@ test("daemon startup refreshes discovered pull requests on every startup", async
       },
       refreshCi: async () => {
         refreshes += 1;
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const };
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
+          status: "PENDING" as const,
+        };
       },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
@@ -5152,7 +5271,7 @@ test("successful request discovery does not cancel an explicitly manual job", as
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const snapshotId = repositories.recordCiSnapshot(repository.id, 4713, headSha, "PASSED");
+    const snapshotId = recordCurrentCiSnapshot(repositories, repository.id, 4713, headSha, "PASSED");
     const job = repositories.enqueueReviewForPassedHead(
       repository.id,
       4713,
@@ -5358,7 +5477,12 @@ test("request discovery of a newer exact head supersedes an admitted old exact h
 test("#73: a re-request on a moved head supersedes old-head work that survived a withdrawal", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const configured = { ...repository, externalId: "acme/widget", useWebhook: true, requirePassedCi: true };
+    const settings = { ...repositorySettings, externalId: "acme/widget", useWebhook: true, requirePassedCi: true };
+    const configured = {
+      ...settings,
+      reviewConfigId: policyReviewConfigId(settings, "github.com"),
+      policyDigest: repository.policyDigest,
+    };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     const oldHead = "1".repeat(40);
@@ -5494,7 +5618,7 @@ test("#73: a moved-head request spares same-head work and a plain withdrawal can
     // Withdraw again, then a manual attempt is admitted head-first on the new
     // head before any request names it.
     repositories.clearReviewRequest(repository.id, 4712, "Review request is no longer active", oldHead);
-    repositories.recordCiSnapshot(repository.id, 4712, newHead, "PASSED");
+    recordCurrentCiSnapshot(repositories, repository.id, 4712, newHead, "PASSED");
     const manual = repositories.enqueueReviewForPassedHead(
       repository.id,
       4712,
@@ -5566,7 +5690,7 @@ test("#73: a moved-head request revokes a running old-head claim that survived a
 });
 /** A manual review of `manualHead` admitted head-first, before any request names that head. */
 function admitManualReviewWithoutRequest(repositories: Repositories, manualHead: string): string {
-  repositories.recordCiSnapshot(repository.id, 4712, manualHead, "PASSED");
+  recordCurrentCiSnapshot(repositories, repository.id, 4712, manualHead, "PASSED");
   const manual = repositories.enqueueReviewForPassedHead(
     repository.id,
     4712,
@@ -5705,9 +5829,9 @@ test("daemon periodically discovers newly enabled repositories without duplicati
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const addedRepository = { ...repository, id: "repo-2", externalId: "456", name: "new-widget" };
+    const addedRepository = { ...repositorySettings, id: "repo-2", externalId: "456", name: "new-widget" };
     const disabledRepository = {
-      ...repository,
+      ...repositorySettings,
       id: "repo-3",
       externalId: "789",
       name: "disabled-widget",
@@ -5755,6 +5879,7 @@ test("daemon periodically discovers newly enabled repositories without duplicati
             headSha: observedHeadSha,
             status: "PASSED" as const,
             ...reviewIdentity,
+            reviewConfigId: policyReviewConfigId(addedRepository, "github.com"),
           };
         },
         executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
@@ -5764,8 +5889,7 @@ test("daemon periodically discovers newly enabled repositories without duplicati
       dispatchPassedReview(repositories),
     );
     await startupDiscovery;
-    repositories.upsertRepository(addedRepository);
-    repositories.upsertRepository(disabledRepository);
+    seedRepositories(repositories, [addedRepository, disabledRepository]);
     await addedRefresh;
     await Bun.sleep(20);
 
@@ -5929,6 +6053,8 @@ test("discovery keeps every requested pull request beyond the 25th open", async 
         repositoryId: repository.id,
         pullRequestNumber,
         headSha: head,
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
         status: "PENDING" as const,
       }),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
@@ -6250,7 +6376,14 @@ test("a fresh daemon instance does not resurrect a repository removed from SQLit
       {
         refreshCi: async () => {
           refreshes += 1;
-          return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" };
+          return {
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            reviewConfigId: repository.reviewConfigId,
+            policyDigest: repository.policyDigest,
+            status: "PASSED",
+          };
         },
         executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
       },
@@ -6613,7 +6746,14 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
         refreshes += 1;
         beginRefresh();
         await refreshHeld;
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const };
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest: repository.policyDigest,
+          status: "PENDING" as const,
+        };
       },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       webhookClaimLeaseMs: 8,
@@ -6676,7 +6816,7 @@ test("periodic GitHub observation failures do not stop review scheduling", async
       headSha,
       source: "poll",
     });
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING");
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING", undefined, reviewIdentity);
     const diagnostics: unknown[] = [];
     let refreshCalls = 0;
     const stop = startDaemonLifecycle(repositories, {

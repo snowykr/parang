@@ -11,7 +11,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Fixed
 
-- CI admission now uses the PR status-check rollup scope shown by default `gh pr checks`, including legacy status contexts, instead of all check runs attached to the commit. Both CI modes retain exact-head/base validation, preserve unfinished null-start duplicates as pending, and version CI selection in durable review identity so old PASS snapshots cannot authorize new-policy automatic work. The default enriches selected failed checks with bounded REST diagnostics. Unselected workflow failures no longer keep an otherwise green PR blocked (#166).
+- CI admission now uses the PR status-check rollup scope shown by default `gh pr checks`, including legacy status contexts, instead of all check runs attached to the commit. Both CI modes retain exact-head/base validation, preserve unfinished null-start duplicates as pending, and version CI selection in durable review identity so old PASS snapshots cannot authorize new-policy automatic work. Automatic required-CI claims and publication reject unbound migrated policy identities; newer unbound observations cannot resurrect older PASS evidence and remain refreshable. Manual and CI-disabled exceptions, valid same-head analysis, and publication custody are preserved. The default enriches selected failed checks with bounded REST diagnostics. Unselected workflow failures no longer keep an otherwise green PR blocked (#166).
 
 ## [0.2.7] - 2026-11-30
 

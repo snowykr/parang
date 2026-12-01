@@ -42,7 +42,12 @@ async function exited(child: ReturnType<typeof Bun.spawn>): Promise<number> {
   }
 }
 
-test("worker-first startup rotates pre-rollup policy before claiming and requires fresh non-running passing CI", async () => {
+test.each([
+  "pre_marker",
+  "both_null",
+  "config_null",
+  "digest_null",
+] as const)("worker-first startup requires fresh non-running passing CI with %s legacy evidence", async (legacyCiIdentity) => {
   const directory = await mkdtemp(join(tmpdir(), "parang-worker-first-"));
   const children: ReturnType<typeof Bun.spawn>[] = [];
   const databasePath = join(directory, "state.sqlite");
@@ -95,6 +100,17 @@ test("worker-first startup rotates pre-rollup policy before claiming and require
     });
     if (!initial) throw new Error("Fixture did not enqueue a pre-rollup automatic review");
     expect(initial).toMatchObject({ state: "QUEUED", requestAuthority: "assignment" });
+    // v83 added nullable snapshot policy columns without backfilling old CI.
+    // Keep the valid admitted job and old repository identity intact: startup
+    // must rotate that job without treating any unbound PASS as current CI.
+    if (legacyCiIdentity !== "pre_marker") {
+      database.sqlite
+        .query("UPDATE ci_snapshots SET review_config_id = ?, policy_digest = ?")
+        .run(
+          legacyCiIdentity === "digest_null" ? reviewConfigId : null,
+          legacyCiIdentity === "config_null" ? policyDigest : null,
+        );
+    }
     const oldSnapshots = database.sqlite.query("SELECT * FROM ci_snapshots").all();
     const eventsPath = join(directory, "worker.events");
     const fixturePath = join(directory, "worker-first.ts");
