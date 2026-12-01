@@ -183,9 +183,9 @@ async function enrichFailedCheckRun(
   ].some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)));
   const annotationsCount = number(output.annotations_count, "check_run.output.annotations_count");
   if (annotationsCount < 0) throw new Error("check-run annotation count must not be negative");
+  if (annotationsCount > 1_000) throw new Error("check-run annotations exceed the supported limit");
   if (needsHuman) return { ...mapped, needsHuman: true };
   if (annotationsCount === 0) return mapped;
-  if (annotationsCount > 1_000) throw new Error("check-run annotations exceed the supported limit");
   const annotations: unknown[] = [];
   for (let page = 1; annotations.length < annotationsCount; page += 1) {
     if (page > 10) throw new Error("check-run annotation pagination exceeded the supported limit");
@@ -210,14 +210,17 @@ async function enrichFailedCheckRun(
     if (pageValues.length < 100) break;
   }
   if (annotations.length < annotationsCount) throw new Error("check-run annotations response was incomplete");
-  const humanBlocked = annotations.some((value) => {
+  // Validate every annotation before accepting a marker from any of them.
+  let humanBlocked = false;
+  for (const value of annotations) {
     const annotation = object(value);
-    return [
+    const parts = [
       nullableStringRest(annotation.title, "check_run.annotation.title"),
       nullableStringRest(annotation.message, "check_run.annotation.message"),
       nullableStringRest(annotation.raw_details, "check_run.annotation.raw_details"),
-    ].some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)));
-  });
+    ];
+    if (parts.some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)))) humanBlocked = true;
+  }
   return humanBlocked ? { ...mapped, needsHuman: true as const } : mapped;
 }
 
@@ -674,8 +677,8 @@ type SelectedRollupContext = Readonly<{
   databaseId: number | null;
 }>;
 
-// Keep check-run providers distinct within name/workflow ID/event, and legacy
-// statuses separate by context. workflow_dispatch remains in the PR rollup.
+// Keep check-run providers distinct within name/workflow ID/event, and retain
+// every legacy status context. workflow_dispatch remains in the PR rollup.
 function selectRollupContexts(values: readonly unknown[]): readonly SelectedRollupContext[] {
   const occurrences = values.map((value) => {
     const context = object(value);
@@ -721,8 +724,9 @@ function selectRollupContexts(values: readonly unknown[]): readonly SelectedRoll
   const latest = new Map<string, typeof occurrences>();
   for (const occurrence of occurrences) {
     const { key, nodeId, startedAt } = occurrence;
-    // No start time means no reliable chronology, even for terminal checks.
-    if (nodeId !== null && startedAt === -Infinity) {
+    // Legacy contexts have no established uniqueness or ordering contract.
+    // CheckRuns without a start time also cannot be proved stale.
+    if (nodeId === null || startedAt === -Infinity) {
       selected.add(occurrence);
       continue;
     }
@@ -731,11 +735,7 @@ function selectRollupContexts(values: readonly unknown[]): readonly SelectedRoll
     else if (startedAt === contenders[0]!.startedAt) contenders.push(occurrence);
   }
   for (const contenders of latest.values()) {
-    const first = contenders[0]!;
-    if (first.nodeId === null) {
-      // Legacy statuses preserve the first duplicate context.
-      selected.add(first);
-    } else if (contenders.some(({ databaseId }) => databaseId === null)) {
+    if (contenders.some(({ databaseId }) => databaseId === null)) {
       // A missing numeric tie-break cannot establish which dated run is newer.
       for (const contender of contenders) selected.add(contender);
     } else {
@@ -840,11 +840,17 @@ async function observePullRequestChecks(
   // Share the cap across detail and annotation requests, not separately per check.
   const diagnosticBudget = { remaining: 10 };
   for (const { check, databaseId } of selected.contexts) {
-    checks.push(
-      enrich && check.bucket === "fail" && databaseId !== null && diagnosticBudget.remaining > 0
-        ? await enrichFailedCheckRun(run, pr, selected.head, databaseId, check, diagnosticBudget)
-        : check,
-    );
+    let observed = check;
+    if (enrich && check.bucket === "fail" && databaseId !== null && diagnosticBudget.remaining > 0) {
+      try {
+        observed = await enrichFailedCheckRun(run, pr, selected.head, databaseId, check, diagnosticBudget);
+      } catch {
+        // Diagnostics cannot erase a trusted rollup failure or grant an exemption.
+        // Stop after one error rather than retrying an auth/quota failure per check.
+        diagnosticBudget.remaining = 0;
+      }
+    }
+    checks.push(observed);
   }
   const confirmed = await getPullRequest(run, pr);
   if (confirmed.headRefOid.toLowerCase() !== selected.head || confirmed.baseRefOid.toLowerCase() !== selected.base)

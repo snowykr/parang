@@ -11,6 +11,7 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
+import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandRunner } from "../src/github-user/types.js";
@@ -41,7 +42,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
-import { activeReviewJobs } from "./fixtures/repositories.js";
+import { activeReviewJobs, deferClaimedReview } from "./fixtures/repositories.js";
 
 let fixtureWorkspaceRoot: string;
 
@@ -5805,6 +5806,140 @@ test.each(
     );
     expect(metrics).not.toContain('operation="rest_check_runs"');
     expect(metrics).not.toContain('operation="graphql_check_rollup"');
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "detail_error",
+  "annotation_error",
+  "malformed_detail",
+] as const)("observed CI failure replaces prior queued PASS despite optional %s", async (failure) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const settings = { ...repository, requirePassedCi: true, githubHost: "github.com" };
+    const configured = { ...settings, reviewConfigId: policyReviewConfigId(settings, "github.com") };
+    repositories.upsertRepository(configured);
+    const requestedAt = new Date().toISOString();
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    let failed = false;
+    let confirmations = 0;
+    const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+    const observe: NonNullable<GhGateway["getPullRequestRestChecks"]> = (pr, expected) =>
+      getPullRequestRestChecks(
+        async (args) => {
+          if (args[1] === "graphql")
+            return result({
+              data: {
+                repository: {
+                  pullRequest: {
+                    headRefOid: headSha,
+                    baseRefOid: baseSha,
+                    commits: {
+                      nodes: [
+                        {
+                          commit: {
+                            id: "commit-node",
+                            oid: headSha,
+                            statusCheckRollup: {
+                              contexts: {
+                                pageInfo: { hasNextPage: false, endCursor: null },
+                                nodes: [
+                                  {
+                                    __typename: "CheckRun",
+                                    id: "check-node",
+                                    databaseId: 1,
+                                    name: "CI",
+                                    status: "COMPLETED",
+                                    conclusion: failed ? "FAILURE" : "SUCCESS",
+                                    startedAt: "2026-08-31T08:00:00Z",
+                                    detailsUrl: null,
+                                    checkSuite: { app: { id: "app-ci" }, workflowRun: null },
+                                  },
+                                ],
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
+          if (args[0] === "pr" && args[1] === "view") {
+            confirmations += 1;
+            return result({
+              ...pullRequest,
+              author: { login: pullRequest.authorLogin },
+              reviewRequests: [{ __typename: "User", login: "reviewer" }],
+            });
+          }
+          if (args[1] === "repos/acme/widget/check-runs/1") {
+            if (failure === "detail_error") throw new Error("optional detail unavailable");
+            if (failure === "malformed_detail") return { exitCode: 0, stdout: "not JSON", stderr: "" };
+            return result({
+              id: 1,
+              head_sha: headSha,
+              output: { title: null, summary: null, text: null, annotations_count: 1 },
+            });
+          }
+          if (args[1]?.includes("/annotations?")) throw new Error("optional annotations unavailable");
+          throw new Error(`unexpected diagnostic command: ${args.join(" ")}`);
+        },
+        pr,
+        expected,
+      );
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getPullRequestReviews: async () => [],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+      getPullRequestRestChecks: observe,
+    } as unknown as GhGateway);
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    const initial = await runtime.refreshCi(configured, 7, headSha);
+    expect(initial).toMatchObject({ status: "PASSED", policyDigest: configured.policyDigest });
+    const queued = processCiObservation(repositories, initial!).job;
+    expect(queued).toMatchObject({ state: "QUEUED", requestAuthority: "assignment" });
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).toMatchObject({ id: queued!.id });
+    expect(deferClaimedReview(repositories, claimed!)).toBeTrue();
+    failed = true;
+    let refreshError: unknown;
+    const updated = await runtime.refreshCi(configured, 7, headSha).catch((error: unknown) => {
+      refreshError = error;
+      return undefined;
+    });
+    if (updated) processCiObservation(repositories, updated);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(refreshError).toBeUndefined();
+    expect(updated).toMatchObject({ status: "FAILED", running: false, failedChecks: [{ name: "CI" }] });
+    expect(confirmations).toBe(2);
+    expect(
+      database.sqlite
+        .query("SELECT status, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")
+        .get(),
+    ).toEqual({
+      status: "FAILED",
+      review_config_id: configured.reviewConfigId,
+      policy_digest: configured.policyDigest,
+    });
   } finally {
     database.close();
   }

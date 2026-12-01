@@ -803,12 +803,12 @@ test("both modes preserve completed checks whose nullable App identity cannot es
   }
 });
 
-test("legacy statuses count separately from same-named check runs and preserve the first duplicate context", async () => {
+test("legacy statuses count separately from same-named check runs and retain every duplicate context", async () => {
   for (const observe of checkObservers) {
     const checks = await observe(
       fixtureRunner([
         legacyStatus("build", "FAILURE"),
-        { ...legacyStatus("build"), createdAt: "2026-08-31T09:00:00Z" },
+        legacyStatus("build"),
         legacyStatus("build", "PENDING"),
         checkRun(1, "build"),
         checkRun(2, "build", { startedAt: null, status: "QUEUED", conclusion: null, completedAt: null }),
@@ -822,6 +822,8 @@ test("legacy statuses count separately from same-named check runs and preserve t
     expect(checks.map((check) => [check.name, check.bucket, check.running])).toEqual([
       ["build", "pass", false],
       ["build", "fail", false],
+      ["build", "pass", false],
+      ["build", "pending", true],
       ["build", "pending", true],
       ["pending", "pending", true],
       ["expected", "pending", true],
@@ -830,6 +832,41 @@ test("legacy statuses count separately from same-named check runs and preserve t
     expect(checks.filter((check) => check.bucket === "fail")).toHaveLength(2);
     expect(ciStatus({ requiredCiChecks: ["build"] }, checks)).toBe("FAILED");
     expect(ciProofPassed({ requiredCiChecks: ["build"] }, checks)).toBeFalse();
+  }
+});
+
+test("both modes retain legacy duplicate failure evidence in either order and across pages", async () => {
+  const failure = legacyStatus("build", "FAILURE");
+  const success = legacyStatus("build");
+  for (const observe of checkObservers) {
+    for (const nodes of [
+      [failure, success],
+      [success, failure],
+    ]) {
+      for (const paginated of [false, true]) {
+        let pages = 0;
+        const calls: string[][] = [];
+        const checks = await observe(
+          fixtureRunner(nodes, (args) => {
+            calls.push([...args]);
+            if (args[1] === "graphql" && paginated) {
+              pages += 1;
+              return result(pages === 1 ? rollup([nodes[0]], true, "cursor") : rollupPage([nodes[1]]));
+            }
+            return undefined;
+          }),
+          PR,
+          HEAD_SHA,
+        );
+        expect(checks.map((check) => check.state)).toEqual(nodes.map((node) => node.state));
+        for (const policy of [{ requiredCiChecks: ["build"] }, { requiredCiChecks: [] }]) {
+          expect(ciStatus(policy, checks)).toBe("FAILED");
+          expect(ciProofPassed(policy, checks)).toBeFalse();
+        }
+        expect(calls.filter((args) => args[0] === "api").every((args) => args[1] === "graphql")).toBeTrue();
+        expect(calls.at(-1)?.slice(0, 2)).toEqual(["pr", "view"]);
+      }
+    }
   }
 });
 
@@ -1060,7 +1097,9 @@ test("annotation pages consume the same diagnostic budget and exhaustion leaves 
         if (args[1]?.includes("/check-runs/")) {
           requests += 1;
           if (args[1].includes("/annotations?"))
-            return result(Array.from({ length: 100 }, () => ({ title: null, message: "failure", raw_details: null })));
+            return result(
+              Array.from({ length: 100 }, () => ({ title: null, message: "needs-human", raw_details: null })),
+            );
           const id = Number(args[1].split("/").at(-1));
           return result(failedDetail(id, { annotations_count: id === 1 ? 1_000 : 0 }));
         }
@@ -1077,24 +1116,138 @@ test("annotation pages consume the same diagnostic budget and exhaustion leaves 
   ]);
 });
 
-test("selected failure enrichment rejects wrong identity, wrong head and incomplete annotations", async () => {
-  for (const detail of [
-    { ...failedDetail(1), id: 2 },
-    { ...failedDetail(1), head_sha: "c".repeat(40) },
-    { id: 1, head_sha: HEAD_SHA },
-    failedDetail(1, { annotations_count: 1 }),
-  ]) {
-    await expect(
-      getPullRequestRestChecks(
-        fixtureRunner([checkRun(1, "failed", { conclusion: "FAILURE" })], (args) => {
-          if (args[1] === "repos/acme/widget/check-runs/1") return result(detail);
-          if (args[1]?.includes("/annotations?")) return result([]);
-          return undefined;
-        }),
+test("optional diagnostic errors preserve mapped failures, stop diagnostics and still revalidate refs", async () => {
+  const invalidJson = { exitCode: 0, stdout: "{", stderr: "" };
+  const marker = { title: null, message: "needs-human", raw_details: null };
+  const partialPage = Array.from({ length: 100 }, () => marker);
+  const cases: readonly {
+    detail: CommandResult | Error;
+    annotations: CommandResult | Error;
+    partialPage?: boolean;
+    annotationRequests: number;
+  }[] = [
+    { detail: new Error("HTTP 403 quota exceeded"), annotations: result([marker]), annotationRequests: 0 },
+    { detail: invalidJson, annotations: result([marker]), annotationRequests: 0 },
+    { detail: result(null), annotations: result([marker]), annotationRequests: 0 },
+    {
+      detail: result({ ...failedDetail(1, { summary: "needs-human" }), id: 2 }),
+      annotations: result([marker]),
+      annotationRequests: 0,
+    },
+    {
+      detail: result({ ...failedDetail(1, { summary: "needs-human" }), head_sha: "c".repeat(40) }),
+      annotations: result([marker]),
+      annotationRequests: 0,
+    },
+    { detail: result({ id: 1, head_sha: HEAD_SHA }), annotations: result([marker]), annotationRequests: 0 },
+    {
+      detail: result(failedDetail(1, { title: "needs-human", text: 42 })),
+      annotations: result([marker]),
+      annotationRequests: 0,
+    },
+    {
+      detail: result(failedDetail(1, { summary: "needs-human", annotations_count: -1 })),
+      annotations: result([marker]),
+      annotationRequests: 0,
+    },
+    {
+      detail: result(failedDetail(1, { summary: "needs-human", annotations_count: 1_001 })),
+      annotations: result([marker]),
+      annotationRequests: 0,
+    },
+    { detail: result(failedDetail(1, { annotations_count: 1 })), annotations: result([]), annotationRequests: 1 },
+    {
+      detail: result(failedDetail(1, { annotations_count: 1 })),
+      annotations: new Error("HTTP 401 unauthorized"),
+      annotationRequests: 1,
+    },
+    { detail: result(failedDetail(1, { annotations_count: 1 })), annotations: invalidJson, annotationRequests: 1 },
+    {
+      detail: result(failedDetail(1, { annotations_count: 1 })),
+      annotations: result({ message: "needs-human" }),
+      annotationRequests: 1,
+    },
+    {
+      detail: result(failedDetail(1, { annotations_count: 2 })),
+      annotations: result([marker, { message: 42 }]),
+      annotationRequests: 1,
+    },
+    {
+      detail: result(failedDetail(1, { annotations_count: 101 })),
+      annotations: result(Array.from({ length: 101 }, () => marker)),
+      annotationRequests: 1,
+    },
+    {
+      detail: result(failedDetail(1, { annotations_count: 101 })),
+      annotations: new Error("annotation page failed"),
+      partialPage: true,
+      annotationRequests: 2,
+    },
+    {
+      detail: result(failedDetail(1, { annotations_count: 101 })),
+      annotations: result([]),
+      partialPage: true,
+      annotationRequests: 2,
+    },
+  ];
+  for (const scenario of cases) {
+    for (const freshness of ["stable", "headRefOid", "baseRefOid", "error"]) {
+      const calls: string[][] = [];
+      const observation = getPullRequestRestChecks(
+        fixtureRunner(
+          [
+            checkRun(1, "failed", { conclusion: "FAILURE", detailsUrl: "https://selected" }),
+            checkRun(2, "other", { conclusion: "FAILURE" }),
+          ],
+          (args) => {
+            calls.push([...args]);
+            if (args[1] === "repos/acme/widget/check-runs/1") {
+              if (scenario.detail instanceof Error) throw scenario.detail;
+              return scenario.detail;
+            }
+            if (args[1]?.includes("/annotations?")) {
+              if (scenario.partialPage && args[1].endsWith("page=1")) return result(partialPage);
+              if (scenario.annotations instanceof Error) throw scenario.annotations;
+              return scenario.annotations;
+            }
+            if (args[0] === "pr") {
+              if (freshness === "error") throw new Error("final PR confirmation unavailable");
+              if (freshness !== "stable")
+                return result({ ...JSON.parse(pullRequestResponse()), [freshness]: "c".repeat(40) });
+            }
+            return undefined;
+          },
+        ),
         PR,
         HEAD_SHA,
-      ),
-    ).rejects.toThrow();
+      );
+      if (freshness === "stable") {
+        const checks = await observation;
+        expect(checks).toEqual([
+          {
+            name: "failed",
+            state: "FAILURE",
+            bucket: "fail",
+            link: "https://selected",
+            workflow: null,
+            running: false,
+          },
+          { name: "other", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false },
+        ]);
+        for (const policy of [{ requiredCiChecks: ["failed"] }, { requiredCiChecks: [] }]) {
+          expect(ciStatus(policy, checks)).toBe("FAILED");
+          expect(ciProofPassed(policy, checks)).toBeFalse();
+        }
+      } else {
+        await expect(observation).rejects.toThrow(
+          freshness === "error" ? "final PR confirmation unavailable" : "head or base changed",
+        );
+      }
+      expect(calls.filter((args) => args[1] === "repos/acme/widget/check-runs/1")).toHaveLength(1);
+      expect(calls.filter((args) => args[1]?.includes("/annotations?"))).toHaveLength(scenario.annotationRequests);
+      expect(calls.some((args) => args[1] === "repos/acme/widget/check-runs/2")).toBeFalse();
+      expect(calls.at(-1)?.slice(0, 2)).toEqual(["pr", "view"]);
+    }
   }
 });
 
@@ -1121,16 +1274,26 @@ test("selected failure annotations paginate within their bound without querying 
   expect(checks).toEqual([
     { name: "CI", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false, needsHuman: true },
   ]);
-  await expect(
-    getPullRequestRestChecks(
-      fixtureRunner([checkRun(1, "CI", { conclusion: "FAILURE" })], (args) => {
-        if (args[1] === "repos/acme/widget/check-runs/1") return result(failedDetail(1, { annotations_count: 1_001 }));
-        return undefined;
-      }),
-      PR,
-      HEAD_SHA,
-    ),
-  ).rejects.toThrow("annotations exceed the supported limit");
+  const calls: string[][] = [];
+  const oversized = await getPullRequestRestChecks(
+    fixtureRunner([checkRun(1, "CI", { conclusion: "FAILURE" })], (args) => {
+      calls.push([...args]);
+      if (args[1] === "repos/acme/widget/check-runs/1") return result(failedDetail(1, { annotations_count: 1_001 }));
+      return undefined;
+    }),
+    PR,
+    HEAD_SHA,
+  );
+  expect(oversized).toEqual([
+    { name: "CI", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false },
+  ]);
+  expect(ciStatus({ requiredCiChecks: ["CI"] }, oversized)).toBe("FAILED");
+  expect(ciProofPassed({ requiredCiChecks: ["CI"] }, oversized)).toBeFalse();
+  expect(calls.map((args) => args.slice(0, 2))).toEqual([
+    ["api", "graphql"],
+    ["api", "repos/acme/widget/check-runs/1"],
+    ["pr", "view"],
+  ]);
 });
 
 test("both modes preserve unfinished null-start duplicates rather than treating unknown start times as stale", async () => {
