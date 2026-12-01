@@ -3582,6 +3582,71 @@ test("long unchanged CI histories resolve the current change boundary without qu
   }
 }, 5000);
 
+test.each([false, true])("queued PENDING CI derives its gate from stored running=%s", (running) => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 623,
+      headSha: sha,
+      source: "poll",
+    });
+    const description = createDescriptionObservationV1({ title: "Pending CI", body: "Current description." });
+    const currentIdentity = {
+      ...identity,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 623,
+      headSha: sha,
+      ...currentIdentity,
+      projection: description.projection,
+    });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 623, sha, "PASSED", undefined, currentIdentity);
+    if (!queued) throw new Error("expected queued review");
+    repositories.recordCiSnapshot(repository.id, 623, sha, "PENDING", undefined, running, undefined, identity);
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 623)).toMatchObject({
+      kind: "QUEUED",
+      jobId: queued.id,
+      gate: running
+        ? { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." }
+        : { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+      ciObservation: { status: "PENDING", running, requirePassedCi: true, policyCurrent: true },
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test.each([false, true])("requested PENDING CI distinguishes unavailable observation from running=%s", (running) => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 624,
+      headSha: sha,
+      source: "poll",
+    });
+    repositories.recordCiSnapshot(repository.id, 624, sha, "PENDING", undefined, running, undefined, identity);
+    const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === 624);
+    expect(card).toMatchObject(
+      running
+        ? { kind: "QUEUED", gate: { kind: "CI_RUNNING" }, ciObservation: { status: "PENDING", running: true } }
+        : { kind: "REQUESTED_AWAITING_CI", ciStatus: "PENDING", ciRunning: false },
+    );
+    expect(card).not.toHaveProperty("jobId");
+  } finally {
+    database.close();
+  }
+});
+
 test("same-head failed CI that is still running keeps the CI-running gate when CI is optional", () => {
   const { database, repositories } = fixture(false);
   try {

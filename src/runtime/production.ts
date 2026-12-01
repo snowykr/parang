@@ -342,44 +342,82 @@ async function createProductionRoleRuntime(
       throw error;
     }
   };
+  const captureQueuedCiRefreshAuthority = (
+    repository: Pick<RepositoryConfig, "id" | "reviewConfigId">,
+    pullRequestNumber: number,
+    headSha: string,
+  ) =>
+    repository.reviewConfigId === undefined
+      ? undefined
+      : options.repositories.captureQueuedCiRefreshAuthority({
+          repositoryId: repository.id,
+          pullRequestNumber,
+          headSha,
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest,
+        });
+  const fenceUnresolvedQueuedCiRefresh = (
+    authority: ReturnType<typeof captureQueuedCiRefreshAuthority>,
+    observationError: unknown,
+  ): void => {
+    if (authority === undefined) return;
+    try {
+      options.repositories.fenceUnresolvedQueuedCiRefresh(authority);
+    } catch (error) {
+      // Preserve the original read error and its rate-limit classification,
+      // while making a failure to withdraw queued authority visible.
+      new StructuredLogger().error("unable to fence unresolved queued CI refresh", {
+        error,
+        observationError,
+        repositoryId: authority.repositoryId,
+        pullRequestNumber: authority.pullRequestNumber,
+      });
+    }
+  };
   const observeCoherentPullRequest = async (
     readGateway: GhGateway,
-    repository: Pick<RepositoryConfig, "owner" | "name" | "ciSource">,
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "ciSource" | "reviewConfigId">,
     pullRequestNumber: number,
     expectedHeadSha: string,
   ): Promise<CoherentPullRequestObservation> => {
+    const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
-    if (readGateway.getCoherentPullRequestObservation !== undefined) {
-      return readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, async (target, expected) =>
-        observeChecks(readGateway, repository, target, expected),
-      );
+    try {
+      if (readGateway.getCoherentPullRequestObservation !== undefined) {
+        return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, async (target, expected) =>
+          observeChecks(readGateway, repository, target, expected),
+        );
+      }
+      // Hermetic gateway seams may not expose the concrete helper. Preserve its
+      // authenticated read contract locally rather than falling back to a
+      // head/base-only observation.
+      const before = await readGateway.getPullRequest(pr);
+      if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
+        throw new Error("Pull request head does not match the expected exact SHA");
+      if (typeof before.title !== "string" || typeof before.body !== "string")
+        throw new Error("Pull request title and body are required for coherent observation");
+      const description = createDescriptionObservationV1({ title: before.title, body: before.body });
+      const checks = await observeChecks(readGateway, repository, pr, expectedHeadSha);
+      const after = await readGateway.getPullRequest(pr);
+      if (
+        after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
+        after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
+        after.state !== before.state ||
+        after.isDraft !== before.isDraft ||
+        after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase() ||
+        typeof after.title !== "string" ||
+        typeof after.body !== "string"
+      ) {
+        throw new Error("Pull request changed while observing CI");
+      }
+      const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
+      if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
+        throw new Error("Pull request description changed while observing CI");
+      return { pullRequest: after, checks, description };
+    } catch (error) {
+      fenceUnresolvedQueuedCiRefresh(authority, error);
+      throw error;
     }
-    // Hermetic gateway seams may not expose the concrete helper. Preserve its
-    // authenticated read contract locally rather than falling back to a
-    // head/base-only observation.
-    const before = await readGateway.getPullRequest(pr);
-    if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
-      throw new Error("Pull request head does not match the expected exact SHA");
-    if (typeof before.title !== "string" || typeof before.body !== "string")
-      throw new Error("Pull request title and body are required for coherent observation");
-    const description = createDescriptionObservationV1({ title: before.title, body: before.body });
-    const checks = await observeChecks(readGateway, repository, pr, expectedHeadSha);
-    const after = await readGateway.getPullRequest(pr);
-    if (
-      after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
-      after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
-      after.state !== before.state ||
-      after.isDraft !== before.isDraft ||
-      after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase() ||
-      typeof after.title !== "string" ||
-      typeof after.body !== "string"
-    ) {
-      throw new Error("Pull request changed while observing CI");
-    }
-    const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
-    if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
-      throw new Error("Pull request description changed while observing CI");
-    return { pullRequest: after, checks, description };
   };
   const startupGate = gateway.rateLimitGate ?? new RateLimitGate();
   const identityHost = host ?? "github.com";
@@ -1079,6 +1117,9 @@ async function createProductionRoleRuntime(
     pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[],
   ): Promise<ReadonlyMap<string, CiObservation | undefined>> => {
     if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
+    const authorities = pending.map((entry) =>
+      captureQueuedCiRefreshAuthority(repository, entry.pullRequestNumber, entry.headSha),
+    );
     const output = new Map<string, CiObservation | undefined>();
     try {
       for (const entry of pending) {
@@ -1163,6 +1204,9 @@ async function createProductionRoleRuntime(
       return output;
     } catch (error) {
       options.metrics?.api("refresh_ci_batch", classifyGhError(error) ? "rate_limited" : "failure");
+      // None of the buffered observations reach storage when the batch throws,
+      // including a FAILED result observed before a later rate-limited entry.
+      for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
       throw error;
     }
   };
@@ -1173,6 +1217,7 @@ async function createProductionRoleRuntime(
     allowDraft = false,
     readGateway = gateway,
   ): Promise<CiObservation | undefined> => {
+    const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, headSha);
     try {
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
@@ -1263,6 +1308,7 @@ async function createProductionRoleRuntime(
       };
     } catch (error) {
       options.metrics?.api("refresh_ci", classifyGhError(error) ? "rate_limited" : "failure");
+      fenceUnresolvedQueuedCiRefresh(authority, error);
       throw error;
     }
   };
@@ -2540,6 +2586,7 @@ async function createProductionRoleRuntime(
           pass.unchanged.add(`${pr.number}:${pr.headSha.toLowerCase()}`);
           return false;
         });
+      const authorities = toRead.map((pr) => captureQueuedCiRefreshAuthority(repository, pr.number, pr.headSha));
       const requested: {
         readonly pr: (typeof pullRequests)[number];
         readonly authority: AutomaticEligibility;
@@ -2586,7 +2633,14 @@ async function createProductionRoleRuntime(
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
       };
-      await Promise.all(Array.from({ length: Math.min(4, toRead.length) }, () => worker()));
+      try {
+        await Promise.all(Array.from({ length: Math.min(4, toRead.length) }, () => worker()));
+      } catch (error) {
+        // A rejected listing discards every buffered candidate, including CI
+        // already observed before another worker's read failed.
+        for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
+        throw error;
+      }
       for (const pr of pullRequests) pass?.listing.set(pr.number, listingKey(pr));
       return requested.flatMap(({ pr, authority, description }) => {
         if (!authority.requested || authority.requestAuthority === undefined) return [];
