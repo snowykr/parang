@@ -694,6 +694,58 @@ test("selected failed CheckRuns alone receive exact-ID REST output and annotatio
   ]);
 });
 
+test("many selected failures share a bounded diagnostic budget without hiding failed CI", async () => {
+  const details: number[] = [];
+  let confirmations = 0;
+  const checks = await getPullRequestRestChecks(
+    fixtureRunner(
+      Array.from({ length: 25 }, (_, index) => checkRun(index + 1, `failure-${index}`, { conclusion: "FAILURE" })),
+      (args) => {
+        const match = args[1]?.match(/^repos\/acme\/widget\/check-runs\/(\d+)$/);
+        if (match) {
+          const id = Number(match[1]);
+          details.push(id);
+          return result(failedDetail(id));
+        }
+        if (args[0] === "pr") confirmations += 1;
+        return undefined;
+      },
+    ),
+    PR,
+    HEAD_SHA,
+  );
+  expect(details).toHaveLength(10);
+  expect(confirmations).toBe(1);
+  expect(checks).toHaveLength(25);
+  expect(checks.every((check) => check.bucket === "fail" && check.needsHuman !== true)).toBeTrue();
+});
+
+test("annotation pages consume the same diagnostic budget and exhaustion leaves failures gating", async () => {
+  let requests = 0;
+  const checks = await getPullRequestRestChecks(
+    fixtureRunner(
+      [checkRun(1, "large", { conclusion: "FAILURE" }), checkRun(2, "other", { conclusion: "FAILURE" })],
+      (args) => {
+        if (args[1]?.includes("/check-runs/")) {
+          requests += 1;
+          if (args[1].includes("/annotations?"))
+            return result(Array.from({ length: 100 }, () => ({ title: null, message: "failure", raw_details: null })));
+          const id = Number(args[1].split("/").at(-1));
+          return result(failedDetail(id, { annotations_count: id === 1 ? 1_000 : 0 }));
+        }
+        return undefined;
+      },
+    ),
+    PR,
+    HEAD_SHA,
+  );
+  expect(requests).toBe(10);
+  expect(checks.map((check) => [check.name, check.bucket, check.needsHuman === true])).toEqual([
+    ["large", "fail", false],
+    ["other", "fail", false],
+  ]);
+});
+
 test("selected failure enrichment rejects wrong identity, wrong head and incomplete annotations", async () => {
   for (const detail of [
     { ...failedDetail(1), id: 2 },
@@ -748,6 +800,20 @@ test("selected failure annotations paginate within their bound without querying 
       HEAD_SHA,
     ),
   ).rejects.toThrow("annotations exceed the supported limit");
+});
+
+test("duplicate null-start reruns follow gh pr checks startedAt ordering rather than a creation-time policy", async () => {
+  // gh 2.106.0 aggregate.go sorts by StartedAt, not createdAt. This observer
+  // mirrors that PR view rather than inventing a stricter rerun admission rule.
+  const nodes = [
+    checkRun(2, "CI", { status: "QUEUED", conclusion: null, startedAt: null }),
+    checkRun(1, "CI", { startedAt: "2026-10-13T05:00:00Z" }),
+  ];
+  for (const observe of checkObservers) {
+    const checks = await observe(fixtureRunner(nodes), PR, HEAD_SHA);
+    expect(checks).toHaveLength(1);
+    expect(checks[0]).toMatchObject({ name: "CI", state: "SUCCESS", bucket: "pass", running: false });
+  }
 });
 
 test("both modes reject head and base drift after collection, including null and empty rollups", async () => {

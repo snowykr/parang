@@ -161,7 +161,9 @@ async function enrichFailedCheckRun(
   headSha: string,
   id: number,
   mapped: PullRequestCheck,
+  budget: { remaining: number },
 ): Promise<PullRequestCheck> {
+  budget.remaining -= 1;
   const check = object(
     parseJson((await run(["api", `repos/${repositorySlug(pr)}/check-runs/${id}`, "--method", "GET"])).stdout),
   );
@@ -183,6 +185,9 @@ async function enrichFailedCheckRun(
   const annotations: unknown[] = [];
   for (let page = 1; annotations.length < annotationsCount; page += 1) {
     if (page > 10) throw new Error("check-run annotation pagination exceeded the supported limit");
+    // Diagnostics are optional: unclassified failures remain failures, never passes.
+    if (budget.remaining === 0) return mapped;
+    budget.remaining -= 1;
     const pageValues = array(
       parseJson(
         (
@@ -786,10 +791,12 @@ async function observePullRequestChecks(
 ): Promise<readonly PullRequestCheck[]> {
   const selected = await collectPullRequestRollup(run, pr, expectedHeadSha);
   const checks: PullRequestCheck[] = [];
+  // Share the cap across detail and annotation requests, not separately per check.
+  const diagnosticBudget = { remaining: 10 };
   for (const { check, databaseId } of selected.contexts) {
     checks.push(
-      enrich && check.bucket === "fail" && databaseId !== null
-        ? await enrichFailedCheckRun(run, pr, selected.head, databaseId, check)
+      enrich && check.bucket === "fail" && databaseId !== null && diagnosticBudget.remaining > 0
+        ? await enrichFailedCheckRun(run, pr, selected.head, databaseId, check, diagnosticBudget)
         : check,
     );
   }
