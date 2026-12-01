@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
@@ -721,23 +722,38 @@ for (const column of ["enabled", "listed"] as const) {
 
 for (const column of ["enabled", "listed"] as const) {
   for (const running of [false, true]) {
-    test(`startup alone continues exact ${column} OFF auto-self running=${running} but needs fresh canonical CI to claim`, () => {
+    test(`startup rotates the pre-observation-contract identity and continues exact ${column} OFF auto-self running=${running} only with fresh passing CI`, () => {
       const database = new ParangDatabase(":memory:");
       try {
         const repositories = new Repositories(database);
         const policyDigest = gjcReviewPolicyDigest();
-        repositories.upsertRepository({ ...autoSelfRepository, policyDigest });
+        // Reproduce the actual canonical identity before the observation contract
+        // marker, including ciSource, rather than seeding an arbitrary old hash.
+        const preMarkerConfigId = sha256Hex(
+          canonicalizeJson({
+            repository: {
+              ...repository,
+              enabled: true,
+              requirePassedCi: true,
+              requiredCiChecks: [],
+              ciSource: "rest_check_runs",
+            },
+            githubHost: autoSelfPrincipal.host,
+            reviewPolicy: { policyBinding: gjcReviewPolicyBinding(), policyBindingDigest: policyDigest },
+          }),
+        );
+        repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: preMarkerConfigId, policyDigest });
         const request = autoSelfRequest();
         repositories.upsertReviewRequest(request);
         repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED", undefined, false, undefined, {
-          reviewConfigId: reviewIdentity.reviewConfigId,
+          reviewConfigId: preMarkerConfigId,
           policyDigest,
         });
         const initial = repositories.enqueueReviewForPassedHead(
           repository.id,
           7,
           request.headSha,
-          { ...autoSelfIdentity(), policyDigest },
+          { ...autoSelfIdentity(), reviewConfigId: preMarkerConfigId, policyDigest },
           undefined,
           false,
           17,
@@ -751,6 +767,7 @@ for (const column of ["enabled", "listed"] as const) {
         const projection = database.sqlite.query("SELECT * FROM review_requests").all();
         const snapshots = database.sqlite.query("SELECT * FROM ci_snapshots").all();
         const target = policyReviewConfigId(repositories.getRepository(repository.id)!, autoSelfPrincipal.host);
+        expect(target).not.toBe(preMarkerConfigId);
         expect(repositories.reconcileRepositoryPolicyAtStartup(repository.id, autoSelfPrincipal.host)).toBeTrue();
         const replacement = repositories.getActiveReviewJobForHead(repository.id, 7, request.headSha);
         expect(replacement).toMatchObject({
@@ -776,6 +793,18 @@ for (const column of ["enabled", "listed"] as const) {
         expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(snapshots);
         expect(repositories.claimNextReviewJob()).toBeNull();
         expect(repositories.reconcileRepositoryPolicyAtStartup(repository.id, autoSelfPrincipal.host)).toBeFalse();
+        for (const [status, ciRunning] of [
+          ["FAILED", false],
+          ["PENDING", false],
+          ["PENDING", true],
+          ["PASSED", true],
+        ] as const) {
+          repositories.recordCiSnapshot(repository.id, 7, request.headSha, status, undefined, ciRunning, undefined, {
+            reviewConfigId: target,
+            policyDigest,
+          });
+          expect(repositories.claimNextReviewJob()).toBeNull();
+        }
         repositories.recordCiSnapshot(repository.id, 7, request.headSha, "PASSED", undefined, false, undefined, {
           reviewConfigId: target,
           policyDigest,

@@ -27,6 +27,7 @@ import {
   requiredEnvironment,
 } from "./daemon/process.js";
 import { type ReviewWorkerRuntime, startReviewWorkerLifecycle } from "./daemon/review-worker.js";
+import { reconcileRepositoryPolicies } from "./daemon/run.js";
 
 async function lstatOrAbsent(path: string) {
   try {
@@ -108,6 +109,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     const repositories = new Repositories(database, {
       notifyReviewFailures: notificationTargetsConfigured(process.env),
     });
+    reconcileRepositoryPolicies(config, repositories);
     const workspaceMetadata = await lstatOrAbsent(workspaceRoot);
     const workspaceRootIsSafe =
       workspaceMetadata !== undefined && !workspaceMetadata.isSymbolicLink() && workspaceMetadata.isDirectory();

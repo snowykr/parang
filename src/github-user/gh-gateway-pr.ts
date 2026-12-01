@@ -695,7 +695,10 @@ function selectRollupContexts(values: readonly unknown[]): readonly SelectedRoll
   );
   const seen = new Set<string>();
   return occurrences
-    .filter(({ key }) => {
+    .filter(({ key, check, databaseId, startedAt }) => {
+      // An unfinished null-start check cannot be proved stale: CheckRun has no
+      // creation timestamp. Preserve it alongside the latest dated occurrence.
+      if (databaseId !== null && check.running && startedAt === -Infinity) return true;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;

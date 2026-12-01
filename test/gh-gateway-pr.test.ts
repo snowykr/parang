@@ -7,7 +7,7 @@ import {
   listOpenPullRequests,
 } from "../src/github-user/gh-gateway-pr.js";
 import type { CommandResult } from "../src/github-user/types.js";
-import { ciAuthorizationFingerprint, ciStatus } from "../src/runtime/production-command.js";
+import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../src/runtime/production-command.js";
 
 const HEAD_SHA = "a".repeat(40);
 const BASE_SHA = "b".repeat(40);
@@ -490,7 +490,9 @@ test("legacy statuses count separately from same-named check runs and preserve t
       fixtureRunner([
         legacyStatus("build", "FAILURE"),
         { ...legacyStatus("build"), createdAt: "2026-08-31T09:00:00Z" },
+        legacyStatus("build", "PENDING"),
         checkRun(1, "build"),
+        checkRun(2, "build", { startedAt: null, status: "QUEUED", conclusion: null, completedAt: null }),
         legacyStatus("pending", "PENDING"),
         legacyStatus("expected", "EXPECTED"),
         legacyStatus("error", "ERROR"),
@@ -501,11 +503,14 @@ test("legacy statuses count separately from same-named check runs and preserve t
     expect(checks.map((check) => [check.name, check.bucket, check.running])).toEqual([
       ["build", "pass", false],
       ["build", "fail", false],
+      ["build", "pending", true],
       ["pending", "pending", true],
       ["expected", "pending", true],
       ["error", "fail", false],
     ]);
+    expect(checks.filter((check) => check.bucket === "fail")).toHaveLength(2);
     expect(ciStatus({ requiredCiChecks: ["build"] }, checks)).toBe("FAILED");
+    expect(ciProofPassed({ requiredCiChecks: ["build"] }, checks)).toBeFalse();
   }
 });
 
@@ -802,17 +807,26 @@ test("selected failure annotations paginate within their bound without querying 
   ).rejects.toThrow("annotations exceed the supported limit");
 });
 
-test("duplicate null-start reruns follow gh pr checks startedAt ordering rather than a creation-time policy", async () => {
-  // gh 2.106.0 aggregate.go sorts by StartedAt, not createdAt. This observer
-  // mirrors that PR view rather than inventing a stricter rerun admission rule.
-  const nodes = [
-    checkRun(2, "CI", { status: "QUEUED", conclusion: null, startedAt: null }),
-    checkRun(1, "CI", { startedAt: "2026-10-13T05:00:00Z" }),
-  ];
+test("both modes preserve unfinished null-start duplicates rather than treating unknown start times as stale", async () => {
   for (const observe of checkObservers) {
-    const checks = await observe(fixtureRunner(nodes), PR, HEAD_SHA);
-    expect(checks).toHaveLength(1);
-    expect(checks[0]).toMatchObject({ name: "CI", state: "SUCCESS", bucket: "pass", running: false });
+    for (const status of ["QUEUED", "WAITING", "PENDING", "REQUESTED", "IN_PROGRESS"]) {
+      const unfinished = checkRun(1, "CI", { status, conclusion: null, startedAt: null, completedAt: null });
+      const success = checkRun(2, "CI", { startedAt: "2026-10-13T05:00:00Z" });
+      for (const nodes of [
+        [unfinished, success],
+        [success, unfinished],
+      ]) {
+        const checks = await observe(fixtureRunner(nodes), PR, HEAD_SHA);
+        expect(checks.map((check) => [check.name, check.state, check.bucket, check.running])).toEqual([
+          ["CI", "SUCCESS", "pass", false],
+          ["CI", status, "pending", true],
+        ]);
+        for (const policy of [{ requiredCiChecks: ["CI"] }, { requiredCiChecks: [] }]) {
+          expect(ciStatus(policy, checks)).toBe("PENDING");
+          expect(ciProofPassed(policy, checks)).toBeFalse();
+        }
+      }
+    }
   }
 });
 
