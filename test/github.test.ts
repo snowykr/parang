@@ -366,7 +366,6 @@ test("routine pull request checks use the PR rollup and selected failed-run diag
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
   await expect(gateway.getPullRequestChecks({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
-    { name: "lint", state: "IN_PROGRESS", bucket: "pending", link: "https://ci/lint", workflow: null, running: true },
     {
       name: "unit",
       state: "FAILURE",
@@ -376,6 +375,7 @@ test("routine pull request checks use the PR rollup and selected failed-run diag
       running: false,
       needsHuman: true,
     },
+    { name: "lint", state: "IN_PROGRESS", bucket: "pending", link: "https://ci/lint", workflow: null, running: true },
   ]);
   expect(calls.map((args) => args.slice(0, 2))).toEqual([
     ["api", "graphql"],

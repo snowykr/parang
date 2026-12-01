@@ -41,8 +41,8 @@ export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, git
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],
         ciSource: repository.ciSource ?? "rest_check_runs",
-        // Invalidate CI evidence observed before PR-rollup scoping, regardless of source.
-        ciObservationContract: "pr-rollup-v1",
+        // Reject evidence from commit-wide selection or client-side rollup supersession.
+        ciObservationContract: "pr-rollup-v2",
       },
       githubHost,
       reviewPolicy: {

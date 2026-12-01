@@ -39,7 +39,7 @@ test("policy identity binds analysis protocol, prompt digest and enforced tool p
       requirePassedCi: true,
       requiredCiChecks: [],
       ciSource: "rest_check_runs",
-      ciObservationContract: "pr-rollup-v1",
+      ciObservationContract: "pr-rollup-v2",
     },
     githubHost: "github.com",
     reviewPolicy: {

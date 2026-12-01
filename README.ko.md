@@ -138,7 +138,7 @@ parang config validate "$HOME/.config/parang/config.toml"
 
 저장소와 저장소 설정, 동시 실행 수는 DB에 저장되며 대시보드나 `parang repo ...`, `parang runtime concurrency ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패로 끝나면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`. 예외는 POST 결과가 아직 확정되지 않은 리뷰(`publication_reconciliation`)입니다. 나중에 게시된 것으로 밝혀질 수 있기 때문이며, reconciliation이 POST가 없었다고 확인하면 그때의 `publication_absent` 실패를 알립니다. 취소된 리뷰는 알리지 않습니다.
 
-**GitHub Enterprise 지원 범위:** 두 CI 모드 모두 GraphQL 접근과 `WorkflowRun.event`를 제공하는 스키마가 필요합니다. 이 필드가 없는 구형 스키마는 지원하지 않습니다. `providers.github.apiUrl` 설정만으로 서버 호환성을 보장하지 않으며, 지원하지 않는 쿼리는 REST 대체 경로나 통과 근거 없이 CI 관측을 실패시킵니다. `config validate`는 로컬 설정만 검사하며 원격 스키마를 검증하지 않습니다.
+**GitHub Enterprise:** 두 CI 모드 모두 PR status-check rollup에 대한 GraphQL 접근이 필요합니다. `providers.github.apiUrl` 설정만으로 서버 호환성을 보장하지 않으며, 지원하지 않는 쿼리는 REST 대체 경로나 통과 근거 없이 CI 관측을 실패시킵니다. `config validate`는 로컬 설정만 검사하며 원격 스키마를 검증하지 않습니다.
 
 ### 3. 인증과 실행 환경
 

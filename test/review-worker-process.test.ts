@@ -44,6 +44,8 @@ async function exited(child: ReturnType<typeof Bun.spawn>): Promise<number> {
 
 test.each([
   "pre_marker",
+  "pr_rollup_v1_default",
+  "pr_rollup_v1_graphql",
   "both_null",
   "config_null",
   "digest_null",
@@ -64,28 +66,31 @@ test.each([
       name: "widget",
       defaultBranch: "main",
       enabled: true,
-      ciSource: "graphql_status_check_rollup" as const,
+      ciSource:
+        legacyCiIdentity === "pr_rollup_v1_default"
+          ? ("rest_check_runs" as const)
+          : ("graphql_status_check_rollup" as const),
     };
     const policyDigest = gjcReviewPolicyDigest();
-    // Reproduce the previous canonical payload, including the persisted CI
-    // source, with only ciObservationContract: "pr-rollup-v1" absent.
-    const preMarkerConfigId = sha256Hex(
+    // Reconstruct the previous payload explicitly: either unversioned CI or
+    // v1 client-side supersession. Never derive historical identity from the current helper.
+    const previousConfigId = sha256Hex(
       canonicalizeJson({
         repository: {
           ...repository,
           requirePassedCi: true,
           requiredCiChecks: [],
+          ...(legacyCiIdentity.startsWith("pr_rollup_v1") ? { ciObservationContract: "pr-rollup-v1" } : {}),
         },
         githubHost: "github.com",
         reviewPolicy: { policyBinding: gjcReviewPolicyBinding(), policyBindingDigest: policyDigest },
       }),
     );
     const reviewConfigId = policyReviewConfigId(repository, "github.com");
-    expect(reviewConfigId).not.toBe(preMarkerConfigId);
     repositories.upsertRepository({
       ...repository,
       githubHost: "github.com",
-      reviewConfigId: preMarkerConfigId,
+      reviewConfigId: previousConfigId,
       policyDigest,
     });
     const description = createDescriptionObservationV1({ title: "Worker first", body: "Do not trust pre-rollup CI" });
@@ -93,7 +98,7 @@ test.each([
     const baseSha = "b".repeat(40);
     const initial = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
       baseSha,
-      reviewConfigId: preMarkerConfigId,
+      reviewConfigId: previousConfigId,
       policyDigest,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
@@ -103,7 +108,7 @@ test.each([
     // v83 added nullable snapshot policy columns without backfilling old CI.
     // Keep the valid admitted job and old repository identity intact: startup
     // must rotate that job without treating any unbound PASS as current CI.
-    if (legacyCiIdentity !== "pre_marker") {
+    if (["both_null", "config_null", "digest_null"].includes(legacyCiIdentity)) {
       database.sqlite
         .query("UPDATE ci_snapshots SET review_config_id = ?, policy_digest = ?")
         .run(
@@ -180,6 +185,10 @@ try {
         return false;
       }
     }, "worker-only metrics readiness");
+    await until(
+      async () => (await records()).filter((event) => event.type === "poll").length >= 6,
+      "initial worker claim pump turns",
+    );
     expect(repositories.getRepository(repository.id)?.reviewConfigId).toBe(reviewConfigId);
     const replacement = repositories.getActiveReviewJobForHead(repository.id, 7, headSha);
     expect(replacement).toMatchObject({
@@ -190,6 +199,7 @@ try {
       baseSha,
       requestAuthority: "assignment",
     });
+    expect(reviewConfigId).not.toBe(previousConfigId);
     expect(replacement?.id).not.toBe(initial.id);
     expect(
       database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(initial.id),
@@ -214,7 +224,7 @@ try {
         state: "QUEUED",
       });
     };
-    await expectNoClaim(); // The retained pre-marker PASSED must not unlock the new policy.
+    await expectNoClaim(); // The retained older-contract PASSED must not unlock the new policy.
     for (const [status, running] of [
       ["FAILED", false],
       ["PENDING", false],
