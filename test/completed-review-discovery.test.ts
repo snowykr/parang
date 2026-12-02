@@ -47,7 +47,6 @@ function review(state: string, commitId: string, submittedAt = reviewAt): PullRe
 
 function canonicalBody(headSha: string): string {
   return renderFormalReview({
-    publisherLogin: "reviewer",
     verdict: "APPROVED",
     summary: "Read-only analysis completed.",
     findings: [],

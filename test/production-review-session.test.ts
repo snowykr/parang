@@ -39,6 +39,7 @@ import {
 import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
+import { makeDescriptionSnapshotKey, publicationMarkerV2 } from "../src/storage/repository-types.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { activeReviewJobs, deferClaimedReview } from "./fixtures/repositories.js";
@@ -379,7 +380,6 @@ test.each([
         baseSha,
         evidenceDigest: "e".repeat(64),
         marker: `<!-- parang:pub.v2:${"d".repeat(64)} -->`,
-        publisherLogin: "reviewer",
       }),
     };
     const description = createDescriptionObservationV1(pullRequest);
@@ -1227,7 +1227,7 @@ test.each([
   "publisher ID switch during analysis",
   "fresh identity HTTP 403",
   "fresh identity HTTP 503",
-] as const)("#173 production publisher signature: %s", async (scenario) => {
+] as const)("production fixed footer preserves publication identity checks: %s", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1383,32 +1383,22 @@ test.each([
       event: scenario === "REQUEST_CHANGES" ? "REQUEST_CHANGES" : scenario === "COMMENT" ? "COMMENT" : "APPROVE",
       commit_id: headSha,
     });
-    const expectedFooter =
-      scenario === "credential-shaped publisher login"
-        ? `parang @${Array.from(publisherLogin, (character) => `&#${character.charCodeAt(0)};`).join("")}`
-        : `parang @${publisherLogin}`;
     const postedFooter = post.body
       .replace(/<!--[\s\S]*?-->/g, "")
       .trimEnd()
       .split("\n")
       .at(-1)!;
-    expect(postedFooter.replace(/&#(\d+);/g, (_, value: string) => String.fromCodePoint(Number(value)))).toBe(
-      `parang @${publisherLogin}`,
-    );
-    expect(
-      post.body
-        .replace(/<!--[\s\S]*?-->/g, "")
-        .trimEnd()
-        .split("\n")
-        .at(-1),
-    ).toBe(expectedFooter);
-    expect(post.body.match(/^parang @[^\n]+$/gm)).toEqual([expectedFooter]);
+    expect(postedFooter).toBe("Reviewed with parang");
+    expect(post.body.match(/^Reviewed with parang$/gm)).toEqual(["Reviewed with parang"]);
+    expect(post.body).toMatch(/\n\nReviewed with parang\n\n<!-- parang:pub\.v2:[0-9a-f]{64} -->$/);
+    expect(post.body).not.toContain("@");
+    expect(post.body).not.toContain("&#");
+    expect(post.body).not.toContain(publisherLogin);
     expect(post.body.match(/<!--/g)).toHaveLength(1);
     expect(post.body.match(/<!-- parang:pub\.v2:/g)).toHaveLength(1);
     expect(post.body).not.toContain(`parang @${pullRequest.authorLogin}`);
     expect(post.body).not.toContain(`parang @${requesterLogin}`);
-    if (scenario === "same-ID login rename during analysis")
-      expect(post.body).not.toContain("parang @AuthenticatedPublisher");
+    if (scenario === "same-ID login rename during analysis") expect(post.body).not.toContain("AuthenticatedPublisher");
     expect(database.sqlite.query("SELECT body, body_digest FROM review_publication_intents").get()).toEqual({
       body: post.body,
       body_digest: sha256Hex(post.body),
@@ -1418,7 +1408,10 @@ test.each([
   }
 }, 15_000);
 
-test("scheduler retries a pre-POST transient deferral with the original sealed native payload despite needs-human context drift", async () => {
+test.each([
+  "current",
+  "historical",
+] as const)("scheduler retries the immutable %s sealed native footer despite needs-human context drift", async (footerVersion) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1483,6 +1476,47 @@ test("scheduler retries a pre-POST transient deferral with the original sealed n
     const execute = async (claimed: ReviewJob) => {
       claims.push(claimed.claimToken!);
       epochs.push(claimed.evidenceEpoch);
+      if (footerVersion === "historical" && claims.length === 1) {
+        const identity = {
+          channel: "review" as const,
+          repositoryId: repository.id,
+          pullRequestNumber: claimed.pullRequestNumber,
+          headSha: claimed.headSha,
+          baseSha: claimed.baseSha,
+          verdict: "APPROVED" as const,
+          evidenceEpoch: claimed.evidenceEpoch!,
+          requestEpoch: claimed.requestEpoch!,
+          ciFingerprint: claimed.ciFingerprint!,
+          reviewConfigId: claimed.reviewConfigId,
+          policyDigest: claimed.policyDigest!,
+          observedDescriptionDigest: claimed.observedDescriptionDigest!,
+          projectionDigest: claimed.projectionDigest!,
+          descriptionSnapshotKey: makeDescriptionSnapshotKey({
+            repositoryId: repository.id,
+            pullRequestNumber: claimed.pullRequestNumber,
+            headSha: claimed.headSha,
+            baseSha: claimed.baseSha,
+            observedDescriptionDigest: claimed.observedDescriptionDigest!,
+          }),
+        };
+        // Insert historical bytes through the real immutable seal boundary, never
+        // rewrite a stored body or its digest to simulate an older renderer.
+        const body = `## Verdict\n\n**APPROVED**\n\nOriginal sealed synthesis.\n\nparang @reviewer\n\n${publicationMarkerV2(identity)}`;
+        repositories.materializePublicationIntentV2({
+          ...identity,
+          body,
+          publisherUserId: "101",
+          publisherLogin: "reviewer",
+          publisherHost: "github.com",
+          nativeAuthority: {
+            jobId: claimed.id,
+            jobClaimToken: claimed.claimToken!,
+            sourceSnapshotDigest: sha256Hex("historical source snapshot"),
+            acceptedSynthesisDigest: sha256Hex("historical accepted synthesis"),
+            bodyDigest: sha256Hex(body),
+          },
+        });
+      }
       return runtime.executeReview(claimed);
     };
     expect(await runOneReview(repositories, execute)).toBeTrue();
@@ -1511,8 +1545,10 @@ test("scheduler retries a pre-POST transient deferral with the original sealed n
         .trimEnd()
         .split("\n")
         .at(-1),
-    ).toBe("parang @reviewer");
-    expect(sealed!.body.match(/^parang @reviewer$/gm)).toHaveLength(1);
+    ).toBe(footerVersion === "historical" ? "parang @reviewer" : "Reviewed with parang");
+    const expectedFooter = footerVersion === "historical" ? "parang @reviewer" : "Reviewed with parang";
+    expect(sealed!.body.split("\n").filter((line) => line === expectedFooter)).toEqual([expectedFooter]);
+    if (footerVersion === "historical") expect(sealed!.body).not.toContain("Reviewed with parang");
     expect(sealed!.body.match(/<!-- parang:pub\.v2:/g)).toHaveLength(1);
     expect(sealed!.body_digest).toBe(sha256Hex(sealed!.body));
     changedContext = true;
@@ -1521,8 +1557,8 @@ test("scheduler retries a pre-POST transient deferral with the original sealed n
       .query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?")
       .run("2000-01-01T00:00:00.000Z", job.id);
     expect(await runOneReview(repositories, execute)).toBeTrue();
-    expect(launches).toBe(1);
-    expect(worktrees).toBe(1);
+    expect(launches).toBe(footerVersion === "historical" ? 0 : 1);
+    expect(worktrees).toBe(footerVersion === "historical" ? 0 : 1);
     expect(claims).toHaveLength(2);
     expect(claims[0]).not.toBe(claims[1]);
     expect(epochs[0]).toBe(epochs[1]);
@@ -1530,9 +1566,9 @@ test("scheduler retries a pre-POST transient deferral with the original sealed n
     expect(readPayload()).toEqual(sealed);
     expect(await runOneReview(repositories, execute)).toBeFalse();
     expect(postedBodies).toHaveLength(1);
-    expect(launches).toBe(1);
-    expect(worktrees).toBe(1);
-    expect(postedBodies[0]!.match(/^parang @reviewer$/gm)).toHaveLength(1);
+    expect(launches).toBe(footerVersion === "historical" ? 0 : 1);
+    expect(worktrees).toBe(footerVersion === "historical" ? 0 : 1);
+    expect(postedBodies[0]!.split("\n").filter((line) => line === expectedFooter)).toEqual([expectedFooter]);
     expect(postedBodies[0]!.match(/<!-- parang:pub\.v2:/g)).toHaveLength(1);
     expect(sealed!.body_digest).toBe(sha256Hex(postedBodies[0]!));
     expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({

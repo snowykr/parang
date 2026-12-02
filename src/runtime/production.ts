@@ -2033,7 +2033,7 @@ async function createProductionRoleRuntime(
             if (publisher.id !== viewer.id)
               return detailFailure("request_not_active", "Authenticated publishing account changed.", "stale_request");
             try {
-              return await analyzedPayload(first.result.stdout, worktree.path, publisher.login);
+              return await analyzedPayload(first.result.stdout, worktree.path);
             } catch (error) {
               if (reviewAborter.signal.aborted) throw error;
               diagnosticError = error;
@@ -2042,7 +2042,7 @@ async function createProductionRoleRuntime(
           };
           // Parsing, citation validation and rendering of a finished session's
           // result: any failure here is the analysis's, never publication's.
-          const analyzedPayload = async (stdout: string, reviewWorktreePath: string, publisherLogin: string) => {
+          const analyzedPayload = async (stdout: string, reviewWorktreePath: string) => {
             diagnostics?.stage("parse");
             const parsedAnalysis = parseNativeReviewAnalysis(stdout, job.headSha, job.baseSha);
             diagnostics?.stage("citations");
@@ -2096,7 +2096,6 @@ async function createProductionRoleRuntime(
               analysis,
               sourceSnapshotDigest,
               publicationMarker,
-              publisherLogin,
               coherent.checks.map(({ name, state, bucket, link }) => ({ name, state, bucket, link })),
             );
             return {
