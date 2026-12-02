@@ -290,7 +290,18 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             projectionDigest: coherent.description.projection.projectionDigest,
             intentProjection: coherent.description.projection,
           };
-          if (persistCiObservationSnapshot(options.repositories, observation) === undefined) return undefined;
+          if (persistCiObservationSnapshot(options.repositories, observation) === undefined) {
+            // A newer CI snapshot must remain untouched, but CI does not authorize
+            // this explicit manual retry. Still refuse competing work before
+            // recording description evidence; admission rechecks atomically below.
+            const disposition = options.repositories.operatorRetryDisposition(
+              retry.jobId,
+              undefined,
+              pullRequest.headRefOid,
+              retry.unresolvedPostHead !== undefined,
+            );
+            if (disposition.outcome !== "retryable") return undefined;
+          }
           options.repositories.insertOrGetReviewDescriptionSnapshot({
             repositoryId: observation.repositoryId,
             pullRequestNumber: observation.pullRequestNumber,

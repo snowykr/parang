@@ -2199,6 +2199,107 @@ test("repository policy patches merge with the authoritative row after interleav
   }
 });
 
+test("operator retry admits manual work when only an identical current-bound PASS advances its CI cursor", async () => {
+  const checks: readonly PullRequestCheck[] = [
+    { name: "Unit tests", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
+  ];
+  let release!: () => void;
+  let reached!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const confirming = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  const fixture = productionCliRequestFixture(checks, true, async () => {
+    reached();
+    await held;
+  });
+  let retrySettled: Promise<void> | undefined;
+  try {
+    const failed = seedFailedManualReview(fixture);
+    const ciFingerprint = ciAuthorizationFingerprint(fixture.repository, fixture.headSha, fixture.baseSha, checks);
+    const recordPassedSnapshot = () =>
+      fixture.repositories.recordCiSnapshot(
+        fixture.repository.id,
+        7,
+        fixture.headSha,
+        "PASSED",
+        undefined,
+        false,
+        ciFingerprint,
+        fixture.storedRepository,
+      );
+    const initialSnapshotId = recordPassedSnapshot();
+    expect(fixture.repositories.captureCiObservationCursor(fixture.repository.id, 7)).toBe(initialSnapshotId);
+    const jobsBefore = fixture.database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all();
+    const requestsBefore = fixture.database.sqlite.query("SELECT * FROM review_requests ORDER BY rowid").all();
+    const descriptionsBefore = fixture.database.sqlite
+      .query("SELECT * FROM review_description_snapshots ORDER BY rowid")
+      .all();
+    let enqueueCalls = 0;
+    const enqueue = fixture.repositories.enqueueReviewForPassedHead.bind(fixture.repositories);
+    fixture.repositories.enqueueReviewForPassedHead = (...args) => {
+      enqueueCalls += 1;
+      return enqueue(...args);
+    };
+
+    const retry = fixture.api.retryReview!(failed.id);
+    retrySettled = retry.then(
+      () => undefined,
+      () => undefined,
+    );
+    await confirming;
+    // The only concurrent producer appends evidence: no automatic request,
+    // live job, description change, or other admission state is introduced.
+    const newerSnapshotId = recordPassedSnapshot();
+    expect(newerSnapshotId).not.toBe(initialSnapshotId);
+    expect(fixture.database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all()).toEqual(jobsBefore);
+    expect(fixture.database.sqlite.query("SELECT * FROM review_requests ORDER BY rowid").all()).toEqual(requestsBefore);
+    expect(fixture.database.sqlite.query("SELECT * FROM review_description_snapshots ORDER BY rowid").all()).toEqual(
+      descriptionsBefore,
+    );
+    expect(
+      fixture.database.sqlite
+        .query(
+          "SELECT head_sha, status, running, authorization_fingerprint, review_config_id, policy_digest FROM ci_snapshots WHERE id IN (?, ?) ORDER BY rowid",
+        )
+        .all(initialSnapshotId, newerSnapshotId),
+    ).toEqual([
+      {
+        head_sha: fixture.headSha,
+        status: "PASSED",
+        running: 0,
+        authorization_fingerprint: ciFingerprint,
+        review_config_id: fixture.storedRepository.reviewConfigId,
+        policy_digest: gjcReviewPolicyDigest(),
+      },
+      {
+        head_sha: fixture.headSha,
+        status: "PASSED",
+        running: 0,
+        authorization_fingerprint: ciFingerprint,
+        review_config_id: fixture.storedRepository.reviewConfigId,
+        policy_digest: gjcReviewPolicyDigest(),
+      },
+    ]);
+    const ciBefore = fixture.database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all();
+
+    release();
+    expect(await retry).toBe("requeued");
+    expect(enqueueCalls).toBe(1);
+    expect(
+      fixture.database.sqlite.query("SELECT id, state, request_authority FROM review_jobs ORDER BY id").all(),
+    ).toEqual([{ id: failed.id, state: "QUEUED", request_authority: "manual" }]);
+    expect(fixture.repositories.captureCiObservationCursor(fixture.repository.id, 7)).toBe(newerSnapshotId);
+    expect(fixture.database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciBefore);
+  } finally {
+    release();
+    await retrySettled;
+    fixture.database.close();
+  }
+});
+
 test("operator retry cannot overwrite newer CI or description evidence while its coherent PASS is buffered", async () => {
   const checks: readonly PullRequestCheck[] = [
     { name: "Unit tests", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },

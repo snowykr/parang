@@ -2009,8 +2009,31 @@ async function createProductionRoleRuntime(
             }
             if (first.kind !== "ended") throw new Error("review analysis monitor ended unexpectedly");
             reviewAborter.signal.throwIfAborted();
+            let publisher: Awaited<ReturnType<GhGateway["verifyUser"]>>;
             try {
-              return await analyzedPayload(first.result.stdout, worktree.path);
+              publisher = await gateway.verifyUser(credential.login);
+            } catch (error) {
+              reviewAborter.signal.throwIfAborted();
+              const deferred = deferredGitHubRead(error);
+              if (deferred !== undefined) return deferred;
+              const detail = {
+                phase: "publication",
+                code: "publication_prepost_transient",
+                error: (error instanceof Error ? error.message : String(error))
+                  .replace(/[\u0000-\u001F\u007F]/g, " ")
+                  .trim()
+                  .slice(0, 2_000),
+              } as const;
+              diagnosticOutcome = "deferred";
+              return {
+                detail,
+                completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "publication"),
+              };
+            }
+            if (publisher.id !== viewer.id)
+              return detailFailure("request_not_active", "Authenticated publishing account changed.", "stale_request");
+            try {
+              return await analyzedPayload(first.result.stdout, worktree.path, publisher.login);
             } catch (error) {
               if (reviewAborter.signal.aborted) throw error;
               diagnosticError = error;
@@ -2019,7 +2042,7 @@ async function createProductionRoleRuntime(
           };
           // Parsing, citation validation and rendering of a finished session's
           // result: any failure here is the analysis's, never publication's.
-          const analyzedPayload = async (stdout: string, reviewWorktreePath: string) => {
+          const analyzedPayload = async (stdout: string, reviewWorktreePath: string, publisherLogin: string) => {
             diagnostics?.stage("parse");
             const parsedAnalysis = parseNativeReviewAnalysis(stdout, job.headSha, job.baseSha);
             diagnostics?.stage("citations");
@@ -2073,6 +2096,7 @@ async function createProductionRoleRuntime(
               analysis,
               sourceSnapshotDigest,
               publicationMarker,
+              publisherLogin,
               coherent.checks.map(({ name, state, bucket, link }) => ({ name, state, bucket, link })),
             );
             return {

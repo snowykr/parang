@@ -379,6 +379,7 @@ test.each([
         baseSha,
         evidenceDigest: "e".repeat(64),
         marker: `<!-- parang:pub.v2:${"d".repeat(64)} -->`,
+        publisherLogin: "reviewer",
       }),
     };
     const description = createDescriptionObservationV1(pullRequest);
@@ -1217,6 +1218,206 @@ test("rate-limited startup refreshes stable publisher identity before publishing
   }
 });
 
+test.each([
+  "APPROVE",
+  "REQUEST_CHANGES",
+  "COMMENT",
+  "same-ID login rename during analysis",
+  "credential-shaped publisher login",
+  "publisher ID switch during analysis",
+  "fresh identity HTTP 403",
+  "fresh identity HTTP 503",
+] as const)("#173 production publisher signature: %s", async (scenario) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories);
+    const requesterLogin = "Requester";
+    let publisherLogin =
+      scenario === "credential-shaped publisher login" ? `sk-${"a".repeat(20)}` : "AuthenticatedPublisher";
+    let publisherId = 101;
+    let analysisFinished = false;
+    let launches = 0;
+    let freshIdentityReads = 0;
+    const posts: { event: string; commit_id: string; body: string }[] = [];
+    const prView = () =>
+      JSON.stringify({
+        ...JSON.parse(heldReviewPullRequestJson()),
+        reviewRequests: scenario === "COMMENT" ? [] : [{ __typename: "User", login: publisherLogin }],
+      });
+    const runner: CommandRunner = async ({ command, args, stdin }) => {
+      if (command !== "gh")
+        return {
+          exitCode: 0,
+          stdout: "expected code",
+          stdoutBytes: new TextEncoder().encode("expected code"),
+          stderr: "",
+        };
+      if (args[0] === "api" && args[1] === "user") {
+        if (analysisFinished) {
+          freshIdentityReads += 1;
+          if (scenario === "fresh identity HTTP 403")
+            return { exitCode: 1, stdout: "", stderr: "HTTP 403: API rate limit exceeded; retry after 60" };
+          if (scenario === "fresh identity HTTP 503")
+            return { exitCode: 1, stdout: "", stderr: "HTTP 503: Service Unavailable" };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ id: publisherId, login: publisherLogin }), stderr: "" };
+      }
+      if (args.includes("POST")) {
+        expect(args[1]).toBe("repos/acme/widget/pulls/7/reviews");
+        const post = JSON.parse(String(stdin));
+        posts.push(post);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: 123,
+            commit_id: post.commit_id,
+            state:
+              post.event === "COMMENT"
+                ? "COMMENTED"
+                : post.event === "REQUEST_CHANGES"
+                  ? "CHANGES_REQUESTED"
+                  : "APPROVED",
+            submitted_at: new Date().toISOString(),
+            user: { id: publisherId, login: publisherLogin },
+            body: post.body,
+          }),
+          stderr: "",
+        };
+      }
+      if (args.some((arg) => arg.includes("/timeline?")))
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            [
+              {
+                event: "review_requested",
+                actor: { login: requesterLogin },
+                requested_reviewer: { login: publisherLogin },
+                created_at: job.requestEpoch,
+              },
+            ],
+          ]),
+          stderr: "",
+        };
+      const response = cannedHeldReadResponse(args, prView());
+      if (response === undefined) throw new Error(`unexpected signature fixture command: ${args.join(" ")}`);
+      return { exitCode: 0, stdout: response, stderr: "" };
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        gateway: createGhGateway({ kind: "github_user", token: "token" }, runner),
+        remoteObservationIntervalMs: 60_000,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => {
+          launches += 1;
+          analysisFinished = true;
+          if (scenario === "same-ID login rename during analysis") publisherLogin = "RenamedPublisher";
+          if (scenario === "publisher ID switch during analysis") publisherId = 202;
+          return {
+            stdout:
+              scenario === "REQUEST_CHANGES"
+                ? analysisOutput({
+                    verdict: "CHANGES_REQUESTED",
+                    summary: "One blocking finding.",
+                    findings: [
+                      {
+                        severity: "P1",
+                        title: "Check",
+                        explanation: "Observed behavior.",
+                        action: "Correct it.",
+                        blocking: true,
+                        axes: ["A1"],
+                        evidence: {
+                          revision: "head",
+                          path: "src/index.ts",
+                          startLine: 1,
+                          endLine: 1,
+                          quote: "expected code",
+                        },
+                      },
+                    ],
+                    axes: Object.fromEntries(
+                      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+                        axis,
+                        { verdict: axis === "A1" ? "CHANGES_REQUESTED" : "APPROVED", coverage: "Reviewed." },
+                      ]),
+                    ),
+                  })
+                : analysisOutput(),
+            stderr: "",
+          };
+        },
+      },
+    });
+    const execution = await runtime.executeReview(job);
+    expect(launches).toBe(1);
+    expect(freshIdentityReads).toBeGreaterThan(0);
+    if (scenario === "publisher ID switch during analysis" || scenario.startsWith("fresh identity HTTP")) {
+      expect(posts).toHaveLength(0);
+      expect(execution.completion).toMatchObject(
+        scenario === "publisher ID switch during analysis"
+          ? { code: "request_not_active", retry: "none" }
+          : {
+              code: scenario === "fresh identity HTTP 403" ? "github_rate_limited" : "github_unavailable",
+              retry: "defer",
+            },
+      );
+      expect(execution.completion?.code).not.toBe("review_analysis_failed");
+      expect(database.sqlite.query("SELECT body FROM review_publication_intents").all()).toEqual([]);
+      expect(runtime.rateLimitGate?.isBlocked()).toBe(scenario === "fresh identity HTTP 403");
+      return;
+    }
+    expect(execution.completion).toMatchObject({ kind: "completed_publication", code: "publication_confirmed" });
+    expect(posts).toHaveLength(1);
+    const post = posts[0]!;
+    expect(post).toMatchObject({
+      event: scenario === "REQUEST_CHANGES" ? "REQUEST_CHANGES" : scenario === "COMMENT" ? "COMMENT" : "APPROVE",
+      commit_id: headSha,
+    });
+    const expectedFooter =
+      scenario === "credential-shaped publisher login"
+        ? `parang @${Array.from(publisherLogin, (character) => `&#${character.charCodeAt(0)};`).join("")}`
+        : `parang @${publisherLogin}`;
+    const postedFooter = post.body
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .trimEnd()
+      .split("\n")
+      .at(-1)!;
+    expect(postedFooter.replace(/&#(\d+);/g, (_, value: string) => String.fromCodePoint(Number(value)))).toBe(
+      `parang @${publisherLogin}`,
+    );
+    expect(
+      post.body
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .trimEnd()
+        .split("\n")
+        .at(-1),
+    ).toBe(expectedFooter);
+    expect(post.body.match(/^parang @[^\n]+$/gm)).toEqual([expectedFooter]);
+    expect(post.body.match(/<!--/g)).toHaveLength(1);
+    expect(post.body.match(/<!-- parang:pub\.v2:/g)).toHaveLength(1);
+    expect(post.body).not.toContain(`parang @${pullRequest.authorLogin}`);
+    expect(post.body).not.toContain(`parang @${requesterLogin}`);
+    if (scenario === "same-ID login rename during analysis")
+      expect(post.body).not.toContain("parang @AuthenticatedPublisher");
+    expect(database.sqlite.query("SELECT body, body_digest FROM review_publication_intents").get()).toEqual({
+      body: post.body,
+      body_digest: sha256Hex(post.body),
+    });
+  } finally {
+    database.close();
+  }
+}, 15_000);
+
 test("scheduler retries a pre-POST transient deferral with the original sealed native payload despite needs-human context drift", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -1304,6 +1505,16 @@ test("scheduler retries a pre-POST transient deferral with the original sealed n
         .get();
     const sealed = readPayload();
     expect(sealed?.body).toContain("Original sealed synthesis.");
+    expect(
+      sealed!.body
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .trimEnd()
+        .split("\n")
+        .at(-1),
+    ).toBe("parang @reviewer");
+    expect(sealed!.body.match(/^parang @reviewer$/gm)).toHaveLength(1);
+    expect(sealed!.body.match(/<!-- parang:pub\.v2:/g)).toHaveLength(1);
+    expect(sealed!.body_digest).toBe(sha256Hex(sealed!.body));
     changedContext = true;
     blocked = false;
     database.sqlite
@@ -1319,6 +1530,11 @@ test("scheduler retries a pre-POST transient deferral with the original sealed n
     expect(readPayload()).toEqual(sealed);
     expect(await runOneReview(repositories, execute)).toBeFalse();
     expect(postedBodies).toHaveLength(1);
+    expect(launches).toBe(1);
+    expect(worktrees).toBe(1);
+    expect(postedBodies[0]!.match(/^parang @reviewer$/gm)).toHaveLength(1);
+    expect(postedBodies[0]!.match(/<!-- parang:pub\.v2:/g)).toHaveLength(1);
+    expect(sealed!.body_digest).toBe(sha256Hex(postedBodies[0]!));
     expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
       state: "COMPLETED",
     });
@@ -2471,14 +2687,14 @@ test("an abort between the two preflights skips the sealed-target reads and stil
         gateway: nativeGateway({
           verifyUser: async () => {
             identityReads += 1;
-            // Read 1 is viewer resolution, 2 is the first preflight. Holding the
-            // publication identity read (3) past the deadline aborts the review
-            // before the sealed-target preflight is entered.
-            if (identityReads === 3) await Bun.sleep(deadlineMs + 150);
+            // Reads 1 and 2 resolve the viewer and fresh signature identity;
+            // read 3 is the first preflight. Holding publication identity read 4
+            // past the deadline aborts before the sealed-target preflight.
+            if (identityReads === 4) await Bun.sleep(deadlineMs + 150);
             return { login: "reviewer" };
           },
           getPullRequest: async () => {
-            if (identityReads >= 2) preflightPullRequestReads += 1;
+            if (identityReads >= 3) preflightPullRequestReads += 1;
             return pullRequest;
           },
           getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
@@ -2499,10 +2715,10 @@ test("an abort between the two preflights skips the sealed-target reads and stil
     });
     const execution = await runtime.executeReview(job);
     expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
-    // The sealed-target verifier was reached (4 is its identity read) but its
+    // The sealed-target verifier was reached (5 is its identity read) but its
     // preflight started no gateway read: only the first preflight read the
     // pull request after the analysis.
-    expect(identityReads).toBe(4);
+    expect(identityReads).toBe(5);
     expect(preflightPullRequestReads).toBe(1);
     expect(database.sqlite.query("SELECT state, claim_token FROM action_reservations").all()).toEqual([
       { state: "RELEASED", claim_token: null },
@@ -2549,11 +2765,11 @@ test("a deadline that lands inside the sealed-target preflight releases the rese
             return { login: "reviewer" };
           },
           getPullRequest: async () => {
-            // Identity read 1 is viewer resolution and 2 opens the first
-            // preflight, so later pull request reads belong to the preflights.
+            // Identity reads 1 and 2 resolve the viewer and signature; read 3
+            // opens the first preflight, so later PR reads are preflights.
             // The second is the sealed-target preflight's, which only runs once
             // the action reservation exists.
-            if (identityReads >= 2 && ++preflightReads === 2) {
+            if (identityReads >= 3 && ++preflightReads === 2) {
               reservationDuringStall = database.sqlite
                 .query("SELECT state, claim_token IS NOT NULL AS claimed, publication_target FROM action_reservations")
                 .all();
@@ -2659,7 +2875,8 @@ process.stdout.write(JSON.stringify({ login: "reviewer", id: 101 }));
       }
       if (args[0] === "api" && args[1] === "user") {
         identityReads += 1;
-        return identityReads === 1 ? JSON.stringify({ login: "reviewer", id: 101 }) : undefined;
+        // Viewer resolution and signature verification precede the preflight.
+        return identityReads <= 2 ? JSON.stringify({ login: "reviewer", id: 101 }) : undefined;
       }
       if (args[0] === "pr" && args[1] === "view") return prView;
       if (args[0] === "api" && args[1] === "graphql") return emptyPullRequestRollup(prView);
@@ -5622,8 +5839,8 @@ for (const scenario of [
       expect(reads).toBe(scenario === "verified" || scenario === "bom" ? 1 : 2);
       expect(posts).toBe(publishes ? 1 : 0);
       if (scenario === "relocated") {
-        expect(body).toContain("`head:src/index.ts:2-2`");
-        expect(body).not.toContain("src/index.ts:1-1");
+        expect(body).toContain("`head:src/index.ts:2`");
+        expect(body).not.toContain("`head:src/index.ts:1`");
       }
     } finally {
       database.close();
