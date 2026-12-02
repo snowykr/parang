@@ -5839,8 +5839,8 @@ for (const scenario of [
       expect(reads).toBe(scenario === "verified" || scenario === "bom" ? 1 : 2);
       expect(posts).toBe(publishes ? 1 : 0);
       if (scenario === "relocated") {
-        expect(body).toContain("`head:src/index.ts:2-2`");
-        expect(body).not.toContain("src/index.ts:1-1");
+        expect(body).toContain("`head:src/index.ts:2`");
+        expect(body).not.toContain("`head:src/index.ts:1`");
       }
     } finally {
       database.close();

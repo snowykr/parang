@@ -620,6 +620,23 @@ test("does not retain reader errors or credential-shaped evidence in rejection d
 });
 
 test.each([
+  ["head", 1284, 1284, "head:src/handler.ts:1284"],
+  ["head", 1284, 1286, "head:src/handler.ts:1284-1286"],
+  ["base", 1284, 1284, "base:src/handler.ts:1284"],
+  ["base", 1284, 1286, "base:src/handler.ts:1284-1286"],
+] as const)("renders %s citation lines %i-%i as %s without changing evidence", (revision, startLine, endLine, reference) => {
+  const analysis = parse(withEvidence({ revision, startLine, endLine }));
+  const original = json(analysis);
+  const digest = nativeAnalysisDigest(analysis);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, publisherLogin);
+  expect(body).toContain(`**Reference:** \`${reference}\``);
+  expect(body).toContain("**CHANGES_REQUESTED**");
+  expect(body).toEndWith(`\n\nparang @${publisherLogin}\n\n${marker}`);
+  expect(json(analysis)).toBe(original);
+  expect(nativeAnalysisDigest(analysis)).toBe(digest);
+});
+
+test.each([
   "APPROVED",
   "CHANGES_REQUESTED",
 ] as const)("appends the exact lowercase publisher footer as the last visible line for %s", (verdict) => {
@@ -816,7 +833,7 @@ test("retains a late-sorting blocker before truncating same-severity nonblocking
   const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, publisherLogin, []);
   expect(body).toContain("**CHANGES_REQUESTED**");
   expect(body).toContain("1. **[P2] Z blocking correction.**");
-  expect(body).toContain(`head:${path}:2-2`);
+  expect(body).toContain(`**Reference:** \`head:${path}:2\``);
   expect(body).toContain(`Action: ${action}`);
   expect(body).toContain("&lt;!-- parang:pub.v2:");
   expect(body.match(/<!-- parang:/g)).toHaveLength(1);

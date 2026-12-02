@@ -13,6 +13,11 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 - Newly rendered GitHub reviews end with `parang @<publisher-login>`, using the authenticated publishing account rather than the PR author or requester. The signature is part of the bounded, hashed publication body for formal reviews and native COMMENT reviews; sealed retry and reconciliation payloads remain unchanged (#173).
 
+### Fixed
+
+- Explicit manual Retry no longer requires its CI observation to be persisted when a concurrent refresh advances the snapshot cursor. Stale CI observations are discarded while existing retry authority, stop, live-work and publication guards remain enforced (#170).
+- Single-line review citations display one line number instead of a duplicated range, preserving head/base revisions, paths, multi-line ranges and structured evidence (#148).
+
 ## [0.2.8] - 2026-12-02
 
 ### Fixed
