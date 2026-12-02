@@ -1323,6 +1323,7 @@ test("current request evidence is carried into pending FAILED CI admission", () 
 
 test("formal rendering follows the reference section order and preserves only valid finding references", () => {
   const rendered = renderFormalReview({
+    publisherLogin: "reviewer",
     verdict: "CHANGES_REQUESTED",
     summary: "A change is required.",
     findings: [
@@ -1371,6 +1372,7 @@ test("formal rendering follows the reference section order and preserves only va
 
 test("formal rendering never drops the canonical limitations section", () => {
   const rendered = renderFormalReview({
+    publisherLogin: "reviewer",
     verdict: "APPROVED",
     summary: "Reviewed.",
     findings: [],
@@ -1397,6 +1399,7 @@ test("formal rendering never drops the canonical limitations section", () => {
 
 test("formal renderer consumes only accepted final finding fields", () => {
   const rendered = renderFormalReview({
+    publisherLogin: "reviewer",
     verdict: "CHANGES_REQUESTED",
     summary: "A change is required.",
     findings: [
@@ -1443,6 +1446,7 @@ test("formal renderer consumes only accepted final finding fields", () => {
 
 test("formal CI summaries do not dump passing or pending check names", () => {
   const rendered = renderFormalReview({
+    publisherLogin: "reviewer",
     verdict: "APPROVED",
     summary: "Reviewed.",
     findings: [],

@@ -427,7 +427,8 @@ export function renderNativeReview(
   analysis: NativeReviewAnalysis,
   evidenceDigest: string,
   marker: string,
-  ciChecks: FormalReviewRenderInput["ciChecks"],
+  publisherLogin: string,
+  ciChecks?: FormalReviewRenderInput["ciChecks"],
 ): string {
   return renderFormalReview({
     verdict: analysis.verdict,
@@ -456,5 +457,6 @@ export function renderNativeReview(
     baseSha: analysis.baseSha,
     evidenceDigest,
     marker,
+    publisherLogin,
   });
 }
