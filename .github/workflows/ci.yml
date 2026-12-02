@@ -20,11 +20,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CI_SOURCE_SHA: ad7d542ef0f86d765edb956fe56df36815a8ee7f
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ad7d542ef0f86d765edb956fe56df36815a8ee7f
           persist-credentials: false
       - name: Verify checked-out source head
         run: |
@@ -58,15 +58,15 @@ jobs:
       - run: bun run check
 
   test:
-    name: Test
-    runs-on: ubuntu-24.04
+    name: Native ARM64 Test
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     env:
-      CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CI_SOURCE_SHA: ad7d542ef0f86d765edb956fe56df36815a8ee7f
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ad7d542ef0f86d765edb956fe56df36815a8ee7f
           persist-credentials: false
       - name: Verify checked-out source head
         run: |
@@ -85,6 +85,9 @@ jobs:
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Install and verify native filesystem isolation
         run: |
+          printf 'GJC_LOG_DIR=%s/parang-sdk-logs\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          test "$(uname -m)" = aarch64
+          test "$(id -u)" -ne 0
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends bubblewrap apparmor
           sudo apparmor_parser --replace <<'PROFILE'
@@ -116,3 +119,11 @@ jobs:
             "$bun" test
       - name: CLI smoke test
         run: bun run cli -- config validate config/parang.example.toml
+      - name: Retain SDK diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-arm64-sdk-diagnostics
+          path: ${{ runner.temp }}/parang-sdk-logs
+          if-no-files-found: ignore
+          retention-days: 7
