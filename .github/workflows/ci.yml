@@ -20,11 +20,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CI_SOURCE_SHA: ad7d542ef0f86d765edb956fe56df36815a8ee7f
+      CI_SOURCE_SHA: 1f771302c7501caacad38aa6fc36fb17ea7ce36f
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: ad7d542ef0f86d765edb956fe56df36815a8ee7f
+          ref: 1f771302c7501caacad38aa6fc36fb17ea7ce36f
           persist-credentials: false
       - name: Verify checked-out source head
         run: |
@@ -62,11 +62,11 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     env:
-      CI_SOURCE_SHA: ad7d542ef0f86d765edb956fe56df36815a8ee7f
+      CI_SOURCE_SHA: 1f771302c7501caacad38aa6fc36fb17ea7ce36f
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: ad7d542ef0f86d765edb956fe56df36815a8ee7f
+          ref: 1f771302c7501caacad38aa6fc36fb17ea7ce36f
           persist-credentials: false
       - name: Verify checked-out source head
         run: |
@@ -119,6 +119,10 @@ jobs:
             "$bun" test
       - name: CLI smoke test
         run: bun run cli -- config validate config/parang.example.toml
+      - name: Verify release version and revision
+        run: |
+          bun run cli -- --version --json > "$RUNNER_TEMP/parang-version.json"
+          bun -e 'const result = JSON.parse(await Bun.file(process.argv[1]).text()); if (result.data.version !== "0.2.9" || result.data.commit !== process.env.CI_SOURCE_SHA) throw new Error("Release identity mismatch"); console.log(JSON.stringify(result));' "$RUNNER_TEMP/parang-version.json"
       - name: Retain SDK diagnostic logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
