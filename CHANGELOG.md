@@ -9,6 +9,24 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-02
+
+### Fixed
+
+- CI admission now uses the PR status-check rollup scope shown by default `gh pr checks`, including legacy status contexts, instead of all check runs attached to the commit. Both CI modes retain exact-head/base validation, preserve every returned context without inferring supersession from names, metadata, timestamps or numeric IDs, and version CI selection in durable review identity so old PASS snapshots cannot authorize new-policy automatic work. Automatic required-CI claims and publication reject unbound migrated policy identities; newer unbound observations cannot resurrect older PASS evidence and remain refreshable. Manual and CI-disabled exceptions, valid same-head analysis, and publication custody are preserved. Legacy status duplicates retain all failure evidence. The default enriches selected failed checks with bounded REST diagnostics; optional diagnostic errors preserve the observed failure and final ref checks, rather than leaving an obsolete PASS claimable. Unresolved refreshes conditionally block queued automatic CI-required work with awaiting-observation evidence, without bypassing rate limits, overwriting newer proof, or claiming upstream CI is running. Successful refreshes atomically compare their pre-read PR snapshot cursor before CI persistence or CI-dependent admission, so buffered PASS cannot overwrite intervening evidence or a failure fence. API metrics label logical check observations and refresh batches rather than misclassifying default rollups as REST requests. Unselected workflow failures no longer keep an otherwise green PR blocked (#166).
+
+- Isolate deadline-sensitive real-SDK test cohorts on constrained runners without changing production concurrency, SDK versions, deadlines or behavioral assertions (#168, #169).
+
+### Upgrade notes
+
+- Both CI modes require GraphQL PR status-check rollup access, including on GitHub Enterprise Server. Unsupported queries fail without falling back to commit-wide REST evidence.
+- The `pr-rollup-v3` observation contract invalidates older automatic CI authority. Queued automatic work requiring CI may wait for fresh bound evidence after startup. No database schema migration or dependency update is introduced.
+- Explicit manual requests remain CI-exempt, including concurrent double-click deduplication; stale CI is discarded without restoring automatic authority.
+
+### Known limitations
+
+- An explicit manual retry can be refused as stale if a same-PR CI snapshot advances during its read, even when the contents are unchanged. Retry after the concurrent refresh; the bounded, non-blocking correction is tracked in #170. This release does not claim to fix it.
+
 ## [0.2.7] - 2026-11-30
 
 ### Fixed

@@ -4,8 +4,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import {
   acquireNativeFileLock,
   CommandNotStartedError,
@@ -67,7 +69,7 @@ async function fixture() {
   const databasePath = join(root, "parang.sqlite");
   const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
-  const repository = {
+  const settings = {
     id: "supervisor-repo",
     provider: "github" as const,
     externalId: "acme/widget",
@@ -75,13 +77,19 @@ async function fixture() {
     name: "widget",
     defaultBranch: "main",
     enabled: true,
-    reviewConfigId: "c".repeat(64),
+  };
+  const repository = {
+    ...settings,
+    githubHost: "github.com",
+    reviewConfigId: policyReviewConfigId(settings, "github.com"),
+    policyDigest: gjcReviewPolicyDigest(),
   };
   repositories.upsertRepository(repository);
   const description = createDescriptionObservationV1({ title: "Crash safety", body: "Owned process drain" });
   repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, {
     baseSha: "b".repeat(40),
     reviewConfigId: repository.reviewConfigId,
+    policyDigest: repository.policyDigest,
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
   });
@@ -120,6 +128,7 @@ async function fixture() {
     databasePath,
     database,
     repositories,
+    reviewConfigId: repository.reviewConfigId,
     identity,
     custody,
     checkout,
@@ -315,7 +324,7 @@ test.each([
         .query(
           "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('newer-job', ?, 7, ?, ?, ?, 'QUEUED', ?)",
         )
-        .run(f.identity.repositoryId, "f".repeat(40), f.identity.baseSha, "c".repeat(64), new Date().toISOString());
+        .run(f.identity.repositoryId, "f".repeat(40), f.identity.baseSha, f.reviewConfigId, new Date().toISOString());
     }
     release();
     const restarted = await replacement(f);

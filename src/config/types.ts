@@ -1,7 +1,7 @@
 export type ConfigProvider = "github";
 
-/** Routine CI evidence source. REST check-runs is the safe default; GraphQL is
- * an explicit per-repository exception and is never selected automatically. */
+/** Both modes select the PR's GraphQL status-check rollup. The default adds
+ * REST check-run diagnostics; the explicit rollup-only mode omits them. */
 export type CiSource = "rest_check_runs" | "graphql_status_check_rollup";
 
 export interface ProviderConfig {

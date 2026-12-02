@@ -44,7 +44,7 @@ import { createProductionControlRuntime } from "../../runtime/production.js";
 import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
-import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
+import { type CiObservation, persistCiObservationSnapshot, processCiObservation } from "../../workers/ci-gate.js";
 import {
   createProductionRepositoryCliApiFromEnvironment,
   policyRepository,
@@ -351,30 +351,12 @@ export function createProductionPassedReviewDispatcher(
     if (!repository) {
       // A repository that is off or removed admits nothing; the CI evidence of
       // its already admitted heads is still recorded so those reviews can run.
-      repositories.recordCiSnapshot(
-        observation.repositoryId,
-        observation.pullRequestNumber,
-        observation.headSha,
-        observation.status,
-        observation.sourceUrl,
-        observation.running === true,
-        observation.ciFingerprint,
-        observation,
-      );
+      persistCiObservationSnapshot(repositories, observation);
       return;
     }
     if (observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) {
       if (observation.baseSha === undefined || observation.reviewConfigId === undefined)
-        repositories.recordCiSnapshot(
-          observation.repositoryId,
-          observation.pullRequestNumber,
-          observation.headSha,
-          observation.status,
-          observation.sourceUrl,
-          observation.running === true,
-          observation.ciFingerprint,
-          observation,
-        );
+        persistCiObservationSnapshot(repositories, observation);
       else processCiObservation(repositories, observation);
       return;
     }
@@ -402,16 +384,7 @@ export function createProductionPassedReviewDispatcher(
       repositories.getActiveReviewJobForHead(repository.id, observation.pullRequestNumber, observation.headSha) !==
         undefined;
     if (!requested) {
-      repositories.recordCiSnapshot(
-        observation.repositoryId,
-        observation.pullRequestNumber,
-        observation.headSha,
-        "PASSED",
-        observation.sourceUrl,
-        observation.running === true,
-        observation.ciFingerprint,
-        observation,
-      );
+      persistCiObservationSnapshot(repositories, observation);
       return;
     }
     repositories.recordCiObservationWithAuthority({
@@ -419,6 +392,7 @@ export function createProductionPassedReviewDispatcher(
       pullRequestNumber: observation.pullRequestNumber,
       headSha: observation.headSha,
       status: "PASSED",
+      ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
       ...(observation.requestAuthority === undefined ? {} : { requestAuthority: observation.requestAuthority }),
       running: observation.running === true,
       ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
@@ -438,6 +412,19 @@ export function createProductionPassedReviewDispatcher(
       force: true,
       ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
       observationPolicy: observation,
+      ...(observation.intentProjection === undefined
+        ? {}
+        : {
+            descriptionSnapshot: {
+              repositoryId: observation.repositoryId,
+              pullRequestNumber: observation.pullRequestNumber,
+              headSha: observation.headSha,
+              baseSha: observation.baseSha,
+              observedDescriptionDigest: observation.observedDescriptionDigest,
+              projectionDigest: observation.projectionDigest,
+              projection: observation.intentProjection,
+            },
+          }),
     });
   };
 }
@@ -526,6 +513,10 @@ export function createReviewIngress(
           (resolvedIdentity.projectionDigest !== undefined && resolvedIdentity.projectionDigest !== projectionDigest))
       )
         return undefined;
+      const ciSnapshotId = persistCiObservationSnapshot(repositories, observation);
+      // Stale CI cannot authorize an automatic request. An explicit manual
+      // request remains CI-exempt, without publishing its discarded CI read.
+      if (ciSnapshotId === undefined && intent.headSha !== undefined) return undefined;
       repositories.insertOrGetReviewDescriptionSnapshot({
         repositoryId: observation.repositoryId,
         pullRequestNumber: observation.pullRequestNumber,
@@ -535,16 +526,6 @@ export function createReviewIngress(
         projectionDigest,
         projection: intentProjection,
       });
-      repositories.recordCiSnapshot(
-        observation.repositoryId,
-        observation.pullRequestNumber,
-        observation.headSha,
-        observation.status,
-        observation.sourceUrl,
-        observation.running,
-        observation.ciFingerprint,
-        observation,
-      );
       return {
         repositoryId: repository.id,
         pullRequestNumber: observation.pullRequestNumber,

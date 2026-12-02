@@ -48,6 +48,9 @@
 # dashboard and durable queue to remain available while reconciliation waits.
 # Comments go on their own lines; a comment after a value is rejected.
 # [providers.github] is required; apiUrl defaults to https://api.github.com.
+# Both CI modes require GraphQL PR status-check rollup access, including on GHES.
+# Unsupported queries fail without REST selection fallback or passing evidence.
+# Local config validation does not probe the remote server schema.
 [providers.github]
 apiUrl = "https://api.github.com"
 

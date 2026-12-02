@@ -335,54 +335,89 @@ async function createProductionRoleRuntime(
         ? await readGateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha)
         : await (readGateway.getPullRequestRestChecks?.(pr, expectedHeadSha) ??
             readGateway.getPullRequestChecks(pr, expectedHeadSha));
-      options.metrics?.api(explicitGraphQl ? "graphql_check_rollup" : "rest_check_runs", "success");
+      options.metrics?.api("pr_check_observation", "success");
       return checks;
     } catch (error) {
-      options.metrics?.api(
-        explicitGraphQl ? "graphql_check_rollup" : "rest_check_runs",
-        classifyGhError(error) ? "rate_limited" : "failure",
-      );
+      options.metrics?.api("pr_check_observation", classifyGhError(error) ? "rate_limited" : "failure");
       throw error;
+    }
+  };
+  const captureQueuedCiRefreshAuthority = (
+    repository: Pick<RepositoryConfig, "id" | "reviewConfigId">,
+    pullRequestNumber: number,
+    headSha: string,
+  ) =>
+    repository.reviewConfigId === undefined
+      ? undefined
+      : options.repositories.captureQueuedCiRefreshAuthority({
+          repositoryId: repository.id,
+          pullRequestNumber,
+          headSha,
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest,
+        });
+  const fenceUnresolvedQueuedCiRefresh = (
+    authority: ReturnType<typeof captureQueuedCiRefreshAuthority>,
+    observationError: unknown,
+  ): void => {
+    if (authority === undefined) return;
+    try {
+      options.repositories.fenceUnresolvedQueuedCiRefresh(authority);
+    } catch (error) {
+      // Preserve the original read error and its rate-limit classification,
+      // while making a failure to withdraw queued authority visible.
+      new StructuredLogger().error("unable to fence unresolved queued CI refresh", {
+        error,
+        observationError,
+        repositoryId: authority.repositoryId,
+        pullRequestNumber: authority.pullRequestNumber,
+      });
     }
   };
   const observeCoherentPullRequest = async (
     readGateway: GhGateway,
-    repository: Pick<RepositoryConfig, "owner" | "name" | "ciSource">,
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "ciSource" | "reviewConfigId">,
     pullRequestNumber: number,
     expectedHeadSha: string,
   ): Promise<CoherentPullRequestObservation> => {
+    const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
-    if (readGateway.getCoherentPullRequestObservation !== undefined) {
-      return readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, async (target, expected) =>
-        observeChecks(readGateway, repository, target, expected),
-      );
+    try {
+      if (readGateway.getCoherentPullRequestObservation !== undefined) {
+        return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, async (target, expected) =>
+          observeChecks(readGateway, repository, target, expected),
+        );
+      }
+      // Hermetic gateway seams may not expose the concrete helper. Preserve its
+      // authenticated read contract locally rather than falling back to a
+      // head/base-only observation.
+      const before = await readGateway.getPullRequest(pr);
+      if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
+        throw new Error("Pull request head does not match the expected exact SHA");
+      if (typeof before.title !== "string" || typeof before.body !== "string")
+        throw new Error("Pull request title and body are required for coherent observation");
+      const description = createDescriptionObservationV1({ title: before.title, body: before.body });
+      const checks = await observeChecks(readGateway, repository, pr, expectedHeadSha);
+      const after = await readGateway.getPullRequest(pr);
+      if (
+        after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
+        after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
+        after.state !== before.state ||
+        after.isDraft !== before.isDraft ||
+        after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase() ||
+        typeof after.title !== "string" ||
+        typeof after.body !== "string"
+      ) {
+        throw new Error("Pull request changed while observing CI");
+      }
+      const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
+      if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
+        throw new Error("Pull request description changed while observing CI");
+      return { pullRequest: after, checks, description };
+    } catch (error) {
+      fenceUnresolvedQueuedCiRefresh(authority, error);
+      throw error;
     }
-    // Hermetic gateway seams may not expose the concrete helper. Preserve its
-    // authenticated read contract locally rather than falling back to a
-    // head/base-only observation.
-    const before = await readGateway.getPullRequest(pr);
-    if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
-      throw new Error("Pull request head does not match the expected exact SHA");
-    if (typeof before.title !== "string" || typeof before.body !== "string")
-      throw new Error("Pull request title and body are required for coherent observation");
-    const description = createDescriptionObservationV1({ title: before.title, body: before.body });
-    const checks = await observeChecks(readGateway, repository, pr, expectedHeadSha);
-    const after = await readGateway.getPullRequest(pr);
-    if (
-      after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
-      after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
-      after.state !== before.state ||
-      after.isDraft !== before.isDraft ||
-      after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase() ||
-      typeof after.title !== "string" ||
-      typeof after.body !== "string"
-    ) {
-      throw new Error("Pull request changed while observing CI");
-    }
-    const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
-    if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
-      throw new Error("Pull request description changed while observing CI");
-    return { pullRequest: after, checks, description };
   };
   const startupGate = gateway.rateLimitGate ?? new RateLimitGate();
   const identityHost = host ?? "github.com";
@@ -1082,9 +1117,18 @@ async function createProductionRoleRuntime(
     pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[],
   ): Promise<ReadonlyMap<string, CiObservation | undefined>> => {
     if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
+    // Capture every PR before reading the batch; buffered results retain this
+    // cursor even while later entries await their final coherent view.
+    const captured = pending.map((entry) => ({
+      ...entry,
+      ciSnapshotCursor: options.repositories.captureCiObservationCursor(repository.id, entry.pullRequestNumber),
+    }));
+    const authorities = pending.map((entry) =>
+      captureQueuedCiRefreshAuthority(repository, entry.pullRequestNumber, entry.headSha),
+    );
     const output = new Map<string, CiObservation | undefined>();
     try {
-      for (const entry of pending) {
+      for (const entry of captured) {
         const key = `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`;
         let coherent: CoherentPullRequestObservation;
         try {
@@ -1106,6 +1150,7 @@ async function createProductionRoleRuntime(
             pullRequestNumber: entry.pullRequestNumber,
             headSha: entry.headSha,
             status: "CANCELLED",
+            ciSnapshotCursor: entry.ciSnapshotCursor,
             endedPullRequest: await endedPullRequestObservation(gateway, repository, entry.pullRequestNumber, observed),
           });
           continue;
@@ -1122,21 +1167,13 @@ async function createProductionRoleRuntime(
           entry.headSha,
           observed,
         );
-        options.repositories.insertOrGetReviewDescriptionSnapshot({
-          repositoryId: repository.id,
-          pullRequestNumber: entry.pullRequestNumber,
-          headSha: entry.headSha,
-          baseSha: observed.baseRefOid,
-          observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-          projectionDigest: coherent.description.projection.projectionDigest,
-          projection: coherent.description.projection,
-        });
         output.set(key, {
           ...authority,
           repositoryId: repository.id,
           pullRequestNumber: entry.pullRequestNumber,
           headSha: entry.headSha,
           status: ciStatus(repository, checks),
+          ciSnapshotCursor: entry.ciSnapshotCursor,
           running: checks.some((check) => check.running === true),
           ciFingerprint: ciAuthorizationFingerprint(repository, entry.headSha, observed.baseRefOid, checks),
           baseSha: observed.baseRefOid,
@@ -1162,10 +1199,13 @@ async function createProductionRoleRuntime(
             })),
         });
       }
-      options.metrics?.api("rest_check_runs", "success");
+      options.metrics?.api("refresh_ci_batch", "success");
       return output;
     } catch (error) {
-      options.metrics?.api("rest_check_runs", classifyGhError(error) ? "rate_limited" : "failure");
+      options.metrics?.api("refresh_ci_batch", classifyGhError(error) ? "rate_limited" : "failure");
+      // None of the buffered observations reach storage when the batch throws,
+      // including a FAILED result observed before a later rate-limited entry.
+      for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
       throw error;
     }
   };
@@ -1176,6 +1216,8 @@ async function createProductionRoleRuntime(
     allowDraft = false,
     readGateway = gateway,
   ): Promise<CiObservation | undefined> => {
+    const ciSnapshotCursor = options.repositories.captureCiObservationCursor(repository.id, pullRequestNumber);
+    const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, headSha);
     try {
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
@@ -1192,6 +1234,7 @@ async function createProductionRoleRuntime(
           pullRequestNumber,
           headSha,
           status: "CANCELLED",
+          ciSnapshotCursor,
           endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, pr),
         };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
@@ -1206,6 +1249,7 @@ async function createProductionRoleRuntime(
           pullRequestNumber,
           headSha,
           status: "CANCELLED",
+          ciSnapshotCursor,
           endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, observed),
         };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
@@ -1225,21 +1269,13 @@ async function createProductionRoleRuntime(
                 }),
           }
         : await observationAuthority(readGateway, repository, pullRequestNumber, headSha, observed);
-      options.repositories.insertOrGetReviewDescriptionSnapshot({
-        repositoryId: repository.id,
-        pullRequestNumber,
-        headSha,
-        baseSha: observed.baseRefOid,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-        projection: description.projection,
-      });
       return {
         ...authority,
         repositoryId: repository.id,
         pullRequestNumber,
         headSha,
         status: ciStatus(repository, checks),
+        ciSnapshotCursor,
         running: checks.some((check) => check.running === true),
         ciFingerprint: ciAuthorizationFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,
@@ -1266,6 +1302,7 @@ async function createProductionRoleRuntime(
       };
     } catch (error) {
       options.metrics?.api("refresh_ci", classifyGhError(error) ? "rate_limited" : "failure");
+      fenceUnresolvedQueuedCiRefresh(authority, error);
       throw error;
     }
   };
@@ -2495,15 +2532,6 @@ async function createProductionRoleRuntime(
       const pullRequest = coherent.pullRequest;
       if (pullRequest.state !== "OPEN") return { closed: true } as const;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pullRequest.authorLogin);
-      options.repositories.insertOrGetReviewDescriptionSnapshot({
-        repositoryId: repository.id,
-        pullRequestNumber,
-        headSha: pullRequest.headRefOid,
-        baseSha: pullRequest.baseRefOid,
-        observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-        projectionDigest: coherent.description.projection.projectionDigest,
-        projection: coherent.description.projection,
-      });
       return {
         headSha: pullRequest.headRefOid,
         baseSha: pullRequest.baseRefOid,
@@ -2543,6 +2571,7 @@ async function createProductionRoleRuntime(
           pass.unchanged.add(`${pr.number}:${pr.headSha.toLowerCase()}`);
           return false;
         });
+      const authorities = toRead.map((pr) => captureQueuedCiRefreshAuthority(repository, pr.number, pr.headSha));
       const requested: {
         readonly pr: (typeof pullRequests)[number];
         readonly authority: AutomaticEligibility;
@@ -2589,7 +2618,14 @@ async function createProductionRoleRuntime(
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
       };
-      await Promise.all(Array.from({ length: Math.min(4, toRead.length) }, () => worker()));
+      try {
+        await Promise.all(Array.from({ length: Math.min(4, toRead.length) }, () => worker()));
+      } catch (error) {
+        // A rejected listing discards every buffered candidate, including CI
+        // already observed before another worker's read failed.
+        for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
+        throw error;
+      }
       for (const pr of pullRequests) pass?.listing.set(pr.number, listingKey(pr));
       return requested.flatMap(({ pr, authority, description }) => {
         if (!authority.requested || authority.requestAuthority === undefined) return [];

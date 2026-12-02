@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { runCli } from "../src/cli/commands.js";
 import { createControlClient } from "../src/cli/control-client.js";
 import { createDashboardControls, createReviewIngress, runDaemon } from "../src/cli/daemon/run.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { configuredGitHubHost } from "../src/config/load.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
@@ -10,6 +11,7 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 import { startWebhookServer } from "../src/http/server.js";
 import { githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { StructuredLogger } from "../src/observability/logger.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -30,7 +32,7 @@ test("manual request URL spelling resolves a durable job that stays queryable af
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = {
+    const repositoryConfig = {
       id: "acme/widget",
       provider: "github" as const,
       externalId: "acme/widget",
@@ -39,7 +41,11 @@ test("manual request URL spelling resolves a durable job that stays queryable af
       defaultBranch: "main",
       enabled: true,
       githubHost: "github.com",
-      reviewConfigId: "c".repeat(64),
+    };
+    const repository = {
+      ...repositoryConfig,
+      reviewConfigId: policyReviewConfigId(repositoryConfig, "github.com"),
+      policyDigest: gjcReviewPolicyDigest(),
     };
     repositories.upsertRepository(repository);
     const description = createDescriptionObservationV1({ title: "Fixture", body: "Review current changes" });
@@ -49,6 +55,7 @@ test("manual request URL spelling resolves a durable job that stays queryable af
       headSha: "a".repeat(40),
       baseSha: "b".repeat(40),
       reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
       status: "PASSED" as const,
       running: false,
       observedDescriptionDigest: description.observedDescriptionDigest,
@@ -134,7 +141,7 @@ test("control and dashboard both treat an opaque downstream submission failure a
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = {
+    const repositoryConfig = {
       id: "acme/widget",
       provider: "github" as const,
       externalId: "acme/widget",
@@ -143,7 +150,11 @@ test("control and dashboard both treat an opaque downstream submission failure a
       defaultBranch: "main",
       enabled: true,
       githubHost: "github.com",
-      reviewConfigId: "c".repeat(64),
+    };
+    const repository = {
+      ...repositoryConfig,
+      reviewConfigId: policyReviewConfigId(repositoryConfig, "github.com"),
+      policyDigest: gjcReviewPolicyDigest(),
     };
     repositories.upsertRepository(repository);
     const privateText = "private pull request text from the upstream payload";
@@ -220,7 +231,7 @@ test("authenticated status redacts credential-bearing worker errors", async () =
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = {
+    const repositoryConfig = {
       id: "acme/widget",
       provider: "github" as const,
       externalId: "acme/widget",
@@ -228,13 +239,18 @@ test("authenticated status redacts credential-bearing worker errors", async () =
       name: "widget",
       defaultBranch: "main",
       enabled: true,
-      reviewConfigId: "c".repeat(64),
+    };
+    const repository = {
+      ...repositoryConfig,
+      reviewConfigId: policyReviewConfigId(repositoryConfig, "github.com"),
+      policyDigest: gjcReviewPolicyDigest(),
     };
     repositories.upsertRepository(repository);
     const description = createDescriptionObservationV1({ title: "Fixture", body: "Review current changes" });
     const job = repositories.recordCiAndEnqueue(repository.id, 8, "a".repeat(40), "PASSED", undefined, {
       baseSha: "b".repeat(40),
       reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
     });
@@ -276,7 +292,7 @@ test("authenticated status redacts credential-bearing worker errors", async () =
 test("authenticated HTTP controls preserve queue/attempt identity and durable concurrency", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
-  const repository = {
+  const repositoryConfig = {
     id: "acme/widget",
     provider: "github" as const,
     externalId: "acme/widget",
@@ -284,13 +300,18 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
     name: "widget",
     defaultBranch: "main",
     enabled: true,
-    reviewConfigId: "c".repeat(64),
+  };
+  const repository = {
+    ...repositoryConfig,
+    reviewConfigId: policyReviewConfigId(repositoryConfig, "github.com"),
+    policyDigest: gjcReviewPolicyDigest(),
   };
   repositories.upsertRepository(repository);
   const description = createDescriptionObservationV1({ title: "Fixture", body: "Review current changes" });
   const job = repositories.recordCiAndEnqueue(repository.id, 8, "a".repeat(40), "PASSED", undefined, {
     baseSha: "b".repeat(40),
     reviewConfigId: repository.reviewConfigId,
+    policyDigest: repository.policyDigest,
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
   });
@@ -350,6 +371,7 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
     expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
     expect((await call("runtime.concurrency.set", { value: 1 })).status).toBe(200);
 
+    repositories.upsertRepository({ ...repository, policyDigest: "d".repeat(64) });
     const staleJobs: { id: string; code: "review_config_changed" | "controller_policy_changed" }[] = [];
     for (const [pullRequestNumber, code] of [
       [9, "review_config_changed"],
@@ -424,7 +446,7 @@ test("configured Enterprise HTTPS ports survive CLI status/request and webhook i
       providers: { github: { apiUrl: "https://ghe.example.com:8443" } },
     });
     expect(host).toBe("ghe.example.com:8443");
-    const repository = {
+    const repositoryConfig = {
       id: "enterprise",
       provider: "github" as const,
       externalId: "Acme/Widget",
@@ -434,7 +456,11 @@ test("configured Enterprise HTTPS ports survive CLI status/request and webhook i
       enabled: true,
       useWebhook: true,
       githubHost: host!,
-      reviewConfigId: "c".repeat(64),
+    };
+    const repository = {
+      ...repositoryConfig,
+      reviewConfigId: policyReviewConfigId(repositoryConfig, host!),
+      policyDigest: gjcReviewPolicyDigest(),
     };
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
@@ -446,6 +472,7 @@ test("configured Enterprise HTTPS ports survive CLI status/request and webhook i
       headSha: "a".repeat(40),
       baseSha: "b".repeat(40),
       reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
       status: "PASSED" as const,
       running: false,
       observedDescriptionDigest: description.observedDescriptionDigest,

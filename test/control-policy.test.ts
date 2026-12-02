@@ -132,6 +132,7 @@ test("review identity hashes the canonical policy without scheduling or retired 
         requirePassedCi: true,
         requiredCiChecks: [],
         ciSource: "rest_check_runs",
+        ciObservationContract: "pr-rollup-v3",
       },
       githubHost: "github.com",
       reviewPolicy: {

@@ -50,6 +50,15 @@ import {
   UnresolvedPostSettleError,
 } from "./repository-types.js";
 
+export type QueuedCiRefreshAuthority = {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly reviewConfigId: string;
+  readonly policyDigest: string;
+  readonly snapshotId: string;
+};
+
 type JobRow = {
   id: string;
   repository_id: string;
@@ -350,6 +359,8 @@ type ActiveOperatorStop = {
 
 /** Authenticated exact-head observation used only by the edited lifecycle admission. */
 export interface AutomaticDescriptionEditAdmission {
+  /** Latest PR-wide CI row captured before refresh; null explicitly means no row. */
+  readonly ciSnapshotCursor?: string | null;
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
@@ -378,6 +389,8 @@ export type AutomaticDescriptionEditAdmissionOutcome =
   | { readonly outcome: "stale" };
 
 export interface CiObservationAdmissionInput {
+  /** Undefined is direct-event input; null explicitly captures an empty CI history. */
+  readonly ciSnapshotCursor?: string | null;
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
@@ -2842,7 +2855,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         job.request_authority !== "manual" &&
         ci !== undefined &&
         sameHead(ci.head_sha, job.head_sha) &&
-        (ci.running === 1 || ci.status === "PENDING")
+        ci.running === 1
           ? {
               kind: "CI_RUNNING",
               tag: "CI RUNNING",
@@ -3142,7 +3155,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           lane: "Queued",
           tag: "REVIEW REQUESTED",
           copy: "Review requested · awaiting CI observation.",
-          ciRunning: true,
+          ciRunning: ci.running === 1,
           ciStatus: ci.status,
         };
       if (currentPolicyCi && ci !== undefined)
@@ -4068,6 +4081,114 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  captureCiObservationCursor(repositoryId: string, pullRequestNumber: number): string | null {
+    return (
+      this.database.sqlite
+        .query<{ id: string }, [string, number]>(
+          "SELECT id FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(repositoryId, pullRequestNumber)?.id ?? null
+    );
+  }
+
+  recordCiSnapshotIfCurrent(
+    input: Pick<
+      CiObservationAdmissionInput,
+      | "repositoryId"
+      | "pullRequestNumber"
+      | "headSha"
+      | "status"
+      | "sourceUrl"
+      | "running"
+      | "authorizationFingerprint"
+      | "observationPolicy"
+      | "ciSnapshotCursor"
+    >,
+  ): string | undefined {
+    return this.database.transaction(() => {
+      if (
+        input.ciSnapshotCursor !== undefined &&
+        this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
+      )
+        return undefined;
+      return this.recordCiSnapshot(
+        input.repositoryId,
+        input.pullRequestNumber,
+        input.headSha,
+        input.status,
+        input.sourceUrl,
+        input.running === true,
+        input.authorizationFingerprint,
+        input.observationPolicy,
+      );
+    });
+  }
+
+  captureQueuedCiRefreshAuthority(
+    input: Omit<QueuedCiRefreshAuthority, "snapshotId">,
+  ): QueuedCiRefreshAuthority | undefined {
+    // Match the claim's PR-wide compatible snapshot selection before checking
+    // exact-head, fully bound passing authority. Unbound/new-head observations
+    // must not expose an older PASS, even when that PASS matches the input.
+    const snapshot = this.database.sqlite
+      .query<{ id: string }, [number, string, string, string, string, number, string]>(`SELECT latest_ci.id
+        FROM repositories
+        JOIN ci_snapshots AS latest_ci ON latest_ci.rowid = (
+          SELECT MAX(current.rowid) FROM ci_snapshots AS current
+          WHERE current.repository_id = repositories.id
+            AND current.pull_request_number = ?
+            AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
+            AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
+        )
+        WHERE repositories.id = ?
+          AND repositories.review_config_id = ? AND repositories.policy_digest = ?
+          AND repositories.require_passed_ci = 1
+          AND lower(latest_ci.head_sha) = lower(?)
+          AND latest_ci.review_config_id = repositories.review_config_id
+          AND latest_ci.policy_digest = repositories.policy_digest
+          AND latest_ci.status = 'PASSED' AND latest_ci.running = 0
+          AND EXISTS (
+            SELECT 1 FROM review_jobs
+            WHERE review_jobs.repository_id = repositories.id
+              AND review_jobs.pull_request_number = ?
+              AND lower(review_jobs.head_sha) = lower(?)
+              AND review_jobs.review_config_id = repositories.review_config_id
+              AND review_jobs.policy_digest = repositories.policy_digest
+              AND review_jobs.state = 'QUEUED'
+              AND review_jobs.request_authority IN ('assignment', 'auto_self')
+          )`)
+      .get(
+        input.pullRequestNumber,
+        input.repositoryId,
+        input.reviewConfigId,
+        input.policyDigest,
+        input.headSha,
+        input.pullRequestNumber,
+        input.headSha,
+      );
+    return snapshot == null ? undefined : { ...input, snapshotId: snapshot.id };
+  }
+
+  fenceUnresolvedQueuedCiRefresh(expected: QueuedCiRefreshAuthority): boolean {
+    return this.database.transaction(() => {
+      const current = this.captureQueuedCiRefreshAuthority(expected);
+      if (current === undefined || current.snapshotId !== expected.snapshotId) return false;
+      // Only withdraw this queued claim's stale CI authority. Running reviews,
+      // their publication/custody, and all scheduling state remain untouched.
+      this.recordCiSnapshot(
+        expected.repositoryId,
+        expected.pullRequestNumber,
+        expected.headSha,
+        "PENDING",
+        undefined,
+        false,
+        undefined,
+        expected,
+      );
+      return true;
+    });
+  }
+
   recordCiSnapshot(
     repositoryId: string,
     pullRequestNumber: number,
@@ -4553,6 +4674,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       boundedReviewDescriptionProjection(input.projection, input.projectionDigest);
     }
     return this.database.transaction((): AutomaticDescriptionEditAdmissionOutcome => {
+      if (
+        input.ciSnapshotCursor !== undefined &&
+        this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
+      )
+        return { outcome: "stale" };
       const repository = this.getEnabledRepository(input.repositoryId);
       if (!repository) return { outcome: "stale" };
       const current = this.database.sqlite
@@ -4872,6 +4998,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       throw new TypeError("current base SHA and review policy identity are required");
 
     return this.database.transaction((): CiObservationAdmissionOutcome => {
+      if (
+        input.ciSnapshotCursor !== undefined &&
+        this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
+      )
+        return { job: null };
       const repository =
         this.getEnabledRepository(input.repositoryId) ??
         (this.hasLiveAutoSelfReview(input.repositoryId, input.pullRequestNumber, input.headSha)
@@ -5237,14 +5368,25 @@ export class RepositoryWork extends RepositoryLifecycle {
       WHERE jobs.state = 'QUEUED'
         AND (repositories.review_config_id IS NULL OR jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR jobs.policy_digest IS NULL OR jobs.policy_digest = repositories.policy_digest)
-        -- Not observed at its head under the current identity...
+        -- The latest compatible observation does not bind this head to the current identity...
         AND NOT EXISTS (
           SELECT 1 FROM ci_snapshots AS current
           WHERE current.repository_id = jobs.repository_id
             AND current.pull_request_number = jobs.pull_request_number
             AND lower(current.head_sha) = lower(jobs.head_sha)
+            AND current.rowid = (
+              SELECT MAX(observed.rowid) FROM ci_snapshots AS observed
+              WHERE observed.repository_id = jobs.repository_id
+                AND observed.pull_request_number = jobs.pull_request_number
+                AND (repositories.review_config_id IS NULL OR observed.review_config_id IS NULL OR observed.review_config_id = repositories.review_config_id)
+                AND (repositories.policy_digest IS NULL OR observed.policy_digest IS NULL OR observed.policy_digest = repositories.policy_digest)
+            )
             AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
             AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
+            AND (jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
+              current.review_config_id = repositories.review_config_id
+              AND current.policy_digest = repositories.policy_digest
+            ))
         )
         -- ...and not left behind by a newer head observed under it, whose review this is not.
         AND NOT EXISTS (
@@ -5253,6 +5395,10 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND newer.pull_request_number = jobs.pull_request_number
             AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
             AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest)
+            AND (jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
+              newer.review_config_id = repositories.review_config_id
+              AND newer.policy_digest = repositories.policy_digest
+            ))
             AND newer.rowid > COALESCE((SELECT MAX(at_head.rowid) FROM ci_snapshots AS at_head
               WHERE at_head.repository_id = jobs.repository_id AND at_head.pull_request_number = jobs.pull_request_number
                 AND lower(at_head.head_sha) = lower(jobs.head_sha)), 0)
@@ -6012,12 +6158,19 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND current.pull_request_number = review_jobs.pull_request_number
           AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
           AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
+
       )
       WHERE review_jobs.state = 'QUEUED'
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
         AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
         AND lower(latest_ci.head_sha) = lower(review_jobs.head_sha)
+        -- Select the latest compatible observation before checking its authority:
+        -- an unbound observation must not resurrect an older passing snapshot.
+        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
+          latest_ci.review_config_id = repositories.review_config_id
+          AND latest_ci.policy_digest = repositories.policy_digest
+        ))
         AND (review_jobs.request_authority = 'manual' OR latest_ci.running = 0)
         AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
         AND (review_jobs.request_authority = 'auto_self' OR NOT EXISTS (

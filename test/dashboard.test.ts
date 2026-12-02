@@ -8,6 +8,7 @@ import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
 import { GitHubReviewTargetError } from "../src/ingress/github.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -17,16 +18,17 @@ import {
   publicationMarkerV2,
   UnresolvedPostSettleError,
 } from "../src/storage/repository-types.js";
-import { deferClaimedReview } from "./fixtures/repositories.js";
+import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
 const reviewDescriptionIdentity = {
   observedDescriptionDigest: "d".repeat(64),
   projectionDigest: "e".repeat(64),
 } as const;
-const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({
+const reviewJobIdentity = (baseSha: string, repository: RepositoryConfig & { githubHost?: string }) => ({
   baseSha,
-  reviewConfigId,
+  reviewConfigId: policyReviewConfigId(repository, repository.githubHost ?? "github.com"),
+  policyDigest: gjcReviewPolicyDigest(),
   ...reviewDescriptionIdentity,
 });
 function handler(overrides: Partial<DashboardControl> = {}, repositoryHost = "github.com") {
@@ -1572,10 +1574,9 @@ test("completed-card dismissal is local and a later review request supersedes it
       name: "widget",
       defaultBranch: "main",
       enabled: true,
-      reviewConfigId: "c".repeat(64),
     };
     const headSha = "a".repeat(40);
-    repositories.upsertRepository(repository);
+    seedRepositories(repositories, [repository]);
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -1626,7 +1627,7 @@ test("completed-card dismissal is local and a later review request supersedes it
         headSha,
         "PASSED",
         undefined,
-        reviewJobIdentity("b".repeat(40), repository.reviewConfigId),
+        reviewJobIdentity("b".repeat(40), repository),
       ),
     ).toBeTruthy();
   } finally {
@@ -1646,17 +1647,16 @@ test("completed-card dismissal hides a local provisional completion without remo
       name: "widget",
       defaultBranch: "main",
       enabled: true,
-      reviewConfigId: "c".repeat(64),
     };
     const headSha = "d".repeat(40);
-    repositories.upsertRepository(repository);
+    seedRepositories(repositories, [repository]);
     const queued = repositories.recordCiAndEnqueue(
       repository.id,
       8,
       headSha,
       "PASSED",
       undefined,
-      reviewJobIdentity("b".repeat(40), repository.reviewConfigId),
+      reviewJobIdentity("b".repeat(40), repository),
     );
     const running = repositories.claimNextReviewJob();
     if (!queued || !running?.claimToken) throw new Error("expected a claimed local review");
@@ -1927,8 +1927,10 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
     expect(repositories.cancelDashboardJob(committed.id, "cancelled_by_dashboard")).toEqual({ outcome: "terminal" });
 
     repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, {
-      ...reviewJobIdentity(baseSha, repository.reviewConfigId),
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
       policyDigest: repository.policyDigest,
+      ...reviewDescriptionIdentity,
     });
     const cancelled = repositories.claimNextReviewJob();
     if (!cancelled?.claimToken) throw new Error("expected a second claimed review job");
@@ -1960,18 +1962,17 @@ test("a dashboard-cancelled exact-head job cannot be resurrected by a later enqu
       name: "widget",
       defaultBranch: "main",
       enabled: true,
-      reviewConfigId: "c".repeat(64),
     };
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
-    repositories.upsertRepository(repository);
+    seedRepositories(repositories, [repository]);
     const first = repositories.recordCiAndEnqueue(
       repository.id,
       7,
       headSha,
       "PASSED",
       undefined,
-      reviewJobIdentity(baseSha, repository.reviewConfigId),
+      reviewJobIdentity(baseSha, repository),
     );
     if (!first) throw new Error("expected a queued review job");
     expect(repositories.cancelDashboardJob(first.id, "cancelled_by_dashboard")).toMatchObject({
@@ -1983,7 +1984,7 @@ test("a dashboard-cancelled exact-head job cannot be resurrected by a later enqu
         repository.id,
         7,
         headSha,
-        reviewJobIdentity(baseSha, repository.reviewConfigId),
+        reviewJobIdentity(baseSha, repository),
         undefined,
         true,
       ),
@@ -2011,17 +2012,16 @@ test("dashboard status derives exact PR URLs from configured repository identity
       defaultBranch: "main",
       enabled: true,
       githubHost: "ghe.example.test",
-      reviewConfigId: "c".repeat(64),
     };
-    repositories.upsertRepository(repository);
-    repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PENDING", undefined, true);
+    seedRepositories(repositories, [repository], repository.githubHost);
+    recordCurrentCiSnapshot(repositories, repository.id, 7, "a".repeat(40), "PENDING", undefined, true);
     repositories.recordCiAndEnqueue(
       repository.id,
       8,
       "b".repeat(40),
       "PASSED",
       undefined,
-      reviewJobIdentity("d".repeat(40), repository.reviewConfigId),
+      reviewJobIdentity("d".repeat(40), repository),
     );
 
     const status = repositories.dashboardStatus();
@@ -2419,11 +2419,7 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
       ciSource: "graphql_status_check_rollup",
       useWebhook: true,
     };
-    repositories.createRepository({
-      ...repository,
-      reviewConfigId: policyReviewConfigId(repository, "github.com"),
-      githubHost: "github.com",
-    });
+    seedRepositories(repositories, [repository]);
     const gateway = {
       getPullRequest: async () => ({
         number: 7,
@@ -2477,6 +2473,7 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
       repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PENDING", undefined, {
         baseSha: "b".repeat(40),
         reviewConfigId: policyReviewConfigId(repository, "github.com"),
+        policyDigest: gjcReviewPolicyDigest(),
       }),
     ).toBeNull();
     expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
@@ -2507,14 +2504,14 @@ test("dashboard re-adding a removed repository relists the same row and keeps it
         autoSelfReview: false,
       };
       const reviewConfigId = policyReviewConfigId(repository, "github.com");
-      repositories.createRepository({ ...repository, reviewConfigId, githubHost: "github.com" });
+      seedRepositories(repositories, [repository]);
       const stale = repositories.recordCiAndEnqueue(
         id,
         7,
         "a".repeat(40),
         "PASSED",
         undefined,
-        reviewJobIdentity("b".repeat(40), reviewConfigId),
+        reviewJobIdentity("b".repeat(40), repository),
       );
       if (!stale) throw new Error("expected queued work before removing the repository");
       const api = createProductionRepositoryCliApi({
@@ -3638,7 +3635,7 @@ test("dashboard execution cancellation stops the durable job and attempt", async
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({
+    const repository: RepositoryConfig = {
       id: "repo",
       provider: "github",
       externalId: "acme/widget",
@@ -3646,15 +3643,15 @@ test("dashboard execution cancellation stops the durable job and attempt", async
       name: "widget",
       defaultBranch: "main",
       enabled: true,
-      reviewConfigId: "c".repeat(64),
-    });
+    };
+    seedRepositories(repositories, [repository]);
     repositories.recordCiAndEnqueue(
       "repo",
       7,
       "a".repeat(40),
       "PASSED",
       undefined,
-      reviewJobIdentity("b".repeat(40), "c".repeat(64)),
+      reviewJobIdentity("b".repeat(40), repository),
     );
     const job = repositories.claimNextReviewJob();
     if (!job) throw new Error("expected claimed review job");
@@ -3692,7 +3689,7 @@ test("attempt-less public cancellation cannot stop a newer retry", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({
+    const repository: RepositoryConfig = {
       id: "repo",
       provider: "github",
       externalId: "acme/widget",
@@ -3700,15 +3697,15 @@ test("attempt-less public cancellation cannot stop a newer retry", async () => {
       name: "widget",
       defaultBranch: "main",
       enabled: true,
-      reviewConfigId: "c".repeat(64),
-    });
+    };
+    seedRepositories(repositories, [repository]);
     repositories.recordCiAndEnqueue(
       "repo",
       7,
       "a".repeat(40),
       "PASSED",
       undefined,
-      reviewJobIdentity("b".repeat(40), "c".repeat(64)),
+      reviewJobIdentity("b".repeat(40), repository),
     );
     const first = repositories.claimNextReviewJob()!;
     expect(deferClaimedReview(repositories, first)).toBeTrue();

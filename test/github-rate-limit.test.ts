@@ -121,7 +121,7 @@ test("wrapped gateway failures retain the controlling rate limit kind and deadli
     .catch((error: unknown) => error);
   pending.get("longer")!({ exitCode: 1, stdout: "", stderr: "secondary rate limit; Retry-After: 600" });
   const longError = (await longer) as GhRateLimitedError;
-  pending.get("pr")!({ exitCode: 1, stdout: "", stderr: "API rate limit exceeded; Retry-After: 30" });
+  pending.get("api")!({ exitCode: 1, stdout: "", stderr: "API rate limit exceeded; Retry-After: 30" });
   const shortError = await shorter;
   expect(shortError).toBeInstanceOf(GhRateLimitedError);
   expect(shortError).toMatchObject({ kind: "rest_primary", retryAtMs: longError.retryAtMs });
@@ -131,7 +131,11 @@ test("wrapped gateway failures retain the controlling rate limit kind and deadli
   });
 });
 
-test("GraphQL payload rate errors still trip the gateway", async () => {
+test.each([
+  "getPullRequestChecks",
+  "getPullRequestRestChecks",
+  "getPullRequestGraphQlChecks",
+] as const)("%s GraphQL selection rate errors trip the gateway", async (method) => {
   const resetSeconds = Math.floor(Date.now() / 1_000) + 600;
   const gateway = createGhGateway({ kind: "github_user", token: "fixture" }, async ({ args }) => ({
     exitCode: 0,
@@ -141,9 +145,7 @@ test("GraphQL payload rate errors still trip the gateway", async () => {
         : JSON.stringify({ errors: [{ type: "RATE_LIMITED", message: "rate limit exceeded" }] }),
     stderr: "",
   }));
-  await expect(
-    gateway.getPullRequestGraphQlChecks!({ owner: "example", repo: "fixture", number: 1 }),
-  ).rejects.toMatchObject({
+  await expect(gateway[method]!({ owner: "example", repo: "fixture", number: 1 })).rejects.toMatchObject({
     kind: "graphql_primary",
     retryAtMs: resetSeconds * 1_000,
   });

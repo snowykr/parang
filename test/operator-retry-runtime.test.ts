@@ -3017,6 +3017,48 @@ test(
 );
 
 test(
+  "an explicit manual request discards stale CI but still queues after a newer current-policy PENDING snapshot",
+  async () => {
+    const w = await makeWorld({ requested: false });
+    const refreshCi = w.control.refreshCi.bind(w.control);
+    let fenceId: string | undefined;
+    let snapshotsAfterFence: unknown[] = [];
+    const refresh = spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+      const observation = await refreshCi(...args);
+      expect(observation).toMatchObject({ status: "PASSED", ciSnapshotCursor: null });
+      fenceId = w.repositories.recordCiSnapshot(
+        repository.id,
+        7,
+        HEAD_A,
+        "PENDING",
+        undefined,
+        false,
+        undefined,
+        w.configured,
+      );
+      snapshotsAfterFence = w.database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all();
+      return observation;
+    });
+    try {
+      const response = await requestFromDashboard(w);
+      expect(fenceId).toBeString();
+      expect(w.repositories.captureCiObservationCursor(repository.id, 7)).toBe(fenceId!);
+      expect(w.database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(snapshotsAfterFence);
+      expect(response).toMatchObject({ status: 202, body: { status: "accepted" } });
+      expect(w.jobs()).toMatchObject([{ id: response.body.jobId, state: "QUEUED", request_authority: "manual" }]);
+      refresh.mockRestore();
+      expect(await w.work()).toEqual({ ran: true });
+      expect(await w.work()).toEqual({ ran: false });
+      expect(w.posts).toEqual(["COMMENT"]);
+    } finally {
+      refresh.mockRestore();
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
   "two manual requests in a row (a double click) queue one review that posts once",
   async () => {
     const { w } = await manualPublished();

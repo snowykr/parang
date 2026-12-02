@@ -9,10 +9,10 @@ import { makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { type PublicationDependencies, publishReview } from "../src/workers/publication.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { seedRepositories } from "./fixtures/repositories.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
-const reviewConfigId = "c".repeat(64);
 const requestEpoch = "2026-08-25T00:00:00.000Z";
 const description = createDescriptionObservationV1({ title: "Review", body: "Review body" });
 const pr = { owner: "acme", repo: "widget", number: 7, headSha };
@@ -55,7 +55,8 @@ function sealedObservation(repositories: Repositories, status: "PENDING" | "PASS
     reviewRequestAt: requestEpoch,
     ciFingerprint: sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status, running: false })),
     baseSha,
-    reviewConfigId,
+    reviewConfigId: repositories.getRepository("repo-1")!.reviewConfigId!,
+    policyDigest: repositories.getRepository("repo-1")!.policyDigest!,
     snapshotKey: makeDescriptionSnapshotKey({
       repositoryId: "repo-1",
       pullRequestNumber: 7,
@@ -148,14 +149,17 @@ test("CI polling persists PENDING before scheduling exactly one PASSED current-h
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({
-      id: "repo-1",
-      provider: "github",
-      externalId: "123",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-    });
+    seedRepositories(repositories, [
+      {
+        id: "repo-1",
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+      },
+    ]);
 
     expect(processCiObservation(repositories, sealedObservation(repositories, "PENDING")).job).toBeNull();
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -170,14 +174,17 @@ test("an unposted owner-confirmation verdict fails its durable job for explicit 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({
-      id: "repo-1",
-      provider: "github",
-      externalId: "123",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-    });
+    seedRepositories(repositories, [
+      {
+        id: "repo-1",
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+      },
+    ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
 
     expect(
@@ -200,14 +207,17 @@ test("untyped review failures are terminal because lane retry is tree-local", as
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({
-      id: "repo-1",
-      provider: "github",
-      externalId: "123",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-    });
+    seedRepositories(repositories, [
+      {
+        id: "repo-1",
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+      },
+    ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
     const failureMessage = `transient review failure\n${"x".repeat(2_000)}`;
     const fail = async () => {
@@ -254,15 +264,18 @@ test("a submitted GJC review completes the job without inventing a verdict", asy
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({
-      id: "repo-1",
-      provider: "github",
-      externalId: "123",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-      requirePassedCi: false,
-    });
+    seedRepositories(repositories, [
+      {
+        id: "repo-1",
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+        requirePassedCi: false,
+      },
+    ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
     const completion = {
       kind: "review_submitted",
@@ -308,14 +321,17 @@ test("aborted review generation becomes terminally cancelled without retry", asy
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({
-      id: "repo-1",
-      provider: "github",
-      externalId: "123",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-    });
+    seedRepositories(repositories, [
+      {
+        id: "repo-1",
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+      },
+    ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
     await expect(
       runOneReview(repositories, async () => {
@@ -336,15 +352,18 @@ test("only an exact-head formal review can settle queued work", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({
-      id: "repo-1",
-      provider: "github",
-      externalId: "123",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-      requirePassedCi: false,
-    });
+    seedRepositories(repositories, [
+      {
+        id: "repo-1",
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+        requirePassedCi: false,
+      },
+    ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
     for (const review of [
       { headSha: "f".repeat(40), reviewState: "APPROVED" as const },
@@ -374,14 +393,17 @@ test("CI observations retain the exact-head source artifact before scheduling", 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({
-      id: "repo-1",
-      provider: "github",
-      externalId: "123",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-    });
+    seedRepositories(repositories, [
+      {
+        id: "repo-1",
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+      },
+    ]);
     const sourceUrl = "https://ci.example.test/runs/42";
     processCiObservation(repositories, sealedObservation(repositories, "PASSED", sourceUrl)).job;
 

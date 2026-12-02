@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { githubRepositoryId } from "../src/config/load.js";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { DashboardReviewExecution } from "../src/storage/repository-types.js";
+import { seedRepositories } from "./fixtures/repositories.js";
 
 const execution: DashboardReviewExecution = {
   jobId: "job",
@@ -484,13 +487,6 @@ test("execution rows name the repository by owner/name, never by the internal re
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const reviewConfigId = "c".repeat(64);
-    const identity = {
-      baseSha: "b".repeat(40),
-      reviewConfigId,
-      observedDescriptionDigest: "d".repeat(64),
-      projectionDigest: "e".repeat(64),
-    };
     // A manual any-repository review: hash id, never listed.
     const manual = {
       id: githubRepositoryId("snowykr/kadai-calendar"),
@@ -499,7 +495,6 @@ test("execution rows name the repository by owner/name, never by the internal re
       owner: "snowykr",
       name: "kadai-calendar",
       defaultBranch: "main",
-      reviewConfigId,
       listed: false,
     };
     // A registered repository with a 0.1.0-style slug id, removed from the list afterwards.
@@ -510,10 +505,14 @@ test("execution rows name the repository by owner/name, never by the internal re
       owner: "Yeachan-Heo",
       name: "gajae-code",
       defaultBranch: "main",
-      reviewConfigId,
     };
-    repositories.upsertRepository(manual);
-    repositories.upsertRepository(registered);
+    repositories.upsertRepository({
+      ...manual,
+      reviewConfigId: policyReviewConfigId(manual, "github.com"),
+      policyDigest: gjcReviewPolicyDigest(),
+      githubHost: "github.com",
+    });
+    seedRepositories(repositories, [{ ...registered, enabled: true }]);
     const runs: Array<[string, number, DashboardReviewExecution["state"] | undefined]> = [
       [manual.id, 95, "FAILED"],
       [registered.id, 7047, "CANCELLED"],
@@ -521,13 +520,20 @@ test("execution rows name the repository by owner/name, never by the internal re
       [manual.id, 96, undefined],
     ];
     runs.forEach(([repositoryId, pullRequestNumber, finalState], index) => {
+      const repository = repositories.getRepository(repositoryId)!;
       const queued = repositories.recordCiAndEnqueue(
         repositoryId,
         pullRequestNumber,
         String(index + 1).repeat(40),
         "PASSED",
         undefined,
-        identity,
+        {
+          baseSha: "b".repeat(40),
+          reviewConfigId: repository.reviewConfigId!,
+          policyDigest: repository.policyDigest!,
+          observedDescriptionDigest: "d".repeat(64),
+          projectionDigest: "e".repeat(64),
+        },
       );
       const job = repositories.claimNextReviewJob();
       if (!queued || job?.id !== queued.id || !job.claimToken) throw new Error("expected a claimed execution");
