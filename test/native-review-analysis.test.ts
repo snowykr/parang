@@ -20,7 +20,6 @@ const noFile = async (): Promise<string> => {
   throw new Error("whole file unavailable");
 };
 const marker = `<!-- parang:pub.v2:${"c".repeat(64)} -->`;
-const publisherLogin = "actual-publisher";
 const fixture = () => ({
   schemaVersion: 1,
   headSha: head,
@@ -279,8 +278,8 @@ function expectNormalizes(stdout: string, perfect: ReturnType<typeof fixture>) {
   expect(normalized).toEqual(expected);
   expect(nativeAnalysisDigest(normalized)).toBe(nativeAnalysisDigest(expected));
   const ci = [{ name: "required", state: "SUCCESS", bucket: "pass" }];
-  expect(renderNativeReview(normalized, sha256Hex("evidence"), marker, publisherLogin, ci)).toBe(
-    renderNativeReview(expected, sha256Hex("evidence"), marker, publisherLogin, ci),
+  expect(renderNativeReview(normalized, sha256Hex("evidence"), marker, ci)).toBe(
+    renderNativeReview(expected, sha256Hex("evidence"), marker, ci),
   );
   expect(parse(normalized)).toEqual(normalized);
 }
@@ -628,10 +627,10 @@ test.each([
   const analysis = parse(withEvidence({ revision, startLine, endLine }));
   const original = json(analysis);
   const digest = nativeAnalysisDigest(analysis);
-  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, publisherLogin);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker);
   expect(body).toContain(`**Reference:** \`${reference}\``);
   expect(body).toContain("**CHANGES_REQUESTED**");
-  expect(body).toEndWith(`\n\nparang @${publisherLogin}\n\n${marker}`);
+  expect(body).toEndWith(`\n\nReviewed with parang\n\n${marker}`);
   expect(json(analysis)).toBe(original);
   expect(nativeAnalysisDigest(analysis)).toBe(digest);
 });
@@ -639,35 +638,33 @@ test.each([
 test.each([
   "APPROVED",
   "CHANGES_REQUESTED",
-] as const)("appends the exact lowercase publisher footer as the last visible line for %s", (verdict) => {
+] as const)("appends the fixed footer once as the last visible line for %s", (verdict) => {
   const analysis = parse(verdict === "APPROVED" ? fixture() : withFinding());
-  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, publisherLogin);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker);
   expect(body).toContain(`**${verdict}**`);
-  expect(body).toEndWith(`\n\nparang @${publisherLogin}\n\n${marker}`);
+  expect(body).toEndWith(`\n\nReviewed with parang\n\n${marker}`);
   const visibleLines = body.split("\n").filter((line) => line.trim() && !line.startsWith("<!--"));
-  expect(visibleLines.at(-1)).toBe(`parang @${publisherLogin}`);
-  expect(body).not.toContain("Parang @");
+  expect(visibleLines.at(-1)).toBe("Reviewed with parang");
+  expect(body.match(/^Reviewed with parang$/gm)).toEqual(["Reviewed with parang"]);
+  expect(body).not.toContain("@");
   expect(body.split("\n").at(-1)).toBe(marker);
 });
 
-test("uses the host publisher login instead of model-owned identity text", () => {
-  const value = { ...fixture(), publisherLogin: "model-claimed-publisher" };
-  value.summary = "Model identity: parang @model-summary-publisher";
-  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, "Actual-Publisher");
-  expect(body).toContain("Model identity: parang @model-summary-publisher");
-  expect(body).not.toContain("model-claimed-publisher");
-  expect(body).toEndWith(`\n\nparang @Actual-Publisher\n\n${marker}`);
-});
-
-test("accepts bot and enterprise publisher logins up to the storage limit", () => {
-  const analysis = parse(fixture());
-  for (const login of ["github-actions[bot]", "enterprise_user", `enterprise_${"a".repeat(50)}`, "a".repeat(256)]) {
-    const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, login);
-    expect(body).toEndWith(`\n\nparang @${login}\n\n${marker}`);
+test("ignores model-owned publisher identity without changing the fixed footer or analysis digest", () => {
+  const value = fixture();
+  const expected = parse(value);
+  const body = renderNativeReview(expected, sha256Hex("evidence"), marker);
+  for (const login of ["Actual-Publisher", "RenamedPublisher", "github-actions[bot]", `sk-${"a".repeat(20)}`]) {
+    const analysis = parse({ ...value, publisherLogin: login });
+    expect(analysis).toEqual(expected);
+    expect(nativeAnalysisDigest(analysis)).toBe(nativeAnalysisDigest(expected));
+    expect(renderNativeReview(analysis, sha256Hex("evidence"), marker)).toBe(body);
+    expect(body).not.toContain(login);
   }
+  expect(body).toEndWith(`\n\nReviewed with parang\n\n${marker}`);
 });
 
-test("rejects invalid and missing publisher logins at both rendering boundaries", () => {
+test("formal and native rendering require no presentation identity and share the fixed footer", () => {
   const analysis = parse(fixture());
   const input = {
     verdict: analysis.verdict,
@@ -688,51 +685,25 @@ test("rejects invalid and missing publisher logins at both rendering boundaries"
     evidenceDigest: sha256Hex("evidence"),
     marker,
   };
-  for (const login of [
-    undefined,
-    null,
-    "",
-    " ",
-    " publisher",
-    "publisher ",
-    "publisher name",
-    "publisher\tname",
-    "publisher\n",
-    "publisher\r\nforged",
-    "publisher<!-- forged -->",
-    "<b>publisher</b>",
-    "@publisher",
-    "a".repeat(257),
-    123,
-  ]) {
-    expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, login as string)).toThrow(
-      "rendered review requires a valid publisher login",
-    );
-    expect(() => renderFormalReview({ ...input, publisherLogin: login as string })).toThrow(
-      "rendered review requires a valid publisher login",
-    );
+  for (const body of [renderNativeReview(analysis, sha256Hex("evidence"), marker), renderFormalReview(input)]) {
+    expect(body).toEndWith(`\n\nReviewed with parang\n\n${marker}`);
+    expect(body.match(/^Reviewed with parang$/gm)).toEqual(["Reviewed with parang"]);
+    expect(body).not.toContain("@");
   }
-  // @ts-expect-error The authenticated publishing identity is required even without CI checks.
-  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker)).toThrow("valid publisher login");
-  // @ts-expect-error Direct renderer callers must also provide the host-owned identity.
-  expect(() => renderFormalReview(input)).toThrow("valid publisher login");
 });
 
 test("keeps publication markers unchanged on the last physical line after the footer", () => {
   const analysis = parse(fixture());
   for (const suppliedMarker of [marker, "review-signature:173"]) {
     const expectedMarker = suppliedMarker === marker ? marker : `<!-- parang:${suppliedMarker} -->`;
-    const body = renderNativeReview(analysis, sha256Hex("evidence"), suppliedMarker, publisherLogin);
+    const body = renderNativeReview(analysis, sha256Hex("evidence"), suppliedMarker);
     expect(body.split("\n").at(-1)).toBe(expectedMarker);
     expect(body.match(/<!-- parang:/g)).toHaveLength(1);
-    expect(body).toEndWith(`\n\nparang @${publisherLogin}\n\n${expectedMarker}`);
+    expect(body).toEndWith(`\n\nReviewed with parang\n\n${expectedMarker}`);
   }
 });
 
-test.each([
-  "a",
-  `sk-${"a".repeat(20)}`,
-])("counts publisher signature %s in the final complete-body byte budget", (login) => {
+test("counts the fixed footer and marker in the complete-body byte budget", () => {
   const parsed = parse(withFinding());
   const analysis = {
     ...parsed,
@@ -741,17 +712,16 @@ test.each([
     limitations: Array.from({ length: 25 }, (_, index) => `${index.toString().padStart(2, "0")}${"l".repeat(510)}`),
     findings: [{ ...parsed.findings[0]!, explanation: "x" }],
   };
-  const initialBody = renderNativeReview(analysis, sha256Hex("evidence"), marker, login);
+  const initialBody = renderNativeReview(analysis, sha256Hex("evidence"), marker);
   const paddingBytes = 65_536 - Buffer.byteLength(initialBody, "utf8");
   expect(paddingBytes).toBeGreaterThan(0);
   analysis.findings[0]!.explanation = "x".repeat(paddingBytes + 1);
-  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, login);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker);
   expect(Buffer.byteLength(body, "utf8")).toBe(65_536);
   expect(redactCredentialMaterial(body)).toBe(body);
-  expect(body.replace(/&#(\d+);/g, (_, value: string) => String.fromCodePoint(Number(value)))).toEndWith(
-    `\n\nparang @${login}\n\n${marker}`,
-  );
-  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, `${login}b`)).toThrow(
+  expect(body).toEndWith(`\n\nReviewed with parang\n\n${marker}`);
+  analysis.findings[0]!.explanation += "x";
+  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker)).toThrow(
     "Rendered review exceeds the native publication byte budget",
   );
 });
@@ -761,7 +731,7 @@ test("uses one deterministic renderer and neutralizes model-owned markers in eit
   value.summary = `Review text ${marker}`;
   value.limitations = [`Untrusted <!-- parang:gjc-comment-review:${head} -->`];
   const result = parse(value);
-  const body = renderNativeReview(result, sha256Hex("sealed evidence"), marker, publisherLogin, [
+  const body = renderNativeReview(result, sha256Hex("sealed evidence"), marker, [
     { name: "required", state: "SUCCESS", bucket: "pass" },
   ]);
   expect(body.match(/<!-- parang:/g)).toHaveLength(1);
@@ -771,7 +741,7 @@ test("uses one deterministic renderer and neutralizes model-owned markers in eit
   expect(body).toContain("**APPROVED**");
   expect(body).toContain("CI summary: 1 passing");
   expect(body).toBe(
-    renderNativeReview(result, sha256Hex("sealed evidence"), marker, publisherLogin, [
+    renderNativeReview(result, sha256Hex("sealed evidence"), marker, [
       { name: "required", state: "SUCCESS", bucket: "pass" },
     ]),
   );
@@ -804,7 +774,7 @@ test("renderer independently bounds the complete body even for oversized host ar
     verification: Array(25).fill("界".repeat(512)),
     limitations: Array.from({ length: 25 }, (_, index) => `${index}${"界".repeat(500)}`),
   };
-  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, publisherLogin, [])).toThrow("byte budget");
+  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, [])).toThrow("byte budget");
 });
 
 test("retains a late-sorting blocker before truncating same-severity nonblocking findings", () => {
@@ -830,7 +800,7 @@ test("retains a late-sorting blocker before truncating same-severity nonblocking
   value.verdict = "CHANGES_REQUESTED";
   value.axes.A2!.verdict = "CHANGES_REQUESTED";
   const analysis = parse(value);
-  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, publisherLogin, []);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, []);
   expect(body).toContain("**CHANGES_REQUESTED**");
   expect(body).toContain("1. **[P2] Z blocking correction.**");
   expect(body).toContain(`**Reference:** \`head:${path}:2\``);
@@ -845,13 +815,7 @@ test("retains a late-sorting blocker before truncating same-severity nonblocking
   );
   expect(body.indexOf("Nonblocking 00")).toBeLessThan(body.indexOf("Nonblocking 01"));
   expect(body).toBe(
-    renderNativeReview(
-      { ...analysis, findings: [...analysis.findings].reverse() },
-      sha256Hex("evidence"),
-      marker,
-      publisherLogin,
-      [],
-    ),
+    renderNativeReview({ ...analysis, findings: [...analysis.findings].reverse() }, sha256Hex("evidence"), marker, []),
   );
 });
 
@@ -865,7 +829,7 @@ test("fails closed when schema-valid blockers exceed the findings budget after n
   value.verdict = "CHANGES_REQUESTED";
   value.axes.A2!.verdict = "CHANGES_REQUESTED";
   const analysis = parse(value);
-  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, publisherLogin, [])).toThrow(
+  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, [])).toThrow(
     "Blocking findings exceed the review findings byte budget",
   );
 });
@@ -883,7 +847,7 @@ test("orders findings by disposition then canonical severity, target, title, and
   value.verdict = "CHANGES_REQUESTED";
   value.axes.A2!.verdict = "CHANGES_REQUESTED";
   const analysis = parse(value);
-  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, publisherLogin, []);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, []);
   const expected = [
     ["P2", "Blocking earlier path"],
     ["P2", "Blocking A"],
@@ -896,13 +860,7 @@ test("orders findings by disposition then canonical severity, target, title, and
     expect(body).toContain(`${index + 1}. **[${severity}] ${title}.**`);
   }
   expect(body).toBe(
-    renderNativeReview(
-      { ...analysis, findings: [...analysis.findings].reverse() },
-      sha256Hex("evidence"),
-      marker,
-      publisherLogin,
-      [],
-    ),
+    renderNativeReview({ ...analysis, findings: [...analysis.findings].reverse() }, sha256Hex("evidence"), marker, []),
   );
 });
 
@@ -929,23 +887,28 @@ test("shared renderer fails closed for oversized findings without disposition me
       baseSha: base,
       evidenceDigest: sha256Hex("evidence"),
       marker,
-      publisherLogin,
     }),
   ).toThrow("Blocking findings exceed the review findings byte budget");
 });
 
-test("credential-shaped publisher handles retain visible attribution without changing sealed body bytes", () => {
-  for (const login of [`sk-${"a".repeat(20)}`, `AKIA${"A".repeat(16)}`, `managed-ghp_${"b".repeat(30)}`]) {
-    const body = renderNativeReview(parse(fixture()), sha256Hex("evidence"), marker, login);
+test("credential redaction preserves the fixed footer, marker, analysis and sealed-body digest", () => {
+  for (const secret of [`sk-${"a".repeat(20)}`, `AKIA${"A".repeat(16)}`, `managed-ghp_${"b".repeat(30)}`]) {
+    const value = fixture();
+    value.summary = `Observed credential ${secret}.`;
+    const analysis = parse(value);
+    const original = json(analysis);
+    const analysisDigest = nativeAnalysisDigest(analysis);
+    const body = renderNativeReview(analysis, sha256Hex("evidence"), marker);
+    const bodyDigest = sha256Hex(body);
+    expect(body).not.toContain(secret);
+    expect(body).toContain("redacted");
+    expect(body).not.toContain("&#");
+    expect(body).toEndWith(`\n\nReviewed with parang\n\n${marker}`);
+    expect(body.match(/^Reviewed with parang$/gm)).toEqual(["Reviewed with parang"]);
     expect(redactCredentialMaterial(body)).toBe(body);
-    const visibleFooter = body
-      .replace(marker, "")
-      .trimEnd()
-      .split("\n")
-      .at(-1)!
-      .replace(/&#(\d+);/g, (_, value: string) => String.fromCodePoint(Number(value)));
-    expect(visibleFooter).toBe(`parang @${login}`);
-    expect(body.endsWith(marker)).toBeTrue();
+    expect(sha256Hex(redactCredentialMaterial(body))).toBe(bodyDigest);
+    expect(json(analysis)).toBe(original);
+    expect(nativeAnalysisDigest(analysis)).toBe(analysisDigest);
   }
 });
 
@@ -965,7 +928,7 @@ test("published review bodies redact credential-shaped analysis text without man
       action: `Rotate ${jwt} before publishing.`,
     },
   ];
-  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, publisherLogin, []);
+  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, []);
   for (const secret of [openai, github, jwt, slack]) expect(body).not.toContain(secret);
   expect(body).toContain("redacted provider key");
   expect(body).toContain("redacted GitHub token");
@@ -979,7 +942,7 @@ test("published review bodies redact credential-shaped analysis text without man
     ", digest " +
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" +
     ", and header `Authorization: Bearer short`.";
-  const harmlessBody = renderNativeReview(parse(harmless), sha256Hex("evidence"), marker, publisherLogin, []);
+  const harmlessBody = renderNativeReview(parse(harmless), sha256Hex("evidence"), marker, []);
   expect(harmlessBody).toContain("scikit-learn");
   expect(harmlessBody).toContain("0123456789abcdef0123456789abcdef01234567");
   expect(harmlessBody).toContain("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
@@ -992,7 +955,7 @@ test("published review bodies redact credential-shaped analysis text without man
   const splitGithub = `ghp_${"a1B2c3D4e5".repeat(4)}`;
   const spliced = fixture();
   spliced.summary = `Observed ${splitOpenai.slice(0, 10)}\u200B${splitOpenai.slice(10)} and ${splitGithub.slice(0, 8)}\u00AD${splitGithub.slice(8)}.`;
-  const splicedBody = renderNativeReview(parse(spliced), sha256Hex("evidence"), marker, publisherLogin, []);
+  const splicedBody = renderNativeReview(parse(spliced), sha256Hex("evidence"), marker, []);
   expect(splicedBody).not.toContain(splitOpenai);
   expect(splicedBody).not.toContain(splitOpenai.replace(/\u200B/g, ""));
   expect(splicedBody).not.toContain(splitGithub);
@@ -1005,7 +968,7 @@ test("published review bodies redact credential-shaped analysis text without man
   const emojiSummary = "Reviewed 👨\u200D💻 and 👩🏽\u200D🚀: می\u200Cخواهم plus a\u200Bb\uFEFFc.";
   const emojiFixture = fixture();
   emojiFixture.summary = emojiSummary;
-  const emojiBody = renderNativeReview(parse(emojiFixture), sha256Hex("evidence"), marker, publisherLogin, []);
+  const emojiBody = renderNativeReview(parse(emojiFixture), sha256Hex("evidence"), marker, []);
   expect(emojiBody).toContain("👨\u200D💻");
   expect(emojiBody).toContain("👩🏽\u200D🚀");
   expect(emojiBody).toContain("می\u200Cخواهم");
@@ -1021,7 +984,7 @@ test("a private key marker in one field cannot make the publication boundary era
   const value = fixture();
   value.summary = "The fixture starts with -----BEGIN PRIVATE KEY----- and is truncated.";
   value.limitations = ["The trailer -----END PRIVATE KEY----- is absent from the fixture."];
-  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, publisherLogin, []);
+  const body = renderNativeReview(parse(value), sha256Hex("evidence"), marker, []);
   expect(body).not.toContain("BEGIN PRIVATE KEY");
   expect(body).toContain("A3: source and consumers inspected.");
   expect(body).toContain("Inspected exact-head tests");
@@ -1046,7 +1009,7 @@ test("a private key marker in one field cannot make the publication boundary era
   ];
   for (const axis of ["A1", "A2", "A3", "A4", "A5"]) everywhere.axes[axis]!.coverage = `Coverage ${opening}`;
   everywhere.limitations = [`Limitation ${opening}`, "Closing -----END RSA PRIVATE KEY----- marker."];
-  const everywhereBody = renderNativeReview(parse(everywhere), sha256Hex("evidence"), marker, publisherLogin, []);
+  const everywhereBody = renderNativeReview(parse(everywhere), sha256Hex("evidence"), marker, []);
   expect(everywhereBody).not.toContain("BEGIN RSA PRIVATE KEY");
   expect(everywhereBody).toContain("## Axis Coverage");
   expect(redactCredentialMaterial(everywhereBody)).toBe(everywhereBody);
@@ -1054,7 +1017,7 @@ test("a private key marker in one field cannot make the publication boundary era
   // A key cut off before its closing line is still key material.
   const truncated = fixture();
   truncated.summary = `Leaked -----BEGIN OPENSSH PRIVATE KEY----- ${"b3BlbnNzaC1rZXktdjEA".repeat(4)}`;
-  const truncatedBody = renderNativeReview(parse(truncated), sha256Hex("evidence"), marker, publisherLogin, []);
+  const truncatedBody = renderNativeReview(parse(truncated), sha256Hex("evidence"), marker, []);
   expect(truncatedBody).not.toContain("b3BlbnNzaC1rZXktdjEA");
   expect(truncatedBody).toContain("redacted private key");
   expect(redactCredentialMaterial(truncatedBody)).toBe(truncatedBody);

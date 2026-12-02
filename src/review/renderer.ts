@@ -1,4 +1,3 @@
-import { isGitHubPublicationLogin } from "../github-user/types.js";
 import type { FinalFindingV1, TypedLimitationV1 } from "../storage/repository-types.js";
 
 const encoder = new TextEncoder();
@@ -37,8 +36,6 @@ export interface FormalReviewRenderInput {
   readonly baseSha: string;
   readonly evidenceDigest: string;
   readonly marker: string;
-  /** Authenticated publishing identity supplied by the host, never model text. */
-  readonly publisherLogin: string;
   /** Optional host snapshot used to derive A1 citations and excerpts. */
   readonly hostSnapshot?: FormalReviewHostSnapshot;
   /** Alias retained for callers that already name the sealed input snapshot. */
@@ -111,7 +108,7 @@ export function neutralizeUntrustedText(value: string): string {
 }
 
 function assertFormalInput(
-  input: Pick<FormalReviewRenderInput, "reviewedHeadSha" | "baseSha" | "evidenceDigest" | "marker" | "publisherLogin">,
+  input: Pick<FormalReviewRenderInput, "reviewedHeadSha" | "baseSha" | "evidenceDigest" | "marker">,
 ): void {
   if (
     !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(input.reviewedHeadSha) ||
@@ -122,12 +119,6 @@ function assertFormalInput(
     throw new TypeError("rendered review requires a SHA-256 evidence digest");
   if (!/^[A-Za-z0-9_.:-]{1,256}$/.test(input.marker) && !/^<!-- parang:pub\.v2:[0-9a-f]{64} -->$/.test(input.marker))
     throw new TypeError("rendered review requires a safe marker");
-  if (
-    typeof input.publisherLogin !== "string" ||
-    input.publisherLogin.length > 256 ||
-    !isGitHubPublicationLogin(input.publisherLogin)
-  )
-    throw new TypeError("rendered review requires a valid publisher login");
 }
 
 /** Renders the sole externally visible review format; all model-derived text is neutralized and bounded. */
@@ -172,12 +163,6 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     .filter((item) => item !== "None.")
     .slice(0, 25)
     .map((item) => `- ${item}`);
-  // A public account name can resemble a credential. Escape only this
-  // validated host identity so publication redaction leaves sealed bytes intact.
-  const publisherLogin =
-    redactCredentialMaterial(input.publisherLogin) === input.publisherLogin
-      ? input.publisherLogin
-      : Array.from(input.publisherLogin, (character) => `&#${character.charCodeAt(0)};`).join("");
   const body = [
     "## Verdict",
     "",
@@ -209,7 +194,7 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     "",
     ...(limitations.length ? limitations : ["None."]),
     "",
-    `parang @${publisherLogin}`,
+    "Reviewed with parang",
     "",
     input.marker.startsWith("<!-- parang:pub.v2:") ? input.marker : `<!-- parang:${input.marker} -->`,
   ].join("\n");
