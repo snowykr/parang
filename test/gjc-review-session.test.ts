@@ -898,7 +898,6 @@ test("propagates bounded capture overflow without returning a truncated suffix",
 // Test-local canonical discovery body; the model never produces publication markers.
 function canonicalBody(sha: string, verdict: "APPROVED" | "CHANGES_REQUESTED" = "APPROVED"): string {
   return renderFormalReview({
-    publisherLogin: "reviewer",
     verdict,
     summary: "Read-only analysis completed.",
     findings: [],
