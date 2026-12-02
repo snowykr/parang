@@ -438,7 +438,9 @@ export function renderNativeReview(
       severity: finding.severity,
       blocking: finding.blocking,
       title: finding.title,
-      targetId: `${finding.evidence.revision}:${finding.evidence.path}:${finding.evidence.startLine}-${finding.evidence.endLine}`,
+      targetId: `${finding.evidence.revision}:${finding.evidence.path}:${finding.evidence.startLine}${
+        finding.evidence.startLine === finding.evidence.endLine ? "" : `-${finding.evidence.endLine}`
+      }`,
       explanation: `${finding.explanation}${finding.blocking ? "" : " (Non-blocking.)"}`,
       action: finding.action,
     })),
