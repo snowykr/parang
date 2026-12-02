@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-03
+
 ### Changed
 
 - Newly rendered GitHub reviews end with `Reviewed with parang`, without an account name or mention. Authenticated publication checks and byte-for-byte replay of previously sealed bodies remain unchanged.
