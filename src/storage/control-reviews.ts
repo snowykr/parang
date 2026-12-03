@@ -43,8 +43,8 @@ export const publicCheckoutPolicyBlockedRunSql = (run: string): string => `(
   AND EXISTS (SELECT 1 FROM review_checkout_policy_blocks_v1 AS block_receipt
     WHERE block_receipt.run_id = ${run}.id AND block_receipt.job_id = ${run}.job_id
       AND block_receipt.evidence_epoch = ${run}.evidence_epoch
-      AND block_receipt.request_epoch = ${run}.request_epoch
-      AND block_receipt.ci_fingerprint = ${run}.ci_fingerprint
+      AND block_receipt.request_epoch IS ${run}.request_epoch
+      AND block_receipt.ci_fingerprint IS ${run}.ci_fingerprint
       AND block_receipt.reason_code = 'checkout_policy_blocked')
 )`;
 
@@ -64,8 +64,8 @@ export const publicCheckoutPolicyBlockedJobSql = (job: string): string => `(
       AND job_block.projection_digest = ${job}.projection_digest
       AND job_block.request_authority = ${job}.request_authority
       AND block_run.evidence_epoch = ${job}.evidence_epoch
-      AND block_run.request_epoch = ${job}.request_epoch
-      AND block_run.ci_fingerprint = ${job}.ci_fingerprint
+      AND block_run.request_epoch IS ${job}.request_epoch
+      AND block_run.ci_fingerprint IS ${job}.ci_fingerprint
       AND NOT EXISTS (SELECT 1 FROM review_runs AS successor_run
         WHERE successor_run.job_id = ${job}.id AND successor_run.attempt > block_run.attempt)
   )

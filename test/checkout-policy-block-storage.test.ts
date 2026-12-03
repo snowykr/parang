@@ -107,9 +107,244 @@ function blockedAttempt(materialized = true) {
   return { database, repositories, repository, job, custody, completion, identity };
 }
 
+/** Supported manual admission with no request projection or supplied optional epoch. */
+function manualBlockWithoutRequest() {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database, { notifyReviewFailures: true });
+  seedRepositories(repositories, [
+    {
+      id: "checkout-block-null-request",
+      provider: "github",
+      externalId: "456",
+      owner: "acme",
+      name: "nullable",
+      defaultBranch: "main",
+      enabled: true,
+    },
+  ]);
+  const repository = repositories.getRepository("checkout-block-null-request")!;
+  const headSha = "a".repeat(40);
+  const baseSha = "b".repeat(40);
+  const description = createDescriptionObservationV1({
+    title: "Manual nullable request",
+    body: "Retained real description",
+  });
+  repositories.insertOrGetReviewDescriptionSnapshot({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    projection: description.projection,
+  });
+  const identity = {
+    baseSha,
+    reviewConfigId: repository.reviewConfigId!,
+    policyDigest: repository.policyDigest!,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+  };
+  // No direct SQL identity mutation: neither optional identity field is supplied.
+  const queued = repositories.recordCiAndEnqueue(
+    repository.id,
+    7,
+    headSha,
+    "PASSED",
+    undefined,
+    identity,
+    false,
+    false,
+    0,
+    undefined,
+    identity,
+    "manual",
+  );
+  if (!queued) throw new Error("manual nullable fixture requires actual admission");
+  const job = repositories.claimNextReviewJob();
+  if (!job?.claimToken || !job.evidenceEpoch || !job.ciFingerprint || !job.policyDigest)
+    throw new Error("manual nullable fixture requires actual independent execution authority");
+  const workspaceRoot = "/tmp/parang-checkout-block-null-request";
+  const checkoutName = controllerWorktreeName({
+    repository: { owner: "acme", name: "nullable" },
+    pullRequestNumber: 7,
+    attemptId: job.claimToken,
+  });
+  const marker = controllerWorktreeMarker({ workspaceRoot, checkoutName, headSha, baseSha });
+  const custody = {
+    workspaceRoot,
+    checkoutName,
+    jobId: job.id,
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    markerDigest: marker.digest,
+    claimToken: job.claimToken,
+    evidenceEpoch: job.evidenceEpoch,
+  };
+  repositories.controllerWorktrees.reserve(custody);
+  if (
+    !repositories.controllerWorktrees.beginMaterialization(custody) ||
+    !repositories.controllerWorktrees.markMaterialized(custody)
+  )
+    throw new Error("manual nullable fixture lost real custody authority");
+  const completion: ReviewCompletion = {
+    kind: "blocked",
+    code: "checkout_policy_blocked",
+    retry: "none",
+    phase: "controller",
+    detail: { phase: "controller", code: "checkout_policy_blocked" },
+    evidenceEpoch: job.evidenceEpoch,
+    // requestEpoch remains omitted, matching the actual NULL job/run identity.
+    ciFingerprint: job.ciFingerprint,
+    policyDigest: job.policyDigest,
+    checkoutPolicyBlock: {
+      schemaVersion: 1,
+      checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+      blockedInputsDigest: sha256Hex(canonicalizeJson(["evidence"])),
+      paths: [".gjc/evidence"],
+      omittedPathCount: 0,
+    },
+  };
+  return { database, repositories, repository, job, completion, identity };
+}
+
 function rows(database: ParangDatabase, table: "review_jobs" | "review_runs" | "review_checkout_policy_blocks_v1") {
   return database.sqlite.query<Record<string, unknown>, []>(`SELECT * FROM ${table} ORDER BY rowid`).all();
 }
+
+test("a real manual block with NULL request epoch remains receipt-backed BLOCKED in every public projection and Retry history", () => {
+  const { database, repositories, repository, job, completion, identity } = manualBlockWithoutRequest();
+  try {
+    expect(database.sqlite.query("SELECT * FROM review_requests").all()).toEqual([]);
+    expect(job.requestEpoch).toBeUndefined();
+    expect(completion).not.toHaveProperty("requestEpoch");
+    expect(
+      database.sqlite.query("SELECT request_epoch, ci_fingerprint FROM review_jobs WHERE id = ?").get(job.id),
+    ).toEqual({ request_epoch: null, ci_fingerprint: job.ciFingerprint });
+    expect(
+      database.sqlite.query("SELECT request_epoch, ci_fingerprint FROM review_runs WHERE id = ?").get(job.claimToken!),
+    ).toEqual({ request_epoch: null, ci_fingerprint: job.ciFingerprint });
+    const receiptId = repositories.blockReviewJob(job.id, job.claimToken!, completion);
+    const receipts = rows(database, "review_checkout_policy_blocks_v1");
+    const runs = rows(database, "review_runs");
+    expect(receipts).toEqual([
+      expect.objectContaining({
+        id: receiptId,
+        run_id: job.claimToken,
+        request_epoch: null,
+        ci_fingerprint: job.ciFingerprint,
+      }),
+    ]);
+    expect(rows(database, "review_jobs")).toEqual([
+      expect.objectContaining({ id: job.id, state: "CANCELLED", error: null }),
+    ]);
+    expect(runs).toEqual([
+      expect.objectContaining({
+        id: job.claimToken,
+        state: "CANCELLED",
+        verdict: null,
+        error: null,
+        outcome_kind: "blocked",
+        request_epoch: null,
+      }),
+    ]);
+    const reader = createControlReviewReader(database);
+    expect(reader.list({ state: "BLOCKED" })).toEqual([
+      expect.objectContaining({
+        id: job.id,
+        state: "BLOCKED",
+        latestAttempt: { number: 1, state: "BLOCKED", verdict: null },
+      }),
+    ]);
+    expect(reader.list({ state: "CANCELLED" })).toEqual([]);
+    expect(reader.get(job.id)).toMatchObject({ state: "BLOCKED", latestAttempt: { state: "BLOCKED" } });
+    expect(repositories.dashboardStatus().jobs).toEqual([expect.objectContaining({ id: job.id, state: "BLOCKED" })]);
+    expect(repositories.dashboardStatus().cards).toEqual([
+      expect.objectContaining({ kind: "INACTIVE", tag: "BLOCKED" }),
+    ]);
+    expect(repositories.dashboardReviewExecutions()).toEqual([
+      expect.objectContaining({
+        state: "BLOCKED",
+        outcomeCode: "checkout_policy_blocked",
+        summary: "Review blocked by checkout policy; no analysis or verdict was produced.",
+      }),
+    ]);
+    expect(repositories.operatorRetryDisposition(job.id).outcome).toBe("retryable");
+    const retryRequestEpoch = new Date().toISOString();
+    expect(
+      repositories.retryOperatorReview(job.id, undefined, job.headSha, () =>
+        repositories.enqueueReviewForPassedHead(
+          repository.id,
+          7,
+          job.headSha,
+          { ...identity, requestEpoch: retryRequestEpoch },
+          undefined,
+          true,
+          0,
+          "manual",
+        ),
+      ),
+    ).toBe("requeued");
+    expect(reader.get(job.id)).toMatchObject({ state: "QUEUED" });
+    expect(reader.list({ state: "BLOCKED" })).toEqual([]);
+    expect(repositories.dashboardReviewExecutions()).toEqual([expect.objectContaining({ state: "BLOCKED" })]);
+    const retry = repositories.claimNextReviewJob();
+    if (!retry?.claimToken) throw new Error("nullable blocked history requires a genuine Retry claim");
+    expect(retry.id).toBe(job.id);
+    expect(retry.claimToken).not.toBe(job.claimToken);
+    expect(retry.requestEpoch).toBe(retryRequestEpoch);
+    expect(retry.evidenceEpoch).not.toBe(job.evidenceEpoch);
+    expect(
+      database.sqlite.query("SELECT request_epoch, evidence_epoch FROM review_runs WHERE id = ?").get(retry.claimToken),
+    ).toEqual({ request_epoch: retryRequestEpoch, evidence_epoch: retry.evidenceEpoch });
+    expect(reader.get(job.id)).toMatchObject({ state: "RUNNING", latestAttempt: { number: 2, state: "RUNNING" } });
+    expect(repositories.dashboardReviewExecutions()).toEqual(
+      expect.arrayContaining([expect.objectContaining({ state: "BLOCKED", attempt: 1 })]),
+    );
+    expect(rows(database, "review_checkout_policy_blocks_v1")).toEqual(receipts);
+    expect(rows(database, "review_runs").filter((run) => run.id === job.claimToken)).toEqual(runs);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("omitted policyDigest is not proof of a new policy when rediscovering a blocked head (force=%s)", (force) => {
+  const { database, repositories, repository, job, completion, identity } = blockedAttempt();
+  try {
+    repositories.blockReviewJob(job.id, job.claimToken!, completion);
+    expect(identity.policyDigest).not.toBe(identity.reviewConfigId);
+    const { policyDigest: _omitted, ...rediscovered } = identity;
+    expect(rediscovered).not.toHaveProperty("policyDigest");
+    const before = {
+      jobs: rows(database, "review_jobs"),
+      runs: rows(database, "review_runs"),
+      receipts: rows(database, "review_checkout_policy_blocks_v1"),
+      snapshots: database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all(),
+      descriptions: database.sqlite.query("SELECT * FROM review_description_snapshots ORDER BY rowid").all(),
+      requests: database.sqlite.query("SELECT * FROM review_requests ORDER BY rowid").all(),
+    };
+    expect(
+      repositories.enqueueReviewForPassedHead(repository.id, 7, job.headSha, rediscovered, undefined, force),
+    ).toBeNull();
+    expect({
+      jobs: rows(database, "review_jobs"),
+      runs: rows(database, "review_runs"),
+      receipts: rows(database, "review_checkout_policy_blocks_v1"),
+      snapshots: database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all(),
+      descriptions: database.sqlite.query("SELECT * FROM review_description_snapshots ORDER BY rowid").all(),
+      requests: database.sqlite.query("SELECT * FROM review_requests ORDER BY rowid").all(),
+    }).toEqual(before);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(createControlReviewReader(database).get(job.id)).toMatchObject({ state: "BLOCKED" });
+  } finally {
+    database.close();
+  }
+});
 
 test("checkout block atomically preserves an immutable exact-attempt receipt and a nonfailure terminal result", () => {
   const fixture = blockedAttempt();

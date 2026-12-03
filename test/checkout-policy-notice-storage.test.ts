@@ -1144,6 +1144,83 @@ describe("checkout-policy notice irreversible delivery and reconciliation", () =
     expect(restored.repositories.fenceCheckoutPolicyNotice(claim)).toBe(false);
   });
 
+  for (const revocation of ["successor Retry", "operator stop"] as const) {
+    test(`unfenced remote recovery rejects ${revocation} after claim without relying on notice token invalidation`, () => {
+      const f = fixture();
+      const job = f.admit();
+      f.block(job);
+      const notice = f.notice();
+      const claim = f.claim(notice.id);
+      if (revocation === "successor Retry") {
+        const successor = f.admit({ retry: true });
+        expect(successor.claimToken).not.toBe(job.claimToken);
+        expect(f.repositories.hasLiveReviewClaim(successor.id, successor.claimToken)).toBe(true);
+      } else {
+        f.repositories.appendAudit(repositoryId, "review.operator_stopped", job.id, {
+          jobId: job.id,
+          pullRequestNumber: pr,
+          headSha,
+          reason: "cancelled_by_dashboard",
+        });
+      }
+      // Neither genuine revocation directly stops/rebinds the notice. The old
+      // token still matches, so only a final authority CAS can reject recovery.
+      expect(f.row(notice.id)).toMatchObject({
+        state: "RESERVED",
+        claim_token: claim.claimToken,
+        authorizing_block_receipt_id: claim.authorizingBlockReceiptId,
+        post_fenced_at: null,
+      });
+      const domain = f.domain();
+      expect(f.repositories.confirmCheckoutPolicyNotice(claim, publication(claim), "remote_recovered")).toBe(false);
+      expect(f.row(notice.id).state).not.toBe("CONFIRMED");
+      expect(f.row(notice.id).review_id).toBeNull();
+      expect(f.row(notice.id).post_fenced_at).toBeNull();
+      expect(f.domain()).toEqual(domain);
+    });
+
+    for (const claimKind of ["delivery", "reconciliation"] as const) {
+      test(`already-fenced ${claimKind} remote recovery remains historical evidence after ${revocation}`, () => {
+        const f = fixture();
+        const job = f.admit();
+        f.block(job);
+        const notice = f.notice();
+        const delivery = f.claim(notice.id);
+        expect(f.repositories.fenceCheckoutPolicyNotice(delivery)).toBe(true);
+        const fencedAt = f.row(notice.id).post_fenced_at;
+        if (revocation === "successor Retry") {
+          const successor = f.admit({ retry: true });
+          expect(f.repositories.hasLiveReviewClaim(successor.id, successor.claimToken)).toBe(true);
+        } else {
+          f.repositories.appendAudit(repositoryId, "review.operator_stopped", job.id, {
+            jobId: job.id,
+            pullRequestNumber: pr,
+            headSha,
+            reason: "cancelled_by_dashboard",
+          });
+        }
+        let recovery = delivery;
+        if (claimKind === "reconciliation") {
+          expect(f.repositories.markCheckoutPolicyNoticeAmbiguous(delivery, "checkout_policy_notice_ambiguous")).toBe(
+            true,
+          );
+          recovery = f.reconciliation(notice.id);
+        }
+        const domain = f.domain();
+        expect(f.repositories.confirmCheckoutPolicyNotice(recovery, publication(notice), "remote_recovered")).toBe(
+          true,
+        );
+        expect(f.row(notice.id)).toMatchObject({
+          state: "CONFIRMED",
+          confirmation_provenance: "remote_recovered",
+          review_id: 90210,
+          post_fenced_at: fencedAt,
+        });
+        expect(f.domain()).toEqual(domain);
+      });
+    }
+  }
+
   test("confirmation rejects malformed or mismatched remote native review proof atomically", () => {
     const changes = [
       { reviewId: 0 },

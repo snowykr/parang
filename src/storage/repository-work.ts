@@ -6442,7 +6442,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           pullRequestNumber,
           headSha,
           identity.reviewConfigId,
-          policyDigest,
+          identity.policyDigest,
         )
       )
         return null;

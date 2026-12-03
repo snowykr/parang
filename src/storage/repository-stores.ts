@@ -577,6 +577,10 @@ export class Repositories extends RepositoryWork {
       )
         throw new TypeError("checkout notice confirmation does not match its sealed native comment");
       checkoutNoticeTimestamp(publication.submittedAt);
+      if (row.post_fenced_at === null && !this.checkoutPolicyNoticeAuthorityCurrent(row)) {
+        this.stopRevokedCheckoutPolicyNotice(row);
+        return false;
+      }
       const timestamp = now();
       // Remote recovery on an unfenced reservation records no invented fence.
       // Fenced recovery deliberately ignores changed PR authority: it can only

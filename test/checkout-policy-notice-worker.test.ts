@@ -217,7 +217,61 @@ function fixture() {
     expect(repositories.fenceCheckoutPolicyNotice(claim)).toBe(true);
     expect(repositories.markCheckoutPolicyNoticeAmbiguous(claim, "checkout_policy_notice_ambiguous")).toBe(true);
   };
-  return { database, repositories, job, receipt, notice, controller, calls, row, domain, options, delivery, ambiguous };
+  const successorRetry = () => {
+    const retryRequestEpoch = "2026-12-01T00:00:02.000Z";
+    const retryIdentity = { ...identity, requestEpoch: retryRequestEpoch, ciFingerprint: sha256Hex("worker-retry-ci") };
+    repositories.upsertReviewRequest({
+      repositoryId,
+      pullRequestNumber,
+      headSha,
+      source: "poll",
+      requestedAt: retryRequestEpoch,
+      requestEpoch: retryRequestEpoch,
+      requestAuthority: "assignment",
+    });
+    const disposition = repositories.operatorRetryDisposition(job.id);
+    if (disposition.outcome !== "retryable") throw new Error(`successor Retry refused: ${disposition.outcome}`);
+    expect(
+      repositories.retryOperatorReview(job.id, disposition.stopToken, headSha, () =>
+        repositories.recordCiAndEnqueue(
+          repositoryId,
+          pullRequestNumber,
+          headSha,
+          "PASSED",
+          undefined,
+          retryIdentity,
+          false,
+          true,
+          0,
+          retryIdentity.ciFingerprint,
+          retryIdentity,
+          "manual",
+        ),
+      ),
+    ).toBe("requeued");
+    const successor = repositories.claimNextReviewJob();
+    if (!successor?.claimToken) throw new Error("successor Retry must produce a genuine live execution claim");
+    expect(successor.claimToken).not.toBe(job.claimToken);
+    expect(successor.requestEpoch).toBe(retryRequestEpoch);
+    expect(successor.requestAuthority).toBe("manual");
+    expect(repositories.hasLiveReviewClaim(successor.id, successor.claimToken)).toBe(true);
+    return successor;
+  };
+  return {
+    database,
+    repositories,
+    job,
+    receipt,
+    notice,
+    controller,
+    calls,
+    row,
+    domain,
+    options,
+    delivery,
+    ambiguous,
+    successorRetry,
+  };
 }
 
 type Fixture = ReturnType<typeof fixture>;
@@ -395,6 +449,70 @@ test("an exact notice appearing in the intentional second scan is recovered with
     post_fenced_at: null,
     confirmation_provenance: "remote_recovered",
   });
+});
+
+for (const recoveryScan of ["prescan", "transport rescan"] as const) {
+  test(`unfenced ${recoveryScan} recovery rejects a genuine successor Retry admitted during fresh remote verification`, async () => {
+    const f = fixture();
+    const confirm = f.repositories.confirmCheckoutPolicyNotice.bind(f.repositories);
+    recordMutations(f);
+    const exactPages = JSON.stringify([[review(f.notice)]]);
+    const api = native(f, { pages: recoveryScan === "prescan" ? [exactPages] : ["[[]]", exactPages] });
+    const confirmations: boolean[] = [];
+    spyOn(f.repositories, "confirmCheckoutPolicyNotice").mockImplementation((...args) => {
+      expect(f.row()).toMatchObject({ state: "RESERVED", claim_token: args[0].claimToken, post_fenced_at: null });
+      const accepted = confirm(...args);
+      confirmations.push(accepted);
+      return accepted;
+    });
+    let verified = 0;
+    let successorAdmitted = false;
+    let domainAfterSuccessor = f.domain();
+    await worker.deliverCheckoutPolicyNotice(
+      f.delivery(api.api, async (claim) => {
+        verified += 1;
+        expect(claim.authority.runId).toBe(f.job.claimToken);
+        expect(f.row()).toMatchObject({ state: "RESERVED", claim_token: claim.claimToken, post_fenced_at: null });
+        f.successorRetry();
+        successorAdmitted = true;
+        await Promise.resolve();
+        // The hook returns successfully, like a remote check whose local authority
+        // changed during its await. Confirmation itself owes the final local CAS.
+        expect(f.row()).toMatchObject({ state: "RESERVED", claim_token: claim.claimToken, post_fenced_at: null });
+        domainAfterSuccessor = f.domain();
+      }),
+    );
+    expect(verified).toBe(1);
+    expect(successorAdmitted).toBe(true);
+    expect(confirmations).toEqual([false]);
+    expect(f.row().state).not.toBe("CONFIRMED");
+    expect(f.row().review_id).toBeNull();
+    expect(f.row().post_fenced_at).toBeNull();
+    expect(f.calls).not.toContain("fence");
+    expect(api.posts).toEqual([]);
+    expect(api.discoveries()).toBe(recoveryScan === "prescan" ? 1 : 2);
+    expect(f.domain()).toEqual(domainAfterSuccessor);
+  });
+}
+
+test("already-fenced worker recovery confirms historical exact notice after the same genuine successor Retry", async () => {
+  const f = fixture();
+  f.ambiguous();
+  const fencedAt = f.row().post_fenced_at;
+  f.successorRetry();
+  const domain = f.domain();
+  recordMutations(f);
+  const api = native(f, { pages: [JSON.stringify([[review(f.notice)]])] });
+  await worker.reconcileCheckoutPolicyNotice(f.options(api.api));
+  expect(f.row()).toMatchObject({
+    state: "CONFIRMED",
+    confirmation_provenance: "remote_recovered",
+    review_id: 90210,
+    post_fenced_at: fencedAt,
+  });
+  expect(f.calls).not.toContain("fence");
+  expect(api.posts).toEqual([]);
+  expect(f.domain()).toEqual(domain);
 });
 
 test("ambiguous prescan can only consume a bounded deferral, never fresh authority, fence or POST", async () => {
