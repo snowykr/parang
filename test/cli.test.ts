@@ -170,6 +170,22 @@ test("checkout BLOCKED is a public review filter without becoming cancellation",
   const { control, calls } = fakeControl();
   expect(await runCli(["review", "list", "--state", "BLOCKED", "--json"], { control, io: output.io })).toBe(0);
   expect(calls).toEqual([{ operation: "review.list", input: { state: "BLOCKED" } }]);
+  for (const state of ["CONFLICTING", "blocked", " BLOCKED", "BLOCKED "]) {
+    expect(await runCli(["review", "list", "--state", state, "--json"], { control, io: output.io })).toBe(2);
+  }
+  expect(calls).toEqual([{ operation: "review.list", input: { state: "BLOCKED" } }]);
+});
+
+test("review status help documents blocked disposition without accessing the daemon", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  expect(await runCli(["review", "status", "--help"], { control, io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain(
+    "Distinguishes never_seen, registered_no_review, stale_head, ambiguous_head, active, queued, completed, failed, stopped and blocked.",
+  );
+  expect(output.stdout.at(-1)).toContain("never fetches GitHub, registers repositories or admits reviews");
+  expect(calls).toEqual([]);
+  expect(output.stderr).toEqual([]);
 });
 
 test("literal positional ids are not consumed as global flags and pagination is validated", async () => {

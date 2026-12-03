@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { DashboardControl } from "../src/http/dashboard.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../src/runtime/gjc-controller-worktree.js";
 import { createControlReviewReader, isSafeControlCompletionCode } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -213,6 +215,65 @@ function manualBlockWithoutRequest() {
 function rows(database: ParangDatabase, table: "review_jobs" | "review_runs" | "review_checkout_policy_blocks_v1") {
   return database.sqlite.query<Record<string, unknown>, []>(`SELECT * FROM ${table} ORDER BY rowid`).all();
 }
+
+test("review status serializes a genuine receipt-backed blocked head without mutation or admission", async () => {
+  const { database, repositories, repository, job, custody, completion } = blockedAttempt();
+  try {
+    repositories.blockReviewJob(job.id, job.claimToken!, completion);
+    expect(rows(database, "review_checkout_policy_blocks_v1")).toEqual([
+      expect.objectContaining({
+        job_id: job.id,
+        run_id: job.claimToken,
+        workspace_root: custody.workspaceRoot,
+        checkout_name: custody.checkoutName,
+        marker_digest: custody.markerDigest,
+      }),
+    ]);
+    expect(rows(database, "review_jobs")[0]).toMatchObject({ state: "CANCELLED" });
+    expect(rows(database, "review_runs")[0]).toMatchObject({ state: "CANCELLED", outcome_kind: "blocked" });
+    const forbidden = () => {
+      throw new Error("Review status must not invoke controls, network access or admission");
+    };
+    const reader = createControlReviewReader(database);
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: forbidden, add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+    );
+    const before = database.sqlite.query("SELECT total_changes() AS count").get();
+    const observedHead = reader.observedHead(repository.id, 7);
+    expect(observedHead).toMatchObject({ sha: job.headSha });
+    for (const offset of [0, 1, 500]) {
+      const response = await service.execute("review.status", {
+        url: "https://github.com/acme/widget/pull/7",
+        limit: 1,
+        offset,
+      });
+      const expected = {
+        disposition: "blocked",
+        freshness: "local_observation_not_live",
+        remoteAccess: "not_checked",
+        observedHead,
+        currentJob: { id: job.id, state: "BLOCKED", latestAttempt: { state: "BLOCKED", verdict: null } },
+        latestJob: { id: job.id, state: "BLOCKED" },
+        history: {
+          limit: 1,
+          offset,
+          jobs: offset === 0 ? [expect.objectContaining({ id: job.id, state: "BLOCKED" })] : [],
+          hasMore: false,
+        },
+      };
+      const serialized = JSON.parse(JSON.stringify(response));
+      expect(response).toMatchObject(expected);
+      expect(serialized).toMatchObject(expected);
+    }
+    expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
+    expect(rows(database, "review_jobs")[0]).toMatchObject({ state: "CANCELLED" });
+    expect(rows(database, "review_runs")[0]).toMatchObject({ state: "CANCELLED", outcome_kind: "blocked" });
+  } finally {
+    database.close();
+  }
+});
 
 test("a real manual block with NULL request epoch remains receipt-backed BLOCKED in every public projection and Retry history", () => {
   const { database, repositories, repository, job, completion, identity } = manualBlockWithoutRequest();

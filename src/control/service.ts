@@ -208,7 +208,8 @@ async function executeOperation(
                   COMPLETED: "completed",
                   FAILED: "failed",
                   CANCELLED: "stopped",
-                } as const
+                  BLOCKED: "blocked",
+                } as const satisfies Readonly<Record<PublicReviewState, string>>
               )[currentJob.state];
       return {
         ...canonical,
