@@ -280,7 +280,7 @@ const controlCommands: readonly OperationalCommand[] = [
     usage: "review list [--repo <id>] [--state <state>] [--limit <n>] [--offset <n>]",
     summary: "List review jobs, optionally filtered by repository and state.",
     details: [
-      "States: QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED. Newest requests first; filters apply before pagination.",
+      "States: QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED, BLOCKED. Newest requests first; filters apply before pagination.",
       "Default limit is 200 (1..500); offset defaults to 0. review show looks up a known id regardless of page boundaries.",
     ],
     operation: "review.list",
@@ -290,7 +290,7 @@ const controlCommands: readonly OperationalCommand[] = [
       option(
         "state",
         "Filter by review-job state",
-        enumValue(["QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"]),
+        enumValue(["QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED", "BLOCKED"]),
         "state",
       ),
       option("limit", "Maximum jobs (default 200)", integerValue(1, 500), "1..500"),

@@ -165,6 +165,13 @@ test("one parser accepts globals around command paths and consumes short help fl
   expect(endpoints).toHaveLength(before);
 });
 
+test("checkout BLOCKED is a public review filter without becoming cancellation", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  expect(await runCli(["review", "list", "--state", "BLOCKED", "--json"], { control, io: output.io })).toBe(0);
+  expect(calls).toEqual([{ operation: "review.list", input: { state: "BLOCKED" } }]);
+});
+
 test("literal positional ids are not consumed as global flags and pagination is validated", async () => {
   const output = fakeIo();
   const { control, calls } = fakeControl();

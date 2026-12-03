@@ -12,6 +12,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
+  type DashboardConflictingCard,
   makeDescriptionSnapshotKey,
   publicationActionKeyV2,
   publicationBodyDigestV2,
@@ -724,6 +725,270 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   expect(dialogs).toEqual(["merged"]);
 });
 
+test("dashboard conflicting cards keep one accessible red primary tag, CI detail, and queued job actions", async () => {
+  const html = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const rendererStart = html.indexOf("function renderTypedCard");
+  const rendererEnd = html.indexOf("function drawCards", rendererStart);
+  const boardStart = html.indexOf("function sortedCards", rendererEnd);
+  const boardEnd = html.indexOf("function toggleCardSort", boardStart);
+  const cancellationStart = html.indexOf("function cancellationRequest", boardEnd);
+  const cancellationEnd = html.indexOf("async function confirmStop", cancellationStart);
+  if ([rendererStart, rendererEnd, boardStart, boardEnd, cancellationStart, cancellationEnd].some((index) => index < 0))
+    throw new Error("dashboard card rendering or queued cancellation is missing");
+
+  class FakeElement {
+    constructor(readonly tagName: string) {}
+    className = "";
+    textContent = "";
+    title = "";
+    value = "";
+    selected = false;
+    onclick?: () => unknown;
+    onchange?: () => Promise<void>;
+    readonly childNodes: FakeElement[] = [];
+    readonly attributes = new Map<string, string>();
+    readonly classList = {
+      add: (...names: string[]) => {
+        this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" ");
+      },
+    };
+    append(...nodes: FakeElement[]): void {
+      this.childNodes.push(...nodes);
+    }
+    replaceChildren(...nodes: FakeElement[]): void {
+      this.childNodes.splice(0, this.childNodes.length, ...nodes);
+    }
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, value);
+    }
+  }
+  const descendants = (element: FakeElement): FakeElement[] => [element, ...element.childNodes.flatMap(descendants)];
+  const allText = (element: FakeElement): string =>
+    [element.textContent, ...element.childNodes.map(allText)].filter(Boolean).join(" ");
+  const board = new FakeElement("DIV");
+  const state = { cardSortDirection: "desc" };
+  const requests: Array<{ path: string; body: string }> = [];
+  const stopped: DashboardConflictingCard[] = [];
+  const refreshes: boolean[] = [];
+  const confirmations: string[] = [];
+  const controls = new Function(
+    "document",
+    "call",
+    "jsonOptions",
+    "refresh",
+    "say",
+    "message",
+    "openStop",
+    "openDismiss",
+    "$",
+    "state",
+    "window",
+    `${html.slice(rendererStart, rendererEnd)};${html.slice(boardStart, boardEnd)};${html.slice(cancellationStart, cancellationEnd)};return {renderTypedCard,renderCardBoard,cancellationRequest};`,
+  )(
+    {
+      createElement: (tagName: string) => new FakeElement(tagName.toUpperCase()),
+      createElementNS: (_namespace: string, tagName: string) => new FakeElement(tagName.toUpperCase()),
+    },
+    async (path: string, options: { body: string }) => {
+      requests.push({ path, body: options.body });
+    },
+    (body: unknown) => ({ method: "POST", body: JSON.stringify(body) }),
+    async (force: boolean) => {
+      refreshes.push(force);
+    },
+    (_node: unknown, text: string, error: boolean) => {
+      if (error) throw new Error(text);
+    },
+    {},
+    (item: DashboardConflictingCard) => {
+      stopped.push(item);
+    },
+    () => {
+      throw new Error("Conflicts must not offer dismissal");
+    },
+    () => board,
+    state,
+    {
+      confirm: (text: string) => {
+        confirmations.push(text);
+        return true;
+      },
+    },
+  ) as {
+    renderTypedCard: (item: DashboardConflictingCard) => FakeElement;
+    renderCardBoard: (items: DashboardConflictingCard[]) => void;
+    cancellationRequest: (item: DashboardConflictingCard) => unknown;
+  };
+  const base: DashboardConflictingCard = {
+    kind: "CONFLICTING",
+    lane: "Queued",
+    tag: "CONFLICTING",
+    copy: "Pull request has merge conflicts.",
+    repositoryId: "repo",
+    repositoryLabel: "acme/widget",
+    pullRequestNumber: 7,
+    pullRequestUrl: "https://github.com/acme/widget/pull/7",
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    updatedAt: "2026-08-21T00:00:00.000Z",
+    mergeabilityObservedAt: "2026-08-22T00:00:00.000Z",
+    cancellable: false,
+  };
+  const assertConflict = (card: FakeElement) => {
+    const nodes = descendants(card);
+    const chips = nodes.filter((node) => node.className.split(/\s+/).includes("chip"));
+    expect(chips.map((node) => node.textContent)).toEqual(["CONFLICTING", base.headSha.slice(0, 8)]);
+    expect(chips[0]?.tagName).toBe("SPAN");
+    expect(chips[0]?.className).toBe("chip queued-ci-failed");
+    expect(chips[0]?.title).toBe("");
+    expect(chips[0]?.attributes.has("tabindex")).toBeFalse();
+    expect(chips[0]?.attributes.has("aria-hidden")).toBeFalse();
+    expect(chips[0]?.onclick).toBeUndefined();
+    const description = nodes.find((node) => node.textContent === base.copy);
+    expect(description?.attributes.get("role")).toBe("note");
+    expect(description?.attributes.get("aria-label")).toBe("Pull request merge conflicts");
+    expect(
+      nodes.filter((node) => node.className.startsWith("verdict-") || node.className.includes(" verdict-")),
+    ).toHaveLength(0);
+    for (const verdict of ["APPROVED", "CHANGES REQUESTED", "Review completed.", "No formal verdict was published."])
+      expect(allText(card)).not.toContain(verdict);
+  };
+  expect(html).toContain(".chip.queued-ci-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}");
+  const ciCases: Array<[Partial<DashboardConflictingCard>, string]> = [
+    [{}, "CI not yet observed."],
+    [{ ciStatus: "PENDING", ciRunning: true }, "CI: Pending. Checks are still running."],
+    [{ ciStatus: "PASSED", ciRunning: false }, "CI: Passed."],
+    [{ ciStatus: "FAILED", ciRunning: false }, "CI: Failed."],
+    [{ ciStatus: "CANCELLED", ciRunning: false }, "CI: Cancelled."],
+    [{ ciStatus: "FAILED", ciRunning: true }, "CI: Failed. Checks are still running."],
+    [
+      { ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: true } },
+      "CI: Passed.",
+    ],
+    [
+      { ciObservation: { status: "FAILED", running: false, requirePassedCi: false, policyCurrent: true } },
+      "CI: Failed.",
+    ],
+    [
+      {
+        ciStatus: "PASSED",
+        ciRunning: false,
+        ciObservation: { status: "CANCELLED", running: true, requirePassedCi: true, policyCurrent: true },
+      },
+      "CI: Cancelled. Checks are still running.",
+    ],
+    [
+      { ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: false } },
+      "CI: Passed. Observation is not current for this policy.",
+    ],
+    [{ ciBypass: true }, "CI not yet observed. CI admission bypassed."],
+  ];
+  for (const [evidence, text] of ciCases) {
+    const card = controls.renderTypedCard({ ...base, ...evidence });
+    assertConflict(card);
+    const detail = descendants(card).find((node) => node.attributes.get("aria-label") === "CI status");
+    expect(detail?.tagName).toBe("DIV");
+    expect(detail?.attributes.get("role")).toBe("note");
+    expect(detail?.textContent).toBe(text);
+    expect(detail?.className.split(/\s+/)).not.toContain("chip");
+  }
+
+  const queued: DashboardConflictingCard = {
+    ...base,
+    jobId: "conflicting-job",
+    cancellable: true,
+    priority: 50,
+    retryable: true,
+    cancellation: { kind: "queued", queuedAt: "2026-08-21T00:00:00.000Z", afterAttempt: 2 },
+    gate: {
+      kind: "RETRYING",
+      tag: "RETRYING",
+      copy: "Runs again after its retry time.",
+      retryNotBefore: "2999-01-01T00:00:00.000Z",
+    },
+    error: "private raw error payload",
+  };
+  const card = controls.renderTypedCard(queued);
+  assertConflict(card);
+  expect(allText(card)).toContain("Retry after 2999-01-01T00:00:00.000Z");
+  expect(allText(card)).not.toContain("private raw error payload");
+  const actions = descendants(card).filter((node) => node.tagName === "BUTTON");
+  expect(actions.map((node) => node.title)).toEqual(["Stop review", "Retry review"]);
+  expect(actions[0]?.attributes.get("aria-label")).toBe("Stop review #7");
+  await actions[0]?.onclick?.();
+  expect(stopped).toEqual([queued]);
+  expect(controls.cancellationRequest(stopped[0]!)).toEqual({
+    path: "/dashboard/api/cancel-queued",
+    body: { jobId: "conflicting-job", queuedAt: "2026-08-21T00:00:00.000Z", afterAttempt: 2 },
+  });
+  await actions[1]?.onclick?.();
+  expect(requests.at(-1)).toEqual({ path: "/dashboard/api/retry", body: JSON.stringify({ jobId: "conflicting-job" }) });
+  const priority = descendants(card).find((node) => node.tagName === "SELECT");
+  expect(priority?.attributes.get("aria-label")).toBe("Priority for acme/widget #7");
+  expect(priority?.childNodes.filter((node) => node.selected).map((node) => node.value)).toEqual(["50"]);
+  if (!priority?.onchange) throw new Error("Conflicting queued job priority control is missing");
+  priority.value = "100";
+  await priority.onchange();
+  expect(requests.at(-1)).toEqual({
+    path: "/dashboard/api/priority",
+    body: JSON.stringify({ jobId: "conflicting-job", priority: 100 }),
+  });
+  expect(refreshes).toEqual([true, true]);
+
+  const unresolved = controls.renderTypedCard({ ...queued, retryable: false, unresolvedPost: true });
+  await descendants(unresolved)
+    .find((node) => node.title === "Retry review")
+    ?.onclick?.();
+  expect(confirmations).toHaveLength(1);
+  expect(requests.at(-1)).toEqual({
+    path: "/dashboard/api/retry",
+    body: JSON.stringify({ jobId: "conflicting-job", unresolvedPost: true, headSha: base.headSha }),
+  });
+  const explicitRetry = controls.renderTypedCard({ ...queued, retryNotBefore: "2999-01-02T00:00:00.000Z" });
+  expect(allText(explicitRetry)).toContain("Retry after 2999-01-02T00:00:00.000Z");
+  expect(allText(explicitRetry)).not.toContain("Retry after 2999-01-01T00:00:00.000Z");
+
+  for (const item of [
+    { ...base, priority: 50, cancellable: true, retryable: true, unresolvedPost: true },
+    { ...queued, cancellable: false, retryable: false, unresolvedPost: false },
+  ]) {
+    const requestCard = controls.renderTypedCard(item);
+    assertConflict(requestCard);
+    expect(
+      descendants(requestCard).filter((node) => node.tagName === "BUTTON" || node.tagName === "SELECT"),
+    ).toHaveLength(0);
+    expect(descendants(requestCard).filter((node) => node.title === "Open pull request")).toHaveLength(1);
+  }
+
+  // Observation refreshes are not meaningful card updates: sort by the supplied updatedAt only.
+  const recent: DashboardConflictingCard = {
+    ...base,
+    pullRequestNumber: 8,
+    updatedAt: "2026-08-21T01:00:00.000Z",
+    mergeabilityObservedAt: "2026-08-21T01:00:00.000Z",
+  };
+  const unknown: DashboardConflictingCard = { ...base, pullRequestNumber: 9, updatedAt: "invalid" };
+  controls.renderCardBoard([base, unknown, recent]);
+  const queuedLane = board.childNodes.find((node) => node.childNodes[0]?.childNodes[0]?.textContent === "Queued");
+  if (!queuedLane) throw new Error("Queued lane is missing");
+  const prOrder = () =>
+    descendants(queuedLane)
+      .filter((node) => node.className === "pr")
+      .map((node) => node.textContent);
+  expect(prOrder()).toEqual(["#8", "#7", "#9"]);
+  state.cardSortDirection = "asc";
+  controls.renderCardBoard([base, unknown, recent]);
+  const oldestLane = board.childNodes.find((node) => node.childNodes[0]?.childNodes[0]?.textContent === "Queued");
+  expect(
+    oldestLane &&
+      descendants(oldestLane)
+        .filter((node) => node.className === "pr")
+        .map((node) => node.textContent),
+  ).toEqual(["#7", "#8", "#9"]);
+});
+
 test("dashboard PR cards render four static queued status badges", async () => {
   const html = await (
     await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
@@ -1150,6 +1415,71 @@ test("dashboard PR cards render four static queued status badges", async () => {
     expect(allText(lifecycle)).not.toContain("private raw error payload");
     expect(allText(lifecycle)).not.toContain("private claim token");
   }
+
+  const noticeUrl = `${base.pullRequestUrl}#pullrequestreview-90210`;
+  for (const [state, text] of [
+    ["PENDING", "Notice pending."],
+    ["RESERVED", "Notice pending."],
+    ["DEFERRED", "Notice delivery deferred."],
+    ["POST_FENCED", "Notice delivery is unconfirmed."],
+    ["AMBIGUOUS", "Notice delivery is unconfirmed."],
+    ["RECONCILING", "Notice delivery is unconfirmed."],
+    ["CONFIRMED", "Notice reported."],
+    ["ABSENT", "Notice not observed."],
+    ["STOPPED", "Notice delivery stopped."],
+  ] as const) {
+    const blocked = render({
+      ...base,
+      kind: "INACTIVE",
+      lane: "Inactive",
+      tag: "BLOCKED",
+      reason: "Review blocked by checkout policy; no analysis or verdict was produced.",
+      checkoutPolicyNotice: {
+        state,
+        reviewUrl: noticeUrl,
+        error: "private notice error",
+        body: "<script>unsafe</script>",
+      },
+    });
+    const nodes = descendants(blocked);
+    expect(badgeFor(blocked)?.textContent).toBe("BLOCKED");
+    expect(
+      nodes.filter((node) => node.className.split(/\s+/).includes("chip")).map((node) => node.textContent),
+    ).toEqual(["BLOCKED", base.headSha.slice(0, 8)]);
+    expect(allText(blocked)).toContain(text);
+    expect(allText(blocked)).not.toContain("private notice error");
+    expect(allText(blocked)).not.toContain("<script>");
+    const detail = nodes.find((node) => node.attributes.get("aria-label") === "Checkout policy notice delivery");
+    expect(detail?.attributes.get("role")).toBe("note");
+    const links = nodes.filter((node) => node.textContent === "View notice");
+    expect(links).toHaveLength(state === "CONFIRMED" ? 1 : 0);
+    if (state === "CONFIRMED") {
+      expect(links[0]?.attributes.get("href")).toBe(noticeUrl);
+      expect(links[0]?.attributes.get("aria-label")).toBe("View checkout policy notice for pull request #7");
+    }
+  }
+  for (const reviewUrl of [
+    "javascript:alert(1)",
+    "https://unrelated.example/pull/7#pullrequestreview-90210",
+    `${base.pullRequestUrl}#pullrequestreview-90210/extra`,
+  ]) {
+    const blocked = render({
+      ...base,
+      kind: "INACTIVE",
+      lane: "Inactive",
+      tag: "BLOCKED",
+      checkoutPolicyNotice: { state: "CONFIRMED", reviewUrl },
+    });
+    expect(descendants(blocked).filter((node) => node.textContent === "View notice")).toHaveLength(0);
+  }
+  const ordinaryCancellation = render({
+    ...base,
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "CANCELLED",
+    checkoutPolicyNotice: { state: "CONFIRMED", reviewUrl: noticeUrl },
+  });
+  expect(allText(ordinaryCancellation)).not.toContain("Notice reported.");
 
   const failedStoppedPhrase = render({
     ...base,

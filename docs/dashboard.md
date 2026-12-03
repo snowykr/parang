@@ -4,6 +4,22 @@
 
 Details behind step 5 of the [README](../README.md#5-add-a-repository-and-manage-reviews-in-the-browser).
 
+## Checkout-policy blocks
+
+Known forbidden direct entries in the checkout's `.gjc` directory produce public **BLOCKED**, not a runtime failure or cancellation. The direct-entry policy permits only `agents`; it is not an allowlist-bypass option. The reviewer is blocked before analysis, without launching the review SDK or producing analysis or a verdict. Overview keeps one primary card in **Inactive**, tagged **BLOCKED**, with the summary **Review blocked by checkout policy; no analysis or verdict was produced.** This is distinct from a CI-blocked card.
+
+Resolve the actual forbidden inputs, then use explicit **Retry**, or let a new head follow normal admission. Polling and review-request, CI or description churn do not automatically reanalyze the same blocked head. Manual Retry is CI-exempt, but retains all other authority, security, checkout-policy and real-review publication fences; it cannot force unsupported inputs through. **Reviews → Review executions** preserves the original attempt as **BLOCKED**, even when Retry reuses its job for a later attempt.
+
+An optional host-authored notice may be posted as a native pull-request `COMMENT` review bound to the exact commit, with the final visible line **Reported by parang**. It uses no LLM and has no issue-comment fallback. It is not analysis, approval, a verdict or normal review coverage. Secondary notice detail—pending, deferred, unconfirmed, reported, not observed or stopped—never changes the primary **BLOCKED** result; **View notice** appears only for a confirmed notice. Bounded deduplication and recovery do not guarantee delivery or automatic resend, and a reported notice does not mean analysis completed. Normal reviews retain **Reviewed with parang**; historical sealed notice and review bodies are not rewritten.
+
+## Merge-conflict display
+
+A fresh final authenticated GitHub read reporting `CONFLICTING` for the exact current head and base gives a waiting PR one primary card in **Queued**, tagged **CONFLICTING**, with **Pull request has merge conflicts.** The red styling is accompanied by the text label, so color is not the only indication. Existing CI and action details remain on the card. Running, completed, checkout-policy **BLOCKED** and publication states take precedence; conflict display does not add a second primary card.
+
+This is display-only: it changes neither CI status nor review admission or execution gates, and a queued job's public state remains `QUEUED`. `UNKNOWN`, computing, read errors, a missing observation timestamp, stale evidence or a head, base, request or policy change clears the conflict indication rather than retaining an unproven conflict. Normal review coverage and publication behavior are unchanged.
+
+The observation has a fixed **120,000 ms (two-minute)** freshness ceiling, derived from four 30,000 ms polling cadences, not a promise to revisit every PR within that time. Backlog, coalescing and rate-limit gates do not extend it; an expired indication disappears until fresh positive evidence arrives. There is no configurable TTL.
+
 ## Manual review requests
 
 A repository you have not added is recorded once, without being listed; its review appears as an ordinary PR card. The review is a formal one when the account is a requested reviewer at the final read or its own latest review on the pull request other than a `COMMENT` is a (not dismissed) `CHANGES_REQUESTED`, and a `COMMENT` review otherwise (always on its own pull request). Every request starts a new review, even of a head that was already reviewed and whatever its base or description, unless a review of that head and base is already queued or running: then the dashboard names that review's job instead of queuing a second one. A queued automatic review of the head is taken over by the request as the same job, and a review of an older head or base is replaced. A request also releases the pull request's Stop, as Retry does. It queues nothing, and says why, only when the pull request is closed or merged, or when a review POST for its current head is still unresolved (a second review could otherwise be posted twice). A missing or inaccessible pull request is reported as such.

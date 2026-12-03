@@ -1,4 +1,155 @@
-export const SCHEMA_VERSION = 97;
+export const SCHEMA_VERSION = 100;
+
+// NEW is a notice row. Attachment is permitted only while its new receipt's
+// exact execution claim is still live; the receipt's deferred FK forces the
+// surrounding transaction to close that run as blocked before commit.
+const checkoutNoticeLiveReceiptSql = `EXISTS (
+  SELECT 1 FROM review_checkout_policy_blocks_v1 b
+  JOIN review_jobs j ON j.id = b.job_id
+  JOIN review_runs r ON r.id = b.run_id AND r.job_id = j.id
+  JOIN repositories repo ON repo.id = b.repository_id
+  JOIN review_description_snapshots d ON d.repository_id = b.repository_id
+    AND d.pull_request_number = b.pull_request_number AND d.head_sha = b.head_sha
+    AND d.base_sha = b.base_sha AND d.observed_description_digest = b.observed_description_digest
+  JOIN controller_worktree_custody_v1 c ON c.workspace_root = b.workspace_root AND c.checkout_name = b.checkout_name
+  WHERE b.id = NEW.authorizing_block_receipt_id
+    AND b.repository_id = NEW.repository_id AND b.pull_request_number = NEW.pull_request_number
+    AND b.github_host = NEW.github_host AND b.github_host = NEW.publisher_host
+    AND b.head_sha = NEW.head_sha AND b.base_sha = NEW.base_sha
+    AND b.checkout_policy_digest = NEW.checkout_policy_digest AND b.reason_code = NEW.reason_code
+    AND b.blocked_inputs_digest = NEW.blocked_inputs_digest
+    AND j.state = 'RUNNING' AND r.state = 'RUNNING' AND j.claim_token = r.id
+    AND julianday(j.lease_expires_at) > julianday('now')
+    AND j.repository_id = b.repository_id AND j.pull_request_number = b.pull_request_number
+    AND j.head_sha = b.head_sha AND j.base_sha = b.base_sha
+    AND j.evidence_epoch = b.evidence_epoch AND r.evidence_epoch = b.evidence_epoch
+    AND j.request_epoch IS b.request_epoch AND r.request_epoch IS b.request_epoch
+    AND j.ci_fingerprint IS b.ci_fingerprint AND r.ci_fingerprint IS b.ci_fingerprint
+    AND j.review_config_id = b.review_config_id AND j.policy_digest = b.policy_digest
+    AND j.observed_description_digest = b.observed_description_digest AND j.projection_digest = b.projection_digest
+    AND d.projection_digest = b.projection_digest AND j.request_authority = b.request_authority
+    AND repo.provider = 'github' AND repo.github_host = b.github_host
+    AND (repo.review_config_id IS NULL OR repo.review_config_id = b.review_config_id)
+    AND (repo.policy_digest IS NULL OR repo.policy_digest = b.policy_digest)
+    AND c.job_id = j.id AND c.claim_token = r.id AND c.repository_id = b.repository_id
+    AND c.pull_request_number = b.pull_request_number AND c.head_sha = b.head_sha AND c.base_sha = b.base_sha
+    AND c.evidence_epoch = b.evidence_epoch AND c.marker_digest = b.marker_digest AND c.execution_protocol = 1
+    AND c.state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')
+    AND b.rowid = (SELECT max(latest.rowid) FROM review_checkout_policy_blocks_v1 latest
+      WHERE latest.repository_id = b.repository_id AND latest.pull_request_number = b.pull_request_number)
+    AND NOT EXISTS (SELECT 1 FROM action_reservations a JOIN review_publication_intents i
+      ON i.id = a.publication_intent_id WHERE i.channel = 'review' AND i.repository_id = b.repository_id
+      AND i.pull_request_number = b.pull_request_number AND lower(i.head_sha) = lower(b.head_sha)
+      AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))
+)`;
+// Effective identity changes invalidate the committed display cursor even if
+// another writer later restores identical bytes. Reads never rotate a cursor.
+const mergeabilityDisplayInvalidationSql = (
+  repository: string,
+  pullRequest: string,
+): string => `INSERT INTO pull_request_mergeability_display_v1 (
+    repository_id, pull_request_number, display_cursor
+  ) VALUES (${repository}, ${pullRequest}, lower(hex(randomblob(16))))
+  ON CONFLICT(repository_id, pull_request_number) DO UPDATE SET
+    display_cursor = excluded.display_cursor, authority_digest = NULL, head_sha = NULL,
+    base_sha = NULL, mergeability = NULL, observed_at = NULL, committed_at = NULL, commit_order = NULL, changed_at = NULL;`;
+
+const mergeabilityDisplayIdentityTriggersSql = [
+  {
+    table: "review_requests",
+    columns: [
+      "repository_id",
+      "pull_request_number",
+      "head_sha",
+      "request_epoch",
+      "requested_at",
+      "request_authority",
+      "auto_self_review_user_id",
+      "auto_self_review_host",
+      "cleared_at",
+    ],
+  },
+  {
+    table: "review_jobs",
+    columns: [
+      "repository_id",
+      "pull_request_number",
+      "head_sha",
+      "base_sha",
+      "review_config_id",
+      "policy_digest",
+      "request_authority",
+      "request_epoch",
+      "evidence_epoch",
+      "observed_description_digest",
+      "projection_digest",
+      "state",
+      "completion_code",
+    ],
+  },
+  {
+    table: "completed_review_snapshots",
+    columns: [
+      "repository_id",
+      "pull_request_number",
+      "head_sha",
+      "status",
+      "review_state",
+      "stale_reason",
+      "request_epoch",
+      "verified_comment_review",
+      "publisher_user_id",
+      "github_host",
+    ],
+  },
+  {
+    table: "action_reservations",
+    columns: [
+      "repository_id",
+      "pull_request_number",
+      "head_sha",
+      "state",
+      "publication_intent_id",
+      "owner_job_id",
+      "owner_job_epoch",
+    ],
+  },
+  {
+    table: "review_publication_intents",
+    columns: [
+      "repository_id",
+      "pull_request_number",
+      "head_sha",
+      "base_sha",
+      "state",
+      "evidence_epoch",
+      "review_config_id",
+      "policy_digest",
+      "request_epoch",
+    ],
+  },
+]
+  .map(
+    ({ table, columns }) => `
+CREATE TRIGGER ${table}_mergeability_display_insert AFTER INSERT ON ${table}
+BEGIN ${mergeabilityDisplayInvalidationSql("NEW.repository_id", "NEW.pull_request_number")} END;
+CREATE TRIGGER ${table}_mergeability_display_update AFTER UPDATE ON ${table}
+WHEN ${columns.map((column) => `NEW.${column} IS NOT OLD.${column}`).join(" OR ")}
+BEGIN
+  ${mergeabilityDisplayInvalidationSql("OLD.repository_id", "OLD.pull_request_number")}
+  ${mergeabilityDisplayInvalidationSql("NEW.repository_id", "NEW.pull_request_number")}
+END;
+CREATE TRIGGER ${table}_mergeability_display_delete BEFORE DELETE ON ${table}
+BEGIN
+  UPDATE pull_request_mergeability_display_v1 SET display_cursor = lower(hex(randomblob(16))),
+    authority_digest = NULL, head_sha = NULL, base_sha = NULL, mergeability = NULL,
+    observed_at = NULL, committed_at = NULL, commit_order = NULL, changed_at = NULL
+    WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
+END;
+`,
+  )
+  .join("\n");
+
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -3276,6 +3427,298 @@ CREATE INDEX completed_review_snapshots_auto_coverage
   {
     version: 97,
     sql: "ALTER TABLE repositories DROP COLUMN comment_on_self_review;",
+  },
+  {
+    version: 98,
+    sql: `
+-- A block is an expected terminal outcome, not a review publication. The
+-- deferred FK requires receipt insertion and the blocked run to commit together.
+CREATE UNIQUE INDEX review_runs_checkout_block_outcome ON review_runs(id, outcome_kind);
+CREATE TABLE review_checkout_policy_blocks_v1 (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL UNIQUE REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  github_host TEXT NOT NULL CHECK (length(github_host) > 0 AND github_host = lower(github_host)),
+  head_sha TEXT NOT NULL COLLATE NOCASE,
+  base_sha TEXT NOT NULL COLLATE NOCASE,
+  evidence_epoch TEXT NOT NULL CHECK (length(evidence_epoch) = 64 AND evidence_epoch NOT GLOB '*[^0-9a-f]*'),
+  request_epoch TEXT,
+  ci_fingerprint TEXT,
+  review_config_id TEXT NOT NULL,
+  policy_digest TEXT NOT NULL,
+  observed_description_digest TEXT NOT NULL,
+  projection_digest TEXT NOT NULL,
+  request_authority TEXT NOT NULL CHECK (request_authority IN ('assignment','auto_self','manual')),
+  outcome_kind TEXT NOT NULL DEFAULT 'blocked' CHECK (outcome_kind = 'blocked'),
+  reason_code TEXT NOT NULL CHECK (reason_code = 'checkout_policy_blocked'),
+  checkout_policy_digest TEXT NOT NULL CHECK (length(checkout_policy_digest) = 64 AND checkout_policy_digest NOT GLOB '*[^0-9a-f]*'),
+  blocked_inputs_digest TEXT NOT NULL CHECK (length(blocked_inputs_digest) = 64 AND blocked_inputs_digest NOT GLOB '*[^0-9a-f]*'),
+  paths_json TEXT NOT NULL CHECK (json_valid(paths_json) AND json_type(paths_json) = 'array'
+    AND json_array_length(paths_json) <= 8 AND length(CAST(paths_json AS BLOB)) <= 2048),
+  omitted_path_count INTEGER NOT NULL CHECK (typeof(omitted_path_count) = 'integer' AND omitted_path_count >= 0
+    AND omitted_path_count + json_array_length(paths_json) BETWEEN 1 AND 9007199254740991),
+  workspace_root TEXT NOT NULL,
+  checkout_name TEXT NOT NULL,
+  marker_digest TEXT NOT NULL CHECK (length(marker_digest) = 64 AND marker_digest NOT GLOB '*[^0-9a-f]*'),
+  created_at TEXT NOT NULL CHECK (julianday(created_at) IS NOT NULL),
+  FOREIGN KEY (run_id, outcome_kind) REFERENCES review_runs(id, outcome_kind) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (workspace_root, checkout_name) REFERENCES controller_worktree_custody_v1(workspace_root, checkout_name) ON DELETE RESTRICT,
+  FOREIGN KEY (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest)
+    REFERENCES review_description_snapshots(repository_id, pull_request_number, head_sha, base_sha, observed_description_digest) ON DELETE RESTRICT
+);
+CREATE INDEX review_checkout_policy_blocks_v1_head
+  ON review_checkout_policy_blocks_v1(repository_id, pull_request_number, head_sha, created_at);
+CREATE TRIGGER review_checkout_policy_blocks_v1_live_authority BEFORE INSERT ON review_checkout_policy_blocks_v1
+WHEN NOT EXISTS (
+  SELECT 1 FROM review_jobs j JOIN review_runs r ON r.id = NEW.run_id AND r.job_id = j.id
+  JOIN repositories repo ON repo.id = j.repository_id
+  JOIN controller_worktree_custody_v1 c ON c.workspace_root = NEW.workspace_root AND c.checkout_name = NEW.checkout_name
+  JOIN review_description_snapshots d ON d.repository_id = j.repository_id AND d.pull_request_number = j.pull_request_number
+    AND d.head_sha = j.head_sha AND d.base_sha = j.base_sha AND d.observed_description_digest = j.observed_description_digest
+  WHERE j.id = NEW.job_id AND j.state = 'RUNNING' AND r.state = 'RUNNING' AND j.claim_token = r.id
+    AND julianday(j.lease_expires_at) > julianday('now')
+    AND j.repository_id = NEW.repository_id AND j.pull_request_number = NEW.pull_request_number
+    AND repo.provider = 'github' AND repo.github_host = NEW.github_host
+    AND j.head_sha = NEW.head_sha AND j.base_sha = NEW.base_sha
+    AND j.evidence_epoch = NEW.evidence_epoch AND r.evidence_epoch = NEW.evidence_epoch
+    AND j.request_epoch IS NEW.request_epoch AND r.request_epoch IS NEW.request_epoch
+    AND j.ci_fingerprint IS NEW.ci_fingerprint AND r.ci_fingerprint IS NEW.ci_fingerprint
+    AND j.review_config_id = NEW.review_config_id AND j.policy_digest = NEW.policy_digest
+    AND (repo.review_config_id IS NULL OR repo.review_config_id = j.review_config_id)
+    AND (repo.policy_digest IS NULL OR repo.policy_digest = j.policy_digest)
+    AND j.observed_description_digest = NEW.observed_description_digest AND j.projection_digest = NEW.projection_digest
+    AND d.projection_digest = NEW.projection_digest AND j.request_authority = NEW.request_authority
+    AND c.job_id = j.id AND c.claim_token = r.id AND c.repository_id = j.repository_id
+    AND c.pull_request_number = j.pull_request_number AND c.head_sha = j.head_sha AND c.base_sha = j.base_sha
+    AND c.evidence_epoch = j.evidence_epoch AND c.marker_digest = NEW.marker_digest AND c.execution_protocol = 1
+    AND c.state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')
+    AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.owner_job_id = j.id AND a.owner_job_epoch = j.evidence_epoch
+      AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))
+) OR EXISTS (
+  SELECT 1 FROM json_each(NEW.paths_json) p WHERE p.type <> 'text' OR substr(p.value, 1, 5) <> '.gjc/'
+    OR length(p.value) <= 5 OR length(CAST(p.value AS BLOB)) > 160
+    OR substr(p.value, 6) GLOB '*[^A-Za-z0-9._-]*' OR substr(p.value, 6) IN ('.','..','agents')
+) OR (SELECT count(DISTINCT value) FROM json_each(NEW.paths_json)) <> json_array_length(NEW.paths_json)
+BEGIN SELECT RAISE(ABORT, 'checkout block requires exact live admitted custody'); END;
+CREATE TRIGGER review_checkout_policy_blocks_v1_no_update BEFORE UPDATE ON review_checkout_policy_blocks_v1
+BEGIN SELECT RAISE(ABORT, 'checkout block receipt is immutable'); END;
+CREATE TRIGGER review_checkout_policy_blocks_v1_no_delete BEFORE DELETE ON review_checkout_policy_blocks_v1
+BEGIN SELECT RAISE(ABORT, 'checkout block receipt is immutable'); END;
+CREATE TRIGGER review_checkout_policy_blocks_v1_no_replace BEFORE INSERT ON review_checkout_policy_blocks_v1
+WHEN EXISTS (SELECT 1 FROM review_checkout_policy_blocks_v1 b WHERE b.id = NEW.id OR b.run_id = NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'checkout block receipt is immutable'); END;
+CREATE TRIGGER review_checkout_policy_blocks_v1_run_binding BEFORE UPDATE ON review_runs
+WHEN EXISTS (SELECT 1 FROM review_checkout_policy_blocks_v1 b WHERE b.run_id = OLD.id) AND (
+  OLD.outcome_kind = 'blocked' OR NEW.id IS NOT OLD.id OR NEW.job_id IS NOT OLD.job_id
+  OR NEW.evidence_epoch IS NOT OLD.evidence_epoch OR NEW.request_epoch IS NOT OLD.request_epoch
+  OR NEW.ci_fingerprint IS NOT OLD.ci_fingerprint OR NEW.state <> 'CANCELLED' OR NEW.outcome_kind IS NOT 'blocked'
+  OR NEW.outcome_code IS NOT 'checkout_policy_blocked' OR NEW.phase IS NOT 'controller'
+  OR NEW.error IS NOT NULL OR NEW.verdict IS NOT NULL OR NEW.finished_at IS NULL
+)
+BEGIN SELECT RAISE(ABORT, 'checkout block run is immutable'); END;
+CREATE TRIGGER review_checkout_policy_blocks_v1_custody_binding BEFORE UPDATE ON controller_worktree_custody_v1
+WHEN EXISTS (SELECT 1 FROM review_checkout_policy_blocks_v1 b WHERE b.workspace_root = OLD.workspace_root AND b.checkout_name = OLD.checkout_name)
+  AND (NEW.workspace_root IS NOT OLD.workspace_root OR NEW.checkout_name IS NOT OLD.checkout_name
+    OR NEW.job_id IS NOT OLD.job_id OR NEW.repository_id IS NOT OLD.repository_id
+    OR NEW.pull_request_number IS NOT OLD.pull_request_number OR NEW.head_sha IS NOT OLD.head_sha
+    OR NEW.base_sha IS NOT OLD.base_sha OR NEW.evidence_epoch IS NOT OLD.evidence_epoch
+    OR NEW.marker_digest IS NOT OLD.marker_digest OR NEW.claim_token IS NOT OLD.claim_token
+    OR NEW.execution_protocol IS NOT OLD.execution_protocol)
+BEGIN SELECT RAISE(ABORT, 'checkout block custody identity is immutable'); END;
+`,
+  },
+  {
+    version: 99,
+    sql: `
+-- Separate blocked-purpose delivery; never normal review coverage and never a
+-- backfill of old failures or receipts whose authenticated publisher is absent.
+CREATE TABLE review_checkout_policy_notices_v1 (
+  id TEXT PRIMARY KEY,
+  condition_digest TEXT NOT NULL UNIQUE CHECK (length(condition_digest) = 64 AND condition_digest NOT GLOB '*[^0-9a-f]*'),
+  identity_version INTEGER NOT NULL CHECK (identity_version = 1),
+  purpose TEXT NOT NULL CHECK (purpose = 'checkout_policy_notice'),
+  github_host TEXT NOT NULL CHECK (length(github_host) BETWEEN 1 AND 255 AND github_host = lower(github_host)),
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  pull_request_number INTEGER NOT NULL CHECK (typeof(pull_request_number) = 'integer' AND pull_request_number > 0),
+  head_sha TEXT NOT NULL CHECK (length(head_sha) IN (40,64) AND head_sha NOT GLOB '*[^0-9a-f]*'),
+  base_sha TEXT NOT NULL CHECK (length(base_sha) IN (40,64) AND base_sha NOT GLOB '*[^0-9a-f]*'),
+  checkout_policy_digest TEXT NOT NULL CHECK (length(checkout_policy_digest) = 64 AND checkout_policy_digest NOT GLOB '*[^0-9a-f]*'),
+  reason_code TEXT NOT NULL CHECK (reason_code = 'checkout_policy_blocked'),
+  blocked_inputs_digest TEXT NOT NULL CHECK (length(blocked_inputs_digest) = 64 AND blocked_inputs_digest NOT GLOB '*[^0-9a-f]*'),
+  action_key TEXT NOT NULL UNIQUE CHECK (action_key = 'blocked.v1:' || condition_digest),
+  marker TEXT NOT NULL UNIQUE CHECK (marker = '<!-- parang:blocked.v1:' || condition_digest || ' -->'),
+  body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) BETWEEN 1 AND 4096),
+  body_digest TEXT NOT NULL CHECK (length(body_digest) = 64 AND body_digest NOT GLOB '*[^0-9a-f]*'),
+  template_version INTEGER NOT NULL CHECK (typeof(template_version) = 'integer' AND template_version > 0),
+  publication_target TEXT NOT NULL CHECK (publication_target = 'pr_comment'),
+  publisher_user_id TEXT NOT NULL CHECK (publisher_user_id GLOB '[1-9]*' AND publisher_user_id NOT GLOB '*[^0-9]*'),
+  publisher_host TEXT NOT NULL CHECK (publisher_host = github_host),
+  publisher_login TEXT NOT NULL CHECK (length(publisher_login) BETWEEN 1 AND 256),
+  origin_block_receipt_id TEXT NOT NULL REFERENCES review_checkout_policy_blocks_v1(id) ON DELETE RESTRICT,
+  authorizing_block_receipt_id TEXT NOT NULL REFERENCES review_checkout_policy_blocks_v1(id) ON DELETE RESTRICT,
+  state TEXT NOT NULL CHECK (state IN ('PENDING','RESERVED','DEFERRED','POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT','STOPPED')),
+  claim_token TEXT UNIQUE,
+  lease_expires_at TEXT CHECK (lease_expires_at IS NULL OR julianday(lease_expires_at) IS NOT NULL),
+  post_fenced_at TEXT CHECK (post_fenced_at IS NULL OR julianday(post_fenced_at) IS NOT NULL),
+  retry_count INTEGER NOT NULL DEFAULT 0 CHECK (typeof(retry_count) = 'integer' AND retry_count >= 0),
+  retry_limit INTEGER NOT NULL DEFAULT 3 CHECK (typeof(retry_limit) = 'integer' AND retry_limit BETWEEN 1 AND 20),
+  retry_not_before TEXT CHECK (retry_not_before IS NULL OR julianday(retry_not_before) IS NOT NULL),
+  first_absence_token TEXT,
+  first_absence_at TEXT CHECK (first_absence_at IS NULL OR julianday(first_absence_at) IS NOT NULL),
+  confirmation_provenance TEXT CHECK (confirmation_provenance IS NULL OR confirmation_provenance IN ('local_post','remote_recovered')),
+  review_id INTEGER CHECK (review_id IS NULL OR (typeof(review_id) = 'integer' AND review_id BETWEEN 1 AND 9007199254740991)),
+  review_head_sha TEXT,
+  review_state TEXT CHECK (review_state IS NULL OR review_state = 'COMMENTED'),
+  submitted_at TEXT CHECK (submitted_at IS NULL OR julianday(submitted_at) IS NOT NULL),
+  confirmed_at TEXT CHECK (confirmed_at IS NULL OR julianday(confirmed_at) IS NOT NULL),
+  absent_at TEXT CHECK (absent_at IS NULL OR julianday(absent_at) IS NOT NULL),
+  stopped_at TEXT CHECK (stopped_at IS NULL OR julianday(stopped_at) IS NOT NULL),
+  last_code TEXT CHECK (last_code IS NULL OR last_code IN ('checkout_policy_notice_transient','checkout_policy_notice_ambiguous',
+    'checkout_policy_notice_stopped','checkout_policy_notice_authority_revoked','checkout_policy_notice_retry_exhausted')),
+  created_at TEXT NOT NULL CHECK (julianday(created_at) IS NOT NULL),
+  updated_at TEXT NOT NULL CHECK (julianday(updated_at) IS NOT NULL),
+  CHECK ((state IN ('RESERVED','POST_FENCED','RECONCILING') AND claim_token IS NOT NULL AND length(claim_token) > 0 AND lease_expires_at IS NOT NULL)
+    OR (state NOT IN ('RESERVED','POST_FENCED','RECONCILING') AND claim_token IS NULL AND lease_expires_at IS NULL)),
+  CHECK ((first_absence_token IS NULL AND first_absence_at IS NULL) OR (first_absence_token IS NOT NULL AND first_absence_at IS NOT NULL)),
+  CHECK ((state IN ('PENDING','RESERVED','DEFERRED','STOPPED') AND post_fenced_at IS NULL)
+    OR (state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','ABSENT') AND post_fenced_at IS NOT NULL)
+    OR (state = 'CONFIRMED' AND (post_fenced_at IS NOT NULL OR confirmation_provenance = 'remote_recovered'))),
+  CHECK ((state = 'CONFIRMED' AND confirmation_provenance IS NOT NULL AND review_id IS NOT NULL
+      AND review_head_sha IS NOT NULL AND review_head_sha = head_sha AND review_state IS NOT NULL
+      AND review_state = 'COMMENTED' AND submitted_at IS NOT NULL AND confirmed_at IS NOT NULL)
+    OR (state <> 'CONFIRMED' AND confirmation_provenance IS NULL AND review_id IS NULL AND review_head_sha IS NULL
+      AND review_state IS NULL AND submitted_at IS NULL AND confirmed_at IS NULL)),
+  CHECK ((state = 'ABSENT' AND absent_at IS NOT NULL AND first_absence_token IS NOT NULL) OR (state <> 'ABSENT' AND absent_at IS NULL)),
+  CHECK ((state = 'STOPPED' AND stopped_at IS NOT NULL AND last_code IS NOT NULL) OR (state <> 'STOPPED' AND stopped_at IS NULL)),
+  CHECK (state <> 'DEFERRED' OR (retry_not_before IS NOT NULL AND last_code IS NOT NULL AND retry_count < retry_limit))
+);
+CREATE INDEX review_checkout_policy_notices_v1_delivery ON review_checkout_policy_notices_v1(state, retry_not_before, lease_expires_at);
+CREATE TRIGGER review_checkout_policy_notices_v1_insert BEFORE INSERT ON review_checkout_policy_notices_v1
+WHEN NEW.state <> 'PENDING' OR NEW.origin_block_receipt_id <> NEW.authorizing_block_receipt_id
+  OR NEW.claim_token IS NOT NULL OR NEW.post_fenced_at IS NOT NULL OR NEW.retry_count <> 0
+  OR NEW.retry_limit <> 3 OR NEW.retry_not_before IS NOT NULL OR NEW.first_absence_token IS NOT NULL
+  OR NEW.last_code IS NOT NULL OR NOT ${checkoutNoticeLiveReceiptSql}
+  OR EXISTS (SELECT 1 FROM review_checkout_policy_notices_v1 n WHERE n.id = NEW.id OR n.condition_digest = NEW.condition_digest)
+BEGIN SELECT RAISE(ABORT, 'checkout notice requires a new exact live block receipt'); END;
+CREATE TRIGGER review_checkout_policy_notices_v1_immutable BEFORE UPDATE ON review_checkout_policy_notices_v1
+WHEN NEW.id IS NOT OLD.id OR NEW.condition_digest IS NOT OLD.condition_digest
+  OR NEW.identity_version IS NOT OLD.identity_version OR NEW.purpose IS NOT OLD.purpose
+  OR NEW.github_host IS NOT OLD.github_host OR NEW.repository_id IS NOT OLD.repository_id
+  OR NEW.pull_request_number IS NOT OLD.pull_request_number OR NEW.head_sha IS NOT OLD.head_sha OR NEW.base_sha IS NOT OLD.base_sha
+  OR NEW.checkout_policy_digest IS NOT OLD.checkout_policy_digest OR NEW.reason_code IS NOT OLD.reason_code
+  OR NEW.blocked_inputs_digest IS NOT OLD.blocked_inputs_digest OR NEW.action_key IS NOT OLD.action_key OR NEW.marker IS NOT OLD.marker
+  OR NEW.body IS NOT OLD.body OR NEW.body_digest IS NOT OLD.body_digest OR NEW.template_version IS NOT OLD.template_version
+  OR NEW.publication_target IS NOT OLD.publication_target OR NEW.publisher_user_id IS NOT OLD.publisher_user_id
+  OR NEW.publisher_host IS NOT OLD.publisher_host OR NEW.publisher_login IS NOT OLD.publisher_login
+  OR NEW.origin_block_receipt_id IS NOT OLD.origin_block_receipt_id OR NEW.created_at IS NOT OLD.created_at OR NEW.retry_limit <> OLD.retry_limit
+  OR OLD.state IN ('CONFIRMED','ABSENT','STOPPED')
+  OR (OLD.post_fenced_at IS NOT NULL AND NEW.post_fenced_at IS NOT OLD.post_fenced_at)
+  OR (OLD.first_absence_token IS NOT NULL AND (NEW.first_absence_token IS NOT OLD.first_absence_token OR NEW.first_absence_at IS NOT OLD.first_absence_at))
+  OR NEW.retry_count < OLD.retry_count OR NEW.retry_count > OLD.retry_count + 1
+BEGIN SELECT RAISE(ABORT, 'checkout notice seal and terminal history are immutable'); END;
+CREATE TRIGGER review_checkout_policy_notices_v1_authorizer BEFORE UPDATE OF authorizing_block_receipt_id ON review_checkout_policy_notices_v1
+WHEN NEW.authorizing_block_receipt_id IS NOT OLD.authorizing_block_receipt_id AND (
+  OLD.state NOT IN ('PENDING','DEFERRED','RESERVED') OR OLD.post_fenced_at IS NOT NULL OR NEW.state <> 'PENDING'
+  OR NEW.claim_token IS NOT NULL OR NEW.retry_not_before IS NOT NULL OR NOT ${checkoutNoticeLiveReceiptSql})
+BEGIN SELECT RAISE(ABORT, 'checkout notice reauthorization requires a new exact live block transaction'); END;
+CREATE TRIGGER review_checkout_policy_notices_v1_monotonic BEFORE UPDATE ON review_checkout_policy_notices_v1
+WHEN NOT (
+  (NEW.authorizing_block_receipt_id IS NOT OLD.authorizing_block_receipt_id AND OLD.state IN ('PENDING','DEFERRED','RESERVED') AND NEW.state = 'PENDING')
+  OR (NEW.authorizing_block_receipt_id IS OLD.authorizing_block_receipt_id AND (
+    (OLD.state IN ('PENDING','DEFERRED') AND NEW.state IN ('RESERVED','STOPPED'))
+    OR (OLD.state = 'RESERVED' AND NEW.state IN ('DEFERRED','POST_FENCED','CONFIRMED') AND julianday(OLD.lease_expires_at) > julianday('now'))
+    OR (OLD.state = 'RESERVED' AND NEW.state = 'STOPPED')
+    OR (OLD.state = 'RESERVED' AND NEW.state = 'RESERVED' AND julianday(OLD.lease_expires_at) <= julianday('now') AND NEW.claim_token <> OLD.claim_token)
+    OR (OLD.state = 'POST_FENCED' AND NEW.state IN ('AMBIGUOUS','CONFIRMED') AND julianday(OLD.lease_expires_at) > julianday('now'))
+    OR (OLD.state = 'POST_FENCED' AND NEW.state = 'RECONCILING' AND julianday(OLD.lease_expires_at) <= julianday('now') AND NEW.claim_token <> OLD.claim_token)
+    OR (OLD.state = 'AMBIGUOUS' AND NEW.state = 'RECONCILING')
+    OR (OLD.state = 'RECONCILING' AND NEW.state IN ('AMBIGUOUS','CONFIRMED','ABSENT') AND julianday(OLD.lease_expires_at) > julianday('now'))
+    OR (OLD.state = 'RECONCILING' AND NEW.state = 'RECONCILING' AND julianday(OLD.lease_expires_at) <= julianday('now') AND NEW.claim_token <> OLD.claim_token)
+  ))
+) OR (NEW.state = 'CONFIRMED' AND (
+  (OLD.state = 'RESERVED' AND NEW.confirmation_provenance <> 'remote_recovered')
+  OR (OLD.state = 'RECONCILING' AND NEW.confirmation_provenance <> 'remote_recovered')))
+  OR (OLD.post_fenced_at IS NULL AND NEW.post_fenced_at IS NOT NULL AND NOT (OLD.state = 'RESERVED' AND NEW.state = 'POST_FENCED'))
+  OR (NEW.first_absence_token IS NOT OLD.first_absence_token AND NOT (OLD.state = 'RECONCILING' AND NEW.state = 'AMBIGUOUS'
+    AND OLD.first_absence_token IS NULL AND NEW.first_absence_token = OLD.claim_token))
+  OR (NEW.state = 'ABSENT' AND (OLD.first_absence_token IS NULL OR OLD.first_absence_token = OLD.claim_token))
+  OR (NEW.retry_count <> OLD.retry_count AND NOT (OLD.state = 'RESERVED' AND NEW.state IN ('RESERVED','DEFERRED','STOPPED')))
+  OR (NEW.state = 'DEFERRED' AND NEW.retry_count <> OLD.retry_count + 1)
+  OR (NEW.state = 'RESERVED' AND (julianday(NEW.lease_expires_at) <= julianday('now') OR NEW.retry_count >= NEW.retry_limit
+    OR (OLD.state = 'DEFERRED' AND julianday(OLD.retry_not_before) > julianday('now'))
+    OR (OLD.state = 'RESERVED' AND NEW.retry_count <> OLD.retry_count + 1)))
+  OR (NEW.state = 'POST_FENCED' AND (NEW.claim_token IS NOT OLD.claim_token OR NEW.lease_expires_at IS NOT OLD.lease_expires_at))
+  OR (NEW.state = 'RECONCILING' AND (julianday(NEW.lease_expires_at) <= julianday('now')
+    OR NEW.claim_token IS NEW.first_absence_token))
+BEGIN SELECT RAISE(ABORT, 'checkout notice delivery is irreversible'); END;
+CREATE TRIGGER review_checkout_policy_notices_v1_no_delete BEFORE DELETE ON review_checkout_policy_notices_v1
+BEGIN SELECT RAISE(ABORT, 'checkout notice condition is permanently reserved'); END;
+`,
+  },
+  {
+    version: 100,
+    sql: `
+-- Display evidence and its tombstone have no CI, admission, or review authority.
+CREATE TABLE pull_request_mergeability_display_v1 (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (typeof(pull_request_number) = 'integer' AND pull_request_number > 0),
+  display_cursor TEXT NOT NULL UNIQUE CHECK (length(display_cursor) = 32 AND display_cursor NOT GLOB '*[^0-9a-f]*'),
+  authority_digest TEXT CHECK (authority_digest IS NULL OR (length(authority_digest) = 64 AND authority_digest NOT GLOB '*[^0-9a-f]*')),
+  head_sha TEXT CHECK (head_sha IS NULL OR (length(head_sha) IN (40,64) AND head_sha NOT GLOB '*[^0-9a-f]*')),
+  base_sha TEXT CHECK (base_sha IS NULL OR (length(base_sha) IN (40,64) AND base_sha NOT GLOB '*[^0-9a-f]*')),
+  mergeability TEXT CHECK (mergeability IS NULL OR mergeability = 'CONFLICTING'),
+  observed_at TEXT CHECK (observed_at IS NULL OR julianday(observed_at) IS NOT NULL),
+  committed_at TEXT CHECK (committed_at IS NULL OR julianday(committed_at) IS NOT NULL),
+  commit_order INTEGER CHECK (commit_order IS NULL OR (typeof(commit_order) = 'integer' AND commit_order > 0)),
+  changed_at TEXT CHECK (changed_at IS NULL OR julianday(changed_at) IS NOT NULL),
+  PRIMARY KEY(repository_id, pull_request_number),
+  CHECK ((committed_at IS NULL AND commit_order IS NULL) OR (committed_at IS NOT NULL AND commit_order IS NOT NULL)),
+  CHECK (mergeability IS NULL OR (authority_digest IS NOT NULL AND head_sha IS NOT NULL AND base_sha IS NOT NULL
+    AND observed_at IS NOT NULL AND committed_at IS NOT NULL AND changed_at IS NOT NULL))
+);
+CREATE INDEX pull_request_mergeability_display_v1_commit_order
+  ON pull_request_mergeability_display_v1(commit_order);
+INSERT INTO pull_request_mergeability_display_v1(repository_id, pull_request_number, display_cursor)
+  SELECT repository_id, pull_request_number, lower(hex(randomblob(16))) FROM (
+    SELECT repository_id, pull_request_number FROM review_requests
+    UNION SELECT repository_id, pull_request_number FROM review_jobs
+  );
+${mergeabilityDisplayIdentityTriggersSql}
+CREATE TRIGGER repositories_mergeability_display_identity AFTER UPDATE ON repositories
+WHEN NEW.github_host IS NOT OLD.github_host OR NEW.provider IS NOT OLD.provider
+  OR NEW.review_config_id IS NOT OLD.review_config_id OR NEW.policy_digest IS NOT OLD.policy_digest
+  OR NEW.require_passed_ci IS NOT OLD.require_passed_ci
+  OR NEW.required_ci_checks IS NOT OLD.required_ci_checks OR NEW.ci_source IS NOT OLD.ci_source
+BEGIN
+  UPDATE pull_request_mergeability_display_v1 SET display_cursor = lower(hex(randomblob(16))),
+    authority_digest = NULL, head_sha = NULL, base_sha = NULL, mergeability = NULL,
+    observed_at = NULL, committed_at = NULL, commit_order = NULL, changed_at = NULL WHERE repository_id = OLD.id;
+END;
+-- Visibility controls request-only projection, not already admitted work.
+-- Preserve any live job of the PR, including a manual target on another head;
+-- matching against the request's head would retract that admitted authority.
+CREATE TRIGGER repositories_mergeability_display_visibility AFTER UPDATE OF enabled, listed ON repositories
+WHEN NEW.enabled IS NOT OLD.enabled OR NEW.listed IS NOT OLD.listed
+BEGIN
+  UPDATE pull_request_mergeability_display_v1 SET display_cursor = lower(hex(randomblob(16))),
+    authority_digest = NULL, head_sha = NULL, base_sha = NULL, mergeability = NULL,
+    observed_at = NULL, committed_at = NULL, commit_order = NULL, changed_at = NULL
+  WHERE repository_id = OLD.id
+    AND EXISTS (SELECT 1 FROM review_requests request
+      WHERE request.repository_id = OLD.id
+        AND request.pull_request_number = pull_request_mergeability_display_v1.pull_request_number)
+    AND NOT EXISTS (SELECT 1 FROM review_jobs admitted
+      WHERE admitted.repository_id = OLD.id
+        AND admitted.pull_request_number = pull_request_mergeability_display_v1.pull_request_number
+        AND admitted.state IN ('QUEUED','RUNNING'));
+END;
+CREATE TRIGGER pull_request_mergeability_display_v1_identity BEFORE UPDATE ON pull_request_mergeability_display_v1
+WHEN NEW.repository_id IS NOT OLD.repository_id OR NEW.pull_request_number IS NOT OLD.pull_request_number
+  OR NEW.display_cursor = OLD.display_cursor
+BEGIN SELECT RAISE(ABORT, 'mergeability display writes require a new committed cursor'); END;
+`,
   },
 ];
 /*

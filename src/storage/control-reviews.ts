@@ -12,6 +12,8 @@ interface ControlReviewRow {
   readonly head_sha: string;
   readonly base_sha: string;
   readonly state: JobState;
+  readonly checkout_policy_blocked: number;
+  readonly attempt_blocked: number;
   readonly priority: number;
   readonly requested_at: string;
   readonly started_at: string | null;
@@ -25,7 +27,7 @@ interface ControlReviewRow {
   readonly has_running_run: number;
   readonly publication_fenced: number;
   readonly attempt_number: number | null;
-  readonly attempt_state: string | null;
+  readonly attempt_state: Exclude<JobState, "QUEUED"> | null;
   readonly attempt_verdict: string | null;
   readonly publication_id: string | null;
   readonly publication_native_state: string | null;
@@ -33,11 +35,49 @@ interface ControlReviewRow {
   readonly publication_verdict: string | null;
 }
 
+/** Receipt identity follows the original physical run, never a mutable job completion code. */
+export const publicCheckoutPolicyBlockedRunSql = (run: string): string => `(
+  ${run}.state = 'CANCELLED' AND ${run}.outcome_kind = 'blocked'
+  AND ${run}.outcome_code = 'checkout_policy_blocked' AND ${run}.phase = 'controller'
+  AND ${run}.error IS NULL AND ${run}.verdict IS NULL AND ${run}.finished_at IS NOT NULL
+  AND EXISTS (SELECT 1 FROM review_checkout_policy_blocks_v1 AS block_receipt
+    WHERE block_receipt.run_id = ${run}.id AND block_receipt.job_id = ${run}.job_id
+      AND block_receipt.evidence_epoch = ${run}.evidence_epoch
+      AND block_receipt.request_epoch = ${run}.request_epoch
+      AND block_receipt.ci_fingerprint = ${run}.ci_fingerprint
+      AND block_receipt.reason_code = 'checkout_policy_blocked')
+)`;
+
+/** A current job is blocked only by its own latest exact-identity terminal attempt. */
+export const publicCheckoutPolicyBlockedJobSql = (job: string): string => `(
+  ${job}.state = 'CANCELLED' AND EXISTS (
+    SELECT 1 FROM review_runs AS block_run
+    JOIN review_checkout_policy_blocks_v1 AS job_block ON job_block.run_id = block_run.id
+    WHERE block_run.job_id = ${job}.id AND ${publicCheckoutPolicyBlockedRunSql("block_run")}
+      AND job_block.repository_id = ${job}.repository_id
+      AND job_block.pull_request_number = ${job}.pull_request_number
+      AND lower(job_block.head_sha) = lower(${job}.head_sha)
+      AND lower(job_block.base_sha) = lower(${job}.base_sha)
+      AND job_block.review_config_id = ${job}.review_config_id
+      AND job_block.policy_digest = ${job}.policy_digest
+      AND job_block.observed_description_digest = ${job}.observed_description_digest
+      AND job_block.projection_digest = ${job}.projection_digest
+      AND job_block.request_authority = ${job}.request_authority
+      AND block_run.evidence_epoch = ${job}.evidence_epoch
+      AND block_run.request_epoch = ${job}.request_epoch
+      AND block_run.ci_fingerprint = ${job}.ci_fingerprint
+      AND NOT EXISTS (SELECT 1 FROM review_runs AS successor_run
+        WHERE successor_run.job_id = ${job}.id AND successor_run.attempt > block_run.attempt)
+  )
+)`;
+
 // NULL is not evidence of a shared legacy epoch; do not project those runs as current.
 const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number,
   repositories.owner, repositories.name, repositories.github_host,
   jobs.head_sha, jobs.base_sha, jobs.state, jobs.priority, jobs.requested_at,
   jobs.started_at, jobs.finished_at, jobs.completion_code, jobs.retry_not_before,
+  ${publicCheckoutPolicyBlockedJobSql("jobs")} AS checkout_policy_blocked,
+  CASE WHEN ${publicCheckoutPolicyBlockedRunSql("latest_run")} THEN 1 ELSE 0 END AS attempt_blocked,
   jobs.claim_token,
   (SELECT CASE
       WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED'
@@ -92,6 +132,7 @@ const safeCompletionCodes = new Set([
   "cancelled_by_dashboard",
   "ci_not_authorized",
   "claim_cancelled",
+  "checkout_policy_blocked",
   "completed_publication",
   "controller_lanes_exhausted",
   "controller_policy_changed",
@@ -167,14 +208,16 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
         : `https://${row.github_host}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
     headSha: row.head_sha,
     baseSha: row.base_sha,
-    state: row.state,
+    state: row.checkout_policy_blocked === 1 ? "BLOCKED" : row.state,
     priority: row.priority,
     requestedAt: row.requested_at,
     ...(row.started_at === null ? {} : { startedAt: row.started_at }),
     ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
-    ...(row.completion_code === null || !isSafeControlCompletionCode(row.completion_code)
-      ? {}
-      : { completionCode: row.completion_code }),
+    ...(row.checkout_policy_blocked === 1
+      ? { completionCode: "checkout_policy_blocked" }
+      : row.completion_code === null || !isSafeControlCompletionCode(row.completion_code)
+        ? {}
+        : { completionCode: row.completion_code }),
     ...(row.retry_not_before === null ? {} : { retryNotBefore: row.retry_not_before }),
     ...(row.publication_state === null ? {} : { publicationState: row.publication_state }),
     cancellable: cancellation !== null,
@@ -184,8 +227,8 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
       : {
           latestAttempt: {
             number: row.attempt_number,
-            state: row.attempt_state,
-            verdict: row.attempt_verdict,
+            state: row.attempt_blocked === 1 ? "BLOCKED" : row.attempt_state,
+            verdict: row.attempt_blocked === 1 ? null : row.attempt_verdict,
           },
         }),
     ...(row.publication_id === null || row.publication_native_state === null || row.publication_verdict === null
@@ -259,9 +302,11 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
         predicates.push("jobs.repository_id = ?");
         parameters.push(filter.repositoryId);
       }
-      if (filter.state !== undefined) {
+      if (filter.state === "BLOCKED") predicates.push(publicCheckoutPolicyBlockedJobSql("jobs"));
+      else if (filter.state !== undefined) {
         predicates.push("jobs.state = ?");
         parameters.push(filter.state);
+        if (filter.state === "CANCELLED") predicates.push(`NOT ${publicCheckoutPolicyBlockedJobSql("jobs")}`);
       }
       if (filter.pullRequestNumber !== undefined) {
         predicates.push("jobs.pull_request_number = ?");

@@ -533,6 +533,7 @@ function leaveBusy(event){if(busyElement(event.target))setTimeout(()=>{state.bus
 document.addEventListener('focusin',enterBusy);document.addEventListener('focusout',leaveBusy);
 
 function renderTypedCard(item){
+  const queued=item.kind==='QUEUED'||item.kind==='CONFLICTING';
   const el=document.createElement('article');
   el.className='card';
   const title=document.createElement('div');
@@ -589,7 +590,7 @@ function renderTypedCard(item){
     return button;
   };
   const closeIcon='M6.4 7.8 7.8 6.4 12 10.6 16.2 6.4 17.6 7.8 13.4 12 17.6 16.2 16.2 17.6 12 13.4 7.8 17.6 6.4 16.2 10.6 12Z';
-  if(item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')){
+  if(item.cancellable&&item.jobId&&(queued||item.kind==='RUNNING')){
     const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));
     topActions.append(stop);
   }
@@ -647,7 +648,9 @@ function renderTypedCard(item){
   const meta=document.createElement('div');
   meta.className='card-meta';
   let presentation;
-  if(item.kind==='REQUESTED_AWAITING_CI'){
+  if(item.kind==='CONFLICTING'){
+    presentation={label:'CONFLICTING',className:'queued-ci-failed'};
+  }else if(item.kind==='REQUESTED_AWAITING_CI'){
     presentation=item.ciRunning===true
       ? {label:'CI in progress',className:'queued-ci-running'}
       : {label:'Review requested',className:'queued-review-requested'};
@@ -698,6 +701,26 @@ function renderTypedCard(item){
     meta.append(sha);
   }
   el.append(meta);
+  if(item.kind==='CONFLICTING'){
+    const conflict=document.createElement('div');
+    conflict.className='inline-message';
+    conflict.setAttribute('role','note');
+    conflict.setAttribute('aria-label','Pull request merge conflicts');
+    conflict.textContent='Pull request has merge conflicts.';
+    el.append(conflict);
+    const observation=item.ciObservation;
+    const status=observation?.status??item.ciStatus;
+    const labels={PENDING:'Pending',PASSED:'Passed',FAILED:'Failed',CANCELLED:'Cancelled'};
+    const detail=document.createElement('div');
+    detail.className='metric-note';
+    detail.setAttribute('role','note');
+    detail.setAttribute('aria-label','CI status');
+    detail.textContent=typeof status==='string'&&Object.hasOwn(labels,status)?'CI: '+labels[status]+'.':'CI not yet observed.';
+    if((observation?observation.running:item.ciRunning)===true)detail.textContent+=' Checks are still running.';
+    if(observation&&observation.policyCurrent!==true)detail.textContent+=' Observation is not current for this policy.';
+    if(item.ciBypass===true)detail.textContent+=' CI admission bypassed.';
+    el.append(detail);
+  }
   if(item.kind==='OWNER_CONFIRMATION'){
     const note=document.createElement('div');
     note.className='inline-message';
@@ -713,16 +736,40 @@ function renderTypedCard(item){
       el.append(detail);
     }
   }
-  const retryNotBefore=item.kind==='QUEUED'
+  if(item.kind==='INACTIVE'&&item.tag==='BLOCKED'&&item.checkoutPolicyNotice){
+    const notice=item.checkoutPolicyNotice;
+    const labels={PENDING:'Notice pending.',RESERVED:'Notice pending.',DEFERRED:'Notice delivery deferred.',POST_FENCED:'Notice delivery is unconfirmed.',AMBIGUOUS:'Notice delivery is unconfirmed.',RECONCILING:'Notice delivery is unconfirmed.',CONFIRMED:'Notice reported.',ABSENT:'Notice not observed.',STOPPED:'Notice delivery stopped.'};
+    if(typeof notice.state==='string'&&Object.hasOwn(labels,notice.state)){
+      const detail=document.createElement('div');
+      detail.className='inline-message checkout-policy-notice';
+      detail.setAttribute('role','note');
+      detail.setAttribute('aria-label','Checkout policy notice delivery');
+      detail.textContent=labels[notice.state]+' ';
+      if(notice.state==='CONFIRMED'&&typeof notice.reviewUrl==='string'&&typeof item.pullRequestUrl==='string'){
+        const fragment=notice.reviewUrl.match(/#pullrequestreview-[1-9][0-9]*$/)?.[0];
+        if(fragment&&notice.reviewUrl===item.pullRequestUrl+fragment){
+          const link=document.createElement('a');
+          link.textContent='View notice';
+          link.setAttribute('href',notice.reviewUrl);
+          link.setAttribute('target','_blank');
+          link.setAttribute('rel','noopener noreferrer');
+          link.setAttribute('aria-label','View checkout policy notice for pull request #'+String(item.pullRequestNumber));
+          detail.append(link);
+        }
+      }
+      el.append(detail);
+    }
+  }
+  const retryNotBefore=queued
     ? item.retryNotBefore??item.gate?.retryNotBefore
     : item.retryNotBefore;
-  if((item.kind==='QUEUED'||item.kind==='PUBLICATION_RETRYING')&&retryNotBefore){
+  if((queued||item.kind==='PUBLICATION_RETRYING')&&retryNotBefore){
     const retryAt=document.createElement('div');
     retryAt.className='metric-note';
     retryAt.textContent='Retry after '+String(retryNotBefore);
     el.append(retryAt);
   }
-  if(item.kind==='QUEUED'&&item.cancellable&&item.jobId&&typeof item.priority==='number'){
+  if(queued&&item.cancellable&&item.jobId&&typeof item.priority==='number'){
     const actions=document.createElement('div');
     actions.className='card-actions';
     const select=document.createElement('select');
@@ -836,7 +883,7 @@ function renderExecutionTable(sessions){
     const meta=document.createElement('div');meta.className='execution-meta';meta.textContent='Attempt '+String(session.attempt)+' · '+String(session.headSha).slice(0,8);pr.append(meta);
     const status=document.createElement('td');status.className='execution-status';const chip=document.createElement('span');chip.className='chip';
     const result=session.state==='COMPLETED'?session.result:undefined;
-    const labels={RUNNING:'In progress',COMPLETED:'Completed',FAILED:'Failed',CANCELLED:'Cancelled',APPROVED:'Approved',CHANGES_REQUESTED:'Changes requested',COMMENTED:'Comment review'};
+    const labels={RUNNING:'In progress',COMPLETED:'Completed',FAILED:'Failed',CANCELLED:'Cancelled',BLOCKED:'Blocked',APPROVED:'Approved',CHANGES_REQUESTED:'Changes requested',COMMENTED:'Comment review'};
     chip.textContent=labels[result?.reviewState||session.state]||'Unknown state';
     if(result?.reviewState==='APPROVED')chip.classList.add('verdict-approved');
     else if(result?.reviewState==='CHANGES_REQUESTED')chip.classList.add('verdict-changes');

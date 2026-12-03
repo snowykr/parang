@@ -28,6 +28,11 @@ import {
 } from "../src/runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../src/runtime/production-command.js";
 import { createReviewDiagnosticStore } from "../src/runtime/review-diagnostic-store.js";
+import {
+  CHECKOUT_POLICY_DIGEST,
+  type CheckoutPolicyBlock,
+  renderCheckoutPolicyNotice,
+} from "../src/storage/repository-types.js";
 
 async function withCheckout<T>(run: (cwd: string) => Promise<T>): Promise<T> {
   const root = await mkdtemp(join(tmpdir(), "parang-review-critic-test-"));
@@ -934,6 +939,39 @@ test.each([
   await expect(capture({ baseSha: sha })).rejects.toThrow();
 });
 
+test.each([
+  "notice-first",
+  "review-first",
+] as const)("checkout notices never cover a normal review in %s history", (order) => {
+  const block: CheckoutPolicyBlock = {
+    schemaVersion: 1,
+    checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+    blockedInputsDigest: sha256Hex(canonicalizeJson(["evidence"])),
+    paths: [".gjc/evidence"],
+    omittedPathCount: 0,
+  };
+  const body = renderCheckoutPolicyNotice(
+    {
+      version: 1,
+      purpose: "checkout_policy_notice",
+      githubHost: "github.com",
+      repositoryId: "fixture",
+      pullRequestNumber: 7,
+      headSha: head,
+      baseSha: base,
+      checkoutPolicyDigest: block.checkoutPolicyDigest,
+      reasonCode: "checkout_policy_blocked",
+      blockedInputsDigest: block.blockedInputsDigest,
+    },
+    block,
+  );
+  const notice = { ...review, id: 18, body };
+  expect(isCommentReviewCompletion(notice)).toBe(false);
+  expect([notice].filter(isCommentReviewCompletion)).toEqual([]);
+  const history = order === "notice-first" ? [notice, review] : [review, notice];
+  expect(history.filter(isCommentReviewCompletion)).toEqual([review]);
+});
+
 test("recognizes authenticated COMMENT evidence independently of textual verdict", () => {
   expect(isCommentReviewCompletion(review)).toBeTrue();
   expect(isCommentReviewCompletion({ ...review, body: canonicalBody(head, "CHANGES_REQUESTED") })).toBeTrue();
@@ -1573,13 +1611,15 @@ test.each([
 
 test("cleans up the scoped critic when the runner throws", async () => {
   await withCheckout(async (cwd) => {
-    await expect(
-      runGjcReviewSession(
-        sessionInput(cwd, async () => {
-          throw new Error("runner failed");
-        }),
-      ),
-    ).rejects.toThrow("runner failed");
+    const failure = new Error("runner failed");
+    const error: unknown = await runGjcReviewSession(
+      sessionInput(cwd, async () => {
+        throw failure;
+      }),
+    ).catch((cause: unknown) => cause);
+    expect(error).toBe(failure);
+    expect(error).toMatchObject({ name: "Error", message: "runner failed" });
+    expect((error as { checkoutPolicyBlock?: unknown }).checkoutPolicyBlock).toBeUndefined();
     expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBeFalse();
   });
 });
@@ -1621,6 +1661,201 @@ test("rejects symlinked checkout system customization without reading or replaci
       ),
     ).rejects.toThrow("untrusted GJC runtime customization");
     expect((await lstat(path)).isSymbolicLink()).toBeTrue();
+  });
+});
+
+const checkoutPolicyDigest = sha256Hex(
+  canonicalizeJson({ version: 1, directory: ".gjc", allowedDirectEntries: ["agents"] }),
+);
+
+async function observeCheckoutRefusal(cwd: string): Promise<Error & { checkoutPolicyBlock?: CheckoutPolicyBlock }> {
+  let launches = 0;
+  const error: unknown = await runGjcReviewSession(
+    sessionInput(cwd, async () => {
+      launches++;
+      throw new Error("must not launch SDK for a checkout policy refusal");
+    }),
+  ).catch((cause: unknown) => cause);
+  expect(launches).toBe(0);
+  expect(error).toBeInstanceOf(Error);
+  expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBeFalse();
+  expect(await readdir(join(dirname(cwd), "provider-state"))).toEqual([]);
+  expect((await readdir(dirname(cwd))).filter((entry) => entry.startsWith(".review-provider-"))).toEqual([]);
+  return error as Error & { checkoutPolicyBlock?: CheckoutPolicyBlock };
+}
+
+function requireCheckoutPolicyBlock(error: Error & { checkoutPolicyBlock?: CheckoutPolicyBlock }) {
+  expect(error.name).toBe("CheckoutPolicyBlockedError");
+  expect(error.message).toBe("Review checkout contains untrusted GJC runtime customization");
+  expect(error.checkoutPolicyBlock).toBeDefined();
+  return error.checkoutPolicyBlock!;
+}
+
+test("checkout policy block rejects actual .gjc/evidence before SDK or critic creation and preserves entries", async () => {
+  await withCheckout(async (cwd) => {
+    await mkdir(join(cwd, ".gjc/evidence"), { recursive: true });
+    const evidence = "private evidence contents must never become public diagnostics";
+    await writeFile(join(cwd, ".gjc/evidence/trace.txt"), evidence);
+    const before = await readdir(join(cwd, ".gjc"));
+    const error = await observeCheckoutRefusal(cwd);
+    expect(await readFile(join(cwd, ".gjc/evidence/trace.txt"), "utf8")).toBe(evidence);
+    // The pre-existing guard creates its helper directory before reading .gjc.
+    expect((await readdir(join(cwd, ".gjc"))).sort()).toEqual([...before, "agents"].sort());
+    expect(await readdir(join(cwd, ".gjc/agents"))).toEqual([]);
+    const block = requireCheckoutPolicyBlock(error);
+    expect(block).toEqual({
+      schemaVersion: 1,
+      checkoutPolicyDigest,
+      blockedInputsDigest: sha256Hex(canonicalizeJson(["evidence"])),
+      paths: [".gjc/evidence"],
+      omittedPathCount: 0,
+    });
+    expect(JSON.stringify(block)).not.toContain(cwd);
+    expect(JSON.stringify(block)).not.toContain(evidence);
+  });
+});
+
+test("checkout policy block hashes the complete sorted entry set including unsafe and omitted names", async () => {
+  const names = ["z-trace", "evidence", "bad\nname", `ghp_${"s".repeat(36)}`, "x".repeat(156)];
+  const blocks: CheckoutPolicyBlock[] = [];
+  for (const [index, entries] of [names, [...names].reverse()].entries()) {
+    await withCheckout(async (cwd) => {
+      await mkdir(join(cwd, ".gjc"));
+      // Helper-directory creation, insertion order and file contents are not input identity.
+      if (index === 1) await mkdir(join(cwd, ".gjc/agents"));
+      for (const name of entries) await writeFile(join(cwd, ".gjc", name), `private content ${index}`);
+      const error = await observeCheckoutRefusal(cwd);
+      expect((await readdir(join(cwd, ".gjc"))).sort()).toEqual([...names, "agents"].sort());
+      blocks.push(requireCheckoutPolicyBlock(error));
+    });
+  }
+  expect(blocks[0]).toEqual(blocks[1]);
+  expect(blocks[0]!.blockedInputsDigest).toBe(sha256Hex(canonicalizeJson([...names].sort())));
+  expect(blocks[0]!.paths).toEqual([".gjc/evidence", ".gjc/z-trace"]);
+  expect(blocks[0]!.omittedPathCount).toBe(3);
+  await withCheckout(async (cwd) => {
+    await mkdir(join(cwd, ".gjc"));
+    const changed = names.map((name) => (name === "bad\nname" ? "different\nname" : name));
+    for (const name of changed) await writeFile(join(cwd, ".gjc", name), "private content");
+    const block = requireCheckoutPolicyBlock(await observeCheckoutRefusal(cwd));
+    expect(block.paths).toEqual(blocks[0]!.paths);
+    expect(block.omittedPathCount).toBe(blocks[0]!.omittedPathCount);
+    expect(block.blockedInputsDigest).toBe(sha256Hex(canonicalizeJson([...changed].sort())));
+    expect(block.blockedInputsDigest).not.toBe(blocks[0]!.blockedInputsDigest);
+    expect(block.checkoutPolicyDigest).toBe(checkoutPolicyDigest);
+  });
+});
+
+test("checkout policy block bounds public paths and counts every omitted direct entry", async () => {
+  await withCheckout(async (cwd) => {
+    const names = Array.from({ length: 12 }, (_, index) => `evidence-${String(index).padStart(2, "0")}`);
+    await mkdir(join(cwd, ".gjc"));
+    for (const name of [...names].reverse()) await mkdir(join(cwd, ".gjc", name));
+    const block = requireCheckoutPolicyBlock(await observeCheckoutRefusal(cwd));
+    expect(block.paths).toEqual(names.slice(0, 8).map((name) => `.gjc/${name}`));
+    expect(block.omittedPathCount).toBe(4);
+    expect(block.blockedInputsDigest).toBe(sha256Hex(canonicalizeJson(names)));
+    expect(Buffer.byteLength(JSON.stringify(block.paths))).toBeLessThanOrEqual(2_048);
+    expect((await readdir(join(cwd, ".gjc"))).sort()).toEqual(["agents", ...names]);
+  });
+});
+
+test("checkout policy block omits hostile credential and oversized paths without leaking or truncating names", async () => {
+  await withCheckout(async (cwd) => {
+    const boundaryName = "a".repeat(155);
+    const unsafeNames = [
+      "bad\nname",
+      "bad\rname",
+      "bad\tname",
+      "bad\\name",
+      "..%2fprivate",
+      "%2Fetc%2Fpasswd",
+      "~private",
+      "C:private",
+      "<script>",
+      "`code`",
+      "[link](host)",
+      "@everyone",
+      `ghp_${"s".repeat(36)}`,
+      `sk-proj-${"p".repeat(30)}`,
+      "b".repeat(156),
+      "界".repeat(52),
+    ];
+    const names = [boundaryName, "evidence", ...unsafeNames];
+    await mkdir(join(cwd, ".gjc"));
+    for (const name of names) await writeFile(join(cwd, ".gjc", name), `raw private contents of ${name}`);
+    const error = await observeCheckoutRefusal(cwd);
+    const block = requireCheckoutPolicyBlock(error);
+    expect(block.paths).toEqual([`.gjc/${boundaryName}`, ".gjc/evidence"]);
+    expect(Buffer.byteLength(block.paths[0]!)).toBe(160);
+    expect(block.omittedPathCount).toBe(unsafeNames.length);
+    expect(block.blockedInputsDigest).toBe(sha256Hex(canonicalizeJson([...names].sort())));
+    expect(Buffer.byteLength(JSON.stringify(block.paths))).toBeLessThanOrEqual(2_048);
+    const diagnostic = JSON.stringify({ message: error.message, block });
+    for (const name of unsafeNames) expect(diagnostic).not.toContain(name);
+    expect(diagnostic).not.toContain(cwd);
+    expect(diagnostic).not.toContain("raw private contents");
+    expect((await readdir(join(cwd, ".gjc"))).sort()).toEqual([...names, "agents"].sort());
+  });
+});
+
+test("checkout policy block preserves earlier system-guard precedence and leaves it untyped", async () => {
+  await withCheckout(async (cwd) => {
+    await mkdir(join(cwd, ".gjc/evidence"), { recursive: true });
+    await mkdir(join(cwd, ".agents"));
+    await writeFile(join(cwd, ".agents/SYSTEM.md"), "untrusted system prompt");
+    const error = await observeCheckoutRefusal(cwd);
+    expect(error.message).toBe("Review checkout contains untrusted GJC runtime customization");
+    expect(error.name).toBe("Error");
+    expect(error.checkoutPolicyBlock).toBeUndefined();
+    expect(await readFile(join(cwd, ".agents/SYSTEM.md"), "utf8")).toBe("untrusted system prompt");
+    expect(await readdir(join(cwd, ".gjc/evidence"))).toEqual([]);
+  });
+});
+
+test.each([
+  "config is a file",
+  "agents is a file",
+  "agent is a symlink",
+  "existing critic declaration",
+])("neighboring checkout guard remains untyped: %s", async (scenario) => {
+  await withCheckout(async (cwd) => {
+    if (scenario === "config is a file") {
+      await writeFile(join(cwd, ".gjc"), "not a directory");
+    } else if (scenario === "agents is a file") {
+      await mkdir(join(cwd, ".gjc"));
+      await writeFile(join(cwd, ".gjc/agents"), "not a directory");
+    } else {
+      await mkdir(join(cwd, ".gjc/agents"), { recursive: true });
+      if (scenario === "agent is a symlink") {
+        await symlink("missing-target", join(cwd, ".gjc/agents/role.md"));
+      } else {
+        await writeFile(join(cwd, ".gjc/agents/role.md"), "---\nname: critic\n---\nExisting role.\n");
+      }
+    }
+    let launches = 0;
+    const error: unknown = await runGjcReviewSession(
+      sessionInput(cwd, async () => {
+        launches++;
+        throw new Error("must not launch SDK after neighboring guard");
+      }),
+    ).catch((cause: unknown) => cause);
+    expect(launches).toBe(0);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ name: "Error" });
+    expect((error as { checkoutPolicyBlock?: unknown }).checkoutPolicyBlock).toBeUndefined();
+  });
+});
+
+test("checkout policy block precedes later critic discovery without replacing the checkout role", async () => {
+  await withCheckout(async (cwd) => {
+    await mkdir(join(cwd, ".gjc/agents"), { recursive: true });
+    await mkdir(join(cwd, ".gjc/evidence"));
+    const critic = "---\nname: critic\n---\nUntrusted existing critic.\n";
+    await writeFile(join(cwd, ".gjc/agents/00-review.md"), critic);
+    const block = requireCheckoutPolicyBlock(await observeCheckoutRefusal(cwd));
+    expect(block.paths).toEqual([".gjc/evidence"]);
+    expect(await readFile(join(cwd, ".gjc/agents/00-review.md"), "utf8")).toBe(critic);
   });
 });
 

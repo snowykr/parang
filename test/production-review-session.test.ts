@@ -39,7 +39,12 @@ import {
 import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
-import { makeDescriptionSnapshotKey, publicationMarkerV2 } from "../src/storage/repository-types.js";
+import {
+  assertReviewCompletion,
+  CHECKOUT_POLICY_DIGEST,
+  makeDescriptionSnapshotKey,
+  publicationMarkerV2,
+} from "../src/storage/repository-types.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { activeReviewJobs, deferClaimedReview } from "./fixtures/repositories.js";
@@ -193,6 +198,420 @@ function admitNativeJob(
   const claimed = repositories.claimNextReviewJob();
   expect(claimed).not.toBeNull();
   return claimed!;
+}
+
+type CheckoutRefusalScenario = "blocked" | "system" | "io" | "cancel" | "shutdown" | "deadline" | "closed";
+
+async function checkoutRefusalFixture(
+  scenario: CheckoutRefusalScenario,
+  publisherOptions: {
+    readonly host?: string;
+    readonly cachedStartup?: boolean;
+    readonly verifyUser?: (call: number) => Promise<{ readonly id?: string; readonly login: string }>;
+    readonly onSession?: () => void;
+  } = {},
+) {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const publisherHost = publisherOptions.host ?? "github.com";
+  const job = admitNativeJob(repositories, { ...repository, githubHost: publisherHost });
+  if (publisherOptions.cachedStartup) repositories.recordGitHubIdentity(publisherHost, "reviewer");
+  const gate = new RateLimitGate();
+  let verifyCalls = 0;
+  let materializations = 0;
+  let verifyCallsAtMaterialization = 0;
+  const checkoutName = controllerWorktreeName({
+    repository: { owner: repository.owner, name: repository.name },
+    pullRequestNumber: job.pullRequestNumber,
+    attemptId: job.claimToken!,
+  });
+  const checkout = join(fixtureWorkspaceRoot, checkoutName);
+  const marker = controllerWorktreeMarker({ workspaceRoot: fixtureWorkspaceRoot, checkoutName, headSha, baseSha });
+  const custody = {
+    workspaceRoot: fixtureWorkspaceRoot,
+    checkoutName,
+    jobId: job.id,
+    repositoryId: job.repositoryId,
+    pullRequestNumber: job.pullRequestNumber,
+    headSha,
+    baseSha,
+    markerDigest: marker.digest,
+    claimToken: job.claimToken!,
+    evidenceEpoch: job.evidenceEpoch!,
+  };
+  const privateContents = "private checkout evidence must not be retained in diagnostics or publication";
+  const ioFailure = Object.assign(new Error("fixture filesystem operation failed"), { code: "EIO" });
+  let subprocesses = 0;
+  let posts = 0;
+  let sessionFailure: unknown;
+  let sessionDrained = false;
+  let cleaned = false;
+  let remoteClosed = false;
+  const runtime = await createProductionReviewWorkerRuntime({
+    config: { providers: { github: publisherHost === "github.com" ? {} : { apiUrl: `https://${publisherHost}` } } },
+    repositories,
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "token",
+      PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+      PARANG_GJC_AGENT_DIR: join(fixtureWorkspaceRoot, "provider-state"),
+    },
+    runner: async () => {
+      subprocesses++;
+      throw new Error("checkout refusal must not launch a subprocess");
+    },
+    seams: {
+      reviewSessionTimeoutMs: scenario === "deadline" ? 500 : 10_000,
+      remoteObservationIntervalMs: 1,
+      gateway: {
+        ...nativeGateway({
+          getPullRequest: async () => ({ ...pullRequest, state: remoteClosed ? "CLOSED" : "OPEN" }),
+          getPullRequestChecks: async () => [],
+          getPullRequestReviews: async () => [],
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          }),
+          run: async () => {
+            posts++;
+            throw new Error("checkout refusal must not publish");
+          },
+        } as unknown as GhGateway),
+        rateLimitGate: gate,
+        verifyUser: async () => {
+          verifyCalls++;
+          if (publisherOptions.cachedStartup && verifyCalls === 1)
+            throw new GhRateLimitedError("rest_primary", Date.now() + 60_000);
+          const authenticated = await (publisherOptions.verifyUser?.(verifyCalls) ?? { id: "101", login: "reviewer" });
+          // This external seam deliberately supplies missing/malformed IDs to
+          // exercise the host's runtime validation without weakening GhGateway.
+          return authenticated as Awaited<ReturnType<GhGateway["verifyUser"]>>;
+        },
+      },
+      createWorktree: async () => {
+        materializations++;
+        verifyCallsAtMaterialization = verifyCalls;
+        repositories.controllerWorktrees.reserve(custody);
+        expect(repositories.controllerWorktrees.beginMaterialization(custody)).toBeTrue();
+        await mkdir(join(checkout, ".gjc/evidence"), { recursive: true, mode: 0o700 });
+        await writeFile(join(checkout, controllerWorktreeMarkerName), marker.text, { mode: 0o600 });
+        await writeFile(join(checkout, ".gjc/evidence/private.txt"), privateContents);
+        if (scenario === "system") {
+          await mkdir(join(checkout, ".agents"));
+          await writeFile(join(checkout, ".agents/SYSTEM.md"), "private system customization");
+        }
+        expect(repositories.controllerWorktrees.markMaterialized(custody)).toBeTrue();
+        return {
+          path: checkout,
+          cleanup: async () => {
+            expect(sessionDrained).toBeTrue();
+            expect(await Bun.file(join(checkout, ".gjc/agents/critic.md")).exists()).toBeFalse();
+            expect(await Bun.file(join(checkout, ".gjc/evidence/private.txt")).text()).toBe(privateContents);
+            cleaned = true;
+          },
+        };
+      },
+      runReviewSession: async (input) => {
+        try {
+          publisherOptions.onSession?.();
+          if (scenario === "io") throw ioFailure;
+          return await runGjcReviewSession(input);
+        } catch (error) {
+          sessionFailure = error;
+          if (scenario === "cancel") runtime.abortReviewJob!(job.claimToken!, "checkout fixture cancelled");
+          if (scenario === "shutdown") await runtime.stopReviewRuntime!();
+          if (scenario === "closed") remoteClosed = true;
+          if (scenario === "deadline" || scenario === "closed") {
+            await new Promise<void>((resolve) => {
+              if (input.signal?.aborted) resolve();
+              else input.signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          }
+          throw error;
+        } finally {
+          sessionDrained = true;
+        }
+      },
+    },
+  });
+  return {
+    database,
+    repositories,
+    job,
+    runtime,
+    checkout,
+    checkoutName,
+    privateContents,
+    ioFailure,
+    gate,
+    observed: () => ({
+      subprocesses,
+      posts,
+      sessionFailure,
+      sessionDrained,
+      cleaned,
+      verifyCalls,
+      materializations,
+      verifyCallsAtMaterialization,
+    }),
+    diagnostic: () =>
+      JSON.parse(
+        readFileSync(join(fixtureWorkspaceRoot, ".review-diagnostics", `${sha256Hex(checkoutName)}.json`), "utf8"),
+      ),
+  };
+}
+
+function assertCheckoutRefusalHadNoReview(fixture: Awaited<ReturnType<typeof checkoutRefusalFixture>>) {
+  expect(fixture.observed()).toMatchObject({ subprocesses: 0, posts: 0, sessionDrained: true, cleaned: true });
+  for (const table of ["review_publication_intents", "action_reservations", "review_checkout_policy_blocks_v1"]) {
+    expect(fixture.database.sqlite.query(`SELECT COUNT(*) AS count FROM ${table}`).get()).toEqual({ count: 0 });
+  }
+  const diagnostic = fixture.diagnostic();
+  expect(diagnostic.analysis).toBeUndefined();
+  expect(diagnostic.execution).toBeUndefined();
+  expect(diagnostic.resultRejected).toBeUndefined();
+  expect(JSON.stringify(diagnostic)).not.toContain(fixture.privateContents);
+  expect(JSON.stringify(diagnostic)).not.toContain(fixture.checkout);
+}
+
+test("checkout policy production returns a safe exact-attempt blocked completion from the real guard without review work", async () => {
+  const fixture = await checkoutRefusalFixture("blocked");
+  try {
+    const execution = await fixture.runtime.executeReview(fixture.job);
+    const detail = { phase: "controller", code: "checkout_policy_blocked" };
+    expect(fixture.observed().sessionFailure).toMatchObject({ name: "CheckoutPolicyBlockedError" });
+    expect(execution).toEqual({
+      detail,
+      checkoutPolicyNoticePublisher: {
+        publisherUserId: "101",
+        publisherHost: "github.com",
+        publisherLogin: "reviewer",
+      },
+      completion: {
+        kind: "blocked",
+        code: "checkout_policy_blocked",
+        retry: "none",
+        phase: "controller",
+        detail,
+        ...(fixture.job.evidenceEpoch === undefined ? {} : { evidenceEpoch: fixture.job.evidenceEpoch }),
+        ...(fixture.job.requestEpoch === undefined ? {} : { requestEpoch: fixture.job.requestEpoch }),
+        ...(fixture.job.ciFingerprint === undefined ? {} : { ciFingerprint: fixture.job.ciFingerprint }),
+        ...(fixture.job.policyDigest === undefined ? {} : { policyDigest: fixture.job.policyDigest }),
+        checkoutPolicyBlock: {
+          schemaVersion: 1,
+          checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+          blockedInputsDigest: sha256Hex(canonicalizeJson(["evidence"])),
+          paths: [".gjc/evidence"],
+          omittedPathCount: 0,
+        },
+      },
+    });
+    expect(() => assertReviewCompletion(execution.completion!)).not.toThrow();
+    expect(fixture.diagnostic()).toMatchObject({ outcome: "blocked", stage: "session" });
+    expect(fixture.diagnostic().rejection).toBeUndefined();
+    assertCheckoutRefusalHadNoReview(fixture);
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("checkout policy publisher pins use the pre-checkout verified enterprise account and same-ID renamed login", async () => {
+  const fixture = await checkoutRefusalFixture("blocked", {
+    host: "ghe.example",
+    verifyUser: async (call) => ({ id: "101", login: call === 1 ? "reviewer" : "RenamedReviewer" }),
+  });
+  try {
+    const execution = await fixture.runtime.executeReview(fixture.job);
+    expect(execution).toMatchObject({
+      checkoutPolicyNoticePublisher: {
+        publisherUserId: "101",
+        publisherHost: "ghe.example",
+        publisherLogin: "RenamedReviewer",
+      },
+      completion: { kind: "blocked" },
+    });
+    expect(fixture.observed().verifyCallsAtMaterialization).toBeGreaterThanOrEqual(2);
+    expect(execution.detail).toEqual({ phase: "controller", code: "checkout_policy_blocked" });
+    expect(execution.completion?.detail).toEqual(execution.detail);
+    assertCheckoutRefusalHadNoReview(fixture);
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("checkout policy publisher pins are copied before checkout and cannot change with later mutable identity", async () => {
+  const authenticated = { id: "101", login: "BeforeCheckout" };
+  let callsAtSession = 0;
+  const fixture = await checkoutRefusalFixture("blocked", {
+    verifyUser: async (call) => {
+      callsAtSession = call;
+      return call === 1 ? { id: "101", login: "reviewer" } : authenticated;
+    },
+    onSession: () => {
+      expect(callsAtSession).toBeGreaterThanOrEqual(2);
+      authenticated.id = "202";
+      authenticated.login = "AfterCheckout";
+    },
+  });
+  try {
+    const execution = await fixture.runtime.executeReview(fixture.job);
+    expect(execution).toMatchObject({
+      checkoutPolicyNoticePublisher: {
+        publisherUserId: "101",
+        publisherHost: "github.com",
+        publisherLogin: "BeforeCheckout",
+      },
+      completion: { kind: "blocked" },
+    });
+    expect(fixture.observed().verifyCallsAtMaterialization).toBeGreaterThanOrEqual(2);
+    assertCheckoutRefusalHadNoReview(fixture);
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("checkout policy publisher pins reject a switched stable account before materialization", async () => {
+  const fixture = await checkoutRefusalFixture("blocked", {
+    verifyUser: async (call) => ({ id: call === 1 ? "101" : "202", login: "reviewer" }),
+  });
+  try {
+    const execution = await fixture.runtime.executeReview(fixture.job);
+    expect(execution.completion).toMatchObject({ kind: "stale_request", code: "request_not_active", retry: "none" });
+    expect(execution).not.toHaveProperty("checkoutPolicyNoticePublisher");
+    expect(fixture.observed()).toMatchObject({ materializations: 0, subprocesses: 0, posts: 0 });
+    expect(fixture.observed().sessionFailure).toBeUndefined();
+  } finally {
+    fixture.database.close();
+  }
+});
+
+for (const failure of [
+  "missing stable ID",
+  "zero stable ID",
+  "invalid stable ID",
+  "rate-limited verification",
+] as const) {
+  test(`checkout policy publisher pins defer ${failure} before checkout instead of guessing identity`, async () => {
+    const fixture = await checkoutRefusalFixture("blocked", {
+      verifyUser: async (call) => {
+        if (call === 1) return { id: "101", login: "reviewer" };
+        if (failure === "rate-limited verification") throw new GhRateLimitedError("rest_primary", Date.now() + 60_000);
+        if (failure === "zero stable ID") return { id: "0", login: "reviewer" };
+        if (failure === "invalid stable ID") return { id: "login-is-not-an-id", login: "reviewer" };
+        return { login: "reviewer" };
+      },
+    });
+    try {
+      const execution = await fixture.runtime.executeReview(fixture.job);
+      expect(execution.completion).toMatchObject({ kind: "runtime_failure", retry: "defer", phase: "controller" });
+      expect(execution).not.toHaveProperty("checkoutPolicyNoticePublisher");
+      expect(fixture.observed()).toMatchObject({ materializations: 0, subprocesses: 0, posts: 0 });
+      expect(fixture.observed().sessionFailure).toBeUndefined();
+    } finally {
+      fixture.database.close();
+    }
+  });
+}
+
+test("checkout policy publisher pins recover cached startup through authenticated verification before real guard", async () => {
+  const fixture = await checkoutRefusalFixture("blocked", { cachedStartup: true });
+  try {
+    expect(fixture.gate.isBlocked()).toBeTrue();
+    fixture.gate.recordSuccess(fixture.gate.generation());
+    const execution = await fixture.runtime.executeReview(fixture.job);
+    expect(execution).toMatchObject({
+      checkoutPolicyNoticePublisher: {
+        publisherUserId: "101",
+        publisherHost: "github.com",
+        publisherLogin: "reviewer",
+      },
+      completion: { kind: "blocked" },
+    });
+    expect(fixture.observed().verifyCallsAtMaterialization).toBeGreaterThanOrEqual(2);
+    assertCheckoutRefusalHadNoReview(fixture);
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("checkout policy publisher pins keep cached identity unproven while startup rate limit is active", async () => {
+  const fixture = await checkoutRefusalFixture("blocked", { cachedStartup: true });
+  try {
+    const execution = await fixture.runtime.executeReview(fixture.job);
+    expect(execution.completion).toMatchObject({ code: "github_identity_unavailable", retry: "defer" });
+    expect(execution).not.toHaveProperty("checkoutPolicyNoticePublisher");
+    expect(fixture.observed()).toMatchObject({ verifyCalls: 1, materializations: 0, subprocesses: 0, posts: 0 });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("checkout policy publisher pins preserve shutdown during cached identity recovery before checkout", async () => {
+  let cancelRecovery = () => {};
+  const fixture = await checkoutRefusalFixture("blocked", {
+    cachedStartup: true,
+    verifyUser: async () => {
+      cancelRecovery();
+      return { id: "101", login: "reviewer" };
+    },
+  });
+  try {
+    cancelRecovery = () => {
+      void fixture.runtime.stopReviewRuntime!();
+    };
+    fixture.gate.recordSuccess(fixture.gate.generation());
+    await expect(fixture.runtime.executeReview(fixture.job)).rejects.toThrow("review worker shutdown");
+    expect(fixture.observed()).toMatchObject({ materializations: 0, subprocesses: 0, posts: 0 });
+    expect(fixture.observed().sessionFailure).toBeUndefined();
+  } finally {
+    fixture.database.close();
+  }
+});
+
+for (const scenario of ["cancel", "shutdown", "deadline", "closed"] as const) {
+  test(`checkout policy production preserves ${scenario} precedence over a late typed refusal and drains first`, async () => {
+    const fixture = await checkoutRefusalFixture(scenario);
+    try {
+      if (scenario === "cancel" || scenario === "shutdown") {
+        await expect(fixture.runtime.executeReview(fixture.job)).rejects.toThrow(
+          scenario === "cancel" ? "checkout fixture cancelled" : "review worker shutdown",
+        );
+      } else {
+        const execution = await fixture.runtime.executeReview(fixture.job);
+        expect(execution.completion).toMatchObject({
+          kind: scenario === "closed" ? "stale_request" : "runtime_failure",
+          code: scenario === "closed" ? "pull_request_closed" : "review_session_stale",
+          retry: scenario === "closed" ? "none" : "defer",
+        });
+        expect(execution.completion?.checkoutPolicyBlock).toBeUndefined();
+      }
+      expect(fixture.observed().sessionFailure).toMatchObject({ name: "CheckoutPolicyBlockedError" });
+      expect(fixture.diagnostic().outcome).toBe(
+        scenario === "cancel" || scenario === "shutdown" ? "cancelled" : scenario === "deadline" ? "timeout" : "closed",
+      );
+      assertCheckoutRefusalHadNoReview(fixture);
+    } finally {
+      fixture.database.close();
+    }
+  });
+}
+
+for (const scenario of ["system", "io"] as const) {
+  test(`checkout policy production leaves ${scenario} errors untyped instead of returning blocked`, async () => {
+    const fixture = await checkoutRefusalFixture(scenario);
+    try {
+      const error: unknown = await fixture.runtime.executeReview(fixture.job).catch((cause: unknown) => cause);
+      expect(error).toBe(fixture.observed().sessionFailure);
+      expect(error).toMatchObject({ name: "Error" });
+      if (scenario === "io") expect(error).toBe(fixture.ioFailure);
+      else expect(error).toMatchObject({ message: "Review checkout contains untrusted GJC runtime customization" });
+      expect((error as { checkoutPolicyBlock?: unknown }).checkoutPolicyBlock).toBeUndefined();
+      expect(fixture.diagnostic()).toMatchObject({ outcome: "failed", stage: "session" });
+      assertCheckoutRefusalHadNoReview(fixture);
+    } finally {
+      fixture.database.close();
+    }
+  });
 }
 
 test.each([
@@ -2705,8 +3124,17 @@ test("an abort between the two preflights skips the sealed-target reads and stil
     const job = admitNativeJob(repositories);
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
     const deadlineMs = 500;
+    const checkoutName = controllerWorktreeName({
+      repository: { owner: repository.owner, name: repository.name },
+      pullRequestNumber: job.pullRequestNumber,
+      attemptId: job.claimToken!,
+    });
+    const diagnosticPath = join(fixtureWorkspaceRoot, ".review-diagnostics", `${sha256Hex(checkoutName)}.json`);
     let identityReads = 0;
     let preflightPullRequestReads = 0;
+    let reservationDuringStall: unknown;
+    let intentDuringStall: unknown;
+    let stalledBeforeSealedTarget = false;
     let posts = 0;
     let cleaned = false;
     const runtime = await createProductionReviewWorkerRuntime({
@@ -2723,14 +3151,29 @@ test("an abort between the two preflights skips the sealed-target reads and stil
         gateway: nativeGateway({
           verifyUser: async () => {
             identityReads += 1;
-            // Reads 1 and 2 resolve the viewer and fresh signature identity;
-            // read 3 is the first preflight. Holding publication identity read 4
-            // past the deadline aborts before the sealed-target preflight.
-            if (identityReads === 4) await Bun.sleep(deadlineMs + 150);
+            const reserved = database.sqlite
+              .query(
+                "SELECT state, claim_token IS NOT NULL AS claimed, publication_target FROM action_reservations WHERE state = 'RESERVED'",
+              )
+              .all();
+            // Stall the authenticated target wrapper only once an action is
+            // reserved: the first preflight finished, but the sealed-target
+            // preflight has not started any of its gateway reads.
+            if (reserved.length > 0 && !stalledBeforeSealedTarget) {
+              stalledBeforeSealedTarget = true;
+              reservationDuringStall = reserved;
+              intentDuringStall = database.sqlite.query("SELECT state FROM review_publication_intents").all();
+              expect(preflightPullRequestReads).toBe(1);
+              await Bun.sleep(deadlineMs + 150);
+            }
             return { login: "reviewer" };
           },
           getPullRequest: async () => {
-            if (identityReads >= 3) preflightPullRequestReads += 1;
+            if (
+              fs.existsSync(diagnosticPath) &&
+              JSON.parse(readFileSync(diagnosticPath, "utf8")).stage === "publication"
+            )
+              preflightPullRequestReads += 1;
             return pullRequest;
           },
           getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
@@ -2751,11 +3194,14 @@ test("an abort between the two preflights skips the sealed-target reads and stil
     });
     const execution = await runtime.executeReview(job);
     expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
-    // The sealed-target verifier was reached (5 is its identity read) but its
-    // preflight started no gateway read: only the first preflight read the
-    // pull request after the analysis.
-    expect(identityReads).toBe(5);
+    // Startup, pre-checkout, signature, first preflight, publication identity,
+    // then the reserved target wrapper: six identity reads, with no seventh
+    // read from the sealed-target preflight after the deadline.
+    expect(identityReads).toBe(6);
     expect(preflightPullRequestReads).toBe(1);
+    expect(stalledBeforeSealedTarget).toBeTrue();
+    expect(reservationDuringStall).toEqual([{ state: "RESERVED", claimed: 1, publication_target: null }]);
+    expect(intentDuringStall).toEqual([{ state: "ACTIVE" }]);
     expect(database.sqlite.query("SELECT state, claim_token FROM action_reservations").all()).toEqual([
       { state: "RELEASED", claim_token: null },
     ]);
@@ -2769,9 +3215,8 @@ test("an abort between the two preflights skips the sealed-target reads and stil
   }
 }, 15_000);
 
-// The pre-reservation stall above cannot prove reservation release: nothing was
-// reserved yet. Stall the sealed-target preflight instead, which only runs after
-// the action is reserved, and cross the deadline there.
+// The stall above ends before the sealed-target preflight starts. Also cross
+// the deadline inside that preflight, after its reserved target wrapper returns.
 test("a deadline that lands inside the sealed-target preflight releases the reservation and custody", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -5999,6 +6444,362 @@ test("review worker rejects a reloaded provider-host change before GitHub reads"
     database.close();
   }
 });
+
+async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional" = "request-only") {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const configured = { ...repository, githubHost: "github.com", requirePassedCi: mode === "request-only" };
+  repositories.upsertRepository(configured);
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestedAt: "2026-12-01T00:00:00.000Z",
+    requestEpoch: "2026-12-01T00:00:00.000Z",
+    requestAuthority: "assignment",
+  });
+  let queuedJob: ReviewJob | undefined;
+  if (mode !== "request-only") {
+    const stored = repositories.getRepository(repository.id);
+    if (!stored?.reviewConfigId || !stored.policyDigest)
+      throw new Error("waiting fixture requires current durable review identity");
+    const description = createDescriptionObservationV1(pullRequest);
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const identity = {
+      baseSha,
+      reviewConfigId: stored.reviewConfigId,
+      policyDigest: stored.policyDigest,
+      requestEpoch: "2026-12-01T00:00:00.000Z",
+      ciFingerprint: sha256Hex(canonicalizeJson({ headSha, status: "PENDING", running: false })),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    const requestAuthority = mode === "manual" ? "manual" : "assignment";
+    const job = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PENDING",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      identity.ciFingerprint,
+      identity,
+      requestAuthority,
+    );
+    if (!job || job.state !== "QUEUED" || !job.evidenceEpoch)
+      throw new Error("expected canonical queued optional/admitted manual waiting job");
+    expect(job).toMatchObject({ baseSha, requestAuthority, requestEpoch: identity.requestEpoch });
+    expect(repositories.getActiveReviewJobForHead(repository.id, 7, headSha)?.id).toBe(job.id);
+    const captured = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+    if (!captured || captured.baseSha !== baseSha || captured.requestAuthority !== requestAuthority)
+      throw new Error("expected job-backed exact-base waiting display authority");
+    queuedJob = job;
+    if (mode === "manual") repositories.upsertRepository({ ...configured, enabled: false, listed: false });
+  }
+  let mergeable = "CONFLICTING";
+  let remoteHeadSha = headSha;
+  let remoteBaseSha = baseSha;
+  let observedAt: string | undefined = new Date().toISOString();
+  let failure: unknown;
+  let passed = false;
+  let duringRead = () => {};
+  let reads = 0;
+  const gateway = nativeGateway({
+    verifyUser: async () => ({ id: "101", login: "reviewer" }),
+    getPullRequest: async () => ({ ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha }),
+    getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: "2026-12-01T00:00:00.000Z" }],
+    getPullRequestReviews: async () => [],
+    getCoherentPullRequestObservation: async () => {
+      reads++;
+      duringRead();
+      if (failure) throw failure;
+      return {
+        pullRequest: { ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha },
+        checks: [
+          {
+            name: "CI",
+            state: passed ? "SUCCESS" : "PENDING",
+            bucket: passed ? "pass" : "pending",
+            running: false,
+            link: null,
+          },
+        ],
+        description: createDescriptionObservationV1(pullRequest),
+        ...(observedAt === undefined ? {} : { mergeabilityObservedAt: observedAt }),
+      };
+    },
+  } as unknown as GhGateway);
+  const runtime = await createProductionControlRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+    seams: { gateway },
+  });
+  const display = () =>
+    database.sqlite
+      .query<Record<string, unknown>, []>(
+        "SELECT * FROM pull_request_mergeability_display_v1 WHERE repository_id = 'repo-1' AND pull_request_number = 7",
+      )
+      .get();
+  const refresh = async () => {
+    const observation = await runtime.refreshCi(configured, 7, headSha);
+    if (observation) processCiObservation(repositories, observation);
+    return observation;
+  };
+  return {
+    database,
+    repositories,
+    configured,
+    queuedJob,
+    runtime,
+    display,
+    refresh,
+    setMergeable: (value: string) => {
+      mergeable = value;
+    },
+    setRemoteHead: (value: string) => {
+      remoteHeadSha = value;
+    },
+    setRemoteBase: (value: string) => {
+      remoteBaseSha = value;
+    },
+    passCi: () => {
+      passed = true;
+    },
+    setObservedAt: (value: string | undefined) => {
+      observedAt = value;
+    },
+    fail: (error: unknown) => {
+      failure = error;
+    },
+    duringRead: (callback: () => void) => {
+      duringRead = callback;
+    },
+    reads: () => reads,
+  };
+}
+
+test("waiting mergeability production carries a fresh authenticated conflict through CI persistence without changing CI", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    const observation = await fixture.refresh();
+    expect(observation?.status).toBe("PENDING");
+    expect(fixture.display()).toMatchObject({ mergeability: "CONFLICTING", head_sha: headSha, base_sha: baseSha });
+    expect(fixture.database.sqlite.query("SELECT status FROM ci_snapshots").all()).toEqual([{ status: "PENDING" }]);
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    expect(fixture.repositories.dashboardStatus().cards[0]).toMatchObject({ kind: "CONFLICTING", lane: "Queued" });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+for (const invalid of ["UNKNOWN", "MERGEABLE", "error", "missing timestamp", "expired timestamp"] as const) {
+  test(`waiting mergeability production clears original display authority on ${invalid}`, async () => {
+    const fixture = await waitingDisplayFixture();
+    try {
+      await fixture.refresh();
+      expect(fixture.display()?.mergeability).toBe("CONFLICTING");
+      if (invalid === "error") fixture.fail(new Error("authenticated remote read failed"));
+      else if (invalid === "missing timestamp") fixture.setObservedAt(undefined);
+      else if (invalid === "expired timestamp") fixture.setObservedAt(new Date(Date.now() - 120_001).toISOString());
+      else fixture.setMergeable(invalid);
+      if (invalid === "error") await expect(fixture.refresh()).rejects.toThrow("authenticated remote read failed");
+      else await fixture.refresh();
+      expect(fixture.display()?.mergeability ?? null).toBeNull();
+    } finally {
+      fixture.database.close();
+    }
+  });
+}
+
+test("waiting mergeability production clears at exactly 120000ms without extending source freshness", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    await fixture.refresh();
+    expect(fixture.display()?.mergeability).toBe("CONFLICTING");
+    const observedAt = new Date().toISOString();
+    fixture.setObservedAt(observedAt);
+    const clock = spyOn(Date, "now").mockReturnValue(Date.parse(observedAt) + 120_000);
+    try {
+      await fixture.refresh();
+      expect(fixture.display()?.mergeability ?? null).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  } finally {
+    fixture.database.close();
+  }
+});
+
+for (const path of ["CI", "display-only"] as const) {
+  for (const drift of ["head", "base"] as const) {
+    test(`waiting mergeability production ${path} clears the original conflict after ${drift} drift`, async () => {
+      const fixture = await waitingDisplayFixture("optional");
+      try {
+        const stored = fixture.repositories.getRepository(repository.id);
+        if (!stored) throw new Error("expected durable drift fixture repository");
+        const config = policyRepository(stored);
+        const original = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+        if (!original || original.baseSha !== baseSha)
+          throw new Error("expected original admitted exact-head/base display authority");
+        await fixture.runtime.refreshWaitingMergeability!(config, original);
+        expect(fixture.display()?.mergeability).toBe("CONFLICTING");
+        const beforeCi = fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all();
+        if (drift === "head") fixture.setRemoteHead("e".repeat(40));
+        else fixture.setRemoteBase("f".repeat(40));
+        if (path === "display-only") {
+          const captured = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+          if (!captured) throw new Error("expected captured pre-drift display authority");
+          await fixture.runtime.refreshWaitingMergeability!(config, captured);
+          expect(fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
+        } else await fixture.refresh();
+        expect(fixture.display()?.mergeability ?? null).toBeNull();
+      } finally {
+        fixture.database.close();
+      }
+    });
+  }
+}
+
+test("waiting mergeability production cannot attach buffered conflict to a replaced request or recapture its cursor", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    fixture.duringRead(() =>
+      fixture.repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: "2026-12-02T00:00:00.000Z",
+        requestEpoch: "2026-12-02T00:00:00.000Z",
+        requestAuthority: "assignment",
+      }),
+    );
+    await fixture.refresh();
+    expect(fixture.display()?.mergeability ?? null).toBeNull();
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("waiting mergeability production display persistence errors do not discard valid CI or rejuvenate old evidence", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    await fixture.refresh();
+    const oldDisplay = fixture.display();
+    const commit = spyOn(fixture.repositories, "commitWaitingMergeabilityIfCurrent").mockImplementation(() => {
+      throw new Error("fixture display-only commit unavailable");
+    });
+    try {
+      expect((await fixture.refresh())?.status).toBe("PENDING");
+      expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 2 });
+      expect(fixture.display()).toEqual(oldDisplay);
+    } finally {
+      commit.mockRestore();
+    }
+    fixture.setMergeable("UNKNOWN");
+    const clear = spyOn(fixture.repositories, "clearWaitingMergeabilityIfCurrent").mockImplementation(() => {
+      throw new Error("fixture display-only clear unavailable");
+    });
+    try {
+      expect((await fixture.refresh())?.status).toBe("PENDING");
+      expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 3 });
+      expect(fixture.display()).toEqual(oldDisplay);
+    } finally {
+      clear.mockRestore();
+    }
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("waiting mergeability production refuses its old display capture after its own CI admission changes authority", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    fixture.passCi();
+    const observation = await fixture.refresh();
+    expect(observation?.status).toBe("PASSED");
+    expect(fixture.database.sqlite.query("SELECT state FROM review_jobs").all()).toEqual([{ state: "QUEUED" }]);
+    expect(fixture.display()?.mergeability ?? null).toBeNull();
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("waiting mergeability production display-only callback refreshes request-only authority without a CI write", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    const authority = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+    expect(authority).toBeDefined();
+    const callback = fixture.runtime.refreshWaitingMergeability;
+    expect(typeof callback).toBe("function");
+    await callback!(fixture.configured, authority!);
+    expect(fixture.display()?.mergeability).toBe("CONFLICTING");
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("waiting mergeability production display-only refresh accepts real NULL policy without inventing CI authority", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    fixture.database.sqlite
+      .query("UPDATE repositories SET review_config_id = NULL, policy_digest = NULL WHERE id = ?")
+      .run(repository.id);
+    const authority = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+    if (!authority) throw new Error("expected request-only NULL-policy display authority");
+    const stored = fixture.repositories.getRepository(repository.id);
+    if (!stored) throw new Error("expected durable display fixture repository");
+    await fixture.runtime.refreshWaitingMergeability!(policyRepository(stored), authority);
+    expect(fixture.display()?.mergeability).toBe("CONFLICTING");
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    expect(
+      fixture.database.sqlite
+        .query("SELECT review_config_id, policy_digest FROM repositories WHERE id = ?")
+        .get(repository.id),
+    ).toEqual({ review_config_id: null, policy_digest: null });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+for (const mode of ["manual", "optional"] as const) {
+  test(`waiting mergeability production display-only refresh retains ${mode} waiting authority independently of CI admission`, async () => {
+    const fixture = await waitingDisplayFixture(mode);
+    try {
+      const authority = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+      if (!authority || !fixture.queuedJob) throw new Error("expected admitted waiting display authority");
+      expect(fixture.repositories.getActiveReviewJobForHead(repository.id, 7, headSha)?.id).toBe(fixture.queuedJob.id);
+      expect(authority).toMatchObject({ baseSha, requestAuthority: mode === "manual" ? "manual" : "assignment" });
+      const beforeCi = fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const beforeJobs = fixture.database.sqlite.query("SELECT * FROM review_jobs").all();
+      const callback = fixture.runtime.refreshWaitingMergeability;
+      expect(typeof callback).toBe("function");
+      const stored = fixture.repositories.getRepository(repository.id);
+      if (!stored) throw new Error("expected durable display fixture repository");
+      await callback!(policyRepository(stored), authority);
+      expect(fixture.display()?.mergeability).toBe("CONFLICTING");
+      expect(fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
+      expect(fixture.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(beforeJobs);
+    } finally {
+      fixture.database.close();
+    }
+  });
+}
 
 test.each(
   (["rest_check_runs", "graphql_status_check_rollup"] as const).flatMap((ciSource) =>
