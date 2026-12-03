@@ -28,7 +28,7 @@ test("latest schema has no independent self-review comment permission", () => {
   const database = new ParangDatabase(":memory:");
   try {
     expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 97,
+      version: SCHEMA_VERSION,
     });
     expect(
       database.sqlite
@@ -209,9 +209,14 @@ for (const failUpgrade of [false, true]) {
           migrationsBefore,
         );
       } else {
-        legacy.close();
-        legacy = undefined;
-        database = new ParangDatabase(path);
+        // This fixture isolates v97's DROP, including rootpage/schema equality.
+        // Opening latest code here would also apply unrelated v98-v100 DDL.
+        database = new ParangDatabase(path, legacy);
+        const migration = migrations.find(({ version }) => version === 97)!;
+        database.transaction(() => {
+          database!.sqlite.exec(migration.sql);
+          database!.sqlite.query("INSERT INTO schema_migrations VALUES (97, ?)").run(timestamp);
+        });
         expect(repositoryRows(database.sqlite)).toEqual(
           repositoriesBefore.map(({ comment_on_self_review: _removed, ...row }) => row),
         );
@@ -291,6 +296,7 @@ test("v94-v96 enable existing rows without admission and preserve native jobs an
     db.query("SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger','index') ORDER BY type,name").all();
   let before: unknown[] = [];
   let jobs: unknown[] = [];
+  let jobsBeforeLatest: unknown[] = [];
   try {
     const legacy = new Database(path, { create: true, strict: true });
     try {
@@ -323,8 +329,21 @@ test("v94-v96 enable existing rows without admission and preserve native jobs an
     } finally {
       legacy.close();
     }
-    const migrated = new ParangDatabase(path);
+    // Exercise exactly the historical v94-v96 contract before later migrations
+    // add checkout receipts/notices and display indexes/triggers. Do not hide
+    // those additions by filtering them out of the historical object comparison.
+    const migrated = new ParangDatabase(path, new Database(path, { readwrite: true, strict: true }));
+    migrated.sqlite.exec("PRAGMA foreign_keys = ON");
     try {
+      migrated.transaction(() => {
+        for (const migration of migrations.filter(({ version }) => version >= 94 && version <= 96)) {
+          migrated.sqlite.exec(migration.sql);
+          migrated.sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+        }
+      });
+      expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: 96,
+      });
       expect(migrated.sqlite.query("SELECT id, auto_self_review FROM repositories ORDER BY id").all()).toEqual([
         { id: "disabled", auto_self_review: 1 },
         { id: "listed", auto_self_review: 1 },
@@ -363,12 +382,24 @@ test("v94-v96 enable existing rows without admission and preserve native jobs an
         }),
       ).toBe(true);
       expect(repositories.getRepository("new")?.autoSelfReview).toBe(true);
+      jobsBeforeLatest = migrated.sqlite.query("SELECT rowid, * FROM review_jobs ORDER BY id").all();
     } finally {
       migrated.close();
     }
     const reopened = new ParangDatabase(path);
     try {
+      expect(reopened.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+      expect(
+        reopened.sqlite
+          .query("SELECT version FROM schema_migrations WHERE version BETWEEN 94 AND 97 ORDER BY version")
+          .all(),
+      ).toEqual([{ version: 94 }, { version: 95 }, { version: 96 }, { version: 97 }]);
       expect(new Repositories(reopened).getRepository("listed")?.autoSelfReview).toBe(false);
+      expect(reopened.sqlite.query("SELECT rowid, * FROM review_jobs ORDER BY id").all()).toEqual(jobsBeforeLatest);
+      expect(reopened.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(reopened.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
     } finally {
       reopened.close();
     }

@@ -19,6 +19,8 @@ export interface CiCheckFailure {
 export interface CiObservation {
   /** PR-wide CI row captured before refresh; undefined is direct input, null is no row. */
   readonly ciSnapshotCursor?: string | null;
+  /** A fresh exact-target authenticated display read was handled, not proof of a durable write. */
+  readonly waitingMergeabilityObserved?: true;
   /** Independent display CAS captured before remote I/O; never admission authority. */
   readonly waitingMergeability?: {
     readonly authority: WaitingMergeabilityAuthority;
@@ -67,7 +69,22 @@ export interface CiObservation {
   readonly endedPullRequest?: CompletedReviewObservation;
 }
 
-function persistWaitingMergeability(repositories: Repositories, observation: CiObservation): void {
+/** Display capture cannot prevent an otherwise valid CI observation. Never retry or recapture. */
+export function captureWaitingMergeability(
+  repositories: Repositories,
+  repositoryId: string,
+  pullRequestNumber: number,
+  headSha: string,
+): WaitingMergeabilityAuthority | undefined {
+  try {
+    return repositories.captureWaitingMergeabilityAuthority(repositoryId, pullRequestNumber, headSha);
+  } catch (error) {
+    new StructuredLogger().error("unable to capture waiting mergeability display", { error });
+    return undefined;
+  }
+}
+
+export function persistWaitingMergeability(repositories: Repositories, observation: CiObservation): void {
   if (!observation.waitingMergeability) return;
   try {
     repositories.commitWaitingMergeabilityIfCurrent(

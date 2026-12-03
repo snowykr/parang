@@ -15,7 +15,13 @@ import {
   type WaitingMergeabilityAuthority,
 } from "../../storage/repository-types.js";
 import { type DiscoveryHealthComponent, REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
-import { type CiObservation, persistCiObservationSnapshot, processCiObservation } from "../../workers/ci-gate.js";
+import {
+  type CiObservation,
+  captureWaitingMergeability,
+  persistCiObservationSnapshot,
+  persistWaitingMergeability,
+  processCiObservation,
+} from "../../workers/ci-gate.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 export interface DaemonDiagnostic {
@@ -726,7 +732,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         if (stopped) return;
       } else persistCiObservationSnapshot(repositories, effective);
     } else processCiObservation(repositories, effective);
-    if (effective.waitingMergeability)
+    if (effective.waitingMergeability || effective.waitingMergeabilityObserved)
       displayedThisPass.add(`${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`);
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
@@ -793,7 +799,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         for (const eligible of groups.values()) {
           if (stopped || runtime.rateLimitGate?.isBlocked()) break;
           const displayAuthorities = eligible.map((entry) =>
-            repositories.captureWaitingMergeabilityAuthority(
+            captureWaitingMergeability(
+              repositories,
               entry.pending.repositoryId,
               entry.pending.pullRequestNumber,
               entry.pending.headSha,
@@ -856,7 +863,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         const refreshKey = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
         if (refreshedExactHeads.has(refreshKey)) continue;
         refreshedExactHeads.add(refreshKey);
-        const displayAuthority = repositories.captureWaitingMergeabilityAuthority(
+        const displayAuthority = captureWaitingMergeability(
+          repositories,
           pending.repositoryId,
           pending.pullRequestNumber,
           pending.headSha,
@@ -1348,6 +1356,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     projectionDigest: refreshed.projectionDigest ?? "",
                     ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
                   });
+                  // Keep the pre-read payload: a changed description/job makes
+                  // this CAS stale rather than transferring old evidence.
+                  persistWaitingMergeability(repositories, refreshed);
                   repositories.appendAudit(
                     refreshed.repositoryId,
                     "review.description_edit_admission",

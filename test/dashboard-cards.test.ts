@@ -4087,7 +4087,8 @@ test("dashboard renderer consumes the typed card projection", async () => {
     ".card-top-actions .icon-button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:grid;place-items:center;border-radius:50%}",
   );
   expect(renderer).toContain("svg.setAttribute('aria-hidden','true')");
-  expect(renderer).toContain("item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')");
+  expect(renderer).toContain("const queued=item.kind==='QUEUED'||item.kind==='CONFLICTING'");
+  expect(renderer).toContain("item.cancellable&&item.jobId&&(queued||item.kind==='RUNNING')");
   expect(renderer).toContain("if(item.jobId&&(item.retryable===true||item.unresolvedPost===true))");
   // Retry of an unresolved review POST asks the operator to check GitHub first and sends the confirmation.
   expect(renderer).toContain(

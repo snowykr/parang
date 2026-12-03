@@ -48,7 +48,7 @@ import {
   deliverCheckoutPolicyNotice,
   reconcileCheckoutPolicyNotice,
 } from "../workers/checkout-policy-notice.js";
-import { type CiObservation, processCiObservation } from "../workers/ci-gate.js";
+import { type CiObservation, captureWaitingMergeability, processCiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
 import { REVIEW_WORKER_SHUTDOWN } from "../workers/scheduler.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
@@ -1134,7 +1134,7 @@ async function createProductionRoleRuntime(
   const waitingDisplayObservation = (
     authority: WaitingMergeabilityAuthority | undefined,
     coherent: Pick<CoherentPullRequestObservation, "pullRequest"> & { readonly mergeabilityObservedAt?: string },
-  ): Pick<CiObservation, "waitingMergeability"> => {
+  ): Pick<CiObservation, "waitingMergeability" | "waitingMergeabilityObserved"> => {
     if (!authority) return {};
     const pr = coherent.pullRequest;
     const observedAt = coherent.mergeabilityObservedAt;
@@ -1148,11 +1148,14 @@ async function createProductionRoleRuntime(
       pr.headRefOid.toLowerCase() !== authority.headSha.toLowerCase() ||
       (authority.baseSha !== null && pr.baseRefOid.toLowerCase() !== authority.baseSha.toLowerCase()) ||
       (pr.isDraft && authority.requestAuthority !== "manual") ||
-      !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid) ||
-      pr.mergeable !== "CONFLICTING"
+      !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid)
     ) {
       clearWaitingDisplay(authority);
       return {};
+    }
+    if (pr.mergeable !== "CONFLICTING") {
+      clearWaitingDisplay(authority);
+      return { waitingMergeabilityObserved: true };
     }
     return {
       waitingMergeability: {
@@ -1214,7 +1217,8 @@ async function createProductionRoleRuntime(
     const captured = pending.map((entry) => ({
       ...entry,
       ciSnapshotCursor: options.repositories.captureCiObservationCursor(repository.id, entry.pullRequestNumber),
-      displayAuthority: options.repositories.captureWaitingMergeabilityAuthority(
+      displayAuthority: captureWaitingMergeability(
+        options.repositories,
         repository.id,
         entry.pullRequestNumber,
         entry.headSha,
@@ -1318,7 +1322,8 @@ async function createProductionRoleRuntime(
     readGateway = gateway,
   ): Promise<CiObservation | undefined> => {
     const ciSnapshotCursor = options.repositories.captureCiObservationCursor(repository.id, pullRequestNumber);
-    const displayAuthority = options.repositories.captureWaitingMergeabilityAuthority(
+    const displayAuthority = captureWaitingMergeability(
+      options.repositories,
       repository.id,
       pullRequestNumber,
       headSha,

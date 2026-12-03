@@ -43,7 +43,7 @@ import {
   type ReviewJob,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
+import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 // Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
@@ -429,7 +429,7 @@ test("waiting mergeability lifecycle fairly polls request-only candidates withou
     stop = startControlPlaneLifecycle(repositories, runtime);
     await stop.startupReady;
     expect(seen.length).toBeGreaterThan(0);
-    expect(seen.length).toBeLessThanOrEqual(25);
+    expect(seen.length).toBeLessThanOrEqual(4);
     for (let pass = 0; pass < 4; pass++) await stop.refresh();
     expect(new Set(seen)).toEqual(new Set([1, 2, 3, 4, 5, 6]));
     expect(database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
@@ -454,8 +454,22 @@ test("waiting mergeability lifecycle invalidates successful siblings discarded b
     const headSha = "a".repeat(40);
     const stored = repositories.getRepository(repository.id);
     if (!stored?.reviewConfigId) throw new Error("expected seeded review policy identity");
+    const capturedReviewConfigId = stored.reviewConfigId;
+    const description = createDescriptionObservationV1({
+      title: "Manual group",
+      body: "Authenticated fixture description",
+    });
     for (const number of [71, 72]) {
-      repositories.recordCiAndEnqueue(
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      });
+      const queued = repositories.recordCiAndEnqueue(
         repository.id,
         number,
         headSha,
@@ -464,6 +478,8 @@ test("waiting mergeability lifecycle invalidates successful siblings discarded b
         {
           baseSha,
           reviewConfigId: stored.reviewConfigId,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
         },
         false,
         false,
@@ -472,8 +488,10 @@ test("waiting mergeability lifecycle invalidates successful siblings discarded b
         undefined,
         "manual",
       );
+      if (!queued || queued.state !== "QUEUED") throw new Error("expected genuine queued sibling");
       const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, number, headSha);
-      if (!authority) throw new Error("expected admitted manual display authority");
+      if (!authority || authority.baseSha !== baseSha)
+        throw new Error("expected admitted manual exact-base display authority");
       expect(
         repositories.commitWaitingMergeabilityIfCurrent(authority, {
           headSha,
@@ -483,19 +501,49 @@ test("waiting mergeability lifecycle invalidates successful siblings discarded b
         }),
       ).toBe("applied");
     }
+    const beforeCi = database.sqlite.query("SELECT * FROM ci_snapshots").all();
     let calls = 0;
+    let buffered: CiObservation | undefined;
+    const ready = Promise.withResolvers<void>();
     stop = startControlPlaneLifecycle(repositories, {
       reconciliationIntervalMs: 120_000,
       refreshCiBatch: async () => new Map(),
       refreshCi: async (_repository, number) => {
         calls++;
-        if (number === 72) throw new Error("manual sibling remote failure");
-        await Bun.sleep(2);
-        return undefined;
+        if (number === 72) {
+          await ready.promise;
+          throw new Error("manual sibling remote failure");
+        }
+        const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, number, headSha);
+        if (!authority) throw new Error("expected original successful-sibling display capture");
+        buffered = {
+          repositoryId: repository.id,
+          pullRequestNumber: number,
+          headSha,
+          status: "PASSED",
+          baseSha,
+          reviewConfigId: capturedReviewConfigId,
+          ciSnapshotCursor: repositories.captureCiObservationCursor(repository.id, number),
+          requestAuthority: "manual",
+          waitingMergeability: {
+            authority,
+            observation: {
+              headSha,
+              baseSha,
+              mergeability: "CONFLICTING",
+              observedAt: new Date().toISOString(),
+            },
+          },
+        };
+        ready.resolve();
+        return buffered;
       },
     });
     await stop.startupReady;
     expect(calls).toBe(2);
+    expect(buffered?.waitingMergeability?.observation.mergeability).toBe("CONFLICTING");
+    expect(buffered?.waitingMergeability?.authority.expectedDisplayCursor).toBeDefined();
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
     expect(
       database.sqlite
         .query("SELECT mergeability FROM pull_request_mergeability_display_v1 ORDER BY pull_request_number")
@@ -510,6 +558,69 @@ test("waiting mergeability lifecycle invalidates successful siblings discarded b
     database.close();
   }
 });
+
+for (const grouped of [false, true]) {
+  test(`waiting mergeability capture failure preserves lifecycle ${grouped ? "grouped" : "single"} CI refresh`, async () => {
+    const database = new ParangDatabase(":memory:");
+    let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+    let restoreCapture = () => {};
+    try {
+      const repositories = new Repositories(database);
+      seedRepositories(repositories, [{ ...repository, requirePassedCi: true }]);
+      const stored = repositories.getRepository(repository.id);
+      if (!stored?.reviewConfigId) throw new Error("expected current fixture policy");
+      const currentReviewConfigId = stored.reviewConfigId;
+      const queued = repositories.recordCiAndEnqueue(
+        repository.id,
+        81,
+        headSha,
+        "PASSED",
+        undefined,
+        { baseSha, reviewConfigId: stored.reviewConfigId },
+        false,
+        false,
+        0,
+        undefined,
+        undefined,
+        "manual",
+      );
+      if (!queued || queued.state !== "QUEUED") throw new Error("expected admitted queued fixture job");
+      const capture = spyOn(repositories, "captureWaitingMergeabilityAuthority").mockImplementation(() => {
+        throw new Error("display-only capture unavailable");
+      });
+      restoreCapture = () => capture.mockRestore();
+      let refreshes = 0;
+      stop = startControlPlaneLifecycle(repositories, {
+        reconciliationIntervalMs: 120_000,
+        ...(grouped ? { refreshCiBatch: async () => new Map() } : {}),
+        refreshCi: async () => {
+          refreshes++;
+          return {
+            repositoryId: repository.id,
+            pullRequestNumber: 81,
+            headSha,
+            baseSha,
+            reviewConfigId: currentReviewConfigId,
+            requestAuthority: "manual",
+            status: "PENDING",
+            sourceUrl: "https://ci.example/fresh",
+          };
+        },
+      });
+      await stop.startupReady;
+      expect(refreshes).toBe(1);
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(
+        database.sqlite.query("SELECT status, source_url FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+      ).toEqual({ status: "PENDING", source_url: "https://ci.example/fresh" });
+      expect(repositories.getActiveReviewJobForHead(repository.id, 81, headSha)?.id).toBe(queued.id);
+    } finally {
+      restoreCapture();
+      await stop?.();
+      database.close();
+    }
+  });
+}
 
 test("manual refresh during startup queues one forced follow-up and coalesces callers", async () => {
   const database = new ParangDatabase(":memory:");
@@ -4335,6 +4446,173 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
     database.close();
   }
 });
+
+for (const scenario of ["unchanged", "changed authority", "display store failure"] as const) {
+  test(`waiting mergeability edited webhook retains original evidence after ${scenario} CI reconciliation`, async () => {
+    const database = new ParangDatabase(":memory:");
+    let restoreCommit = () => {};
+    try {
+      const settings = { ...repositorySettings, externalId: "acme/widget", useWebhook: true, requirePassedCi: true };
+      const configured = {
+        ...settings,
+        githubHost: "github.com",
+        reviewConfigId: policyReviewConfigId(settings, "github.com"),
+        policyDigest: gjcReviewPolicyDigest(),
+      };
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(configured);
+      const epoch = "2026-08-25T00:00:00.000Z";
+      const before = createDescriptionObservationV1({ title: "Title", body: "Original description" });
+      const refreshedDescription =
+        scenario === "changed authority"
+          ? createDescriptionObservationV1({ title: "Title", body: "Edited authenticated description" })
+          : before;
+      repositories.upsertReviewRequest({
+        repositoryId: configured.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: epoch,
+        requestEpoch: epoch,
+        requestAuthority: "assignment",
+      });
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: configured.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: before.observedDescriptionDigest,
+        projectionDigest: before.projection.projectionDigest,
+        projection: before.projection,
+      });
+      const fingerprint = "f".repeat(64);
+      const identity = {
+        baseSha,
+        reviewConfigId: configured.reviewConfigId,
+        policyDigest: configured.policyDigest,
+        requestEpoch: epoch,
+        ciFingerprint: fingerprint,
+        observedDescriptionDigest: before.observedDescriptionDigest,
+        projectionDigest: before.projection.projectionDigest,
+      };
+      const queued = repositories.recordCiAndEnqueue(
+        configured.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        identity,
+        false,
+        false,
+        0,
+        fingerprint,
+        identity,
+        "assignment",
+      );
+      if (!queued || queued.state !== "QUEUED") throw new Error("expected genuine automatic queued edit fixture");
+      const original = repositories.captureWaitingMergeabilityAuthority(configured.id, 7, headSha);
+      if (!original || original.baseSha !== baseSha) throw new Error("expected original job-backed display authority");
+      const commit = spyOn(repositories, "commitWaitingMergeabilityIfCurrent");
+      restoreCommit = () => commit.mockRestore();
+      if (scenario === "display store failure")
+        commit.mockImplementation(() => {
+          throw new Error("display store unavailable");
+        });
+      const observedAt = new Date().toISOString();
+      let refreshed: CiObservation | undefined;
+      const processed = spyOn(repositories, "markWebhookProcessed");
+      const restoreDisplayCommit = restoreCommit;
+      restoreCommit = () => {
+        processed.mockRestore();
+        restoreDisplayCommit();
+      };
+      await dispatchDaemonWebhook(
+        repositories,
+        {
+          automaticReviewEligibility: async () => ({
+            requested: true,
+            requestEpoch: epoch,
+            requestAuthority: "assignment",
+          }),
+          refreshCi: async () => {
+            refreshed = {
+              repositoryId: configured.id,
+              pullRequestNumber: 7,
+              headSha,
+              baseSha,
+              reviewConfigId: configured.reviewConfigId,
+              policyDigest: configured.policyDigest,
+              status: "PENDING",
+              running: false,
+              requestEpoch: epoch,
+              requestAuthority: "assignment",
+              ciSnapshotCursor: repositories.captureCiObservationCursor(configured.id, 7),
+              ciFingerprint: fingerprint,
+              observedDescriptionDigest: refreshedDescription.observedDescriptionDigest,
+              projectionDigest: refreshedDescription.projection.projectionDigest,
+              intentProjection: refreshedDescription.projection,
+              waitingMergeability: {
+                authority: original,
+                observation: { headSha, baseSha, mergeability: "CONFLICTING", observedAt },
+              },
+            };
+            return refreshed;
+          },
+          executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+        },
+        {
+          deliveryId: `waiting-edited-${scenario}`,
+          event: "pull_request",
+          payload: {
+            action: "edited",
+            number: 7,
+            repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
+            pull_request: {
+              number: 7,
+              head: { sha: headSha },
+              base: { sha: baseSha },
+              title: "ignored webhook title",
+              body: "ignored webhook body",
+            },
+            sender: { login: "owner" },
+          },
+        },
+      );
+      const refreshedDisplay = refreshed?.waitingMergeability?.observation;
+      if (!refreshedDisplay) throw new Error("expected original refreshed display observation");
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(commit.mock.calls[0]![0]).toBe(original);
+      expect(commit.mock.calls[0]![1]).toBe(refreshedDisplay);
+      expect(database.sqlite.query("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
+        status: "PENDING",
+      });
+      expect(processed).toHaveBeenCalledTimes(1);
+      expect(processed.mock.calls[0]![0]).toBe(`waiting-edited-${scenario}`);
+      const display = database.sqlite
+        .query<{ mergeability: string | null }, []>(
+          "SELECT mergeability FROM pull_request_mergeability_display_v1 WHERE pull_request_number = 7",
+        )
+        .get();
+      expect(display?.mergeability ?? null).toBe(scenario === "unchanged" ? "CONFLICTING" : null);
+      if (scenario === "changed authority") {
+        expect(commit.mock.results[0]?.value).toBe("stale");
+        expect(repositories.getActiveReviewJobForHead(configured.id, 7, headSha)).toBeUndefined();
+        expect(
+          database.sqlite
+            .query("SELECT state, completion_code, observed_description_digest FROM review_jobs WHERE id = ?")
+            .get(queued.id),
+        ).toEqual({
+          state: "CANCELLED",
+          completion_code: "description_changed",
+          observed_description_digest: before.observedDescriptionDigest,
+        });
+      }
+    } finally {
+      restoreCommit();
+      database.close();
+    }
+  });
+}
 
 test("edited lifecycle ignores generic ingress and is idempotent for unchanged description identity", async () => {
   const database = new ParangDatabase(":memory:");

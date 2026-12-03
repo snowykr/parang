@@ -6591,6 +6591,73 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
   };
 }
 
+for (const entrypoint of ["single", "batch"] as const) {
+  test(`waiting mergeability capture failure preserves valid production ${entrypoint} CI without retry`, async () => {
+    const fixture = await waitingDisplayFixture();
+    const capture = spyOn(fixture.repositories, "captureWaitingMergeabilityAuthority").mockImplementation(() => {
+      throw new Error("display capture unavailable");
+    });
+    try {
+      const observation =
+        entrypoint === "single"
+          ? await fixture.runtime.refreshCi(fixture.configured, 7, headSha)
+          : (await fixture.runtime.refreshCiBatch!(fixture.configured, [{ pullRequestNumber: 7, headSha }])).get(
+              `7:${headSha}`,
+            );
+      expect(observation?.status).toBe("PENDING");
+      expect(observation?.waitingMergeability).toBeUndefined();
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(fixture.reads()).toBe(1);
+      if (!observation) throw new Error("valid CI observation was discarded");
+      processCiObservation(fixture.repositories, observation);
+      expect(fixture.database.sqlite.query("SELECT status FROM ci_snapshots").all()).toEqual([{ status: "PENDING" }]);
+      expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+      fixture.fail(new Error("original CI read failed"));
+      const failing =
+        entrypoint === "single"
+          ? fixture.runtime.refreshCi(fixture.configured, 7, headSha)
+          : fixture.runtime.refreshCiBatch!(fixture.configured, [{ pullRequestNumber: 7, headSha }]);
+      await expect(failing).rejects.toThrow("original CI read failed");
+      expect(capture).toHaveBeenCalledTimes(2);
+      expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 1 });
+    } finally {
+      capture.mockRestore();
+      fixture.database.close();
+    }
+  });
+}
+
+for (const negative of ["UNKNOWN", "MERGEABLE"] as const) {
+  test(`waiting mergeability lifecycle reuses fresh ${negative} CI evidence without a duplicate display GET`, async () => {
+    const fixture = await waitingDisplayFixture();
+    let stop: ReturnType<typeof startDaemonLifecycle> | undefined;
+    try {
+      await fixture.refresh();
+      fixture.setMergeable(negative);
+      let ciReads = 0;
+      let displayReads = 0;
+      stop = startDaemonLifecycle(fixture.repositories, {
+        reconciliationIntervalMs: 120_000,
+        refreshCi: async (...args) => {
+          ciReads++;
+          return fixture.runtime.refreshCi(...args);
+        },
+        refreshWaitingMergeability: async (...args) => {
+          displayReads++;
+          await fixture.runtime.refreshWaitingMergeability!(...args);
+        },
+      });
+      await stop.startupReady;
+      expect(ciReads).toBe(1);
+      expect(displayReads).toBe(0);
+      expect(fixture.display()?.mergeability ?? null).toBeNull();
+    } finally {
+      await stop?.();
+      fixture.database.close();
+    }
+  });
+}
+
 test("waiting mergeability production carries a fresh authenticated conflict through CI persistence without changing CI", async () => {
   const fixture = await waitingDisplayFixture();
   try {
