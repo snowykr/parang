@@ -7133,6 +7133,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       >(`SELECT id, publisher_user_id, publisher_host, state, post_fenced_at, action_key, marker, body, body_digest
       FROM review_checkout_policy_notices_v1 WHERE condition_digest = ?`)
       .get(conditionDigest);
+    // The receipt transaction already holds the write lock. A normal publication
+    // makes the optional notice ineligible, not the genuine checkout refusal.
+    // Keep the trigger's head-wide protection, including unresolved POSTs.
+    const competingPublication = this.database.sqlite
+      .query<{ id: string }, [string, number, string]>(`SELECT a.id
+      FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id
+      WHERE i.channel = 'review' AND i.repository_id = ? AND i.pull_request_number = ?
+        AND lower(i.head_sha) = lower(?)
+        AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED') LIMIT 1`)
+      .get(identity.repositoryId, identity.pullRequestNumber, identity.headSha);
     if (existing) {
       assertCheckoutPolicyNoticePayload(
         identity,
@@ -7149,6 +7159,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
         return;
       if (existing.post_fenced_at !== null || !["PENDING", "DEFERRED", "RESERVED"].includes(existing.state)) return;
+      if (competingPublication !== null) return;
       const updated = this.database.sqlite
         .query(`UPDATE review_checkout_policy_notices_v1
         SET authorizing_block_receipt_id = ?, state = 'PENDING', claim_token = NULL, lease_expires_at = NULL,
@@ -7159,6 +7170,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     }
     if (publisher.publisherHost !== identity.githubHost)
       throw new TypeError("checkout policy notice publisher host does not match its receipt");
+    if (competingPublication !== null) return;
     const body = renderCheckoutPolicyNotice(identity, block);
     const timestamp = now();
     this.database.sqlite
