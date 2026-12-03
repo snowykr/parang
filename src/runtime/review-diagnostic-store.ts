@@ -328,6 +328,7 @@ function captureAnalysis(
 export type ReviewDiagnosticStage = "materialization" | "session" | "parse" | "citations" | "render" | "publication";
 export type ReviewDiagnosticOutcome =
   | "running"
+  | "blocked"
   | "completed"
   | "failed"
   | "timeout"
@@ -367,6 +368,7 @@ function finalizePendingReviewDiagnostics(root: string, name: string, outcome: "
     record.schemaVersion !== 1 ||
     ![
       "running",
+      "blocked",
       "completed",
       "failed",
       "timeout",

@@ -1,6 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { canonicalGitHubHost, createGhGateway } from "../src/github-user/gh-gateway.js";
 import {
+  type CoherentPullRequestObservation,
+  getCoherentPullRequestObservation,
   getPullRequest,
   getPullRequestGraphQlChecks,
   getPullRequestRestChecks,
@@ -27,6 +29,137 @@ function pullRequestResponse(): string {
     mergeable: "MERGEABLE",
   });
 }
+
+test.each([
+  ["CONFLICTING", "UNKNOWN"],
+  ["UNKNOWN", "CONFLICTING"],
+] as const)("coherent PR observation retains final mergeability %s → %s and stamps final authenticated read before buffering", async (beforeMergeable, afterMergeable) => {
+  const beforeReadTime = Date.parse("2026-12-03T01:00:00.000Z");
+  const checkReadTime = beforeReadTime + 10_000;
+  const finalReadTime = beforeReadTime + 20_000;
+  const bufferedTime = beforeReadTime + 90_000;
+  let now = beforeReadTime;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    const calls: string[] = [];
+    let reads = 0;
+    const checks = [
+      { name: "same-name", state: "FAILURE", bucket: "fail", link: null, workflow: "CI", running: false },
+      { name: "same-name", state: "SUCCESS", bucket: "pass", link: null, workflow: "CI", running: false },
+    ];
+    const originalIterator = checks[Symbol.iterator].bind(checks);
+    Object.defineProperty(checks, Symbol.iterator, {
+      value: () => {
+        calls.push("buffer-checks");
+        now = bufferedTime;
+        return originalIterator();
+      },
+    });
+    const observation = await getCoherentPullRequestObservation(
+      async (args) => {
+        expect(args).toEqual([
+          "pr",
+          "view",
+          "42",
+          "--repo",
+          "acme/widget",
+          "--json",
+          "number,author,reviewRequests,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable",
+        ]);
+        reads += 1;
+        calls.push(reads === 1 ? "before" : "after");
+        now = reads === 1 ? beforeReadTime : finalReadTime;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ...JSON.parse(pullRequestResponse()),
+            mergeable: reads === 1 ? beforeMergeable : afterMergeable,
+          }),
+          stderr: "",
+        };
+      },
+      { owner: "acme", repo: "widget", number: 42 },
+      HEAD_SHA,
+      async (pr, expectedHeadSha) => {
+        expect(pr).toEqual({ owner: "acme", repo: "widget", number: 42 });
+        expect(expectedHeadSha).toBe(HEAD_SHA);
+        calls.push("checks");
+        now = checkReadTime;
+        return checks;
+      },
+    );
+    expect(reads).toBe(2);
+    expect(calls).toEqual(["before", "checks", "after", "buffer-checks"]);
+    expect(observation.pullRequest.mergeable).toBe(afterMergeable);
+    expect(observation.mergeabilityObservedAt).toBe(new Date(finalReadTime).toISOString());
+    expect(observation.mergeabilityObservedAt).not.toBe(new Date(bufferedTime).toISOString());
+    expect(observation.checks).toEqual(checks);
+    expect(observation.checks[0]).toBe(checks[0]);
+    expect(observation.checks[1]).toBe(checks[1]);
+    expect(observation.pullRequest.title).toBe("PR");
+    expect(observation.pullRequest.body).toBe("body");
+    expect(ciStatus({ requiredCiChecks: [] }, observation.checks)).toBe("FAILED");
+    expect(ciProofPassed({ requiredCiChecks: [] }, observation.checks)).toBeFalse();
+    expect(ciAuthorizationFingerprint({ requiredCiChecks: [] }, HEAD_SHA, BASE_SHA, observation.checks)).toBe(
+      ciAuthorizationFingerprint({ requiredCiChecks: [] }, HEAD_SHA, BASE_SHA, checks),
+    );
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test.each([
+  ["headRefOid", "c".repeat(40), "head_drift"],
+  ["baseRefOid", "c".repeat(40), "base_drift"],
+  ["title", "Changed PR title", "description_drift"],
+  ["body", "Changed PR body", "description_drift"],
+  ["state", "CLOSED", "state_drift"],
+  ["isDraft", true, "draft_drift"],
+] as const)("mergeability transitions do not bypass coherent %s guard", async (field, value, code) => {
+  let reads = 0;
+  let checkReads = 0;
+  await expect(
+    getCoherentPullRequestObservation(
+      async () => {
+        reads += 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ...JSON.parse(pullRequestResponse()),
+            mergeable: reads === 1 ? "CONFLICTING" : "UNKNOWN",
+            ...(reads === 2 ? { [field]: value } : {}),
+          }),
+          stderr: "",
+        };
+      },
+      { owner: "acme", repo: "widget", number: 42 },
+      HEAD_SHA,
+      async () => {
+        checkReads += 1;
+        return [];
+      },
+    ),
+  ).rejects.toMatchObject({ kind: code, diagnosticCode: code });
+  expect(reads).toBe(2);
+  expect(checkReads).toBe(1);
+});
+
+test("a coherent CI-only seam without mergeability timestamp remains valid CI without display freshness", async () => {
+  const complete = await getCoherentPullRequestObservation(
+    async () => ({ exitCode: 0, stdout: pullRequestResponse(), stderr: "" }),
+    { owner: "acme", repo: "widget", number: 42 },
+    HEAD_SHA,
+    async () => [{ name: "CI", state: "SUCCESS", bucket: "pass", link: null, workflow: "CI", running: false }],
+  );
+  const ciOnly: CoherentPullRequestObservation = {
+    pullRequest: complete.pullRequest,
+    checks: complete.checks,
+    description: complete.description,
+  };
+  expect(Object.hasOwn(ciOnly, "mergeabilityObservedAt")).toBeFalse();
+  expect(ciStatus({ requiredCiChecks: ["CI"] }, ciOnly.checks)).toBe("PASSED");
+  expect(ciProofPassed({ requiredCiChecks: ["CI"] }, ciOnly.checks)).toBeTrue();
+});
 
 test("PR observation accepts managed reviewers and repository names without changing argv boundaries", async () => {
   const calls: string[][] = [];

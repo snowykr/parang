@@ -67,6 +67,141 @@ const LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE = "lane_context_undefined_fi
 
 const publisherIdentity = { publisherUserId: "12345678901234567890", publisherHost: "github.com" };
 
+class DisplayTriggerRepositories extends Repositories {
+  cancelLiveForTest(jobId: string): boolean {
+    return this.cancelLiveReviewJob(jobId, "fixture_superseded");
+  }
+}
+
+for (const count of [0, 1, 3]) {
+  test(`schema100 recovery counts exactly ${count} expired jobs and reservations despite display invalidation`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+      const actions: { intentId: string; actionId: string }[] = [];
+      for (let index = 0; index < count + 1; index++) {
+        const number = index + 40;
+        const headSha = "a".repeat(40);
+        const queued = repositories.recordCiAndEnqueue(
+          repository.id,
+          number,
+          headSha,
+          "PASSED",
+          undefined,
+          reviewIdentity,
+          false,
+          false,
+          0,
+          undefined,
+          undefined,
+          "manual",
+        );
+        if (!queued) throw new Error("expected recovery fixture job");
+        const job = repositories.claimNextReviewJob();
+        if (!job?.claimToken) throw new Error("expected recovery fixture claim");
+        const identity: PublicationIntentV2Identity = {
+          ...reviewIdentity,
+          channel: "ci_failure",
+          repositoryId: repository.id,
+          pullRequestNumber: number,
+          headSha,
+          evidenceEpoch: "f".repeat(64),
+          verdict: "APPROVED",
+          policyDigest: repository.policyDigest,
+          descriptionSnapshotKey: makeDescriptionSnapshotKey({
+            repositoryId: repository.id,
+            pullRequestNumber: number,
+            headSha,
+            baseSha: reviewIdentity.baseSha,
+            observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+          }),
+        };
+        const action = repositories.materializePublicationIntentV2({
+          ...identity,
+          ...publisherIdentity,
+          body: `CI fixture\n${publicationMarkerV2(identity)}`,
+        });
+        const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId);
+        expect(reservation).not.toBeNull();
+        actions.push(action);
+        if (index < count) {
+          database.sqlite
+            .query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+            .run(job.id);
+          database.sqlite
+            .query("UPDATE action_reservations SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+            .run(action.actionId);
+        }
+      }
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_mergeability_display_v1").get()).toEqual(
+        { count: count + 1 },
+      );
+      const recovered = repositories.reconcileExpiredLeases();
+      expect(recovered).toMatchObject({ recoveredReviewJobs: count, ambiguousActions: count });
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'RUNNING'").get()).toEqual({
+        count: 1,
+      });
+      for (const [index, action] of actions.entries()) {
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+        ).toEqual({ state: index < count ? "DEFERRED" : "RESERVED" });
+        expect(
+          database.sqlite.query("SELECT state FROM review_publication_intents WHERE id = ?").get(action.intentId),
+        ).toEqual({ state: index < count ? "DEFERRED" : "ACTIVE" });
+      }
+      expect(repositories.reconcileExpiredLeases()).toMatchObject({ recoveredReviewJobs: 0, ambiguousActions: 0 });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("schema100 lifecycle cancellation returns direct success once and policy CAS survives multiple display rows", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new DisplayTriggerRepositories(database);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    const jobs = [61, 62, 63].map((number) => {
+      const job = repositories.recordCiAndEnqueue(
+        repository.id,
+        number,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        reviewIdentity,
+        false,
+        false,
+        0,
+        undefined,
+        undefined,
+        "manual",
+      );
+      if (!job) throw new Error("expected lifecycle fixture job");
+      return job;
+    });
+    expect(repositories.cancelLiveForTest("missing-job")).toBeFalse();
+    expect(repositories.cancelLiveForTest(jobs[0]!.id)).toBeTrue();
+    expect(repositories.cancelLiveForTest(jobs[0]!.id)).toBeFalse();
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected lifecycle running fixture");
+    expect(repositories.cancelLiveForTest(running.id)).toBeTrue();
+    expect(repositories.cancelLiveForTest(running.id)).toBeFalse();
+    expect(repositories.reconcileRepositoryPolicy(repository.id, "f".repeat(64), "e".repeat(64))).toBeTrue();
+    expect(repositories.reconcileRepositoryPolicy(repository.id, "f".repeat(64), "e".repeat(64))).toBeFalse();
+    expect(repositories.reconcileRepositoryPolicy("missing-repository", "f".repeat(64))).toBeFalse();
+    for (const job of jobs)
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "CANCELLED",
+      });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_mergeability_display_v1").get()).toEqual({
+      count: 3,
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test.each(
   (["assignment", "auto_self"] as const).flatMap((authority) =>
     (

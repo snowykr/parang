@@ -1,4 +1,5 @@
 import type { PullRequestIntentProjectionV1 } from "../github-user/pr-intent.js";
+import { StructuredLogger } from "../observability/logger.js";
 import {
   type CiStatus,
   descriptionIdentityIsCurrent,
@@ -7,7 +8,7 @@ import {
   type ReviewIdentity,
   type ReviewJob,
 } from "../storage/repositories.js";
-import type { CompletedReviewObservation } from "../storage/repository-types.js";
+import type { CompletedReviewObservation, WaitingMergeabilityAuthority } from "../storage/repository-types.js";
 
 export interface CiCheckFailure {
   readonly name: string;
@@ -18,6 +19,18 @@ export interface CiCheckFailure {
 export interface CiObservation {
   /** PR-wide CI row captured before refresh; undefined is direct input, null is no row. */
   readonly ciSnapshotCursor?: string | null;
+  /** A fresh exact-target authenticated display read was handled, not proof of a durable write. */
+  readonly waitingMergeabilityObserved?: true;
+  /** Independent display CAS captured before remote I/O; never admission authority. */
+  readonly waitingMergeability?: {
+    readonly authority: WaitingMergeabilityAuthority;
+    readonly observation: {
+      readonly headSha: string;
+      readonly baseSha: string | null;
+      readonly mergeability: string | null;
+      readonly observedAt: string;
+    };
+  };
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
@@ -56,12 +69,39 @@ export interface CiObservation {
   readonly endedPullRequest?: CompletedReviewObservation;
 }
 
+/** Display capture cannot prevent an otherwise valid CI observation. Never retry or recapture. */
+export function captureWaitingMergeability(
+  repositories: Repositories,
+  repositoryId: string,
+  pullRequestNumber: number,
+  headSha: string,
+): WaitingMergeabilityAuthority | undefined {
+  try {
+    return repositories.captureWaitingMergeabilityAuthority(repositoryId, pullRequestNumber, headSha);
+  } catch (error) {
+    new StructuredLogger().error("unable to capture waiting mergeability display", { error });
+    return undefined;
+  }
+}
+
+export function persistWaitingMergeability(repositories: Repositories, observation: CiObservation): void {
+  if (!observation.waitingMergeability) return;
+  try {
+    repositories.commitWaitingMergeabilityIfCurrent(
+      observation.waitingMergeability.authority,
+      observation.waitingMergeability.observation,
+    );
+  } catch (error) {
+    new StructuredLogger().error("unable to persist waiting mergeability display", { error });
+  }
+}
+
 /** Retains captured evidence only while its PR-wide CI cursor is current. */
 export function persistCiObservationSnapshot(
   repositories: Repositories,
   observation: CiObservation,
 ): string | undefined {
-  return repositories.recordCiSnapshotIfCurrent({
+  const result = repositories.recordCiSnapshotIfCurrent({
     repositoryId: observation.repositoryId,
     pullRequestNumber: observation.pullRequestNumber,
     headSha: observation.headSha,
@@ -72,6 +112,8 @@ export function persistCiObservationSnapshot(
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
   });
+  persistWaitingMergeability(repositories, observation);
+  return result;
 }
 
 export interface CiObservationProcessingOutcome {
@@ -209,5 +251,6 @@ export function processCiObservation(
       ? { endedPullRequest: observation.endedPullRequest }
       : {}),
   });
+  persistWaitingMergeability(repositories, observation);
   return { job: result.job };
 }

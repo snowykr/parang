@@ -1138,8 +1138,11 @@ For a direct-checkout upgrade (user or system units), do not restart only the
 control plane on new code while an old worker remains live. Schema 97 removes
 the independent COMMENT permission column still read by older workers; a new
 control plane migrating the shared database can break their repository reads
-and pre-POST publication fences. Mixed-version operation is not supported.
-`parang update` already coordinates the user-unit upgrade; for a manual upgrade:
+and pre-POST publication fences. Schemas 98–100 add immutable checkout-block
+receipts, purpose-specific notices and display-only mergeability evidence; use
+this same coordinated procedure through schema 100. Mixed-version operation is
+not supported. `parang update` already coordinates the user-unit upgrade; for a
+manual upgrade:
 
 1. Record the concurrency target, set it to **0**, and let running reviews finish.
    Then stop the worker first and the control plane second. Confirm both are
@@ -1176,7 +1179,9 @@ and pre-POST publication fences. Mixed-version operation is not supported.
    ```
 
 If migration or startup fails, keep the worker stopped and investigate; do not
-start an older build against the upgraded database. There is no schema downgrade.
+start an older build against the upgraded database. There is no schema downgrade;
+rollback requires the matched runtime and database backup, not an older binary
+against an unproven upgraded schema.
 A post-upgrade database restore needs a separate offline recovery plan with both
 roles stopped: restoring a stale backup can discard later publication evidence
 and cause duplicate reviews. Never remove migration rows or receipts to force a
@@ -1637,9 +1642,11 @@ run. A failed pre-POST GitHub read, checkout fetch or publication check
 (`github_unavailable`, `publication_*`) gets at most three runs of its own.
 A pending re-run is a queued card tagged `RETRYING` with "Retry after"
 (`RATE LIMITED` only while it waits out a GitHub rate limit), and Retry runs it
-at once with a new budget. A refusal before the review process starts (checkout
-customization, sandbox, provider or worker configuration) is a thrown runtime
-failure, and so is a review process that refuses its own configuration (a
+at once with a new budget. A known forbidden direct `.gjc` entry is instead the
+typed pre-SDK checkout-policy BLOCKED result described below, not a thrown runtime
+failure. Other refusals before the review process starts (other checkout
+customization, sandbox, provider or worker configuration) remain thrown runtime
+failures, as does a review process that refuses its own configuration (a
 missing provider directory, a preset the SDK cannot activate, an incomplete
 credential envelope or handoff, malformed argv or stdin): it exits 78
 (`EX_CONFIG`) and is not run again. A shutdown requeues an unfenced review. An uncertain POST is never
@@ -1724,7 +1731,9 @@ critics: any `.gjc/` entry other than `agents`, a `.gjc` or `.gjc/agents` that i
 not a real directory (a symlink, say), `.agent/SYSTEM.md`, `.agents/SYSTEM.md`,
 `.gemini/system.md`, a `.gjc/agents/critic.md`, a symlinked `.md` file in
 `.gjc/agents` and any `.md` role there that declares `name: critic`. These files
-are preserved, not executed or deleted.
+are preserved, not executed or deleted. Actual known forbidden direct `.gjc` entries
+are recorded as checkout-policy BLOCKED before SDK launch; the other guard failures
+are not reclassified by that result.
 The historical durable target token `pr_comment` now denotes native review event
 `COMMENT`, never an issue-comment endpoint. Its textual verdict remains independent
 of GitHub approval state. A post-fence failure is publication-only reconciliation;
@@ -1810,6 +1819,116 @@ Schema 97 removes the obsolete independent COMMENT permission column; its former
 Historical reviews cancelled by the removed permission keep their database rows and remain accessible through `parang review list`, `review show <job-id>` and `review status <url>`. The CLI omits the retired `self_review_unpublishable` completion code, and execution history uses a generic cancellation diagnosis rather than the removed permission-specific wording. Inactive/Retry cards are not universally removed: generic manual-job eligibility can still show a historical cancellation. Normal CLI Retry or a fresh manual request remains subject to current-head, publication and unresolved-POST safeguards. The migration itself does not replay those jobs; newly eligible automatic admissions still follow the discovery rules above.
 
 The authority migration uses a transaction-local ID/authority snapshot and native column replacement, not a dependent-table rebuild: historical jobs/runs/claims, publication intents/actions/fences, indexes/triggers and foreign keys remain intact. Verify `PRAGMA foreign_key_check` and `PRAGMA integrity_check` against a copied database during upgrade qualification, not production mutation tests. Unqualified historical remote snapshots are not assigned guessed publisher provenance.
+
+## Checkout-policy blocks and notice recovery (schemas 98–99)
+
+This section covers the implemented checkout-policy block and its optional notice,
+not a deployment or release-completion claim. Only actual known forbidden direct
+`.gjc` entries produce this pre-SDK block; the direct-entry policy permits `agents`
+only. Other guard, filesystem, sandbox or configuration failures are not thereby
+classified as BLOCKED. The block launches no review SDK and produces no analysis
+or verdict.
+
+Migration 98 adds immutable per-run `review_checkout_policy_blocks_v1` receipts.
+A genuine receipt accompanies physical `CANCELLED`, outcome `blocked`, code
+`checkout_policy_blocked` and null error/verdict; public CLI and dashboard views
+report **BLOCKED**, not runtime failure or cancellation. Code-only historical
+cancellations are not block receipts. The public summary is **Review blocked by
+checkout policy; no analysis or verdict was produced.** Original receipt and private
+custody metadata remain immutable even if Retry reuses the job. They grant no new
+filesystem cleanup authority. Resolve the actual forbidden inputs, then use explicit
+Retry, or let a new head follow normal admission. Poll/request/CI/description churn
+does not automatically reanalyze the same blocked head. Manual Retry is CI-exempt,
+not an allowlist bypass; other authority, security and real-review fences remain.
+
+Migration 99 adds purpose-specific `review_checkout_policy_notices_v1`, not a normal
+`pub.v2` intent. A genuine fresh blocked run attaches a notice in the same block
+transaction. Permanent deduplication binds repository, canonical host, PR, head,
+base, checkout-policy digest, reason and complete blocked-input digest, excluding
+attempt/request/CI/description/template/publisher churn. A valid sealed account or
+host mismatch cannot reseal an existing notice; the actual execution remains BLOCKED.
+Do not delete, edit or recreate a receipt/seal to force another delivery. The notice
+claim keeps exact original authorizer, custody and epoch evidence under its own
+lease, separate from normal review leases. A same-stable-ID account rename does not
+change original sealed provenance.
+
+Delivery performs a complete authenticated native-review-history prescan before
+claiming. Fresh stable publisher ID/host, exact head/base, open/draft, manual/request,
+description/config/policy, custody, Stop, successor and real normal-review fences
+precede the synchronous notice CAS, native exact-commit `COMMENT` POST and exact-ID
+GET readback. The host-authored body uses `blocked.v1` and final visible line
+`Reported by parang`, without LLM analysis, a verdict, approval, normal review
+coverage or an issue-comment fallback. Normal reviews retain `Reviewed with parang`;
+historical sealed bodies of either purpose are never rewritten.
+
+Pre-fence transient failure uses finite `DEFERRED` retries; confirmed authority
+revocation becomes `STOPPED`. After `POST_FENCED`, never resend or rebind: recovery
+is independently leased and read-only. Two independent complete absence observations
+are required for `ABSENT`; terminal `CONFIRMED`, `ABSENT` and `STOPPED` reserve the
+condition permanently. Missing pages, unknown actors, different body/template bytes,
+duplicates and authentication ambiguity are inconclusive, not absence. Exact remote
+rediscovery may confirm a real review ID and submission time with null local
+`post_fenced_at`; that is remote recovery, not proof of a fictional local POST.
+Bounded recovery does not guarantee automatic resend or successful delivery.
+
+Execution BLOCKED and notice delivery are separate: pending, deferred, unconfirmed,
+reported, not-observed or stopped notice detail never changes the single primary
+**Inactive / BLOCKED** result. Only a confirmed notice exposes **View notice**.
+Reported is not review-completed; a notice never proves analysis or normal coverage.
+Purpose-safe history rediscovery preserves genuine pre-real-review restore coverage
+and normal v2 POST fences rather than treating `blocked.v1` as a reviewed head.
+
+Use the existing [update](#updating), [manual shared-database upgrade](#manual-shared-database-upgrades)
+and [rollback](#rollback) procedures and their commands: hold new starts, drain,
+stop both roles, take a consistent backup, qualify an isolated restore, stage the
+matching runtime and check control-plane migration/health before its matching worker.
+Keep production credentials and live workers out of isolated restore qualification;
+do not turn a recovery rehearsal into a live POST. Preserve purpose-specific receipt,
+notice and native-history evidence when evaluating a restore; remote notice
+rediscovery is not permission to resend or to suppress a genuine normal review.
+Rollback requires the matched runtime and database backup, never an older binary
+against an unproven upgraded schema. Do not remove migration rows or receipts to
+force compatibility. This feature adds no operator setting and changes no concurrency
+default, SDK execution deadline or existing retention/cleanup procedure.
+
+## Waiting mergeability display upgrade (schema 100)
+
+Schema 100 adds `pull_request_mergeability_display_v1`, a purpose-specific display
+observation/tombstone with its own cursor CAS, separate from the CI snapshot cursor.
+It does not rewrite CI evidence or add an admission or execution gate. A fresh final
+authenticated positive `CONFLICTING` read for the exact head/base may give a waiting
+PR one accessible red **Queued / CONFLICTING** card, retaining existing CI/action
+details. Running, completed, BLOCKED and publication states take precedence; a
+queued job's public state remains `QUEUED`. Normal review coverage, publication
+fences and the schemas 98–99 blocked-notice behavior above are unchanged.
+
+Positive evidence has a strict **120-second (120000 ms)** freshness ceiling derived
+from four 30000 ms polling cadences, not a guarantee to revisit every PR within two
+minutes. Backlog, coalescing and rate-limit gates cannot extend that ceiling. There
+is no TTL setting. `UNKNOWN`, computing, errors, missing timestamps, stale evidence
+and head/base/request/policy changes clear the indication rather than proving a
+conflict. Effective request-only visibility changes also invalidate it, including
+ABA transitions that return to the previous visible value.
+
+Capture original display authority read-only before network I/O and commit only
+against that authority and its original cursor. Effective invalidations rotate the
+cursor even without advancing `commit_order`; committed observations, not captures,
+order polling fairness. A buffered observation invalidated by CI self-admission must
+be rejected and independently read again, never recaptured or rebound. Display
+invalidation does not revoke already admitted jobs: they retain the admitted-job
+authority introduced in schema 93 when a repository is disabled or unlisted,
+including a live manual job targeting another head. This does not grant new
+request-only admission while the repository is hidden or disabled.
+
+For the combined schemas 98–100 upgrade, use the existing coordinated
+[shared-database procedure](#manual-shared-database-upgrades): drain and stop both
+roles, retain a consistent backup, qualify an isolated restore, stage matched
+runtimes, check control-plane migration/health, then start the matching worker.
+Rollback is only to a matched runtime and database backup; never try an older binary
+on an unproven upgraded schema or remove migration/display rows to force it.
+No new deployment command, operator setting, capacity assumption, SDK deadline or
+cleanup procedure is introduced here. This guidance is not a release, deployment
+or full-verification claim.
 
 ## Appendix: upgrading a schema-82 deployment by hand
 

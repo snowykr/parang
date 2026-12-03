@@ -32,6 +32,8 @@ export type CoherentPullRequestObservation = Readonly<{
   readonly pullRequest: PullRequestData;
   readonly checks: readonly PullRequestCheck[];
   readonly description: DescriptionObservationV1;
+  /** Code-owned final authenticated PR read time for mergeability display only; not CI authority. */
+  readonly mergeabilityObservedAt?: string;
 }>;
 
 const ROLLUP_PAGE_SIZE = 100;
@@ -505,6 +507,7 @@ export async function getCoherentPullRequestObservation(
   const description = descriptionObservation(before);
   const checks = await observeChecks(pr, expectedHeadSha);
   const after = await getPullRequest(run, pr);
+  const mergeabilityObservedAt = new Date(Date.now()).toISOString();
 
   if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase()) {
     throw new CoherentPullRequestObservationError("head_drift");
@@ -532,6 +535,7 @@ export async function getCoherentPullRequestObservation(
     pullRequest: after,
     checks: Object.freeze([...checks]),
     description,
+    mergeabilityObservedAt,
   });
 }
 

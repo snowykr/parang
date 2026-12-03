@@ -147,6 +147,55 @@ test("structured result and execution metadata survive checkout deletion without
   expect((await readdir(join(root, ".review-diagnostics"))).length).toBe(1);
 });
 
+test("checkout policy blocked diagnostics retain host execution identity without analysis or failure metadata", async () => {
+  const evidence = create();
+  evidence.stage("session");
+  evidence.finish("blocked");
+  const text = await readFile(evidence.path, "utf8");
+  const retained = JSON.parse(text);
+  expect(retained).toMatchObject({
+    schemaVersion: 1,
+    outcome: "blocked",
+    stage: "session",
+    headSha,
+    baseSha,
+    jobDigest: sha256Hex("job"),
+    attemptDigest: sha256Hex("claim"),
+  });
+  for (const field of ["analysis", "execution", "rejection", "resultRejected", "verdict", "jobId", "attemptId"])
+    expect(retained[field]).toBeUndefined();
+  expect(await Bun.file(evidence.executionPath).exists()).toBeFalse();
+  expect((await readdir(join(root, ".review-diagnostics"))).sort()).toEqual([
+    `${sha256Hex("acme-widget-pr7-aclaim")}.json`,
+  ]);
+});
+
+test("checkout policy blocked diagnostic checkpoint remains recoverable after interrupted producer removal", async () => {
+  const evidence = create();
+  evidence.stage("session");
+  const originalUnlink = fs.unlinkSync;
+  const interruption = new Error("fixture producer removal interrupted");
+  const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+    if (path === evidence.executionPath) throw interruption;
+    originalUnlink(path);
+  });
+  try {
+    expect(() => evidence.finish("blocked")).toThrow(interruption.message);
+  } finally {
+    unlink.mockRestore();
+  }
+  expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({ outcome: "blocked", stage: "session" });
+  expect(await Bun.file(evidence.executionPath).exists()).toBeTrue();
+  expect(() => finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim")).not.toThrow();
+  const retained = JSON.parse(await readFile(evidence.path, "utf8"));
+  expect(retained).toMatchObject({ outcome: "blocked", stage: "session" });
+  expect(retained.analysis).toBeUndefined();
+  expect(retained.execution).toBeUndefined();
+  expect(retained.rejection).toBeUndefined();
+  expect(await Bun.file(evidence.executionPath).exists()).toBeFalse();
+  expect(() => finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim")).not.toThrow();
+});
+
 for (const outcome of ["failed", "timeout", "cancelled"] as const) {
   test(`${outcome} retains stage and rejection metadata, not malformed output or exception prose`, async () => {
     const evidence = create();

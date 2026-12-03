@@ -5,7 +5,17 @@ import { ControllerWorktreeCustody } from "./controller-worktree-custody.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import {
   type ActionReservation,
+  assertCheckoutPolicyNoticePayload,
   assertPublicationPayloadV2,
+  type CheckoutPolicyNotice,
+  type CheckoutPolicyNoticeAuthority,
+  type CheckoutPolicyNoticeClaim,
+  type CheckoutPolicyNoticeIdentity,
+  type CheckoutPolicyNoticePublication,
+  type CheckoutPolicyNoticeSafeCode,
+  type CheckoutPolicyNoticeState,
+  canonicalCheckoutPolicyNoticeIdentity,
+  checkoutPolicyNoticeConditionDigest,
   type LegacyPublicationPublisherAttestationCandidateV2,
   type LegacyPublicationPublisherAttestationRequestV2,
   type LegacyPublicationPublisherAttestationV2,
@@ -122,8 +132,617 @@ function parseStoredJson(value: string | null): JsonValue | undefined {
   return undefined;
 }
 
+type CheckoutNoticeRow = {
+  id: string;
+  condition_digest: string;
+  identity_version: 1;
+  purpose: "checkout_policy_notice";
+  github_host: string;
+  repository_id: string;
+  pull_request_number: number;
+  head_sha: string;
+  base_sha: string;
+  checkout_policy_digest: string;
+  reason_code: "checkout_policy_blocked";
+  blocked_inputs_digest: string;
+  action_key: string;
+  marker: string;
+  body: string;
+  body_digest: string;
+  template_version: number;
+  publication_target: "pr_comment";
+  publisher_user_id: string;
+  publisher_host: string;
+  publisher_login: string;
+  origin_block_receipt_id: string;
+  authorizing_block_receipt_id: string;
+  state: CheckoutPolicyNoticeState;
+  claim_token: string | null;
+  lease_expires_at: string | null;
+  post_fenced_at: string | null;
+  retry_count: number;
+  retry_limit: number;
+  retry_not_before: string | null;
+  first_absence_token: string | null;
+  first_absence_at: string | null;
+  authority_job_id: string;
+  authority_run_id: string;
+  authority_evidence_epoch: string;
+  authority_request_epoch: string | null;
+  authority_ci_fingerprint: string | null;
+  authority_review_config_id: string;
+  authority_policy_digest: string;
+  authority_observed_description_digest: string;
+  authority_projection_digest: string;
+  authority_request_authority: "assignment" | "auto_self" | "manual";
+};
+
+const checkoutNoticeSelectSql = `SELECT notices.*,
+  receipt.job_id AS authority_job_id, receipt.run_id AS authority_run_id,
+  receipt.evidence_epoch AS authority_evidence_epoch, receipt.request_epoch AS authority_request_epoch,
+  receipt.ci_fingerprint AS authority_ci_fingerprint, receipt.review_config_id AS authority_review_config_id,
+  receipt.policy_digest AS authority_policy_digest, receipt.observed_description_digest AS authority_observed_description_digest,
+  receipt.projection_digest AS authority_projection_digest, receipt.request_authority AS authority_request_authority
+  FROM review_checkout_policy_notices_v1 notices
+  JOIN review_checkout_policy_blocks_v1 receipt ON receipt.id = notices.authorizing_block_receipt_id`;
+
+function checkoutNoticeSeal(row: CheckoutNoticeRow): CheckoutPolicyNotice {
+  const identity: CheckoutPolicyNoticeIdentity = {
+    version: row.identity_version,
+    purpose: row.purpose,
+    githubHost: row.github_host,
+    repositoryId: row.repository_id,
+    pullRequestNumber: row.pull_request_number,
+    headSha: row.head_sha,
+    baseSha: row.base_sha,
+    checkoutPolicyDigest: row.checkout_policy_digest,
+    reasonCode: row.reason_code,
+    blockedInputsDigest: row.blocked_inputs_digest,
+  };
+  assertCheckoutPolicyNoticePayload(identity, row.action_key, row.marker, row.body, row.body_digest);
+  assertPublisherIdHost(row.publisher_user_id, row.publisher_host);
+  if (
+    checkoutPolicyNoticeConditionDigest(identity) !== row.condition_digest ||
+    row.publisher_host !== identity.githubHost ||
+    !isGitHubPublicationLogin(row.publisher_login) ||
+    row.publication_target !== "pr_comment" ||
+    !Number.isSafeInteger(row.template_version) ||
+    row.template_version < 1
+  )
+    throw new TypeError("invalid retained checkout policy notice seal");
+  return {
+    id: row.id,
+    identity,
+    conditionDigest: row.condition_digest,
+    actionKey: row.action_key,
+    marker: row.marker,
+    body: row.body,
+    bodyDigest: row.body_digest,
+    templateVersion: row.template_version,
+    publicationTarget: row.publication_target,
+    publisherUserId: row.publisher_user_id,
+    publisherHost: row.publisher_host,
+    publisherLogin: row.publisher_login,
+    originBlockReceiptId: row.origin_block_receipt_id,
+    authorizingBlockReceiptId: row.authorizing_block_receipt_id,
+    state: row.state,
+  };
+}
+
+function checkoutNoticeAuthority(row: CheckoutNoticeRow): CheckoutPolicyNoticeAuthority {
+  return {
+    jobId: row.authority_job_id,
+    runId: row.authority_run_id,
+    evidenceEpoch: row.authority_evidence_epoch,
+    ...(row.authority_request_epoch === null ? {} : { requestEpoch: row.authority_request_epoch }),
+    ...(row.authority_ci_fingerprint === null ? {} : { ciFingerprint: row.authority_ci_fingerprint }),
+    reviewConfigId: row.authority_review_config_id,
+    policyDigest: row.authority_policy_digest,
+    observedDescriptionDigest: row.authority_observed_description_digest,
+    projectionDigest: row.authority_projection_digest,
+    requestAuthority: row.authority_request_authority,
+  };
+}
+
+function checkoutNoticeBound(value: number): void {
+  if (!Number.isSafeInteger(value) || value < 1)
+    throw new TypeError("checkout notice bound must be a positive integer");
+}
+
+function checkoutNoticeSafeCode(code: CheckoutPolicyNoticeSafeCode): void {
+  if (
+    ![
+      "checkout_policy_notice_transient",
+      "checkout_policy_notice_ambiguous",
+      "checkout_policy_notice_stopped",
+      "checkout_policy_notice_authority_revoked",
+      "checkout_policy_notice_retry_exhausted",
+    ].includes(code)
+  )
+    throw new TypeError("checkout notice diagnostic must be a fixed safe code");
+}
+
+function checkoutNoticeTimestamp(value: string): void {
+  // GitHub may omit fractional seconds. Accept bounded RFC3339, but reject
+  // Date.parse normalization of impossible dates and non-time diagnostics.
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(
+      value,
+    ) ||
+    !Number.isFinite(Date.parse(value)) ||
+    new Date(`${value.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) !== value.slice(0, 10)
+  )
+    throw new TypeError("checkout notice timestamp must be a valid bounded RFC3339 time");
+}
+
 export class Repositories extends RepositoryWork {
   readonly controllerWorktrees = new ControllerWorktreeCustody(this.database);
+
+  private readCheckoutPolicyNotice(id: string): CheckoutNoticeRow | null {
+    return this.database.sqlite
+      .query<CheckoutNoticeRow, [string]>(`${checkoutNoticeSelectSql} WHERE notices.id = ?`)
+      .get(id);
+  }
+
+  /** Local durable authority only. The caller still owes a fresh remote check
+   * immediately before the final synchronous fence; SQLite cannot lock GitHub. */
+  private checkoutPolicyNoticeAuthorityCurrent(row: CheckoutNoticeRow): boolean {
+    if (this.activeOperatorStopForHead(row.repository_id, row.pull_request_number, row.head_sha) !== undefined)
+      return false;
+    const authority = this.database.sqlite
+      .query<
+        { request_epoch: string | null; request_authority: string },
+        [string]
+      >(`SELECT b.request_epoch, b.request_authority
+      FROM review_checkout_policy_notices_v1 n
+      JOIN review_checkout_policy_blocks_v1 b ON b.id = n.authorizing_block_receipt_id
+      JOIN review_jobs j ON j.id = b.job_id
+      JOIN review_runs r ON r.id = b.run_id AND r.job_id = j.id
+      JOIN repositories repo ON repo.id = b.repository_id
+      JOIN controller_worktree_custody_v1 c ON c.workspace_root = b.workspace_root AND c.checkout_name = b.checkout_name
+      JOIN review_description_snapshots d ON d.repository_id = b.repository_id AND d.pull_request_number = b.pull_request_number
+        AND d.head_sha = b.head_sha AND d.base_sha = b.base_sha AND d.observed_description_digest = b.observed_description_digest
+      WHERE n.id = ? AND b.repository_id = n.repository_id AND b.pull_request_number = n.pull_request_number
+        AND b.github_host = n.github_host AND b.github_host = n.publisher_host
+        AND b.head_sha = n.head_sha AND b.base_sha = n.base_sha AND b.checkout_policy_digest = n.checkout_policy_digest
+        AND b.reason_code = n.reason_code AND b.blocked_inputs_digest = n.blocked_inputs_digest
+        AND repo.provider = 'github' AND repo.github_host = b.github_host
+        AND (repo.review_config_id IS NULL OR repo.review_config_id = b.review_config_id)
+        AND (repo.policy_digest IS NULL OR repo.policy_digest = b.policy_digest)
+        AND j.repository_id = b.repository_id AND j.pull_request_number = b.pull_request_number
+        AND j.head_sha = b.head_sha AND j.base_sha = b.base_sha AND j.review_config_id = b.review_config_id
+        AND j.policy_digest = b.policy_digest AND j.evidence_epoch = b.evidence_epoch
+        AND j.request_epoch IS b.request_epoch AND j.ci_fingerprint IS b.ci_fingerprint
+        AND j.observed_description_digest = b.observed_description_digest AND j.projection_digest = b.projection_digest
+        AND j.request_authority = b.request_authority AND j.state = 'CANCELLED'
+        AND j.completion_code = 'checkout_policy_blocked' AND j.claim_token IS NULL
+        AND r.evidence_epoch = b.evidence_epoch AND r.request_epoch IS b.request_epoch AND r.ci_fingerprint IS b.ci_fingerprint
+        AND r.state = 'CANCELLED' AND r.outcome_kind = 'blocked' AND r.outcome_code = 'checkout_policy_blocked'
+        AND r.error IS NULL AND r.verdict IS NULL
+        AND r.attempt = (SELECT max(latest.attempt) FROM review_runs latest WHERE latest.job_id = j.id)
+        AND j.rowid = (SELECT latest.rowid FROM review_jobs latest
+          WHERE latest.repository_id = j.repository_id AND latest.pull_request_number = j.pull_request_number
+          ORDER BY latest.requested_at DESC, latest.rowid DESC LIMIT 1)
+        AND b.rowid = (SELECT max(latest.rowid) FROM review_checkout_policy_blocks_v1 latest
+          WHERE latest.repository_id = b.repository_id AND latest.pull_request_number = b.pull_request_number)
+        AND d.projection_digest = b.projection_digest
+        AND c.job_id = b.job_id AND c.claim_token = b.run_id AND c.repository_id = b.repository_id
+        AND c.pull_request_number = b.pull_request_number AND c.head_sha = b.head_sha AND c.base_sha = b.base_sha
+        AND c.evidence_epoch = b.evidence_epoch AND c.marker_digest = b.marker_digest AND c.execution_protocol = 1
+        AND c.state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')
+        AND NOT EXISTS (SELECT 1 FROM review_jobs live WHERE live.repository_id = b.repository_id
+          AND live.pull_request_number = b.pull_request_number AND live.state IN ('QUEUED','RUNNING'))
+        AND NOT EXISTS (SELECT 1 FROM completed_review_snapshots terminal
+          WHERE terminal.rowid = (SELECT max(latest.rowid) FROM completed_review_snapshots latest
+            WHERE latest.repository_id = b.repository_id AND latest.pull_request_number = b.pull_request_number)
+            AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed','merged','merged_with_fix')))
+            AND julianday(terminal.observed_at) >= julianday(j.requested_at))
+        AND NOT EXISTS (SELECT 1 FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id
+          WHERE i.channel = 'review' AND i.repository_id = b.repository_id AND i.pull_request_number = b.pull_request_number
+            AND lower(i.head_sha) = lower(b.head_sha) AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))
+        AND NOT EXISTS (SELECT 1 FROM review_requests other WHERE other.repository_id = b.repository_id
+          AND other.pull_request_number = b.pull_request_number AND other.cleared_at IS NULL AND lower(other.head_sha) <> lower(b.head_sha))
+        AND (b.request_authority = 'manual' OR EXISTS (
+          SELECT 1 FROM review_requests q WHERE q.repository_id = b.repository_id AND q.pull_request_number = b.pull_request_number
+            AND lower(q.head_sha) = lower(b.head_sha) AND q.request_authority = b.request_authority
+            AND COALESCE(q.request_epoch, q.requested_at, q.observed_at) = b.request_epoch
+            AND ((b.request_authority = 'assignment' AND q.cleared_at IS NULL)
+              OR (b.request_authority = 'auto_self' AND q.auto_self_review_user_id = n.publisher_user_id
+                AND q.auto_self_review_host = n.publisher_host))
+        ))
+        AND EXISTS (SELECT 1 FROM ci_snapshots ci WHERE ci.rowid = (
+          SELECT max(latest.rowid) FROM ci_snapshots latest WHERE latest.repository_id = b.repository_id
+            AND latest.pull_request_number = b.pull_request_number
+            AND (repo.review_config_id IS NULL OR latest.review_config_id IS NULL OR latest.review_config_id = repo.review_config_id)
+            AND (repo.policy_digest IS NULL OR latest.policy_digest IS NULL OR latest.policy_digest = repo.policy_digest))
+          AND lower(ci.head_sha) = lower(b.head_sha))
+        AND (b.request_authority = 'manual' OR repo.require_passed_ci = 0 OR EXISTS (
+          SELECT 1 FROM ci_snapshots claimed WHERE claimed.id = j.ci_snapshot_id
+            AND claimed.repository_id = b.repository_id AND claimed.pull_request_number = b.pull_request_number
+            AND claimed.head_sha = b.head_sha AND claimed.review_config_id = b.review_config_id AND claimed.policy_digest = b.policy_digest))
+    `)
+      .get(row.id);
+    if (authority === null) return false;
+    if (
+      authority.request_authority === "auto_self" &&
+      authority.request_epoch !==
+        makeAutoSelfReviewEpoch({
+          host: row.publisher_host,
+          userId: row.publisher_user_id,
+          repositoryId: row.repository_id,
+          pullRequestNumber: row.pull_request_number,
+          headSha: row.head_sha,
+        })
+    )
+      return false;
+    return !this.hasEffectiveFormalReview(
+      row.repository_id,
+      row.pull_request_number,
+      row.head_sha,
+      authority.request_epoch ?? undefined,
+    );
+  }
+
+  private stopRevokedCheckoutPolicyNotice(row: CheckoutNoticeRow): void {
+    if (row.post_fenced_at !== null || !["PENDING", "DEFERRED", "RESERVED"].includes(row.state)) return;
+    const timestamp = now();
+    this.database.sqlite
+      .query(`UPDATE review_checkout_policy_notices_v1 SET state = 'STOPPED',
+      claim_token = NULL, lease_expires_at = NULL, retry_not_before = NULL, stopped_at = ?,
+      last_code = 'checkout_policy_notice_authority_revoked', updated_at = ? WHERE id = ?`)
+      .run(timestamp, timestamp, row.id);
+  }
+
+  listPendingCheckoutPolicyNotices(limit = 100): readonly CheckoutPolicyNotice[] {
+    checkoutNoticeBound(limit);
+    const timestamp = now();
+    return this.database.sqlite
+      .query<CheckoutNoticeRow, [string, string, number]>(`${checkoutNoticeSelectSql}
+      WHERE notices.post_fenced_at IS NULL AND (
+        (notices.state IN ('PENDING','DEFERRED') AND (notices.retry_not_before IS NULL OR notices.retry_not_before <= ?))
+        OR (notices.state = 'RESERVED' AND notices.lease_expires_at <= ?)) ORDER BY notices.created_at, notices.id LIMIT ?`)
+      .all(timestamp, timestamp, limit)
+      .map(checkoutNoticeSeal);
+  }
+
+  listCheckoutPolicyNoticeReconciliationCandidates(limit = 100): readonly CheckoutPolicyNotice[] {
+    checkoutNoticeBound(limit);
+    return this.database.sqlite
+      .query<CheckoutNoticeRow, [string, number]>(`${checkoutNoticeSelectSql}
+      WHERE notices.state = 'AMBIGUOUS'
+        OR (notices.state IN ('POST_FENCED','RECONCILING') AND notices.lease_expires_at <= ?)
+      ORDER BY notices.updated_at, notices.id LIMIT ?`)
+      .all(now(), limit)
+      .map(checkoutNoticeSeal);
+  }
+
+  claimCheckoutPolicyNotice(id: string, leaseMs = DEFAULT_LEASE_MS): CheckoutPolicyNoticeClaim | null {
+    checkoutNoticeBound(leaseMs);
+    return this.database.transaction(() => {
+      const row = this.readCheckoutPolicyNotice(id);
+      const timestamp = now();
+      if (
+        !row ||
+        row.post_fenced_at !== null ||
+        !(
+          (["PENDING", "DEFERRED"].includes(row.state) &&
+            (row.retry_not_before === null || row.retry_not_before <= timestamp)) ||
+          (row.state === "RESERVED" && row.lease_expires_at !== null && row.lease_expires_at <= timestamp)
+        )
+      )
+        return null;
+      checkoutNoticeSeal(row);
+      if (!this.checkoutPolicyNoticeAuthorityCurrent(row)) {
+        this.stopRevokedCheckoutPolicyNotice(row);
+        return null;
+      }
+      const expiredReservation = row.state === "RESERVED";
+      if (row.retry_count + (expiredReservation ? 1 : 0) >= row.retry_limit) {
+        this.database.sqlite
+          .query(`UPDATE review_checkout_policy_notices_v1 SET state = 'STOPPED',
+          claim_token = NULL, lease_expires_at = NULL, retry_not_before = NULL, stopped_at = ?, retry_count = retry_limit,
+          last_code = 'checkout_policy_notice_retry_exhausted', updated_at = ? WHERE id = ?`)
+          .run(timestamp, timestamp, id);
+        return null;
+      }
+      const token = randomUUID();
+      const expiresAt = leaseExpiry(leaseMs);
+      checkoutNoticeTimestamp(expiresAt);
+      // Use the trigger's SQLite clock in this statement: a deadline that
+      // elapsed after calculation is a lost claim, not an invalid transition.
+      const updated = this.database.sqlite
+        .query(`UPDATE review_checkout_policy_notices_v1
+        SET state = 'RESERVED', claim_token = ?, lease_expires_at = ?, retry_not_before = NULL,
+          retry_count = retry_count + ?, updated_at = ?
+        WHERE id = ? AND state = ? AND claim_token IS ?
+          AND julianday(?) > julianday('now')
+          AND (state <> 'RESERVED' OR julianday(lease_expires_at) <= julianday('now'))
+          AND (state <> 'DEFERRED' OR julianday(retry_not_before) <= julianday('now'))`)
+        .run(token, expiresAt, expiredReservation ? 1 : 0, timestamp, id, row.state, row.claim_token, expiresAt);
+      if (updated.changes !== 1) return null;
+      return {
+        ...checkoutNoticeSeal({ ...row, state: "RESERVED" }),
+        authority: checkoutNoticeAuthority(row),
+        claimToken: token,
+        leaseExpiresAt: expiresAt,
+        claimKind: "delivery",
+      };
+    });
+  }
+
+  private matchCheckoutPolicyNoticeClaim(claim: CheckoutPolicyNoticeClaim): CheckoutNoticeRow | null {
+    const row = this.readCheckoutPolicyNotice(claim.id);
+    if (!row) return null;
+    const seal = checkoutNoticeSeal(row);
+    if (
+      row.claim_token !== claim.claimToken ||
+      row.lease_expires_at !== claim.leaseExpiresAt ||
+      row.lease_expires_at === null ||
+      row.lease_expires_at <= now() ||
+      !(claim.claimKind === "delivery"
+        ? ["RESERVED", "POST_FENCED"].includes(row.state)
+        : claim.claimKind === "reconciliation" && row.state === "RECONCILING")
+    )
+      return null;
+    try {
+      if (
+        canonicalCheckoutPolicyNoticeIdentity(claim.identity) !== canonicalCheckoutPolicyNoticeIdentity(seal.identity)
+      )
+        return null;
+    } catch {
+      return null;
+    }
+    for (const key of [
+      "id",
+      "conditionDigest",
+      "actionKey",
+      "marker",
+      "body",
+      "bodyDigest",
+      "templateVersion",
+      "publicationTarget",
+      "publisherUserId",
+      "publisherHost",
+      "publisherLogin",
+      "originBlockReceiptId",
+      "authorizingBlockReceiptId",
+    ] as const)
+      if (claim[key] !== seal[key]) return null;
+    const authority = checkoutNoticeAuthority(row);
+    for (const key of [
+      "jobId",
+      "runId",
+      "evidenceEpoch",
+      "requestEpoch",
+      "ciFingerprint",
+      "reviewConfigId",
+      "policyDigest",
+      "observedDescriptionDigest",
+      "projectionDigest",
+      "requestAuthority",
+    ] as const)
+      if (claim.authority?.[key] !== authority[key]) return null;
+    return row;
+  }
+
+  fenceCheckoutPolicyNotice(claim: CheckoutPolicyNoticeClaim): boolean {
+    return this.database.transaction(() => {
+      const row = this.matchCheckoutPolicyNoticeClaim(claim);
+      if (!row || claim.claimKind !== "delivery" || row.state !== "RESERVED" || row.post_fenced_at !== null)
+        return false;
+      if (!this.checkoutPolicyNoticeAuthorityCurrent(row)) {
+        this.stopRevokedCheckoutPolicyNotice(row);
+        return false;
+      }
+      const timestamp = now();
+      return (
+        this.database.sqlite
+          .query(`UPDATE review_checkout_policy_notices_v1 SET state = 'POST_FENCED',
+        post_fenced_at = ?, updated_at = ? WHERE id = ? AND state = 'RESERVED' AND claim_token = ?
+        AND julianday(lease_expires_at) > julianday('now') AND authorizing_block_receipt_id = ?`)
+          .run(timestamp, timestamp, row.id, claim.claimToken, claim.authorizingBlockReceiptId).changes === 1
+      );
+    });
+  }
+
+  confirmCheckoutPolicyNotice(
+    claim: CheckoutPolicyNoticeClaim,
+    publication: CheckoutPolicyNoticePublication,
+    provenance: "local_post" | "remote_recovered",
+  ): boolean {
+    if (provenance !== "local_post" && provenance !== "remote_recovered")
+      throw new TypeError("invalid checkout notice confirmation provenance");
+    return this.database.transaction(() => {
+      const row = this.matchCheckoutPolicyNoticeClaim(claim);
+      if (!row) return false;
+      if (
+        !(provenance === "local_post"
+          ? row.state === "POST_FENCED" && row.post_fenced_at !== null
+          : row.state === "RESERVED" || row.state === "POST_FENCED" || row.state === "RECONCILING")
+      )
+        return false;
+      if (
+        publication === null ||
+        typeof publication !== "object" ||
+        Object.keys(publication).some(
+          (key) => !["reviewId", "reviewHeadSha", "reviewState", "submittedAt", "body", "publication"].includes(key),
+        ) ||
+        !Number.isSafeInteger(publication.reviewId) ||
+        publication.reviewId < 1 ||
+        publication.reviewHeadSha !== row.head_sha ||
+        publication.reviewState !== "COMMENTED" ||
+        publication.publication !== "pr_comment" ||
+        publication.body !== row.body
+      )
+        throw new TypeError("checkout notice confirmation does not match its sealed native comment");
+      checkoutNoticeTimestamp(publication.submittedAt);
+      if (row.post_fenced_at === null && !this.checkoutPolicyNoticeAuthorityCurrent(row)) {
+        this.stopRevokedCheckoutPolicyNotice(row);
+        return false;
+      }
+      const timestamp = now();
+      // Remote recovery on an unfenced reservation records no invented fence.
+      // Fenced recovery deliberately ignores changed PR authority: it can only
+      // observe this immutable exact action, never grant another POST.
+      return (
+        this.database.sqlite
+          .query(`UPDATE review_checkout_policy_notices_v1 SET state = 'CONFIRMED',
+        confirmation_provenance = ?, review_id = ?, review_head_sha = ?, review_state = 'COMMENTED',
+        submitted_at = ?, confirmed_at = ?, claim_token = NULL, lease_expires_at = NULL, updated_at = ?
+        WHERE id = ? AND state = ? AND claim_token = ? AND julianday(lease_expires_at) > julianday('now')`)
+          .run(
+            provenance,
+            publication.reviewId,
+            publication.reviewHeadSha,
+            publication.submittedAt,
+            timestamp,
+            timestamp,
+            row.id,
+            row.state,
+            claim.claimToken,
+          ).changes === 1
+      );
+    });
+  }
+
+  deferCheckoutPolicyNotice(
+    claim: CheckoutPolicyNoticeClaim,
+    safeCode: CheckoutPolicyNoticeSafeCode,
+    retryAt: string,
+  ): boolean {
+    checkoutNoticeSafeCode(safeCode);
+    checkoutNoticeTimestamp(retryAt);
+    return this.database.transaction(() => {
+      const row = this.matchCheckoutPolicyNoticeClaim(claim);
+      if (!row || claim.claimKind !== "delivery" || row.state !== "RESERVED" || row.post_fenced_at !== null)
+        return false;
+      const exhausted = row.retry_count + 1 >= row.retry_limit;
+      const timestamp = now();
+      return (
+        this.database.sqlite
+          .query(`UPDATE review_checkout_policy_notices_v1 SET state = ?,
+        retry_count = retry_count + 1, retry_not_before = ?, stopped_at = ?, last_code = ?,
+        claim_token = NULL, lease_expires_at = NULL, updated_at = ?
+        WHERE id = ? AND state = 'RESERVED' AND claim_token = ? AND julianday(lease_expires_at) > julianday('now')`)
+          .run(
+            exhausted ? "STOPPED" : "DEFERRED",
+            exhausted ? null : retryAt,
+            exhausted ? timestamp : null,
+            exhausted ? "checkout_policy_notice_retry_exhausted" : safeCode,
+            timestamp,
+            row.id,
+            claim.claimToken,
+          ).changes === 1
+      );
+    });
+  }
+
+  markCheckoutPolicyNoticeAmbiguous(claim: CheckoutPolicyNoticeClaim, safeCode: CheckoutPolicyNoticeSafeCode): boolean {
+    checkoutNoticeSafeCode(safeCode);
+    return this.database.transaction(() => {
+      const row = this.matchCheckoutPolicyNoticeClaim(claim);
+      if (!row || row.post_fenced_at === null || !["POST_FENCED", "RECONCILING"].includes(row.state)) return false;
+      const timestamp = now();
+      return (
+        this.database.sqlite
+          .query(`UPDATE review_checkout_policy_notices_v1 SET state = 'AMBIGUOUS',
+        claim_token = NULL, lease_expires_at = NULL, last_code = ?, updated_at = ?
+        WHERE id = ? AND state = ? AND claim_token = ? AND julianday(lease_expires_at) > julianday('now')`)
+          .run(safeCode, timestamp, row.id, row.state, claim.claimToken).changes === 1
+      );
+    });
+  }
+
+  claimCheckoutPolicyNoticeReconciliation(id: string, leaseMs = DEFAULT_LEASE_MS): CheckoutPolicyNoticeClaim | null {
+    checkoutNoticeBound(leaseMs);
+    return this.database.transaction(() => {
+      const row = this.readCheckoutPolicyNotice(id);
+      const timestamp = now();
+      if (
+        !row ||
+        row.post_fenced_at === null ||
+        !(
+          row.state === "AMBIGUOUS" ||
+          (["POST_FENCED", "RECONCILING"].includes(row.state) &&
+            row.lease_expires_at !== null &&
+            row.lease_expires_at <= timestamp)
+        )
+      )
+        return null;
+      checkoutNoticeSeal(row);
+      const token = randomUUID();
+      const expiresAt = leaseExpiry(leaseMs);
+      checkoutNoticeTimestamp(expiresAt);
+      // Use the trigger's SQLite clock in this statement: a deadline that
+      // elapsed after calculation is a lost claim, not an invalid transition.
+      const updated = this.database.sqlite
+        .query(`UPDATE review_checkout_policy_notices_v1
+        SET state = 'RECONCILING', claim_token = ?, lease_expires_at = ?, updated_at = ?
+        WHERE id = ? AND state = ? AND claim_token IS ?
+          AND julianday(?) > julianday('now')
+          AND (state = 'AMBIGUOUS' OR julianday(lease_expires_at) <= julianday('now'))`)
+        .run(token, expiresAt, timestamp, id, row.state, row.claim_token, expiresAt);
+      if (updated.changes !== 1) return null;
+      return {
+        ...checkoutNoticeSeal({ ...row, state: "RECONCILING" }),
+        authority: checkoutNoticeAuthority(row),
+        claimToken: token,
+        leaseExpiresAt: expiresAt,
+        claimKind: "reconciliation",
+      };
+    });
+  }
+
+  /** Each invocation requires a complete, independently fresh exact-action
+   * remote absence observation. A partial listing is never absence evidence. */
+  observeCheckoutPolicyNoticeAbsent(claim: CheckoutPolicyNoticeClaim): "inconclusive" | "absent" | "conflict" {
+    return this.database.transaction(() => {
+      const row = this.matchCheckoutPolicyNoticeClaim(claim);
+      if (
+        !row ||
+        claim.claimKind !== "reconciliation" ||
+        row.state !== "RECONCILING" ||
+        row.post_fenced_at === null ||
+        row.first_absence_token === claim.claimToken
+      )
+        return "conflict";
+      const timestamp = now();
+      const first = row.first_absence_token === null;
+      const updated = this.database.sqlite
+        .query(`UPDATE review_checkout_policy_notices_v1 SET state = ?,
+        first_absence_token = COALESCE(first_absence_token, ?), first_absence_at = COALESCE(first_absence_at, ?),
+        absent_at = ?, claim_token = NULL, lease_expires_at = NULL, updated_at = ?
+        WHERE id = ? AND state = 'RECONCILING' AND claim_token = ? AND julianday(lease_expires_at) > julianday('now')`)
+        .run(
+          first ? "AMBIGUOUS" : "ABSENT",
+          claim.claimToken,
+          timestamp,
+          first ? null : timestamp,
+          timestamp,
+          row.id,
+          claim.claimToken,
+        );
+      return updated.changes === 1 ? (first ? "inconclusive" : "absent") : "conflict";
+    });
+  }
+
+  stopCheckoutPolicyNotice(claim: CheckoutPolicyNoticeClaim, safeCode: CheckoutPolicyNoticeSafeCode): boolean {
+    checkoutNoticeSafeCode(safeCode);
+    return this.database.transaction(() => {
+      const row = this.matchCheckoutPolicyNoticeClaim(claim);
+      if (!row || claim.claimKind !== "delivery" || row.state !== "RESERVED" || row.post_fenced_at !== null)
+        return false;
+      const timestamp = now();
+      return (
+        this.database.sqlite
+          .query(`UPDATE review_checkout_policy_notices_v1 SET state = 'STOPPED',
+        stopped_at = ?, last_code = ?, claim_token = NULL, lease_expires_at = NULL, retry_not_before = NULL, updated_at = ?
+        WHERE id = ? AND state = 'RESERVED' AND claim_token = ? AND julianday(lease_expires_at) > julianday('now')`)
+          .run(timestamp, safeCode, timestamp, row.id, claim.claimToken).changes === 1
+      );
+    });
+  }
 
   /** Explicit operator-attested binding of a legacy NULL host; daemon start also binds one on its own. */
   bindLegacyRepositoryHostV1(input: LegacyRepositoryHostBindingRequestV1): LegacyRepositoryHostBindingV1 {
@@ -239,9 +858,11 @@ export class Repositories extends RepositoryWork {
         // Establish only the operator-attested host needed for recovery. Policy
         // reconciliation would cancel the live owner of the unresolved POST.
         const bound = this.database.sqlite
-          .query("UPDATE repositories SET github_host = ? WHERE id = ? AND github_host IS NULL")
-          .run(input.toHost, current.id).changes;
-        if (bound !== 1) throw new Error("Legacy host binding repository changed concurrently");
+          .query<{ id: string }, [string, string]>(
+            "UPDATE repositories SET github_host = ? WHERE id = ? AND github_host IS NULL RETURNING id",
+          )
+          .get(input.toHost, current.id);
+        if (bound === null) throw new Error("Legacy host binding repository changed concurrently");
       } else {
         if (
           !this.reconcileRepositoryPolicy(
@@ -385,15 +1006,20 @@ export class Repositories extends RepositoryWork {
       for (const row of superseded) {
         const reason = "superseded_evidence_epoch";
         const action = this.database.sqlite
-          .query(`UPDATE action_reservations SET state = 'RELEASED', released_at = ?, updated_at = ?,
-            claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ?`)
-          .run(timestamp, timestamp, reason, row.action_id);
+          .query<
+            { id: string },
+            string[]
+          >(`UPDATE action_reservations SET state = 'RELEASED', released_at = ?, updated_at = ?,
+            claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? RETURNING id`)
+          .get(timestamp, timestamp, reason, row.action_id);
         const intent = this.database.sqlite
-          .query(`UPDATE review_publication_intents SET state = 'RELEASED', released_at = ?, updated_at = ?,
-            retry_not_before = NULL, last_error = ? WHERE id = ?`)
-          .run(timestamp, timestamp, reason, row.intent_id);
-        if (action.changes !== 1 || intent.changes !== 1)
-          throw new Error("superseded native publication retirement conflict");
+          .query<
+            { id: string },
+            string[]
+          >(`UPDATE review_publication_intents SET state = 'RELEASED', released_at = ?, updated_at = ?,
+            retry_not_before = NULL, last_error = ? WHERE id = ? RETURNING id`)
+          .get(timestamp, timestamp, reason, row.intent_id);
+        if (action === null || intent === null) throw new Error("superseded native publication retirement conflict");
       }
       return superseded.length;
     });
@@ -852,7 +1478,7 @@ export class Repositories extends RepositoryWork {
         ) {
           const timestamp = now();
           const transferred = this.database.sqlite
-            .query(`UPDATE action_reservations SET owner_claim_token = ?,
+            .query<{ id: string }, (string | null)[]>(`UPDATE action_reservations SET owner_claim_token = ?,
               state = CASE WHEN state = 'RELEASED' THEN 'PENDING' ELSE state END,
               released_at = NULL, updated_at = ?
               WHERE id = ? AND owner_job_id = ? AND owner_job_epoch = ? AND owner_claim_token IS ?
@@ -861,8 +1487,8 @@ export class Repositories extends RepositoryWork {
                 AND EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = publication_intent_id
                   AND i.state IN ('PENDING','DEFERRED','RELEASED'))
                 AND NOT EXISTS (SELECT 1 FROM review_jobs old WHERE old.id = owner_job_id
-                  AND old.claim_token = owner_claim_token AND old.state = 'RUNNING' AND old.lease_expires_at > ?)`)
-            .run(
+                  AND old.claim_token = owner_claim_token AND old.state = 'RUNNING' AND old.lease_expires_at > ?) RETURNING id`)
+            .get(
               input.nativeAuthority.jobClaimToken,
               timestamp,
               actionId,
@@ -871,14 +1497,14 @@ export class Repositories extends RepositoryWork {
               owner?.owner_claim_token ?? null,
               timestamp,
             );
-          if (transferred.changes !== 1) throw new PublicationIdentityConflictError();
+          if (transferred === null) throw new PublicationIdentityConflictError();
           if (action.state === "RELEASED") {
             const rearmed = this.database.sqlite
-              .query(
-                "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
+              .query<{ id: string }, string[]>(
+                "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED' RETURNING id",
               )
-              .run(timestamp, intentId);
-            if (rearmed.changes !== 1) throw new PublicationIdentityConflictError();
+              .get(timestamp, intentId);
+            if (rearmed === null) throw new PublicationIdentityConflictError();
             action.state = "PENDING";
           }
         }
@@ -912,16 +1538,16 @@ export class Repositories extends RepositoryWork {
       ) {
         const timestamp = now();
         const rearmedAction = this.database.sqlite
-          .query(
-            "UPDATE action_reservations SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED' AND publication_target IS NULL AND post_fenced_at IS NULL",
+          .query<{ id: string }, string[]>(
+            "UPDATE action_reservations SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED' AND publication_target IS NULL AND post_fenced_at IS NULL RETURNING id",
           )
-          .run(timestamp, action.id);
+          .get(timestamp, action.id);
         const rearmedIntent = this.database.sqlite
-          .query(
-            "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
+          .query<{ id: string }, string[]>(
+            "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED' RETURNING id",
           )
-          .run(timestamp, intentId);
-        if (rearmedAction.changes !== 1 || rearmedIntent.changes !== 1)
+          .get(timestamp, intentId);
+        if (rearmedAction === null || rearmedIntent === null)
           throw new Error("unfenced publication action rearm CAS failed");
       }
       if (sealedReleasedPublisher) {
@@ -994,7 +1620,10 @@ export class Repositories extends RepositoryWork {
       }
       const token = randomUUID();
       const updated = this.database.sqlite
-        .query(`UPDATE action_reservations SET state = 'RESERVED', claim_token = ?, reserved_at = ?, heartbeat_at = ?, lease_expires_at = ?, owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ?, updated_at = ?
+        .query<
+          { id: string },
+          (string | null)[]
+        >(`UPDATE action_reservations SET state = 'RESERVED', claim_token = ?, reserved_at = ?, heartbeat_at = ?, lease_expires_at = ?, owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ?, updated_at = ?
         WHERE id = ? AND publication_intent_id = ? AND publication_target IS NULL AND state IN ('PENDING','DEFERRED')
           AND EXISTS (SELECT 1 FROM review_publication_intents AS intents JOIN repositories ON repositories.id = intents.repository_id
             WHERE intents.id = ? AND intents.state IN ('PENDING','DEFERRED')
@@ -1014,8 +1643,8 @@ export class Repositories extends RepositoryWork {
                 AND jobs.observed_description_digest = intents.observed_description_digest
                 AND jobs.projection_digest = intents.projection_digest))
               AND jobs.state = 'RUNNING' AND jobs.claim_token IS NOT NULL AND jobs.lease_expires_at > ?
-          ))`)
-        .run(
+          )) RETURNING id`)
+        .get(
           token,
           timestamp,
           timestamp,
@@ -1037,7 +1666,7 @@ export class Repositories extends RepositoryWork {
           owner?.jobClaimToken ?? null,
           timestamp,
         );
-      if (updated.changes !== 1) return null;
+      if (updated === null) return null;
       this.database.sqlite
         .query(
           "UPDATE review_publication_intents SET state = 'ACTIVE', updated_at = ? WHERE id = ? AND state IN ('PENDING','DEFERRED')",
@@ -1142,7 +1771,10 @@ export class Repositories extends RepositoryWork {
       });
       return (
         this.database.sqlite
-          .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, publication_protocol = 'github_review_v1', post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL,
+          .query<
+            { id: string },
+            string[]
+          >(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, publication_protocol = 'github_review_v1', post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL,
         detail_json = json_patch(?, json_object('projectedRequestEpochAtFence',
           CASE WHEN action_reservations.owner_job_id IS NOT NULL THEN ${projectedRequestEpochAtFenceSql} END)), updated_at = ?
       WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND action_key = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ? AND lease_expires_at > ?
@@ -1281,8 +1913,8 @@ export class Repositories extends RepositoryWork {
                   ))
               )
             )
-        )`)
-          .run(
+        ) RETURNING id`)
+          .get(
             input.target,
             timestamp,
             fenceDetail,
@@ -1300,7 +1932,7 @@ export class Repositories extends RepositoryWork {
             input.publisherUserId,
             input.publisherHost,
             timestamp,
-          ).changes === 1
+          ) !== null
       );
     });
   }
@@ -1315,11 +1947,11 @@ export class Repositories extends RepositoryWork {
     const timestamp = now();
     return this.database.transaction(() => {
       const changed = this.database.sqlite
-        .query(
-          "UPDATE action_reservations SET state = 'DEFERRED', claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, last_error = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ?",
+        .query<{ id: string }, string[]>(
+          "UPDATE action_reservations SET state = 'DEFERRED', claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, last_error = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ? RETURNING id",
         )
-        .run(error, timestamp, actionId, intentId, claimToken).changes;
-      if (changed !== 1) return false;
+        .get(error, timestamp, actionId, intentId, claimToken);
+      if (changed === null) return false;
       this.database.sqlite
         .query(
           "UPDATE review_publication_intents SET state = 'DEFERRED', retry_count = retry_count + 1, retry_not_before = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'ACTIVE'",
@@ -1333,11 +1965,11 @@ export class Repositories extends RepositoryWork {
     const timestamp = now();
     return this.database.transaction(() => {
       const changed = this.database.sqlite
-        .query(
-          "UPDATE action_reservations SET state = 'RELEASED', released_at = ?, claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ?",
+        .query<{ id: string }, string[]>(
+          "UPDATE action_reservations SET state = 'RELEASED', released_at = ?, claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ? RETURNING id",
         )
-        .run(timestamp, timestamp, actionId, intentId, claimToken).changes;
-      if (changed !== 1) return false;
+        .get(timestamp, timestamp, actionId, intentId, claimToken);
+      if (changed === null) return false;
       this.database.sqlite
         .query(
           "UPDATE review_publication_intents SET state = 'RELEASED', released_at = ?, updated_at = ? WHERE id = ? AND state = 'ACTIVE'",
@@ -1362,10 +1994,10 @@ export class Repositories extends RepositoryWork {
           );
     return (
       this.database.sqlite
-        .query(
-          `UPDATE action_reservations SET state = 'AMBIGUOUS', claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, detail_json = COALESCE(${actionDetailRetainingProjectedRequestEpochAtFenceSql}, detail_json), updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'POST_FENCED' AND publication_target = ?`,
+        .query<{ id: string }, (string | null)[]>(
+          `UPDATE action_reservations SET state = 'AMBIGUOUS', claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, detail_json = COALESCE(${actionDetailRetainingProjectedRequestEpochAtFenceSql}, detail_json), updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'POST_FENCED' AND publication_target = ? RETURNING id`,
         )
-        .run(replacement, timestamp, actionId, intentId, target).changes === 1
+        .get(replacement, timestamp, actionId, intentId, target) !== null
     );
   }
 
@@ -1386,9 +2018,12 @@ export class Repositories extends RepositoryWork {
     return this.database.transaction(() => {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
       const changed = this.database.sqlite
-        .query(`UPDATE action_reservations SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ?, detail_json = ${actionDetailRetainingProjectedRequestEpochAtFenceSql}
-        WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND state = 'POST_FENCED' AND publication_target = ? AND publication_protocol = 'github_review_v1'`)
-        .run(
+        .query<
+          { id: string },
+          string[]
+        >(`UPDATE action_reservations SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ?, detail_json = ${actionDetailRetainingProjectedRequestEpochAtFenceSql}
+        WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND state = 'POST_FENCED' AND publication_target = ? AND publication_protocol = 'github_review_v1' RETURNING id`)
+        .get(
           timestamp,
           timestamp,
           confirmationDetail,
@@ -1396,14 +2031,14 @@ export class Repositories extends RepositoryWork {
           input.intentId,
           input.identityDigest,
           input.publicationTarget,
-        ).changes;
-      if (changed !== 1) return false;
+        );
+      if (changed === null) return false;
       const intentChanged = this.database.sqlite
-        .query(
-          "UPDATE review_publication_intents SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE'",
+        .query<{ id: string }, string[]>(
+          "UPDATE review_publication_intents SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE' RETURNING id",
         )
-        .run(timestamp, timestamp, input.intentId, input.identityDigest).changes;
-      if (intentChanged !== 1) return false;
+        .get(timestamp, timestamp, input.intentId, input.identityDigest);
+      if (intentChanged === null) return false;
       const proof = this.database.sqlite
         .query<
           {
@@ -1456,10 +2091,13 @@ export class Repositories extends RepositoryWork {
         ...review,
       });
       const jobCompleted = this.database.sqlite
-        .query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
-        WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)`)
-        .run(timestamp, proof.owner_job_id, proof.owner_job_epoch, proof.owner_claim_token).changes;
-      if (jobCompleted !== 1) throw new Error("confirmed publication did not complete its exact owner job");
+        .query<
+          { id: string },
+          (string | null)[]
+        >(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
+        WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?) RETURNING id`)
+        .get(timestamp, proof.owner_job_id, proof.owner_job_epoch, proof.owner_claim_token);
+      if (jobCompleted === null) throw new Error("confirmed publication did not complete its exact owner job");
       const runCompleted = this.database.sqlite
         .query(`UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, verdict = ?, detail_json = ?, error = NULL,
         outcome_kind = 'completed_publication', outcome_code = 'publication_confirmed', phase = 'publication'
@@ -1773,10 +2411,10 @@ export class Repositories extends RepositoryWork {
           const timestamp = now();
           const claimed =
             this.database.sqlite
-              .query(
-                "UPDATE action_reservations SET state = 'RECONCILING', reconciliation_token = ?, reconciliation_lease_expires_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND (state = 'AMBIGUOUS' OR (state = 'RECONCILING' AND reconciliation_lease_expires_at <= ?))",
+              .query<{ id: string }, string[]>(
+                "UPDATE action_reservations SET state = 'RECONCILING', reconciliation_token = ?, reconciliation_lease_expires_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND (state = 'AMBIGUOUS' OR (state = 'RECONCILING' AND reconciliation_lease_expires_at <= ?)) RETURNING id",
               )
-              .run(
+              .get(
                 token,
                 leaseExpiry(DEFAULT_LEASE_MS),
                 timestamp,
@@ -1785,7 +2423,7 @@ export class Repositories extends RepositoryWork {
                 row.identity_digest,
                 row.publication_target,
                 timestamp,
-              ).changes === 1;
+              ) !== null;
           if (!claimed) return [];
           return [
             {
@@ -1880,10 +2518,10 @@ export class Repositories extends RepositoryWork {
             absenceObservedAt: timestamp,
           });
           const deferred = this.database.sqlite
-            .query(
-              `UPDATE action_reservations SET state = 'AMBIGUOUS', reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, detail_json = ${actionDetailRetainingProjectedRequestEpochAtFenceSql}, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ?`,
+            .query<{ id: string }, string[]>(
+              `UPDATE action_reservations SET state = 'AMBIGUOUS', reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, detail_json = ${actionDetailRetainingProjectedRequestEpochAtFenceSql}, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ? RETURNING id`,
             )
-            .run(
+            .get(
               absenceDetail,
               timestamp,
               input.actionId,
@@ -1892,15 +2530,18 @@ export class Repositories extends RepositoryWork {
               input.publicationTarget,
               input.reconciliationToken,
             );
-          return deferred.changes === 1 ? "inconclusive" : "conflict";
+          return deferred !== null ? "inconclusive" : "conflict";
         }
       }
       const state =
         input.observation === "MATCH" ? "CONFIRMED" : input.observation === "NOT_OBSERVED" ? "ABSENT" : "AMBIGUOUS";
       const result = this.database.sqlite
-        .query(`UPDATE action_reservations SET state = ?, reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, confirmed_at = CASE WHEN ? = 'CONFIRMED' THEN ? ELSE confirmed_at END, absent_at = CASE WHEN ? = 'ABSENT' THEN ? ELSE absent_at END, updated_at = ?
-        WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ?`)
-        .run(
+        .query<
+          { id: string },
+          string[]
+        >(`UPDATE action_reservations SET state = ?, reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, confirmed_at = CASE WHEN ? = 'CONFIRMED' THEN ? ELSE confirmed_at END, absent_at = CASE WHEN ? = 'ABSENT' THEN ? ELSE absent_at END, updated_at = ?
+        WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ? RETURNING id`)
+        .get(
           state,
           state,
           timestamp,
@@ -1913,7 +2554,7 @@ export class Repositories extends RepositoryWork {
           input.publicationTarget,
           input.reconciliationToken,
         );
-      if (result.changes !== 1) return "conflict";
+      if (result === null) return "conflict";
       if (state === "ABSENT")
         this.settlePublicationAbsentV2(
           input.actionId,
@@ -1973,11 +2614,11 @@ export class Repositories extends RepositoryWork {
         )
           throw new Error("native publication reconciliation lacks exact owner authority");
         const intent = this.database.sqlite
-          .query(
-            "UPDATE review_publication_intents SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE'",
+          .query<{ id: string }, string[]>(
+            "UPDATE review_publication_intents SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE' RETURNING id",
           )
-          .run(timestamp, timestamp, input.intentId, input.identityDigest);
-        if (intent.changes !== 1) throw new Error("publication reconciliation intent conflict");
+          .get(timestamp, timestamp, input.intentId, input.identityDigest);
+        if (intent === null) throw new Error("publication reconciliation intent conflict");
         if (authority.channel === "review" && authority.owner_job_id !== null && authority.owner_job_epoch !== null) {
           if (authority.owner_claim_token === null)
             throw new Error("native publication reconciliation owner run is absent");
@@ -2198,10 +2839,10 @@ export class Repositories extends RepositoryWork {
         .query<{ id: string }, string[]>(`SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition})`)
         .all(...leaseParameters);
       const recoveredReviewJobs = this.database.sqlite
-        .query(
-          `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition})`,
+        .query<{ id: string }, string[]>(
+          `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) RETURNING id`,
         )
-        .run(at, ...leaseParameters).changes;
+        .all(at, ...leaseParameters).length;
       for (const job of abandoned) this.notifyReviewFailed(job.id, "runtime_recovery", at);
       const outboxError = "Dispatcher lease expired during recovery";
       const recoveredOutboxMessages = this.database.sqlite
@@ -2221,10 +2862,10 @@ export class Repositories extends RepositoryWork {
         )
         .all(...(leaseParameters as [string]));
       const ambiguousActions = this.database.sqlite
-        .query(
-          `UPDATE action_reservations SET state = 'DEFERRED', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, updated_at = ? WHERE ${reservationCondition}`,
+        .query<{ id: string }, string[]>(
+          `UPDATE action_reservations SET state = 'DEFERRED', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, updated_at = ? WHERE ${reservationCondition} RETURNING id`,
         )
-        .run(at, ...leaseParameters).changes;
+        .all(at, ...leaseParameters).length;
       for (const row of deferredIntentIds)
         this.database.sqlite
           .query(

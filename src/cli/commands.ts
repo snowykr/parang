@@ -227,7 +227,7 @@ const controlCommands: readonly OperationalCommand[] = [
     summary: "Show the last locally observed PR head, disposition and review history without requesting a review.",
     details: [
       "Read-only daemon data: never fetches GitHub, registers repositories or admits reviews. Remote access and current remote head are not checked.",
-      "Distinguishes never_seen, registered_no_review, stale_head, ambiguous_head, active, queued, completed, failed and stopped.",
+      "Distinguishes never_seen, registered_no_review, stale_head, ambiguous_head, active, queued, completed, failed, stopped and blocked.",
       "Equal-time conflicting request and CI observations have an ambiguous head and no current job; remote head is not inferred.",
       "Current job is the newest request for the observed head, independent of history pagination; completed does not guarantee publication.",
       "History defaults to 20 jobs (1..500), newest requests first; offset defaults to 0. Old-head jobs remain evidence, not current status.",
@@ -280,7 +280,7 @@ const controlCommands: readonly OperationalCommand[] = [
     usage: "review list [--repo <id>] [--state <state>] [--limit <n>] [--offset <n>]",
     summary: "List review jobs, optionally filtered by repository and state.",
     details: [
-      "States: QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED. Newest requests first; filters apply before pagination.",
+      "States: QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED, BLOCKED. Newest requests first; filters apply before pagination.",
       "Default limit is 200 (1..500); offset defaults to 0. review show looks up a known id regardless of page boundaries.",
     ],
     operation: "review.list",
@@ -290,7 +290,7 @@ const controlCommands: readonly OperationalCommand[] = [
       option(
         "state",
         "Filter by review-job state",
-        enumValue(["QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"]),
+        enumValue(["QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED", "BLOCKED"]),
         "state",
       ),
       option("limit", "Maximum jobs (default 200)", integerValue(1, 500), "1..500"),

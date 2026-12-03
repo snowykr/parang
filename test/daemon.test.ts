@@ -19,7 +19,7 @@ import {
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
 import { parseConfig } from "../src/config/load.js";
-import type { ParangConfig } from "../src/config/types.js";
+import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
 import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { RateLimitGate } from "../src/github-user/rate-limit.js";
@@ -40,9 +40,10 @@ import {
   publicationMarkerV2,
   type ReviewIdentity,
   ReviewIngressPayloadConflictError,
+  type ReviewJob,
 } from "../src/storage/repository-types.js";
-import { migrations } from "../src/storage/schema.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
+import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 // Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
@@ -177,10 +178,16 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
       source: "poll",
     });
     recordCurrentCiSnapshot(repositories, repository.id, 7, headSha, "PENDING", undefined, true);
-    const runtime: ControlPlaneRuntime = {
+    const runtime: ControlPlaneRuntime & {
+      processCheckoutPolicyNotices: (signal: AbortSignal) => Promise<void>;
+    } = {
       reconciliationIntervalMs: 120_000,
       reconcilePublications: async () => {
         calls.push("publications");
+      },
+      processCheckoutPolicyNotices: async (signal) => {
+        expect(signal.aborted).toBeFalse();
+        calls.push("checkout-notices");
       },
       discoverOpenPullRequests: async (_repository, pass) => {
         calls.push("open");
@@ -219,7 +226,7 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
     };
     stop = startControlPlaneLifecycle(repositories, runtime);
     await stop.startupReady;
-    expect(calls).toEqual(["publications", "completed", "open", "ci"]);
+    expect(calls).toEqual(["publications", "completed", "open", "ci", "checkout-notices"]);
     calls.length = 0;
     const controls = createDashboardControls(
       repositories,
@@ -231,7 +238,7 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
     expect(controls.repositories?.refresh).toBe(stop.refresh);
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
     await controls.repositories!.refresh!();
-    expect(calls).toEqual(["publications", "open", "completed", "ci"]);
+    expect(calls).toEqual(["publications", "open", "completed", "ci", "checkout-notices"]);
     expect(repositories.dashboardStatus().completedReviews).toMatchObject([
       { repositoryId: repository.id, pullRequestNumber: 8, headSha, reviewState: "APPROVED" },
     ]);
@@ -241,12 +248,379 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
     expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
     calls.length = 0;
     await stop.refresh();
-    expect(calls).toEqual(["publications", "open", "completed", "ci"]);
+    expect(calls).toEqual(["publications", "open", "completed", "ci", "checkout-notices"]);
   } finally {
     await stop?.();
     database.close();
   }
 });
+
+test("checkout notice lifecycle coalesces manual refresh with tracked startup and drains its own shutdown signal", async () => {
+  const database = new ParangDatabase(":memory:");
+  const release = Promise.withResolvers<void>();
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  let calls = 0;
+  let active = 0;
+  let maximumActive = 0;
+  const signals: AbortSignal[] = [];
+  try {
+    stop = startControlPlaneLifecycle(new Repositories(database), {
+      refreshCi: async () => undefined,
+      reconciliationIntervalMs: 5,
+      processCheckoutPolicyNotices: async (signal: AbortSignal) => {
+        calls++;
+        active++;
+        maximumActive = Math.max(maximumActive, active);
+        signals.push(signal);
+        try {
+          if (calls === 1) await release.promise;
+          else
+            await new Promise<void>((resolve) => {
+              if (signal.aborted) resolve();
+              else signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+        } finally {
+          active--;
+        }
+      },
+    });
+    // Bound the phase-1 absence check instead of waiting forever for a missing hook.
+    for (let tick = 0; calls === 0 && tick < 50; tick++) await Bun.sleep(2);
+    expect(calls).toBe(1);
+    const first = stop.refresh();
+    const second = stop.refresh();
+    expect(first).toBe(second);
+    release.resolve();
+    await stop.startupReady;
+    for (let tick = 0; calls < 2 && tick < 50; tick++) await Bun.sleep(2);
+    expect(calls).toBe(2);
+    expect(active).toBe(1);
+    await stop();
+    await first;
+    expect(active).toBe(0);
+    expect(maximumActive).toBe(1);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]).toBe(signals[1]);
+    expect(signals[0]!.aborted).toBeTrue();
+    const stoppedCalls = calls;
+    await stop.refresh();
+    await Bun.sleep(20);
+    expect(calls).toBe(stoppedCalls);
+  } finally {
+    release.resolve();
+    await stop?.();
+    database.close();
+  }
+});
+
+test("checkout notice lifecycle runs on the existing periodic pass after independent failure and stops polling", async () => {
+  const database = new ParangDatabase(":memory:");
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  let calls = 0;
+  let active = 0;
+  let maximumActive = 0;
+  const diagnostics: string[] = [];
+  try {
+    stop = startControlPlaneLifecycle(new Repositories(database), {
+      refreshCi: async () => undefined,
+      reconciliationIntervalMs: 5,
+      diagnose: ({ component }) => diagnostics.push(component),
+      processCheckoutPolicyNotices: async (signal: AbortSignal) => {
+        expect(signal.aborted).toBeFalse();
+        calls++;
+        active++;
+        maximumActive = Math.max(maximumActive, active);
+        try {
+          await Bun.sleep(10);
+          if (calls === 1) throw new Error("inconclusive checkout notice pass");
+        } finally {
+          active--;
+        }
+      },
+    });
+    await stop.startupReady;
+    expect(calls).toBe(1);
+    expect(diagnostics).toEqual(["reconciliation"]);
+    for (let tick = 0; calls < 2 && tick < 50; tick++) await Bun.sleep(2);
+    expect(calls).toBeGreaterThanOrEqual(2);
+    await stop();
+    expect(active).toBe(0);
+    expect(maximumActive).toBe(1);
+    const stoppedCalls = calls;
+    await Bun.sleep(20);
+    expect(calls).toBe(stoppedCalls);
+  } finally {
+    await stop?.();
+    database.close();
+  }
+});
+
+test("checkout notice lifecycle skips gated startup and aborts before a pending earlier stage can reach notice work", async () => {
+  const database = new ParangDatabase(":memory:");
+  const gate = new RateLimitGate();
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  let noticeCalls = 0;
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  try {
+    gate.recordBlocked("rest_primary");
+    stop = startControlPlaneLifecycle(new Repositories(database), {
+      refreshCi: async () => undefined,
+      reconciliationIntervalMs: 120_000,
+      rateLimitGate: gate,
+      reconcilePublications: async () => {
+        entered.resolve();
+        await release.promise;
+      },
+      processCheckoutPolicyNotices: async () => {
+        noticeCalls++;
+      },
+    });
+    await stop.startupReady;
+    expect(noticeCalls).toBe(0);
+    gate.recordSuccess(gate.generation());
+    const refreshing = stop.refresh();
+    await entered.promise;
+    const stopping = stop();
+    release.resolve();
+    await stopping;
+    await refreshing;
+    expect(noticeCalls).toBe(0);
+  } finally {
+    release.resolve();
+    await stop?.();
+    database.close();
+  }
+});
+
+test("waiting mergeability lifecycle fairly polls request-only candidates without CI writes or scheduling toggles", async () => {
+  const database = new ParangDatabase(":memory:");
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    seedRepositories(repositories, [{ ...repository, enabled: true }]);
+    for (let number = 1; number <= 6; number++)
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: "a".repeat(40),
+        source: "poll",
+        requestedAt: "2026-12-01T00:00:00.000Z",
+        requestEpoch: "2026-12-01T00:00:00.000Z",
+        requestAuthority: "assignment",
+      });
+    const seen: number[] = [];
+    const runtime = {
+      reconciliationIntervalMs: 120_000,
+      refreshCi: async () => undefined,
+      refreshWaitingMergeability: async (
+        _repository: RepositoryConfig,
+        authority: NonNullable<ReturnType<Repositories["captureWaitingMergeabilityAuthority"]>>,
+      ) => {
+        seen.push(authority.pullRequestNumber);
+        repositories.commitWaitingMergeabilityIfCurrent(authority, {
+          headSha: authority.headSha,
+          baseSha: "b".repeat(40),
+          mergeability: "CONFLICTING",
+          observedAt: new Date().toISOString(),
+        });
+      },
+    };
+    stop = startControlPlaneLifecycle(repositories, runtime);
+    await stop.startupReady;
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.length).toBeLessThanOrEqual(4);
+    for (let pass = 0; pass < 4; pass++) await stop.refresh();
+    expect(new Set(seen)).toEqual(new Set([1, 2, 3, 4, 5, 6]));
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    const before = seen.length;
+    await stop();
+    await stop.refresh();
+    expect(seen.length).toBe(before);
+  } finally {
+    await stop?.();
+    database.close();
+  }
+});
+
+test("waiting mergeability lifecycle invalidates successful siblings discarded by a manual refresh group failure", async () => {
+  const database = new ParangDatabase(":memory:");
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    seedRepositories(repositories, [{ ...repository, requirePassedCi: true }]);
+    const baseSha = "b".repeat(40);
+    const headSha = "a".repeat(40);
+    const stored = repositories.getRepository(repository.id);
+    if (!stored?.reviewConfigId) throw new Error("expected seeded review policy identity");
+    const capturedReviewConfigId = stored.reviewConfigId;
+    const description = createDescriptionObservationV1({
+      title: "Manual group",
+      body: "Authenticated fixture description",
+    });
+    for (const number of [71, 72]) {
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      });
+      const queued = repositories.recordCiAndEnqueue(
+        repository.id,
+        number,
+        headSha,
+        "PASSED",
+        undefined,
+        {
+          baseSha,
+          reviewConfigId: stored.reviewConfigId,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+        false,
+        false,
+        0,
+        undefined,
+        undefined,
+        "manual",
+      );
+      if (!queued || queued.state !== "QUEUED") throw new Error("expected genuine queued sibling");
+      const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, number, headSha);
+      if (!authority || authority.baseSha !== baseSha)
+        throw new Error("expected admitted manual exact-base display authority");
+      expect(
+        repositories.commitWaitingMergeabilityIfCurrent(authority, {
+          headSha,
+          baseSha,
+          mergeability: "CONFLICTING",
+          observedAt: new Date().toISOString(),
+        }),
+      ).toBe("applied");
+    }
+    const beforeCi = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    let calls = 0;
+    let buffered: CiObservation | undefined;
+    const ready = Promise.withResolvers<void>();
+    stop = startControlPlaneLifecycle(repositories, {
+      reconciliationIntervalMs: 120_000,
+      refreshCiBatch: async () => new Map(),
+      refreshCi: async (_repository, number) => {
+        calls++;
+        if (number === 72) {
+          await ready.promise;
+          throw new Error("manual sibling remote failure");
+        }
+        const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, number, headSha);
+        if (!authority) throw new Error("expected original successful-sibling display capture");
+        buffered = {
+          repositoryId: repository.id,
+          pullRequestNumber: number,
+          headSha,
+          status: "PASSED",
+          baseSha,
+          reviewConfigId: capturedReviewConfigId,
+          ciSnapshotCursor: repositories.captureCiObservationCursor(repository.id, number),
+          requestAuthority: "manual",
+          waitingMergeability: {
+            authority,
+            observation: {
+              headSha,
+              baseSha,
+              mergeability: "CONFLICTING",
+              observedAt: new Date().toISOString(),
+            },
+          },
+        };
+        ready.resolve();
+        return buffered;
+      },
+    });
+    await stop.startupReady;
+    expect(calls).toBe(2);
+    expect(buffered?.waitingMergeability?.observation.mergeability).toBe("CONFLICTING");
+    expect(buffered?.waitingMergeability?.authority.expectedDisplayCursor).toBeDefined();
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
+    expect(
+      database.sqlite
+        .query("SELECT mergeability FROM pull_request_mergeability_display_v1 ORDER BY pull_request_number")
+        .all(),
+    ).toEqual([{ mergeability: null }, { mergeability: null }]);
+    expect(database.sqlite.query("SELECT state FROM review_jobs ORDER BY pull_request_number").all()).toEqual([
+      { state: "QUEUED" },
+      { state: "QUEUED" },
+    ]);
+  } finally {
+    await stop?.();
+    database.close();
+  }
+});
+
+for (const grouped of [false, true]) {
+  test(`waiting mergeability capture failure preserves lifecycle ${grouped ? "grouped" : "single"} CI refresh`, async () => {
+    const database = new ParangDatabase(":memory:");
+    let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+    let restoreCapture = () => {};
+    try {
+      const repositories = new Repositories(database);
+      seedRepositories(repositories, [{ ...repository, requirePassedCi: true }]);
+      const stored = repositories.getRepository(repository.id);
+      if (!stored?.reviewConfigId) throw new Error("expected current fixture policy");
+      const currentReviewConfigId = stored.reviewConfigId;
+      const queued = repositories.recordCiAndEnqueue(
+        repository.id,
+        81,
+        headSha,
+        "PASSED",
+        undefined,
+        { baseSha, reviewConfigId: stored.reviewConfigId },
+        false,
+        false,
+        0,
+        undefined,
+        undefined,
+        "manual",
+      );
+      if (!queued || queued.state !== "QUEUED") throw new Error("expected admitted queued fixture job");
+      const capture = spyOn(repositories, "captureWaitingMergeabilityAuthority").mockImplementation(() => {
+        throw new Error("display-only capture unavailable");
+      });
+      restoreCapture = () => capture.mockRestore();
+      let refreshes = 0;
+      stop = startControlPlaneLifecycle(repositories, {
+        reconciliationIntervalMs: 120_000,
+        ...(grouped ? { refreshCiBatch: async () => new Map() } : {}),
+        refreshCi: async () => {
+          refreshes++;
+          return {
+            repositoryId: repository.id,
+            pullRequestNumber: 81,
+            headSha,
+            baseSha,
+            reviewConfigId: currentReviewConfigId,
+            requestAuthority: "manual",
+            status: "PENDING",
+            sourceUrl: "https://ci.example/fresh",
+          };
+        },
+      });
+      await stop.startupReady;
+      expect(refreshes).toBe(1);
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(
+        database.sqlite.query("SELECT status, source_url FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+      ).toEqual({ status: "PENDING", source_url: "https://ci.example/fresh" });
+      expect(repositories.getActiveReviewJobForHead(repository.id, 81, headSha)?.id).toBe(queued.id);
+    } finally {
+      restoreCapture();
+      await stop?.();
+      database.close();
+    }
+  });
+}
 
 test("manual refresh during startup queues one forced follow-up and coalesces callers", async () => {
   const database = new ParangDatabase(":memory:");
@@ -1031,7 +1405,7 @@ test("a start repairs repositories without changing history or operational setti
 for (const scheduling of ["disabled", "removed"] as const) {
   // Historical automatic self-review admission required this permission to be ON.
   for (const historicalPermission of [true]) {
-    test(`v96 to v97 startup preserves admitted auto-self work when ${scheduling} with historical permission ${historicalPermission}`, async () => {
+    test(`v96 to current schema startup preserves admitted auto-self work when ${scheduling} with historical permission ${historicalPermission}`, async () => {
       const directory = mkdtempSync(join(tmpdir(), "parang-v96-auto-self-startup-"));
       const path = join(directory, "parang.sqlite");
       let legacy: Database | undefined;
@@ -1136,20 +1510,73 @@ for (const scheduling of ["disabled", "removed"] as const) {
           observedDescriptionDigest: description.observedDescriptionDigest,
           projectionDigest: description.projection.projectionDigest,
         };
-        const admitted = repositories.recordCiAndEnqueue(
-          settings.id,
-          7,
-          headSha,
-          "PASSED",
-          undefined,
-          identity,
-          false,
-          false,
-          17,
+        // Seed the exact historical admission shape, not today's admission
+        // guards: the actual v96 schema intentionally has no v98 block latch.
+        // This first passing observation has no CI revocation to bind, so its
+        // evidence epoch is the canonical exact request/config/description tuple.
+        const snapshotId = `v96-auto-self-ci-${scheduling}-${historicalPermission}`;
+        const evidenceEpoch = canonicalJsonSha256({
+          repositoryId: settings.id,
+          pullRequestNumber: 7,
+          headSha: headSha.toLowerCase(),
+          baseSha: baseSha.toLowerCase(),
+          reviewConfigId: oldReviewConfigId,
+          policyDigest,
+          requestEpoch,
           ciFingerprint,
-          identity,
-          "auto_self",
-        );
+          observedDescriptionDigest: description.observedDescriptionDigest.toLowerCase(),
+          projectionDigest: description.projection.projectionDigest.toLowerCase(),
+        });
+        const admitted: ReviewJob = {
+          id: `v96-auto-self-job-${scheduling}-${historicalPermission}`,
+          repositoryId: settings.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          reviewConfigId: oldReviewConfigId,
+          state: "QUEUED",
+          priority: 17,
+          requestedAt: timestamp,
+          requestAuthority: "auto_self",
+          requestEpoch,
+          evidenceEpoch,
+          ciFingerprint,
+          policyDigest,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        };
+        const historicalDatabase = database;
+        historicalDatabase.transaction(() => {
+          historicalDatabase.sqlite
+            .query(`INSERT INTO ci_snapshots (
+            id, repository_id, pull_request_number, head_sha, status, observed_at,
+            source_url, running, authorization_fingerprint, review_config_id, policy_digest
+          ) VALUES (?, ?, ?, ?, 'PASSED', ?, NULL, 0, ?, ?, ?)`)
+            .run(snapshotId, settings.id, 7, headSha, timestamp, ciFingerprint, oldReviewConfigId, policyDigest);
+          historicalDatabase.sqlite
+            .query(`INSERT INTO review_jobs (
+            id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, ci_snapshot_id,
+            state, priority, requested_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest,
+            observed_description_digest, projection_digest, request_authority
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, 'auto_self')`)
+            .run(
+              admitted.id,
+              settings.id,
+              7,
+              headSha,
+              baseSha,
+              oldReviewConfigId,
+              snapshotId,
+              admitted.priority,
+              admitted.requestedAt,
+              evidenceEpoch,
+              requestEpoch,
+              ciFingerprint,
+              policyDigest,
+              description.observedDescriptionDigest,
+              description.projection.projectionDigest,
+            );
+        });
         expect(admitted).toMatchObject({
           state: "QUEUED",
           reviewConfigId: oldReviewConfigId,
@@ -1160,8 +1587,27 @@ for (const scheduling of ["disabled", "removed"] as const) {
           policyDigest,
           priority: 17,
         });
-        if (!admitted) throw new Error("expected v96 auto-self admission before scheduling was disabled");
         const admittedBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(admitted.id);
+        if (!admittedBefore) throw new Error("expected v96 auto-self admission before scheduling was disabled");
+        expect(admittedBefore).toMatchObject({
+          id: admitted.id,
+          repository_id: settings.id,
+          pull_request_number: 7,
+          head_sha: headSha,
+          base_sha: baseSha,
+          review_config_id: oldReviewConfigId,
+          ci_snapshot_id: snapshotId,
+          state: "QUEUED",
+          priority: 17,
+          requested_at: timestamp,
+          evidence_epoch: evidenceEpoch,
+          request_epoch: requestEpoch,
+          ci_fingerprint: ciFingerprint,
+          policy_digest: policyDigest,
+          observed_description_digest: description.observedDescriptionDigest,
+          projection_digest: description.projection.projectionDigest,
+          request_authority: "auto_self",
+        });
         if (scheduling === "disabled") {
           // Model the v96 public update: scheduling never rotated its old canonical identity.
           expect(
@@ -1202,15 +1648,31 @@ for (const scheduling of ["disabled", "removed"] as const) {
         expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
           version: 96,
         });
+        expect(
+          database.sqlite
+            .query(`SELECT name FROM sqlite_master WHERE type = 'table'
+          AND name IN ('review_checkout_policy_blocks_v1', 'review_checkout_policy_notices_v1')`)
+            .all(),
+        ).toEqual([]);
         expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
         database.close();
         database = undefined;
 
         database = new ParangDatabase(path);
         repositories = new Repositories(database);
+        expect(SCHEMA_VERSION).toBe(100);
         expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+          version: SCHEMA_VERSION,
+        });
+        expect(database.sqlite.query("SELECT version FROM schema_migrations WHERE version = 97").get()).toEqual({
           version: 97,
         });
+        expect(
+          database.sqlite
+            .query<{ name: string }, []>("PRAGMA table_info(repositories)")
+            .all()
+            .some(({ name }) => name === "comment_on_self_review"),
+        ).toBeFalse();
         expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(admitted.id)).toEqual(
           admittedBefore,
         );
@@ -3984,6 +4446,173 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
     database.close();
   }
 });
+
+for (const scenario of ["unchanged", "changed authority", "display store failure"] as const) {
+  test(`waiting mergeability edited webhook retains original evidence after ${scenario} CI reconciliation`, async () => {
+    const database = new ParangDatabase(":memory:");
+    let restoreCommit = () => {};
+    try {
+      const settings = { ...repositorySettings, externalId: "acme/widget", useWebhook: true, requirePassedCi: true };
+      const configured = {
+        ...settings,
+        githubHost: "github.com",
+        reviewConfigId: policyReviewConfigId(settings, "github.com"),
+        policyDigest: gjcReviewPolicyDigest(),
+      };
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(configured);
+      const epoch = "2026-08-25T00:00:00.000Z";
+      const before = createDescriptionObservationV1({ title: "Title", body: "Original description" });
+      const refreshedDescription =
+        scenario === "changed authority"
+          ? createDescriptionObservationV1({ title: "Title", body: "Edited authenticated description" })
+          : before;
+      repositories.upsertReviewRequest({
+        repositoryId: configured.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: epoch,
+        requestEpoch: epoch,
+        requestAuthority: "assignment",
+      });
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: configured.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: before.observedDescriptionDigest,
+        projectionDigest: before.projection.projectionDigest,
+        projection: before.projection,
+      });
+      const fingerprint = "f".repeat(64);
+      const identity = {
+        baseSha,
+        reviewConfigId: configured.reviewConfigId,
+        policyDigest: configured.policyDigest,
+        requestEpoch: epoch,
+        ciFingerprint: fingerprint,
+        observedDescriptionDigest: before.observedDescriptionDigest,
+        projectionDigest: before.projection.projectionDigest,
+      };
+      const queued = repositories.recordCiAndEnqueue(
+        configured.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        identity,
+        false,
+        false,
+        0,
+        fingerprint,
+        identity,
+        "assignment",
+      );
+      if (!queued || queued.state !== "QUEUED") throw new Error("expected genuine automatic queued edit fixture");
+      const original = repositories.captureWaitingMergeabilityAuthority(configured.id, 7, headSha);
+      if (!original || original.baseSha !== baseSha) throw new Error("expected original job-backed display authority");
+      const commit = spyOn(repositories, "commitWaitingMergeabilityIfCurrent");
+      restoreCommit = () => commit.mockRestore();
+      if (scenario === "display store failure")
+        commit.mockImplementation(() => {
+          throw new Error("display store unavailable");
+        });
+      const observedAt = new Date().toISOString();
+      let refreshed: CiObservation | undefined;
+      const processed = spyOn(repositories, "markWebhookProcessed");
+      const restoreDisplayCommit = restoreCommit;
+      restoreCommit = () => {
+        processed.mockRestore();
+        restoreDisplayCommit();
+      };
+      await dispatchDaemonWebhook(
+        repositories,
+        {
+          automaticReviewEligibility: async () => ({
+            requested: true,
+            requestEpoch: epoch,
+            requestAuthority: "assignment",
+          }),
+          refreshCi: async () => {
+            refreshed = {
+              repositoryId: configured.id,
+              pullRequestNumber: 7,
+              headSha,
+              baseSha,
+              reviewConfigId: configured.reviewConfigId,
+              policyDigest: configured.policyDigest,
+              status: "PENDING",
+              running: false,
+              requestEpoch: epoch,
+              requestAuthority: "assignment",
+              ciSnapshotCursor: repositories.captureCiObservationCursor(configured.id, 7),
+              ciFingerprint: fingerprint,
+              observedDescriptionDigest: refreshedDescription.observedDescriptionDigest,
+              projectionDigest: refreshedDescription.projection.projectionDigest,
+              intentProjection: refreshedDescription.projection,
+              waitingMergeability: {
+                authority: original,
+                observation: { headSha, baseSha, mergeability: "CONFLICTING", observedAt },
+              },
+            };
+            return refreshed;
+          },
+          executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+        },
+        {
+          deliveryId: `waiting-edited-${scenario}`,
+          event: "pull_request",
+          payload: {
+            action: "edited",
+            number: 7,
+            repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
+            pull_request: {
+              number: 7,
+              head: { sha: headSha },
+              base: { sha: baseSha },
+              title: "ignored webhook title",
+              body: "ignored webhook body",
+            },
+            sender: { login: "owner" },
+          },
+        },
+      );
+      const refreshedDisplay = refreshed?.waitingMergeability?.observation;
+      if (!refreshedDisplay) throw new Error("expected original refreshed display observation");
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(commit.mock.calls[0]![0]).toBe(original);
+      expect(commit.mock.calls[0]![1]).toBe(refreshedDisplay);
+      expect(database.sqlite.query("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
+        status: "PENDING",
+      });
+      expect(processed).toHaveBeenCalledTimes(1);
+      expect(processed.mock.calls[0]![0]).toBe(`waiting-edited-${scenario}`);
+      const display = database.sqlite
+        .query<{ mergeability: string | null }, []>(
+          "SELECT mergeability FROM pull_request_mergeability_display_v1 WHERE pull_request_number = 7",
+        )
+        .get();
+      expect(display?.mergeability ?? null).toBe(scenario === "unchanged" ? "CONFLICTING" : null);
+      if (scenario === "changed authority") {
+        expect(commit.mock.results[0]?.value).toBe("stale");
+        expect(repositories.getActiveReviewJobForHead(configured.id, 7, headSha)).toBeUndefined();
+        expect(
+          database.sqlite
+            .query("SELECT state, completion_code, observed_description_digest FROM review_jobs WHERE id = ?")
+            .get(queued.id),
+        ).toEqual({
+          state: "CANCELLED",
+          completion_code: "description_changed",
+          observed_description_digest: before.observedDescriptionDigest,
+        });
+      }
+    } finally {
+      restoreCommit();
+      database.close();
+    }
+  });
+}
 
 test("edited lifecycle ignores generic ingress and is idempotent for unchanged description identity", async () => {
   const database = new ParangDatabase(":memory:");

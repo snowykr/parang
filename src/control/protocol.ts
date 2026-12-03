@@ -1,5 +1,5 @@
 import type { DashboardJob } from "../http/dashboard.js";
-import type { DashboardCancellationTarget, JobState } from "../storage/repository-types.js";
+import type { DashboardCancellationTarget, PublicReviewState } from "../storage/repository-types.js";
 
 export const controlPath = "/control/v1";
 
@@ -54,7 +54,11 @@ export interface ControlService {
 export type ControlReviewJob = Omit<DashboardJob, "pullRequestUrl"> & {
   readonly pullRequestUrl: string | null;
   readonly cancellation: DashboardCancellationTarget | null;
-  readonly latestAttempt?: { readonly number: number; readonly state: string; readonly verdict: string | null };
+  readonly latestAttempt?: {
+    readonly number: number;
+    readonly state: Exclude<PublicReviewState, "QUEUED">;
+    readonly verdict: string | null;
+  };
   readonly publication?: {
     readonly id: string;
     readonly state: string;
@@ -64,7 +68,7 @@ export type ControlReviewJob = Omit<DashboardJob, "pullRequestUrl"> & {
 };
 export interface ControlReviewFilter {
   readonly repositoryId?: string;
-  readonly state?: JobState;
+  readonly state?: PublicReviewState;
   readonly pullRequestNumber?: number;
   readonly headSha?: string;
   readonly limit?: number;

@@ -3505,12 +3505,14 @@ test(
       w.observeRequest();
       const admitted = processCiObservation(w.repositories, (await w.control.refreshCi(w.configured, 7, HEAD_A))!);
       const jobId = admitted.job!.id;
-      // The account is renamed on GitHub while the review runs: the configured login pin no longer matches.
-      w.session.hook = () => {
-        w.live.account = { ...w.live.account, login: "renamed-reviewer" };
-      };
       const states: string[] = [];
       for (let run = 0; run < 6 && w.job(jobId)?.state !== "FAILED"; run += 1) {
+        // Keep pre-checkout authentication valid; fail each attempt only after
+        // analysis, at the publication preflight this scenario exercises.
+        w.live.account = { ...w.live.account, login: "reviewer" };
+        w.session.hook = () => {
+          w.live.account = { ...w.live.account, login: "renamed-reviewer" };
+        };
         elapseDeferral(w);
         expect(await w.work()).toEqual({ ran: true });
         states.push(`${w.job(jobId)?.state}:${w.job(jobId)?.completion_code}`);
