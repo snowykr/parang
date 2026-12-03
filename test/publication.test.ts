@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import * as checkoutPolicyPublisher from "../src/github-user/publisher.js";
 import { publishVerdict, reconcilePublishedVerdict } from "../src/github-user/publisher.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -1218,4 +1219,414 @@ test("the publication boundary redacts credential-shaped bodies that no renderer
     kind: "MATCH",
     publication: { body: expected },
   });
+});
+
+const checkoutPolicyMarker = `<!-- parang:blocked.v1:${"e".repeat(64)} -->`;
+const checkoutPolicyBody = `Checkout blocked by repository policy.\n\nReported by parang\n${checkoutPolicyMarker}`;
+const checkoutPolicyEndpoint = `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/reviews`;
+
+function checkoutPolicyRecord(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 701,
+    body: checkoutPolicyBody,
+    user: { id: "123", login: "renamed-owner" },
+    state: "COMMENTED",
+    commit_id: headSha,
+    submitted_at: requestEpoch,
+    ...overrides,
+  };
+}
+
+// Preserve the actual decimal token, including IDs that cannot round-trip through Number.
+function checkoutPolicyJson(value: unknown): string {
+  return JSON.stringify(value).replace(/"id":"([1-9][0-9]*)"/g, '"id":$1');
+}
+
+function checkoutPolicyFixture(
+  options: {
+    pages?: string;
+    readback?: string;
+    postResponse?: string;
+    identity?: { id: string; login: string } | null;
+    identityError?: unknown;
+    discoveryError?: unknown;
+    postError?: unknown;
+    readbackError?: unknown;
+  } = {},
+) {
+  const calls: string[] = [];
+  const posts: string[] = [];
+  const result = (stdout: string) => ({ exitCode: 0, stdout, stderr: "" });
+  const api = gateway(async (args, stdin) => {
+    if (args.includes("POST")) {
+      calls.push("POST");
+      posts.push(String(stdin));
+      expect(args).toEqual(["api", checkoutPolicyEndpoint, "--method", "POST", "--input", "-"]);
+      if (options.postError) throw options.postError;
+      return result(options.postResponse ?? checkoutPolicyJson(checkoutPolicyRecord()));
+    }
+    if (args[1] === checkoutPolicyEndpoint) {
+      calls.push("discovery");
+      expect(args).toEqual(["api", checkoutPolicyEndpoint, "--method", "GET", "--paginate", "--slurp"]);
+      if (options.discoveryError) throw options.discoveryError;
+      return result(options.pages ?? "[[]]");
+    }
+    calls.push("readback");
+    expect(args).toEqual(["api", `${checkoutPolicyEndpoint}/701`, "--method", "GET"]);
+    if (options.readbackError) throw options.readbackError;
+    return result(options.readback ?? checkoutPolicyJson(checkoutPolicyRecord()));
+  });
+  api.verifyUser = async () => {
+    calls.push("identity");
+    if (options.identityError) throw options.identityError;
+    // Deliberately allow a malformed runtime identity to exercise fail-closed discovery.
+    return (options.identity === undefined ? { id: "123", login: "owner" } : options.identity)!;
+  };
+  return { api, calls, posts };
+}
+
+test("checkout policy COMMENT authenticates complete discovery, fences once, and reads back the exact native review", async () => {
+  const fixture = checkoutPolicyFixture({
+    pages: checkoutPolicyJson([[checkoutPolicyRecord({ body: "Unrelated review" })], []]),
+  });
+  const result = await checkoutPolicyPublisher.publishCheckoutPolicyComment(
+    fixture.api,
+    pr,
+    checkoutPolicyBody,
+    "123",
+    async (...args: unknown[]) => {
+      expect(args).toEqual([]);
+      fixture.calls.push("authority");
+      await Promise.resolve();
+      fixture.calls.push("authority-complete");
+    },
+    (...args: unknown[]) => {
+      expect(args).toEqual([]);
+      fixture.calls.push("fence");
+      queueMicrotask(() => fixture.calls.push("fence-microtask"));
+    },
+  );
+  expect(result).toEqual({
+    kind: "published",
+    publication: {
+      body: checkoutPolicyBody,
+      publication: "pr_comment",
+      reviewId: 701,
+      reviewHeadSha: headSha,
+      reviewState: "COMMENTED",
+      submittedAt: requestEpoch,
+    },
+  });
+  expect(fixture.posts).toEqual([JSON.stringify({ event: "COMMENT", body: checkoutPolicyBody, commit_id: headSha })]);
+  expect(fixture.calls).toEqual([
+    "identity",
+    "discovery",
+    "authority",
+    "authority-complete",
+    "fence",
+    "POST",
+    "fence-microtask",
+    "readback",
+  ]);
+  // No verdict, analysis, issue-comment endpoint, or formal-review selection is part of this API.
+  expect("verdict" in (result as { publication: object }).publication).toBe(false);
+});
+
+test("checkout policy recovery uses the stable lossless publisher ID across login renames without a local fence", async () => {
+  for (const publisherId of ["123", "900719925474099312345"]) {
+    const record = checkoutPolicyRecord({ user: { id: publisherId, login: "old-login" } });
+    const fixture = checkoutPolicyFixture({
+      identity: { id: publisherId, login: "new-login" },
+      pages: checkoutPolicyJson([[], [record]]),
+    });
+    await expect(
+      checkoutPolicyPublisher.reconcileCheckoutPolicyComment(fixture.api, pr, checkoutPolicyBody, publisherId),
+    ).resolves.toMatchObject({
+      kind: "MATCH",
+      publication: { reviewId: 701, reviewState: "COMMENTED", body: checkoutPolicyBody, publication: "pr_comment" },
+    });
+    fixture.calls.length = 0;
+    const forbidden = () => {
+      throw new Error("Recovery must not fabricate local authority or a POST fence");
+    };
+    await expect(
+      checkoutPolicyPublisher.publishCheckoutPolicyComment(
+        fixture.api,
+        pr,
+        checkoutPolicyBody,
+        publisherId,
+        async () => forbidden(),
+        forbidden,
+      ),
+    ).resolves.toMatchObject({ kind: "recovered", publication: { reviewId: 701, reviewState: "COMMENTED" } });
+    expect(fixture.calls).toEqual(["identity", "discovery"]);
+    expect(fixture.posts).toEqual([]);
+  }
+});
+
+test("checkout policy fresh publication confirms a lossless large publisher ID in native GET readback", async () => {
+  const publisherId = "900719925474099312345";
+  const fixture = checkoutPolicyFixture({
+    identity: { id: publisherId, login: "new-login" },
+    readback: checkoutPolicyJson(checkoutPolicyRecord({ user: { id: publisherId, login: "old-login" } })),
+  });
+  await expect(
+    checkoutPolicyPublisher.publishCheckoutPolicyComment(
+      fixture.api,
+      pr,
+      checkoutPolicyBody,
+      publisherId,
+      async () => {},
+      () => {},
+    ),
+  ).resolves.toMatchObject({ kind: "published", publication: { reviewId: 701, reviewState: "COMMENTED" } });
+  expect(fixture.posts).toHaveLength(1);
+  expect(fixture.calls.at(-1)).toBe("readback");
+});
+
+test("checkout policy only complete authenticated validated absence is NOT_OBSERVED", async () => {
+  for (const pages of ["[[]]", checkoutPolicyJson([[checkoutPolicyRecord({ body: "Unrelated review" })], []])]) {
+    const fixture = checkoutPolicyFixture({ pages });
+    await expect(
+      checkoutPolicyPublisher.reconcileCheckoutPolicyComment(fixture.api, pr, checkoutPolicyBody, "123"),
+    ).resolves.toEqual({ kind: "NOT_OBSERVED" });
+    expect(fixture.calls).toEqual(["identity", "discovery"]);
+    expect(fixture.posts).toEqual([]);
+  }
+});
+
+test("checkout policy conflicting same-marker history and incomplete pages are inconclusive, never absence or a POST", async () => {
+  const exact = checkoutPolicyRecord();
+  const cases: Record<string, string> = {
+    duplicates: checkoutPolicyJson([[exact], [checkoutPolicyRecord({ id: 702 })]]),
+    "wrong body": checkoutPolicyJson([
+      [checkoutPolicyRecord({ body: checkoutPolicyBody.replace("Checkout blocked", "Changed template") })],
+    ]),
+    "old template": checkoutPolicyJson([
+      [checkoutPolicyRecord({ body: `Old notice template\n${checkoutPolicyMarker}` })],
+    ]),
+    "wrong head": checkoutPolicyJson([[checkoutPolicyRecord({ commit_id: "f".repeat(40) })]]),
+    "wrong principal": checkoutPolicyJson([[checkoutPolicyRecord({ user: { id: "456", login: "owner" } })]]),
+    "unknown actor": checkoutPolicyJson([[checkoutPolicyRecord({ user: null })]]),
+    "missing actor ID": checkoutPolicyJson([[checkoutPolicyRecord({ user: { login: "owner" } })]]),
+    "string actor ID": JSON.stringify([[exact]]),
+    "multiple markers": checkoutPolicyJson([
+      [checkoutPolicyRecord({ body: `${checkoutPolicyBody}\n<!-- parang:blocked.v1:${"f".repeat(64)} -->` })],
+    ]),
+    "wrong state": checkoutPolicyJson([[checkoutPolicyRecord({ state: "APPROVED" })]]),
+    dismissed: checkoutPolicyJson([[checkoutPolicyRecord({ state: "DISMISSED" })]]),
+    "invalid ID": checkoutPolicyJson([[checkoutPolicyRecord({ id: 0 })]]),
+    "invalid time": checkoutPolicyJson([[checkoutPolicyRecord({ submitted_at: "not-a-time" })]]),
+    "match plus wrong principal": checkoutPolicyJson([[exact], [checkoutPolicyRecord({ id: 702, user: null })]]),
+    "missing pages": "[]",
+    "flat response": checkoutPolicyJson([exact]),
+    "partial page": checkoutPolicyJson([[exact], null]),
+    "unreadable record": "[[null]]",
+    "truncated JSON": "[[",
+  };
+  for (const [name, pages] of Object.entries(cases)) {
+    const fixture = checkoutPolicyFixture({ pages });
+    const reconciled = await checkoutPolicyPublisher.reconcileCheckoutPolicyComment(
+      fixture.api,
+      pr,
+      checkoutPolicyBody,
+      "123",
+    );
+    expect({ name, kind: reconciled.kind }).toEqual({ name, kind: "INCONCLUSIVE" });
+    let authority = 0;
+    let fences = 0;
+    const published = await checkoutPolicyPublisher.publishCheckoutPolicyComment(
+      fixture.api,
+      pr,
+      checkoutPolicyBody,
+      "123",
+      async () => {
+        authority += 1;
+      },
+      () => {
+        fences += 1;
+      },
+    );
+    expect({ name, kind: published.kind, authority, fences, posts: fixture.posts }).toEqual({
+      name,
+      kind: "inconclusive",
+      authority: 0,
+      fences: 0,
+      posts: [],
+    });
+  }
+});
+
+test("checkout policy unverified identity or failed discovery cannot authorize a first POST", async () => {
+  for (const options of [
+    { identity: null },
+    { identity: { id: "456", login: "owner" } },
+    { identity: { id: "123", login: "" } },
+    { identityError: new Error("authentication failed") },
+    { discoveryError: new Error("pagination failed") },
+    { discoveryError: new DOMException("cancelled", "AbortError") },
+  ]) {
+    const fixture = checkoutPolicyFixture(options);
+    await expect(
+      checkoutPolicyPublisher.reconcileCheckoutPolicyComment(fixture.api, pr, checkoutPolicyBody, "123"),
+    ).resolves.toMatchObject({ kind: "INCONCLUSIVE" });
+    await expect(
+      checkoutPolicyPublisher.publishCheckoutPolicyComment(
+        fixture.api,
+        pr,
+        checkoutPolicyBody,
+        "123",
+        async () => {
+          throw new Error("Authority must not run without verified absence");
+        },
+        () => {
+          throw new Error("Fence must not run without verified absence");
+        },
+      ),
+    ).resolves.toMatchObject({ kind: "inconclusive" });
+    expect(fixture.posts).toEqual([]);
+  }
+  for (const publisherId of ["", "0", "01", "1e2"]) {
+    const fixture = checkoutPolicyFixture();
+    await expect(
+      checkoutPolicyPublisher.reconcileCheckoutPolicyComment(fixture.api, pr, checkoutPolicyBody, publisherId),
+    ).resolves.toMatchObject({ kind: "INCONCLUSIVE" });
+    expect(fixture.posts).toEqual([]);
+  }
+});
+
+test("checkout policy mandatory authority and synchronous final fence failures prevent all POSTs", async () => {
+  for (const failure of ["authority", "fence"] as const) {
+    const fixture = checkoutPolicyFixture();
+    await expect(
+      checkoutPolicyPublisher.publishCheckoutPolicyComment(
+        fixture.api,
+        pr,
+        checkoutPolicyBody,
+        "123",
+        async () => {
+          fixture.calls.push("authority");
+          if (failure === "authority") throw new Error("Authority changed");
+        },
+        () => {
+          fixture.calls.push("fence");
+          throw new Error("Notice final CAS rejected");
+        },
+      ),
+    ).resolves.toMatchObject({ kind: "inconclusive", error: { phase: "preflight" } });
+    expect(fixture.posts).toEqual([]);
+    expect(fixture.calls).toEqual(
+      failure === "authority"
+        ? ["identity", "discovery", "authority"]
+        : ["identity", "discovery", "authority", "fence"],
+    );
+  }
+});
+
+test("checkout policy POST or authenticated readback ambiguity never automatically resends", async () => {
+  const cases = [
+    { postError: new Error("connection lost after send") },
+    { postError: new DOMException("cancelled after send", "AbortError") },
+    { postResponse: "not JSON" },
+    { postResponse: checkoutPolicyJson(checkoutPolicyRecord({ id: 0 })) },
+    { readbackError: new Error("readback failed") },
+    { readback: "not JSON" },
+    { readback: checkoutPolicyJson(checkoutPolicyRecord({ id: 702 })) },
+    { readback: checkoutPolicyJson(checkoutPolicyRecord({ body: `${checkoutPolicyBody}\nchanged` })) },
+    {
+      readback: checkoutPolicyJson(
+        checkoutPolicyRecord({ body: checkoutPolicyBody.replace("e".repeat(64), "f".repeat(64)) }),
+      ),
+    },
+    { readback: checkoutPolicyJson(checkoutPolicyRecord({ user: { id: "456", login: "owner" } })) },
+    { readback: checkoutPolicyJson(checkoutPolicyRecord({ user: null })) },
+    { readback: JSON.stringify(checkoutPolicyRecord()) },
+    { readback: checkoutPolicyJson(checkoutPolicyRecord({ commit_id: "f".repeat(40) })) },
+    { readback: checkoutPolicyJson(checkoutPolicyRecord({ state: "APPROVED" })) },
+    { readback: checkoutPolicyJson(checkoutPolicyRecord({ state: "DISMISSED" })) },
+    { readback: checkoutPolicyJson(checkoutPolicyRecord({ submitted_at: null })) },
+  ];
+  for (const options of cases) {
+    const fixture = checkoutPolicyFixture(options);
+    let fences = 0;
+    await expect(
+      checkoutPolicyPublisher.publishCheckoutPolicyComment(
+        fixture.api,
+        pr,
+        checkoutPolicyBody,
+        "123",
+        async () => {},
+        () => {
+          fences += 1;
+        },
+      ),
+    ).resolves.toMatchObject({ kind: "inconclusive", error: { phase: "post" } });
+    expect(fences).toBe(1);
+    expect(fixture.posts).toHaveLength(1);
+    expect(fixture.calls.filter((call) => call === "discovery")).toHaveLength(1);
+  }
+});
+
+test("checkout policy rejects unsealed, oversized, credential-bearing, or normal-review bodies without rewriting them", async () => {
+  const secret = `sk-proj-${"Z9y8X7w6V5".repeat(3)}`;
+  const invalidBodies = [
+    checkoutPolicyBody.replace("blocked.v1", "pub.v2"),
+    checkoutPolicyBody.replace("Reported by parang\n", ""),
+    checkoutPolicyBody.replace("Reported by parang", "Reviewed by parang"),
+    checkoutPolicyBody.replace("Reported by parang", "Reported by parang\nNot the final visible footer"),
+    `Reviewed the exact remote head: ${headSha}\n${checkoutPolicyBody}`,
+    `${secret}\n${checkoutPolicyBody}`,
+    checkoutPolicyBody.replace("e".repeat(64), "E".repeat(64)),
+    checkoutPolicyBody.replace("e".repeat(64), "e".repeat(63)),
+    checkoutPolicyBody.replace(checkoutPolicyMarker, ""),
+    `${checkoutPolicyBody}\n${checkoutPolicyMarker}`,
+    `${"한".repeat(1400)}\n${checkoutPolicyBody}`,
+  ];
+  for (const rawBody of invalidBodies) {
+    const fixture = checkoutPolicyFixture();
+    await expect(
+      checkoutPolicyPublisher.reconcileCheckoutPolicyComment(fixture.api, pr, rawBody, "123"),
+    ).resolves.toMatchObject({ kind: "INCONCLUSIVE" });
+    await expect(
+      checkoutPolicyPublisher.publishCheckoutPolicyComment(
+        fixture.api,
+        pr,
+        rawBody,
+        "123",
+        async () => {},
+        () => {},
+      ),
+    ).resolves.toMatchObject({ kind: "inconclusive", error: { phase: "preflight" } });
+    expect(fixture.posts).toEqual([]);
+  }
+});
+
+test("checkout policy preserves a sealed body at the exact 4096 UTF-8 byte limit", async () => {
+  const paddingBytes = 4096 - Buffer.byteLength(checkoutPolicyBody, "utf8") - 1;
+  const body = `${"x".repeat(paddingBytes)}\n${checkoutPolicyBody}`;
+  expect(Buffer.byteLength(body, "utf8")).toBe(4096);
+  const fixture = checkoutPolicyFixture({ readback: checkoutPolicyJson(checkoutPolicyRecord({ body })) });
+  await expect(
+    checkoutPolicyPublisher.publishCheckoutPolicyComment(
+      fixture.api,
+      pr,
+      body,
+      "123",
+      async () => {},
+      () => {},
+    ),
+  ).resolves.toMatchObject({ kind: "published", publication: { body } });
+  expect(JSON.parse(fixture.posts[0]!).body).toBe(body);
+  const tooLarge = checkoutPolicyFixture();
+  await expect(
+    checkoutPolicyPublisher.publishCheckoutPolicyComment(
+      tooLarge.api,
+      pr,
+      `x${body}`,
+      "123",
+      async () => {},
+      () => {},
+    ),
+  ).resolves.toMatchObject({ kind: "inconclusive", error: { phase: "preflight" } });
+  expect(tooLarge.posts).toEqual([]);
 });

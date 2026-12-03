@@ -66,11 +66,11 @@ export class RepositoryLifecycle {
       )
       .run(timestamp, bounded, completionCode, jobId);
     const updated = this.database.sqlite
-      .query(
-        "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",
+      .query<{ id: string }, [string, string, string, string]>(
+        "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING') RETURNING id",
       )
-      .run(timestamp, bounded, completionCode, jobId);
-    return updated.changes === 1;
+      .get(timestamp, bounded, completionCode, jobId);
+    return updated !== null;
   }
 
   /** Revokes every live job for a PR, optionally retaining one job identity. */
@@ -411,10 +411,10 @@ export class RepositoryLifecycle {
               .all(id, hostBindingChanged ? 1 : 0, reviewConfigId)
           : [];
       const updated = this.database.sqlite
-        .query(
-          "UPDATE repositories SET review_config_id = ?, policy_digest = COALESCE(?, policy_digest), github_host = COALESCE(github_host, ?), updated_at = ? WHERE id = ? AND review_config_id IS ? AND updated_at = ? AND policy_digest IS ? AND github_host IS ?",
+        .query<{ id: string }, (string | null)[]>(
+          "UPDATE repositories SET review_config_id = ?, policy_digest = COALESCE(?, policy_digest), github_host = COALESCE(github_host, ?), updated_at = ? WHERE id = ? AND review_config_id IS ? AND updated_at = ? AND policy_digest IS ? AND github_host IS ? RETURNING id",
         )
-        .run(
+        .get(
           reviewConfigId,
           policyDigest ?? null,
           githubHost ?? null,
@@ -424,8 +424,8 @@ export class RepositoryLifecycle {
           current.updated_at,
           current.policy_digest,
           current.github_host,
-        ).changes;
-      if (updated !== 1) return false;
+        );
+      if (updated === null) return false;
       // Replacements are admitted against the new policy inside this same
       // transaction; the captured old identity still selects obsolete work.
       for (const stale of staleLive)
@@ -691,9 +691,9 @@ export class RepositoryLifecycle {
     return (
       this.database.sqlite
         .query(
-          "UPDATE repositories SET listed = 0, enabled = 0, use_webhook = 0, webhook_state = CASE WHEN webhook_id IS NULL THEN 'disabled' ELSE 'cleanup_pending' END, updated_at = ? WHERE id = ? AND listed = 1",
+          "UPDATE repositories SET listed = 0, enabled = 0, use_webhook = 0, webhook_state = CASE WHEN webhook_id IS NULL THEN 'disabled' ELSE 'cleanup_pending' END, updated_at = ? WHERE id = ? AND listed = 1 RETURNING id",
         )
-        .run(now(), id).changes === 1
+        .all(now(), id).length === 1
     );
   }
 
@@ -701,8 +701,10 @@ export class RepositoryLifecycle {
   relistRepository(id: string, enabled: boolean): boolean {
     return (
       this.database.sqlite
-        .query("UPDATE repositories SET listed = 1, enabled = ?, updated_at = ? WHERE id = ? AND listed = 0")
-        .run(bool(enabled), now(), id).changes === 1
+        .query(
+          "UPDATE repositories SET listed = 1, enabled = ?, updated_at = ? WHERE id = ? AND listed = 0 RETURNING id",
+        )
+        .all(bool(enabled), now(), id).length === 1
     );
   }
 

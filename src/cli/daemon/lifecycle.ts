@@ -7,9 +7,21 @@ import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
-import type { CompletedReviewObservation, PendingCiObservation } from "../../storage/repository-types.js";
+import {
+  type CompletedReviewObservation,
+  type PendingCiObservation,
+  WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
+  WAITING_MERGEABILITY_POLL_INTERVAL_MS,
+  type WaitingMergeabilityAuthority,
+} from "../../storage/repository-types.js";
 import { type DiscoveryHealthComponent, REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
-import { type CiObservation, persistCiObservationSnapshot, processCiObservation } from "../../workers/ci-gate.js";
+import {
+  type CiObservation,
+  captureWaitingMergeability,
+  persistCiObservationSnapshot,
+  persistWaitingMergeability,
+  processCiObservation,
+} from "../../workers/ci-gate.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 export interface DaemonDiagnostic {
@@ -111,6 +123,11 @@ export interface ControlPlaneRuntime {
     repository: RepositoryConfig,
     pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[],
   ) => Promise<ReadonlyMap<string, CiObservation | undefined>>;
+  /** Display-only authenticated read using the independent pre-I/O CAS. */
+  readonly refreshWaitingMergeability?: (
+    repository: RepositoryConfig,
+    authority: WaitingMergeabilityAuthority,
+  ) => Promise<void>;
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly reconciliationIntervalMs?: number;
   readonly webhookClaimLeaseMs?: number;
@@ -153,6 +170,8 @@ export interface ControlPlaneRuntime {
   ) => Promise<readonly CompletedReviewObservation[]>;
   /** Bounded read-only recovery of durably fenced publication attempts. */
   readonly reconcilePublications?: () => Promise<void>;
+  /** One bounded notice pass, tracked and cancelled with control reconciliation. */
+  readonly processCheckoutPolicyNotices?: (signal: AbortSignal) => Promise<void>;
   /** Fresh authenticated assignment or self-authority for this exact head. */
   readonly automaticReviewEligibility?: (
     repository: RepositoryConfig,
@@ -453,6 +472,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   const retainedWebhookState = webhookRefreshStates.get(runtime as object);
   if (retainedWebhookState !== undefined) retainedWebhookState.stopped = false;
   let stopped = false;
+  const noticeAborter = new AbortController();
   let periodicReconciliation = false;
   let refreshingCi = false;
   let discovering = false;
@@ -464,7 +484,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // Repositories whose CI read failed in their last discovery: the pending-CI pass does not clear that error.
   const discoveryCiFailures = new Set<string>();
   let lastCompletedRefreshAt = 0;
-  const reconciliationCadenceMs = runtime.reconciliationIntervalMs ?? 30_000;
+  const reconciliationCadenceMs = runtime.reconciliationIntervalMs ?? WAITING_MERGEABILITY_POLL_INTERVAL_MS;
+  const displayedThisPass = new Set<string>();
 
   const isSqliteBusy = (error: unknown): boolean =>
     error instanceof Error &&
@@ -534,7 +555,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   };
   const discoverOpenPullRequests = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || !runtime.discoverOpenPullRequests || runtime.rateLimitGate?.isBlocked()) return;
-    const full = discoveryPass % 4 === 0;
+    const full = discoveryPass % WAITING_MERGEABILITY_POLL_CYCLE_SIZE === 0;
     discoveryPass += 1;
     discovering = true;
     try {
@@ -711,6 +732,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         if (stopped) return;
       } else persistCiObservationSnapshot(repositories, effective);
     } else processCiObservation(repositories, effective);
+    if (effective.waitingMergeability || effective.waitingMergeabilityObserved)
+      displayedThisPass.add(`${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`);
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
   // Switching automatic reviews off or removing a repository leaves admitted work
@@ -732,6 +755,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     for (const pending of repositories.listQueuedHeadsAwaitingCurrentIdentityCi()) heads.set(key(pending), pending);
     for (const pending of repositories.listPendingCiObservations(4, true)) heads.set(key(pending), pending);
     return [...heads.values()];
+  };
+  const clearCapturedDisplay = (authority: WaitingMergeabilityAuthority | undefined): void => {
+    if (!authority) return;
+    try {
+      repositories.clearWaitingMergeabilityIfCurrent(authority);
+    } catch (error) {
+      new StructuredLogger().error("unable to clear waiting mergeability display", { error });
+    }
   };
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
@@ -767,6 +798,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         }
         for (const eligible of groups.values()) {
           if (stopped || runtime.rateLimitGate?.isBlocked()) break;
+          const displayAuthorities = eligible.map((entry) =>
+            captureWaitingMergeability(
+              repositories,
+              entry.pending.repositoryId,
+              entry.pending.pullRequestNumber,
+              entry.pending.headSha,
+            ),
+          );
           try {
             for (const entry of eligible)
               refreshedExactHeads.add(
@@ -798,14 +837,18 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                   })),
                 );
             if (stopped) break;
-            for (const entry of eligible) {
+            for (const [index, entry] of eligible.entries()) {
               const observation = refreshed.get(
                 `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
               );
               if (observation) await applyCiObservation(entry.repository, entry.pending, observation);
+              else clearCapturedDisplay(displayAuthorities[index]);
             }
             repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
           } catch (error) {
+            // Promise.all can discard successful siblings; invalidate only the
+            // original independent captures, never recapture buffered results.
+            for (const authority of displayAuthorities) clearCapturedDisplay(authority);
             repositoryFailed(eligible[0]!.pending.repositoryId, "ci", error);
             failed.add(eligible[0]!.pending.repositoryId);
           }
@@ -820,6 +863,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         const refreshKey = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
         if (refreshedExactHeads.has(refreshKey)) continue;
         refreshedExactHeads.add(refreshKey);
+        const displayAuthority = captureWaitingMergeability(
+          repositories,
+          pending.repositoryId,
+          pending.pullRequestNumber,
+          pending.headSha,
+        );
         try {
           const observation = await runtime.refreshCi(
             policyRepository(repository),
@@ -828,7 +877,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             pending.requestAuthority === "manual",
           );
           if (stopped) break;
-          if (!observation) continue;
+          if (!observation) {
+            clearCapturedDisplay(displayAuthority);
+            continue;
+          }
           if (
             observation.repositoryId !== pending.repositoryId ||
             observation.pullRequestNumber !== pending.pullRequestNumber ||
@@ -838,6 +890,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           }
           await applyCiObservation(policyRepository(repository), pending, observation);
         } catch (error) {
+          clearCapturedDisplay(displayAuthority);
           repositoryFailed(pending.repositoryId, "ci", error);
           failed.add(pending.repositoryId);
         }
@@ -856,6 +909,27 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       diagnose("reconciliation", error);
     } finally {
       refreshingCi = false;
+    }
+  };
+  const refreshWaitingDisplays = async (): Promise<void> => {
+    if (stopped || !runtime.refreshWaitingMergeability || runtime.rateLimitGate?.isBlocked()) return;
+    const candidates = repositories.listWaitingMergeabilityCandidates(25);
+    let read = 0;
+    for (const authority of candidates) {
+      if (stopped || runtime.rateLimitGate?.isBlocked() || read >= WAITING_MERGEABILITY_POLL_CYCLE_SIZE) break;
+      const key = `${authority.repositoryId}:${authority.pullRequestNumber}:${authority.headSha.toLowerCase()}`;
+      // Attempted CI keys are not success evidence. Only a carried authenticated
+      // display observation avoids a redundant read during this pass.
+      if (displayedThisPass.has(key)) continue;
+      const repository = repositories.getRepository(authority.repositoryId);
+      if (!repository) continue;
+      read++;
+      try {
+        await runtime.refreshWaitingMergeability(policyRepository(repository), authority);
+      } catch (error) {
+        clearCapturedDisplay(authority);
+        repositoryFailed(authority.repositoryId, "ci", error);
+      }
     }
   };
   const refreshCompletedReviews = async (force = false): Promise<void> => {
@@ -958,6 +1032,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     if (stopped || periodicReconciliation) return;
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
+    displayedThisPass.clear();
     try {
       if (runtime.rateLimitGate?.isBlocked()) {
         runtime.metrics?.githubBlockedSeconds(
@@ -971,6 +1046,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       // discovery can retire the prior exact-head completion.
       await observeIndependently(() => refreshCompletedReviews(force));
       await observeIndependently(() => refreshPendingCi(refreshedExactHeads));
+      await observeIndependently(refreshWaitingDisplays);
+      if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
+        await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } catch (error) {
       // Observation and pagination failures are independently diagnosed and
       // health-recorded by their workers; they cannot revoke native custody.
@@ -983,11 +1061,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     periodicReconciliation = true;
     try {
       const refreshedExactHeads = new Set<string>();
+      displayedThisPass.clear();
       if (!runtime.rateLimitGate?.isBlocked() && runtime.reconcilePublications)
         await observeIndependently(runtime.reconcilePublications);
       await observeIndependently(refreshCompletedReviews);
       await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads));
       await observeIndependently(() => refreshPendingCi(refreshedExactHeads));
+      await observeIndependently(refreshWaitingDisplays);
+      if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
+        await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } finally {
       periodicReconciliation = false;
     }
@@ -1015,9 +1097,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   };
   const reconciliationTimer = setInterval(() => {
     if (!stopped && reconciliation === undefined) trackReconciliation(reconcilePeriodically());
-  }, runtime.reconciliationIntervalMs ?? 30_000);
+  }, runtime.reconciliationIntervalMs ?? WAITING_MERGEABILITY_POLL_INTERVAL_MS);
   const stop = async (): Promise<void> => {
     stopped = true;
+    noticeAborter.abort(new DOMException("control lifecycle shutdown", "AbortError"));
     clearInterval(reconciliationTimer);
     const webhookState = webhookRefreshStates.get(runtime as object);
     if (webhookState !== undefined) {
@@ -1273,6 +1356,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     projectionDigest: refreshed.projectionDigest ?? "",
                     ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
                   });
+                  // Keep the pre-read payload: a changed description/job makes
+                  // this CAS stale rather than transferring old evidence.
+                  persistWaitingMergeability(repositories, refreshed);
                   repositories.appendAudit(
                     refreshed.repositoryId,
                     "review.description_edit_admission",

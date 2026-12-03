@@ -1,11 +1,17 @@
 import type { Repositories, ReviewJob } from "../storage/repositories.js";
-import { assertReviewCompletion, type ReviewCompletion } from "../storage/repository-types.js";
+import {
+  assertReviewCompletion,
+  type CheckoutPolicyNoticePublisher,
+  type ReviewCompletion,
+} from "../storage/repository-types.js";
 
 export interface ReviewExecution {
   readonly verdict?: "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
   readonly detail: import("../contracts/canonical.js").JsonValue;
   /** Explicit durable disposition; no caller reason is collapsed to generic stale text. */
   readonly completion?: ReviewCompletion;
+  /** Host-authenticated principal for atomic blocked-notice admission, never review content. */
+  readonly checkoutPolicyNoticePublisher?: CheckoutPolicyNoticePublisher;
 }
 
 /** The abort reason of a review that a worker shutdown interrupted. */
@@ -36,6 +42,9 @@ export async function runOneReview(
         if (result.verdict === "OWNER_CONFIRMATION_REQUIRED")
           repositories.failReviewJob(job.id, job.claimToken, "owner_confirmation_required", durableDetail);
         else repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail);
+      } else if (result.completion.kind === "blocked") {
+        if (result.verdict !== undefined) throw new TypeError("blocked execution cannot carry a verdict");
+        repositories.blockReviewJob(job.id, job.claimToken, result.completion, result.checkoutPolicyNoticePublisher);
       } else if (result.completion.kind === "review_submitted") {
         repositories.completeReviewJobAfterGjc(job.id, job.claimToken, durableDetail, result.completion);
       } else if (result.completion.kind === "completed_publication") {

@@ -3,11 +3,22 @@ import { policyReviewConfigId } from "../cli/policy-identity.js";
 import { ROLLBACK_CANCEL_CODE } from "../cli/update/live-db.js";
 import { requiresPassedCi } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
-import { isGitHubRepositoryName, isGitHubRepositoryOwner, isGitHubUserLogin } from "../github-user/types.js";
+import {
+  isGitHubPublicationLogin,
+  isGitHubRepositoryName,
+  isGitHubRepositoryOwner,
+  isGitHubUserLogin,
+} from "../github-user/types.js";
+import { controllerWorktreeMarker, controllerWorktreeName } from "../runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
+import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
 import type {
+  CheckoutPolicyBlock,
+  CheckoutPolicyNoticeIdentity,
+  CheckoutPolicyNoticePublisher,
+  CheckoutPolicyNoticeState,
   CiStatus,
   CompletedReviewObservation,
   CompletedReviewSnapshot,
@@ -15,6 +26,7 @@ import type {
   DashboardCancellationTarget,
   DashboardCard,
   DashboardCompletedCard,
+  DashboardConflictingCard,
   DashboardInactiveCard,
   DashboardQueuedCard,
   DashboardReviewExecution,
@@ -36,9 +48,18 @@ import type {
   ReviewJob,
   ReviewRequestProjection,
   Verdict,
+  WaitingMergeabilityAuthority,
+  WaitingMergeabilityObservation,
 } from "./repository-types.js";
 import {
+  assertCheckoutPolicyNoticePayload,
   assertReviewCompletion,
+  CHECKOUT_POLICY_BLOCK_SUMMARY,
+  CHECKOUT_POLICY_DIGEST,
+  CHECKOUT_POLICY_NOTICE_TEMPLATE_VERSION,
+  checkoutPolicyNoticeActionKey,
+  checkoutPolicyNoticeConditionDigest,
+  checkoutPolicyNoticeMarker,
   descriptionIdentityIsCurrent,
   LEGACY_PUBLICATION_STALE_ERROR,
   MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES,
@@ -47,7 +68,9 @@ import {
   REVIEW_ANALYSIS_RETRY_CODES,
   REVIEW_DEADLINE_MAX_ATTEMPTS,
   ReviewDescriptionSnapshotConflictError,
+  renderCheckoutPolicyNotice,
   UnresolvedPostSettleError,
+  WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "./repository-types.js";
 
 export type QueuedCiRefreshAuthority = {
@@ -80,7 +103,51 @@ type JobRow = {
   retry_not_before?: string | null;
   request_authority?: "assignment" | "auto_self" | "manual" | null;
 };
+type WaitingMergeabilityCard = Extract<
+  DashboardCard,
+  {
+    kind: "REQUESTED_AWAITING_CI" | "REQUESTED_AWAITING_ADMISSION" | "CI_BLOCKED" | "QUEUED";
+  }
+>;
+
+type MergeabilityDisplayRow = {
+  repository_id: string;
+  pull_request_number: number;
+  display_cursor: string;
+  authority_digest: string | null;
+  head_sha: string | null;
+  base_sha: string | null;
+  mergeability: "CONFLICTING" | null;
+  observed_at: string | null;
+  committed_at: string | null;
+  commit_order: number | null;
+  changed_at: string | null;
+};
+
+/** A closed display slot allowlist: never replace execution, owner decisions,
+ * stopped/blocked/completed cards, or even queued publication-owned work. */
+function isWaitingMergeabilityCard(card: DashboardCard): card is WaitingMergeabilityCard {
+  if (
+    card.kind === "REQUESTED_AWAITING_CI" ||
+    card.kind === "REQUESTED_AWAITING_ADMISSION" ||
+    card.kind === "CI_BLOCKED"
+  )
+    return true;
+  return (
+    card.kind === "QUEUED" &&
+    card.publicationState === undefined &&
+    card.gate.kind !== "PUBLICATION_RETRY" &&
+    card.gate.kind !== "PUBLICATION_RECONCILIATION"
+  );
+}
+
+function mergeabilityDisplayFresh(observedAt: string, at: number): boolean {
+  const age = at - Date.parse(observedAt);
+  return Number.isFinite(age) && age >= 0 && age < WAITING_MERGEABILITY_MAX_AGE_MS;
+}
+
 type DashboardJobRow = {
+  checkout_policy_blocked: number;
   id: string;
   repository_id: string;
   pull_request_number: number;
@@ -123,6 +190,11 @@ type DashboardReviewExecutionRow = {
  */
 const RATE_LIMIT_DEFERRAL_CODES: readonly string[] = ["github_rate_limited", "github_identity_unavailable"];
 type DashboardCardJobRow = {
+  checkout_policy_blocked: number;
+  blocked_checkout_policy_digest: string | null;
+  blocked_notice_state: CheckoutPolicyNoticeState | null;
+  blocked_notice_review_id: number | null;
+  newest_attempt: number;
   id: string;
   repository_id: string;
   pull_request_number: number;
@@ -567,6 +639,8 @@ function dashboardRepositoryLabel(owner: string, name: string): string | undefin
 }
 
 function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcomeCode?: string; summary: string } {
+  if (row.state === "BLOCKED")
+    return { outcomeCode: "checkout_policy_blocked", summary: CHECKOUT_POLICY_BLOCK_SUMMARY };
   if (row.state === "RUNNING")
     return { summary: row.cancellable === 1 ? "Review is running." : "Running attempt no longer owns a live claim." };
   if (row.state === "COMPLETED") {
@@ -804,6 +878,19 @@ export interface DashboardCancellationResult {
   readonly outcome: DashboardCancellationOutcome;
   readonly jobId?: string;
 }
+
+// A checkout's forbidden direct entries belong to its immutable head, not to
+// request/description/CI refreshes. Correlates with real or synthesized review_jobs.
+// A missing broad policy identity is not proof of an executable-policy change.
+const checkoutPolicyBlockedHeadSql = `EXISTS (
+  SELECT 1 FROM review_checkout_policy_blocks_v1 blocked
+  WHERE blocked.repository_id = review_jobs.repository_id
+    AND blocked.pull_request_number = review_jobs.pull_request_number
+    AND lower(blocked.head_sha) = lower(review_jobs.head_sha)
+    AND blocked.review_config_id = review_jobs.review_config_id
+    AND (review_jobs.policy_digest IS NULL OR blocked.policy_digest = review_jobs.policy_digest)
+    AND blocked.checkout_policy_digest = '${CHECKOUT_POLICY_DIGEST}'
+)`;
 
 // Correlates with the candidate `intents` identity at admission and at the
 // POST fence. Request coverage is neither a new sealed epoch nor a property
@@ -1104,7 +1191,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** The operator stop holding this exact head, if any. Other heads of the pull request are not stopped. */
-  private activeOperatorStopForHead(
+  protected activeOperatorStopForHead(
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
@@ -2418,6 +2505,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       readonly tag?: "MERGED WITHOUT FIX";
     }[],
     terminalExactHeadKeys: ReadonlySet<string>,
+    includeMergeability: boolean,
   ): readonly DashboardCard[] {
     const terminalPullRequestKeys = new Set(
       [...terminalExactHeadKeys].map((key) => key.slice(0, key.lastIndexOf(":"))),
@@ -2519,6 +2607,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         SELECT rowid FROM review_jobs WHERE id IN (SELECT job_id FROM operator_stops)
       )
       SELECT jobs.id, jobs.repository_id, jobs.pull_request_number,
+      ${publicCheckoutPolicyBlockedJobSql("jobs")} AS checkout_policy_blocked,
+      blocked_receipt.checkout_policy_digest AS blocked_checkout_policy_digest,
+      blocked_notice.state AS blocked_notice_state,
+      CASE WHEN blocked_notice.state = 'CONFIRMED' AND blocked_notice.review_state = 'COMMENTED'
+        AND blocked_notice.review_head_sha = blocked_notice.head_sha
+        THEN blocked_notice.review_id ELSE NULL END AS blocked_notice_review_id,
+      jobs.rowid = ${newestAttemptRowid("jobs.repository_id", "jobs.pull_request_number")} AS newest_attempt,
       jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.state, jobs.priority,
       jobs.requested_at, jobs.started_at, jobs.finished_at, jobs.error,
       card_run.started_at AS run_started_at, card_run.finished_at AS run_finished_at,
@@ -2561,6 +2656,20 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM relevant_job_rows
       JOIN review_jobs AS jobs ON jobs.rowid = relevant_job_rows.rowid
       JOIN repositories ON repositories.id = jobs.repository_id
+      LEFT JOIN review_checkout_policy_blocks_v1 AS blocked_receipt ON blocked_receipt.id = (
+        SELECT receipt.id FROM review_checkout_policy_blocks_v1 AS receipt
+        WHERE receipt.job_id = jobs.id AND receipt.evidence_epoch = jobs.evidence_epoch
+        ORDER BY receipt.created_at DESC LIMIT 1
+      )
+      LEFT JOIN review_checkout_policy_notices_v1 AS blocked_notice
+        ON blocked_notice.github_host = blocked_receipt.github_host
+        AND blocked_notice.repository_id = blocked_receipt.repository_id
+        AND blocked_notice.pull_request_number = blocked_receipt.pull_request_number
+        AND blocked_notice.head_sha = blocked_receipt.head_sha
+        AND blocked_notice.base_sha = blocked_receipt.base_sha
+        AND blocked_notice.checkout_policy_digest = blocked_receipt.checkout_policy_digest
+        AND blocked_notice.reason_code = blocked_receipt.reason_code
+        AND blocked_notice.blocked_inputs_digest = blocked_receipt.blocked_inputs_digest
       LEFT JOIN review_runs AS card_run ON card_run.id = (
         SELECT runs.id FROM review_runs AS runs
         WHERE runs.job_id = jobs.id
@@ -2909,36 +3018,58 @@ export class RepositoryWork extends RepositoryLifecycle {
       job: DashboardCardJobRow,
       requestedAt?: string,
       operatorStopped = false,
-    ): DashboardInactiveCard => ({
-      kind: "INACTIVE",
-      lane: "Inactive",
-      tag:
+    ): DashboardInactiveCard => {
+      const tag: DashboardInactiveCard["tag"] =
         operatorStopped || job.completion_code === "operator_stopped"
           ? "STOPPED"
-          : job.state === "FAILED"
-            ? "FAILED"
-            : job.completion_code === "cancelled_by_dashboard" || job.completion_code === "cancelled_by_chat"
-              ? "STOPPED"
-              : "CANCELLED",
-      reason:
-        operatorStopped ||
-        job.completion_code === "operator_stopped" ||
-        job.completion_code === "cancelled_by_dashboard" ||
-        job.completion_code === "cancelled_by_chat"
-          ? "Stopped by operator."
-          : (job.completion_code ?? job.error ?? job.state),
-      repositoryId: job.repository_id,
-      pullRequestNumber: job.pull_request_number,
-      pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host),
-      headSha: job.head_sha,
-      ...(requestedAt === undefined ? {} : { requestedAt }),
-      ...jobChangedAt(job),
-      ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
-      ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
-      ...actionFields(job),
-      ...(job.error === null ? {} : { error: job.error }),
-      ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
-    });
+          : job.checkout_policy_blocked === 1
+            ? "BLOCKED"
+            : job.state === "FAILED"
+              ? "FAILED"
+              : job.completion_code === "cancelled_by_dashboard" || job.completion_code === "cancelled_by_chat"
+                ? "STOPPED"
+                : "CANCELLED";
+      return {
+        kind: "INACTIVE",
+        lane: "Inactive",
+        tag,
+        ...(tag === "BLOCKED" && job.blocked_notice_state !== null
+          ? {
+              checkoutPolicyNotice: {
+                state: job.blocked_notice_state,
+                ...(job.blocked_notice_state === "CONFIRMED" &&
+                job.blocked_notice_review_id !== null &&
+                Number.isSafeInteger(job.blocked_notice_review_id) &&
+                job.blocked_notice_review_id > 0
+                  ? {
+                      reviewUrl: `${urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host)}#pullrequestreview-${job.blocked_notice_review_id}`,
+                    }
+                  : {}),
+              },
+            }
+          : {}),
+        reason:
+          operatorStopped ||
+          job.completion_code === "operator_stopped" ||
+          job.completion_code === "cancelled_by_dashboard" ||
+          job.completion_code === "cancelled_by_chat"
+            ? "Stopped by operator."
+            : job.checkout_policy_blocked === 1
+              ? CHECKOUT_POLICY_BLOCK_SUMMARY
+              : (job.completion_code ?? job.error ?? job.state),
+        repositoryId: job.repository_id,
+        pullRequestNumber: job.pull_request_number,
+        pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host),
+        headSha: job.head_sha,
+        ...(requestedAt === undefined ? {} : { requestedAt }),
+        ...jobChangedAt(job),
+        ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
+        ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
+        ...actionFields(job),
+        ...(job.checkout_policy_blocked === 1 || job.error === null ? {} : { error: job.error }),
+        ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
+      };
+    };
     const completedCard = (
       review: {
         readonly repositoryId: string;
@@ -3231,6 +3362,76 @@ export class RepositoryWork extends RepositoryLifecycle {
       cards.set(key, runningCard(job, requestedAt));
     }
 
+    // A proven checkout block belongs to the immutable head, not to a later
+    // request, description or CI observation. Keep its one PR-keyed card even
+    // without a request; current policy and all observed heads must still agree.
+    // Stops and live claims have already selected their stronger authorities.
+    for (const job of jobs) {
+      const key = keyOf(job.repository_id, job.pull_request_number);
+      if (cards.has(key) || terminalPullRequestKeys.has(key) || terminalManualFailureKeys.has(key)) continue;
+      if (
+        job.checkout_policy_blocked !== 1 ||
+        job.newest_attempt !== 1 ||
+        job.blocked_checkout_policy_digest !== CHECKOUT_POLICY_DIGEST ||
+        job.review_config_id !== job.current_review_config_id ||
+        job.policy_digest === null ||
+        job.policy_digest !== job.current_policy_digest
+      )
+        continue;
+      const request = requestByKey.get(key);
+      const ci = ciByKey.get(key);
+      const observedHead = observedHeads.get(key);
+      if (
+        (request !== undefined && !sameHead(request.head_sha, job.head_sha)) ||
+        (ci !== undefined && !sameHead(ci.head_sha, job.head_sha)) ||
+        (observedHead !== undefined && !sameHead(observedHead, job.head_sha)) ||
+        jobs.some(
+          (candidate) =>
+            keyOf(candidate.repository_id, candidate.pull_request_number) === key &&
+            (candidate.state === "QUEUED" || candidate.state === "RUNNING"),
+        )
+      )
+        continue;
+      const requestedAt = request?.requested_at ?? undefined;
+      const publication = publicationByKey.get(key);
+      if (
+        publication !== undefined &&
+        sameHead(publication.head_sha, job.head_sha) &&
+        (publication.state !== "COMPLETED" || !completionSuperseded(key, publication.completed_at))
+      ) {
+        cards.set(
+          key,
+          publication.state === "COMPLETED"
+            ? completedCard(
+                {
+                  repositoryId: publication.repository_id,
+                  pullRequestNumber: publication.pull_request_number,
+                  pullRequestUrl: urlOf(publication.repository_id, publication.pull_request_number),
+                  headSha: publication.head_sha,
+                  reviewState: reviewStateFromVerdict(publication.verdict),
+                  submittedAt: publication.completed_at!,
+                  completionSource: publicationCompletionSource(publication),
+                },
+                requestedAt,
+              )
+            : publicationCard(publication, requestedAt),
+        );
+        continue;
+      }
+      const review = completedReviews.find(
+        (candidate) =>
+          keyOf(candidate.repositoryId, candidate.pullRequestNumber) === key &&
+          sameHead(candidate.headSha, job.head_sha) &&
+          !completionSuperseded(key, candidate.submittedAt),
+      );
+      cards.set(
+        key,
+        review === undefined
+          ? inactiveCard(job, requestedAt)
+          : completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }, requestedAt),
+      );
+    }
+
     for (const request of requests) {
       const key = keyOf(request.repository_id, request.pull_request_number);
       if (cards.has(key)) continue;
@@ -3244,6 +3445,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
       const currentJobs = exactJobs.filter(
         (job) =>
+          job.checkout_policy_blocked !== 1 &&
           request.request_epoch !== null &&
           job.request_epoch === request.request_epoch &&
           request.review_config_id !== null &&
@@ -3451,6 +3653,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       const key = keyOf(job.repository_id, job.pull_request_number);
       if (terminalPullRequestKeys.has(key)) continue;
       if (cards.has(key)) continue;
+      // Applicable blocks were selected above; never revive an obsolete block
+      // through the ordinary manual-inactive or local-continuity fallbacks.
+      if (job.checkout_policy_blocked === 1) continue;
       if (
         job.state === "FAILED" &&
         job.request_authority === "manual" &&
@@ -3597,20 +3802,336 @@ export class RepositoryWork extends RepositoryLifecycle {
         const repository = repositoryById.get(card.repositoryId);
         const repositoryLabel =
           repository === undefined ? undefined : dashboardRepositoryLabel(repository.owner, repository.name);
-        return {
+        const decorated = {
           ...card,
           ...(authorLogin === undefined ? {} : { authorLogin }),
           ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         };
+        return includeMergeability ? this.mergeabilityDisplayCard(decorated) : decorated;
       });
+  }
+
+  private readMergeabilityDisplay(repositoryId: string, pullRequestNumber: number): MergeabilityDisplayRow | null {
+    return this.database.sqlite
+      .query<MergeabilityDisplayRow, [string, number]>(
+        "SELECT * FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = ?",
+      )
+      .get(repositoryId, pullRequestNumber);
+  }
+
+  /** Uses the already selected canonical waiting card, never a second job ranking. */
+  private waitingMergeabilityAuthorityForCard(card: DashboardCard): WaitingMergeabilityAuthority | undefined {
+    if (!isWaitingMergeabilityCard(card) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(card.headSha)) return undefined;
+    const repository = this.database.sqlite
+      .query<
+        {
+          provider: string;
+          github_host: string | null;
+          review_config_id: string | null;
+          policy_digest: string | null;
+          require_passed_ci: number;
+          required_ci_checks: string;
+          ci_source: string;
+        },
+        [string]
+      >(`SELECT provider, github_host, review_config_id, policy_digest, require_passed_ci,
+      required_ci_checks, ci_source FROM repositories WHERE id = ?`)
+      .get(card.repositoryId);
+    if (!repository) return undefined;
+    const request = this.database.sqlite
+      .query<
+        {
+          head_sha: string;
+          request_epoch: string | null;
+          requested_at: string | null;
+          request_authority: "assignment" | "auto_self";
+          auto_self_review_user_id: string | null;
+          auto_self_review_host: string | null;
+          cleared_at: string | null;
+        },
+        [string, number]
+      >(`SELECT head_sha, request_epoch, requested_at, request_authority,
+      auto_self_review_user_id, auto_self_review_host, cleared_at FROM review_requests
+      WHERE repository_id = ? AND pull_request_number = ?`)
+      .get(card.repositoryId, card.pullRequestNumber);
+    const job =
+      card.jobId === undefined
+        ? null
+        : this.database.sqlite
+            .query<
+              {
+                id: string;
+                head_sha: string;
+                base_sha: string;
+                review_config_id: string;
+                policy_digest: string | null;
+                request_authority: "assignment" | "auto_self" | "manual";
+                request_epoch: string | null;
+                evidence_epoch: string | null;
+                observed_description_digest: string | null;
+                projection_digest: string | null;
+                state: string;
+                completion_code: string | null;
+              },
+              [string, string, number]
+            >(`SELECT id, head_sha, base_sha, review_config_id, policy_digest, request_authority,
+      request_epoch, evidence_epoch, observed_description_digest, projection_digest, state, completion_code
+      FROM review_jobs WHERE id = ? AND repository_id = ? AND pull_request_number = ?`)
+            .get(card.jobId, card.repositoryId, card.pullRequestNumber);
+    if (card.jobId !== undefined && !job) return undefined;
+    if (
+      job !== null &&
+      (job.head_sha.toLowerCase() !== card.headSha.toLowerCase() ||
+        !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(job.base_sha))
+    )
+      return undefined;
+    if (
+      job === null &&
+      (!request || request.cleared_at !== null || request.head_sha.toLowerCase() !== card.headSha.toLowerCase())
+    )
+      return undefined;
+    const display = this.readMergeabilityDisplay(card.repositoryId, card.pullRequestNumber);
+    // Every relevant insertion/migration seeds a tombstone. Missing durable
+    // ordering evidence is not permission to construct a null-cursor action.
+    if (!display) return undefined;
+    const authorityDigest = sha256Hex(
+      canonicalizeJson({
+        version: 1,
+        purpose: "waiting_mergeability_display",
+        repositoryId: card.repositoryId,
+        pullRequestNumber: card.pullRequestNumber,
+        headSha: card.headSha.toLowerCase(),
+        repository: {
+          provider: repository.provider,
+          githubHost: repository.github_host,
+          reviewConfigId: repository.review_config_id,
+          policyDigest: repository.policy_digest,
+          requirePassedCi: repository.require_passed_ci,
+          requiredCiChecks: repository.required_ci_checks,
+          ciSource: repository.ci_source,
+        },
+        request:
+          request === null
+            ? null
+            : {
+                headSha: request.head_sha.toLowerCase(),
+                requestEpoch: request.request_epoch,
+                requestedAt: request.requested_at,
+                requestAuthority: request.request_authority,
+                autoSelfReviewUserId: request.auto_self_review_user_id,
+                autoSelfReviewHost: request.auto_self_review_host,
+                cleared: request.cleared_at !== null,
+              },
+        job:
+          job === null
+            ? null
+            : {
+                id: job.id,
+                headSha: job.head_sha.toLowerCase(),
+                baseSha: job.base_sha.toLowerCase(),
+                reviewConfigId: job.review_config_id,
+                policyDigest: job.policy_digest,
+                requestAuthority: job.request_authority,
+                requestEpoch: job.request_epoch,
+                evidenceEpoch: job.evidence_epoch,
+                observedDescriptionDigest: job.observed_description_digest,
+                projectionDigest: job.projection_digest,
+                state: job.state,
+                completionCode: job.completion_code,
+              },
+      }),
+    );
+    return {
+      repositoryId: card.repositoryId,
+      pullRequestNumber: card.pullRequestNumber,
+      headSha: card.headSha.toLowerCase(),
+      baseSha: job === null ? null : job.base_sha.toLowerCase(),
+      githubHost: repository.github_host,
+      requestAuthority: job?.request_authority ?? request!.request_authority,
+      authorityDigest,
+      expectedDisplayCursor: display.display_cursor,
+    };
+  }
+
+  captureWaitingMergeabilityAuthority(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+  ): WaitingMergeabilityAuthority | undefined {
+    const card = this.readDashboardStatus(false).cards.find(
+      (candidate) =>
+        candidate.repositoryId === repositoryId &&
+        candidate.pullRequestNumber === pullRequestNumber &&
+        candidate.headSha.toLowerCase() === headSha.toLowerCase(),
+    );
+    return card === undefined ? undefined : this.waitingMergeabilityAuthorityForCard(card);
+  }
+
+  listWaitingMergeabilityCandidates(limit = 25): readonly WaitingMergeabilityAuthority[] {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("mergeability candidate limit must be positive");
+    const at = Date.now();
+    const candidates = this.readDashboardStatus(false).cards.flatMap((card) => {
+      const authority = this.waitingMergeabilityAuthorityForCard(card);
+      if (!authority) return [];
+      const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber)!;
+      const missing = display.committed_at === null;
+      const expired = display.observed_at !== null && !mergeabilityDisplayFresh(display.observed_at, at);
+      return [{ authority, rank: missing ? 0 : expired ? 1 : 2, commitOrder: display.commit_order ?? 0 }];
+    });
+    candidates.sort(
+      (left, right) =>
+        left.rank - right.rank ||
+        left.commitOrder - right.commitOrder ||
+        left.authority.repositoryId.localeCompare(right.authority.repositoryId) ||
+        left.authority.pullRequestNumber - right.authority.pullRequestNumber,
+    );
+    return candidates.slice(0, limit).map(({ authority }) => authority);
+  }
+
+  private waitingMergeabilityAuthorityMatches(expected: WaitingMergeabilityAuthority): boolean {
+    const current = this.captureWaitingMergeabilityAuthority(
+      expected.repositoryId,
+      expected.pullRequestNumber,
+      expected.headSha,
+    );
+    if (!current) return false;
+    return (
+      [
+        "repositoryId",
+        "pullRequestNumber",
+        "headSha",
+        "baseSha",
+        "githubHost",
+        "requestAuthority",
+        "authorityDigest",
+        "expectedDisplayCursor",
+      ] as const
+    ).every((field) => current[field] === expected[field]);
+  }
+
+  commitWaitingMergeabilityIfCurrent(
+    authority: WaitingMergeabilityAuthority,
+    observation: WaitingMergeabilityObservation,
+  ): "applied" | "stale" {
+    return this.database.transaction(() => {
+      if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
+      if (
+        typeof observation.headSha !== "string" ||
+        observation.headSha.toLowerCase() !== authority.headSha ||
+        !validRfc3339Timestamp(observation.observedAt) ||
+        Date.parse(observation.observedAt) > Date.now()
+      )
+        return "stale";
+      const baseSha =
+        observation.baseSha === null
+          ? null
+          : typeof observation.baseSha === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(observation.baseSha)
+            ? observation.baseSha.toLowerCase()
+            : undefined;
+      if (baseSha === undefined || (baseSha !== null && authority.baseSha !== null && baseSha !== authority.baseSha))
+        return "stale";
+      const conflicting = observation.mergeability === "CONFLICTING" && baseSha !== null;
+      if (conflicting && !mergeabilityDisplayFresh(observation.observedAt, Date.now())) return "stale";
+      return this.writeWaitingMergeabilityDisplay(
+        authority,
+        conflicting ? baseSha : null,
+        conflicting,
+        new Date(observation.observedAt).toISOString(),
+      );
+    });
+  }
+
+  clearWaitingMergeabilityIfCurrent(authority: WaitingMergeabilityAuthority): "applied" | "stale" {
+    return this.database.transaction(() => {
+      if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
+      return this.writeWaitingMergeabilityDisplay(authority, null, false, now());
+    });
+  }
+
+  private writeWaitingMergeabilityDisplay(
+    authority: WaitingMergeabilityAuthority,
+    baseSha: string | null,
+    conflicting: boolean,
+    observedAt: string,
+  ): "applied" | "stale" {
+    const previous = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
+    if (!previous) return "stale";
+    const timestamp = now();
+    const meaningfulChange =
+      (previous.mergeability === "CONFLICTING") !== conflicting ||
+      (conflicting &&
+        (previous.base_sha !== baseSha ||
+          previous.head_sha !== authority.headSha ||
+          previous.authority_digest !== authority.authorityDigest));
+    const changedAt = meaningfulChange ? observedAt : previous.changed_at;
+    return this.database.sqlite
+      .query(`UPDATE pull_request_mergeability_display_v1 SET
+      display_cursor = lower(hex(randomblob(16))), authority_digest = ?, head_sha = ?, base_sha = ?,
+      mergeability = ?, observed_at = ?, committed_at = ?, changed_at = ?,
+      commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
+      WHERE repository_id = ? AND pull_request_number = ? AND display_cursor IS ?`)
+      .run(
+        authority.authorityDigest,
+        authority.headSha,
+        baseSha,
+        conflicting ? "CONFLICTING" : null,
+        observedAt,
+        timestamp,
+        changedAt,
+        authority.repositoryId,
+        authority.pullRequestNumber,
+        authority.expectedDisplayCursor,
+      ).changes === 1
+      ? "applied"
+      : "stale";
+  }
+
+  private mergeabilityDisplayCard(card: DashboardCard): DashboardCard {
+    if (!isWaitingMergeabilityCard(card)) return card;
+    const authority = this.waitingMergeabilityAuthorityForCard(card);
+    if (!authority) return card;
+    const display = this.readMergeabilityDisplay(card.repositoryId, card.pullRequestNumber);
+    if (
+      !display ||
+      display.authority_digest !== authority.authorityDigest ||
+      display.head_sha !== authority.headSha ||
+      (authority.baseSha !== null && display.base_sha !== null && display.base_sha !== authority.baseSha)
+    )
+      return card;
+    const changedAt =
+      display.changed_at !== null &&
+      (card.updatedAt === undefined || Date.parse(display.changed_at) > Date.parse(card.updatedAt))
+        ? display.changed_at
+        : card.updatedAt;
+    if (
+      display.mergeability !== "CONFLICTING" ||
+      display.observed_at === null ||
+      display.base_sha === null ||
+      !mergeabilityDisplayFresh(display.observed_at, Date.now())
+    )
+      return changedAt === undefined ? card : { ...card, updatedAt: changedAt };
+    const conflict: DashboardConflictingCard = {
+      ...card,
+      kind: "CONFLICTING",
+      lane: "Queued",
+      tag: "CONFLICTING",
+      copy: "Pull request has merge conflicts.",
+      baseSha: display.base_sha,
+      mergeabilityObservedAt: display.observed_at,
+      ...(changedAt === undefined ? {} : { updatedAt: changedAt }),
+    };
+    return conflict;
   }
 
   /** Actual durable attempts, independent of controller sessions and mutable review snapshots. */
   dashboardReviewExecutions(): readonly DashboardReviewExecution[] {
     const rows = this.database.sqlite
       .query<DashboardReviewExecutionRow, [string]>(`SELECT runs.job_id, jobs.repository_id,
-        jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host,
-        jobs.head_sha, runs.attempt, runs.state, runs.started_at, runs.finished_at,
+        jobs.pull_request_number, repositories.owner, repositories.name,
+        CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.github_host ELSE repositories.github_host END AS github_host,
+        CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.head_sha ELSE jobs.head_sha END AS head_sha,
+        runs.attempt, CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN 'BLOCKED' ELSE runs.state END AS state,
+        runs.started_at, runs.finished_at,
         runs.outcome_kind, runs.outcome_code, runs.error, runs.detail_json,
         CASE WHEN runs.state = 'RUNNING' AND jobs.state = 'RUNNING'
           AND runs.id = jobs.claim_token AND runs.evidence_epoch = jobs.evidence_epoch
@@ -3619,6 +4140,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM review_runs AS runs
       JOIN review_jobs AS jobs ON jobs.id = runs.job_id
       JOIN repositories ON repositories.id = jobs.repository_id
+      LEFT JOIN review_checkout_policy_blocks_v1 AS blocked_history ON blocked_history.run_id = runs.id
       ORDER BY CASE runs.state WHEN 'RUNNING' THEN 0 ELSE 1 END,
         runs.started_at DESC, runs.job_id, runs.attempt DESC
       LIMIT ${DASHBOARD_JOB_LIMIT}`)
@@ -3636,7 +4158,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         pullRequestNumber: row.pull_request_number,
         pullRequestUrl,
         headSha:
-          typeof admittedHeadSha === "string" && reviewDescriptionCommitPattern.test(admittedHeadSha)
+          row.state !== "BLOCKED" &&
+          typeof admittedHeadSha === "string" &&
+          reviewDescriptionCommitPattern.test(admittedHeadSha)
             ? admittedHeadSha
             : row.head_sha,
         attempt: row.attempt,
@@ -3655,12 +4179,17 @@ export class RepositoryWork extends RepositoryLifecycle {
    * tokens and controller internals so status cannot expose execution authority.
    */
   dashboardStatus(): DashboardStatus {
+    return this.readDashboardStatus(true);
+  }
+
+  private readDashboardStatus(includeMergeability: boolean): DashboardStatus {
     const target = this.getDashboardConcurrencyTarget() ?? DEFAULT_DASHBOARD_CONCURRENCY;
     const rows = this.database.sqlite
       .query<
         DashboardJobRow,
         []
       >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
+      ${publicCheckoutPolicyBlockedJobSql("review_jobs")} AS checkout_policy_blocked,
       (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('RUNNING', 'QUEUED')
@@ -3679,10 +4208,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         GROUP BY repository_id, pull_request_number
       )
       SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
+      ${publicCheckoutPolicyBlockedJobSql("review_jobs")} AS checkout_policy_blocked,
       (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('FAILED', 'CANCELLED')
-      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ${INACTIVE_JOB_CODES_SQL} OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
+      AND (review_jobs.state = 'FAILED' OR ${publicCheckoutPolicyBlockedJobSql("review_jobs")} OR review_jobs.completion_code IN ${INACTIVE_JOB_CODES_SQL} OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
       AND (review_jobs.completion_code IS NULL OR review_jobs.completion_code <> 'request_not_active' OR EXISTS (
         SELECT 1 FROM review_requests AS active_request
         WHERE active_request.repository_id = review_jobs.repository_id
@@ -3696,7 +4226,10 @@ export class RepositoryWork extends RepositoryLifecycle {
         JOIN completed_review_snapshots AS snapshot ON snapshot.rowid = current_completed_snapshots.rowid
         WHERE current_completed_snapshots.repository_id = review_jobs.repository_id
           AND current_completed_snapshots.pull_request_number = review_jobs.pull_request_number
-          AND snapshot.status IN ('STALE', 'MERGED', 'RESOLVED')
+          AND (snapshot.status IN ('MERGED', 'RESOLVED') OR (snapshot.status = 'STALE'
+            AND (NOT ${publicCheckoutPolicyBlockedJobSql("review_jobs")}
+              OR snapshot.stale_reason IN ('closed', 'merged', 'merged_with_fix')
+              OR lower(snapshot.head_sha) <> lower(review_jobs.head_sha))))
       )
       AND NOT EXISTS (
         SELECT 1 FROM newer_active_jobs
@@ -3715,13 +4248,19 @@ export class RepositoryWork extends RepositoryLifecycle {
       pullRequestUrl: `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
       headSha: row.head_sha,
       baseSha: row.base_sha,
-      state: row.state,
+      state: row.checkout_policy_blocked === 1 ? ("BLOCKED" as const) : row.state,
       priority: row.priority,
       requestedAt: row.requested_at,
       ...(row.started_at === null ? {} : { startedAt: row.started_at }),
       ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
-      ...(row.error === null ? {} : { error: row.error.slice(0, TERMINAL_ERROR_LIMIT) }),
-      ...(row.completion_code === null ? {} : { completionCode: row.completion_code }),
+      ...(row.checkout_policy_blocked === 1 || row.error === null
+        ? {}
+        : { error: row.error.slice(0, TERMINAL_ERROR_LIMIT) }),
+      ...(row.checkout_policy_blocked === 1
+        ? { completionCode: "checkout_policy_blocked" }
+        : row.completion_code === null
+          ? {}
+          : { completionCode: row.completion_code }),
       ...(row.retry_not_before === null ? {} : { retryNotBefore: row.retry_not_before }),
       ...(row.publication_state === null ? {} : { publicationState: row.publication_state }),
       cancellable,
@@ -3737,11 +4276,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         DashboardJobRow,
         [string]
       >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
+      ${publicCheckoutPolicyBlockedJobSql("review_jobs")} AS checkout_policy_blocked,
       (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       JOIN review_requests ON review_requests.repository_id = review_jobs.repository_id AND review_requests.pull_request_number = review_jobs.pull_request_number AND review_requests.head_sha = review_jobs.head_sha
       WHERE review_requests.cleared_at IS NULL AND review_jobs.state IN ('FAILED', 'CANCELLED')
-      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ${INACTIVE_JOB_CODES_SQL} OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
+      AND (review_jobs.state = 'FAILED' OR ${publicCheckoutPolicyBlockedJobSql("review_jobs")} OR review_jobs.completion_code IN ${INACTIVE_JOB_CODES_SQL} OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`)
       .all(LEGACY_PUBLICATION_STALE_ERROR);
@@ -3894,6 +4434,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       requestedRows,
       rawCompletedReviews.map(({ dismissed: _dismissed, ...review }) => review),
       terminalPullRequestKeys,
+      includeMergeability,
     );
     const active = cards.filter((card) => card.kind === "RUNNING").length;
     const cardByKey = new Map(cards.map((card) => [`${card.repositoryId}:${card.pullRequestNumber}`, card]));
@@ -4012,9 +4553,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       const updated = this.database.sqlite
         .query(`UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
         WHERE id = ? AND state IN ('QUEUED', 'RUNNING')
-          AND NOT EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))`)
-        .run(timestamp, code, code, jobId);
-      if (updated.changes !== 1) return { outcome: "terminal" };
+          AND NOT EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) RETURNING id`)
+        .all(timestamp, code, code, jobId);
+      if (updated.length !== 1) return { outcome: "terminal" };
       const detail = canonicalizeJson({ phase: "admission", code, reason: code });
       this.database.sqlite
         .query(
@@ -4600,21 +5141,21 @@ export class RepositoryWork extends RepositoryLifecycle {
         `WITH candidates AS (
        SELECT jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
          ROW_NUMBER() OVER (PARTITION BY jobs.pull_request_number ORDER BY jobs.finished_at DESC, jobs.rowid DESC) AS newest,
-         MAX(${manualReviewWithInactiveCard("jobs")}) OVER (PARTITION BY jobs.pull_request_number) AS inactive_card,
+         MAX((${manualReviewWithInactiveCard("jobs")} OR ${publicCheckoutPolicyBlockedJobSql("jobs")})) OVER (PARTITION BY jobs.pull_request_number) AS inactive_card,
          MAX(jobs.finished_at) OVER (PARTITION BY jobs.pull_request_number) AS finished_at,
          MAX(jobs.rowid) OVER (PARTITION BY jobs.pull_request_number) AS job_rowid
        FROM review_jobs AS jobs
        WHERE jobs.repository_id = ?
          AND (jobs.state = 'COMPLETED' OR jobs.state = 'FAILED' OR (jobs.state = 'CANCELLED' AND jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat'))
-           OR ${manualReviewWithInactiveCard("jobs")})
+           OR ${manualReviewWithInactiveCard("jobs")} OR ${publicCheckoutPolicyBlockedJobSql("jobs")})
          AND NOT EXISTS (
            SELECT 1 FROM completed_review_snapshots AS terminal
            WHERE terminal.repository_id = jobs.repository_id
              AND terminal.pull_request_number = jobs.pull_request_number
              AND (terminal.status = 'MERGED' OR (terminal.status = 'STALE' AND terminal.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed')))
              AND julianday(terminal.observed_at) >= julianday(jobs.requested_at)
-             -- A dismissed review does not end the pull request: its manual review keeps its card.
-             AND NOT (terminal.stale_reason IS 'dismissed' AND ${manualReviewWithInactiveCard("jobs")})
+             -- A dismissed review does not end the PR: manual inactive work and checkout blocks keep their cards.
+             AND NOT (terminal.stale_reason IS 'dismissed' AND (${manualReviewWithInactiveCard("jobs")} OR ${publicCheckoutPolicyBlockedJobSql("jobs")}))
              AND NOT EXISTS (
                SELECT 1 FROM completed_review_snapshots AS newer
                WHERE newer.repository_id = terminal.repository_id
@@ -4782,6 +5323,16 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(input.repositoryId, input.pullRequestNumber, input.headSha);
       if (claimed !== null && claimed !== undefined) return { outcome: "not_admitted" };
+      if (
+        this.hasCheckoutPolicyBlockedHead(
+          input.repositoryId,
+          input.pullRequestNumber,
+          input.headSha,
+          input.reviewConfigId,
+          input.policyDigest,
+        )
+      )
+        return { outcome: "not_admitted" };
       const identityMatches =
         current !== null &&
         current !== undefined &&
@@ -5881,6 +6432,20 @@ export class RepositoryWork extends RepositoryLifecycle {
                 Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)))))
       )
         return mapJob(existing);
+      // Only an explicitly admitted manual action may reevaluate an unchanged
+      // blocked head. Historical manual ownership and the force flag are not
+      // fresh operator authority; genuine running/completed coverage above wins.
+      if (
+        requestAuthority !== "manual" &&
+        this.hasCheckoutPolicyBlockedHead(
+          repositoryId,
+          pullRequestNumber,
+          headSha,
+          identity.reviewConfigId,
+          identity.policyDigest,
+        )
+      )
+        return null;
       this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing?.id);
       // A terminal controller/publication result owns its evidence epoch. A
       // repeated webhook/poll/CI row may not re-admit it, even when callers
@@ -6161,6 +6726,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
       )
       WHERE review_jobs.state = 'QUEUED'
+        AND (review_jobs.request_authority = 'manual' OR NOT ${checkoutPolicyBlockedHeadSql})
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
         AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
@@ -6275,10 +6841,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       const claimToken = randomUUID();
       const result = this.database.sqlite
         .query(
-          "UPDATE review_jobs SET state = 'RUNNING', started_at = ?, heartbeat_at = ?, lease_expires_at = ?, claim_token = ?, error = NULL, completion_code = NULL, retry_not_before = NULL WHERE id = ? AND state = 'QUEUED'",
+          "UPDATE review_jobs SET state = 'RUNNING', started_at = ?, heartbeat_at = ?, lease_expires_at = ?, claim_token = ?, error = NULL, completion_code = NULL, retry_not_before = NULL WHERE id = ? AND state = 'QUEUED' RETURNING id",
         )
-        .run(startedAt, startedAt, leaseExpiry(leaseMs), claimToken, job.id);
-      if (result.changes !== 1) return null;
+        .all(startedAt, startedAt, leaseExpiry(leaseMs), claimToken, job.id);
+      if (result.length !== 1) return null;
       this.database.sqlite
         .query(
           "INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch, request_epoch, ci_fingerprint, phase) VALUES (?, ?, ?, 'RUNNING', ?, ?, ?, ?, 'controller')",
@@ -6355,6 +6921,290 @@ export class RepositoryWork extends RepositoryLifecycle {
       null,
       completion,
     );
+  }
+
+  private hasCheckoutPolicyBlockedHead(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    reviewConfigId: string,
+    policyDigest: string | undefined,
+  ): boolean {
+    return (
+      this.database.sqlite
+        .query<{ blocked: number }, [string, number, string, string, string | null]>(
+          `SELECT ${checkoutPolicyBlockedHeadSql} AS blocked FROM (
+          SELECT ? AS repository_id, ? AS pull_request_number, ? AS head_sha, ? AS review_config_id, ? AS policy_digest
+        ) AS review_jobs`,
+        )
+        .get(repositoryId, pullRequestNumber, headSha, reviewConfigId, policyDigest ?? null)?.blocked === 1
+    );
+  }
+
+  /** Records a genuine pre-session refusal, atomically with its immutable attempt proof. */
+  blockReviewJob(
+    jobId: string,
+    claimToken: string,
+    completion: ReviewCompletion,
+    publisher?: CheckoutPolicyNoticePublisher,
+  ): string {
+    assertReviewCompletion(completion);
+    if (completion.kind !== "blocked" || completion.checkoutPolicyBlock === undefined)
+      throw new TypeError("checkout block requires its explicit domain disposition");
+    const block = completion.checkoutPolicyBlock;
+    return this.database.transaction(() => {
+      const timestamp = now();
+      const job = this.database.sqlite
+        .query<JobRow & { github_host: string | null; owner: string; name: string }, [string, string, string]>(
+          `SELECT jobs.*, repo.github_host, repo.owner, repo.name FROM review_jobs jobs
+          JOIN repositories repo ON repo.id = jobs.repository_id AND repo.provider = 'github'
+          JOIN review_runs run ON run.id = jobs.claim_token AND run.job_id = jobs.id AND run.state = 'RUNNING'
+            AND run.evidence_epoch = jobs.evidence_epoch AND run.request_epoch IS jobs.request_epoch
+            AND run.ci_fingerprint IS jobs.ci_fingerprint
+          WHERE jobs.id = ? AND jobs.claim_token = ? AND jobs.state = 'RUNNING' AND jobs.lease_expires_at > ?`,
+        )
+        .get(jobId, claimToken, timestamp);
+      if (
+        !job?.github_host ||
+        !job.evidence_epoch ||
+        !job.policy_digest ||
+        !job.observed_description_digest ||
+        !job.projection_digest ||
+        !job.request_authority ||
+        completion.evidenceEpoch !== job.evidence_epoch ||
+        completion.policyDigest !== job.policy_digest ||
+        (completion.requestEpoch ?? null) !== (job.request_epoch ?? null) ||
+        (completion.ciFingerprint ?? null) !== (job.ci_fingerprint ?? null)
+      )
+        throw new Error("checkout block requires exact live admitted authority");
+      const checkoutName = controllerWorktreeName({
+        repository: { owner: job.owner, name: job.name },
+        pullRequestNumber: job.pull_request_number,
+        attemptId: claimToken,
+      });
+      const custodyRows = this.database.sqlite
+        .query<
+          { workspace_root: string; checkout_name: string; marker_digest: string },
+          [string, string, string, number, string, string, string, string]
+        >(
+          `SELECT workspace_root, checkout_name, marker_digest FROM controller_worktree_custody_v1
+          WHERE job_id = ? AND claim_token = ? AND repository_id = ? AND pull_request_number = ?
+            AND head_sha = ? AND base_sha = ? AND evidence_epoch = ? AND checkout_name = ?
+            AND execution_protocol = 1 AND state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')`,
+        )
+        .all(
+          jobId,
+          claimToken,
+          job.repository_id,
+          job.pull_request_number,
+          job.head_sha,
+          job.base_sha,
+          job.evidence_epoch,
+          checkoutName,
+        );
+      const custody = custodyRows[0];
+      if (
+        custodyRows.length !== 1 ||
+        custody === undefined ||
+        custody.marker_digest !==
+          controllerWorktreeMarker({
+            workspaceRoot: custody.workspace_root,
+            checkoutName: custody.checkout_name,
+            headSha: job.head_sha,
+            baseSha: job.base_sha,
+          }).digest
+      )
+        throw new Error("checkout block requires exact live admitted custody");
+      const receiptId = randomUUID();
+      this.database.sqlite
+        .query(`INSERT INTO review_checkout_policy_blocks_v1 (
+        id, run_id, job_id, repository_id, pull_request_number, github_host, head_sha, base_sha,
+        evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest,
+        observed_description_digest, projection_digest, request_authority, reason_code,
+        checkout_policy_digest, blocked_inputs_digest, paths_json, omitted_path_count,
+        workspace_root, checkout_name, marker_digest, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'checkout_policy_blocked', ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          receiptId,
+          claimToken,
+          jobId,
+          job.repository_id,
+          job.pull_request_number,
+          job.github_host,
+          job.head_sha,
+          job.base_sha,
+          job.evidence_epoch,
+          job.request_epoch ?? null,
+          job.ci_fingerprint ?? null,
+          job.review_config_id,
+          job.policy_digest,
+          job.observed_description_digest,
+          job.projection_digest,
+          job.request_authority,
+          block.checkoutPolicyDigest,
+          block.blockedInputsDigest,
+          canonicalizeJson([...block.paths]),
+          block.omittedPathCount,
+          custody.workspace_root,
+          custody.checkout_name,
+          custody.marker_digest,
+          timestamp,
+        );
+      // Attachment requires the receipt's still-live run. The deferred outcome
+      // FK then requires this same transaction to finish that run as blocked.
+      if (publisher !== undefined) this.attachCheckoutPolicyNotice(receiptId, block, publisher);
+      this.finishReviewJob(jobId, claimToken, "CANCELLED", null, canonicalizeJson(completion.detail), null, completion);
+      return receiptId;
+    });
+  }
+
+  private attachCheckoutPolicyNotice(
+    receiptId: string,
+    block: CheckoutPolicyBlock,
+    publisher: CheckoutPolicyNoticePublisher,
+  ): void {
+    if (
+      publisher === null ||
+      typeof publisher !== "object" ||
+      Object.keys(publisher).some((key) => !["publisherUserId", "publisherHost", "publisherLogin"].includes(key)) ||
+      typeof publisher.publisherUserId !== "string" ||
+      !/^[1-9][0-9]*$/.test(publisher.publisherUserId) ||
+      typeof publisher.publisherLogin !== "string" ||
+      !isGitHubPublicationLogin(publisher.publisherLogin) ||
+      typeof publisher.publisherHost !== "string" ||
+      publisher.publisherHost.length > 255
+    )
+      throw new TypeError("invalid checkout policy notice publisher");
+    const host = new URL(`https://${publisher.publisherHost}`);
+    if (
+      host.host !== publisher.publisherHost ||
+      host.username ||
+      host.password ||
+      host.pathname !== "/" ||
+      host.search ||
+      host.hash ||
+      host.hostname.endsWith(".") ||
+      host.hostname === "api.github.com" ||
+      (!host.hostname.startsWith("[") &&
+        host.hostname.split(".").some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))
+    )
+      throw new TypeError("invalid checkout policy notice publisher host");
+    const receipt = this.database.sqlite
+      .query<
+        {
+          github_host: string;
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+          base_sha: string;
+        },
+        [string]
+      >(`SELECT github_host, repository_id, pull_request_number, head_sha, base_sha
+      FROM review_checkout_policy_blocks_v1 WHERE id = ?`)
+      .get(receiptId);
+    if (!receipt) throw new Error("checkout policy notice requires its new block receipt");
+    const identity: CheckoutPolicyNoticeIdentity = {
+      version: 1,
+      purpose: "checkout_policy_notice",
+      githubHost: receipt.github_host,
+      repositoryId: receipt.repository_id,
+      pullRequestNumber: receipt.pull_request_number,
+      headSha: receipt.head_sha.toLowerCase(),
+      baseSha: receipt.base_sha.toLowerCase(),
+      checkoutPolicyDigest: block.checkoutPolicyDigest,
+      reasonCode: "checkout_policy_blocked",
+      blockedInputsDigest: block.blockedInputsDigest,
+    };
+    const conditionDigest = checkoutPolicyNoticeConditionDigest(identity);
+    const existing = this.database.sqlite
+      .query<
+        {
+          id: string;
+          publisher_user_id: string;
+          publisher_host: string;
+          state: string;
+          post_fenced_at: string | null;
+          action_key: string;
+          marker: string;
+          body: string;
+          body_digest: string;
+        },
+        [string]
+      >(`SELECT id, publisher_user_id, publisher_host, state, post_fenced_at, action_key, marker, body, body_digest
+      FROM review_checkout_policy_notices_v1 WHERE condition_digest = ?`)
+      .get(conditionDigest);
+    // The receipt transaction already holds the write lock. A normal publication
+    // makes the optional notice ineligible, not the genuine checkout refusal.
+    // Keep the trigger's head-wide protection, including unresolved POSTs.
+    const competingPublication = this.database.sqlite
+      .query<{ id: string }, [string, number, string]>(`SELECT a.id
+      FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id
+      WHERE i.channel = 'review' AND i.repository_id = ? AND i.pull_request_number = ?
+        AND lower(i.head_sha) = lower(?)
+        AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED') LIMIT 1`)
+      .get(identity.repositoryId, identity.pullRequestNumber, identity.headSha);
+    if (existing) {
+      assertCheckoutPolicyNoticePayload(
+        identity,
+        existing.action_key,
+        existing.marker,
+        existing.body,
+        existing.body_digest,
+      );
+      // A genuine block is still BLOCKED when the authenticated account changed.
+      // Never turn that expected outcome into a runtime failure or another notice.
+      if (
+        existing.publisher_user_id !== publisher.publisherUserId ||
+        existing.publisher_host !== publisher.publisherHost
+      )
+        return;
+      if (existing.post_fenced_at !== null || !["PENDING", "DEFERRED", "RESERVED"].includes(existing.state)) return;
+      if (competingPublication !== null) return;
+      const updated = this.database.sqlite
+        .query(`UPDATE review_checkout_policy_notices_v1
+        SET authorizing_block_receipt_id = ?, state = 'PENDING', claim_token = NULL, lease_expires_at = NULL,
+          retry_not_before = NULL, updated_at = ? WHERE id = ?`)
+        .run(receiptId, now(), existing.id);
+      if (updated.changes !== 1) throw new Error("checkout policy notice authorizer attachment failed");
+      return;
+    }
+    if (publisher.publisherHost !== identity.githubHost)
+      throw new TypeError("checkout policy notice publisher host does not match its receipt");
+    if (competingPublication !== null) return;
+    const body = renderCheckoutPolicyNotice(identity, block);
+    const timestamp = now();
+    this.database.sqlite
+      .query(`INSERT INTO review_checkout_policy_notices_v1 (
+      id, condition_digest, identity_version, purpose, github_host, repository_id, pull_request_number,
+      head_sha, base_sha, checkout_policy_digest, reason_code, blocked_inputs_digest,
+      action_key, marker, body, body_digest, template_version, publication_target,
+      publisher_user_id, publisher_host, publisher_login, origin_block_receipt_id,
+      authorizing_block_receipt_id, state, created_at, updated_at
+    ) VALUES (?, ?, 1, 'checkout_policy_notice', ?, ?, ?, ?, ?, ?, 'checkout_policy_blocked', ?,
+      ?, ?, ?, ?, ?, 'pr_comment', ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
+      .run(
+        randomUUID(),
+        conditionDigest,
+        identity.githubHost,
+        identity.repositoryId,
+        identity.pullRequestNumber,
+        identity.headSha,
+        identity.baseSha,
+        identity.checkoutPolicyDigest,
+        identity.blockedInputsDigest,
+        checkoutPolicyNoticeActionKey(identity),
+        checkoutPolicyNoticeMarker(identity),
+        body,
+        sha256Hex(body),
+        CHECKOUT_POLICY_NOTICE_TEMPLATE_VERSION,
+        publisher.publisherUserId,
+        publisher.publisherHost,
+        publisher.publisherLogin,
+        receiptId,
+        receiptId,
+        timestamp,
+        timestamp,
+      );
   }
 
   cancelReviewJob(
@@ -6454,10 +7304,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (exhausted) {
         const updated = this.database.sqlite
           .query(
-            "UPDATE review_jobs SET state = 'FAILED', started_at = NULL, finished_at = ?, error = 'publication_retry_exhausted', completion_code = 'publication_retry_exhausted', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
+            "UPDATE review_jobs SET state = 'FAILED', started_at = NULL, finished_at = ?, error = 'publication_retry_exhausted', completion_code = 'publication_retry_exhausted', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ? RETURNING id",
           )
-          .run(timestamp, jobId, claimToken, timestamp);
-        if (updated.changes !== 1) return false;
+          .all(timestamp, jobId, claimToken, timestamp);
+        if (updated.length !== 1) return false;
         this.database.sqlite
           .query(
             "UPDATE review_runs SET state = 'FAILED', finished_at = ?, detail_json = ?, error = 'publication_retry_exhausted', outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'publication_retry_exhausted', phase = 'publication' WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
@@ -6543,10 +7393,10 @@ export class RepositoryWork extends RepositoryLifecycle {
   ): boolean {
     const updated = this.database.sqlite
       .query(
-        "UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, finished_at = NULL, error = ?, completion_code = ?, retry_not_before = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
+        "UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, finished_at = NULL, error = ?, completion_code = ?, retry_not_before = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ? RETURNING id",
       )
-      .run(job.error, job.completionCode, job.retryNotBefore, jobId, claimToken, timestamp);
-    if (updated.changes !== 1) return false;
+      .all(job.error, job.completionCode, job.retryNotBefore, jobId, claimToken, timestamp);
+    if (updated.length !== 1) return false;
     this.database.sqlite
       .query(
         "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, detail_json = ?, error = ?, outcome_kind = ?, outcome_code = ?, phase = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
@@ -6579,6 +7429,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (completion !== undefined) assertReviewCompletion(completion);
     this.database.transaction(() => {
       const timestamp = now();
+      if (completion?.kind === "blocked") {
+        const receipt = this.database.sqlite
+          .query<{ id: string }, [string, string]>(
+            "SELECT id FROM review_checkout_policy_blocks_v1 WHERE job_id = ? AND run_id = ?",
+          )
+          .get(jobId, claimToken);
+        if (state !== "CANCELLED" || verdict !== null || error !== null || receipt === null)
+          throw new TypeError("blocked outcomes require the dedicated receipt transition");
+      }
       if (state === "COMPLETED" && completion?.kind === "completed_publication") {
         const proof = this.database.sqlite
           .query<{ id: string }, [string, string, string]>(`SELECT action.id FROM action_reservations action
@@ -6592,10 +7451,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       const code = completion?.code ?? (error === null ? null : terminalError(error));
       const updated = this.database.sqlite
         .query(
-          "UPDATE review_jobs SET state = ?, finished_at = ?, error = ?, completion_code = ?, retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
+          "UPDATE review_jobs SET state = ?, finished_at = ?, error = ?, completion_code = ?, retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ? RETURNING id",
         )
-        .run(state, timestamp, error, code, jobId, claimToken, timestamp);
-      if (updated.changes !== 1) throw new Error(`Review job ${jobId} cannot transition to ${state}`);
+        .all(state, timestamp, error, code, jobId, claimToken, timestamp);
+      if (updated.length !== 1) throw new Error(`Review job ${jobId} cannot transition to ${state}`);
       const run = this.database.sqlite
         .query<{ id: string }, [string, string]>(
           "SELECT id FROM review_runs WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
@@ -6707,20 +7566,19 @@ export class RepositoryWork extends RepositoryLifecycle {
       throw new Error("native publication reconciliation lacks exact owner authority");
     const intent = this.database.sqlite
       .query(
-        "UPDATE review_publication_intents SET state = 'ABSENT', absent_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE'",
+        "UPDATE review_publication_intents SET state = 'ABSENT', absent_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE' RETURNING id",
       )
-      .run(timestamp, timestamp, intentId, identityDigest);
-    if (intent.changes !== 1) throw new Error("publication reconciliation intent conflict");
+      .all(timestamp, timestamp, intentId, identityDigest);
+    if (intent.length !== 1) throw new Error("publication reconciliation intent conflict");
     if (authority.channel !== "review" || authority.owner_job_id === null || authority.owner_job_epoch === null) return;
     // The sealed run remains authoritative after re-admission replaces the
     // mutable job epoch. Settle that run without touching its successor.
     const absent = this.database.sqlite
       .query(
-        "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
+        "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?) RETURNING id",
       )
-      .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token);
-    if (notify && absent.changes === 1)
-      this.notifyReviewFailed(authority.owner_job_id, "publication_absent", timestamp);
+      .all(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token);
+    if (notify && absent.length === 1) this.notifyReviewFailed(authority.owner_job_id, "publication_absent", timestamp);
     const run = this.database.sqlite
       .query(
         "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",

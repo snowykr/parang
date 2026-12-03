@@ -9,6 +9,18 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
+### Added
+
+- Known forbidden direct `.gjc` entries now produce public **BLOCKED** before SDK analysis, with an immutable per-run receipt and no analysis or verdict. An optional host-authored, exact-commit native `COMMENT` notice ends with `Reported by parang`; it is not approval or normal review coverage, and delivery detail never changes BLOCKED (#179).
+- Fresh exact-head/base conflict evidence can show a waiting PR as one **Queued / CONFLICTING** card without changing CI status, admission, execution gates or the job's `QUEUED` state. The fixed 120-second freshness ceiling is not a polling-revisit guarantee; unknown, failed, stale or invalidated observations clear the indication (#183).
+
+### Upgrade notes
+
+- Schemas 98–100 add immutable checkout-block receipts, purpose-specific notice delivery and display-only mergeability cursor/tombstone evidence. Coordinate both roles through the existing drain, backup, migration and health-check procedure; rollback requires a matched runtime and database backup, never an older binary against an unproven upgraded schema.
+- Normal review footers remain `Reviewed with parang`; historical sealed notice and review bodies stay byte-for-byte unchanged.
+
 ## [0.2.10] - 2026-12-03
 
 ### Changed

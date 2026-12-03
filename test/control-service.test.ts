@@ -472,6 +472,27 @@ test("review list forwards only public repository, state, and pagination filters
     await expectControlError("review.list", invalid, "USAGE", service);
 });
 
+test("review list accepts public BLOCKED while rejecting card-only and malformed states", async () => {
+  const filters: ControlReviewFilter[] = [];
+  const { service } = fixture({
+    reviews: {
+      repository: () => null,
+      observedHead: () => null,
+      get: () => undefined,
+      list: (filter) => {
+        filters.push(filter);
+        return [];
+      },
+    },
+  });
+  expect(await service.execute("review.list", { state: "BLOCKED" })).toEqual([]);
+  expect(filters).toEqual([{ state: "BLOCKED" }]);
+  for (const state of ["CONFLICTING", "blocked", " BLOCKED", "BLOCKED ", null, undefined, 1]) {
+    await expectControlError("review.list", { state }, "USAGE", service);
+  }
+  expect(filters).toEqual([{ state: "BLOCKED" }]);
+});
+
 test("review cancellation requires exactly one durable identity and maps stale outcomes", async () => {
   const executions: Array<readonly [string, number]> = [];
   const queuedIdentities: Array<readonly [string, string, number]> = [];

@@ -8,6 +8,12 @@ import type { PullRequestReview } from "../github-user/gh-gateway.js";
 import { assertHeadSha, type CommandRunner } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
 import { redactCredentialMaterial } from "../review/renderer.js";
+import {
+  assertCheckoutPolicyBlock,
+  CHECKOUT_POLICY_DIGEST,
+  type CheckoutPolicyBlock,
+  isCheckoutPolicyDisplayPath,
+} from "../storage/repository-types.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
@@ -84,6 +90,21 @@ export function gjcReviewPolicyDigest(): string {
 /** Longest output tail, in UTF-16 code units, that a failed review writes to the worker journal. */
 export const GJC_REVIEW_FAILURE_TAIL_CHARS = 4_000;
 
+/** Only the direct-entry .gjc guard produces this expected domain refusal. */
+export class CheckoutPolicyBlockedError extends Error {
+  override readonly name = "CheckoutPolicyBlockedError";
+  readonly checkoutPolicyBlock: CheckoutPolicyBlock;
+
+  constructor(checkoutPolicyBlock: CheckoutPolicyBlock) {
+    super("Review checkout contains untrusted GJC runtime customization");
+    assertCheckoutPolicyBlock(checkoutPolicyBlock);
+    this.checkoutPolicyBlock = Object.freeze({
+      ...checkoutPolicyBlock,
+      paths: Object.freeze([...checkoutPolicyBlock.paths]),
+    });
+  }
+}
+
 /**
  * The review process ran and exited non-zero. Unlike a refusal before it
  * starts (checkout customization, sandbox or provider configuration), this
@@ -152,8 +173,25 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     }
     throw new Error("Review checkout contains untrusted GJC runtime customization");
   }
-  for (const entry of await readdir(configDir)) {
-    if (entry !== "agents") throw new Error("Review checkout contains untrusted GJC runtime customization");
+  const blockedEntries = (await readdir(configDir)).filter((entry) => entry !== "agents").sort();
+  if (blockedEntries.length > 0) {
+    const paths: string[] = [];
+    for (const entry of blockedEntries) {
+      const path = `.gjc/${entry}`;
+      if (
+        paths.length < 8 &&
+        isCheckoutPolicyDisplayPath(path) &&
+        Buffer.byteLength(JSON.stringify([...paths, path]), "utf8") <= 2_048
+      )
+        paths.push(path);
+    }
+    throw new CheckoutPolicyBlockedError({
+      schemaVersion: 1,
+      checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+      blockedInputsDigest: sha256Hex(canonicalizeJson(blockedEntries)),
+      paths,
+      omittedPathCount: blockedEntries.length - paths.length,
+    });
   }
   for (const entry of await readdir(agentsDir, { withFileTypes: true })) {
     if (!entry.name.endsWith(".md")) continue;

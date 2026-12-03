@@ -95,6 +95,30 @@ async function renderer() {
   return { render, stops };
 }
 
+test("checkout BLOCKED execution is neither failed nor cancelled and never displays a verdict", async () => {
+  const { render, stops } = await renderer();
+  const table = render([
+    {
+      ...execution,
+      state: "BLOCKED",
+      cancellable: false,
+      summary: "Checkout policy blocked the reviewer before analysis.",
+      result: {
+        reviewState: "APPROVED",
+        headSha: execution.headSha,
+        submittedAt: execution.startedAt,
+        reviewUrl: `${execution.pullRequestUrl}#pullrequestreview-42`,
+      },
+    },
+  ]);
+  expect(table.text()).toContain("Blocked");
+  for (const text of ["Unknown state", "Cancelled", "Failed", "Approved", "View submitted review", "Stop"])
+    expect(table.text()).not.toContain(text);
+  const chip = table.children[0]!.children[0]!.children[1]!.children[0]!;
+  expect(chip.className).not.toContain("execution-failed");
+  expect(stops).toEqual([]);
+});
+
 test("execution table distinguishes verified verdicts, failures and missing results", async () => {
   const { render, stops } = await renderer();
   const submitted = (reviewState: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"): DashboardReviewExecution => ({

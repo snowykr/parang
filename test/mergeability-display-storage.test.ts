@@ -1,0 +1,1043 @@
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { controllerWorktreeMarker, controllerWorktreeName } from "../src/runtime/gjc-controller-worktree.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import {
+  CHECKOUT_POLICY_DIGEST,
+  type DashboardConflictingCard,
+  makeAutoSelfReviewEpoch,
+  makeDescriptionSnapshotKey,
+  type PublicationIntentV2Identity,
+  publicationActionKeyV2,
+  publicationMarkerV2,
+  type ReviewJob,
+  WAITING_MERGEABILITY_MAX_AGE_MS,
+  WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
+  WAITING_MERGEABILITY_POLL_INTERVAL_MS,
+  type WaitingMergeabilityAuthority,
+  type WaitingMergeabilityObservation,
+} from "../src/storage/repository-types.js";
+import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+
+const databases: ParangDatabase[] = [];
+const clock = Date.now();
+const headSha = "a".repeat(40);
+const baseSha = "b".repeat(40);
+const configId = sha256Hex("mergeability-config");
+const policyDigest = sha256Hex("mergeability-policy");
+const requestEpoch = "2026-12-03T11:00:00.000Z";
+afterEach(() => {
+  setSystemTime();
+  for (const database of databases.splice(0)) database.close();
+});
+
+function withClock(run: () => void): void {
+  setSystemTime(clock);
+  try {
+    run();
+  } finally {
+    setSystemTime();
+  }
+}
+
+function fixture(options: { requirePassedCi?: boolean; githubHost?: string | null; partialPolicy?: boolean } = {}) {
+  const database = new ParangDatabase(":memory:");
+  databases.push(database);
+  const repositories = new Repositories(database);
+  const repositoryId = "mergeability-repo";
+  repositories.upsertRepository({
+    id: repositoryId,
+    provider: "github",
+    externalId: "123",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+    enabled: true,
+    githubHost: "github.com",
+    reviewConfigId: configId,
+    policyDigest,
+    requirePassedCi: options.requirePassedCi ?? true,
+  });
+  if (options.githubHost === null)
+    database.sqlite.query("UPDATE repositories SET github_host = NULL WHERE id = ?").run(repositoryId);
+  if (options.partialPolicy)
+    database.sqlite.query("UPDATE repositories SET policy_digest = NULL WHERE id = ?").run(repositoryId);
+
+  function request(pr = 7, head = headSha, epoch = requestEpoch, authority: "assignment" | "auto_self" = "assignment") {
+    const principal = { host: "github.com", userId: "12345" };
+    const epochValue =
+      authority === "auto_self"
+        ? makeAutoSelfReviewEpoch({ ...principal, repositoryId, pullRequestNumber: pr, headSha: head })
+        : epoch;
+    repositories.upsertReviewRequest({
+      repositoryId,
+      pullRequestNumber: pr,
+      headSha: head,
+      source: "poll",
+      requestAuthority: authority,
+      requestedAt: epochValue,
+      requestEpoch: epochValue,
+      ...(authority === "auto_self"
+        ? { autoSelfReviewUserId: principal.userId, autoSelfReviewHost: principal.host }
+        : {}),
+    });
+    return epochValue;
+  }
+
+  function queue(pr = 7, authority: "assignment" | "manual" = "assignment", head = headSha, base = baseSha): ReviewJob {
+    request(pr, head);
+    const description = createDescriptionObservationV1({
+      title: `Real waiting PR ${pr}`,
+      body: "Retained exact description.",
+    });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId,
+      pullRequestNumber: pr,
+      headSha: head,
+      baseSha: base,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const identity = {
+      baseSha: base,
+      reviewConfigId: configId,
+      policyDigest,
+      requestEpoch,
+      ciFingerprint: sha256Hex(`ci-${pr}`),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    const job = repositories.recordCiAndEnqueue(
+      repositoryId,
+      pr,
+      head,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      17,
+      identity.ciFingerprint,
+      identity,
+      authority,
+    );
+    if (!job) throw new Error("fixture requires a genuinely admitted waiting job");
+    return job;
+  }
+
+  function capture(pr = 7, head = headSha): WaitingMergeabilityAuthority {
+    const authority = repositories.captureWaitingMergeabilityAuthority(repositoryId, pr, head);
+    if (!authority) throw new Error("expected canonical otherwise-waiting authority");
+    return authority;
+  }
+
+  function observe(
+    authority: WaitingMergeabilityAuthority,
+    mergeability: string | null = "CONFLICTING",
+    observedAt = new Date().toISOString(),
+    base: string | null = baseSha,
+  ) {
+    const observation: WaitingMergeabilityObservation = {
+      headSha: authority.headSha,
+      baseSha: base,
+      mergeability,
+      observedAt,
+    };
+    return repositories.commitWaitingMergeabilityIfCurrent(authority, observation);
+  }
+
+  function card(pr = 7) {
+    return repositories
+      .dashboardStatus()
+      .cards.find((candidate) => candidate.repositoryId === repositoryId && candidate.pullRequestNumber === pr);
+  }
+
+  function conflicting(pr = 7): DashboardConflictingCard {
+    const value = card(pr);
+    if (value?.kind !== "CONFLICTING") throw new Error("expected the one primary CONFLICTING card");
+    return value;
+  }
+
+  function domain() {
+    return Object.fromEntries(
+      [
+        "repositories",
+        "review_requests",
+        "review_jobs",
+        "review_runs",
+        "ci_snapshots",
+        "review_description_snapshots",
+        "review_publication_intents",
+        "action_reservations",
+        "completed_review_snapshots",
+        "outbox",
+        "review_checkout_policy_blocks_v1",
+        "controller_worktree_custody_v1",
+        "controller_worktree_executions_v1",
+      ].map((table) => [table, database.sqlite.query(`SELECT * FROM ${table} ORDER BY rowid`).all()]),
+    );
+  }
+  function display() {
+    return database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1 ORDER BY rowid").all();
+  }
+  return { database, repositories, repositoryId, request, queue, capture, observe, card, conflicting, domain, display };
+}
+
+function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
+  const live = f.repositories.claimNextReviewJob();
+  if (
+    !live?.claimToken ||
+    !live.evidenceEpoch ||
+    !live.policyDigest ||
+    !live.requestEpoch ||
+    !live.ciFingerprint ||
+    !live.observedDescriptionDigest ||
+    !live.projectionDigest
+  )
+    throw new Error("native fixture requires a real exact execution claim");
+  expect(live.id).toBe(job.id);
+  const identity: PublicationIntentV2Identity = {
+    channel: "review",
+    repositoryId: f.repositoryId,
+    pullRequestNumber: live.pullRequestNumber,
+    headSha: live.headSha,
+    baseSha: live.baseSha,
+    reviewConfigId: live.reviewConfigId,
+    policyDigest: live.policyDigest,
+    evidenceEpoch: live.evidenceEpoch,
+    requestEpoch: live.requestEpoch,
+    ciFingerprint: live.ciFingerprint,
+    observedDescriptionDigest: live.observedDescriptionDigest,
+    projectionDigest: live.projectionDigest,
+    descriptionSnapshotKey: makeDescriptionSnapshotKey({
+      repositoryId: f.repositoryId,
+      pullRequestNumber: live.pullRequestNumber,
+      headSha: live.headSha,
+      baseSha: live.baseSha,
+      observedDescriptionDigest: live.observedDescriptionDigest,
+    }),
+    verdict: "APPROVED",
+  };
+  const body = `A genuine native review.\n\n${publicationMarkerV2(identity)}`;
+  const intent = f.repositories.materializePublicationIntentV2({
+    ...identity,
+    body,
+    publisherUserId: "12345",
+    publisherHost: "github.com",
+    publisherLogin: "parang-bot",
+    nativeAuthority: {
+      jobId: live.id,
+      jobClaimToken: live.claimToken,
+      sourceSnapshotDigest: sha256Hex(canonicalizeJson({ headSha: live.headSha, baseSha: live.baseSha })),
+      acceptedSynthesisDigest: sha256Hex(canonicalizeJson({ verdict: "APPROVED", findings: [] })),
+      bodyDigest: sha256Hex(body),
+    },
+  });
+  const reservation = f.repositories.reservePublicationIntentV2(intent.intentId, intent.actionId, {
+    jobId: live.id,
+    jobEpoch: live.evidenceEpoch,
+    jobClaimToken: live.claimToken,
+  });
+  if (!reservation) throw new Error("native fixture requires its real publication reservation");
+  return {
+    live: {
+      ...live,
+      claimToken: live.claimToken,
+      evidenceEpoch: live.evidenceEpoch,
+      policyDigest: live.policyDigest,
+      requestEpoch: live.requestEpoch,
+      ciFingerprint: live.ciFingerprint,
+    },
+    identity,
+    body,
+    intent,
+    reservation,
+  };
+}
+
+describe("waiting mergeability immutable migration and read-only capture", () => {
+  test("adds only migration 100 and retains immutable migrations 98 and 99", () => {
+    expect(SCHEMA_VERSION).toBe(100);
+    expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([100]);
+    expect(sha256Hex(migrations.find(({ version }) => version === 98)!.sql)).toBe(
+      "8230a429915e52c34c48c5255c233e1fed94c0e5dfb90d0a7ef815b7927b715a",
+    );
+    expect(sha256Hex(migrations.find(({ version }) => version === 99)!.sql)).toBe(
+      "b40251180d8b926fdfec3159f32f0afa52a8d811f8a8eb6da25e54e815920f35",
+    );
+    expect(WAITING_MERGEABILITY_POLL_INTERVAL_MS).toBe(30_000);
+    expect(WAITING_MERGEABILITY_POLL_CYCLE_SIZE).toBe(4);
+    expect(WAITING_MERGEABILITY_MAX_AGE_MS).toBe(
+      WAITING_MERGEABILITY_POLL_INTERVAL_MS * WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
+    );
+  });
+
+  test("committed polling order MAX uses the narrow covering index", () => {
+    const f = fixture();
+    f.request();
+    expect(f.repositories.clearWaitingMergeabilityIfCurrent(f.capture())).toBe("applied");
+    const plan = f.database.sqlite
+      .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN
+      SELECT COALESCE(MAX(committed.commit_order), 0) + 1
+      FROM pull_request_mergeability_display_v1 committed`)
+      .all();
+    expect(
+      plan.some(({ detail }) =>
+        /USING (?:COVERING )?INDEX pull_request_mergeability_display_v1_commit_order\b/.test(detail),
+      ),
+    ).toBe(true);
+    expect(
+      f.database.sqlite
+        .query<{ next_order: number }, []>(`SELECT COALESCE(MAX(commit_order), 0) + 1 AS next_order
+      FROM pull_request_mergeability_display_v1`)
+        .get()?.next_order,
+    ).toBe(2);
+  });
+
+  test("request-only no-CI capture has a seeded tombstone but no guessed base or read-side writes", () => {
+    const f = fixture();
+    f.request();
+    expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+    const before = f.domain();
+    const display = f.display();
+    const first = f.capture();
+    // Bun's asymmetric matcher replaces fields on its received object; keep
+    // the actual captured CAS witness untouched for the subsequent commit.
+    expect({ ...first }).toMatchObject({
+      repositoryId: f.repositoryId,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha: null,
+      githubHost: "github.com",
+      requestAuthority: "assignment",
+      authorityDigest: expect.any(String),
+      expectedDisplayCursor: expect.any(String),
+    });
+    expect(first.expectedDisplayCursor).not.toBeNull();
+    expect(f.capture()).toEqual(first);
+    expect(f.repositories.listWaitingMergeabilityCandidates()).toEqual([first]);
+    expect(f.domain()).toEqual(before);
+    expect(f.display()).toEqual(display);
+    expect(f.observe(first)).toBe("applied");
+    expect(f.conflicting()).toMatchObject({
+      kind: "CONFLICTING",
+      lane: "Queued",
+      tag: "CONFLICTING",
+      baseSha,
+      mergeabilityObservedAt: expect.any(String),
+      cancellable: false,
+    });
+    expect(f.domain()).toEqual(before);
+  });
+
+  test("job-backed capture binds exact queued base and preserves priority and action fields", () => {
+    const f = fixture();
+    const job = f.queue();
+    const ordinary = f.card();
+    expect(ordinary?.kind).toBe("QUEUED");
+    const before = f.domain();
+    const authority = f.capture();
+    expect(authority.baseSha).toBe(job.baseSha);
+    expect(f.observe(authority)).toBe("applied");
+    const conflict = f.conflicting();
+    expect(conflict).toMatchObject({
+      jobId: job.id,
+      priority: ordinary?.priority,
+      cancellable: ordinary?.cancellable,
+      cancellation: ordinary?.cancellation,
+      requestEpoch: ordinary?.requestEpoch,
+      evidenceEpoch: ordinary?.evidenceEpoch,
+    });
+    if (ordinary?.kind === "QUEUED") {
+      expect(conflict.gate).toEqual(ordinary.gate);
+      expect(conflict.ciObservation).toEqual(ordinary.ciObservation);
+    }
+    expect(f.domain()).toEqual(before);
+    expect(f.repositories.setReviewPriority(job.id, 42)).toBe("updated");
+    expect(f.conflicting().priority).toBe(42);
+    expect(f.repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING", priority: 42 });
+    expect(f.card()?.kind).toBe("RUNNING");
+    expect(f.repositories.captureWaitingMergeabilityAuthority(f.repositoryId, 7, headSha)).toBeUndefined();
+  });
+
+  test("a retained unrelated old description never supplies request-only base", () => {
+    const f = fixture();
+    const old = f.queue();
+    const live = f.repositories.claimNextReviewJob();
+    if (!live?.claimToken) throw new Error("expected real old attempt");
+    f.repositories.failReviewJob(old.id, live.claimToken, "old_analysis_failed");
+    f.request(7, "c".repeat(40), "2026-12-03T11:30:00.000Z");
+    const authority = f.capture(7, "c".repeat(40));
+    expect(authority.baseSha).toBeNull();
+    expect(f.observe(authority, "CONFLICTING", new Date().toISOString(), null)).toBe("applied");
+    expect(f.card()?.kind).not.toBe("CONFLICTING");
+  });
+});
+
+describe("waiting mergeability freshness and committed CAS", () => {
+  test("freshness uses final-read observedAt and expires exactly at the 120000ms boundary", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      const observedAt = new Date(clock - 1_000).toISOString();
+      expect(f.observe(f.capture(), "CONFLICTING", observedAt)).toBe("applied");
+      expect(f.conflicting().mergeabilityObservedAt).toBe(observedAt);
+      setSystemTime(clock - 1_000 + WAITING_MERGEABILITY_MAX_AGE_MS - 1);
+      expect(f.card()?.kind).toBe("CONFLICTING");
+      setSystemTime(clock - 1_000 + WAITING_MERGEABILITY_MAX_AGE_MS);
+      expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+      setSystemTime(clock - 1_000 + WAITING_MERGEABILITY_MAX_AGE_MS + 1);
+      expect(f.card()?.kind).not.toBe("CONFLICTING");
+    }));
+
+  test("an expired buffered positive cannot revive red even when its authority and cursor still match", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      const captured = f.capture();
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
+      expect(f.observe(captured, "CONFLICTING", new Date(clock).toISOString())).toBe("stale");
+      expect(f.card()?.kind).not.toBe("CONFLICTING");
+      expect(f.observe(f.capture(), "CONFLICTING", new Date(clock + 1).toISOString())).toBe("applied");
+      expect(f.card()?.kind).toBe("CONFLICTING");
+    }));
+
+  test("coalescing and repeated reads cannot refresh observedAt or change meaningful updatedAt", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      expect(f.observe(f.capture())).toBe("applied");
+      const first = f.conflicting();
+      const initialCursor = f.capture().expectedDisplayCursor;
+      setSystemTime(clock + 30_000);
+      const beforeRead = f.display();
+      expect(f.repositories.listWaitingMergeabilityCandidates()).toHaveLength(1);
+      expect(f.capture().expectedDisplayCursor).toBe(initialCursor);
+      expect(f.display()).toEqual(beforeRead);
+      expect(f.observe(f.capture())).toBe("applied");
+      const refreshed = f.conflicting();
+      expect(refreshed.updatedAt).toBe(first.updatedAt);
+      expect(refreshed.mergeabilityObservedAt).toBe(new Date(clock + 30_000).toISOString());
+      expect(f.capture().expectedDisplayCursor).not.toBe(initialCursor);
+      setSystemTime(clock + 30_000 + WAITING_MERGEABILITY_MAX_AGE_MS);
+      expect(f.card()?.kind).not.toBe("CONFLICTING");
+    }));
+
+  for (const newer of ["UNKNOWN", "MERGEABLE", "computing", "UNSUPPORTED", null, "error"] as const) {
+    test(`a newer committed ${newer} clears conflict and invalidates an older positive`, () => {
+      const f = fixture();
+      f.request();
+      expect(f.observe(f.capture())).toBe("applied");
+      const old = f.capture();
+      const newerRead = f.capture();
+      expect(newerRead).toEqual(old);
+      const before = f.domain();
+      const cleared =
+        newer === "error" ? f.repositories.clearWaitingMergeabilityIfCurrent(newerRead) : f.observe(newerRead, newer);
+      expect(cleared).toBe("applied");
+      const after = f.capture();
+      expect(after.expectedDisplayCursor).not.toBe(old.expectedDisplayCursor);
+      expect(f.observe(old)).toBe("stale");
+      expect(f.repositories.clearWaitingMergeabilityIfCurrent(old)).toBe("stale");
+      expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+      expect(f.domain()).toEqual(before);
+      expect(
+        newer === "error" ? f.repositories.clearWaitingMergeabilityIfCurrent(after) : f.observe(after, newer),
+      ).toBe("applied");
+      expect(f.capture().expectedDisplayCursor).not.toBe(after.expectedDisplayCursor);
+    });
+  }
+
+  test("missing current base clears prior conflict while a mismatched job base is stale", () => {
+    const f = fixture();
+    f.queue();
+    expect(f.observe(f.capture())).toBe("applied");
+    expect(f.observe(f.capture(), "CONFLICTING", new Date().toISOString(), null)).toBe("applied");
+    expect(f.card()?.kind).not.toBe("CONFLICTING");
+    const current = f.capture();
+    expect(f.observe(current, "CONFLICTING", new Date().toISOString(), "c".repeat(40))).toBe("stale");
+    expect(f.capture()).toEqual(current);
+  });
+
+  test("a newer committed non-conflict changes meaningful time, while repeated clearing commits only advance the cursor", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      expect(f.observe(f.capture())).toBe("applied");
+      const conflictChangedAt = f.conflicting().updatedAt;
+      setSystemTime(clock + 30_000);
+      expect(f.observe(f.capture(), "UNKNOWN")).toBe("applied");
+      const clearedChangedAt = f.card()?.updatedAt;
+      expect(clearedChangedAt).not.toBe(conflictChangedAt);
+      const firstCursor = f.capture().expectedDisplayCursor;
+      setSystemTime(clock + 60_000);
+      expect(f.observe(f.capture(), "UNKNOWN")).toBe("applied");
+      expect(f.card()?.updatedAt).toBe(clearedChangedAt);
+      expect(f.capture().expectedDisplayCursor).not.toBe(firstCursor);
+    }));
+
+  test("head mismatch and tampered capability fields cannot replace the captured waiting authority", () => {
+    const f = fixture();
+    f.queue();
+    const original = f.capture();
+    const mutations: Partial<WaitingMergeabilityAuthority>[] = [
+      { headSha: "c".repeat(40) },
+      { baseSha: "c".repeat(40) },
+      { githubHost: "github.example.com" },
+      { requestAuthority: "manual" },
+      { authorityDigest: "e".repeat(64) },
+      { expectedDisplayCursor: null },
+      { expectedDisplayCursor: "invented-cursor" },
+      { repositoryId: "other" },
+      { pullRequestNumber: 99 },
+    ];
+    const before = f.display();
+    for (const change of mutations) {
+      expect(f.observe({ ...original, ...change })).toBe("stale");
+      expect(f.repositories.clearWaitingMergeabilityIfCurrent({ ...original, ...change })).toBe("stale");
+    }
+    expect(
+      f.repositories.commitWaitingMergeabilityIfCurrent(original, {
+        headSha: "c".repeat(40),
+        baseSha,
+        mergeability: "CONFLICTING",
+        observedAt: new Date().toISOString(),
+      }),
+    ).toBe("stale");
+    expect(f.display()).toEqual(before);
+  });
+});
+
+describe("waiting authority invalidation and ABA", () => {
+  test("request-only remove/relist rejects a buffered old observation and requires a fresh captured read", () => {
+    const f = fixture();
+    f.request();
+    const old = f.capture();
+    const before = f.domain();
+    expect(old.baseSha).toBeNull();
+    expect(f.repositories.removeRepository(f.repositoryId)).toBe(true);
+    expect(f.repositories.removeRepository(f.repositoryId)).toBe(false);
+    expect(f.repositories.getRepository(f.repositoryId)).toMatchObject({ enabled: false, listed: false });
+    const removedCursor = f.database.sqlite
+      .query<{ display_cursor: string }, [string, number]>(
+        "SELECT display_cursor FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = ?",
+      )
+      .get(f.repositoryId, 7)?.display_cursor;
+    expect(typeof removedCursor).toBe("string");
+    expect(removedCursor).not.toBe(old.expectedDisplayCursor);
+    expect(f.card()).toBeUndefined();
+    expect(f.repositories.captureWaitingMergeabilityAuthority(f.repositoryId, 7, headSha)).toBeUndefined();
+    expect(f.repositories.relistRepository(f.repositoryId, true)).toBe(true);
+    expect(f.repositories.relistRepository(f.repositoryId, true)).toBe(false);
+    expect(f.repositories.getRepository(f.repositoryId)).toMatchObject({ enabled: true, listed: true });
+    expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+    const fresh = f.capture();
+    expect(fresh.authorityDigest).toBe(old.authorityDigest);
+    expect(fresh.expectedDisplayCursor).not.toBe(old.expectedDisplayCursor);
+    expect(fresh.expectedDisplayCursor).not.toBe(removedCursor);
+    expect(f.observe(old)).toBe("stale");
+    expect(f.repositories.clearWaitingMergeabilityIfCurrent(old)).toBe("stale");
+    expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+    const after = f.domain();
+    const { repositories: _beforeRepository, ...originalAuthority } = before;
+    const { repositories: _afterRepository, ...retainedAuthority } = after;
+    expect(retainedAuthority).toEqual(originalAuthority);
+    const beforeFreshRead = f.domain();
+    expect(f.observe(fresh, "CONFLICTING", new Date().toISOString())).toBe("applied");
+    expect(f.conflicting()).toMatchObject({ headSha, baseSha });
+    expect(f.domain()).toEqual(beforeFreshRead);
+  });
+
+  test("a request-only conflict cannot reappear after remove/relist until a fresh final observation commits", () => {
+    const f = fixture();
+    f.request();
+    expect(f.observe(f.capture())).toBe("applied");
+    expect(f.card()?.kind).toBe("CONFLICTING");
+    const old = f.capture();
+    expect(f.repositories.removeRepository(f.repositoryId)).toBe(true);
+    expect(f.card()).toBeUndefined();
+    expect(f.repositories.relistRepository(f.repositoryId, true)).toBe(true);
+    expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+    const fresh = f.capture();
+    expect(fresh.expectedDisplayCursor).not.toBe(old.expectedDisplayCursor);
+    const display = f.display();
+    expect(f.capture()).toEqual(fresh);
+    expect(f.repositories.listWaitingMergeabilityCandidates()).toEqual([fresh]);
+    expect(f.display()).toEqual(display);
+    expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+    expect(f.observe(old)).toBe("stale");
+    const before = f.domain();
+    expect(f.observe(fresh, "CONFLICTING", new Date().toISOString())).toBe("applied");
+    expect(f.card()?.kind).toBe("CONFLICTING");
+    expect(f.domain()).toEqual(before);
+  });
+
+  test("visibility invalidates only request-only PRs alongside retained admitted work in the same repository", () => {
+    const f = fixture();
+    const job = f.queue(7, "manual");
+    f.request(8);
+    const admitted = f.capture(7);
+    const requestOnly = f.capture(8);
+    expect(f.observe(admitted)).toBe("applied");
+    const retained = f.capture(7);
+    expect(f.repositories.removeRepository(f.repositoryId)).toBe(true);
+    expect(f.capture(7)).toEqual(retained);
+    expect(f.conflicting(7).jobId).toBe(job.id);
+    expect(f.repositories.relistRepository(f.repositoryId, true)).toBe(true);
+    expect(f.capture(7)).toEqual(retained);
+    expect(f.capture(8).expectedDisplayCursor).not.toBe(requestOnly.expectedDisplayCursor);
+    expect(f.observe(requestOnly)).toBe("stale");
+    expect(f.card(8)?.kind).toBe("REQUESTED_AWAITING_CI");
+    expect(f.observe(f.capture(8))).toBe("applied");
+    expect(f.conflicting(8).pullRequestNumber).toBe(8);
+    const live = f.repositories.claimNextReviewJob();
+    if (!live?.claimToken) throw new Error("mixed visibility update must preserve the real admitted claim");
+    expect(live.id).toBe(job.id);
+    expect(f.repositories.hasLiveReviewClaim(live.id, live.claimToken)).toBe(true);
+  });
+
+  for (const authority of ["assignment", "manual"] as const) {
+    test(`remove/relist retains admitted ${authority} display authority and genuine execution eligibility`, () => {
+      const f = fixture();
+      const job = f.queue(7, authority);
+      expect(f.observe(f.capture())).toBe("applied");
+      const captured = f.capture();
+      const before = f.domain();
+      expect(f.repositories.removeRepository(f.repositoryId)).toBe(true);
+      expect(f.repositories.getRepository(f.repositoryId)).toMatchObject({ enabled: false, listed: false });
+      expect(f.capture()).toEqual(captured);
+      expect(f.conflicting().jobId).toBe(job.id);
+      expect(f.repositories.relistRepository(f.repositoryId, false)).toBe(true);
+      expect(f.repositories.getRepository(f.repositoryId)).toMatchObject({ enabled: false, listed: true });
+      expect(f.capture()).toEqual(captured);
+      expect(f.conflicting().jobId).toBe(job.id);
+      expect(f.repositories.removeRepository(f.repositoryId)).toBe(true);
+      expect(f.repositories.getRepository(f.repositoryId)).toMatchObject({ enabled: false, listed: false });
+      expect(f.capture()).toEqual(captured);
+      const after = f.domain();
+      const { repositories: _beforeRepository, ...originalAuthority } = before;
+      const { repositories: _afterRepository, ...retainedAuthority } = after;
+      expect(retainedAuthority).toEqual(originalAuthority);
+      const live = f.repositories.claimNextReviewJob();
+      if (!live?.claimToken || !live.evidenceEpoch)
+        throw new Error("retained admitted authority must acquire a genuine live claim");
+      expect(live).toMatchObject({ id: job.id, state: "RUNNING", requestAuthority: authority });
+      expect(f.repositories.hasLiveReviewClaim(live.id, live.claimToken)).toBe(true);
+      expect(
+        f.database.sqlite
+          .query("SELECT state, evidence_epoch FROM review_runs WHERE id = ? AND job_id = ?")
+          .get(live.claimToken, job.id),
+      ).toEqual({ state: "RUNNING", evidence_epoch: live.evidenceEpoch });
+      expect(f.card()?.kind).toBe("RUNNING");
+      expect(f.repositories.heartbeatReviewJob(live.id, live.claimToken)).toBe("renewed");
+    });
+  }
+
+  test("initial tombstone invalidates a read across request clear/reopen before any positive commit", () => {
+    const f = fixture();
+    f.request();
+    const old = f.capture();
+    f.repositories.clearReviewRequest(f.repositoryId, 7, "review_request_removed", headSha);
+    expect(f.repositories.captureWaitingMergeabilityAuthority(f.repositoryId, 7, headSha)).toBeUndefined();
+    f.request();
+    const reopened = f.capture();
+    expect(reopened.expectedDisplayCursor).not.toBe(old.expectedDisplayCursor);
+    expect(f.observe(old)).toBe("stale");
+    expect(f.repositories.clearWaitingMergeabilityIfCurrent(old)).toBe("stale");
+    expect(f.observe(reopened)).toBe("applied");
+  });
+
+  for (const field of ["head", "base", "policy", "config", "host", "requestEpoch", "principal"] as const) {
+    test(`${field} effective identity change and restoration cannot resurrect an overlapping old read`, () => {
+      const f = fixture();
+      if (field === "principal") f.request(7, headSha, requestEpoch, "auto_self");
+      else if (field === "base") f.queue();
+      else f.request();
+      const old = f.capture();
+      const sql = f.database.sqlite;
+      switch (field) {
+        case "head":
+          f.request(7, "c".repeat(40));
+          f.request();
+          break;
+        case "base":
+          sql.query("UPDATE review_jobs SET base_sha = ? WHERE repository_id = ?").run("c".repeat(40), f.repositoryId);
+          sql.query("UPDATE review_jobs SET base_sha = ? WHERE repository_id = ?").run(baseSha, f.repositoryId);
+          break;
+        case "policy":
+          sql.query("UPDATE repositories SET policy_digest = ? WHERE id = ?").run("e".repeat(64), f.repositoryId);
+          sql.query("UPDATE repositories SET policy_digest = ? WHERE id = ?").run(policyDigest, f.repositoryId);
+          break;
+        case "config":
+          sql.query("UPDATE repositories SET review_config_id = ? WHERE id = ?").run("e".repeat(64), f.repositoryId);
+          sql.query("UPDATE repositories SET review_config_id = ? WHERE id = ?").run(configId, f.repositoryId);
+          break;
+        case "host":
+          sql.query("UPDATE repositories SET github_host = ? WHERE id = ?").run("github.example.com", f.repositoryId);
+          sql.query("UPDATE repositories SET github_host = ? WHERE id = ?").run("github.com", f.repositoryId);
+          break;
+        case "requestEpoch":
+          f.request(7, headSha, "2026-12-03T11:30:00.000Z");
+          f.request();
+          break;
+        case "principal":
+          sql
+            .query("UPDATE review_requests SET auto_self_review_user_id = '99999' WHERE repository_id = ?")
+            .run(f.repositoryId);
+          sql
+            .query("UPDATE review_requests SET auto_self_review_user_id = '12345' WHERE repository_id = ?")
+            .run(f.repositoryId);
+          break;
+      }
+      expect(f.observe(old)).toBe("stale");
+      expect(f.capture().expectedDisplayCursor).not.toBe(old.expectedDisplayCursor);
+      expect(f.card()?.kind).not.toBe("CONFLICTING");
+    });
+  }
+
+  test("same identity request rediscovery and CI-only evidence advance neither capability nor conflict identity", () => {
+    const f = fixture();
+    f.queue();
+    expect(f.observe(f.capture())).toBe("applied");
+    const old = f.capture();
+    const updatedAt = f.conflicting().updatedAt;
+    const ciCursor = f.repositories.captureCiObservationCursor(f.repositoryId, 7);
+    f.request();
+    f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "FAILED", undefined, false, sha256Hex("changed-ci"), {
+      reviewConfigId: configId,
+      policyDigest,
+    });
+    expect(f.repositories.captureCiObservationCursor(f.repositoryId, 7)).not.toBe(ciCursor);
+    expect(f.capture()).toEqual(old);
+    expect(f.card()?.kind).toBe("CONFLICTING");
+    expect(f.conflicting().ciObservation).toMatchObject({ status: "FAILED", running: false, requirePassedCi: true });
+    expect(f.conflicting().updatedAt).not.toBeUndefined();
+    const observedAt = new Date().toISOString();
+    expect(f.observe(old, "CONFLICTING", observedAt)).toBe("applied");
+    expect(f.conflicting().mergeabilityObservedAt).toBe(observedAt);
+    expect(updatedAt).not.toBeUndefined();
+  });
+
+  test("heartbeats of a real running claim never rotate the already-invalidated waiting tombstone", () => {
+    const f = fixture();
+    const job = f.queue();
+    const old = f.capture();
+    const live = f.repositories.claimNextReviewJob();
+    if (!live?.claimToken) throw new Error("expected genuine running claim");
+    expect(live.id).toBe(job.id);
+    const display = f.display();
+    f.repositories.heartbeatReviewJob(live.id, live.claimToken);
+    expect(f.display()).toEqual(display);
+    expect(f.observe(old)).toBe("stale");
+    expect(f.card()?.kind).toBe("RUNNING");
+  });
+
+  test("real null and partial policy metadata are captured without guessed compatibility identities", () => {
+    const f = fixture({ githubHost: null, partialPolicy: true });
+    f.request();
+    const old = f.capture();
+    expect(old.githubHost).toBeNull();
+    expect(old.baseSha).toBeNull();
+    f.database.sqlite.query("UPDATE repositories SET policy_digest = ? WHERE id = ?").run(policyDigest, f.repositoryId);
+    f.database.sqlite.query("UPDATE repositories SET policy_digest = NULL WHERE id = ?").run(f.repositoryId);
+    expect(f.observe(old)).toBe("stale");
+    expect(f.capture().authorityDigest).toBe(old.authorityDigest);
+    expect(f.capture().expectedDisplayCursor).not.toBe(old.expectedDisplayCursor);
+  });
+});
+
+describe("canonical waiting selection and stronger states", () => {
+  test("fresh conflicting plus failed CI has one primary conflict and the real CI detail without writes", () => {
+    const f = fixture();
+    f.request();
+    f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "FAILED", undefined, false, sha256Hex("failed"), {
+      reviewConfigId: configId,
+      policyDigest,
+    });
+    expect(f.card()?.kind).toBe("CI_BLOCKED");
+    const before = f.domain();
+    expect(f.observe(f.capture())).toBe("applied");
+    expect(f.conflicting().ciStatus).toBe("FAILED");
+    expect(
+      f.repositories.dashboardStatus().cards.filter(({ pullRequestNumber }) => pullRequestNumber === 7),
+    ).toHaveLength(1);
+    expect(f.domain()).toEqual(before);
+    expect(f.repositories.claimNextReviewJob()).toBeNull();
+  });
+
+  test("current running CI remains visible as detail beneath a single primary conflict", () => {
+    const f = fixture();
+    f.request();
+    f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "PENDING", undefined, true, sha256Hex("running"), {
+      reviewConfigId: configId,
+      policyDigest,
+    });
+    const ordinary = f.card();
+    expect(ordinary).toMatchObject({ kind: "QUEUED", gate: { kind: "CI_RUNNING" } });
+    const before = f.domain();
+    expect(f.observe(f.capture())).toBe("applied");
+    expect(f.conflicting().ciObservation).toMatchObject({ status: "PENDING", running: true, requirePassedCi: true });
+    if (ordinary?.kind === "QUEUED") expect(f.conflicting().gate).toEqual(ordinary.gate);
+    expect(f.domain()).toEqual(before);
+  });
+
+  test("a manual queued job without a request projection remains a candidate and never acquires a new CI gate", () => {
+    const f = fixture();
+    const job = f.queue(7, "manual");
+    f.database.sqlite.query("DELETE FROM review_requests WHERE repository_id = ?").run(f.repositoryId);
+    const authority = f.capture();
+    expect(authority).toMatchObject({ baseSha, requestAuthority: "manual" });
+    const before = f.domain();
+    expect(f.observe(authority)).toBe("applied");
+    expect(f.conflicting()).toMatchObject({ jobId: job.id, ciBypass: true, priority: 17 });
+    expect(f.domain()).toEqual(before);
+    expect(f.repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+  });
+
+  test("manual and optional-CI waiting jobs remain display candidates when disabled and unlisted", () => {
+    for (const manual of [false, true]) {
+      const f = fixture({ requirePassedCi: manual });
+      const job = f.queue(7, manual ? "manual" : "assignment");
+      f.database.sqlite.query("UPDATE repositories SET enabled = 0, listed = 0 WHERE id = ?").run(f.repositoryId);
+      f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "FAILED", undefined, false, sha256Hex("failed"), {
+        reviewConfigId: configId,
+        policyDigest,
+      });
+      const before = f.domain();
+      expect(f.observe(f.capture())).toBe("applied");
+      expect(f.conflicting().jobId).toBe(job.id);
+      if (manual) expect(f.conflicting().ciBypass).toBe(true);
+      expect(f.domain()).toEqual(before);
+      expect(f.repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+      expect(f.card()?.kind).toBe("RUNNING");
+    }
+  });
+
+  test("closed and merged pull requests revoke waiting authority and delayed positives", () => {
+    for (const merged of [false, true]) {
+      const f = fixture();
+      f.request();
+      const old = f.capture();
+      f.repositories.recordCompletedReviewSnapshot({
+        repositoryId: f.repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        status: "STALE",
+        staleReason: merged ? "merged" : "closed",
+        observedAt: new Date().toISOString(),
+      });
+      expect(f.observe(old)).toBe("stale");
+      expect(f.repositories.captureWaitingMergeabilityAuthority(f.repositoryId, 7, headSha)).toBeUndefined();
+      expect(f.card()?.kind).not.toBe("CONFLICTING");
+    }
+  });
+
+  test("a real operator stop wins over retained conflict and rejects overlap", () => {
+    const f = fixture();
+    const job = f.queue();
+    expect(f.observe(f.capture())).toBe("applied");
+    const old = f.capture();
+    f.repositories.cancelReviewJobById(job.id, "cancelled_by_dashboard");
+    expect(f.card()).toMatchObject({ kind: "INACTIVE", tag: "STOPPED" });
+    expect(f.observe(old)).toBe("stale");
+    expect(f.repositories.captureWaitingMergeabilityAuthority(f.repositoryId, 7, headSha)).toBeUndefined();
+  });
+
+  test("a genuine checkout block remains sole BLOCKED card and never a display candidate", () => {
+    const f = fixture();
+    f.queue();
+    expect(f.observe(f.capture())).toBe("applied");
+    const old = f.capture();
+    const live = f.repositories.claimNextReviewJob();
+    if (!live?.claimToken || !live.evidenceEpoch || !live.policyDigest || !live.requestEpoch || !live.ciFingerprint)
+      throw new Error("expected exact live claim");
+    const checkoutName = controllerWorktreeName({
+      repository: { owner: "acme", name: "widget" },
+      pullRequestNumber: 7,
+      attemptId: live.claimToken,
+    });
+    const workspaceRoot = "/tmp/parang-mergeability-storage";
+    const marker = controllerWorktreeMarker({ workspaceRoot, checkoutName, headSha, baseSha });
+    const custody = {
+      workspaceRoot,
+      checkoutName,
+      jobId: live.id,
+      repositoryId: f.repositoryId,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      markerDigest: marker.digest,
+      claimToken: live.claimToken,
+      evidenceEpoch: live.evidenceEpoch,
+    };
+    f.repositories.controllerWorktrees.reserve(custody);
+    expect(f.repositories.controllerWorktrees.beginMaterialization(custody)).toBe(true);
+    expect(f.repositories.controllerWorktrees.markMaterialized(custody)).toBe(true);
+    f.repositories.blockReviewJob(live.id, live.claimToken, {
+      kind: "blocked",
+      code: "checkout_policy_blocked",
+      phase: "controller",
+      retry: "none",
+      detail: { phase: "controller", code: "checkout_policy_blocked" },
+      evidenceEpoch: live.evidenceEpoch,
+      requestEpoch: live.requestEpoch,
+      ciFingerprint: live.ciFingerprint,
+      policyDigest: live.policyDigest,
+      checkoutPolicyBlock: {
+        schemaVersion: 1,
+        checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+        blockedInputsDigest: sha256Hex(canonicalizeJson(["evidence"])),
+        paths: [".gjc/evidence"],
+        omittedPathCount: 0,
+      },
+    });
+    expect(f.card()).toMatchObject({ kind: "INACTIVE", tag: "BLOCKED" });
+    expect(f.observe(old)).toBe("stale");
+    expect(f.repositories.listWaitingMergeabilityCandidates()).toEqual([]);
+  });
+
+  for (const disposition of ["pending", "deferred", "ambiguous", "confirmed"] as const) {
+    test(`a real normal native publication ${disposition} outranks mergeability and is excluded from polling`, () => {
+      const f = fixture();
+      const job = f.queue();
+      expect(f.observe(f.capture())).toBe("applied");
+      const old = f.capture();
+      const native = nativePublication(f, job);
+      if (disposition === "deferred") {
+        const retryAt = new Date(Date.now() + 60_000).toISOString();
+        expect(
+          f.repositories.deferPublicationReservationV2(
+            native.intent.intentId,
+            native.intent.actionId,
+            native.reservation.claimToken,
+            retryAt,
+            "publication_prepost_transient",
+          ),
+        ).toBe(true);
+        expect(
+          f.repositories.deferReviewJob(
+            native.live.id,
+            native.live.claimToken,
+            {
+              kind: "retryable_lane_runtime_failure",
+              code: "publication_prepost_transient",
+              retry: "defer",
+              phase: "publication",
+              detail: { phase: "publication", code: "publication_prepost_transient" },
+              evidenceEpoch: native.live.evidenceEpoch,
+              requestEpoch: native.live.requestEpoch,
+              ciFingerprint: native.live.ciFingerprint,
+              policyDigest: native.live.policyDigest,
+            },
+            retryAt,
+          ),
+        ).toBe(true);
+        expect(f.database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+          state: "QUEUED",
+        });
+      } else if (disposition === "pending") {
+        expect(
+          f.repositories.requeueInterruptedReviewJob(native.live.id, native.live.claimToken, {
+            phase: "operator",
+            code: "worker_shutdown",
+          }),
+        ).toBe(true);
+        expect(f.database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+          state: "QUEUED",
+        });
+      } else {
+        expect(
+          f.repositories.fencePublicationV2({
+            ...native.intent,
+            actionKey: publicationActionKeyV2(native.identity),
+            bodyDigest: sha256Hex(native.body),
+            claimToken: native.reservation.claimToken,
+            target: "formal_review",
+            publisherUserId: "12345",
+            publisherHost: "github.com",
+          }),
+        ).toBe(true);
+        if (disposition === "ambiguous")
+          expect(
+            f.repositories.markPublicationPostAmbiguousV2(
+              native.intent.intentId,
+              native.intent.actionId,
+              "formal_review",
+            ),
+          ).toBe(true);
+        else
+          expect(
+            f.repositories.confirmPublicationPostV2({
+              ...native.intent,
+              publicationTarget: "formal_review",
+              review: {
+                reviewId: 123456,
+                reviewHeadSha: headSha,
+                reviewState: "APPROVED",
+                submittedAt: new Date().toISOString(),
+              },
+            }),
+          ).toBe(true);
+      }
+      expect(f.card()?.kind).not.toBe("CONFLICTING");
+      expect(f.observe(old)).toBe("stale");
+      expect(f.repositories.listWaitingMergeabilityCandidates()).toEqual([]);
+    });
+  }
+
+  test("a waiting request with observed passed CI is an admission candidate, not a display-created job", () => {
+    const f = fixture();
+    f.request();
+    f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "PASSED", undefined, false, sha256Hex("passed"), {
+      reviewConfigId: configId,
+      policyDigest,
+    });
+    expect(f.card()?.kind).toBe("REQUESTED_AWAITING_ADMISSION");
+    const before = f.domain();
+    expect(f.observe(f.capture())).toBe("applied");
+    expect(f.conflicting().ciStatus).toBe("PASSED");
+    expect(f.domain()).toEqual(before);
+    expect(f.database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(f.database.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+  });
+
+  test("default candidate batches are bounded to 25 and committed clears advance fair polling", () => {
+    const f = fixture();
+    for (let pr = 1; pr <= 30; pr += 1) f.request(pr);
+    const first = f.repositories.listWaitingMergeabilityCandidates();
+    expect(first).toHaveLength(25);
+    for (const authority of first) expect(f.repositories.clearWaitingMergeabilityIfCurrent(authority)).toBe("applied");
+    const next = f.repositories.listWaitingMergeabilityCandidates();
+    const previouslyMissing = next.slice(0, 5).map(({ pullRequestNumber }) => pullRequestNumber);
+    expect(previouslyMissing.every((pr) => !first.some((item) => item.pullRequestNumber === pr))).toBe(true);
+    expect(f.repositories.listWaitingMergeabilityCandidates(100)).toHaveLength(30);
+  });
+
+  test("candidate ordering rotates committed observations but never read attempts or backlog freshness", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request(1);
+      f.request(2);
+      f.request(3);
+      const first = f.repositories.listWaitingMergeabilityCandidates(1)[0];
+      if (!first) throw new Error("expected oldest missing evidence candidate");
+      const before = f.display();
+      expect(f.repositories.listWaitingMergeabilityCandidates(1)).toEqual([first]);
+      expect(f.display()).toEqual(before);
+      expect(f.repositories.clearWaitingMergeabilityIfCurrent(first)).toBe("applied");
+      const second = f.repositories.listWaitingMergeabilityCandidates(1)[0];
+      expect(second?.pullRequestNumber).not.toBe(first.pullRequestNumber);
+      expect(f.repositories.listWaitingMergeabilityCandidates(25)).toHaveLength(3);
+      const ordered = f.repositories.listWaitingMergeabilityCandidates(25);
+      expect(ordered.at(-1)?.pullRequestNumber).toBe(first.pullRequestNumber);
+      for (const item of ordered) expect(f.observe(item)).toBe("applied");
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
+      expect(f.repositories.dashboardStatus().cards.some(({ kind }) => kind === "CONFLICTING")).toBe(false);
+      expect(f.repositories.listWaitingMergeabilityCandidates(25)).toHaveLength(3);
+      for (const limit of [0, -1, 1.5, Number.NaN])
+        expect(() => f.repositories.listWaitingMergeabilityCandidates(limit)).toThrow();
+    }));
+});

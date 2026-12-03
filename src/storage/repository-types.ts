@@ -1,4 +1,5 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
+import { redactCredentialMaterial } from "../review/renderer.js";
 
 export type Provider = "github";
 
@@ -92,7 +93,283 @@ export interface ReviewEvidenceEpoch {
   readonly digest: string;
 }
 
+/** The executable direct-entry guard only; prompt and runtime versions are not policy identity. */
+export const CHECKOUT_POLICY_DIGEST = sha256Hex(
+  canonicalizeJson({ version: 1, directory: ".gjc", allowedDirectEntries: ["agents"] }),
+);
+
+export interface CheckoutPolicyBlock {
+  readonly schemaVersion: 1;
+  readonly checkoutPolicyDigest: string;
+  readonly blockedInputsDigest: string;
+  readonly paths: readonly string[];
+  readonly omittedPathCount: number;
+}
+
+/** Public evidence is a direct relative filename, never escaped or truncated into a different path. */
+export function isCheckoutPolicyDisplayPath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.startsWith(".gjc/") &&
+    value.length > 5 &&
+    !/[^A-Za-z0-9._-]/.test(value.slice(5)) &&
+    value !== ".gjc/." &&
+    value !== ".gjc/.." &&
+    value !== ".gjc/agents" &&
+    Buffer.byteLength(value, "utf8") <= 160 &&
+    redactCredentialMaterial(value) === value
+  );
+}
+
+/** Validate the bounded host-authored payload before accepting it as a domain result. */
+export function assertCheckoutPolicyBlock(value: unknown): asserts value is CheckoutPolicyBlock {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new TypeError("checkout policy block must be an object");
+  const block = value as Record<string, unknown>;
+  const fields = new Set(["schemaVersion", "checkoutPolicyDigest", "blockedInputsDigest", "paths", "omittedPathCount"]);
+  if (
+    Object.keys(block).some((field) => !fields.has(field)) ||
+    block.schemaVersion !== 1 ||
+    block.checkoutPolicyDigest !== CHECKOUT_POLICY_DIGEST ||
+    typeof block.blockedInputsDigest !== "string" ||
+    block.blockedInputsDigest.length !== 64 ||
+    !/^[0-9a-f]{64}$/.test(block.blockedInputsDigest) ||
+    !Array.isArray(block.paths) ||
+    block.paths.length > 8 ||
+    Array.from(block.paths).some((path) => !isCheckoutPolicyDisplayPath(path)) ||
+    new Set(block.paths).size !== block.paths.length ||
+    Buffer.byteLength(JSON.stringify(block.paths), "utf8") > 2_048 ||
+    typeof block.omittedPathCount !== "number" ||
+    !Number.isSafeInteger(block.omittedPathCount) ||
+    block.omittedPathCount < 0 ||
+    !Number.isSafeInteger(block.paths.length + block.omittedPathCount) ||
+    block.paths.length + block.omittedPathCount === 0
+  )
+    throw new TypeError("invalid checkout policy block");
+}
+
+/** Stable condition identity; attempt, authorization, account and template metadata are not notice identity. */
+export interface CheckoutPolicyNoticeIdentity {
+  readonly version: 1;
+  readonly purpose: "checkout_policy_notice";
+  readonly githubHost: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly checkoutPolicyDigest: string;
+  readonly reasonCode: "checkout_policy_blocked";
+  readonly blockedInputsDigest: string;
+}
+
+export const CHECKOUT_POLICY_NOTICE_TEMPLATE_VERSION = 1;
+
+/** Require the already-canonical bare host used by HTTPS GitHub bindings, without importing the gateway. */
+function assertCheckoutPolicyNoticeHost(host: string): void {
+  if (typeof host !== "string" || !host || host === "api.github.com")
+    throw new TypeError("invalid checkout policy notice host");
+  const url = new URL(`https://${host}`);
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.pathname !== "/" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    !url.hostname ||
+    url.host !== host
+  )
+    throw new TypeError("checkout policy notice host must already be canonical");
+}
+
+/** Exact condition bytes. Historical guard digests remain valid without reinterpreting old proofs. */
+export function canonicalCheckoutPolicyNoticeIdentity(identity: CheckoutPolicyNoticeIdentity): string {
+  if (
+    identity.version !== 1 ||
+    identity.purpose !== "checkout_policy_notice" ||
+    identity.reasonCode !== "checkout_policy_blocked" ||
+    typeof identity.repositoryId !== "string" ||
+    !identity.repositoryId ||
+    identity.repositoryId.trim() !== identity.repositoryId ||
+    /[\u0000-\u001F\u007F]/.test(identity.repositoryId) ||
+    !Number.isSafeInteger(identity.pullRequestNumber) ||
+    identity.pullRequestNumber < 1 ||
+    typeof identity.headSha !== "string" ||
+    !V2_COMMIT.test(identity.headSha) ||
+    typeof identity.baseSha !== "string" ||
+    !V2_COMMIT.test(identity.baseSha) ||
+    typeof identity.checkoutPolicyDigest !== "string" ||
+    !V2_SHA256.test(identity.checkoutPolicyDigest) ||
+    typeof identity.blockedInputsDigest !== "string" ||
+    !V2_SHA256.test(identity.blockedInputsDigest)
+  )
+    throw new TypeError("invalid checkout policy notice identity");
+  assertCheckoutPolicyNoticeHost(identity.githubHost);
+  return canonicalizeJson({
+    version: identity.version,
+    purpose: identity.purpose,
+    githubHost: identity.githubHost,
+    repositoryId: identity.repositoryId,
+    pullRequestNumber: identity.pullRequestNumber,
+    headSha: identity.headSha,
+    baseSha: identity.baseSha,
+    checkoutPolicyDigest: identity.checkoutPolicyDigest,
+    reasonCode: identity.reasonCode,
+    blockedInputsDigest: identity.blockedInputsDigest,
+  });
+}
+
+export function checkoutPolicyNoticeConditionDigest(identity: CheckoutPolicyNoticeIdentity): string {
+  return sha256Hex(canonicalCheckoutPolicyNoticeIdentity(identity));
+}
+
+export function checkoutPolicyNoticeActionKey(identity: CheckoutPolicyNoticeIdentity): string {
+  return `blocked.v1:${checkoutPolicyNoticeConditionDigest(identity)}`;
+}
+
+export function checkoutPolicyNoticeMarker(identity: CheckoutPolicyNoticeIdentity): string {
+  return `<!-- parang:blocked.v1:${checkoutPolicyNoticeConditionDigest(identity)} -->`;
+}
+
+/** New notices use only the current host-authored template and strictly validated current block proof. */
+export function renderCheckoutPolicyNotice(identity: CheckoutPolicyNoticeIdentity, block: CheckoutPolicyBlock): string {
+  assertCheckoutPolicyBlock(block);
+  const marker = checkoutPolicyNoticeMarker(identity);
+  if (
+    block.checkoutPolicyDigest !== identity.checkoutPolicyDigest ||
+    block.blockedInputsDigest !== identity.blockedInputsDigest
+  )
+    throw new TypeError("checkout policy notice proof does not match its condition");
+  const body = [
+    "Checkout policy blocked the reviewer before analysis.",
+    "",
+    "No analysis, verdict, or code review was produced.",
+    "",
+    "The `.gjc` direct-entry policy allows only `agents`; other entries prevented reviewer launch.",
+    "",
+    "Unsupported entries:",
+    ...(block.paths.length ? block.paths.map((path) => `- \`${path}\``) : ["No safe paths can be displayed."]),
+    `Additional unsupported entries omitted: ${block.omittedPathCount}.`,
+    "",
+    "Resolve unsupported entries and Retry.",
+    "",
+    "Reported by parang",
+    "",
+    marker,
+  ].join("\n");
+  assertCheckoutPolicyNoticePayload(identity, checkoutPolicyNoticeActionKey(identity), marker, body, sha256Hex(body));
+  return body;
+}
+
+/** Validate retained purpose-specific seals, never rerender or rewrite a historical body. */
+export function assertCheckoutPolicyNoticePayload(
+  identity: CheckoutPolicyNoticeIdentity,
+  actionKey: string,
+  marker: string,
+  body: string,
+  bodyDigest: string,
+): void {
+  const conditionDigest = checkoutPolicyNoticeConditionDigest(identity);
+  if (
+    actionKey !== `blocked.v1:${conditionDigest}` ||
+    marker !== `<!-- parang:blocked.v1:${conditionDigest} -->` ||
+    typeof body !== "string" ||
+    typeof bodyDigest !== "string" ||
+    !V2_SHA256.test(bodyDigest) ||
+    sha256Hex(body) !== bodyDigest
+  )
+    throw new TypeError("checkout policy notice payload does not bind its condition");
+  if (
+    Buffer.byteLength(body, "utf8") > 4_096 ||
+    Buffer.from(body, "utf8").toString("utf8") !== body ||
+    redactCredentialMaterial(body) !== body ||
+    /[\u0000-\u0009\u000B-\u001F\u007F]/.test(body) ||
+    !body.includes("Checkout policy blocked") ||
+    !body.includes("before analysis") ||
+    !body.includes("No analysis, verdict, or code review was produced.") ||
+    body.includes("Reviewed the exact remote head:") ||
+    body.includes("parang:pub.v2") ||
+    (body.match(/<!--/g) ?? []).length !== 1 ||
+    (body.match(/^Reported by parang$/gm) ?? []).length !== 1 ||
+    !body.endsWith(`\n\nReported by parang\n\n${marker}`)
+  )
+    throw new TypeError(
+      "checkout policy notice must be a bounded redacted blocked-purpose body with one marker and footer",
+    );
+}
+
+export interface CheckoutPolicyNoticePublisher {
+  readonly publisherUserId: string;
+  readonly publisherHost: string;
+  readonly publisherLogin: string;
+}
+
+export type CheckoutPolicyNoticeState =
+  | "PENDING"
+  | "RESERVED"
+  | "DEFERRED"
+  | "POST_FENCED"
+  | "AMBIGUOUS"
+  | "RECONCILING"
+  | "CONFIRMED"
+  | "ABSENT"
+  | "STOPPED";
+
+/** Internal fresh-verifier evidence derived only from the authorizing receipt. */
+export interface CheckoutPolicyNoticeAuthority {
+  readonly jobId: string;
+  readonly runId: string;
+  readonly evidenceEpoch: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly reviewConfigId: string;
+  readonly policyDigest: string;
+  readonly observedDescriptionDigest: string;
+  readonly projectionDigest: string;
+  readonly requestAuthority: "assignment" | "auto_self" | "manual";
+}
+
+/** A purpose-specific immutable seal, never a normal review or review lease. */
+export interface CheckoutPolicyNotice extends CheckoutPolicyNoticePublisher {
+  readonly id: string;
+  readonly identity: CheckoutPolicyNoticeIdentity;
+  readonly conditionDigest: string;
+  readonly actionKey: string;
+  readonly marker: string;
+  readonly body: string;
+  readonly bodyDigest: string;
+  readonly templateVersion: number;
+  readonly publicationTarget: "pr_comment";
+  readonly originBlockReceiptId: string;
+  readonly authorizingBlockReceiptId: string;
+  readonly state: CheckoutPolicyNoticeState;
+}
+
+export interface CheckoutPolicyNoticeClaim extends CheckoutPolicyNotice {
+  readonly authority: CheckoutPolicyNoticeAuthority;
+  readonly claimToken: string;
+  readonly leaseExpiresAt: string;
+  readonly claimKind: "delivery" | "reconciliation";
+}
+
+export interface CheckoutPolicyNoticePublication {
+  readonly reviewId: number;
+  readonly reviewHeadSha: string;
+  readonly reviewState: "COMMENTED";
+  readonly submittedAt: string;
+  readonly body: string;
+  readonly publication: "pr_comment";
+}
+
+export type CheckoutPolicyNoticeSafeCode =
+  | "checkout_policy_notice_transient"
+  | "checkout_policy_notice_ambiguous"
+  | "checkout_policy_notice_stopped"
+  | "checkout_policy_notice_authority_revoked"
+  | "checkout_policy_notice_retry_exhausted";
+
 export type ReviewCompletionKind =
+  | "blocked"
   | "completed_publication"
   | "review_submitted"
   | "stale_head"
@@ -122,10 +399,43 @@ export interface ReviewCompletion {
   readonly ciFingerprint?: string;
   readonly policyDigest?: string;
   readonly retryNotBefore?: string;
+  readonly checkoutPolicyBlock?: CheckoutPolicyBlock;
 }
 
 /** Rejects contradictory typed outcomes before they can become durable state. */
 export function assertReviewCompletion(outcome: ReviewCompletion): void {
+  if (outcome.kind === "blocked") {
+    const fields = new Set([
+      "kind",
+      "code",
+      "detail",
+      "retry",
+      "phase",
+      "evidenceEpoch",
+      "requestEpoch",
+      "ciFingerprint",
+      "policyDigest",
+      "checkoutPolicyBlock",
+    ]);
+    if (
+      outcome.code !== "checkout_policy_blocked" ||
+      outcome.retry !== "none" ||
+      outcome.phase !== "controller" ||
+      Object.keys(outcome).some((field) => !fields.has(field)) ||
+      outcome.detail === null ||
+      typeof outcome.detail !== "object" ||
+      Array.isArray(outcome.detail) ||
+      Object.keys(outcome.detail).some((field) => field !== "phase" && field !== "code") ||
+      ((outcome.detail as { readonly phase?: unknown }).phase !== undefined &&
+        (outcome.detail as { readonly phase?: unknown }).phase !== "controller") ||
+      ((outcome.detail as { readonly code?: unknown }).code !== undefined &&
+        (outcome.detail as { readonly code?: unknown }).code !== "checkout_policy_blocked")
+    )
+      throw new TypeError("checkout policy block must be a closed terminal controller disposition");
+    assertCheckoutPolicyBlock(outcome.checkoutPolicyBlock);
+  } else if (outcome.checkoutPolicyBlock !== undefined) {
+    throw new TypeError("only blocked review outcomes may carry a checkout policy block");
+  }
   const staleCodes = new Set([
     "head_changed",
     "base_changed",
@@ -532,6 +842,9 @@ export interface ReviewJob {
   readonly completionCode?: string;
   readonly retryNotBefore?: string;
 }
+/** Public projection only; durable jobs and runs retain their physical state. */
+export type PublicReviewState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED" | "BLOCKED";
+export const CHECKOUT_POLICY_BLOCK_SUMMARY = "Review blocked by checkout policy; no analysis or verdict was produced.";
 export interface DashboardJob {
   readonly id: string;
   readonly repositoryId: string;
@@ -540,7 +853,7 @@ export interface DashboardJob {
   readonly pullRequestUrl: string;
   readonly headSha: string;
   readonly baseSha: string;
-  readonly state: JobState;
+  readonly state: PublicReviewState;
   readonly priority: number;
   readonly requestedAt: string;
   readonly startedAt?: string;
@@ -579,7 +892,7 @@ export interface DashboardReviewExecution {
   readonly pullRequestUrl: string;
   readonly headSha: string;
   readonly attempt: number;
-  readonly state: "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
+  readonly state: Exclude<PublicReviewState, "QUEUED">;
   readonly startedAt: string;
   readonly finishedAt?: string;
   readonly cancellable: boolean;
@@ -638,6 +951,46 @@ export interface DashboardCardBase {
   readonly unresolvedPost?: boolean;
   /** Durable publication boundary state, when publication rather than request admission owns the card. */
   readonly publicationState?: PublicationIntentState;
+}
+
+export const WAITING_MERGEABILITY_POLL_INTERVAL_MS = 30_000;
+export const WAITING_MERGEABILITY_POLL_CYCLE_SIZE = 4;
+export const WAITING_MERGEABILITY_MAX_AGE_MS =
+  WAITING_MERGEABILITY_POLL_INTERVAL_MS * WAITING_MERGEABILITY_POLL_CYCLE_SIZE;
+
+/** Display-only captured authority. Never admission or execution permission. */
+export interface WaitingMergeabilityAuthority {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string | null;
+  readonly githubHost: string | null;
+  readonly requestAuthority: "assignment" | "auto_self" | "manual";
+  readonly authorityDigest: string;
+  readonly expectedDisplayCursor: string | null;
+}
+
+export interface WaitingMergeabilityObservation {
+  readonly headSha: string;
+  readonly baseSha: string | null;
+  readonly mergeability: string | null;
+  readonly observedAt: string;
+}
+
+export interface DashboardConflictingCard extends DashboardCardBase {
+  readonly kind: "CONFLICTING";
+  readonly lane: "Queued";
+  readonly tag: "CONFLICTING";
+  readonly copy: "Pull request has merge conflicts.";
+  readonly baseSha: string;
+  readonly mergeabilityObservedAt: string;
+  readonly ciStatus?: CiStatus;
+  readonly ciRunning?: boolean;
+  readonly ciObservation?: DashboardQueuedCard["ciObservation"];
+  readonly ciBypass?: true;
+  readonly gate?: DashboardQueuedGate;
+  readonly retryNotBefore?: string;
+  readonly error?: string;
 }
 
 export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
@@ -782,7 +1135,12 @@ export type DashboardCompletionSource = "LOCAL_PROVISIONAL" | "LOCAL_VERIFIED" |
 export interface DashboardInactiveCard extends DashboardCardBase {
   readonly kind: "INACTIVE";
   readonly lane: "Inactive";
-  readonly tag: "FAILED" | "STOPPED" | "CANCELLED";
+  readonly tag: "FAILED" | "STOPPED" | "CANCELLED" | "BLOCKED";
+  /** Delivery detail only; never normal review completion or execution authority. */
+  readonly checkoutPolicyNotice?: {
+    readonly state: CheckoutPolicyNoticeState;
+    readonly reviewUrl?: string;
+  };
   /** Audit identity for hiding this observed stop, never execution authority. */
   readonly stopToken?: string;
   readonly reason: string;
@@ -790,6 +1148,7 @@ export interface DashboardInactiveCard extends DashboardCardBase {
 }
 
 export type DashboardCard =
+  | DashboardConflictingCard
   | DashboardRequestedAwaitingCiCard
   | DashboardRequestedAwaitingAdmissionCard
   | DashboardCiBlockedCard
