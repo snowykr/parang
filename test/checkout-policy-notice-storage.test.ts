@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../src/runtime/gjc-controller-worktree.js";
@@ -78,8 +81,8 @@ type NoticeRow = {
   retry_limit: number;
 };
 
-function fixture(authority: "assignment" | "manual" = "assignment") {
-  const database = new ParangDatabase(":memory:");
+function fixture(authority: "assignment" | "manual" = "assignment", path = ":memory:") {
+  const database = new ParangDatabase(path);
   databases.push(database);
   const repositories = new Repositories(database);
   repositories.upsertRepository({
@@ -309,6 +312,94 @@ function publication(notice: Pick<CheckoutPolicyNotice, "identity" | "body">) {
     submittedAt: "2026-12-02T12:00:00.000Z",
     body: notice.body,
     publication: "pr_comment" as const,
+  };
+}
+
+function normalReview(
+  f: ReturnType<typeof fixture>,
+  job: LiveJob,
+  target: "formal_review" | "pr_comment" = "formal_review",
+) {
+  const identity: PublicationIntentV2Identity = {
+    channel: "review",
+    repositoryId,
+    pullRequestNumber: pr,
+    headSha,
+    baseSha,
+    verdict: "CHANGES_REQUESTED",
+    evidenceEpoch: job.evidenceEpoch,
+    requestEpoch: job.requestEpoch,
+    ciFingerprint: job.ciFingerprint,
+    reviewConfigId,
+    policyDigest,
+    observedDescriptionDigest: job.observedDescriptionDigest,
+    projectionDigest: job.projectionDigest,
+    descriptionSnapshotKey: makeDescriptionSnapshotKey({
+      repositoryId,
+      pullRequestNumber: pr,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: job.observedDescriptionDigest,
+    }),
+  };
+  const body = `Native normal review: CHANGES_REQUESTED.\n\n${publicationMarkerV2(identity)}`;
+  const intent = f.repositories.materializePublicationIntentV2({
+    ...identity,
+    ...publisher,
+    body,
+    nativeAuthority: {
+      jobId: job.id,
+      jobClaimToken: job.claimToken,
+      sourceSnapshotDigest: sha256Hex(canonicalizeJson({ headSha, baseSha, description: job.projectionDigest })),
+      acceptedSynthesisDigest: sha256Hex(canonicalizeJson({ verdict: identity.verdict, findings: [] })),
+      bodyDigest: sha256Hex(body),
+    },
+  });
+  const reservation = f.repositories.reservePublicationIntentV2(intent.intentId, intent.actionId, {
+    jobId: job.id,
+    jobEpoch: job.evidenceEpoch,
+    jobClaimToken: job.claimToken,
+  });
+  if (!reservation) throw new Error("normal review must obtain its genuine native reservation");
+  expect(
+    f.repositories.fencePublicationV2({
+      ...intent,
+      actionKey: publicationActionKeyV2(identity),
+      bodyDigest: sha256Hex(body),
+      claimToken: reservation.claimToken,
+      target,
+      publisherUserId: publisher.publisherUserId,
+      publisherHost: publisher.publisherHost,
+    }),
+  ).toBe(true);
+  return {
+    ...intent,
+    confirm(submittedAt = "2026-12-01T12:00:00.000Z") {
+      expect(
+        f.repositories.confirmPublicationPostV2({
+          ...intent,
+          publicationTarget: target,
+          review: {
+            reviewId: 80210,
+            reviewHeadSha: headSha,
+            reviewState: target === "pr_comment" ? "COMMENTED" : "CHANGES_REQUESTED",
+            submittedAt,
+          },
+        }),
+      ).toBe(true);
+    },
+  };
+}
+
+function normalReviewHistory(database: ParangDatabase, job: LiveJob) {
+  return {
+    ...Object.fromEntries(
+      ["review_publication_intents", "action_reservations", "completed_review_snapshots", "outbox"].map((table) => [
+        table,
+        database.sqlite.query(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+      ]),
+    ),
+    run: database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(job.claimToken),
   };
 }
 
@@ -694,6 +785,283 @@ describe("checkout-policy notice condition and sealed provenance", () => {
       SELECT * FROM review_checkout_policy_notices_v1 WHERE id = ?`)
         .run(notice.id),
     ).toThrow();
+  });
+});
+
+describe("checkout-policy notice normal-review request epoch isolation", () => {
+  const firstRequest = "2026-12-01T00:00:01.000Z";
+  const nextRequest = "2026-12-02T00:00:01.000Z";
+  const fingerprint = sha256Hex("unchanged CI across genuine requests");
+
+  function project(f: ReturnType<typeof fixture>, requestEpoch: string) {
+    f.repositories.upsertReviewRequest({
+      repositoryId,
+      pullRequestNumber: pr,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+      requestAuthority: "assignment",
+    });
+  }
+
+  function rediscover(f: ReturnType<typeof fixture>, job: LiveJob, requestEpoch: string) {
+    return f.repositories.recordCiAndEnqueue(repositoryId, pr, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      requestEpoch,
+      ciFingerprint: sha256Hex("changed CI must not bypass answered or unresolved publication"),
+      observedDescriptionDigest: job.observedDescriptionDigest,
+      projectionDigest: job.projectionDigest,
+    });
+  }
+
+  for (const target of ["formal_review", "pr_comment"] as const) {
+    test(`persisted E1 CONFIRMED ${target} suppresses an optional notice without rolling back a custody-backed E2 block`, () => {
+      const directory = mkdtempSync(join(tmpdir(), "parang-notice-request-epoch-"));
+      const path = join(directory, "notice.sqlite");
+      let f = fixture("assignment", path);
+      function close() {
+        const index = databases.indexOf(f.database);
+        if (index !== -1) {
+          databases.splice(index, 1);
+          f.database.sqlite.close();
+        }
+      }
+      try {
+        const first = f.admit({ requestEpoch: firstRequest, ciFingerprint: fingerprint });
+        const action = normalReview(f, first, target);
+        action.confirm();
+        expect(
+          f.database.sqlite
+            .query(`SELECT state, json_extract(detail_json, '$.projectedRequestEpochAtFence') AS projected
+            FROM action_reservations WHERE id = ?`)
+            .get(action.actionId),
+        ).toEqual({ state: "CONFIRMED", projected: firstRequest });
+        expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, firstRequest)).toBe(true);
+        expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, nextRequest)).toBe(false);
+        const history = normalReviewHistory(f.database, first);
+        close();
+        f = fixture("assignment", path);
+        expect(normalReviewHistory(f.database, first)).toEqual(history);
+
+        // No Retry, force, changed head, description, policy, or CI is needed:
+        // only the genuinely newer request admits this custody-backed claim.
+        const next = f.admit({ requestEpoch: nextRequest, ciFingerprint: fingerprint });
+        expect(next).toMatchObject({ headSha, baseSha, requestEpoch: nextRequest, requestAuthority: "assignment" });
+        expect(next.evidenceEpoch).not.toBe(first.evidenceEpoch);
+        expect(next.claimToken).not.toBe(first.claimToken);
+        expect(next.ciFingerprint).toBe(first.ciFingerprint);
+        expect(next.observedDescriptionDigest).toBe(first.observedDescriptionDigest);
+        expect(next.projectionDigest).toBe(first.projectionDigest);
+        expect(f.repositories.hasLiveReviewClaim(next.id, next.claimToken)).toBe(true);
+        expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, nextRequest)).toBe(false);
+        expect(normalReviewHistory(f.database, first)).toEqual(history);
+
+        // Normal publication makes the optional notice ineligible, not the
+        // authentic receipt + physical CANCELLED/blocked transaction.
+        const receiptId = f.block(next);
+        expect(
+          f.database.sqlite
+            .query(`SELECT run_id, evidence_epoch, request_epoch, request_authority
+            FROM review_checkout_policy_blocks_v1 WHERE id = ?`)
+            .get(receiptId),
+        ).toEqual({
+          run_id: next.claimToken,
+          evidence_epoch: next.evidenceEpoch,
+          request_epoch: nextRequest,
+          request_authority: "assignment",
+        });
+        expect(
+          f.database.sqlite.query("SELECT state, claim_token, error FROM review_jobs WHERE id = ?").get(next.id),
+        ).toEqual({ state: "CANCELLED", claim_token: null, error: null });
+        expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
+        expect(f.repositories.listPendingCheckoutPolicyNotices()).toEqual([]);
+        expect(f.repositories.listCheckoutPolicyNoticeReconciliationCandidates()).toEqual([]);
+        const blocked = f.domain();
+        expect(normalReviewHistory(f.database, first)).toEqual(history);
+        close();
+        f = fixture("assignment", path);
+        expect(f.domain()).toEqual(blocked);
+        f.repositories.reconcileExpiredLeases();
+        expect(f.domain()).toEqual(blocked);
+        expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
+        expect(f.repositories.listPendingCheckoutPolicyNotices()).toEqual([]);
+        expect(f.repositories.listCheckoutPolicyNoticeReconciliationCandidates()).toEqual([]);
+        expect(
+          f.database.sqlite
+            .query("SELECT state, outcome_kind, error, verdict FROM review_runs WHERE id = ?")
+            .get(next.claimToken),
+        ).toEqual({ state: "CANCELLED", outcome_kind: "blocked", error: null, verdict: null });
+        expect(f.domain()).toEqual(blocked);
+        expect(normalReviewHistory(f.database, first)).toEqual(history);
+        expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, firstRequest)).toBe(true);
+        expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, nextRequest)).toBe(false);
+        expect(f.database.sqlite.query("SELECT request_epoch, cleared_at FROM review_requests").get()).toEqual({
+          request_epoch: nextRequest,
+          cleared_at: null,
+        });
+        expect(f.database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(f.database.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      } finally {
+        close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("a pending same-condition notice retains its seal and authorizer when confirmed normal publication makes attachment ineligible", () => {
+    const f = fixture("manual");
+    const original = f.admit({ requestEpoch: "2026-11-30T00:00:01.000Z" });
+    const originalReceiptId = f.block(original);
+    const notice = f.notice();
+    const pending = f.row(notice.id);
+    expect(f.repositories.manualReviewRequestDisposition(repositoryId, pr, headSha, baseSha)).toEqual({
+      outcome: "admit",
+    });
+    const first = f.admit({ requestEpoch: firstRequest, ciFingerprint: fingerprint });
+    normalReview(f, first, "pr_comment").confirm();
+    const history = normalReviewHistory(f.database, first);
+    expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, firstRequest)).toBe(true);
+    expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, nextRequest)).toBe(false);
+    expect(f.repositories.manualReviewRequestDisposition(repositoryId, pr, headSha, baseSha)).toEqual({
+      outcome: "admit",
+    });
+    const next = f.admit({ requestEpoch: nextRequest, ciFingerprint: fingerprint });
+    expect(next.requestAuthority).toBe("manual");
+    const nextReceiptId = f.block(next);
+    expect(nextReceiptId).not.toBe(originalReceiptId);
+    expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").all()).toHaveLength(2);
+    expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toHaveLength(1);
+    expect(f.row(notice.id)).toEqual(pending);
+    expect(f.row(notice.id)).toMatchObject({
+      origin_block_receipt_id: originalReceiptId,
+      authorizing_block_receipt_id: originalReceiptId,
+      state: "PENDING",
+      post_fenced_at: null,
+    });
+    expect(f.repositories.claimCheckoutPolicyNotice(notice.id)).toBeNull();
+    expect(f.row(notice.id)).toMatchObject({
+      origin_block_receipt_id: originalReceiptId,
+      authorizing_block_receipt_id: originalReceiptId,
+      post_fenced_at: null,
+    });
+    expect(normalReviewHistory(f.database, first)).toEqual(history);
+    expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, nextRequest)).toBe(false);
+  });
+
+  test("CONFIRMED coverage for the same request still prevents another admission and checkout notice", () => {
+    const f = fixture();
+    const first = f.admit({ requestEpoch: firstRequest, ciFingerprint: fingerprint });
+    normalReview(f, first).confirm();
+    const history = normalReviewHistory(f.database, first);
+    project(f, firstRequest);
+    expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, firstRequest)).toBe(true);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(rediscover(f, first, firstRequest)).toBeNull();
+      expect(f.repositories.claimNextReviewJob()).toBeNull();
+    }
+    expect(normalReviewHistory(f.database, first)).toEqual(history);
+    expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").all()).toEqual([]);
+    expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
+  });
+
+  test("CONFIRMED E1 retains coverage of E2 projected at its fence even though the completion names E1", () => {
+    const f = fixture();
+    const first = f.admit({ requestEpoch: firstRequest, ciFingerprint: fingerprint });
+    project(f, nextRequest);
+    const action = normalReview(f, first, "pr_comment");
+    action.confirm("2026-12-02T12:00:00.000Z");
+    expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, nextRequest)).toBe(false);
+    expect(
+      f.database.sqlite
+        .query(`SELECT state, json_extract(detail_json, '$.projectedRequestEpochAtFence') AS projected
+        FROM action_reservations WHERE id = ?`)
+        .get(action.actionId),
+    ).toEqual({ state: "CONFIRMED", projected: nextRequest });
+    const history = normalReviewHistory(f.database, first);
+    // Reobserving the identical projection cannot erase its durable answer.
+    project(f, nextRequest);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(rediscover(f, first, nextRequest)).toMatchObject({
+        id: first.id,
+        state: "COMPLETED",
+        evidenceEpoch: first.evidenceEpoch,
+        requestEpoch: firstRequest,
+      });
+      expect(f.repositories.claimNextReviewJob()).toBeNull();
+    }
+    expect(normalReviewHistory(f.database, first)).toEqual(history);
+    expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").all()).toEqual([]);
+    expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
+  });
+
+  for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING"] as const) {
+    test(`older-request ${state} keeps all same-head successor admission and notice POSTs protected`, () => {
+      const f = fixture();
+      f.block(f.admit());
+      const notice = f.notice();
+      const noticeClaim = f.claim(notice.id);
+      const first = f.admit({ retry: true, requestEpoch: firstRequest, ciFingerprint: fingerprint });
+      const action = normalReview(f, first);
+      if (state !== "POST_FENCED")
+        expect(f.repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review")).toBe(
+          true,
+        );
+      f.repositories.cancelReviewJob(first.id, first.claimToken, "publication_ambiguous");
+      if (state === "RECONCILING") {
+        const work = f.repositories.claimPublicationReconciliationWork(1);
+        expect(work).toHaveLength(1);
+        expect(work[0]).toMatchObject({ actionId: action.actionId, intentId: action.intentId });
+      }
+      expect(
+        f.database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+      ).toEqual({ state });
+      project(f, nextRequest);
+      const history = normalReviewHistory(f.database, first);
+      const owner = f.database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(first.id);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        expect(rediscover(f, first, nextRequest)).toMatchObject({
+          id: first.id,
+          state: "CANCELLED",
+          evidenceEpoch: first.evidenceEpoch,
+          requestEpoch: firstRequest,
+        });
+        expect(f.repositories.claimNextReviewJob()).toBeNull();
+        expect(f.database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(first.id)).toEqual(owner);
+      }
+      expect(f.repositories.fenceCheckoutPolicyNotice(noticeClaim)).toBe(false);
+      expect(f.repositories.claimCheckoutPolicyNotice(notice.id)).toBeNull();
+      expect(f.row(notice.id).post_fenced_at).toBeNull();
+      expect(normalReviewHistory(f.database, first)).toEqual(history);
+      expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").all()).toHaveLength(1);
+      expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toHaveLength(1);
+    });
+  }
+
+  test("a NULL-request completed observation is not an exact E2 answer but remains broad unspecified-request coverage", () => {
+    const f = fixture();
+    const next = f.admit({ requestEpoch: nextRequest });
+    f.repositories.recordCompletedReviewSnapshot({
+      repositoryId,
+      pullRequestNumber: pr,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-12-01T12:00:00.000Z",
+    });
+    expect(f.database.sqlite.query("SELECT request_epoch FROM completed_review_snapshots").get()).toEqual({
+      request_epoch: null,
+    });
+    expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha)).toBe(true);
+    expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, nextRequest)).toBe(false);
+    const snapshots = f.database.sqlite.query("SELECT * FROM completed_review_snapshots").all();
+    f.block(next);
+    const notice = f.notice();
+    expect(f.repositories.fenceCheckoutPolicyNotice(f.claim(notice.id))).toBe(true);
+    expect(f.database.sqlite.query("SELECT * FROM completed_review_snapshots").all()).toEqual(snapshots);
+    expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, nextRequest)).toBe(false);
   });
 });
 
