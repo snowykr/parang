@@ -8,7 +8,7 @@ import {
   parseGitHubRepositorySlug,
 } from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
-import { type JobState, UnresolvedPostSettleError } from "../storage/repository-types.js";
+import { type JobState, type PublicReviewState, UnresolvedPostSettleError } from "../storage/repository-types.js";
 import {
   ControlError,
   type ControlOperation,
@@ -18,14 +18,14 @@ import {
   type RepositoryPolicyPatch,
 } from "./protocol.js";
 
-const reviewJobStates = [
+const publicReviewStates = [
   "QUEUED",
   "RUNNING",
   "COMPLETED",
   "FAILED",
   "CANCELLED",
-] as const satisfies readonly JobState[];
-type ReviewJobState = (typeof reviewJobStates)[number];
+  "BLOCKED",
+] as const satisfies readonly PublicReviewState[];
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -63,8 +63,8 @@ function validRepositoryId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value;
 }
 
-function isReviewJobState(value: unknown): value is ReviewJobState {
-  return typeof value === "string" && reviewJobStates.some((state) => state === value);
+function isPublicReviewState(value: unknown): value is PublicReviewState {
+  return typeof value === "string" && publicReviewStates.some((state) => state === value);
 }
 
 function isPolicyPatch(value: unknown): value is RepositoryPolicyPatch {
@@ -284,7 +284,7 @@ async function executeOperation(
       const limit = input.limit;
       const offset = input.offset;
       if (Object.hasOwn(input, "repositoryId") && !validRepositoryId(repositoryId)) usage("repositoryId is invalid");
-      if (Object.hasOwn(input, "state") && !isReviewJobState(state)) usage("state is invalid");
+      if (Object.hasOwn(input, "state") && !isPublicReviewState(state)) usage("state is invalid");
       if (
         Object.hasOwn(input, "limit") &&
         (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 500)
@@ -294,7 +294,7 @@ async function executeOperation(
         usage("offset must be a nonnegative safe integer");
       const filter: ControlReviewFilter = {
         ...(Object.hasOwn(input, "repositoryId") ? { repositoryId: repositoryId as string } : {}),
-        ...(Object.hasOwn(input, "state") ? { state: state as JobState } : {}),
+        ...(Object.hasOwn(input, "state") ? { state: state as PublicReviewState } : {}),
         ...(Object.hasOwn(input, "limit") ? { limit: limit as number } : {}),
         ...(Object.hasOwn(input, "offset") ? { offset: offset as number } : {}),
       };
