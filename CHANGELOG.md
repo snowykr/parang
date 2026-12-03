@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
 ### Added
 
 - Known forbidden direct `.gjc` entries now produce public **BLOCKED** before SDK analysis, with an immutable per-run receipt and no analysis or verdict. An optional host-authored, exact-commit native `COMMENT` notice ends with `Reported by parang`; it is not approval or normal review coverage, and delivery detail never changes BLOCKED (#179).
