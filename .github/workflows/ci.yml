@@ -20,11 +20,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CI_SOURCE_SHA: 6331b1afe50da2a89a8434ae4f4c69a9f5a7257f
+      CI_SOURCE_SHA: 8450eb8be85acbc27ba80a211c037c383e209a03
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: 6331b1afe50da2a89a8434ae4f4c69a9f5a7257f
+          ref: 8450eb8be85acbc27ba80a211c037c383e209a03
           persist-credentials: false
       - name: Verify checked-out source head
         run: |
@@ -62,11 +62,11 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     env:
-      CI_SOURCE_SHA: 6331b1afe50da2a89a8434ae4f4c69a9f5a7257f
+      CI_SOURCE_SHA: 8450eb8be85acbc27ba80a211c037c383e209a03
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: 6331b1afe50da2a89a8434ae4f4c69a9f5a7257f
+          ref: 8450eb8be85acbc27ba80a211c037c383e209a03
           persist-credentials: false
       - name: Verify checked-out source head
         run: |
