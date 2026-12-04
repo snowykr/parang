@@ -52,18 +52,24 @@ export type NativeFileLockRelease = (() => void) & { readonly fd: number };
 /**
  * Waits up to `timeoutMs` for an exclusive flock; an aborted `signal` stops the
  * wait. With `closeOnExec`, a child spawned while the lock is held does not
- * inherit it, so the lock ends exactly at release.
+ * inherit it, so the lock ends exactly at release. With `create: false`, a
+ * missing lock file is an error rather than created.
  */
 export async function acquireNativeFileLock(
   path: string,
   timeoutMs: number,
-  options: { readonly signal?: AbortSignal; readonly closeOnExec?: boolean } = {},
+  options: { readonly signal?: AbortSignal; readonly closeOnExec?: boolean; readonly create?: boolean } = {},
 ): Promise<NativeFileLockRelease> {
   const { signal } = options;
   signal?.throwIfAborted();
   const fd = openSync(
     path,
-    options.closeOnExec === true ? constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | O_CLOEXEC : "a",
+    options.closeOnExec === true || options.create === false
+      ? constants.O_WRONLY |
+          constants.O_APPEND |
+          (options.create === false ? 0 : constants.O_CREAT) |
+          (options.closeOnExec === true ? O_CLOEXEC : 0)
+      : "a",
     0o600,
   );
   const deadline = Date.now() + timeoutMs;

@@ -1,12 +1,25 @@
 import { expect, test } from "bun:test";
-import { access, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, utimes, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandRequest, CommandRunner } from "../src/github-user/types.js";
 import { ControllerWorktreeGitError, createControllerWorktree } from "../src/runtime/gjc-controller-worktree.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
-import { repositoryCacheDirectoryName } from "../src/runtime/repository-object-cache.js";
-import { cleanupStaleArtifacts } from "../src/workers/cleanup.js";
+import { repositoryCacheDirectoryName, repositoryCacheMarkerName } from "../src/runtime/repository-object-cache.js";
+import { cleanupStaleArtifacts, cleanupStaleWorkspaces } from "../src/workers/cleanup.js";
 
 async function command(args: readonly string[], cwd?: string, env?: Record<string, string>): Promise<string> {
   const child = Bun.spawn(["git", ...args], {
@@ -237,6 +250,13 @@ test.each([
       await writeFile(join(f.cache, "objects"), "corrupt\n");
     },
   ],
+  [
+    "a cache without the parang marker",
+    async (f: Fixture) => {
+      await checkout(f, localRunner(f), 1, "claim-0");
+      await rm(join(f.cache, repositoryCacheMarkerName));
+    },
+  ],
 ] as const)("%s falls back to the direct fetch and is rebuilt by the next checkout", async (_kind, breakCache) => {
   const f = await fixture();
   try {
@@ -451,23 +471,39 @@ test("a cache missing a reachable object is discarded and the checkout is fetche
   }
 });
 
-test("workspace cleanup evicts inactive caches and keeps recent or locked ones", async () => {
+test("workspace cleanup evicts only marked, inactive, unlocked caches", async () => {
   const f = await fixture();
   try {
     const owner = join(f.cache, "..");
     const lock = join(owner, "widget.lock");
     const old = new Date("2000-01-01T00:00:00.000Z");
     await checkout(f, localRunner(f), 1, "claim-1");
+    expect(await readFile(join(f.cache, repositoryCacheMarkerName), "utf8")).toBe(
+      "parang repository object cache v1\n",
+    );
     // Each successful use refreshes the last-use marker.
     await utimes(lock, old, old);
     await checkout(f, localRunner(f), 2, "claim-2");
     expect((await lstat(lock)).mtimeMs).toBeGreaterThan(Date.now() - 60_000);
     await utimes(lock, old, old);
-    for (const name of ["recent", "locked"]) {
-      await mkdir(join(owner, `${name}.git`));
+    const outside = join(f.root, "outside.git");
+    await mkdir(outside);
+    await writeFile(join(outside, repositoryCacheMarkerName), "");
+    for (const [name, marked, lockAge] of [
+      ["recent", true, undefined],
+      ["locked", true, old],
+      ["unmarked", false, old],
+      ["unlocked-unmarked", false, null],
+      ["unlocked-marked", true, null],
+      ["linked", true, old],
+    ] as const) {
+      if (name === "linked") await symlink(outside, join(owner, `${name}.git`));
+      else await mkdir(join(owner, `${name}.git`));
+      if (marked && name !== "linked") await writeFile(join(owner, `${name}.git`, repositoryCacheMarkerName), "");
+      if (lockAge === null) continue;
       await writeFile(join(owner, `${name}.lock`), "");
+      if (lockAge !== undefined) await utimes(join(owner, `${name}.lock`), lockAge, lockAge);
     }
-    await utimes(join(owner, "locked.lock"), old, old);
     const release = await acquireNativeFileLock(join(owner, "locked.lock"), 0);
     try {
       await cleanupStaleArtifacts({ workspaceRoot: f.workspace, maxAgeMs: 1, reclaim: async () => "refused" });
@@ -476,14 +512,75 @@ test("workspace cleanup evicts inactive caches and keeps recent or locked ones",
     }
     await expect(lstat(f.cache)).rejects.toThrow();
     await lstat(lock);
-    await lstat(join(owner, "recent.git"));
-    await lstat(join(owner, "locked.git"));
+    for (const name of ["recent", "locked", "unmarked", "unlocked-unmarked", "unlocked-marked", "linked"])
+      await lstat(join(owner, `${name}.git`));
+    // Eviction opens only existing lock files.
+    for (const name of ["unlocked-unmarked", "unlocked-marked"])
+      await expect(lstat(join(owner, `${name}.lock`))).rejects.toThrow();
+    await lstat(join(outside, repositoryCacheMarkerName));
 
     // The evicted repository's next review rebuilds its cache.
     const calls: CommandRequest[] = [];
     await checkout(f, localRunner(f, calls), 1, "claim-3");
     expect(directFetches(calls)).toHaveLength(0);
     await lstat(join(f.cache, "objects"));
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "normal",
+  "fallback",
+] as const)("the %s cleanup pass still evicts when reclaiming a stale checkout fails", async (pass) => {
+  const f = await fixture();
+  try {
+    const lease = await checkout(f, localRunner(f), 1, "claim-1");
+    const old = new Date("2000-01-01T00:00:00.000Z");
+    await utimes(lease.path, old, old);
+    await utimes(join(f.cache, "..", "widget.lock"), old, old);
+    const options = {
+      workspaceRoot: f.workspace,
+      maxAgeMs: 1,
+      reclaim: async (): Promise<"refused"> => {
+        throw new Error("reclaim failed");
+      },
+    };
+    const failure =
+      pass === "normal"
+        ? await cleanupStaleArtifacts(options).catch((error: unknown) => error)
+        : await cleanupStaleWorkspaces(options, () => undefined).catch((error: unknown) => error);
+    // The scan's own error is thrown unchanged.
+    expect((failure as Error).message).toBe(pass === "normal" ? "reclaim failed" : "stale workspace cleanup failed");
+    await expect(lstat(f.cache)).rejects.toThrow();
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a cleanup failure and an eviction failure are both reported", async () => {
+  const f = await fixture();
+  try {
+    const lease = await checkout(f, localRunner(f), 1, "claim-1");
+    const old = new Date("2000-01-01T00:00:00.000Z");
+    await utimes(lease.path, old, old);
+    const owner = join(f.cache, "..");
+    await chmod(owner, 0);
+    try {
+      const failure = await cleanupStaleArtifacts({
+        workspaceRoot: f.workspace,
+        maxAgeMs: 1,
+        reclaim: async () => {
+          throw new Error("reclaim failed");
+        },
+      }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(AggregateError);
+      const [cleanup, eviction] = (failure as AggregateError).errors as Error[];
+      expect(cleanup?.message).toBe("reclaim failed");
+      expect((eviction as Error & { code?: string }).code).toBe("EACCES");
+    } finally {
+      await chmod(owner, 0o700);
+    }
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

@@ -135,23 +135,48 @@ function validateStaleCleanup(options: StaleArtifactCleanupOptions): { workspace
   return { workspaceRoot, cutoff };
 }
 
+/**
+ * Runs the workspace scan, then inactive-cache eviction even when the scan
+ * failed. Either failure is thrown as is; both together are aggregated.
+ */
+async function withCacheEviction(
+  workspaceRoot: string,
+  options: StaleArtifactCleanupOptions,
+  scan: () => Promise<number>,
+): Promise<StaleArtifactCleanupResult> {
+  const failures: unknown[] = [];
+  let workspacesRemoved = 0;
+  try {
+    workspacesRemoved = await scan();
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await evictInactiveRepositoryCaches(workspaceRoot, (options.now ?? (() => new Date()))().getTime());
+  } catch (error) {
+    failures.push(error);
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "stale workspace cleanup and cache eviction failed");
+  return { workspacesRemoved };
+}
+
 /** Scans workspaces using the custody-authorized reaper without global diagnostic pruning. */
 export async function cleanupStaleWorkspaces(
   options: StaleArtifactCleanupOptions,
   onFailure: (name: string, error: unknown, reclaimAttempted: boolean) => void,
 ): Promise<StaleArtifactCleanupResult> {
   const { workspaceRoot, cutoff } = validateStaleCleanup(options);
-  return { workspacesRemoved: await removeStaleChildren(workspaceRoot, cutoff, options, onFailure) };
+  return await withCacheEviction(workspaceRoot, options, () =>
+    removeStaleChildren(workspaceRoot, cutoff, options, onFailure),
+  );
 }
 
 /** Removes stale immediate workspace children while refusing any root-relative escape. */
 export async function cleanupStaleArtifacts(options: StaleArtifactCleanupOptions): Promise<StaleArtifactCleanupResult> {
   const { workspaceRoot, cutoff } = validateStaleCleanup(options);
-  const now = (options.now ?? (() => new Date()))().getTime();
-  pruneReviewDiagnostics(workspaceRoot, now);
-  const workspacesRemoved = await removeStaleChildren(workspaceRoot, cutoff, options);
-  await evictInactiveRepositoryCaches(workspaceRoot, now);
-  return { workspacesRemoved };
+  pruneReviewDiagnostics(workspaceRoot, (options.now ?? (() => new Date()))().getTime());
+  return await withCacheEviction(workspaceRoot, options, () => removeStaleChildren(workspaceRoot, cutoff, options));
 }
 
 export interface LiveControllerWorktreeCleanupResult {

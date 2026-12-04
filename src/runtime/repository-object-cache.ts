@@ -1,4 +1,4 @@
-import { link, lstat, mkdir, readdir, rename, rm, utimes } from "node:fs/promises";
+import { link, lstat, mkdir, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { acquireNativeFileLock } from "./native-child-process.js";
 
@@ -10,6 +10,18 @@ const lockTimeoutMs = 5 * 60_000;
 
 /** Every fetch keeps its own pack; past this many the cache is collected into one. */
 const defaultPackLimit = 30;
+
+/**
+ * A file inside every cache parang builds. Only a marked cache is used or
+ * evicted, so nothing else under the cache directory is ever removed by age.
+ */
+export const repositoryCacheMarkerName = "parang-repository-cache";
+const repositoryCacheMarkerText = "parang repository object cache v1\n";
+
+async function isMarkedCache(cache: string): Promise<boolean> {
+  const marker = await lstat(join(cache, repositoryCacheMarkerName)).catch(() => undefined);
+  return marker?.isFile() === true;
+}
 
 /** A cache unused for this long is evicted by the stale workspace cleanup. */
 export const repositoryCacheRetentionMs = 14 * 24 * 60 * 60_000;
@@ -68,8 +80,12 @@ async function cachePaths(input: {
 
 // Close-on-exec: a review session another review spawns meanwhile must not
 // inherit the lock and hold it for its whole run.
-function lockCache(lock: string, timeoutMs: number, signal?: AbortSignal) {
-  return acquireNativeFileLock(lock, timeoutMs, { closeOnExec: true, ...(signal === undefined ? {} : { signal }) });
+function lockCache(lock: string, timeoutMs: number, signal?: AbortSignal, create = true) {
+  return acquireNativeFileLock(lock, timeoutMs, {
+    closeOnExec: true,
+    create,
+    ...(signal === undefined ? {} : { signal }),
+  });
 }
 
 /** Removes the repository's cache under its lock, so the next review rebuilds it. */
@@ -89,8 +105,9 @@ export async function discardRepositoryCache(input: {
 }
 
 /**
- * Evicts every cache whose last successful use is older than the retention.
- * A cache whose lock is held is in use and is skipped.
+ * Evicts every marked cache whose last successful use (its lock file's mtime)
+ * is older than the retention. An entry that is not a marked directory, or
+ * has no lock file, is left alone; a cache whose lock is held is in use.
  */
 export async function evictInactiveRepositoryCaches(
   workspaceRoot: string,
@@ -105,26 +122,24 @@ export async function evictInactiveRepositoryCaches(
         throw error;
       })
     ).filter((entry) => entry.isDirectory());
-  const lastUsed = async (lock: string, cache: string) =>
-    (
-      await lstat(lock)
-        .catch(() => lstat(cache))
-        .catch(() => undefined)
-    )?.mtimeMs ?? now;
+  const inactive = async (lock: string) => {
+    const metadata = await lstat(lock).catch(() => undefined);
+    return metadata?.isFile() === true && metadata.mtimeMs <= now - retentionMs;
+  };
   let evicted = 0;
   for (const host of await directories(root))
     for (const owner of await directories(join(root, host.name))) {
       const directory = join(root, host.name, owner.name);
-      for (const entry of await readdir(directory)) {
-        if (!entry.endsWith(".git")) continue;
-        const cache = join(directory, entry);
-        const lock = join(directory, `${entry.slice(0, -".git".length)}.lock`);
-        if ((await lastUsed(lock, cache)) > now - retentionMs) continue;
-        const release = await lockCache(lock, 0).catch(() => undefined);
+      for (const entry of await directories(directory)) {
+        if (!entry.name.endsWith(".git")) continue;
+        const cache = join(directory, entry.name);
+        const lock = join(directory, `${entry.name.slice(0, -".git".length)}.lock`);
+        if (!(await isMarkedCache(cache)) || !(await inactive(lock))) continue;
+        const release = await lockCache(lock, 0, undefined, false).catch(() => undefined);
         if (release === undefined) continue;
         try {
           // A review may have used it between the first look and the lock.
-          if ((await lastUsed(lock, cache)) > now - retentionMs) continue;
+          if (!(await inactive(lock))) continue;
           await rm(cache, { recursive: true, force: true });
           evicted += 1;
         } finally {
@@ -174,9 +189,13 @@ export async function populateFromRepositoryCache(input: {
       // One pack per fetch, so the pack count measures what has accumulated.
       await input.git(staging, "config", "fetch.unpackLimit", "1");
       await input.git(staging, "remote", "add", "origin", input.url);
+      await writeFile(join(staging, repositoryCacheMarkerName), repositoryCacheMarkerText, { flag: "wx" });
       await rename(staging, cache);
     } else if (existing.isSymbolicLink() || !existing.isDirectory()) {
       throw new Error("repository cache is not a directory");
+    } else if (!(await isMarkedCache(cache))) {
+      // Not built by this code: removed below and rebuilt by the next review.
+      throw new Error("repository cache has no parang marker");
     }
     const fetch = async (refspec: string, fallback: string): Promise<void> => {
       try {
