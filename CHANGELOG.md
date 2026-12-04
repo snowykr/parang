@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- Exit the review process as soon as its result is handed off and its session is disposed. An uncancelled SDK await timer could otherwise keep the process, and its worker slot, alive for up to the coordinator's last await timeout (#147).
+
 ## [0.3.1] - 2026-12-04
 
 ### Fixed
