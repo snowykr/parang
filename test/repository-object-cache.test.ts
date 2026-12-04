@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { access, mkdir, mkdtemp, readdir, readFile, readlink, rm, utimes, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandRequest, CommandRunner } from "../src/github-user/types.js";
@@ -105,7 +105,13 @@ function localRunner(
   };
 }
 
-function checkout(f: Fixture, runner: CommandRunner, pr: 1 | 2, attemptId: string, signal?: AbortSignal) {
+function checkout(
+  f: Fixture,
+  runner: CommandRunner,
+  pr: 1 | 2,
+  attemptId: string,
+  { signal, packLimit }: { readonly signal?: AbortSignal; readonly packLimit?: number } = {},
+) {
   return createControllerWorktree({
     workspaceRoot: f.workspace,
     repository: { owner: "acme", name: "widget" },
@@ -116,6 +122,7 @@ function checkout(f: Fixture, runner: CommandRunner, pr: 1 | 2, attemptId: strin
     runner,
     credential: { kind: "github_user", token: "test-token" },
     ...(signal === undefined ? {} : { signal }),
+    ...(packLimit === undefined ? {} : { repositoryCachePackLimit: packLimit }),
   });
 }
 
@@ -212,24 +219,71 @@ test("concurrent checkouts of one repository share the cache without corrupting 
 });
 
 test.each([
-  ["a file", async (cache: string) => writeFile(cache, "not a repository\n")],
-  ["an empty directory", async (cache: string) => mkdir(cache)],
+  ["a file", async (f: Fixture) => writeFile(f.cache, "not a repository\n")],
+  ["an empty directory", async (f: Fixture) => mkdir(f.cache)],
   [
-    "a repository without its objects",
-    async (cache: string) => {
-      await command(["init", "--bare", "--quiet", cache]);
-      await rm(join(cache, "objects"), { recursive: true });
+    "a cache whose objects were removed",
+    async (f: Fixture) => {
+      await checkout(f, localRunner(f), 1, "claim-0");
+      await rm(join(f.cache, "objects"), { recursive: true });
     },
   ],
-] as const)("a cache that is %s falls back to the direct fetch", async (_kind, breakCache) => {
+  [
+    "a cache whose objects were replaced by a file",
+    async (f: Fixture) => {
+      await checkout(f, localRunner(f), 1, "claim-0");
+      await rm(join(f.cache, "objects"), { recursive: true });
+      await writeFile(join(f.cache, "objects"), "corrupt\n");
+    },
+  ],
+] as const)("%s falls back to the direct fetch and is rebuilt by the next checkout", async (_kind, breakCache) => {
   const f = await fixture();
   try {
     await mkdir(join(f.cache, ".."), { recursive: true });
-    await breakCache(f.cache);
+    await breakCache(f);
     const calls: CommandRequest[] = [];
-    const lease = await checkout(f, localRunner(f, calls), 1, "claim-1");
-    expect(await command(["rev-parse", "HEAD"], lease.path)).toBe(f.heads[0]);
+    const fallback = await checkout(f, localRunner(f, calls), 1, "claim-1");
+    expect(await command(["rev-parse", "HEAD"], fallback.path)).toBe(f.heads[0]);
     expect(directFetches(calls).map((call) => call.args.at(-1))).toEqual([f.heads[0], f.base]);
+    await expect(lstat(f.cache)).rejects.toThrow();
+
+    calls.length = 0;
+    const rebuilt = await checkout(f, localRunner(f, calls), 2, "claim-2");
+    expect(await command(["rev-parse", "HEAD"], rebuilt.path)).toBe(f.heads[1]);
+    expect(directFetches(calls)).toHaveLength(0);
+    expect(cacheFetches(calls).length).toBeGreaterThan(0);
+    await command(["fsck", "--connectivity-only", f.heads[1], f.base], rebuilt.path);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("past the pack limit the cache is collected and later checkouts still verify", async () => {
+  const f = await fixture();
+  try {
+    const first = await checkout(f, localRunner(f), 1, "claim-1", { packLimit: 1 });
+    const packs = async () =>
+      (await readdir(join(f.cache, "objects", "pack"))).filter((name) => name.endsWith(".pack"));
+    expect(await packs()).toHaveLength(1);
+    const calls: CommandRequest[] = [];
+    const second = await checkout(f, localRunner(f, calls), 2, "claim-2", { packLimit: 1 });
+    expect(calls.filter((call) => call.args[0] === "gc")).toHaveLength(1);
+    expect(await packs()).toHaveLength(1);
+    // The first PR head is no longer referenced, so collection dropped it from
+    // the cache; the checkout that linked it keeps its own copy.
+    await expect(
+      command(["cat-file", "-e", `${f.heads[0]}^{commit}`], undefined, { GIT_DIR: f.cache }),
+    ).rejects.toThrow();
+    await command(["fsck", "--connectivity-only", f.heads[0], f.base], first.path);
+    await command(["fsck", "--connectivity-only", f.heads[1], f.base], second.path);
+
+    calls.length = 0;
+    const third = await checkout(f, localRunner(f, calls), 1, "claim-3");
+    expect(directFetches(calls)).toHaveLength(0);
+    expect(calls.filter((call) => call.args[0] === "gc")).toHaveLength(0);
+    expect(await command(["rev-parse", "HEAD"], third.path)).toBe(f.heads[0]);
+    await command(["fsck", "--connectivity-only", f.heads[0], f.base], third.path);
+    await command(["fsck", "--connectivity-only"], undefined, { GIT_DIR: f.cache });
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }
@@ -247,6 +301,8 @@ test("a GitHub outage still fails as a fetch after the cache falls back", async 
     expect((failure as ControllerWorktreeGitError).subcommand).toBe("fetch");
     expect(cacheFetches(calls)).toHaveLength(2);
     expect(directFetches(calls)).toHaveLength(2);
+    // The rule is simple: a failed cache is removed and the next review rebuilds it.
+    await expect(lstat(f.cache)).rejects.toThrow();
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }
@@ -262,9 +318,11 @@ test("an abort while a cache fetch runs stops the checkout without a direct fetc
       aborter.abort(new Error("review cancelled"));
       return { exitCode: 143, stdout: "", stderr: "" };
     });
-    await expect(checkout(f, runner, 1, "claim-1", aborter.signal)).rejects.toThrow("review cancelled");
+    await expect(checkout(f, runner, 1, "claim-1", { signal: aborter.signal })).rejects.toThrow("review cancelled");
     expect(cacheFetches(calls)).toHaveLength(1);
     expect(directFetches(calls)).toHaveLength(0);
+    // An abort is not a broken cache: it stays for the next review.
+    await lstat(join(f.cache, "objects"));
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }
@@ -278,7 +336,7 @@ test("an abort while waiting for the cache lock stops the checkout", async () =>
     try {
       const aborter = new AbortController();
       const calls: CommandRequest[] = [];
-      const pending = checkout(f, localRunner(f, calls), 1, "claim-1", aborter.signal);
+      const pending = checkout(f, localRunner(f, calls), 1, "claim-1", { signal: aborter.signal });
       await Bun.sleep(200);
       expect(calls.map((call) => call.args[0])).toEqual(["init", "remote"]);
       aborter.abort(new Error("review cancelled"));

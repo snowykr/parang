@@ -487,6 +487,8 @@ export async function createControllerWorktree(input: {
   readonly credential: GitHubUserCredential;
   /** The review's abort signal: a shutdown or cancellation stops a running git command. */
   readonly signal?: AbortSignal;
+  /** Overrides the repository cache's pack limit (tests). */
+  readonly repositoryCachePackLimit?: number;
 }): Promise<ControllerWorktreeLease> {
   const root = normalizedRoot(input.workspaceRoot);
   const name = controllerWorktreeName(input);
@@ -568,6 +570,7 @@ export async function createControllerWorktree(input: {
         checkoutGitDir: metadataPath,
         git: (gitDir, ...args) => runGit(gitDir, args),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.repositoryCachePackLimit === undefined ? {} : { packLimit: input.repositoryCachePackLimit }),
       });
       cached = true;
     } catch (error) {
