@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 100;
+export const SCHEMA_VERSION = 101;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
 // exact execution claim is still live; the receipt's deferred FK forces the
@@ -3718,6 +3718,25 @@ CREATE TRIGGER pull_request_mergeability_display_v1_identity BEFORE UPDATE ON pu
 WHEN NEW.repository_id IS NOT OLD.repository_id OR NEW.pull_request_number IS NOT OLD.pull_request_number
   OR NEW.display_cursor = OLD.display_cursor
 BEGIN SELECT RAISE(ABORT, 'mergeability display writes require a new committed cursor'); END;
+`,
+  },
+  {
+    version: 101,
+    sql: `
+-- Readers use the latest row of a pull request, any row, or the first row's
+-- time of a run of identical observations: keep only each run's first and last.
+WITH ordered AS (
+  SELECT rowid AS row_id,
+    json_array(head_sha, status, review_state, stale_reason, submitted_at, verified_comment_review, request_epoch, publisher_user_id, github_host) AS observation,
+    LAG(json_array(head_sha, status, review_state, stale_reason, submitted_at, verified_comment_review, request_epoch, publisher_user_id, github_host)) OVER runs AS previous_observation,
+    LEAD(json_array(head_sha, status, review_state, stale_reason, submitted_at, verified_comment_review, request_epoch, publisher_user_id, github_host)) OVER runs AS next_observation
+  FROM completed_review_snapshots
+  WINDOW runs AS (PARTITION BY repository_id, pull_request_number ORDER BY rowid)
+)
+DELETE FROM completed_review_snapshots WHERE rowid IN (
+  SELECT row_id FROM ordered
+  WHERE observation IS previous_observation AND observation IS next_observation
+);
 `,
   },
 ];

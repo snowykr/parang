@@ -1111,3 +1111,67 @@ test("a pull request merged just after its review leaves the dashboard on the ne
     database.close();
   }
 }, 30_000);
+
+test("repeated discovery passes with unchanged results keep the table bounded and still rotate", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pullRequests = new Map<number, PullRequestData>();
+    const requestTimes = new Map<number, string | undefined>();
+    const reviews = new Map<number, readonly PullRequestReview[]>();
+    const seededAt = (number: number): string => new Date(Date.UTC(2026, 10, 26) + number * 1_000).toISOString();
+    for (let number = 1001; number <= 1150; number += 1) {
+      const open = pullRequest(number, "OPEN");
+      pullRequests.set(number, open);
+      requestTimes.set(number, undefined);
+      reviews.set(number, [review("APPROVED", open.headRefOid)]);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: open.headRefOid,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt: reviewAt,
+        observedAt: seededAt(number),
+      });
+    }
+    const read: number[] = [];
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-repeat" },
+      seams: {
+        gateway: countingGateway(pullRequests, reviews, new Map(), requestTimes, read),
+        runReviewSession: async () => {
+          throw new Error("discovery test must not launch review sessions");
+        },
+      },
+    });
+    const rowsPerPullRequest = () =>
+      database.sqlite
+        .query<{ rows: number }, []>(
+          "SELECT COUNT(*) AS rows FROM completed_review_snapshots GROUP BY pull_request_number ORDER BY rows DESC LIMIT 1",
+        )
+        .get()?.rows;
+
+    // Least recently observed first: the second pass starts with the ones the first did not reach.
+    const first = await discoveryPass(runtime, repositories, read);
+    expect([...first].sort()).toEqual(Array.from({ length: 100 }, (_, index) => 1001 + index));
+    const second = await discoveryPass(runtime, repositories, read);
+    expect(second).toHaveLength(100);
+    expect(second).toEqual(expect.arrayContaining(Array.from({ length: 50 }, (_, index) => 1101 + index)));
+    for (let pass = 0; pass < 4; pass += 1) expect(await discoveryPass(runtime, repositories, read)).toHaveLength(100);
+
+    // Each pull request was read at least four times with the same result.
+    expect(rowsPerPullRequest()).toBe(2);
+    expect(database.sqlite.query("SELECT COUNT(*) AS rows FROM completed_review_snapshots").get()).toEqual({
+      rows: 300,
+    });
+    const open = repositories.listOpenCompletedReviewSnapshots();
+    expect(open).toHaveLength(150);
+    for (const snapshot of open) expect(snapshot.observedAt! > seededAt(1150)).toBeTrue();
+  } finally {
+    database.close();
+  }
+}, 60_000);

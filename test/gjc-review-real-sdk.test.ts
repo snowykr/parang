@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -441,8 +441,10 @@ async function runRealReviewInSlot(
   const protocol = options.protocol ?? "completions";
   const { server, requests } = startScriptedModel(coordinator, critic, { head, base }, protocol);
   const terminalResults: string[] = [];
+  let handedOffAt: number | undefined;
   const handoff = await startReviewTerminalHandoff(
     (value) => {
+      handedOffAt ??= performance.now();
       terminalResults.push(value);
     },
     () => {
@@ -526,14 +528,22 @@ async function runRealReviewInSlot(
         while (watching && !terminate(requests)) await Bun.sleep(50);
         if (watching) child.kill("SIGTERM");
       })();
+    let exitedAt = 0;
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
-      child.exited,
+      child.exited.then((code) => {
+        exitedAt = performance.now();
+        return code;
+      }),
     ]);
     watching = false;
     const snapshot = parseReviewExecutionDiagnostics(JSON.parse(await readFile(evidence, "utf8")));
-    return { stdout, stderr, exitCode, snapshot, terminalResults, requests, resolve };
+    /** Processes still running inside the run's directory after the review process exited. */
+    const survivors = await processesUnder(root);
+    /** Milliseconds from the host retaining the result to the review process exiting. */
+    const exitAfterHandoffMs = handedOffAt === undefined ? undefined : exitedAt - handedOffAt;
+    return { stdout, stderr, exitCode, snapshot, terminalResults, requests, resolve, exitAfterHandoffMs, survivors };
   } finally {
     await handoff.close();
     server.stop(true);
@@ -542,6 +552,17 @@ async function runRealReviewInSlot(
 }
 
 type RealReview = Awaited<ReturnType<typeof runRealReviewInSlot>>;
+
+/** Live process ids whose working directory is inside `root`. */
+async function processesUnder(root: string): Promise<number[]> {
+  const found: number[] = [];
+  for (const entry of await readdir("/proc")) {
+    if (!/^[0-9]+$/.test(entry)) continue;
+    const cwd = await readlink(join("/proc", entry, "cwd")).catch(() => undefined);
+    if (cwd === root || cwd?.startsWith(`${root}/`)) found.push(Number(entry));
+  }
+  return found;
+}
 
 /** The fixed failure counters, all zero except the causes given. */
 function failures(byCause: Partial<Record<ReviewCriticFailureCause, number>> = {}, replacements = 0) {
@@ -623,7 +644,21 @@ function expectRejected(
   expect(result.snapshot.criticEvidence).toEqual({ rejection, unscheduledInitialCalls, lastRefusal, criticFailures });
 }
 
-// An admitted run takes about 30 s to exit after writing its result, so the runs go side by side.
+// The SDK's await races the critics against a `Bun.sleep(timeout_ms)` it never
+// cancels; that timer must not keep the review process, and so the worker
+// slot, alive after the host retained the result (#147).
+test.concurrent(
+  "an admitted run exits promptly after handoff even when the coordinator awaited with a long timeout",
+  async () => {
+    const longAwait: Turn = { tools: [{ name: "subagent", arguments: { action: "await", timeout_ms: 120_000 } }] };
+    const result = await runRealReview([initialTask, longAwait, final]);
+    expectAdmitted(result, 0);
+    expect(result.exitAfterHandoffMs).toBeLessThan(20_000);
+    expect(result.survivors).toEqual([]);
+  },
+  RUN_TIMEOUT,
+);
+
 test.concurrent(
   "a correct five-critic run through the real SDK task executor is admitted",
   async () => {
