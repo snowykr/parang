@@ -1,6 +1,7 @@
 name: CI
 
-# A branch commit is tested once, by its pull request run (fork PRs included).
+# A feature branch commit is tested once, by its pull request run (fork PRs
+# included); only a develop -> main promotion PR tests a develop commit again.
 # Pushes run only for the integration branches, where they test the merged
 # result. Description edits never rerun CI: an `edited` run cancelled the
 # in-flight run of the same head and left a CANCELLED check on it.
