@@ -12,6 +12,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 ### Fixed
 
 - Exit the review process as soon as its result is handed off and its session is disposed. An uncancelled SDK await timer could otherwise keep the process, and its worker slot, alive for up to the coordinator's last await timeout (#147).
+- Stop completed-review discovery from appending an identical `completed_review_snapshots` row for every pull request on every pass: a run of identical observations now keeps only its first and last row, and schema 101 compacts the existing history. A production copy went from about 265k to 16k rows with every dashboard and admission reader returning the same result (#196).
 
 ## [0.3.1] - 2026-12-04
 

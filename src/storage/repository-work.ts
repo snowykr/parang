@@ -354,6 +354,9 @@ const mapJob = (row: JobRow): ReviewJob => ({
 });
 const TERMINAL_ERROR_LIMIT = 2_000;
 const DASHBOARD_JOB_LIMIT = 200;
+/** A completed-review row's observation: every column except its id and observation time. */
+const COMPLETED_REVIEW_OBSERVATION_SQL =
+  "json_array(head_sha, status, review_state, stale_reason, submitted_at, verified_comment_review, request_epoch, publisher_user_id, github_host)";
 const LOCAL_COMPLETION_CONTINUITY_MS = 5 * 60 * 1_000;
 const DASHBOARD_STOPPED_JOB_LIMIT = 50;
 export const MERGED_WITHOUT_FIX_TAG = "MERGED WITHOUT FIX" as const;
@@ -4784,6 +4787,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
         throw new TypeError("completed review requires a canonical publisher principal and host");
     }
+    return this.database.transaction(() => this.writeCompletedReviewSnapshot(snapshot));
+  }
+
+  private writeCompletedReviewSnapshot(snapshot: CompletedReviewObservation | CompletedReviewSnapshot): string {
     if (
       snapshot.status === "STALE" &&
       !/^(?:closed|merged|merged_with_fix|dismissed|new_request|stale_head)$/i.test(snapshot.staleReason ?? "")
@@ -4821,6 +4828,21 @@ export class RepositoryWork extends RepositoryLifecycle {
         snapshot.publisherUserId ?? null,
         snapshot.githubHost ?? null,
       );
+    // Readers use the latest row, any row, or the first row's time of a run of
+    // identical observations, so only its first and last rows are kept.
+    const [inserted, latest, beforeLatest] = this.database.sqlite
+      .query<{ row_id: number; observation: string }, [string, number]>(
+        `SELECT rowid AS row_id, ${COMPLETED_REVIEW_OBSERVATION_SQL} AS observation FROM completed_review_snapshots
+        WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 3`,
+      )
+      .all(snapshot.repositoryId, snapshot.pullRequestNumber);
+    if (
+      inserted !== undefined &&
+      latest !== undefined &&
+      latest.observation === inserted.observation &&
+      beforeLatest?.observation === inserted.observation
+    )
+      this.database.sqlite.query("DELETE FROM completed_review_snapshots WHERE rowid = ?").run(latest.row_id);
     if (
       snapshot.status === "RESOLVED" &&
       (snapshot.reviewState === "APPROVED" ||
