@@ -32,15 +32,14 @@ const { scripts } = (await Bun.file(new URL("../package.json", import.meta.url))
 };
 
 describe("CI workflow contracts", () => {
-  test("covers every branch push and PR target, including retargeted PRs, without tag builds", () => {
-    expect(Object.keys(workflow.on).sort()).toEqual(["pull_request", "push", "workflow_dispatch"]);
+  test("tests every branch push once, without a pull_request rerun of the same head or tag builds", () => {
+    expect(Object.keys(workflow.on).sort()).toEqual(["push", "workflow_dispatch"]);
     expect(workflow.on.push).toEqual({ branches: ["**"] });
-    expect(workflow.on.pull_request).toEqual({ types: ["opened", "synchronize", "reopened", "edited"] });
   });
 
-  test("isolates cancellation by event and PR or full ref", () => {
+  test("isolates cancellation by event and full ref, so a manual run never cancels a push run", () => {
     expect(workflow.concurrency).toEqual({
-      group: `\${{ github.workflow }}-\${{ github.event_name }}-\${{ github.event.pull_request.number || github.ref }}`,
+      group: `\${{ github.workflow }}-\${{ github.event_name }}-\${{ github.ref }}`,
       "cancel-in-progress": true,
     });
   });
@@ -65,7 +64,7 @@ describe("CI workflow contracts", () => {
       const job = workflow.jobs[id]!;
       const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
       const setup = job.steps.find((step) => step.uses?.startsWith("oven-sh/setup-bun@"));
-      const source = `\${{ github.event.pull_request.head.sha || github.sha }}`;
+      const source = `\${{ github.sha }}`;
       expect(job.env.CI_SOURCE_SHA).toBe(source);
       expect(checkout?.with).toEqual({ ref: source, "persist-credentials": false });
       expect(setup?.with?.["bun-version"]).toBe("1.4.2");

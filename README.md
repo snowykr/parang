@@ -317,9 +317,9 @@ bun test        # Full test suite
 bun run cli -- config validate config/parang.example.toml
 ```
 
-The `CI` workflow runs `Check` and `Test` on every branch push and on pull requests targeting any branch, including draft and stacked PRs. PR creation, updates, reopening, and edits (including target changes) trigger validation. Tag pushes do not trigger CI; manual runs remain available. A push to an open PR can produce both push and PR runs; cancellation is scoped to the event and PR/ref. `Check` also validates the workflow, including its `run:` scripts, with checksum-pinned actionlint and the runner's ShellCheck.
+The `CI` workflow runs `Check` and `Test` once on every branch push. Checks attach to the commit, so a pull request (draft and stacked PRs included) shows the push run of its head commit; there is no separate pull request run, and opening, retargeting or editing a PR does not rerun CI on the same code. If a PR's head commit has no run, push again or start the workflow manually on that branch. Tag pushes do not trigger CI; manual runs remain available. Cancellation is scoped to the event and ref, so a manual run never cancels a push run. `Check` also validates the workflow, including its `run:` scripts, with checksum-pinned actionlint and the runner's ShellCheck.
 
-CI checks out and validates the PR's actual head SHA, not the simulated merge result. Existing branches must carry the updated workflow to use the new policy. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
+CI checks out and validates the exact pushed commit, which for a PR is its head commit, not a simulated merge result. Existing branches must carry the updated workflow to use the new policy. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
 
 ```text
 src/cli/             CLI, control plane, worker and update entrypoints
