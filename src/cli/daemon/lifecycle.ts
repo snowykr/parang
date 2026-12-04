@@ -1352,6 +1352,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       : { ciSnapshotCursor: refreshed.ciSnapshotCursor }),
                     ...(refreshed.running === undefined ? {} : { running: refreshed.running }),
                     ...(refreshed.sourceUrl === undefined ? {} : { sourceUrl: refreshed.sourceUrl }),
+                    ...(refreshed.ciApprovalWaiting === true ? { ciApprovalWaiting: true } : {}),
                     observedDescriptionDigest: refreshed.observedDescriptionDigest ?? "",
                     projectionDigest: refreshed.projectionDigest ?? "",
                     ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),

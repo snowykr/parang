@@ -16,7 +16,7 @@ import {
   type PullRequestReview,
   type PullRequestReviewRequest,
 } from "../github-user/gh-gateway.js";
-import type { CoherentPullRequestObservation } from "../github-user/gh-gateway-pr.js";
+import type { CoherentPullRequestObservation, PullRequestChecksObservation } from "../github-user/gh-gateway-pr.js";
 import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { type MutationTarget, PublicationFailure, reconcilePublishedVerdict } from "../github-user/publisher.js";
@@ -336,7 +336,7 @@ async function createProductionRoleRuntime(
     repository: Pick<RepositoryConfig, "owner" | "name" | "ciSource">,
     pr: { readonly owner: string; readonly repo: string; readonly number: number },
     expectedHeadSha?: string,
-  ): Promise<readonly PullRequestCheck[]> => {
+  ): Promise<PullRequestChecksObservation> => {
     const explicitGraphQl = repository.ciSource === "graphql_status_check_rollup";
     if (explicitGraphQl && readGateway.getPullRequestGraphQlChecks === undefined)
       throw new Error("Explicit GraphQL CI source is unavailable");
@@ -424,7 +424,13 @@ async function createProductionRoleRuntime(
       const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
       if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
         throw new Error("Pull request description changed while observing CI");
-      return { pullRequest: after, checks, description, mergeabilityObservedAt };
+      return {
+        pullRequest: after,
+        checks,
+        description,
+        mergeabilityObservedAt,
+        ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
+      };
     } catch (error) {
       fenceUnresolvedQueuedCiRefresh(authority, error);
       throw error;
@@ -1278,6 +1284,7 @@ async function createProductionRoleRuntime(
           headSha: entry.headSha,
           status: ciStatus(repository, checks),
           ciSnapshotCursor: entry.ciSnapshotCursor,
+          ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
           running: checks.some((check) => check.running === true),
           ciFingerprint: ciAuthorizationFingerprint(repository, entry.headSha, observed.baseRefOid, checks),
           baseSha: observed.baseRefOid,
@@ -1397,6 +1404,7 @@ async function createProductionRoleRuntime(
         headSha,
         status: ciStatus(repository, checks),
         ciSnapshotCursor,
+        ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
         running: checks.some((check) => check.running === true),
         ciFingerprint: ciAuthorizationFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,

@@ -1078,6 +1078,32 @@ test("dashboard PR cards render four static queued status badges", async () => {
       className: "queued-ci-running",
     },
     {
+      name: "workflows awaiting maintainer approval",
+      item: {
+        kind: "REQUESTED_AWAITING_CI",
+        lane: "Queued",
+        tag: "CI APPROVAL WAITING",
+        copy: "Review requested · awaiting CI observation.",
+        ciRunning: false,
+        ciStatus: "PENDING",
+      },
+      label: "CI APPROVAL WAITING",
+      className: "queued-review-requested",
+    },
+    {
+      name: "running CI keeps precedence over approval waiting",
+      item: {
+        kind: "REQUESTED_AWAITING_CI",
+        lane: "Queued",
+        tag: "CI APPROVAL WAITING",
+        copy: "Review requested · awaiting CI observation.",
+        ciRunning: true,
+        ciStatus: "PENDING",
+      },
+      label: "CI in progress",
+      className: "queued-ci-running",
+    },
+    {
       name: "admission card missing CI evidence",
       item: {
         kind: "REQUESTED_AWAITING_ADMISSION",

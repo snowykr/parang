@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Added
+
+- Tag a requested PR **CI APPROVAL WAITING** in **Queued** when GitHub holds its workflows for maintainer approval and no check has completed; the tag also replaces **CI in progress** when another check is still pending. The existing PR/CI GraphQL read supplies the check suites; the tag is display-only, styled like **REVIEW REQUESTED**, and CI admission is unchanged. Schema 102 stores the flag on CI snapshots (#200).
+
 ## [0.3.2] - 2026-12-05
 
 ### Changed

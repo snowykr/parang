@@ -20,6 +20,10 @@ This is display-only: it changes neither CI status nor review admission or execu
 
 The observation has a fixed **120,000 ms (two-minute)** freshness ceiling, derived from four 30,000 ms polling cadences, not a promise to revisit every PR within that time. Backlog, coalescing and rate-limit gates do not extend it; an expired indication disappears until fresh positive evidence arrives. There is no configurable TTL.
 
+## CI approval waiting
+
+A requested PR whose workflows GitHub holds for maintainer approval, with no check run yet, stays in **Queued** with the white **REVIEW REQUESTED** styling but is tagged **CI APPROVAL WAITING**; review admission still waits for CI as before.
+
 ## Manual review requests
 
 A repository you have not added is recorded once, without being listed; its review appears as an ordinary PR card. The review is a formal one when the account is a requested reviewer at the final read or its own latest review on the pull request other than a `COMMENT` is a (not dismissed) `CHANGES_REQUESTED`, and a `COMMENT` review otherwise (always on its own pull request). Every request starts a new review, even of a head that was already reviewed and whatever its base or description, unless a review of that head and base is already queued or running: then the dashboard names that review's job instead of queuing a second one. A queued automatic review of the head is taken over by the request as the same job, and a review of an older head or base is replaced. A request also releases the pull request's Stop, as Retry does. It queues nothing, and says why, only when the pull request is closed or merged, or when a review POST for its current head is still unresolved (a second review could otherwise be posted twice). A missing or inaccessible pull request is reported as such.

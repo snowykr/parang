@@ -99,6 +99,8 @@ interface Live {
   state: "OPEN" | "CLOSED" | "MERGED";
   isDraft: boolean;
   checks: Check[];
+  /** GitHub holds the head's workflows for maintainer approval. */
+  ciApprovalWaiting?: boolean;
   failPost: boolean;
   /** Runs once, while the next review POST is in flight (its action is fenced). */
   onPost?: (() => Promise<void> | void) | undefined;
@@ -287,6 +289,7 @@ async function makeWorld(
         pullRequest,
         checks: [...live.checks],
         description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+        ...(live.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
       };
     },
     listOpenPullRequests: async () =>
@@ -556,6 +559,34 @@ async function assigned(
   if (admitted.job === null) throw new Error("assigned exact head did not admit");
   return { w, jobId: admitted.job.id };
 }
+
+test("workflows awaiting approval show CI APPROVAL WAITING and admit once checks pass", async () => {
+  const w = await makeWorld();
+  try {
+    w.live.checks = [];
+    w.live.ciApprovalWaiting = true;
+    w.observeRequest();
+    const waiting = await w.control.refreshCi(w.configured, 7, HEAD_A);
+    expect(waiting).toMatchObject({ status: "PENDING", running: false, ciApprovalWaiting: true });
+    const batch = await w.control.refreshCiBatch!(w.configured, [{ pullRequestNumber: 7, headSha: HEAD_A }]);
+    expect(batch.get(`7:${HEAD_A.toLowerCase()}`)).toMatchObject({
+      status: "PENDING",
+      running: false,
+      ciApprovalWaiting: true,
+    });
+    expect(processCiObservation(w.repositories, waiting!).job).toBeNull();
+    expect(await w.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "CI APPROVAL WAITING" });
+
+    w.live.ciApprovalWaiting = false;
+    w.live.checks = [...PASSED];
+    const passed = await w.control.refreshCi(w.configured, 7, HEAD_A);
+    expect(passed).toMatchObject({ status: "PASSED" });
+    expect(passed).not.toHaveProperty("ciApprovalWaiting");
+    expect(processCiObservation(w.repositories, passed!).job).toMatchObject({ state: "QUEUED" });
+  } finally {
+    w.close();
+  }
+});
 
 async function failedRuntime(history: History = "passed-only"): Promise<Built> {
   const built = await assigned(history);

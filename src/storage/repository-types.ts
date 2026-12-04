@@ -996,7 +996,8 @@ export interface DashboardConflictingCard extends DashboardCardBase {
 export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
   readonly kind: "REQUESTED_AWAITING_CI";
   readonly lane: "Queued";
-  readonly tag: "REVIEW REQUESTED";
+  /** CI APPROVAL WAITING: the head's workflows await maintainer approval on GitHub. */
+  readonly tag: "REVIEW REQUESTED" | "CI APPROVAL WAITING";
   readonly copy: "Review requested · awaiting CI observation.";
   /** Whether current-head CI is pending or running; stale request metadata is not evidence. */
   readonly ciRunning: boolean;

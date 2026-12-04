@@ -643,6 +643,61 @@ test("only an exact-head formal review can settle queued work", () => {
     database.close();
   }
 });
+test.each([true, false])("CI approval waiting does not change admission when CI is required=%s", (requirePassedCi) => {
+  const outcomes = [false, true].map((ciApprovalWaiting) => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      seedRepositories(repositories, [
+        {
+          id: "repo-1",
+          provider: "github",
+          externalId: "123",
+          owner: "acme",
+          name: "widget",
+          defaultBranch: "main",
+          enabled: true,
+          requirePassedCi,
+        },
+      ]);
+      const pending = processCiObservation(repositories, {
+        ...sealedObservation(repositories, "PENDING"),
+        ...(ciApprovalWaiting ? { ciApprovalWaiting: true as const } : {}),
+      }).job;
+      const stored = database.sqlite
+        .query<{ ci_approval_waiting: number }, []>(
+          "SELECT ci_approval_waiting FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+        )
+        .get();
+      expect(stored).toEqual({ ci_approval_waiting: ciApprovalWaiting ? 1 : 0 });
+      const pendingCards = repositories.dashboardStatus().cards ?? [];
+      const passed = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job;
+      return {
+        pending: pending === null ? null : { state: pending.state, ciFingerprint: pending.ciFingerprint },
+        pendingCards: pendingCards.map((card) => ({ kind: card.kind, lane: card.lane, tag: card.tag })),
+        passed: passed === null ? null : { state: passed.state, ciFingerprint: passed.ciFingerprint },
+        claimed: repositories.claimNextReviewJob()?.state ?? null,
+      };
+    } finally {
+      database.close();
+    }
+  });
+  const [plain, approvalWaiting] = outcomes;
+  expect(approvalWaiting).toEqual({
+    ...plain!,
+    pendingCards: plain!.pendingCards.map((card) =>
+      card.tag === "REVIEW REQUESTED" ? { ...card, tag: "CI APPROVAL WAITING" } : card,
+    ),
+  });
+  expect(plain!.passed?.state).toBe("QUEUED");
+  expect(plain!.claimed).toBe("RUNNING");
+  if (requirePassedCi) {
+    expect(plain!.pending).toBeNull();
+    expect(approvalWaiting!.pendingCards).toEqual([
+      { kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "CI APPROVAL WAITING" },
+    ]);
+  }
+});
 test("CI observations retain the exact-head source artifact before scheduling", () => {
   const database = new ParangDatabase(":memory:");
   try {

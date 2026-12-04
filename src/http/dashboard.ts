@@ -653,7 +653,9 @@ function renderTypedCard(item){
   }else if(item.kind==='REQUESTED_AWAITING_CI'){
     presentation=item.ciRunning===true
       ? {label:'CI in progress',className:'queued-ci-running'}
-      : {label:'Review requested',className:'queued-review-requested'};
+      : item.tag==='CI APPROVAL WAITING'
+        ? {label:'CI APPROVAL WAITING',className:'queued-review-requested'}
+        : {label:'Review requested',className:'queued-review-requested'};
   }else if(item.kind==='REQUESTED_AWAITING_ADMISSION'){
     if(item.ciRunning===true){
       presentation={label:'CI in progress',className:'queued-ci-running'};

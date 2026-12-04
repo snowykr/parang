@@ -37,6 +37,8 @@ export interface CiObservation {
   readonly status: CiStatus;
   /** True only when GitHub reports an exact-head Check Run as in progress. */
   readonly running?: boolean;
+  /** Display-only: the head's workflows await maintainer approval. Never CI or admission authority. */
+  readonly ciApprovalWaiting?: true;
   /** Timestamp of the review-request event that admitted this exact-head review. */
   readonly reviewRequestAt?: string;
   /** Deterministic authorization identity, independent of the display timestamp. */
@@ -108,6 +110,7 @@ export function persistCiObservationSnapshot(
     status: observation.status,
     ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
     running: observation.running === true,
+    ciApprovalWaiting: observation.ciApprovalWaiting === true,
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
@@ -243,6 +246,7 @@ export function processCiObservation(
     ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
     ...(identity === undefined ? {} : { identity }),
     running: observation.running === true,
+    ciApprovalWaiting: observation.ciApprovalWaiting === true,
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
