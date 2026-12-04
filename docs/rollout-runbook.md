@@ -1897,8 +1897,9 @@ Schema 100 adds `pull_request_mergeability_display_v1`, a purpose-specific displ
 observation/tombstone with its own cursor CAS, separate from the CI snapshot cursor.
 It does not rewrite CI evidence or add an admission or execution gate. A fresh final
 authenticated positive `CONFLICTING` read for the exact head/base may give a waiting
-PR one accessible red **Queued / CONFLICTING** card, retaining existing CI/action
-details. Running, completed, BLOCKED and publication states take precedence; a
+PR one accessible red **Queued / CONFLICTING** card, retaining existing action
+controls but omitting explanatory and secondary CI-status text. CI fields remain
+in the status data. Running, completed, BLOCKED and publication states take precedence; a
 queued job's public state remains `QUEUED`. Normal review coverage, publication
 fences and the schemas 98–99 blocked-notice behavior above are unchanged.
 
