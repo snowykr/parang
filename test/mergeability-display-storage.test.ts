@@ -260,8 +260,8 @@ function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
 
 describe("waiting mergeability immutable migration and read-only capture", () => {
   test("adds only migration 100 and retains immutable migrations 98 and 99", () => {
-    expect(SCHEMA_VERSION).toBe(100);
-    expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([100]);
+    expect(SCHEMA_VERSION).toBe(101);
+    expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([100, 101]);
     expect(sha256Hex(migrations.find(({ version }) => version === 98)!.sql)).toBe(
       "8230a429915e52c34c48c5255c233e1fed94c0e5dfb90d0a7ef815b7927b715a",
     );
