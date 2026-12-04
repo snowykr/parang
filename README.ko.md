@@ -317,9 +317,9 @@ bun test        # 전체 테스트
 bun run cli -- config validate config/parang.example.toml
 ```
 
-`CI` 워크플로는 모든 브랜치 push마다 `Check`와 `Test`를 한 번 실행합니다. 체크는 커밋에 붙으므로 PR(draft·stacked PR 포함)에는 head 커밋의 push 실행 결과가 표시됩니다. PR용 실행은 따로 없으며, PR을 열거나 대상 브랜치나 설명을 바꿔도 같은 코드로 CI를 다시 돌리지 않습니다. PR의 head 커밋에 실행 기록이 없으면 다시 push하거나 그 브랜치에서 워크플로를 수동 실행합니다. fork에서 온 PR은 fork에 push해도 실행이 생기지 않으므로, head 커밋을 이 저장소의 브랜치로 push합니다(예: `git fetch origin pull/<n>/head && git push origin FETCH_HEAD:refs/heads/ci/pr-<n>`). 같은 커밋의 실행 결과가 PR에 표시됩니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지합니다. 취소는 이벤트와 ref별로 분리되어 수동 실행이 push 실행을 취소하지 않습니다. `Check`는 checksum으로 고정한 actionlint와 러너의 ShellCheck로 워크플로와 그 안의 `run:` 스크립트도 검사합니다.
+`CI` 워크플로는 모든 PR(draft·stacked·fork PR 포함)을 열거나 갱신하거나 다시 열 때, 그리고 `develop`과 `main`에 push될 때(병합 결과 검증) `Check`와 `Test`를 실행합니다. 따라서 브랜치의 커밋은 PR 실행으로 한 번만 검증됩니다. PR 없이 브랜치만 push하면 CI가 돌지 않고, CI는 항상 PR의 head 커밋을 검증하므로 PR 설명이나 대상 브랜치를 바꿔도 다시 돌지 않습니다. fork PR은 GitHub의 fork 규칙(읽기 전용 토큰, secret 없음, 첫 기여자는 승인 필요)으로 실행됩니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지하지만, 수동 실행의 체크는 PR의 체크로 인정되지 않습니다. 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 러너의 ShellCheck로 워크플로와 그 안의 `run:` 스크립트도 검사합니다.
 
-CI는 가상의 merge 결과가 아니라 push된 커밋 그대로(PR이라면 head 커밋)를 checkout해 검증합니다. 기존 브랜치도 새 정책을 사용하려면 갱신된 워크플로를 포함해야 합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
+CI는 가상의 merge 결과가 아니라 PR의 실제 head 커밋(`develop`·`main`에서는 push된 커밋)을 checkout해 검증합니다. 기존 브랜치도 새 정책을 사용하려면 갱신된 워크플로를 포함해야 합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
 
 ```text
 src/cli/             CLI · control plane · worker · update 진입점
