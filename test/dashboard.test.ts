@@ -725,7 +725,7 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   expect(dialogs).toEqual(["merged"]);
 });
 
-test("dashboard conflicting cards keep one accessible red primary tag, CI detail, and queued job actions", async () => {
+test("dashboard conflicting cards keep only the accessible red status tag and queued job actions", async () => {
   const html = await (
     await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
   ).text();
@@ -846,9 +846,9 @@ test("dashboard conflicting cards keep one accessible red primary tag, CI detail
     expect(chips[0]?.attributes.has("tabindex")).toBeFalse();
     expect(chips[0]?.attributes.has("aria-hidden")).toBeFalse();
     expect(chips[0]?.onclick).toBeUndefined();
-    const description = nodes.find((node) => node.textContent === base.copy);
-    expect(description?.attributes.get("role")).toBe("note");
-    expect(description?.attributes.get("aria-label")).toBe("Pull request merge conflicts");
+    expect(allText(card)).not.toContain(base.copy);
+    expect(allText(card)).not.toContain("CI:");
+    expect(nodes.some((node) => node.attributes.get("aria-label") === "Pull request merge conflicts")).toBeFalse();
     expect(
       nodes.filter((node) => node.className.startsWith("verdict-") || node.className.includes(" verdict-")),
     ).toHaveLength(0);
@@ -889,10 +889,11 @@ test("dashboard conflicting cards keep one accessible red primary tag, CI detail
     const card = controls.renderTypedCard({ ...base, ...evidence });
     assertConflict(card);
     const detail = descendants(card).find((node) => node.attributes.get("aria-label") === "CI status");
-    expect(detail?.tagName).toBe("DIV");
-    expect(detail?.attributes.get("role")).toBe("note");
-    expect(detail?.textContent).toBe(text);
-    expect(detail?.className.split(/\s+/)).not.toContain("chip");
+    expect(detail).toBeUndefined();
+    expect(allText(card)).not.toContain(text);
+    expect(allText(card)).not.toContain("Checks are still running.");
+    expect(allText(card)).not.toContain("Observation is not current for this policy.");
+    expect(allText(card)).not.toContain("CI admission bypassed.");
   }
 
   const queued: DashboardConflictingCard = {
