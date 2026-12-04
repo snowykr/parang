@@ -595,7 +595,7 @@ export async function createControllerWorktree(input: {
         await git("fetch", "--no-tags", "origin", "HEAD");
       }
     };
-    const verifyAndCheckOut = async (): Promise<void> => {
+    const verifyAndCheckOut = async (fromCache: boolean): Promise<void> => {
       if (
         (await git("rev-parse", "--verify", "--end-of-options", `${input.headSha}^{commit}`)).toLowerCase() !==
         input.headSha.toLowerCase()
@@ -613,6 +613,11 @@ export async function createControllerWorktree(input: {
         mergeBase.toLowerCase()
       )
         throw new Error("merge base is not a commit");
+      // A cache can hold these commits yet miss a tree or blob they reach (a
+      // base-only file would only fail the later exact-commit diff). Check the
+      // three trees, not their history; rev-list fails on any missing object.
+      if (fromCache)
+        await git("rev-list", "--objects", "--no-walk", "--quiet", input.baseSha, mergeBase, input.headSha);
       await git("checkout", "--detach", "--force", input.headSha);
       if (
         (await git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")).toLowerCase() !==
@@ -622,7 +627,7 @@ export async function createControllerWorktree(input: {
     };
     if (!cached) await fetchDirectly();
     try {
-      await verifyAndCheckOut();
+      await verifyAndCheckOut(cached);
     } catch (error) {
       if (!cached) throw error;
       input.signal?.throwIfAborted();
@@ -644,7 +649,7 @@ export async function createControllerWorktree(input: {
       await rm(join(metadataPath, "objects"), { recursive: true, force: true });
       await mkdir(join(metadataPath, "objects", "pack"), { recursive: true });
       await fetchDirectly();
-      await verifyAndCheckOut();
+      await verifyAndCheckOut(false);
     }
     await git("remote", "set-url", "--push", "origin", "disabled://parang-read-only");
     await git("config", "remote.origin.receivepack", "false");

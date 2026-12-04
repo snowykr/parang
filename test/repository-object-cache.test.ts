@@ -39,6 +39,7 @@ async function command(args: readonly string[], cwd?: string, env?: Record<strin
 
 interface Fixture {
   readonly root: string;
+  readonly source: string;
   readonly workspace: string;
   readonly remote: string;
   readonly cache: string;
@@ -73,6 +74,7 @@ async function fixture(): Promise<Fixture> {
   const workspace = join(root, "workspaces");
   return {
     root,
+    source,
     workspace,
     remote,
     cache: join(workspace, repositoryCacheDirectoryName, "github.com", "acme", "widget.git"),
@@ -425,6 +427,83 @@ test("workspace cleanup leaves the repository cache alone without a diagnostic",
   }
 });
 
+/** Repacks the cache with every object but `oid`; commits and refs stay. */
+async function dropCachedObject(f: Fixture, oid: string): Promise<void> {
+  const cacheGit = { GIT_DIR: f.cache };
+  await command(["repack", "-a", "-d", "-q"], undefined, cacheGit);
+  const pack = join(f.cache, "objects", "pack");
+  const oldPacks = await readdir(pack);
+  const kept = (await command(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], undefined, cacheGit))
+    .split("\n")
+    .filter((object) => object !== oid);
+  const packObjects = Bun.spawn(["git", "pack-objects", "-q", join(pack, "pack")], {
+    env: { ...process.env, ...cacheGit },
+    stdin: new Blob([`${kept.join("\n")}\n`]),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(await packObjects.exited).toBe(0);
+  for (const name of oldPacks) await rm(join(pack, name));
+  await expect(command(["cat-file", "-e", oid], undefined, cacheGit)).rejects.toThrow();
+}
+
+test.each([
+  "blob",
+  "subtree",
+] as const)("a cache missing a base-only %s recovers through the direct fetch", async (kind) => {
+  const f = await fixture();
+  try {
+    // The base adds a directory and a file that the head then deletes, so
+    // those objects are reachable only from the base tree.
+    await command(["checkout", "--quiet", "-b", "base-only", "main"], f.source);
+    await mkdir(join(f.source, "dir"));
+    await writeFile(join(f.source, "dir", "inner.txt"), "only in the base directory\n");
+    await writeFile(join(f.source, "only-base.txt"), "only in the base tree\n");
+    await command(["add", "."], f.source);
+    await command(["commit", "--quiet", "-m", "base-only content"], f.source);
+    const base = await command(["rev-parse", "HEAD"], f.source);
+    await command(["rm", "--quiet", "-r", "dir", "only-base.txt"], f.source);
+    await writeFile(join(f.source, "pr-3.txt"), "pull request 3\n");
+    await command(["add", "."], f.source);
+    await command(["commit", "--quiet", "-m", "pr 3"], f.source);
+    const head = await command(["rev-parse", "HEAD"], f.source);
+    await command(["push", "--quiet", f.remote, "base-only"], f.source);
+    const pr3 = (runner: CommandRunner, attemptId: string) =>
+      createControllerWorktree({
+        workspaceRoot: f.workspace,
+        repository: { owner: "acme", name: "widget" },
+        pullRequestNumber: 3,
+        attemptId,
+        headSha: head,
+        baseSha: base,
+        runner,
+        credential: { kind: "github_user", token: "test-token" },
+      });
+
+    await pr3(localRunner(f), "claim-1");
+    await dropCachedObject(
+      f,
+      await command(["rev-parse", `${base}:${kind === "blob" ? "only-base.txt" : "dir"}`], f.source),
+    );
+
+    const calls: CommandRequest[] = [];
+    const lease = await pr3(localRunner(f, calls), "claim-2");
+    expect(directFetches(calls).map((call) => call.args.at(-1))).toEqual([head, base]);
+    expect(await command(["diff", "--name-only", base, head], lease.path)).toBe(
+      "dir/inner.txt\nonly-base.txt\npr-3.txt",
+    );
+    await expect(lstat(f.cache)).rejects.toThrow();
+
+    calls.length = 0;
+    const rebuilt = await pr3(localRunner(f, calls), "claim-3");
+    expect(directFetches(calls)).toHaveLength(0);
+    expect(await command(["diff", "--name-only", base, head], rebuilt.path)).toContain("only-base.txt");
+    await command(["fsck", "--connectivity-only", base, head], rebuilt.path);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test("a cache missing a reachable object is discarded and the checkout is fetched directly", async () => {
   const f = await fixture();
   try {
@@ -432,23 +511,8 @@ test("a cache missing a reachable object is discarded and the checkout is fetche
     const cacheGit = { GIT_DIR: f.cache };
     // Keep every object but one base blob: the commits and refs stay, so the
     // cache fetch negotiates as if the blob were present.
-    await command(["repack", "-a", "-d", "-q"], undefined, cacheGit);
-    const pack = join(f.cache, "objects", "pack");
-    const oldPacks = await readdir(pack);
     const blob = await command(["rev-parse", `${f.base}:file-0.txt`], undefined, cacheGit);
-    const kept = (
-      await command(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], undefined, cacheGit)
-    )
-      .split("\n")
-      .filter((oid) => oid !== blob);
-    const packObjects = Bun.spawn(["git", "pack-objects", "-q", join(pack, "pack")], {
-      env: { ...process.env, ...cacheGit },
-      stdin: new Blob([`${kept.join("\n")}\n`]),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(await packObjects.exited).toBe(0);
-    for (const name of oldPacks) await rm(join(pack, name));
+    await dropCachedObject(f, blob);
     await command(["cat-file", "-e", `${f.base}^{commit}`], undefined, cacheGit);
     await expect(command(["cat-file", "-e", blob], undefined, cacheGit)).rejects.toThrow();
 
