@@ -14,7 +14,7 @@ An optional host-authored notice may be posted as a native pull-request `COMMENT
 
 ## Merge-conflict display
 
-A fresh final authenticated GitHub read reporting `CONFLICTING` for the exact current head and base gives a waiting PR one primary card in **Queued**, tagged **CONFLICTING**, with **Pull request has merge conflicts.** The red styling is accompanied by the text label, so color is not the only indication. Existing CI and action details remain on the card. Running, completed, checkout-policy **BLOCKED** and publication states take precedence; conflict display does not add a second primary card.
+A fresh final authenticated GitHub read reporting `CONFLICTING` for the exact current head and base gives a waiting PR one primary card in **Queued**, tagged **CONFLICTING**. The red styling is accompanied by the text label, so color is not the only indication. Like CI failed cards, conflict cards do not add an explanatory sentence or secondary CI status text. Existing action controls remain available. Running, completed, checkout-policy **BLOCKED** and publication states take precedence; conflict display does not add a second primary card.
 
 This is display-only: it changes neither CI status nor review admission or execution gates, and a queued job's public state remains `QUEUED`. `UNKNOWN`, computing, read errors, a missing observation timestamp, stale evidence or a head, base, request or policy change clears the conflict indication rather than retaining an unproven conflict. Normal review coverage and publication behavior are unchanged.
 
