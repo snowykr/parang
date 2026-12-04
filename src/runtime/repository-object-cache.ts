@@ -117,8 +117,17 @@ export async function populateFromRepositoryCache(input: {
     await linkObjects(join(cache, "objects"), join(input.checkoutGitDir, "objects"));
   } catch (error) {
     // A broken cache is rebuilt by the next review instead of failing every
-    // review after it. A failed fetch (a GitHub outage) keeps a warm cache.
-    if (!input.signal?.aborted && !fetchFailed) await rm(cache, { recursive: true, force: true }).catch(() => undefined);
+    // review after it. A failed fetch into a cache that is still a repository
+    // (a GitHub outage, an unfetchable head) keeps the warm cache.
+    if (!input.signal?.aborted) {
+      const intact =
+        fetchFailed &&
+        (await input.git(cache, "rev-parse", "--git-dir").then(
+          () => true,
+          () => false,
+        ));
+      if (!intact) await rm(cache, { recursive: true, force: true }).catch(() => undefined);
+    }
     throw error;
   } finally {
     release();

@@ -137,8 +137,9 @@ async function packObjectCounts(cache: string): Promise<Map<string, number>> {
   for (const name of (await readdir(pack)).filter((entry) => entry.endsWith(".idx")))
     counts.set(
       name,
-      (await command(["verify-pack", "-v", join(pack, name)], pack, { GIT_DIR: cache })).split("\n").filter((line) => /^[0-9a-f]{40} /.test(line))
-        .length,
+      (await command(["verify-pack", "-v", join(pack, name)], pack, { GIT_DIR: cache }))
+        .split("\n")
+        .filter((line) => /^[0-9a-f]{40} /.test(line)).length,
     );
   return counts;
 }
