@@ -32,14 +32,16 @@ const { scripts } = (await Bun.file(new URL("../package.json", import.meta.url))
 };
 
 describe("CI workflow contracts", () => {
-  test("tests every branch push once, without a pull_request rerun of the same head or tag builds", () => {
-    expect(Object.keys(workflow.on).sort()).toEqual(["push", "workflow_dispatch"]);
-    expect(workflow.on.push).toEqual({ branches: ["**"] });
+  test("tests a branch commit once through its PR, fork PRs included, and pushes only on integration branches", () => {
+    expect(Object.keys(workflow.on).sort()).toEqual(["pull_request", "push", "workflow_dispatch"]);
+    expect(workflow.on.push).toEqual({ branches: ["develop", "main"] });
+    // No `edited`: a description edit would cancel the in-flight run of the same head.
+    expect(workflow.on.pull_request).toEqual({ types: ["opened", "synchronize", "reopened"] });
   });
 
-  test("isolates cancellation by event and full ref, so a manual run never cancels a push run", () => {
+  test("isolates cancellation by event and PR or full ref", () => {
     expect(workflow.concurrency).toEqual({
-      group: `\${{ github.workflow }}-\${{ github.event_name }}-\${{ github.ref }}`,
+      group: `\${{ github.workflow }}-\${{ github.event_name }}-\${{ github.event.pull_request.number || github.ref }}`,
       "cancel-in-progress": true,
     });
   });
@@ -64,7 +66,7 @@ describe("CI workflow contracts", () => {
       const job = workflow.jobs[id]!;
       const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
       const setup = job.steps.find((step) => step.uses?.startsWith("oven-sh/setup-bun@"));
-      const source = `\${{ github.sha }}`;
+      const source = `\${{ github.event.pull_request.head.sha || github.sha }}`;
       expect(job.env.CI_SOURCE_SHA).toBe(source);
       expect(checkout?.with).toEqual({ ref: source, "persist-credentials": false });
       expect(setup?.with?.["bun-version"]).toBe("1.4.2");

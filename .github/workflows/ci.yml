@@ -1,17 +1,21 @@
 name: CI
 
-# Checks attach to the commit, so a pull request shows the push run of its head
-# commit; a pull_request trigger would test the same head SHA a second time.
+# A branch commit is tested once, by its pull request run (fork PRs included).
+# Pushes run only for the integration branches, where they test the merged
+# result. Description edits never rerun CI: an `edited` run cancelled the
+# in-flight run of the same head and left a CANCELLED check on it.
 on:
   push:
-    branches: ['**']
+    branches: [develop, main]
+  pull_request:
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -20,11 +24,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CI_SOURCE_SHA: ${{ github.sha }}
+      CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Verify checked-out source head
         run: |
@@ -62,11 +66,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      CI_SOURCE_SHA: ${{ github.sha }}
+      CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Verify checked-out source head
         run: |
