@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-05
+
 ### Changed
 
 - Review checkouts reuse a per-repository object cache: only missing objects are fetched from GitHub and the cached objects are hard-linked into the checkout, instead of downloading the full history for every review. For a ~290 MB repository a warm fetch of a new head measured 1–3 s instead of ~28 s; a broken cache is removed and rebuilt, any cache failure (including cached objects that fail the checkout) falls back to the direct fetch, and a cache unused for 14 days is evicted by the stale-workspace cleanup (#192).
