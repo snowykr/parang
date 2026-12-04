@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-04
+
 ### Fixed
 
 - Keep **CONFLICTING** PR cards status-only like CI failed cards: remove the explanatory sentence and secondary CI-status text while preserving the status tag, actions and backend CI behavior (#188).
