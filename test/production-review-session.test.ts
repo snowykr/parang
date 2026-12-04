@@ -1078,6 +1078,298 @@ test.each([
   }
 });
 
+/**
+ * #160: real control/worker runtimes and real edited-webhook dispatch for one
+ * auto-self PR whose description can be edited between authenticated reads.
+ * External writes are mocked; a reserved payload's preflight can be failed to
+ * defer publication strictly before POST.
+ */
+async function autoSelfDescriptionEditHarness(database: ParangDatabase, repositories: Repositories) {
+  const configured = { ...repository, githubHost: "github.com", useWebhook: true, autoSelfReview: true };
+  repositories.upsertRepository(configured);
+  const live = { body: "D0 description", blockPublication: false };
+  const posts: { event: string; body: string }[] = [];
+  let launches = 0;
+  let pauseNextListing: { paused: () => void; release: Promise<void> } | undefined;
+  const current = () => ({ ...pullRequest, body: live.body, authorLogin: "reviewer", requestedReviewers: [] });
+  const checks = [{ name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null }];
+  const reserved = () =>
+    database.sqlite
+      .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations WHERE state = 'RESERVED'")
+      .get()!.count > 0;
+  const gateway = nativeGateway({
+    verifyUser: async () => {
+      if (live.blockPublication && reserved()) throw new Error("temporary reviewer observation failure");
+      return { id: "101", login: "reviewer" };
+    },
+    listOpenPullRequests: async () => {
+      // The first authenticated read of an armed handler's revalidation waits here.
+      const pause = pauseNextListing;
+      pauseNextListing = undefined;
+      if (pause) {
+        pause.paused();
+        await pause.release;
+      }
+      return [{ number: 7, headSha, baseSha, authorLogin: "reviewer", requestedReviewers: [] }];
+    },
+    getPullRequest: async () => current(),
+    getPullRequestChecks: async () => checks,
+    getCoherentPullRequestObservation: async () => ({
+      pullRequest: current(),
+      checks,
+      description: createDescriptionObservationV1(current()),
+    }),
+    getPullRequestReviews: async () => [],
+    getPullRequestReviewRequests: async () => [],
+    run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+      if (args.includes("POST")) {
+        const payload = JSON.parse(String(stdin));
+        posts.push({ event: payload.event, body: payload.body });
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+    },
+  } as unknown as GhGateway);
+  const common = {
+    config: { providers: { github: {} } },
+    repositories,
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "token",
+      PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+      PARANG_GJC_AGENT_DIR: "/gjc-agent",
+    },
+  };
+  const control = await createProductionControlRuntime({ ...common, seams: { gateway } });
+  const worker = await createProductionReviewWorkerRuntime({
+    ...common,
+    seams: {
+      gateway,
+      createWorktree: async () => ({ path: "/reviews/self-edit", cleanup: async () => {} }),
+      runReviewSession: async () => {
+        launches += 1;
+        return { stdout: analysisOutput({ summary: `Analysis of ${live.body}.` }), stderr: "" };
+      },
+    },
+  });
+  let deliveries = 0;
+  const edited = () => ({
+    deliveryId: `edited-${++deliveries}`,
+    event: "pull_request" as const,
+    payload: {
+      action: "edited",
+      number: 7,
+      repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
+      pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" },
+      sender: { login: "reviewer" },
+    },
+  });
+  return {
+    configured,
+    live,
+    posts,
+    launches: () => launches,
+    control,
+    /** One complete authenticated edited-event handler. */
+    dispatchEdited: () => dispatchDaemonWebhook(repositories, control, edited()),
+    /**
+     * Starts an edited-event handler and pauses it in the eligibility
+     * revalidation that follows its completed coherent PR/CI refresh.
+     */
+    startPausedEdited: async () => {
+      let paused!: () => void;
+      const reachedPause = new Promise<void>((resolve) => {
+        paused = resolve;
+      });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const runtime = {
+        ...control,
+        refreshCi: async (...args: Parameters<typeof control.refreshCi>) => {
+          const refreshed = await control.refreshCi(...args);
+          pauseNextListing = { paused, release: released };
+          return refreshed;
+        },
+      };
+      const handler = dispatchDaemonWebhook(repositories, runtime, edited());
+      await reachedPause;
+      return { release, handler };
+    },
+    workerPass: () => runOneReview(repositories, worker.executeReview),
+  };
+}
+
+type AutoSelfDescriptionEditHarness = Awaited<ReturnType<typeof autoSelfDescriptionEditHarness>>;
+
+/** Admits D0 through real discovery and CI admission. */
+async function admitAutoSelfD0(repositories: Repositories, harness: AutoSelfDescriptionEditHarness) {
+  const discovered = await harness.control.discoverOpenPullRequests!(harness.configured);
+  expect(discovered).toMatchObject([{ requestAuthority: "auto_self", autoSelfReviewUserId: "101" }]);
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestAuthority: "auto_self",
+    requestEpoch: discovered[0]!.requestEpoch!,
+    autoSelfReviewUserId: "101",
+    autoSelfReviewHost: "github.com",
+  });
+  const observation = await harness.control.refreshCi(harness.configured, 7, headSha);
+  const job = processCiObservation(repositories, observation!).job;
+  if (!job) throw new Error("expected D0 auto-self admission");
+  return job;
+}
+
+/** D1 is analysed and its sealed payload deferred strictly before POST; then scheduling turns OFF. */
+async function deferD1AndSwitchOff(
+  repositories: Repositories,
+  harness: AutoSelfDescriptionEditHarness,
+  visibility: "visible" | "hidden",
+) {
+  harness.live.blockPublication = true;
+  expect(await harness.workerPass()).toBeTrue();
+  harness.live.blockPublication = false;
+  expect(harness.posts).toEqual([]);
+  repositories.upsertRepository({ ...harness.configured, autoSelfReview: false });
+  if (visibility === "hidden") {
+    repositories.clearReviewRequest(repository.id, 7, "projection_hidden", headSha, "auto_self");
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+  } else expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
+}
+
+const autoSelfEditState = (database: ParangDatabase) => ({
+  jobs: database.sqlite
+    .query("SELECT state, completion_code, observed_description_digest FROM review_jobs ORDER BY rowid")
+    .all(),
+  actions: database.sqlite.query("SELECT state FROM action_reservations ORDER BY rowid").all(),
+  intents: database.sqlite
+    .query("SELECT state, observed_description_digest FROM review_publication_intents ORDER BY rowid")
+    .all(),
+});
+
+const descriptionEditOutcomes = (database: ParangDatabase) =>
+  database.sqlite
+    .query<{ outcome: string }, []>(
+      "SELECT json_extract(detail_json, '$.outcome') AS outcome FROM audit_log WHERE event_type = 'review.description_edit_admission' ORDER BY rowid",
+    )
+    .all()
+    .map((row) => row.outcome);
+
+/** Makes the deferred pre-POST retry due now. */
+const elapseAutoSelfRetry = (database: ParangDatabase) =>
+  database.sqlite.exec("UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z' WHERE state = 'QUEUED'");
+
+for (const visibility of ["visible", "hidden"] as const) {
+  test(`#160: an in-flight older description observation cannot cancel a newer deferred auto-self job after OFF (${visibility} request)`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const harness = await autoSelfDescriptionEditHarness(database, repositories);
+      const d0 = createDescriptionObservationV1({ ...pullRequest, body: "D0 description" });
+      const d1 = createDescriptionObservationV1({ ...pullRequest, body: "D1 description" });
+      const admitted = await admitAutoSelfD0(repositories, harness);
+      expect(admitted.observedDescriptionDigest).toBe(d0.observedDescriptionDigest);
+
+      // 1-2. Handler A captures coherent D0, then waits in eligibility revalidation.
+      const older = await harness.startPausedEdited();
+
+      // 3. The description becomes D1 and handler B admits it.
+      harness.live.body = "D1 description";
+      await harness.dispatchEdited();
+      expect(descriptionEditOutcomes(database)).toEqual(["requeued"]);
+      // 4-5. D1 is analysed, deferred before POST, and Auto self-review is switched OFF.
+      await deferD1AndSwitchOff(repositories, harness, visibility);
+      const newer = autoSelfEditState(database);
+      expect(newer).toEqual({
+        jobs: [
+          {
+            state: "QUEUED",
+            completion_code: "publication_prepost_transient",
+            observed_description_digest: d1.observedDescriptionDigest,
+          },
+        ],
+        actions: [{ state: "DEFERRED" }],
+        intents: [{ state: "DEFERRED", observed_description_digest: d1.observedDescriptionDigest }],
+      });
+
+      // 6. The older D0 handler resumes. Its observation predates D1's admission.
+      older.release();
+      await older.handler;
+      expect(autoSelfEditState(database)).toEqual(newer);
+      expect(descriptionEditOutcomes(database)).toEqual(["requeued", "stale"]);
+
+      // The admitted D1 continuation still publishes its sealed payload once, as COMMENT.
+      elapseAutoSelfRetry(database);
+      expect(await harness.workerPass()).toBeTrue();
+      expect(harness.posts.map((post) => post.event)).toEqual(["COMMENT"]);
+      expect(harness.posts[0]!.body).toContain("Analysis of D1 description.");
+      expect(harness.launches()).toBe(1);
+      expect(database.sqlite.query("SELECT state FROM review_jobs").all()).toEqual([{ state: "COMPLETED" }]);
+    } finally {
+      database.close();
+    }
+  });
+
+  test(`#160 control: a description observed after D1 admission still retires it with OFF and no successor (${visibility} request)`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const harness = await autoSelfDescriptionEditHarness(database, repositories);
+      const d1 = createDescriptionObservationV1({ ...pullRequest, body: "D1 description" });
+      await admitAutoSelfD0(repositories, harness);
+      harness.live.body = "D1 description";
+      await harness.dispatchEdited();
+      await deferD1AndSwitchOff(repositories, harness, visibility);
+
+      // A genuinely newer D2 observation, captured after D1 was admitted.
+      harness.live.body = "D2 description";
+      await harness.dispatchEdited();
+      expect(descriptionEditOutcomes(database)).toEqual(["requeued", "not_admitted"]);
+      expect(autoSelfEditState(database)).toEqual({
+        jobs: [
+          {
+            state: "CANCELLED",
+            completion_code: "description_changed",
+            observed_description_digest: d1.observedDescriptionDigest,
+          },
+        ],
+        actions: [{ state: "RELEASED" }],
+        intents: [{ state: "RELEASED", observed_description_digest: d1.observedDescriptionDigest }],
+      });
+      elapseAutoSelfRetry(database);
+      expect(await harness.workerPass()).toBeFalse();
+      expect(harness.posts).toEqual([]);
+    } finally {
+      database.close();
+    }
+  });
+
+  test(`#160 control: an unchanged-description edit keeps the deferred auto-self job after OFF (${visibility} request)`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const harness = await autoSelfDescriptionEditHarness(database, repositories);
+      await admitAutoSelfD0(repositories, harness);
+      harness.live.body = "D1 description";
+      await harness.dispatchEdited();
+      await deferD1AndSwitchOff(repositories, harness, visibility);
+      const deferred = autoSelfEditState(database);
+
+      // A title-irrelevant edit event re-observes the same D1 identity.
+      await harness.dispatchEdited();
+      expect(descriptionEditOutcomes(database)).toEqual(["requeued", "unchanged"]);
+      expect(autoSelfEditState(database)).toEqual(deferred);
+      elapseAutoSelfRetry(database);
+      expect(await harness.workerPass()).toBeTrue();
+      expect(harness.posts.map((post) => post.event)).toEqual(["COMMENT"]);
+      expect(harness.launches()).toBe(1);
+    } finally {
+      database.close();
+    }
+  });
+}
+
 for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
   test(`accepted ${body.length}-byte PR prose reaches analysis through bounded projected stdin`, async () => {
     const database = new ParangDatabase(":memory:");
