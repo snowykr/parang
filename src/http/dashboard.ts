@@ -701,26 +701,6 @@ function renderTypedCard(item){
     meta.append(sha);
   }
   el.append(meta);
-  if(item.kind==='CONFLICTING'){
-    const conflict=document.createElement('div');
-    conflict.className='inline-message';
-    conflict.setAttribute('role','note');
-    conflict.setAttribute('aria-label','Pull request merge conflicts');
-    conflict.textContent='Pull request has merge conflicts.';
-    el.append(conflict);
-    const observation=item.ciObservation;
-    const status=observation?.status??item.ciStatus;
-    const labels={PENDING:'Pending',PASSED:'Passed',FAILED:'Failed',CANCELLED:'Cancelled'};
-    const detail=document.createElement('div');
-    detail.className='metric-note';
-    detail.setAttribute('role','note');
-    detail.setAttribute('aria-label','CI status');
-    detail.textContent=typeof status==='string'&&Object.hasOwn(labels,status)?'CI: '+labels[status]+'.':'CI not yet observed.';
-    if((observation?observation.running:item.ciRunning)===true)detail.textContent+=' Checks are still running.';
-    if(observation&&observation.policyCurrent!==true)detail.textContent+=' Observation is not current for this policy.';
-    if(item.ciBypass===true)detail.textContent+=' CI admission bypassed.';
-    el.append(detail);
-  }
   if(item.kind==='OWNER_CONFIRMATION'){
     const note=document.createElement('div');
     note.className='inline-message';
