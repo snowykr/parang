@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Changed
+
+- Review checkouts reuse a per-repository object cache: only missing objects are fetched from GitHub and the cached objects are hard-linked into the checkout, instead of downloading the full history for every review. For a ~290 MB repository a warm fetch of a new head measured 1–3 s instead of ~28 s; a broken cache is removed and rebuilt, and any cache failure falls back to the direct fetch (#192).
+
 ### Fixed
 
 - Exit the review process as soon as its result is handed off and its session is disposed. An uncancelled SDK await timer could otherwise keep the process, and its worker slot, alive for up to the coordinator's last await timeout (#147).
