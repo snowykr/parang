@@ -137,7 +137,7 @@ async function packObjectCounts(cache: string): Promise<Map<string, number>> {
   for (const name of (await readdir(pack)).filter((entry) => entry.endsWith(".idx")))
     counts.set(
       name,
-      (await command(["verify-pack", "-v", join(pack, name)])).split("\n").filter((line) => /^[0-9a-f]{40} /.test(line))
+      (await command(["verify-pack", "-v", join(pack, name)], pack, { GIT_DIR: cache })).split("\n").filter((line) => /^[0-9a-f]{40} /.test(line))
         .length,
     );
   return counts;
@@ -289,9 +289,10 @@ test("past the pack limit the cache is collected and later checkouts still verif
   }
 });
 
-test("a GitHub outage still fails as a fetch after the cache falls back", async () => {
+test("a GitHub outage still fails as a fetch after the cache falls back and keeps the warm cache", async () => {
   const f = await fixture();
   try {
+    await checkout(f, localRunner(f, []), 1, "claim-warm");
     const calls: CommandRequest[] = [];
     const runner = localRunner(f, calls, async (request) =>
       request.args[0] === "fetch" ? { exitCode: 128, stdout: "", stderr: "fatal: unable to access\n" } : undefined,
@@ -301,8 +302,11 @@ test("a GitHub outage still fails as a fetch after the cache falls back", async 
     expect((failure as ControllerWorktreeGitError).subcommand).toBe("fetch");
     expect(cacheFetches(calls)).toHaveLength(2);
     expect(directFetches(calls)).toHaveLength(2);
-    // The rule is simple: a failed cache is removed and the next review rebuilds it.
-    await expect(lstat(f.cache)).rejects.toThrow();
+    // A fetch failure is not a broken cache: the next review still uses it.
+    expect((await lstat(f.cache)).isDirectory()).toBe(true);
+    const after: CommandRequest[] = [];
+    await checkout(f, localRunner(f, after), 1, "claim-2");
+    expect(directFetches(after)).toHaveLength(0);
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

@@ -76,6 +76,7 @@ export async function populateFromRepositoryCache(input: {
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
   const cache = join(directory, `${input.repository.name}.git`);
+  let fetchFailed = false;
   try {
     const existing = await lstat(cache).catch((error: unknown) => {
       if (isMissing(error)) return undefined;
@@ -99,7 +100,10 @@ export async function populateFromRepositoryCache(input: {
         await input.git(cache, "fetch", "--no-tags", "origin", refspec);
       } catch {
         input.signal?.throwIfAborted();
-        await input.git(cache, "fetch", "--no-tags", "origin", fallback);
+        await input.git(cache, "fetch", "--no-tags", "origin", fallback).catch((error: unknown) => {
+          fetchFailed = true;
+          throw error;
+        });
       }
     };
     await fetch(`+${input.headSha}:refs/parang/head`, `+refs/pull/${input.pullRequestNumber}/head:refs/parang/head`);
@@ -112,9 +116,9 @@ export async function populateFromRepositoryCache(input: {
     await input.git(cache, "cat-file", "-e", `${input.baseSha}^{commit}`);
     await linkObjects(join(cache, "objects"), join(input.checkoutGitDir, "objects"));
   } catch (error) {
-    // A cache that failed for any reason but an abort is rebuilt by the next
-    // review instead of failing every review after it.
-    if (!input.signal?.aborted) await rm(cache, { recursive: true, force: true }).catch(() => undefined);
+    // A broken cache is rebuilt by the next review instead of failing every
+    // review after it. A failed fetch (a GitHub outage) keeps a warm cache.
+    if (!input.signal?.aborted && !fetchFailed) await rm(cache, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   } finally {
     release();
