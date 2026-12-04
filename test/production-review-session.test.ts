@@ -5269,6 +5269,8 @@ test.each([
         database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE id = ?").get(executionId),
       ).toEqual({ state: "OPEN" });
       executionIds.push(executionId);
+      // Both pre-helper injections persist, so no later command starts either.
+      if (process.execPath !== executable || openFailure !== undefined) notStartedExecutionIds.add(executionId);
       if (request.command === "git" && request.args[0] === "fetch") {
         observedMarkers.push(readFileSync(join(request.cwd!, ".git", controllerWorktreeMarkerName), "utf8"));
         if (failureMode === "pre-helper-spawn") {

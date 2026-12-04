@@ -8,6 +8,7 @@ import {
   readControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
 } from "../runtime/gjc-controller-worktree.js";
+import { evictInactiveRepositoryCaches, repositoryCacheDirectoryName } from "../runtime/repository-object-cache.js";
 import { pruneReviewDiagnostics } from "../runtime/review-diagnostic-store.js";
 import type { ControllerWorktreeCustody } from "../storage/controller-worktree-custody.js";
 
@@ -92,6 +93,9 @@ async function removeStaleChild(
   // Native facts are reconciled with their durable tree by the custody worker.
   // Generic age-based cleanup has no tree authority and must leave them alone.
   if (isNativeFactsName) return 0;
+  // The shared object cache is not a review checkout and has no custody; its
+  // inactive repositories are evicted separately.
+  if (entry.name === repositoryCacheDirectoryName) return 0;
   if (!isControllerName && !isQuarantineName) {
     options.diagnose?.("skipping unknown workspace child");
     return 0;
@@ -131,20 +135,48 @@ function validateStaleCleanup(options: StaleArtifactCleanupOptions): { workspace
   return { workspaceRoot, cutoff };
 }
 
+/**
+ * Runs the workspace scan, then inactive-cache eviction even when the scan
+ * failed. Either failure is thrown as is; both together are aggregated.
+ */
+async function withCacheEviction(
+  workspaceRoot: string,
+  options: StaleArtifactCleanupOptions,
+  scan: () => Promise<number>,
+): Promise<StaleArtifactCleanupResult> {
+  const failures: unknown[] = [];
+  let workspacesRemoved = 0;
+  try {
+    workspacesRemoved = await scan();
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await evictInactiveRepositoryCaches(workspaceRoot, (options.now ?? (() => new Date()))().getTime());
+  } catch (error) {
+    failures.push(error);
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "stale workspace cleanup and cache eviction failed");
+  return { workspacesRemoved };
+}
+
 /** Scans workspaces using the custody-authorized reaper without global diagnostic pruning. */
 export async function cleanupStaleWorkspaces(
   options: StaleArtifactCleanupOptions,
   onFailure: (name: string, error: unknown, reclaimAttempted: boolean) => void,
 ): Promise<StaleArtifactCleanupResult> {
   const { workspaceRoot, cutoff } = validateStaleCleanup(options);
-  return { workspacesRemoved: await removeStaleChildren(workspaceRoot, cutoff, options, onFailure) };
+  return await withCacheEviction(workspaceRoot, options, () =>
+    removeStaleChildren(workspaceRoot, cutoff, options, onFailure),
+  );
 }
 
 /** Removes stale immediate workspace children while refusing any root-relative escape. */
 export async function cleanupStaleArtifacts(options: StaleArtifactCleanupOptions): Promise<StaleArtifactCleanupResult> {
   const { workspaceRoot, cutoff } = validateStaleCleanup(options);
   pruneReviewDiagnostics(workspaceRoot, (options.now ?? (() => new Date()))().getTime());
-  return { workspacesRemoved: await removeStaleChildren(workspaceRoot, cutoff, options) };
+  return await withCacheEviction(workspaceRoot, options, () => removeStaleChildren(workspaceRoot, cutoff, options));
 }
 
 export interface LiveControllerWorktreeCleanupResult {
