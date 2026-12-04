@@ -7836,6 +7836,63 @@ test("repeated identical completed-review observations keep only the first and l
   }
 });
 
+test("a completed-review observation that differs in any one field from its neighbours is kept", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    const approved = {
+      repositoryId: repository.id,
+      headSha: "a".repeat(40),
+      status: "RESOLVED" as const,
+      reviewState: "APPROVED" as const,
+      submittedAt: "2026-08-20T00:00:00.000Z",
+    };
+    const changesRequested = { ...approved, reviewState: "CHANGES_REQUESTED" as const };
+    const closed = {
+      repositoryId: repository.id,
+      headSha: "a".repeat(40),
+      status: "STALE" as const,
+      staleReason: "closed",
+    };
+    const comment = { ...approved, reviewState: "COMMENTED" as const, verifiedCommentReview: true };
+    const published = { ...comment, publisherUserId: "123", githubHost: "github.com" };
+    type Observation = Omit<Parameters<Repositories["recordCompletedReviewSnapshot"]>[0], "pullRequestNumber">;
+    // X, X', X: X' differs from X in exactly the named field.
+    const sequences: Record<string, readonly [Observation, Observation]> = {
+      head_sha: [approved, { ...approved, headSha: "b".repeat(40) }],
+      status: [changesRequested, { ...changesRequested, status: "MERGED" as const }],
+      review_state: [approved, changesRequested],
+      stale_reason: [closed, { ...closed, staleReason: "merged" }],
+      submitted_at: [approved, { ...approved, submittedAt: "2026-08-20T00:01:00.000Z" }],
+      verified_comment_review: [comment, { ...comment, verifiedCommentReview: false }],
+      request_epoch: [approved, { ...approved, requestEpoch: "2026-08-19T00:00:00.000Z" }],
+      publisher_user_id: [published, { ...published, publisherUserId: "456" }],
+      github_host: [published, { ...published, githubHost: "ghe.example.com" }],
+    };
+    const fields = database.sqlite
+      .query<{ name: string }, []>("SELECT name FROM pragma_table_info('completed_review_snapshots')")
+      .all()
+      .map(({ name }) => name)
+      .filter((name) => !["id", "repository_id", "pull_request_number", "observed_at"].includes(name));
+    expect(Object.keys(sequences).sort()).toEqual(fields.sort());
+    for (const [index, [field, [first, changed]]] of Object.entries(sequences).entries()) {
+      const pullRequestNumber = 100 + index;
+      for (const observation of [first, changed, first])
+        repositories.recordCompletedReviewSnapshot({ ...observation, pullRequestNumber });
+      const rows = database.sqlite
+        .query<Record<string, unknown>, [number]>(
+          "SELECT * FROM completed_review_snapshots WHERE pull_request_number = ? ORDER BY rowid",
+        )
+        .all(pullRequestNumber);
+      expect({ field, rows: rows.length }).toEqual({ field, rows: 3 });
+      expect(rows[1]?.[field]).not.toEqual(rows[0]?.[field]);
+    }
+  } finally {
+    database.close();
+  }
+});
+
 test("a repeated completed-review observation still settles a job that failed since the previous pass", () => {
   const database = new ParangDatabase(":memory:");
   try {

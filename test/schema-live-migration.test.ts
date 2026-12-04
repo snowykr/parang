@@ -2044,3 +2044,99 @@ test("v101 keeps only the first and last row of each run of identical completed-
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("v101 keeps an observation that differs in one field from its neighbours and orders runs by rowid", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v101-fields-"));
+  const path = join(root, "parang.sqlite");
+  const repository = {
+    id: "v101-fields",
+    provider: "github" as const,
+    externalId: "v101-fields",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+  };
+  const approved = {
+    head_sha: "a".repeat(40),
+    status: "RESOLVED",
+    review_state: "APPROVED",
+    stale_reason: null,
+    submitted_at: "2026-10-31T00:00:00.000Z",
+    verified_comment_review: 0,
+    request_epoch: null,
+    publisher_user_id: null,
+    github_host: null,
+  };
+  const changesRequested = { ...approved, review_state: "CHANGES_REQUESTED" };
+  const closed = { ...approved, status: "STALE", review_state: null, stale_reason: "closed", submitted_at: null };
+  const published = {
+    ...approved,
+    review_state: "COMMENTED",
+    verified_comment_review: 1,
+    publisher_user_id: "123",
+    github_host: "github.com",
+  };
+  // X, X', X: X' differs from X in exactly the named field.
+  const sequences = {
+    head_sha: [approved, { ...approved, head_sha: "b".repeat(40) }],
+    status: [changesRequested, { ...changesRequested, status: "MERGED" }],
+    review_state: [approved, changesRequested],
+    stale_reason: [closed, { ...closed, stale_reason: "merged" }],
+    submitted_at: [approved, { ...approved, submitted_at: "2026-10-31T00:01:00.000Z" }],
+    verified_comment_review: [published, { ...published, verified_comment_review: 0 }],
+    request_epoch: [approved, { ...approved, request_epoch: "2026-10-30T00:00:00.000Z" }],
+    publisher_user_id: [published, { ...published, publisher_user_id: "456" }],
+    github_host: [published, { ...published, github_host: "ghe.example.com" }],
+  };
+  try {
+    const seeded = new ParangDatabase(path);
+    try {
+      new Repositories(seeded).upsertRepository(repository);
+      const insert = seeded.sqlite.query(
+        `INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, observed_at, head_sha, status,
+          review_state, stale_reason, submitted_at, verified_comment_review, request_epoch, publisher_user_id, github_host)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const row = (id: string, number: number, observedAt: string, observation: typeof approved) =>
+        insert.run(
+          id,
+          repository.id,
+          number,
+          observedAt,
+          ...(Object.values(observation) as (string | number | null)[]),
+        );
+      for (const [index, [field, [first, changed]]] of Object.entries(sequences).entries())
+        for (const [position, observation] of [first, changed, first].entries())
+          row(
+            `${field}-${position}`,
+            100 + index,
+            `2026-11-01T00:0${position}:00.000Z`,
+            observation as typeof approved,
+          );
+      // Observation times disagree with row order: the middle row by rowid goes, not the middle by time.
+      row("rowid-0", 200, "2026-11-01T00:00:00.000Z", approved);
+      row("rowid-1", 200, "2026-11-01T00:02:00.000Z", approved);
+      row("rowid-2", 200, "2026-11-01T00:01:00.000Z", approved);
+      seeded.sqlite.query("DELETE FROM schema_migrations WHERE version = 101").run();
+    } finally {
+      seeded.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      const ids = (number: number) =>
+        migrated.sqlite
+          .query<{ id: string }, [number]>(
+            "SELECT id FROM completed_review_snapshots WHERE pull_request_number = ? ORDER BY rowid",
+          )
+          .all(number)
+          .map(({ id }) => id);
+      for (const [index, field] of Object.keys(sequences).entries())
+        expect(ids(100 + index)).toEqual([`${field}-0`, `${field}-1`, `${field}-2`]);
+      expect(ids(200)).toEqual(["rowid-0", "rowid-2"]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
