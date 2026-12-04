@@ -471,7 +471,7 @@ export async function runReviewProcess(
     criticEvidence.assertAccepted();
     completed = true;
     diagnostics?.finish("completed", true);
-    process.stdout.write(text);
+    await new Promise<void>((resolve) => process.stdout.write(text, () => resolve()));
   } catch (error) {
     // Includes a final assertAccepted rejection, which does not pass through observe.
     diagnostics?.setCriticEvidence(criticEvidence.summary());
@@ -494,9 +494,8 @@ export async function runReviewProcess(
       diagnostics?.finish("error");
       return Promise.reject(error);
     });
-    // Broker snapshot streaming keeps the event loop alive; a finished review
-    // child must still exit on its own. Cleanup cannot change the exit status:
-    // the acknowledged analysis and stdout result are already durable.
+    // Cleanup cannot change the exit status: the acknowledged analysis and
+    // stdout result are already durable.
     credentialState?.close();
   }
 }
@@ -511,6 +510,11 @@ export async function reviewProcessMain(options: ReviewProcessOptions = {}): Pro
     const input = splitReviewStdin(await Bun.stdin.text());
     if (!input.prompt.trim()) throw new ReviewConfigurationError("Expected host prompt on stdin");
     await runReviewProcess(preset, input.prompt, input.credentials, options);
+    // The SDK's subagent await races its critics against an uncancellable
+    // `Bun.sleep(timeout_ms)`. Once the session is disposed that timer is all
+    // that keeps the process alive, holding the worker slot for up to the
+    // coordinator's last await timeout after the result was handed off.
+    process.exit(0);
   } catch (error) {
     if (!(error instanceof ReviewConfigurationError)) throw error;
     // The host does not run a review again that exits with this status.
