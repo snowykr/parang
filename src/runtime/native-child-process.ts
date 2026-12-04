@@ -1,5 +1,5 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { closeSync, openSync, readSync, writeSync } from "node:fs";
+import { closeSync, constants, openSync, readSync, writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { waitForChildProcess } from "./process-wait.js";
 
@@ -49,8 +49,23 @@ const delay = (milliseconds: number): Promise<void> => new Promise((resolve) => 
 
 export type NativeFileLockRelease = (() => void) & { readonly fd: number };
 
-export async function acquireNativeFileLock(path: string, timeoutMs: number): Promise<NativeFileLockRelease> {
-  const fd = openSync(path, "a", 0o600);
+/**
+ * Waits up to `timeoutMs` for an exclusive flock; an aborted `signal` stops the
+ * wait. With `closeOnExec`, a child spawned while the lock is held does not
+ * inherit it, so the lock ends exactly at release.
+ */
+export async function acquireNativeFileLock(
+  path: string,
+  timeoutMs: number,
+  options: { readonly signal?: AbortSignal; readonly closeOnExec?: boolean } = {},
+): Promise<NativeFileLockRelease> {
+  const { signal } = options;
+  signal?.throwIfAborted();
+  const fd = openSync(
+    path,
+    options.closeOnExec === true ? constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | O_CLOEXEC : "a",
+    0o600,
+  );
   const deadline = Date.now() + timeoutMs;
   try {
     for (;;) {
@@ -66,6 +81,7 @@ export async function acquireNativeFileLock(path: string, timeoutMs: number): Pr
       }
       if (Date.now() >= deadline) throw new Error("native file lock is unavailable");
       await delay(25);
+      signal?.throwIfAborted();
     }
   } catch (error) {
     closeSync(fd);

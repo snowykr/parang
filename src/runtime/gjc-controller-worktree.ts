@@ -5,6 +5,8 @@ import { chmod, lstat, mkdir, open, readdir, rename, rm, stat, writeFile } from 
 import { join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
+import { StructuredLogger } from "../observability/logger.js";
+import { populateFromRepositoryCache } from "./repository-object-cache.js";
 import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
 
 export interface ControllerWorktreeLease {
@@ -529,12 +531,14 @@ export async function createControllerWorktree(input: {
     GIT_CONFIG_KEY_0: `http.https://${host}/.extraheader`,
     GIT_CONFIG_VALUE_0: `Authorization: Basic ${auth}`,
   };
-  const git = async (...args: string[]): Promise<string> => {
+  // Every command runs from the checkout under its custody; a cache command
+  // selects the bare cache with GIT_DIR, so its arguments keep their shape.
+  const runGit = async (gitDir: string | undefined, args: string[]): Promise<string> => {
     const result = await input.runner({
       command: "git",
       args,
       cwd: path,
-      env,
+      env: gitDir === undefined ? env : { ...env, GIT_DIR: gitDir },
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (result.exitCode !== 0) {
@@ -546,20 +550,47 @@ export async function createControllerWorktree(input: {
     }
     return result.stdout.trim();
   };
+  const git = (...args: string[]): Promise<string> => runGit(undefined, args);
+  const url = `https://${host}/${input.repository.owner}/${input.repository.name}.git`;
   try {
     await git("init", "--quiet");
-    await git("remote", "add", "origin", `https://${host}/${input.repository.owner}/${input.repository.name}.git`);
+    await git("remote", "add", "origin", url);
+    let cached = false;
     try {
-      await git("fetch", "--no-tags", "origin", input.headSha);
-    } catch {
+      await populateFromRepositoryCache({
+        workspaceRoot: root,
+        host,
+        repository: input.repository,
+        url,
+        pullRequestNumber: input.pullRequestNumber,
+        headSha: input.headSha,
+        baseSha: input.baseSha,
+        checkoutGitDir: metadataPath,
+        git: (gitDir, ...args) => runGit(gitDir, args),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      });
+      cached = true;
+    } catch (error) {
       input.signal?.throwIfAborted();
-      await git("fetch", "--no-tags", "origin", `refs/pull/${input.pullRequestNumber}/head`);
+      new StructuredLogger().warn("repository object cache failed; fetching the review checkout directly", {
+        repository: `${input.repository.owner}/${input.repository.name}`,
+        pullRequestNumber: input.pullRequestNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
-    try {
-      await git("fetch", "--no-tags", "origin", input.baseSha);
-    } catch {
-      input.signal?.throwIfAborted();
-      await git("fetch", "--no-tags", "origin", "HEAD");
+    if (!cached) {
+      try {
+        await git("fetch", "--no-tags", "origin", input.headSha);
+      } catch {
+        input.signal?.throwIfAborted();
+        await git("fetch", "--no-tags", "origin", `refs/pull/${input.pullRequestNumber}/head`);
+      }
+      try {
+        await git("fetch", "--no-tags", "origin", input.baseSha);
+      } catch {
+        input.signal?.throwIfAborted();
+        await git("fetch", "--no-tags", "origin", "HEAD");
+      }
     }
     if (
       (await git("rev-parse", "--verify", "--end-of-options", `${input.headSha}^{commit}`)).toLowerCase() !==

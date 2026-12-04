@@ -8,6 +8,7 @@ import {
   readControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
 } from "../runtime/gjc-controller-worktree.js";
+import { repositoryCacheDirectoryName } from "../runtime/repository-object-cache.js";
 import { pruneReviewDiagnostics } from "../runtime/review-diagnostic-store.js";
 import type { ControllerWorktreeCustody } from "../storage/controller-worktree-custody.js";
 
@@ -92,6 +93,8 @@ async function removeStaleChild(
   // Native facts are reconciled with their durable tree by the custody worker.
   // Generic age-based cleanup has no tree authority and must leave them alone.
   if (isNativeFactsName) return 0;
+  // The shared object cache is not a review checkout and has no custody.
+  if (entry.name === repositoryCacheDirectoryName) return 0;
   if (!isControllerName && !isQuarantineName) {
     options.diagnose?.("skipping unknown workspace child");
     return 0;

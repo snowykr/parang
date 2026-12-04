@@ -1,0 +1,343 @@
+import { expect, test } from "bun:test";
+import { access, mkdir, mkdtemp, readdir, readFile, readlink, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { CommandRequest, CommandRunner } from "../src/github-user/types.js";
+import { ControllerWorktreeGitError, createControllerWorktree } from "../src/runtime/gjc-controller-worktree.js";
+import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import { repositoryCacheDirectoryName } from "../src/runtime/repository-object-cache.js";
+import { cleanupStaleArtifacts } from "../src/workers/cleanup.js";
+
+async function command(args: readonly string[], cwd?: string, env?: Record<string, string>): Promise<string> {
+  const child = Bun.spawn(["git", ...args], {
+    ...(cwd === undefined ? {} : { cwd }),
+    env: { ...process.env, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${stderr}`);
+  return stdout.trim();
+}
+
+interface Fixture {
+  readonly root: string;
+  readonly workspace: string;
+  readonly remote: string;
+  readonly cache: string;
+  readonly base: string;
+  readonly heads: readonly [string, string];
+}
+
+/** A base history of 20 commits and two PR heads that each add one file. */
+async function fixture(): Promise<Fixture> {
+  const root = await mkdtemp(join(tmpdir(), "parang-object-cache-"));
+  const source = join(root, "source");
+  await mkdir(source);
+  await command(["init", "--quiet", "--initial-branch", "main"], source);
+  await command(["config", "user.email", "test@example.invalid"], source);
+  await command(["config", "user.name", "Test"], source);
+  for (let index = 0; index < 20; index += 1) {
+    await writeFile(join(source, `file-${index}.txt`), `${index}\n`.repeat(100 + index));
+    await command(["add", "."], source);
+    await command(["commit", "--quiet", "-m", `base ${index}`], source);
+  }
+  const base = await command(["rev-parse", "HEAD"], source);
+  const heads: string[] = [];
+  for (const pr of [1, 2]) {
+    await command(["checkout", "--quiet", "-b", `pr${pr}`, "main"], source);
+    await writeFile(join(source, `pr-${pr}.txt`), `pull request ${pr}\n`);
+    await command(["add", "."], source);
+    await command(["commit", "--quiet", "-m", `pr ${pr}`], source);
+    heads.push(await command(["rev-parse", "HEAD"], source));
+  }
+  const remote = join(root, "remote.git");
+  await command(["clone", "--bare", "--quiet", source, remote]);
+  const workspace = join(root, "workspaces");
+  return {
+    root,
+    workspace,
+    remote,
+    cache: join(workspace, repositoryCacheDirectoryName, "github.com", "acme", "widget.git"),
+    base,
+    heads: [heads[0]!, heads[1]!],
+  };
+}
+
+/**
+ * Runs git for real against the local remote. Fetches keep their packs
+ * (`fetch.unpackLimit=1`) so a test can count what each fetch transferred.
+ */
+function localRunner(
+  f: Fixture,
+  calls: CommandRequest[] = [],
+  intercept?: (request: CommandRequest) => Promise<{ exitCode: number; stdout: string; stderr: string } | undefined>,
+): CommandRunner {
+  return async (request) => {
+    calls.push(request);
+    const intercepted = await intercept?.(request);
+    if (intercepted !== undefined) return intercepted;
+    const args =
+      request.args[0] === "remote" && request.args[1] === "add"
+        ? [...request.args.slice(0, 3), f.remote]
+        : request.args;
+    const child = Bun.spawn([request.command, ...args], {
+      ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+      env: {
+        ...request.env,
+        GIT_CONFIG_COUNT: "2",
+        GIT_CONFIG_KEY_1: "fetch.unpackLimit",
+        GIT_CONFIG_VALUE_1: "1",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    return { exitCode, stdout, stderr };
+  };
+}
+
+function checkout(f: Fixture, runner: CommandRunner, pr: 1 | 2, attemptId: string, signal?: AbortSignal) {
+  return createControllerWorktree({
+    workspaceRoot: f.workspace,
+    repository: { owner: "acme", name: "widget" },
+    pullRequestNumber: pr,
+    attemptId,
+    headSha: f.heads[pr - 1]!,
+    baseSha: f.base,
+    runner,
+    credential: { kind: "github_user", token: "test-token" },
+    ...(signal === undefined ? {} : { signal }),
+  });
+}
+
+const directFetches = (calls: readonly CommandRequest[]) =>
+  calls.filter((call) => call.args[0] === "fetch" && call.env.GIT_DIR === undefined);
+const cacheFetches = (calls: readonly CommandRequest[]) =>
+  calls.filter((call) => call.args[0] === "fetch" && call.env.GIT_DIR !== undefined);
+
+async function packObjectCounts(cache: string): Promise<Map<string, number>> {
+  const pack = join(cache, "objects", "pack");
+  const counts = new Map<string, number>();
+  for (const name of (await readdir(pack)).filter((entry) => entry.endsWith(".idx")))
+    counts.set(
+      name,
+      (await command(["verify-pack", "-v", join(pack, name)])).split("\n").filter((line) => /^[0-9a-f]{40} /.test(line))
+        .length,
+    );
+  return counts;
+}
+
+test("a second checkout of the same repository downloads only the missing objects", async () => {
+  const f = await fixture();
+  try {
+    const calls: CommandRequest[] = [];
+    const runner = localRunner(f, calls);
+    const first = await checkout(f, runner, 1, "claim-1");
+    expect(await command(["rev-parse", "HEAD"], first.path)).toBe(f.heads[0]);
+    expect(directFetches(calls)).toHaveLength(0);
+    expect(await command(["rev-parse", "refs/parang/head", "refs/parang/base"], undefined, { GIT_DIR: f.cache })).toBe(
+      `${f.heads[0]}\n${f.base}`,
+    );
+    const before = await packObjectCounts(f.cache);
+    // 20 base commits, their trees and blobs, plus the PR commit, tree and blob.
+    expect([...before.values()].reduce((sum, count) => sum + count, 0)).toBe(63);
+
+    calls.length = 0;
+    const second = await checkout(f, runner, 2, "claim-2");
+    expect(await command(["rev-parse", "HEAD"], second.path)).toBe(f.heads[1]);
+    expect(await command(["merge-base", f.base, f.heads[1]], second.path)).toBe(f.base);
+    expect(directFetches(calls)).toHaveLength(0);
+    expect(cacheFetches(calls).map((call) => call.cwd)).toEqual([second.path, second.path]);
+    const added = [...(await packObjectCounts(f.cache))].filter(([name]) => !before.has(name));
+    // Only the new commit, tree and blob crossed the wire (git completes the
+    // thin pack with at most one local delta base); a full download is 63+.
+    expect(added).toHaveLength(1);
+    expect(added[0]![1]).toBeLessThanOrEqual(4);
+    // Every cached object is shared with the checkout, including the first PR's.
+    await command(["cat-file", "-e", `${f.heads[0]}^{commit}`], second.path);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a cached checkout is self-contained and survives the cache being removed", async () => {
+  const f = await fixture();
+  try {
+    const lease = await checkout(f, localRunner(f), 1, "claim-1");
+    await expect(access(join(lease.path, ".git", "objects", "info", "alternates"))).rejects.toThrow();
+    await rm(join(f.workspace, repositoryCacheDirectoryName), { recursive: true, force: true });
+    await command(["fsck", "--connectivity-only", f.heads[0], f.base], lease.path);
+    expect((await command(["log", "--format=%H"], lease.path)).split("\n")).toHaveLength(21);
+    expect(await command(["rev-parse", "HEAD"], lease.path)).toBe(f.heads[0]);
+    expect(await command(["config", "remote.origin.pushurl"], lease.path)).toBe("disabled://parang-read-only");
+    expect(await command(["status", "--porcelain"], lease.path)).toBe("");
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("concurrent checkouts of one repository share the cache without corrupting it", async () => {
+  const f = await fixture();
+  try {
+    const calls: CommandRequest[] = [];
+    const runner = localRunner(f, calls);
+    const leases = await Promise.all([
+      checkout(f, runner, 1, "claim-1"),
+      checkout(f, runner, 2, "claim-2"),
+      checkout(f, runner, 1, "claim-3"),
+    ]);
+    expect(await Promise.all(leases.map((lease) => command(["rev-parse", "HEAD"], lease.path)))).toEqual([
+      f.heads[0],
+      f.heads[1],
+      f.heads[0],
+    ]);
+    expect(directFetches(calls)).toHaveLength(0);
+    // The fetches ran one at a time, so only the first downloaded the base history.
+    expect([...(await packObjectCounts(f.cache)).values()].reduce((sum, count) => sum + count, 0)).toBeLessThan(
+      63 + 10,
+    );
+    await command(["fsck", "--connectivity-only", f.heads[0], f.heads[1]], undefined, { GIT_DIR: f.cache });
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  ["a file", async (cache: string) => writeFile(cache, "not a repository\n")],
+  ["an empty directory", async (cache: string) => mkdir(cache)],
+  [
+    "a repository without its objects",
+    async (cache: string) => {
+      await command(["init", "--bare", "--quiet", cache]);
+      await rm(join(cache, "objects"), { recursive: true });
+    },
+  ],
+] as const)("a cache that is %s falls back to the direct fetch", async (_kind, breakCache) => {
+  const f = await fixture();
+  try {
+    await mkdir(join(f.cache, ".."), { recursive: true });
+    await breakCache(f.cache);
+    const calls: CommandRequest[] = [];
+    const lease = await checkout(f, localRunner(f, calls), 1, "claim-1");
+    expect(await command(["rev-parse", "HEAD"], lease.path)).toBe(f.heads[0]);
+    expect(directFetches(calls).map((call) => call.args.at(-1))).toEqual([f.heads[0], f.base]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a GitHub outage still fails as a fetch after the cache falls back", async () => {
+  const f = await fixture();
+  try {
+    const calls: CommandRequest[] = [];
+    const runner = localRunner(f, calls, async (request) =>
+      request.args[0] === "fetch" ? { exitCode: 128, stdout: "", stderr: "fatal: unable to access\n" } : undefined,
+    );
+    const failure = await checkout(f, runner, 1, "claim-1").catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ControllerWorktreeGitError);
+    expect((failure as ControllerWorktreeGitError).subcommand).toBe("fetch");
+    expect(cacheFetches(calls)).toHaveLength(2);
+    expect(directFetches(calls)).toHaveLength(2);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("an abort while a cache fetch runs stops the checkout without a direct fetch", async () => {
+  const f = await fixture();
+  try {
+    const aborter = new AbortController();
+    const calls: CommandRequest[] = [];
+    const runner = localRunner(f, calls, async (request) => {
+      if (request.args[0] !== "fetch") return undefined;
+      aborter.abort(new Error("review cancelled"));
+      return { exitCode: 143, stdout: "", stderr: "" };
+    });
+    await expect(checkout(f, runner, 1, "claim-1", aborter.signal)).rejects.toThrow("review cancelled");
+    expect(cacheFetches(calls)).toHaveLength(1);
+    expect(directFetches(calls)).toHaveLength(0);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("an abort while waiting for the cache lock stops the checkout", async () => {
+  const f = await fixture();
+  try {
+    await mkdir(join(f.cache, ".."), { recursive: true });
+    const release = await acquireNativeFileLock(join(f.cache, "..", "widget.lock"), 0);
+    try {
+      const aborter = new AbortController();
+      const calls: CommandRequest[] = [];
+      const pending = checkout(f, localRunner(f, calls), 1, "claim-1", aborter.signal);
+      await Bun.sleep(200);
+      expect(calls.map((call) => call.args[0])).toEqual(["init", "remote"]);
+      aborter.abort(new Error("review cancelled"));
+      await expect(pending).rejects.toThrow("review cancelled");
+      expect(calls.filter((call) => call.args[0] === "fetch")).toHaveLength(0);
+    } finally {
+      release();
+    }
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a child spawned while the cache lock is held does not inherit it", async () => {
+  const f = await fixture();
+  try {
+    const lockFlags: number[] = [];
+    const runner = localRunner(f, [], async (request) => {
+      if (request.args[0] !== "fetch" || request.env.GIT_DIR === undefined) return undefined;
+      for (const fd of await readdir("/proc/self/fd")) {
+        const target = await readlink(`/proc/self/fd/${fd}`).catch(() => "");
+        if (target !== join(f.cache, "..", "widget.lock")) continue;
+        const flags = /^flags:\s*([0-7]+)$/m.exec(await readFile(`/proc/self/fdinfo/${fd}`, "utf8"))![1]!;
+        lockFlags.push(Number.parseInt(flags, 8));
+      }
+      return undefined;
+    });
+    await checkout(f, runner, 1, "claim-1");
+    expect(lockFlags.length).toBeGreaterThan(0);
+    // O_CLOEXEC
+    for (const flags of lockFlags) expect(flags & 0o2000000).toBe(0o2000000);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("workspace cleanup leaves the repository cache alone without a diagnostic", async () => {
+  const f = await fixture();
+  try {
+    await checkout(f, localRunner(f), 1, "claim-1");
+    const cacheRoot = join(f.workspace, repositoryCacheDirectoryName);
+    const old = new Date("2000-01-01T00:00:00.000Z");
+    await utimes(cacheRoot, old, old);
+    const diagnostics: string[] = [];
+    const reclaimed: string[] = [];
+    const result = await cleanupStaleArtifacts({
+      workspaceRoot: f.workspace,
+      maxAgeMs: 1,
+      reclaim: async (name) => {
+        reclaimed.push(name);
+        return "refused";
+      },
+      diagnose: (message) => diagnostics.push(message),
+    });
+    expect(result.workspacesRemoved).toBe(0);
+    expect(reclaimed).not.toContain(repositoryCacheDirectoryName);
+    expect(diagnostics).not.toContain("skipping unknown workspace child");
+    await command(["cat-file", "-e", `${f.heads[0]}^{commit}`], undefined, { GIT_DIR: f.cache });
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
