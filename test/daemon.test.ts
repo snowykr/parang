@@ -1660,7 +1660,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
 
         database = new ParangDatabase(path);
         repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(100);
+        expect(SCHEMA_VERSION).toBe(101);
         expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
           version: SCHEMA_VERSION,
         });

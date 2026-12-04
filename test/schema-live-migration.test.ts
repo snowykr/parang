@@ -1866,3 +1866,181 @@ for (const target of [undefined, 1, 32, 64]) {
     }
   });
 }
+
+test("v101 keeps only the first and last row of each run of identical completed-review observations and changes no reader", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v101-migration-"));
+  const path = join(root, "parang.sqlite");
+  const repository = {
+    id: "v101-repo",
+    provider: "github" as const,
+    externalId: "v101",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: false,
+    reviewConfigId,
+  };
+  const sha = (digit: string) => digit.repeat(40);
+  const submittedAt = "2026-10-31T00:00:00.000Z";
+  const requestEpoch = "2026-10-30T00:00:00.000Z";
+  const passAt = (pass: number, index = 0) =>
+    new Date(Date.parse("2026-11-01T00:00:00.000Z") + pass * 20 * 60_000 + index * 1_000).toISOString();
+  type Observation = readonly [
+    head_sha: string,
+    status: "RESOLVED" | "STALE" | "MERGED",
+    review_state: string | null,
+    stale_reason: string | null,
+    submitted_at: string | null,
+    verified_comment_review: 0 | 1,
+    request_epoch: string | null,
+    publisher_user_id: string | null,
+    github_host: string | null,
+  ];
+  const approved = (head: string, epoch: string | null = null): Observation => [
+    head,
+    "RESOLVED",
+    "APPROVED",
+    null,
+    submittedAt,
+    0,
+    epoch,
+    null,
+    null,
+  ];
+  const stale = (head: string, reason: string): Observation => [head, "STALE", null, reason, null, 0, null, null, null];
+  // Ten discovery passes, in alternating order so that rowids interleave across pull requests.
+  const observationAt = (number: number, pass: number): Observation | undefined => {
+    switch (number) {
+      case 11:
+        return approved(sha("1"), pass >= 4 && pass < 7 ? requestEpoch : null);
+      case 12:
+        return [sha("2"), "MERGED", "CHANGES_REQUESTED", null, submittedAt, 0, null, null, null];
+      case 13:
+        return pass % 2 === 0
+          ? [sha("3"), "RESOLVED", "COMMENTED", null, submittedAt, 1, null, "123", "github.com"]
+          : approved(sha("3"));
+      case 14:
+      case 15:
+        return stale(sha(String(number - 10)), "closed");
+      case 16:
+        return approved(sha("6"));
+      case 17:
+        return pass < 5 ? approved(sha("7")) : pass < 8 ? stale(sha("8"), "stale_head") : approved(sha("8"));
+      case 18:
+        return pass < 3 ? undefined : approved(sha("9"));
+      case 19:
+        return stale(sha("0"), "not_resolved");
+      default:
+        return undefined;
+    }
+  };
+  const numbers = [11, 12, 13, 14, 15, 16, 17, 18, 19];
+  const readers = (database: ParangDatabase) => {
+    const repositories = new Repositories(database);
+    return {
+      dashboard: repositories.dashboardStatus(),
+      terminal: repositories.listTerminalReviewCandidates(repository.id),
+      open: repositories.listOpenCompletedReviewSnapshots(),
+      effective: [
+        repositories.hasEffectiveFormalReview(repository.id, 11, sha("1")),
+        repositories.hasEffectiveFormalReview(repository.id, 11, sha("1"), requestEpoch),
+        repositories.hasEffectiveFormalReview(repository.id, 17, sha("8")),
+      ],
+      coverage: repositories.hasAutoSelfReviewCoverage(repository.id, 13, sha("3"), {
+        host: "github.com",
+        userId: "123",
+      }),
+    };
+  };
+  try {
+    let before: ReturnType<typeof readers>;
+    let expected: unknown[] = [];
+    const seeded = new ParangDatabase(path);
+    try {
+      const repositories = new Repositories(seeded);
+      repositories.upsertRepository(repository);
+      const finishedJob = (number: number, head: string, requestedAt: string) => {
+        const job = repositories.recordCiAndEnqueue(repository.id, number, head, "PASSED", undefined, {
+          baseSha,
+          reviewConfigId,
+        });
+        if (!job) throw new Error(`expected a review job for ${number}`);
+        seeded.sqlite
+          .query(
+            "UPDATE review_jobs SET state = 'COMPLETED', completion_code = 'completed_publication', requested_at = ?, finished_at = ? WHERE id = ?",
+          )
+          .run(requestedAt, requestedAt, job.id);
+      };
+      finishedJob(12, sha("2"), "2026-10-31T12:00:00.000Z");
+      // Requested between the first and the last closed observation: the latest row still covers it.
+      finishedJob(14, sha("4"), passAt(3));
+      // Requested after every closed observation: a terminal candidate.
+      finishedJob(15, sha("5"), passAt(10));
+      const insert = seeded.sqlite.query(
+        `INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, observed_at, head_sha, status,
+          review_state, stale_reason, submitted_at, verified_comment_review, request_epoch, publisher_user_id, github_host)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const history = new Map<number, { id: string; observedAt: string; observation: string }[]>();
+      for (let pass = 0; pass < 10; pass += 1)
+        for (const [index, number] of (pass % 2 === 0 ? numbers : [...numbers].reverse()).entries()) {
+          const observation = observationAt(number, pass);
+          if (observation === undefined) continue;
+          const id = `v101-${number}-${pass}`;
+          insert.run(id, repository.id, number, passAt(pass, index), ...observation);
+          history.set(number, [
+            ...(history.get(number) ?? []),
+            { id, observedAt: passAt(pass, index), observation: JSON.stringify(observation) },
+          ]);
+        }
+      expected = [...history.entries()]
+        .sort(([left], [right]) => left - right)
+        .flatMap(([number, rows]) =>
+          rows
+            .filter(
+              (row, index) =>
+                rows[index - 1]?.observation !== row.observation || rows[index + 1]?.observation !== row.observation,
+            )
+            .map((row) => ({ pull_request_number: number, id: row.id, observed_at: row.observedAt })),
+        );
+      before = readers(seeded);
+      expect(readers(seeded)).toEqual(before);
+      // The seeded history is a v100 database: v101 has no DDL.
+      seeded.sqlite.query("DELETE FROM schema_migrations WHERE version = 101").run();
+    } finally {
+      seeded.close();
+    }
+
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: 101,
+      });
+      const rows = migrated.sqlite
+        .query(
+          "SELECT pull_request_number, id, observed_at FROM completed_review_snapshots ORDER BY pull_request_number, rowid",
+        )
+        .all();
+      expect(rows).toEqual(expected);
+      const kept = (number: number) =>
+        rows
+          .filter((row) => (row as { pull_request_number: number }).pull_request_number === number)
+          .map((row) => (row as { id: string }).id);
+      expect(kept(11)).toEqual(["v101-11-0", "v101-11-3", "v101-11-4", "v101-11-6", "v101-11-7", "v101-11-9"]);
+      expect(kept(12)).toEqual(["v101-12-0", "v101-12-9"]);
+      expect(kept(13)).toHaveLength(10);
+      expect(rows).toHaveLength(34);
+      expect(readers(migrated)).toEqual(before);
+      const merged = before.dashboard.cards.find((card) => card.pullRequestNumber === 12);
+      expect(merged).toMatchObject({ tag: "MERGED WITHOUT FIX", updatedAt: passAt(0, 1) });
+      expect(before.terminal.map((candidate) => candidate.pullRequestNumber)).toEqual([15]);
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(migrated.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -7755,6 +7755,168 @@ test("dashboard status retains the current completed card after substantial irre
   }
 });
 
+const snapshotObservedAt = (minute: number): string => new Date(Date.UTC(2026, 7, 21, 0, minute)).toISOString();
+
+test("repeated identical completed-review observations keep only the first and last row of each run", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    const rows = () =>
+      database.sqlite
+        .query<{ id: string; status: string; request_epoch: string | null; observed_at: string }, []>(
+          "SELECT id, status, request_epoch, observed_at FROM completed_review_snapshots WHERE pull_request_number = 7 ORDER BY rowid",
+        )
+        .all();
+    const resolved = {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: "a".repeat(40),
+      status: "RESOLVED" as const,
+      reviewState: "APPROVED" as const,
+      submittedAt: "2026-08-20T00:00:00.000Z",
+    };
+    const stale = {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: "b".repeat(40),
+      status: "STALE" as const,
+      staleReason: "stale_head",
+    };
+    const ids = [resolved, resolved, resolved, stale, stale, resolved].map((observation, minute) =>
+      repositories.recordCompletedReviewSnapshot({ ...observation, observedAt: snapshotObservedAt(minute) }),
+    );
+    const row = (index: number, status: string, request_epoch: string | null = null) => ({
+      id: ids[index]!,
+      status,
+      request_epoch,
+      observed_at: snapshotObservedAt(index),
+    });
+    expect(rows()).toEqual([
+      row(0, "RESOLVED"),
+      row(2, "RESOLVED"),
+      row(3, "STALE"),
+      row(4, "STALE"),
+      row(5, "RESOLVED"),
+    ]);
+
+    // Every later identical pass replaces only the run's last row, so its time advances.
+    for (let minute = 6; minute < 12; minute += 1)
+      ids.push(repositories.recordCompletedReviewSnapshot({ ...resolved, observedAt: snapshotObservedAt(minute) }));
+    expect(rows()).toEqual([
+      row(0, "RESOLVED"),
+      row(2, "RESOLVED"),
+      row(3, "STALE"),
+      row(4, "STALE"),
+      row(5, "RESOLVED"),
+      row(11, "RESOLVED"),
+    ]);
+
+    // Any changed field, here the answered request epoch, starts a new run.
+    const requestEpoch = "2026-08-19T00:00:00.000Z";
+    for (let minute = 12; minute < 15; minute += 1)
+      ids.push(
+        repositories.recordCompletedReviewSnapshot({
+          ...resolved,
+          requestEpoch,
+          observedAt: snapshotObservedAt(minute),
+        }),
+      );
+    expect(rows().slice(5)).toEqual([
+      row(11, "RESOLVED"),
+      row(12, "RESOLVED", requestEpoch),
+      row(14, "RESOLVED", requestEpoch),
+    ]);
+    expect(repositories.hasEffectiveFormalReview(repository.id, 7, resolved.headSha, requestEpoch)).toBeTrue();
+    repositories.recordCompletedReviewSnapshot({ ...resolved, observedAt: snapshotObservedAt(15) });
+    expect(rows()).toHaveLength(9);
+    expect(repositories.hasEffectiveFormalReview(repository.id, 7, resolved.headSha, requestEpoch)).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("a repeated completed-review observation still settles a job that failed since the previous pass", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const headSha = "a".repeat(40);
+    const requestEpoch = "2026-08-21T00:00:00.000Z";
+    repositories.upsertRepository({ ...repository, enabled: true, requirePassedCi: true });
+    recordCurrentCiSnapshot(repositories, repository.id, 7, headSha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      headSha,
+      { ...reviewIdentity, requestEpoch },
+      undefined,
+      true,
+      17,
+      "manual",
+    );
+    if (!queued) throw new Error("expected a queued manual review");
+    const running = repositories.claimNextReviewJob();
+    if (running?.id !== queued.id || !running.claimToken) throw new Error("expected the manual review to run");
+    const completion = {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "RESOLVED" as const,
+      reviewState: "APPROVED" as const,
+      requestEpoch,
+      submittedAt: "2026-08-21T00:01:00.000Z",
+    };
+    // A running job belongs to its monitor: these passes leave it alone.
+    repositories.recordCompletedReviewSnapshot(completion);
+    repositories.recordCompletedReviewSnapshot(completion);
+    repositories.failReviewJob(running.id, running.claimToken, "worker failed before observing remote review");
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+      state: "FAILED",
+    });
+    const id = repositories.recordCompletedReviewSnapshot(completion);
+    expect(
+      database.sqlite.query("SELECT id FROM completed_review_snapshots WHERE pull_request_number = 7").all(),
+    ).toHaveLength(2);
+    expect(
+      database.sqlite.query("SELECT id FROM completed_review_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+    ).toEqual({ id });
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(
+      { state: "COMPLETED", completion_code: "remote_review_verified" },
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("a merged-without-fix card keeps the time of its first merged observation across repeated passes", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    for (let minute = 1; minute <= 5; minute += 1)
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 9,
+        headSha: "c".repeat(40),
+        status: "MERGED",
+        reviewState: "CHANGES_REQUESTED",
+        submittedAt: "2026-08-20T00:00:00.000Z",
+        observedAt: snapshotObservedAt(minute),
+      });
+    expect(database.sqlite.query("SELECT observed_at FROM completed_review_snapshots ORDER BY rowid").all()).toEqual([
+      { observed_at: snapshotObservedAt(1) },
+      { observed_at: snapshotObservedAt(5) },
+    ]);
+    expect(repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 9)).toMatchObject({
+      kind: "COMPLETED",
+      tag: "MERGED WITHOUT FIX",
+      updatedAt: snapshotObservedAt(1),
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test("merged review dismissal is exact-epoch, idempotent, and reopens only on new evidence", () => {
   const database = new ParangDatabase(":memory:");
   try {
