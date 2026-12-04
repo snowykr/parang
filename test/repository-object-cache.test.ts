@@ -404,3 +404,87 @@ test("workspace cleanup leaves the repository cache alone without a diagnostic",
     await rm(f.root, { recursive: true, force: true });
   }
 });
+
+test("a cache missing a reachable object is discarded and the checkout is fetched directly", async () => {
+  const f = await fixture();
+  try {
+    await checkout(f, localRunner(f), 1, "claim-1");
+    const cacheGit = { GIT_DIR: f.cache };
+    // Keep every object but one base blob: the commits and refs stay, so the
+    // cache fetch negotiates as if the blob were present.
+    await command(["repack", "-a", "-d", "-q"], undefined, cacheGit);
+    const pack = join(f.cache, "objects", "pack");
+    const oldPacks = await readdir(pack);
+    const blob = await command(["rev-parse", `${f.base}:file-0.txt`], undefined, cacheGit);
+    const kept = (
+      await command(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], undefined, cacheGit)
+    )
+      .split("\n")
+      .filter((oid) => oid !== blob);
+    const packObjects = Bun.spawn(["git", "pack-objects", "-q", join(pack, "pack")], {
+      env: { ...process.env, ...cacheGit },
+      stdin: new Blob([`${kept.join("\n")}\n`]),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await packObjects.exited).toBe(0);
+    for (const name of oldPacks) await rm(join(pack, name));
+    await command(["cat-file", "-e", `${f.base}^{commit}`], undefined, cacheGit);
+    await expect(command(["cat-file", "-e", blob], undefined, cacheGit)).rejects.toThrow();
+
+    const calls: CommandRequest[] = [];
+    const lease = await checkout(f, localRunner(f, calls), 2, "claim-2");
+    expect(cacheFetches(calls).length).toBeGreaterThan(0);
+    expect(directFetches(calls).map((call) => call.args.at(-1))).toEqual([f.heads[1], f.base]);
+    expect(await command(["rev-parse", "HEAD"], lease.path)).toBe(f.heads[1]);
+    await command(["fsck", "--connectivity-only", f.heads[1], f.base], lease.path);
+    expect(await Bun.file(join(lease.path, "file-0.txt")).text()).toBe("0\n".repeat(100));
+    await expect(lstat(f.cache)).rejects.toThrow();
+
+    calls.length = 0;
+    const rebuilt = await checkout(f, localRunner(f, calls), 1, "claim-3");
+    expect(directFetches(calls)).toHaveLength(0);
+    await command(["fsck", "--connectivity-only", f.heads[0], f.base], rebuilt.path);
+    await command(["cat-file", "-e", blob], undefined, cacheGit);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("workspace cleanup evicts inactive caches and keeps recent or locked ones", async () => {
+  const f = await fixture();
+  try {
+    const owner = join(f.cache, "..");
+    const lock = join(owner, "widget.lock");
+    const old = new Date("2000-01-01T00:00:00.000Z");
+    await checkout(f, localRunner(f), 1, "claim-1");
+    // Each successful use refreshes the last-use marker.
+    await utimes(lock, old, old);
+    await checkout(f, localRunner(f), 2, "claim-2");
+    expect((await lstat(lock)).mtimeMs).toBeGreaterThan(Date.now() - 60_000);
+    await utimes(lock, old, old);
+    for (const name of ["recent", "locked"]) {
+      await mkdir(join(owner, `${name}.git`));
+      await writeFile(join(owner, `${name}.lock`), "");
+    }
+    await utimes(join(owner, "locked.lock"), old, old);
+    const release = await acquireNativeFileLock(join(owner, "locked.lock"), 0);
+    try {
+      await cleanupStaleArtifacts({ workspaceRoot: f.workspace, maxAgeMs: 1, reclaim: async () => "refused" });
+    } finally {
+      release();
+    }
+    await expect(lstat(f.cache)).rejects.toThrow();
+    await lstat(lock);
+    await lstat(join(owner, "recent.git"));
+    await lstat(join(owner, "locked.git"));
+
+    // The evicted repository's next review rebuilds its cache.
+    const calls: CommandRequest[] = [];
+    await checkout(f, localRunner(f, calls), 1, "claim-3");
+    expect(directFetches(calls)).toHaveLength(0);
+    await lstat(join(f.cache, "objects"));
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});

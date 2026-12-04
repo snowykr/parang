@@ -6,7 +6,7 @@ import { join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
-import { populateFromRepositoryCache } from "./repository-object-cache.js";
+import { discardRepositoryCache, populateFromRepositoryCache } from "./repository-object-cache.js";
 import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
 
 export interface ControllerWorktreeLease {
@@ -581,7 +581,7 @@ export async function createControllerWorktree(input: {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    if (!cached) {
+    const fetchDirectly = async (): Promise<void> => {
       try {
         await git("fetch", "--no-tags", "origin", input.headSha);
       } catch {
@@ -594,30 +594,58 @@ export async function createControllerWorktree(input: {
         input.signal?.throwIfAborted();
         await git("fetch", "--no-tags", "origin", "HEAD");
       }
+    };
+    const verifyAndCheckOut = async (): Promise<void> => {
+      if (
+        (await git("rev-parse", "--verify", "--end-of-options", `${input.headSha}^{commit}`)).toLowerCase() !==
+        input.headSha.toLowerCase()
+      )
+        throw new Error("fetched head does not match requested exact head");
+      if (
+        (await git("rev-parse", "--verify", "--end-of-options", `${input.baseSha}^{commit}`)).toLowerCase() !==
+        input.baseSha.toLowerCase()
+      )
+        throw new Error("fetched base does not match requested exact base");
+      const mergeBase = await git("merge-base", "--", input.baseSha, input.headSha);
+      if (!/^[0-9a-f]{40,64}$/i.test(mergeBase)) throw new Error("cannot establish merge base for exact commits");
+      if (
+        (await git("rev-parse", "--verify", "--end-of-options", `${mergeBase}^{commit}`)).toLowerCase() !==
+        mergeBase.toLowerCase()
+      )
+        throw new Error("merge base is not a commit");
+      await git("checkout", "--detach", "--force", input.headSha);
+      if (
+        (await git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")).toLowerCase() !==
+        input.headSha.toLowerCase()
+      )
+        throw new Error("checked out head does not match requested exact head");
+    };
+    if (!cached) await fetchDirectly();
+    try {
+      await verifyAndCheckOut();
+    } catch (error) {
+      if (!cached) throw error;
+      input.signal?.throwIfAborted();
+      // The cache had the exact commits but not every object they reach. Its
+      // objects are dropped from the checkout, which is fetched directly, and
+      // the next review rebuilds the cache.
+      new StructuredLogger().warn("cached objects failed the review checkout; discarding the repository cache", {
+        repository: `${input.repository.owner}/${input.repository.name}`,
+        pullRequestNumber: input.pullRequestNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await discardRepositoryCache({
+        workspaceRoot: root,
+        host,
+        repository: input.repository,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      }).catch(() => undefined);
+      input.signal?.throwIfAborted();
+      await rm(join(metadataPath, "objects"), { recursive: true, force: true });
+      await mkdir(join(metadataPath, "objects", "pack"), { recursive: true });
+      await fetchDirectly();
+      await verifyAndCheckOut();
     }
-    if (
-      (await git("rev-parse", "--verify", "--end-of-options", `${input.headSha}^{commit}`)).toLowerCase() !==
-      input.headSha.toLowerCase()
-    )
-      throw new Error("fetched head does not match requested exact head");
-    if (
-      (await git("rev-parse", "--verify", "--end-of-options", `${input.baseSha}^{commit}`)).toLowerCase() !==
-      input.baseSha.toLowerCase()
-    )
-      throw new Error("fetched base does not match requested exact base");
-    const mergeBase = await git("merge-base", "--", input.baseSha, input.headSha);
-    if (!/^[0-9a-f]{40,64}$/i.test(mergeBase)) throw new Error("cannot establish merge base for exact commits");
-    if (
-      (await git("rev-parse", "--verify", "--end-of-options", `${mergeBase}^{commit}`)).toLowerCase() !==
-      mergeBase.toLowerCase()
-    )
-      throw new Error("merge base is not a commit");
-    await git("checkout", "--detach", "--force", input.headSha);
-    if (
-      (await git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")).toLowerCase() !==
-      input.headSha.toLowerCase()
-    )
-      throw new Error("checked out head does not match requested exact head");
     await git("remote", "set-url", "--push", "origin", "disabled://parang-read-only");
     await git("config", "remote.origin.receivepack", "false");
     return { path };
