@@ -5,6 +5,8 @@ import { chmod, lstat, mkdir, open, readdir, rename, rm, stat, writeFile } from 
 import { join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
+import { StructuredLogger } from "../observability/logger.js";
+import { discardRepositoryCache, populateFromRepositoryCache } from "./repository-object-cache.js";
 import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
 
 export interface ControllerWorktreeLease {
@@ -485,6 +487,8 @@ export async function createControllerWorktree(input: {
   readonly credential: GitHubUserCredential;
   /** The review's abort signal: a shutdown or cancellation stops a running git command. */
   readonly signal?: AbortSignal;
+  /** Overrides the repository cache's pack limit (tests). */
+  readonly repositoryCachePackLimit?: number;
 }): Promise<ControllerWorktreeLease> {
   const root = normalizedRoot(input.workspaceRoot);
   const name = controllerWorktreeName(input);
@@ -529,12 +533,14 @@ export async function createControllerWorktree(input: {
     GIT_CONFIG_KEY_0: `http.https://${host}/.extraheader`,
     GIT_CONFIG_VALUE_0: `Authorization: Basic ${auth}`,
   };
-  const git = async (...args: string[]): Promise<string> => {
+  // Every command runs from the checkout under its custody; a cache command
+  // selects the bare cache with GIT_DIR, so its arguments keep their shape.
+  const runGit = async (gitDir: string | undefined, args: string[]): Promise<string> => {
     const result = await input.runner({
       command: "git",
       args,
       cwd: path,
-      env,
+      env: gitDir === undefined ? env : { ...env, GIT_DIR: gitDir },
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (result.exitCode !== 0) {
@@ -546,44 +552,105 @@ export async function createControllerWorktree(input: {
     }
     return result.stdout.trim();
   };
+  const git = (...args: string[]): Promise<string> => runGit(undefined, args);
+  const url = `https://${host}/${input.repository.owner}/${input.repository.name}.git`;
   try {
     await git("init", "--quiet");
-    await git("remote", "add", "origin", `https://${host}/${input.repository.owner}/${input.repository.name}.git`);
+    await git("remote", "add", "origin", url);
+    let cached = false;
     try {
-      await git("fetch", "--no-tags", "origin", input.headSha);
-    } catch {
+      await populateFromRepositoryCache({
+        workspaceRoot: root,
+        host,
+        repository: input.repository,
+        url,
+        pullRequestNumber: input.pullRequestNumber,
+        headSha: input.headSha,
+        baseSha: input.baseSha,
+        checkoutGitDir: metadataPath,
+        git: (gitDir, ...args) => runGit(gitDir, args),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.repositoryCachePackLimit === undefined ? {} : { packLimit: input.repositoryCachePackLimit }),
+      });
+      cached = true;
+    } catch (error) {
       input.signal?.throwIfAborted();
-      await git("fetch", "--no-tags", "origin", `refs/pull/${input.pullRequestNumber}/head`);
+      new StructuredLogger().warn("repository object cache failed; fetching the review checkout directly", {
+        repository: `${input.repository.owner}/${input.repository.name}`,
+        pullRequestNumber: input.pullRequestNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
+    const fetchDirectly = async (): Promise<void> => {
+      try {
+        await git("fetch", "--no-tags", "origin", input.headSha);
+      } catch {
+        input.signal?.throwIfAborted();
+        await git("fetch", "--no-tags", "origin", `refs/pull/${input.pullRequestNumber}/head`);
+      }
+      try {
+        await git("fetch", "--no-tags", "origin", input.baseSha);
+      } catch {
+        input.signal?.throwIfAborted();
+        await git("fetch", "--no-tags", "origin", "HEAD");
+      }
+    };
+    const verifyAndCheckOut = async (fromCache: boolean): Promise<void> => {
+      if (
+        (await git("rev-parse", "--verify", "--end-of-options", `${input.headSha}^{commit}`)).toLowerCase() !==
+        input.headSha.toLowerCase()
+      )
+        throw new Error("fetched head does not match requested exact head");
+      if (
+        (await git("rev-parse", "--verify", "--end-of-options", `${input.baseSha}^{commit}`)).toLowerCase() !==
+        input.baseSha.toLowerCase()
+      )
+        throw new Error("fetched base does not match requested exact base");
+      const mergeBase = await git("merge-base", "--", input.baseSha, input.headSha);
+      if (!/^[0-9a-f]{40,64}$/i.test(mergeBase)) throw new Error("cannot establish merge base for exact commits");
+      if (
+        (await git("rev-parse", "--verify", "--end-of-options", `${mergeBase}^{commit}`)).toLowerCase() !==
+        mergeBase.toLowerCase()
+      )
+        throw new Error("merge base is not a commit");
+      // A cache can hold these commits yet miss a tree or blob they reach (a
+      // base-only file would only fail the later exact-commit diff). Check the
+      // three trees, not their history; rev-list fails on any missing object.
+      if (fromCache)
+        await git("rev-list", "--objects", "--no-walk", "--quiet", input.baseSha, mergeBase, input.headSha);
+      await git("checkout", "--detach", "--force", input.headSha);
+      if (
+        (await git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")).toLowerCase() !==
+        input.headSha.toLowerCase()
+      )
+        throw new Error("checked out head does not match requested exact head");
+    };
+    if (!cached) await fetchDirectly();
     try {
-      await git("fetch", "--no-tags", "origin", input.baseSha);
-    } catch {
+      await verifyAndCheckOut(cached);
+    } catch (error) {
+      if (!cached) throw error;
       input.signal?.throwIfAborted();
-      await git("fetch", "--no-tags", "origin", "HEAD");
+      // The cache had the exact commits but not every object they reach. Its
+      // objects are dropped from the checkout, which is fetched directly, and
+      // the next review rebuilds the cache.
+      new StructuredLogger().warn("cached objects failed the review checkout; discarding the repository cache", {
+        repository: `${input.repository.owner}/${input.repository.name}`,
+        pullRequestNumber: input.pullRequestNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await discardRepositoryCache({
+        workspaceRoot: root,
+        host,
+        repository: input.repository,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      }).catch(() => undefined);
+      input.signal?.throwIfAborted();
+      await rm(join(metadataPath, "objects"), { recursive: true, force: true });
+      await mkdir(join(metadataPath, "objects", "pack"), { recursive: true });
+      await fetchDirectly();
+      await verifyAndCheckOut(false);
     }
-    if (
-      (await git("rev-parse", "--verify", "--end-of-options", `${input.headSha}^{commit}`)).toLowerCase() !==
-      input.headSha.toLowerCase()
-    )
-      throw new Error("fetched head does not match requested exact head");
-    if (
-      (await git("rev-parse", "--verify", "--end-of-options", `${input.baseSha}^{commit}`)).toLowerCase() !==
-      input.baseSha.toLowerCase()
-    )
-      throw new Error("fetched base does not match requested exact base");
-    const mergeBase = await git("merge-base", "--", input.baseSha, input.headSha);
-    if (!/^[0-9a-f]{40,64}$/i.test(mergeBase)) throw new Error("cannot establish merge base for exact commits");
-    if (
-      (await git("rev-parse", "--verify", "--end-of-options", `${mergeBase}^{commit}`)).toLowerCase() !==
-      mergeBase.toLowerCase()
-    )
-      throw new Error("merge base is not a commit");
-    await git("checkout", "--detach", "--force", input.headSha);
-    if (
-      (await git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")).toLowerCase() !==
-      input.headSha.toLowerCase()
-    )
-      throw new Error("checked out head does not match requested exact head");
     await git("remote", "set-url", "--push", "origin", "disabled://parang-read-only");
     await git("config", "remote.origin.receivepack", "false");
     return { path };
