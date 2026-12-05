@@ -5826,10 +5826,16 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  /** Returns each PR's latest exact-head observation that can still affect a review. */
+  /**
+   * Returns each PR's latest exact-head observation that can still affect a review.
+   * With `unchangedFailedObservedAfter`, a head whose latest observation is a failure
+   * with nothing running, unchanged from the observation before it and made after
+   * that time, is left out, so it yields its place in the window until then.
+   */
   listPendingCiObservations(
     limit = REVIEW_REQUEST_RECONCILIATION_LIMIT,
     pollableOnly = false,
+    unchangedFailedObservedAfter?: string,
   ): readonly PendingCiObservation[] {
     if (!Number.isSafeInteger(limit) || limit < 1)
       throw new TypeError("pending CI observation limit must be a positive safe integer");
@@ -5846,7 +5852,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           auto_self_review_user_id: string | null;
           auto_self_review_host: string | null;
         },
-        [number, number]
+        [number, string | null, string | null, number]
       >(`WITH latest_ci_by_pr AS (
       SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
       FROM ci_snapshots GROUP BY repository_id, pull_request_number
@@ -5902,8 +5908,19 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND admitted.pull_request_number = current.pull_request_number AND lower(admitted.head_sha) = lower(current.head_sha)
           AND admitted.state IN ('QUEUED','RUNNING')
       ))
+      -- Backed off before the limit, so the head does not hold a place it is not read in.
+      AND NOT (? IS NOT NULL AND current.status = 'FAILED' AND current.running = 0 AND current.observed_at > ?
+        AND current.authorization_fingerprint IS (SELECT previous.authorization_fingerprint FROM ci_snapshots AS previous
+          WHERE previous.repository_id = current.repository_id AND previous.pull_request_number = current.pull_request_number
+            AND previous.head_sha = current.head_sha AND previous.rowid < current.rowid
+          ORDER BY previous.rowid DESC LIMIT 1))
     ORDER BY authorities.review_request_at IS NULL, current.rowid LIMIT ?`)
-      .all(pollableOnly ? 1 : 0, Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT));
+      .all(
+        pollableOnly ? 1 : 0,
+        unchangedFailedObservedAfter ?? null,
+        unchangedFailedObservedAfter ?? null,
+        Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT),
+      );
     return rows
       .filter(
         (row) => this.activeOperatorStopForHead(row.repository_id, row.pull_request_number, row.head_sha) === undefined,

@@ -13,6 +13,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 - Tag a requested PR **CI APPROVAL WAITING** in **Queued** when GitHub holds its workflows for maintainer approval and no check has completed; the tag also replaces **CI in progress** when another check is still pending. The existing PR/CI GraphQL read supplies the check suites; the tag is display-only, styled like **REVIEW REQUESTED**, and CI admission is unchanged. Schema 102 stores the flag on CI snapshots (#200).
 
+### Changed
+
+- Stop re-reading a failed head that has not changed. A completed failed check run whose diagnostics were read in full without a `needs-human` marker is remembered in memory (bounded; keyed by run ID and completion time; a `needs-human` result is never remembered) and is not read again by routine polling, and a failed head with nothing running that its last read found unchanged leaves the CI window for 5 poll intervals instead of being read every interval (a requested head is still read on every 4th, full, discovery pass). A re-run is seen within 6 intervals (12 minutes at the default 120 s), at once from a check webhook. A fresh read replaces what was remembered of the runs it reads. **Refresh**, webhooks, review requests, retries and the authority and claim reads before a review starts always read fresh, and a remembered result can only keep a failure gating, never admit a review. In a test shaped like production (two failed heads with three annotated failed runs each, one approval-held head) check-run REST went from 12 reads per poll (~360/h) to 12 once, and PR/CI GraphQL reads from 324 to 188 per 24 polls (#198).
+
 ## [0.3.2] - 2026-12-05
 
 ### Changed

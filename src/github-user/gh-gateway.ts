@@ -14,6 +14,7 @@ import {
   listOpenPullRequestNumbers,
   listOpenPullRequests,
   listReviewedByMePullRequests,
+  NegativeCheckDiagnostics,
   type ObservePullRequestChecks,
   type PullRequestChecksObservation,
 } from "./gh-gateway-pr.js";
@@ -104,7 +105,17 @@ export interface GhGateway {
     expectedHeadSha: string,
     observeChecks: ObservePullRequestChecks,
   ): Promise<CoherentPullRequestObservation>;
-  getPullRequestRestChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<PullRequestChecksObservation>;
+  /**
+   * With `reuseNegativeDiagnostics`, a failed check run this gateway already read
+   * in full without a needs-human marker, at the same ID and completion time, is
+   * not read again. Routine polling only: every other read stays fresh, and
+   * replaces what the gateway remembered of the runs it reads.
+   */
+  getPullRequestRestChecks?(
+    pr: PullRequestRef,
+    expectedHeadSha?: string,
+    reuseNegativeDiagnostics?: boolean,
+  ): Promise<PullRequestChecksObservation>;
   /** Explicit exception path; never used by routine polling. */
   getPullRequestGraphQlChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<PullRequestChecksObservation>;
   getPullRequestHeads?(
@@ -182,6 +193,7 @@ export function createGhGateway(
 ): GhGateway {
   const env = githubUserEnvironment(credential, ambient);
   const gate = rateLimitGate ?? new RateLimitGate();
+  const negativeCheckDiagnostics = new NegativeCheckDiagnostics();
   const recordedRateErrors = new WeakSet<GhRateLimitedError>();
   const runRaw = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
     const result = await runner({ command: "gh", args: [...args], env, ...(stdin === undefined ? {} : { stdin }) });
@@ -267,9 +279,19 @@ export function createGhGateway(
         throw error;
       }
     },
-    async getPullRequestRestChecks(pr, expectedHeadSha): Promise<PullRequestChecksObservation> {
+    async getPullRequestRestChecks(
+      pr,
+      expectedHeadSha,
+      reuseNegativeDiagnostics = false,
+    ): Promise<PullRequestChecksObservation> {
       try {
-        return await getPullRequestRestChecks(run, pr, expectedHeadSha);
+        return await getPullRequestRestChecks(
+          run,
+          pr,
+          expectedHeadSha,
+          negativeCheckDiagnostics,
+          reuseNegativeDiagnostics,
+        );
       } catch (error) {
         const blocked = await tripGate(error);
         if (blocked) throw blocked;
