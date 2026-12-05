@@ -390,15 +390,18 @@ async function createProductionRoleRuntime(
     repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "ciSource" | "reviewConfigId">,
     pullRequestNumber: number,
     expectedHeadSha: string,
-    reuseNegativeCheckDiagnostics = false,
+    /** `reuse_negative` may reuse remembered non-`needs-human` diagnostics; `skip` reads no CI. */
+    checks: "fresh" | "reuse_negative" | "skip" = "fresh",
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+    const observe = async (target: typeof pr, expected: string | undefined): Promise<PullRequestChecksObservation> =>
+      checks === "skip"
+        ? Object.freeze([])
+        : observeChecks(readGateway, repository, target, expected, checks === "reuse_negative");
     try {
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
-        return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, async (target, expected) =>
-          observeChecks(readGateway, repository, target, expected, reuseNegativeCheckDiagnostics),
-        );
+        return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, observe);
       }
       // Hermetic gateway seams may not expose the concrete helper. Preserve its
       // authenticated read contract locally rather than falling back to a
@@ -409,7 +412,7 @@ async function createProductionRoleRuntime(
       if (typeof before.title !== "string" || typeof before.body !== "string")
         throw new Error("Pull request title and body are required for coherent observation");
       const description = createDescriptionObservationV1({ title: before.title, body: before.body });
-      const checks = await observeChecks(readGateway, repository, pr, expectedHeadSha, reuseNegativeCheckDiagnostics);
+      const checks = await observe(pr, expectedHeadSha);
       const after = await readGateway.getPullRequest(pr);
       const mergeabilityObservedAt = new Date().toISOString();
       if (
@@ -437,6 +440,25 @@ async function createProductionRoleRuntime(
       fenceUnresolvedQueuedCiRefresh(authority, error);
       throw error;
     }
+  };
+  /**
+   * The same before/after-coherent PR read without CI: for callers that decide
+   * from the pull request alone, so empty checks cannot reach a CI consumer.
+   */
+  const observeCoherentPullRequestWithoutCi = async (
+    readGateway: GhGateway,
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "ciSource" | "reviewConfigId">,
+    pullRequestNumber: number,
+    expectedHeadSha: string,
+  ): Promise<Pick<CoherentPullRequestObservation, "pullRequest">> => {
+    const { pullRequest } = await observeCoherentPullRequest(
+      readGateway,
+      repository,
+      pullRequestNumber,
+      expectedHeadSha,
+      "skip",
+    );
+    return { pullRequest };
   };
   const startupGate = gateway.rateLimitGate ?? new RateLimitGate();
   const identityHost = host ?? "github.com";
@@ -1247,7 +1269,7 @@ async function createProductionRoleRuntime(
             repository,
             entry.pullRequestNumber,
             entry.headSha,
-            read.reuseNegativeCheckDiagnostics === true,
+            read.reuseNegativeCheckDiagnostics === true ? "reuse_negative" : "fresh",
           );
         } catch (error) {
           // A force-push or another concurrent PR mutation invalidates only
@@ -1378,7 +1400,7 @@ async function createProductionRoleRuntime(
         repository,
         pullRequestNumber,
         headSha,
-        reuseNegativeCheckDiagnostics,
+        reuseNegativeCheckDiagnostics ? "reuse_negative" : "fresh",
       );
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
@@ -2957,6 +2979,9 @@ async function createProductionRoleRuntime(
           return false;
         });
       const authorities = toRead.map((pr) => captureQueuedCiRefreshAuthority(repository, pr.number, pr.headSha));
+      const projected = new Set(
+        options.repositories.listOpenReviewRequests(repository.id).map((request) => request.pullRequestNumber),
+      );
       const requested: {
         readonly pr: (typeof pullRequests)[number];
         readonly authority: AutomaticEligibility;
@@ -2969,12 +2994,35 @@ async function createProductionRoleRuntime(
           const pr = toRead[index];
           if (pr === undefined) return;
           const autoCandidate = !pr.requestedReviewers?.some((login) => login.toLowerCase() === viewerLogin);
+          // A self PR whose listed head this account already reviewed is not
+          // read: `automaticDecision` would reach the same coverage verdict.
+          // Only a PR with no live review and no open request at any head is
+          // skipped: a live auto-self job takes precedence over coverage, and
+          // the read's head check must still protect a newer head's request.
+          if (
+            autoCandidate &&
+            pr.authorLogin?.toLowerCase() === viewerLogin &&
+            viewer.id !== undefined &&
+            /^[1-9][0-9]*$/.test(viewer.id) &&
+            !projected.has(pr.number) &&
+            options.repositories.reviewJobIdsForPullRequest(repository.id, pr.number).length === 0 &&
+            options.repositories.hasAutoSelfReviewCoverage(repository.id, pr.number, pr.headSha, {
+              host: identityHost,
+              userId: viewer.id,
+            })
+          ) {
+            options.repositories.recordPullRequestAuthor(repository.id, pr.number, pr.authorLogin);
+            options.metrics?.reviewRequestAuthority("auto_self_completed");
+            requested.push({ pr, authority: notRequested });
+            continue;
+          }
           // An incoherent candidate makes the repository pass uncertain, not
           // successfully absent. Let the lifecycle preserve its projection,
           // record failure health and discard the listing cache for retry.
-          // Only the pull request of this read is used, never its checks.
+          // Discovery decides from the pull request alone; the CI of every
+          // request it returns is read by the refresh that follows.
           const coherent = autoCandidate
-            ? await observeCoherentPullRequest(gateway, repository, pr.number, pr.headSha, true)
+            ? await observeCoherentPullRequestWithoutCi(gateway, repository, pr.number, pr.headSha)
             : undefined;
           const current =
             coherent?.pullRequest ??
@@ -3007,8 +3055,8 @@ async function createProductionRoleRuntime(
       try {
         await Promise.all(Array.from({ length: Math.min(4, toRead.length) }, () => worker()));
       } catch (error) {
-        // A rejected listing discards every buffered candidate, including CI
-        // already observed before another worker's read failed.
+        // A rejected listing discards every buffered candidate, including one
+        // already read before another worker's read failed.
         for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
         throw error;
       }
