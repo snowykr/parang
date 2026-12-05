@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import {
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { migrations } from "../src/storage/schema.js";
 import { cleanupStaleArtifacts, releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
 
 const repositorySettings = {
@@ -310,6 +312,87 @@ function addOwnedAction(f: Fixture, job: { readonly id: string; readonly evidenc
     )
     .run(digest, repository.id, pr, "9".repeat(40), actionKey, job.id, job.evidenceEpoch ?? null, timestamp, timestamp);
 }
+
+test("operator release keeps a checkout recorded before claim tokens while its review still runs", async () => {
+  // A schema-79 file: custody carried no claim token, and v80 gives the row an empty one.
+  const directory = mkdtempSync(join(tmpdir(), "parang-held-v79-"));
+  const path = join(directory, "parang.sqlite");
+  const workspaceRoot = join(directory, "workspaces");
+  const checkoutName = names.materialized;
+  const checkout = join(workspaceRoot, checkoutName);
+  const headSha = "c".repeat(40);
+  const baseSha = "d".repeat(40);
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  const marker = controllerWorktreeMarker({ workspaceRoot, checkoutName, headSha, baseSha });
+  mkdirSync(join(checkout, ".git", "objects"), { recursive: true });
+  await writeFile(join(checkout, controllerWorktreeMarkerName), marker.text);
+  await writeFile(join(checkout, "README.md"), "checked out");
+  let legacy: Database | undefined = new Database(path, { create: true, strict: true });
+  let database: ParangDatabase | undefined;
+  try {
+    legacy.exec("BEGIN IMMEDIATE");
+    legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
+    for (const migration of migrations.filter(({ version }) => version <= 79)) {
+      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+      legacy.exec(migration.sql);
+      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+      legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+    }
+    legacy
+      .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, created_at, updated_at)
+        VALUES (?, 'github', ?, ?, ?, 'main', ?, ?)`)
+      .run(repository.id, repository.externalId, repository.owner, repository.name, timestamp, timestamp);
+    legacy
+      .query(`INSERT INTO review_jobs
+        (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, started_at, claim_token)
+        VALUES ('legacy-job', ?, 41, ?, ?, ?, 'RUNNING', ?, ?, 'legacy-claim')`)
+      .run(repository.id, headSha, baseSha, repository.reviewConfigId, timestamp, timestamp);
+    legacy
+      .query(`INSERT INTO controller_worktree_custody_v1
+        (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, state, created_at, updated_at, marker_digest)
+        VALUES (?, ?, 'legacy-job', ?, 41, ?, ?, 'MATERIALIZED', ?, ?, ?)`)
+      .run(workspaceRoot, checkoutName, repository.id, headSha, baseSha, timestamp, timestamp, marker.digest);
+    legacy.exec("COMMIT");
+    legacy.close();
+    legacy = undefined;
+    database = new ParangDatabase(path);
+    const migrated = () =>
+      database!.sqlite
+        .query<Record<string, unknown>, [string, string]>(
+          `SELECT custody.state, custody.claim_token, custody.execution_protocol, custody.quarantine_name, job.state AS job_state
+           FROM controller_worktree_custody_v1 custody JOIN review_jobs job ON job.id = custody.job_id
+           WHERE custody.workspace_root = ? AND custody.checkout_name = ?`,
+        )
+        .get(workspaceRoot, checkoutName);
+    const before = migrated();
+    expect(before).toEqual({
+      state: "MATERIALIZED",
+      claim_token: "",
+      execution_protocol: 0,
+      quarantine_name: null,
+      job_state: "RUNNING",
+    });
+    const custody = new Repositories(database).controllerWorktrees;
+    expect(custody.isHeldForOperator(workspaceRoot, checkoutName)).toBeTrue();
+    expect(await releaseHeldControllerWorktree({ workspaceRoot, custody, checkoutName })).toBe("owner_running");
+    expect(migrated()).toEqual(before);
+    expect(readFileSync(join(checkout, controllerWorktreeMarkerName), "utf8")).toBe(marker.text);
+    expect(readFileSync(join(checkout, "README.md"), "utf8")).toBe("checked out");
+    expect(readdirSync(workspaceRoot)).toEqual([checkoutName]);
+
+    // A known earlier claim of the same job is not the running one.
+    database.sqlite
+      .query("UPDATE controller_worktree_custody_v1 SET claim_token = 'earlier-claim' WHERE checkout_name = ?")
+      .run(checkoutName);
+    expect(await releaseHeldControllerWorktree({ workspaceRoot, custody, checkoutName })).toBe("reclaimed");
+    expect(migrated()?.state).toBe("RECLAIMED");
+    expect(existsSync(checkout)).toBeFalse();
+  } finally {
+    legacy?.close();
+    database?.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test("operator release waits for the owner's unresolved publication", async () => {
   const f = fixture();
@@ -693,6 +776,22 @@ test("parang worktree list and release act on the deployment named by the enviro
     expect(existsSync(join(f.workspaceRoot, names.startupPreserved))).toBeTrue();
     expect((await run("worktree", "release", "acme-widget-pr1-g1")).code).toBe(3);
     expect((await run("worktree", "list")).out.data.worktrees).toHaveLength(2);
+
+    // The worker resolves a relative root against its own working directory, which the CLI cannot know.
+    for (const argv of [
+      ["worktree", "list"],
+      ["worktree", "release", names.reapingPreserved],
+    ]) {
+      let stderr = "";
+      const code = await runCli([...argv, "--json"], {
+        shell: { HOME: f.directory, PARANG_DATABASE_PATH: f.path, PARANG_WORKSPACE_ROOT: "workspaces" },
+        io: { writeStdout: () => undefined, writeStderr: (value) => (stderr += value) },
+      });
+      expect(code).toBe(2);
+      expect(JSON.parse(stderr).error.code).toBe("USAGE");
+      expect(JSON.parse(stderr).error.message).toStartWith("PARANG_WORKSPACE_ROOT must be an absolute path");
+    }
+    expect(state(f, names.reapingPreserved)?.state).toBe("PRESERVED");
   } finally {
     f.database.close();
     rmSync(f.directory, { recursive: true, force: true });

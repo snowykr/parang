@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { ConfigError } from "../config/load.js";
 import { ControlError } from "../control/protocol.js";
 import { ControllerWorktreeCustody, type HeldControllerWorktree } from "../storage/controller-worktree-custody.js";
@@ -19,6 +19,10 @@ async function withCustody<T>(
   if (!databasePath || !workspaceRoot)
     throw new ConfigError(
       "PARANG_DATABASE_PATH and PARANG_WORKSPACE_ROOT must be set: run on the deployment host (its environment file is read from PARANG_ENV_FILE or ~/.config/parang/parang.env)",
+    );
+  if (!isAbsolute(workspaceRoot))
+    throw new ConfigError(
+      `PARANG_WORKSPACE_ROOT must be an absolute path to release held checkouts: the worker resolves "${workspaceRoot}" against its own working directory, which this command cannot know`,
     );
   let database: ParangDatabase;
   try {

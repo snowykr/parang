@@ -751,7 +751,8 @@ export class ControllerWorktreeCustody {
           [string, string]
         >(
           `SELECT custody.state, ${heldCondition} AS held,
-             (job.state = 'RUNNING' AND job.claim_token IS custody.claim_token) AS owner_running,
+             -- A record migrated before claim tokens has no claim provenance: any running owner job may be its owner.
+             (job.state = 'RUNNING' AND (custody.claim_token = '' OR job.claim_token IS custody.claim_token)) AS owner_running,
              EXISTS(SELECT 1 FROM action_reservations action
                WHERE action.owner_job_id = custody.job_id AND action.owner_job_epoch IS custody.evidence_epoch
                  AND action.state IN ('PENDING','DEFERRED','RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING')) AS recovery_live,
