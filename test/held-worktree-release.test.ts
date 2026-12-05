@@ -68,7 +68,7 @@ async function seed(
   f: Fixture,
   checkoutName: string,
   pullRequestNumber: number,
-  shape: "materialized" | "startup_preserved" | "reaping_preserved" | "running",
+  shape: "materialized" | "startup_preserved" | "reaping_preserved" | "running" | "quarantined",
   options: { readonly protocol?: 0 | 1 } = {},
 ) {
   const queued = f.repositories.recordCiAndEnqueue(
@@ -124,6 +124,9 @@ async function seed(
     expect(custodyStore.markMaterializationFailed(custody, true)).toBeTrue();
     expect(f.repositories.cancelReviewJobById(job.id, "fixture")).toBe("cancelled");
     expect(custodyStore.preserveIncomplete(f.workspaceRoot, checkoutName)).toBeTrue();
+  } else if (shape === "quarantined") {
+    // A failed checkout kept its partial tree while the worker kept running.
+    expect(custodyStore.markMaterializationFailed(custody, true)).toBeTrue();
   } else {
     expect(custodyStore.markMaterialized(custody)).toBeTrue();
     if (shape !== "running") expect(f.repositories.cancelReviewJobById(job.id, "fixture")).toBe("cancelled");
@@ -433,6 +436,17 @@ test("operator release keeps a checkout recorded before claim tokens while its r
     expect(legacy.row()).toEqual(before);
     legacy.untouched();
 
+    // Quarantined by a failed materialization of the running claim: not the operator's either.
+    legacy.database.sqlite
+      .query("UPDATE controller_worktree_custody_v1 SET state = 'QUARANTINED' WHERE checkout_name = ?")
+      .run(legacy.checkoutName);
+    expect(custody.isHeldForOperator(legacy.workspaceRoot, legacy.checkoutName)).toBeFalse();
+    expect(await legacy.release()).toBe("not_held");
+    legacy.untouched();
+    legacy.database.sqlite
+      .query("UPDATE controller_worktree_custody_v1 SET state = 'MATERIALIZED' WHERE checkout_name = ?")
+      .run(legacy.checkoutName);
+
     // A known earlier claim of the same job is not the running one.
     legacy.database.sqlite
       .query("UPDATE controller_worktree_custody_v1 SET claim_token = 'earlier-claim' WHERE checkout_name = ?")
@@ -592,6 +606,54 @@ test("the stale scan passes a held checkout whose marker is missing or tampered,
     expect(reclaimed).toEqual([]);
     expect(diagnostics).toEqual(Array(3).fill("preserving unmarked workspace child"));
     for (const { checkout } of [missing, tampered]) expect(existsSync(join(checkout, "README.md"))).toBeTrue();
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("a checkout QUARANTINED by a failed materialization is held once its claim stops, without a restart", async () => {
+  const f = fixture();
+  try {
+    const custody = f.repositories.controllerWorktrees;
+    const listed = () => custody.listHeldForOperator(f.workspaceRoot).map((held) => [held.checkoutName, held.reason]);
+    const kept = "acme-widget-pr45-aclaim-45";
+    const unverified = "acme-widget-pr46-aclaim-46";
+    const first = await seed(f, kept, 45, "quarantined", { protocol: 1 });
+    const second = await seed(f, unverified, 46, "quarantined", { protocol: 1 });
+
+    // The claim that quarantined them still runs: neither is the operator's.
+    expect(listed()).toEqual([]);
+    expect(custody.isHeldForOperator(f.workspaceRoot, kept)).toBeFalse();
+    expect(await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: kept })).toBe(
+      "not_held",
+    );
+    expect(state(f, kept)).toEqual({ state: "QUARANTINED", quarantine_name: null });
+    expect(existsSync(first.checkout)).toBeTrue();
+
+    // The job runs again under a later claim: the quarantining claim has stopped.
+    f.database.sqlite.query("UPDATE review_jobs SET claim_token = 'later-claim' WHERE id = ?").run(first.job.id);
+    expect(listed()).toEqual([[kept, "materialization_failed"]]);
+    expect(f.repositories.cancelReviewJobById(second.job.id, "fixture")).toBe("cancelled");
+    expect(listed()).toEqual([
+      [kept, "materialization_failed"],
+      [unverified, "materialization_failed"],
+    ]);
+
+    expect(await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: kept })).toBe(
+      "reclaimed",
+    );
+    expect(state(f, kept)?.state).toBe("RECLAIMED");
+    expect(existsSync(first.checkout)).toBeFalse();
+
+    // A partial tree without its marker is kept for inspection.
+    rmSync(join(second.checkout, ".git", controllerWorktreeMarkerName));
+    expect(
+      await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: unverified }),
+    ).toBe("refused");
+    expect(state(f, unverified)?.state).toBe("PRESERVED");
+    expect(readFileSync(join(second.checkout, "README.md"), "utf8")).toBe("checked out");
+    expect(listed()).toEqual([[unverified, "preserved"]]);
   } finally {
     f.database.close();
     rmSync(f.directory, { recursive: true, force: true });
@@ -867,6 +929,16 @@ test("parang worktree list and release act on the deployment named by the enviro
       expect(JSON.parse(stderr).error.message).toStartWith("PARANG_WORKSPACE_ROOT must be an absolute path");
     }
     expect(state(f, names.reapingPreserved)?.state).toBe("PRESERVED");
+
+    // The worker opens the file a relative PARANG_DATABASE_PATH names from its own working directory.
+    let stderr = "";
+    const code = await runCli(["worktree", "list", "--json"], {
+      shell: { HOME: f.directory, PARANG_DATABASE_PATH: "parang.sqlite", PARANG_WORKSPACE_ROOT: f.workspaceRoot },
+      io: { writeStdout: () => undefined, writeStderr: (value) => (stderr += value) },
+    });
+    expect(code).toBe(2);
+    expect(JSON.parse(stderr).error.code).toBe("USAGE");
+    expect(JSON.parse(stderr).error.message).toStartWith("PARANG_DATABASE_PATH must be an absolute path");
   } finally {
     f.database.close();
     rmSync(f.directory, { recursive: true, force: true });

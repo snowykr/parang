@@ -590,6 +590,7 @@ const localCommands: readonly LocalCommand[] = [
     details: [
       "Reads the deployment's database and PARANG_WORKSPACE_ROOT from its environment file, as the review worker does.",
       "reason preserved: a reclaim was refused (marker or path mismatch) or an interrupted materialization was kept at startup.",
+      "reason materialization_failed: a failed checkout left a partial tree QUARANTINED and its review claim no longer runs.",
       "reason no_drain_proof: the record predates execution-drain receipts, so no automatic cleanup can prove its processes exited.",
     ],
     positionals: noPositionals,

@@ -1,3 +1,4 @@
+import { realpath } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { ConfigError } from "../config/load.js";
 import { ControlError } from "../control/protocol.js";
@@ -20,13 +21,24 @@ async function withCustody<T>(
     throw new ConfigError(
       "PARANG_DATABASE_PATH and PARANG_WORKSPACE_ROOT must be set: run on the deployment host (its environment file is read from PARANG_ENV_FILE or ~/.config/parang/parang.env)",
     );
+  if (!isAbsolute(databasePath))
+    throw new ConfigError(
+      `PARANG_DATABASE_PATH must be an absolute path to release held checkouts: the worker resolves "${databasePath}" against its own working directory, which this command cannot know`,
+    );
   if (!isAbsolute(workspaceRoot))
     throw new ConfigError(
       `PARANG_WORKSPACE_ROOT must be an absolute path to release held checkouts: the worker resolves "${workspaceRoot}" against its own working directory, which this command cannot know`,
     );
   let database: ParangDatabase;
   try {
-    database = ParangDatabase.openExisting(databasePath);
+    // The worker opens the file its path resolves to.
+    database = ParangDatabase.openExisting(
+      await realpath(databasePath).catch((error: unknown) => {
+        throw new DatabaseSchemaError(
+          `Cannot open the Parang database ${databasePath}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }),
+    );
   } catch (error) {
     if (error instanceof DatabaseSchemaError) throw new ControlError("UNAVAILABLE", error.message);
     throw error;

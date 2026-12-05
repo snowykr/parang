@@ -47,8 +47,11 @@ export interface IncompleteControllerWorktreeCustody {
 export interface HeldControllerWorktree {
   readonly checkoutName: string;
   readonly state: ControllerWorktreeCustodyState;
-  /** `preserved`: a refused or ambiguous reclaim kept it; `no_drain_proof`: it predates execution receipts. */
-  readonly reason: "preserved" | "no_drain_proof";
+  /**
+   * `preserved`: a refused or ambiguous reclaim kept it; `materialization_failed`:
+   * a failed checkout of a claim that no longer runs; `no_drain_proof`: it predates execution receipts.
+   */
+  readonly reason: "preserved" | "materialization_failed" | "no_drain_proof";
   readonly jobId: string;
   readonly jobState: string;
   readonly repositoryId: string;
@@ -65,8 +68,13 @@ export type OperatorReleaseClaim =
  * PRESERVED, or no execution-drain receipt can ever settle it: a pre-protocol
  * record that is not yet RECLAIMED, or a REAPING grant without drain proof.
  * Every automatic claim requires that proof, so these wait for the operator.
+ * A checkout QUARANTINED by a failed materialization joins them once its
+ * claim no longer runs; until a restart nothing else moves it.
  */
 const heldCondition = `(custody.state = 'PRESERVED'
+  OR (custody.state = 'QUARANTINED' AND NOT EXISTS (
+    SELECT 1 FROM review_jobs owner WHERE owner.id = custody.job_id AND owner.state = 'RUNNING'
+      AND (custody.claim_token = '' OR owner.claim_token IS custody.claim_token)))
   OR (custody.execution_protocol = 0 AND custody.state IN ('RESERVED', 'MATERIALIZING', 'MATERIALIZED'))
   OR (custody.state = 'REAPING' AND (custody.execution_protocol = 0 OR EXISTS (
     SELECT 1 FROM controller_worktree_executions_v1 execution
@@ -718,7 +726,12 @@ export class ControllerWorktreeCustody {
       .map((row) => ({
         checkoutName: row.checkout_name,
         state: row.state,
-        reason: row.state === "PRESERVED" ? "preserved" : "no_drain_proof",
+        reason:
+          row.state === "PRESERVED"
+            ? "preserved"
+            : row.state === "QUARANTINED"
+              ? "materialization_failed"
+              : "no_drain_proof",
         jobId: row.job_id,
         jobState: row.job_state,
         repositoryId: row.repository_id,
