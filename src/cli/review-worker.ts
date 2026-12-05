@@ -52,6 +52,19 @@ function cleanupErrorDetails(cause: unknown) {
       };
 }
 
+/**
+ * Said once when a checkout becomes PRESERVED: no automatic path reclaims it
+ * again, and the hourly scan passes it silently until the operator releases it.
+ */
+function reportPreserved(checkoutName: string, phase: "startup" | "reaping" | "live" | "stale"): void {
+  new StructuredLogger().warn("controller worktree preserved for operator release", {
+    component: "cleanup",
+    checkoutName: checkoutName.slice(0, 200),
+    phase,
+    release: "parang worktree release <checkout-name>",
+  });
+}
+
 /** Execution owns a kernel lock on the existing database, never the control listener. */
 export async function runReviewWorker(configPath: string, runtime?: ReviewWorkerRuntime): Promise<void> {
   // The worker holds provider/GitHub/Slack credentials in memory and its pid is
@@ -162,7 +175,8 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
             repositories.controllerWorktrees.reclaimNeverMaterialized(workspaceRoot, incomplete.checkoutName);
             metrics.worktreeReclaim("removed");
           } else {
-            repositories.controllerWorktrees.preserveIncomplete(workspaceRoot, incomplete.checkoutName);
+            if (repositories.controllerWorktrees.preserveIncomplete(workspaceRoot, incomplete.checkoutName))
+              reportPreserved(incomplete.checkoutName, "startup");
             metrics.worktreeReclaim("ambiguous");
           }
         } catch (error) {
@@ -196,13 +210,30 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
             repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
             metrics.worktreeReclaim("removed");
           } else {
-            repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+            if (
+              repositories.controllerWorktrees.markPreserved(
+                workspaceRoot,
+                reclaim.checkoutName,
+                reclaim.quarantineName,
+              )
+            )
+              reportPreserved(reclaim.checkoutName, "reaping");
             metrics.worktreeReclaim(commitmentMatches ? "refused" : "ambiguous");
           }
         } catch (error) {
           diagnoseStartupCleanupFailure(error, "reaping", reclaim.checkoutName, reclaim.quarantineName);
         }
       }
+      // Each start names what still waits for the operator; the passes after it stay quiet.
+      const held = repositories.controllerWorktrees.listHeldForOperator(workspaceRoot);
+      if (held.length > 0)
+        new StructuredLogger().warn("controller worktrees await operator release", {
+          component: "review-worker",
+          count: held.length,
+          checkoutNames: held.slice(0, 20).map((record) => record.checkoutName.slice(0, 200)),
+          inspect: "parang worktree list",
+          release: "parang worktree release <checkout-name>",
+        });
     }
     createdRuntime =
       runtime ??
@@ -248,6 +279,10 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           try {
             const checkoutName =
               repositories.controllerWorktrees.claimReapingCleanup(workspaceRoot, name)?.checkoutName ?? name;
+            if (repositories.controllerWorktrees.isHeldForOperator(workspaceRoot, checkoutName)) {
+              workerRuntime.metrics?.worktreeReclaim("refused");
+              return "held";
+            }
             if (workerRuntime.isWorktreeReclaimable?.(checkoutName) !== true) {
               workerRuntime.metrics?.worktreeReclaim("active");
               return "refused";
@@ -264,11 +299,14 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
               baseSha: reclaim.baseSha,
             });
             if (marker.digest !== reclaim.markerDigest) {
-              repositories.controllerWorktrees.markPreserved(
-                workspaceRoot,
-                reclaim.checkoutName,
-                reclaim.quarantineName,
-              );
+              if (
+                repositories.controllerWorktrees.markPreserved(
+                  workspaceRoot,
+                  reclaim.checkoutName,
+                  reclaim.quarantineName,
+                )
+              )
+                reportPreserved(reclaim.checkoutName, "stale");
               workerRuntime.metrics?.worktreeReclaim("ambiguous");
               return "refused";
             }
@@ -284,12 +322,14 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
                 reclaim.checkoutName,
                 reclaim.quarantineName,
               );
-            else
+            else if (
               repositories.controllerWorktrees.markPreserved(
                 workspaceRoot,
                 reclaim.checkoutName,
                 reclaim.quarantineName,
-              );
+              )
+            )
+              reportPreserved(reclaim.checkoutName, "stale");
             workerRuntime.metrics?.worktreeReclaim(outcome === "removed" || outcome === "gone" ? "removed" : "refused");
             return outcome;
           } catch (error) {
@@ -318,6 +358,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
                   ? "active"
                   : attempt.outcome,
             );
+            if (attempt.outcome === "refused") reportPreserved(attempt.checkoutName, "live");
             if (attempt.outcome === "failed") {
               failures.push(attempt.error);
               diagnose("cleanup", {

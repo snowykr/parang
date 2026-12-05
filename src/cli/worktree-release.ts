@@ -1,0 +1,63 @@
+import { resolve } from "node:path";
+import { ConfigError } from "../config/load.js";
+import { ControlError } from "../control/protocol.js";
+import { ControllerWorktreeCustody, type HeldControllerWorktree } from "../storage/controller-worktree-custody.js";
+import { DatabaseSchemaError, ParangDatabase } from "../storage/database.js";
+import { releaseHeldControllerWorktree } from "../workers/cleanup.js";
+import { deploymentEnvironment } from "./local-control.js";
+
+type Environment = Readonly<Record<string, string | undefined>>;
+
+/** The deployment's database and workspace root, read as the worker reads them. */
+async function withCustody<T>(
+  shell: Environment,
+  operation: (custody: ControllerWorktreeCustody, workspaceRoot: string) => Promise<T>,
+): Promise<T> {
+  const environment = deploymentEnvironment(shell);
+  const databasePath = environment.PARANG_DATABASE_PATH;
+  const workspaceRoot = environment.PARANG_WORKSPACE_ROOT;
+  if (!databasePath || !workspaceRoot)
+    throw new ConfigError(
+      "PARANG_DATABASE_PATH and PARANG_WORKSPACE_ROOT must be set: run on the deployment host (its environment file is read from PARANG_ENV_FILE or ~/.config/parang/parang.env)",
+    );
+  let database: ParangDatabase;
+  try {
+    database = ParangDatabase.openExisting(databasePath);
+  } catch (error) {
+    if (error instanceof DatabaseSchemaError) throw new ControlError("UNAVAILABLE", error.message);
+    throw error;
+  }
+  try {
+    return await operation(new ControllerWorktreeCustody(database), resolve(workspaceRoot));
+  } finally {
+    database.close();
+  }
+}
+
+export function listHeldWorktrees(shell: Environment): Promise<readonly HeldControllerWorktree[]> {
+  return withCustody(shell, async (custody, workspaceRoot) => custody.listHeldForOperator(workspaceRoot));
+}
+
+const refusals = {
+  not_found: ["NOT_FOUND", "No custody record names this checkout"],
+  not_held: ["CONFLICT", "This checkout is not held for the operator; automatic cleanup owns it"],
+  owner_running: ["CONFLICT", "The review that owns this checkout is still running"],
+  recovery_live: ["CONFLICT", "The owning review still has an unresolved publication; release it after recovery"],
+  changed: ["CONFLICT", "The custody record changed while it was read; run the command again"],
+  refused: [
+    "CONFLICT",
+    "The checkout's marker or path does not match its custody record; it stays PRESERVED for inspection",
+  ],
+} as const;
+
+export function releaseHeldWorktree(
+  shell: Environment,
+  checkoutName: string,
+): Promise<{ readonly checkoutName: string; readonly outcome: "reclaimed" | "gone" }> {
+  return withCustody(shell, async (custody, workspaceRoot) => {
+    const outcome = await releaseHeldControllerWorktree({ workspaceRoot, custody, checkoutName });
+    if (outcome === "reclaimed" || outcome === "gone") return { checkoutName, outcome };
+    const [code, message] = refusals[outcome];
+    throw new ControlError(code, message);
+  });
+}
