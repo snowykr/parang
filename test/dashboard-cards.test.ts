@@ -3647,6 +3647,158 @@ test.each([false, true])("requested PENDING CI distinguishes unavailable observa
   }
 });
 
+test("requested CI awaiting workflow approval is tagged CI APPROVAL WAITING until CI states take over", () => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 625,
+      headSha: sha,
+      source: "poll",
+    });
+    const card = () => cards(repositories).find((candidate) => candidate.pullRequestNumber === 625);
+    const record = (status: "PENDING" | "PASSED" | "FAILED", approvalWaiting = false, running = false) =>
+      repositories.recordCiSnapshot(
+        repository.id,
+        625,
+        sha,
+        status,
+        undefined,
+        running,
+        undefined,
+        identity,
+        approvalWaiting,
+      );
+
+    record("PENDING");
+    expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED" });
+
+    record("PENDING", true);
+    expect(card()).toEqual({
+      repositoryId: repository.id,
+      repositoryLabel: "acme/cards",
+      pullRequestNumber: 625,
+      pullRequestUrl: "https://github.com/acme/cards/pull/625",
+      headSha: sha,
+      requestEpoch: expect.any(String),
+      updatedAt: expect.any(String),
+      cancellable: false,
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "CI APPROVAL WAITING",
+      copy: "Review requested · awaiting CI observation.",
+      ciRunning: false,
+      ciStatus: "PENDING",
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+
+    // A pending check beside the held workflows keeps the card and its gate; only the
+    // approval flag is projected so the dashboard can show the tag instead of CI in progress.
+    record("PENDING", true, true);
+    expect(card()).toMatchObject({
+      kind: "QUEUED",
+      lane: "Queued",
+      gate: { kind: "CI_RUNNING" },
+      ciObservation: { status: "PENDING", running: true, policyCurrent: true, ciApprovalWaiting: true },
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    // Once checks run or finish without held workflows, the card follows the existing CI states.
+    record("PENDING", false, true);
+    expect(card()).toMatchObject({ kind: "QUEUED", gate: { kind: "CI_RUNNING" } });
+    expect((card() as { ciObservation?: object }).ciObservation).not.toHaveProperty("ciApprovalWaiting");
+    record("PENDING");
+    expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED" });
+    record("FAILED");
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", tag: "CI BLOCKED" });
+    record("PASSED");
+    expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_ADMISSION", tag: "CI OBSERVED" });
+  } finally {
+    database.close();
+  }
+});
+
+test("an admitted job's CI observation carries the approval flag without changing its gate", () => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("d");
+    const { queued, claimed } = queueAutomaticClaim(database, repositories, 627, sha);
+    const retryNotBefore = "2999-01-01T00:00:00.000Z";
+    expect(
+      repositories.deferReviewJob(queued.id, claimed.claimToken!, completion("review_session_stale"), retryNotBefore),
+    ).toBeTrue();
+    const record = (approvalWaiting: boolean) =>
+      recordCurrentCiSnapshot(
+        repositories,
+        repository.id,
+        627,
+        sha,
+        "PENDING",
+        undefined,
+        true,
+        undefined,
+        { reviewConfigId, policyDigest: gjcReviewPolicyDigest() },
+        approvalWaiting,
+      );
+    record(true);
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 627)).toMatchObject({
+      kind: "QUEUED",
+      jobId: queued.id,
+      gate: { kind: "CI_RUNNING" },
+      ciObservation: { status: "PENDING", running: true, policyCurrent: true, ciApprovalWaiting: true },
+    });
+    record(false);
+    const plain = cards(repositories).find((card) => card.pullRequestNumber === 627);
+    expect(plain).toMatchObject({ kind: "QUEUED", jobId: queued.id, gate: { kind: "CI_RUNNING" } });
+    expect((plain as { ciObservation?: object }).ciObservation).not.toHaveProperty("ciApprovalWaiting");
+  } finally {
+    database.close();
+  }
+});
+
+test("the CI APPROVAL WAITING tag flip moves the card's updated time, repeats keep it", () => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 626,
+      headSha: sha,
+      source: "poll",
+    });
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 626")
+      .run("2026-08-22T00:00:00.000Z");
+    const card = () => cards(repositories).find((candidate) => candidate.pullRequestNumber === 626);
+    const record = (approvalWaiting: boolean, observedAt: string) => {
+      const id = repositories.recordCiSnapshot(
+        repository.id,
+        626,
+        sha,
+        "PENDING",
+        undefined,
+        false,
+        undefined,
+        identity,
+        approvalWaiting,
+      );
+      database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE id = ?").run(observedAt, id);
+    };
+    record(false, "2026-08-22T00:01:00.000Z");
+    expect(card()).toMatchObject({ tag: "REVIEW REQUESTED", updatedAt: "2026-08-22T00:01:00.000Z" });
+    record(true, "2026-08-22T00:02:00.000Z");
+    expect(card()).toMatchObject({ tag: "CI APPROVAL WAITING", updatedAt: "2026-08-22T00:02:00.000Z" });
+    record(true, "2026-08-22T00:03:00.000Z");
+    expect(card()).toMatchObject({ tag: "CI APPROVAL WAITING", updatedAt: "2026-08-22T00:02:00.000Z" });
+    record(false, "2026-08-22T00:04:00.000Z");
+    expect(card()).toMatchObject({ tag: "REVIEW REQUESTED", updatedAt: "2026-08-22T00:04:00.000Z" });
+  } finally {
+    database.close();
+  }
+});
+
 test("same-head failed CI that is still running keeps the CI-running gate when CI is optional", () => {
   const { database, repositories } = fixture(false);
   try {

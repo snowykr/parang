@@ -15,6 +15,7 @@ import {
   listOpenPullRequests,
   listReviewedByMePullRequests,
   type ObservePullRequestChecks,
+  type PullRequestChecksObservation,
 } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
 import { classifyGhError, GhRateLimitedError, RateLimitGate, rateLimitDeadline } from "./rate-limit.js";
@@ -97,15 +98,15 @@ export interface GhGateway {
   /** Every open pull request's number, so discovery can read the ones that closed first. */
   listOpenPullRequestNumbers?(repository: RepositoryRef): Promise<readonly number[]>;
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
-  getPullRequestChecks(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
+  getPullRequestChecks(pr: PullRequestRef, expectedHeadSha?: string): Promise<PullRequestChecksObservation>;
   getCoherentPullRequestObservation?(
     pr: PullRequestRef,
     expectedHeadSha: string,
     observeChecks: ObservePullRequestChecks,
   ): Promise<CoherentPullRequestObservation>;
-  getPullRequestRestChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
+  getPullRequestRestChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<PullRequestChecksObservation>;
   /** Explicit exception path; never used by routine polling. */
-  getPullRequestGraphQlChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
+  getPullRequestGraphQlChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<PullRequestChecksObservation>;
   getPullRequestHeads?(
     repository: RepositoryRef,
     numbers: readonly number[],
@@ -257,7 +258,7 @@ export function createGhGateway(
         throw error;
       }
     },
-    async getPullRequestChecks(pr, expectedHeadSha): Promise<readonly PullRequestCheck[]> {
+    async getPullRequestChecks(pr, expectedHeadSha): Promise<PullRequestChecksObservation> {
       try {
         return await getPullRequestRestChecks(run, pr, expectedHeadSha);
       } catch (error) {
@@ -266,7 +267,7 @@ export function createGhGateway(
         throw error;
       }
     },
-    async getPullRequestRestChecks(pr, expectedHeadSha): Promise<readonly PullRequestCheck[]> {
+    async getPullRequestRestChecks(pr, expectedHeadSha): Promise<PullRequestChecksObservation> {
       try {
         return await getPullRequestRestChecks(run, pr, expectedHeadSha);
       } catch (error) {
@@ -275,7 +276,7 @@ export function createGhGateway(
         throw error;
       }
     },
-    async getPullRequestGraphQlChecks(pr, expectedHeadSha): Promise<readonly PullRequestCheck[]> {
+    async getPullRequestGraphQlChecks(pr, expectedHeadSha): Promise<PullRequestChecksObservation> {
       try {
         return await getPullRequestGraphQlChecks(run, pr, expectedHeadSha);
       } catch (error) {

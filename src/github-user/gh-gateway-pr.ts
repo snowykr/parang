@@ -26,7 +26,13 @@ type Run = (args: readonly string[]) => Promise<CommandResult>;
 export type ObservePullRequestChecks = (
   pr: PullRequestRef,
   expectedHeadSha: string,
-) => Promise<readonly PullRequestCheck[]>;
+) => Promise<PullRequestChecksObservation>;
+
+/**
+ * Observed checks. `ciApprovalWaiting` is display-only: no check is running or
+ * done yet because GitHub holds the head's workflows for maintainer approval.
+ */
+export type PullRequestChecksObservation = readonly PullRequestCheck[] & { readonly ciApprovalWaiting?: true };
 
 export type CoherentPullRequestObservation = Readonly<{
   readonly pullRequest: PullRequestData;
@@ -34,6 +40,8 @@ export type CoherentPullRequestObservation = Readonly<{
   readonly description: DescriptionObservationV1;
   /** Code-owned final authenticated PR read time for mergeability display only; not CI authority. */
   readonly mergeabilityObservedAt?: string;
+  /** Display-only; never CI or admission authority. */
+  readonly ciApprovalWaiting?: true;
 }>;
 
 const ROLLUP_PAGE_SIZE = 100;
@@ -42,6 +50,7 @@ const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
 const OPEN_PULL_REQUEST_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_ITEM_LIMIT = OPEN_PULL_REQUEST_PAGE_SIZE * OPEN_PULL_REQUEST_PAGE_LIMIT;
 const REVIEW_AUTHORITY_HISTORY_LIMIT = 1_000;
+const CHECK_SUITE_LIMIT = 50;
 const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
@@ -52,6 +61,13 @@ const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
           commit {
             id
             oid
+            checkSuites(first:${CHECK_SUITE_LIMIT}) {
+              nodes {
+                status
+                conclusion
+                checkRuns { totalCount }
+              }
+            }
             statusCheckRollup {
               state
               contexts(first:${ROLLUP_PAGE_SIZE}) {
@@ -149,7 +165,7 @@ export async function getPullRequestRestChecks(
   run: Run,
   pr: PullRequestRef,
   headSha?: string,
-): Promise<readonly PullRequestCheck[]> {
+): Promise<PullRequestChecksObservation> {
   return observePullRequestChecks(run, pr, headSha, true);
 }
 
@@ -536,6 +552,7 @@ export async function getCoherentPullRequestObservation(
     checks: Object.freeze([...checks]),
     description,
     mergeabilityObservedAt,
+    ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
   });
 }
 
@@ -664,7 +681,7 @@ export async function getPullRequestGraphQlChecks(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
-): Promise<readonly PullRequestCheck[]> {
+): Promise<PullRequestChecksObservation> {
   return observePullRequestChecks(run, pr, expectedHeadSha, false);
 }
 
@@ -686,11 +703,34 @@ function mapRollupContexts(values: readonly unknown[]): readonly MappedRollupCon
   });
 }
 
+// Display-only and lenient: null or unexpected suite values simply do not
+// count. A GraphQL error on the field still fails the whole read, as for any
+// other field of the query.
+function awaitingWorkflowApproval(checkSuites: unknown): boolean {
+  if (checkSuites === null || typeof checkSuites !== "object") return false;
+  const nodes = (checkSuites as Record<string, unknown>).nodes;
+  if (!Array.isArray(nodes)) return false;
+  return nodes.some((node: unknown) => {
+    if (node === null || typeof node !== "object") return false;
+    const suite = node as Record<string, unknown>;
+    const checkRuns = suite.checkRuns;
+    return (
+      suite.status === "COMPLETED" &&
+      suite.conclusion === "ACTION_REQUIRED" &&
+      checkRuns !== null &&
+      typeof checkRuns === "object" &&
+      (checkRuns as Record<string, unknown>).totalCount === 0
+    );
+  });
+}
+
 async function collectPullRequestRollup(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
-): Promise<Readonly<{ head: string; base: string; contexts: readonly MappedRollupContext[] }>> {
+): Promise<
+  Readonly<{ head: string; base: string; contexts: readonly MappedRollupContext[]; ciApprovalWaiting: boolean }>
+> {
   assertPullRequestRef(pr);
   if (expectedHeadSha !== undefined) assertHeadSha(expectedHeadSha);
   const first = graphQlPayload(
@@ -726,8 +766,10 @@ async function collectPullRequestRollup(
   const commitOid = string(commit.oid, "commit.oid").toLowerCase();
   assertHeadSha(commitOid);
   if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
+  const suiteAwaitsApproval = awaitingWorkflowApproval(commit.checkSuites);
   const rollup = commit.statusCheckRollup;
-  if (rollup === null) return { head: headRefOid, base: baseRefOid, contexts: [] };
+  if (rollup === null)
+    return { head: headRefOid, base: baseRefOid, contexts: [], ciApprovalWaiting: suiteAwaitsApproval };
   let page = rollupPage(object(rollup).contexts);
   const contexts = [...page.nodes];
   let pages = 1;
@@ -763,7 +805,14 @@ async function collectPullRequestRollup(
     contexts.push(...page.nodes);
     pages += 1;
   }
-  return { head: headRefOid, base: baseRefOid, contexts: mapRollupContexts(contexts) };
+  const mapped = mapRollupContexts(contexts);
+  return {
+    head: headRefOid,
+    base: baseRefOid,
+    contexts: mapped,
+    // Nothing has run or finished: no contexts, or only pending ones.
+    ciApprovalWaiting: suiteAwaitsApproval && mapped.every(({ check }) => check.bucket === "pending"),
+  };
 }
 
 async function observePullRequestChecks(
@@ -771,7 +820,7 @@ async function observePullRequestChecks(
   pr: PullRequestRef,
   expectedHeadSha: string | undefined,
   enrich: boolean,
-): Promise<readonly PullRequestCheck[]> {
+): Promise<PullRequestChecksObservation> {
   const rollup = await collectPullRequestRollup(run, pr, expectedHeadSha);
   const checks: PullRequestCheck[] = [];
   // Share the cap across detail and annotation requests, not separately per check.
@@ -792,7 +841,7 @@ async function observePullRequestChecks(
   const confirmed = await getPullRequest(run, pr);
   if (confirmed.headRefOid.toLowerCase() !== rollup.head || confirmed.baseRefOid.toLowerCase() !== rollup.base)
     throw new Error("Pull request head or base changed while observing CI");
-  return checks;
+  return rollup.ciApprovalWaiting ? Object.assign(checks, { ciApprovalWaiting: true as const }) : checks;
 }
 
 /** Routine CI uses PR-selected contexts with REST failure diagnostics. */
@@ -800,7 +849,7 @@ export async function getPullRequestChecks(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
-): Promise<readonly PullRequestCheck[]> {
+): Promise<PullRequestChecksObservation> {
   return getPullRequestRestChecks(run, pr, expectedHeadSha);
 }
 

@@ -312,6 +312,7 @@ type DashboardCurrentCiRow = {
   head_sha: string;
   status: CiStatus;
   running: number;
+  ci_approval_waiting: number;
   changed_at: string | null;
   authorization_fingerprint: string | null;
   review_config_id: string | null;
@@ -452,6 +453,8 @@ export interface AutomaticDescriptionEditAdmission {
   readonly status: CiStatus;
   readonly running?: boolean;
   readonly sourceUrl?: string;
+  /** Display-only: the head's workflows await maintainer approval. */
+  readonly ciApprovalWaiting?: boolean;
   readonly observedDescriptionDigest: string;
   readonly projectionDigest: string;
   readonly projection?: ReviewDescriptionProjection;
@@ -474,6 +477,8 @@ export interface CiObservationAdmissionInput {
   readonly sourceUrl?: string;
   readonly identity?: ReviewIdentity;
   readonly running?: boolean;
+  /** Display-only: the head's workflows await maintainer approval; never admission authority. */
+  readonly ciApprovalWaiting?: boolean;
   readonly force?: boolean;
   readonly priority?: number;
   readonly authorizationFingerprint?: string;
@@ -2706,6 +2711,7 @@ export class RepositoryWork extends RepositoryLifecycle {
               AND previous.rowid < current.rowid
               AND (lower(previous.head_sha) <> lower(current.head_sha)
                 OR previous.status <> current.status OR previous.running <> current.running
+                OR previous.ci_approval_waiting <> current.ci_approval_waiting
                 OR previous.review_config_id IS NOT current.review_config_id
                 OR previous.policy_digest IS NOT current.policy_digest)
           ), 0) AS boundary_rowid
@@ -2713,7 +2719,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         JOIN ci_snapshots AS current ON current.rowid = current_ci_snapshots.rowid
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
-      current.pull_request_number, current.head_sha, current.status, current.running,
+      current.pull_request_number, current.head_sha, current.status, current.running, current.ci_approval_waiting,
       current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
@@ -2901,6 +2907,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             : job.require_passed_ci === 1,
         policyCurrent:
           job?.request_authority === "manual" ? manualBypass : ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest),
+        ...(ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
       };
     };
     // The card's Retry button and the retry itself share one definition.
@@ -3287,7 +3294,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...base,
           kind: "REQUESTED_AWAITING_CI",
           lane: "Queued",
-          tag: "REVIEW REQUESTED",
+          tag: ci.ci_approval_waiting === 1 ? "CI APPROVAL WAITING" : "REVIEW REQUESTED",
           copy: "Review requested · awaiting CI observation.",
           ciRunning: ci.running === 1,
           ciStatus: ci.status,
@@ -3586,6 +3593,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                   running: ci.running === 1,
                   requirePassedCi: request.require_passed_ci === 1,
                   policyCurrent: ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest),
+                  ...(ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
                 },
               }
             : {}),
@@ -4644,6 +4652,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       | "status"
       | "sourceUrl"
       | "running"
+      | "ciApprovalWaiting"
       | "authorizationFingerprint"
       | "observationPolicy"
       | "ciSnapshotCursor"
@@ -4664,6 +4673,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.running === true,
         input.authorizationFingerprint,
         input.observationPolicy,
+        input.ciApprovalWaiting === true,
       );
     });
   }
@@ -4742,11 +4752,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     running = false,
     authorizationFingerprint?: string,
     observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
+    ciApprovalWaiting = false,
   ): string {
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -4760,6 +4771,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ciFingerprint(headSha, status, running, authorizationFingerprint),
         observationPolicy?.reviewConfigId ?? null,
         observationPolicy?.policyDigest ?? null,
+        ciApprovalWaiting ? 1 : 0,
       );
     return id;
   }
@@ -5285,6 +5297,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.running === true,
           input.ciFingerprint,
           input,
+          input.ciApprovalWaiting === true,
         );
         return { outcome: "stale" };
       }
@@ -5320,6 +5333,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.running === true,
         input.ciFingerprint,
         input,
+        input.ciApprovalWaiting === true,
       );
       if (input.projection !== undefined)
         this.insertOrGetReviewDescriptionSnapshot({
@@ -5594,6 +5608,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.running === true,
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
+          input.ciApprovalWaiting === true,
         );
         return { job: null };
       }
@@ -5618,6 +5633,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.running === true,
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
+          input.ciApprovalWaiting === true,
         );
         return { job: null };
       }
@@ -5645,6 +5661,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.authorizationFingerprint,
         input.observationPolicy,
         input.requestAuthority,
+        input.ciApprovalWaiting === true,
       );
       // A review the closure or merge ended records it at once, as discovery
       // would: its card leaves the dashboard while Retry would be refused as
@@ -5676,6 +5693,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     authorizationFingerprint?: string,
     observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
     requestAuthority?: "assignment" | "auto_self" | "manual",
+    ciApprovalWaiting = false,
   ): ReviewJob | null {
     // A supplied identity must be complete. Legacy fixture/recovery callers
     // may still create readable unsealed rows; production ingress rejects
@@ -5701,6 +5719,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         running,
         authorizationFingerprint ?? identity?.ciFingerprint,
         observationPolicy ?? identity,
+        ciApprovalWaiting,
       );
       const repository =
         this.getEnabledRepository(repositoryId) ??

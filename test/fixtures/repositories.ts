@@ -37,6 +37,7 @@ export function recordCurrentCiSnapshot(
       ...(current?.reviewConfigId === undefined ? {} : { reviewConfigId: current.reviewConfigId }),
       ...(current?.policyDigest === undefined ? {} : { policyDigest: current.policyDigest }),
     },
+    args[8],
   );
 }
 

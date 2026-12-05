@@ -260,8 +260,8 @@ function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
 
 describe("waiting mergeability immutable migration and read-only capture", () => {
   test("adds only migration 100 and retains immutable migrations 98 and 99", () => {
-    expect(SCHEMA_VERSION).toBe(101);
-    expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([100, 101]);
+    expect(SCHEMA_VERSION).toBe(102);
+    expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([100, 101, 102]);
     expect(sha256Hex(migrations.find(({ version }) => version === 98)!.sql)).toBe(
       "8230a429915e52c34c48c5255c233e1fed94c0e5dfb90d0a7ef815b7927b715a",
     );
@@ -1040,4 +1040,23 @@ describe("canonical waiting selection and stronger states", () => {
       for (const limit of [0, -1, 1.5, Number.NaN])
         expect(() => f.repositories.listWaitingMergeabilityCandidates(limit)).toThrow();
     }));
+});
+
+test("CONFLICTING keeps precedence over a CI APPROVAL WAITING request", () => {
+  const f = fixture();
+  f.request();
+  f.repositories.recordCiSnapshot(
+    f.repositoryId,
+    7,
+    headSha,
+    "PENDING",
+    undefined,
+    false,
+    undefined,
+    { reviewConfigId: configId, policyDigest },
+    true,
+  );
+  expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "CI APPROVAL WAITING" });
+  expect(f.observe(f.capture())).toBe("applied");
+  expect(f.conflicting()).toMatchObject({ lane: "Queued", tag: "CONFLICTING" });
 });
