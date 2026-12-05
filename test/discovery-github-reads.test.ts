@@ -51,6 +51,8 @@ interface Remote {
   remoteDraft?: boolean;
   remoteState?: string;
   body?: string;
+  /** Runs once, when this PR is first read. */
+  onFirstRead?: () => void;
 }
 
 type Kind = "list" | "user" | "pr_view" | "graphql" | "check_run" | "reviews" | "timeline";
@@ -92,6 +94,9 @@ async function world(pulls: Record<number, Remote>) {
       const number = Number(args[2]);
       calls.push({ kind: "pr_view", number });
       const pull = pulls[number]!;
+      const hook = pull.onFirstRead;
+      delete pull.onFirstRead;
+      hook?.();
       if (pull.limited !== undefined) {
         const after = pull.limited.after;
         if (after !== undefined) {
@@ -502,6 +507,51 @@ test.each([
     const before = w.rows();
     expect(await w.runtime.discoverOpenPullRequests!(configured)).toEqual([]);
     expect(w.rows()).toEqual(before);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a request for a newer head that arrives during the pass still protects a reviewed idle self PR", async () => {
+  const pulls: Record<number, Remote> = {
+    2: { author: "reviewer", requested: false, listedHead: head(2), failing: false },
+    3: { author: "reviewer", requested: false, listedHead: head(3), failing: false },
+    4: { author: "reviewer", requested: false, listedHead: head(4), failing: false },
+    5: { author: "reviewer", requested: false, listedHead: head(5), failing: false },
+    9: { author: "reviewer", requested: false, listedHead: head(9), failing: false },
+  };
+  const w = await world(pulls);
+  try {
+    await w.reviewed(9);
+    // PR 9 is decided only after a worker has finished one of PRs 2-5. While PR 2 is
+    // being read, PR 9 gets a new head and its synchronize webhook opens a request for it.
+    pulls[2]!.onFirstRead = () => {
+      pulls[9]!.remoteHead = head(90);
+      w.repositories.upsertReviewRequest({
+        repositoryId: configured.id,
+        pullRequestNumber: 9,
+        headSha: head(90),
+        source: "webhook",
+        requestAuthority: "auto_self",
+        requestEpoch: makeAutoSelfReviewEpoch({
+          host: "github.com",
+          userId: "101",
+          repositoryId: configured.id,
+          pullRequestNumber: 9,
+          headSha: head(90),
+        }),
+        autoSelfReviewUserId: "101",
+        autoSelfReviewHost: "github.com",
+      });
+    };
+    // As on 618dafd, PR 9 is read and the moved head fails the pass, so the lifecycle
+    // clears nothing; a skip would return without it and the new request would be cleared.
+    const error = await w.runtime.discoverOpenPullRequests!(configured).catch((caught: unknown) => caught);
+    expect((error as CoherentPullRequestObservationError).kind).toBe("expected_head_mismatch");
+    expect(w.readNumbers()).toContain(9);
+    expect(w.repositories.listOpenReviewRequests(configured.id)).toMatchObject([
+      { pullRequestNumber: 9, headSha: head(90) },
+    ]);
   } finally {
     w.database.close();
   }

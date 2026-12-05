@@ -2979,9 +2979,6 @@ async function createProductionRoleRuntime(
           return false;
         });
       const authorities = toRead.map((pr) => captureQueuedCiRefreshAuthority(repository, pr.number, pr.headSha));
-      const projected = new Set(
-        options.repositories.listOpenReviewRequests(repository.id).map((request) => request.pullRequestNumber),
-      );
       const requested: {
         readonly pr: (typeof pullRequests)[number];
         readonly authority: AutomaticEligibility;
@@ -3004,7 +3001,10 @@ async function createProductionRoleRuntime(
             pr.authorLogin?.toLowerCase() === viewerLogin &&
             viewer.id !== undefined &&
             /^[1-9][0-9]*$/.test(viewer.id) &&
-            !projected.has(pr.number) &&
+            // Read at decision time: a webhook may open a request for a newer head mid-pass.
+            !options.repositories
+              .listOpenReviewRequests(repository.id)
+              .some((request) => request.pullRequestNumber === pr.number) &&
             options.repositories.reviewJobIdsForPullRequest(repository.id, pr.number).length === 0 &&
             options.repositories.hasAutoSelfReviewCoverage(repository.id, pr.number, pr.headSha, {
               host: identityHost,
