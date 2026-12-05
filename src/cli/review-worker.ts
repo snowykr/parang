@@ -279,10 +279,6 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           try {
             const checkoutName =
               repositories.controllerWorktrees.claimReapingCleanup(workspaceRoot, name)?.checkoutName ?? name;
-            if (repositories.controllerWorktrees.isHeldForOperator(workspaceRoot, checkoutName)) {
-              workerRuntime.metrics?.worktreeReclaim("refused");
-              return "held";
-            }
             if (workerRuntime.isWorktreeReclaimable?.(checkoutName) !== true) {
               workerRuntime.metrics?.worktreeReclaim("active");
               return "refused";
@@ -337,6 +333,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
             throw error;
           }
         },
+        isHeld: (name) => repositories.controllerWorktrees.isHeldForOperator(workspaceRoot, name),
         diagnose: (message) => diagnose("cleanup", new Error(message)),
       },
       (() => {

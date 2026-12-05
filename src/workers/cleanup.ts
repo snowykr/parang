@@ -15,11 +15,14 @@ import type { ControllerWorktreeCustody, OperatorReleaseClaim } from "../storage
 export interface StaleArtifactCleanupOptions {
   readonly workspaceRoot: string;
   readonly maxAgeMs: number;
+  /** Durable custody authorizes and performs each reaping decision. */
+  readonly reclaim: (name: string) => Promise<"removed" | "gone" | "refused">;
   /**
-   * Durable custody authorizes and performs each reaping decision. `held`: the
-   * record waits for an operator release, which was reported when it was kept.
+   * Whether custody holds this checkout or quarantine name for the operator.
+   * A held tree is passed silently whatever its marker or path shows; it was
+   * reported when it was kept.
    */
-  readonly reclaim: (name: string) => Promise<"removed" | "gone" | "refused" | "held">;
+  readonly isHeld?: (name: string) => boolean;
   readonly now?: () => Date;
   readonly diagnose?: (message: string) => void;
 }
@@ -55,7 +58,7 @@ function rootedDirectory(path: string, label: string): string {
 async function removeStaleChildren(
   root: string,
   cutoff: number,
-  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose">,
+  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose" | "isHeld">,
   onFailure?: (name: string, error: unknown, reclaimAttempted: boolean) => void,
 ): Promise<number> {
   const rootMetadata = await lstat(root).catch((error: unknown) => {
@@ -93,7 +96,7 @@ async function removeStaleChild(
   root: string,
   entry: Dirent,
   cutoff: number,
-  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose">,
+  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose" | "isHeld">,
   state: { reclaimAttempted: boolean },
 ): Promise<number> {
   const isControllerName = parseControllerWorktreeName(entry.name) !== undefined;
@@ -110,6 +113,7 @@ async function removeStaleChild(
     options.diagnose?.("skipping unknown workspace child");
     return 0;
   }
+  if (options.isHeld?.(entry.name) === true) return 0;
   const candidate = resolve(root, entry.name);
   if (!candidate.startsWith(`${root}${sep}`)) throw new Error("Cleanup path escapes its configured root");
   const metadata = await lstat(candidate).catch((error: unknown) => {
@@ -132,7 +136,7 @@ async function removeStaleChild(
     options.diagnose?.("preserving active or unresolved workspace child");
     return 0;
   }
-  if (outcome === "gone" || outcome === "held") return 0;
+  if (outcome === "gone") return 0;
   return 1;
 }
 

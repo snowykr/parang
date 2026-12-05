@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -389,16 +389,81 @@ test("the stale scan passes shared children and held checkouts without a diagnos
       workspaceRoot: f.workspaceRoot,
       maxAgeMs: 0,
       now: () => new Date("2100-01-01T00:00:00.000Z"),
+      isHeld: (name) => f.repositories.controllerWorktrees.isHeldForOperator(f.workspaceRoot, name),
       reclaim: async (name) => {
         reclaimed.push(name);
-        return f.repositories.controllerWorktrees.isHeldForOperator(f.workspaceRoot, name) ? "held" : "refused";
+        return "refused";
       },
       diagnose: (message) => diagnostics.push(message),
     });
     expect(result.workspacesRemoved).toBe(0);
-    expect(reclaimed.sort()).toEqual(Object.values(names).sort());
+    expect(reclaimed).toEqual([]);
     expect(diagnostics).toEqual(["skipping unknown workspace child"]);
     expect(existsSync(materialized.checkout)).toBeTrue();
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("the stale scan passes a held checkout whose marker is missing or tampered, and still diagnoses an unowned one", async () => {
+  const f = fixture();
+  try {
+    const missing = await seed(f, "acme-widget-pr51-g1700000000051", 51, "startup_preserved");
+    rmSync(join(missing.checkout, controllerWorktreeMarkerName));
+    const tampered = await seed(f, "acme-widget-pr52-a00000000-0000-4000-8000-000000000052", 52, "reaping_preserved");
+    await writeFile(join(tampered.checkout, ".git", controllerWorktreeMarkerName), "tampered\n");
+    // A controller-shaped directory no custody record owns.
+    mkdirSync(join(f.workspaceRoot, "acme-widget-pr53-g1700000000053"));
+    const diagnostics: string[] = [];
+    const reclaimed: string[] = [];
+    for (let pass = 0; pass < 3; pass += 1) {
+      const result = await cleanupStaleArtifacts({
+        workspaceRoot: f.workspaceRoot,
+        maxAgeMs: 0,
+        now: () => new Date("2100-01-01T00:00:00.000Z"),
+        isHeld: (name) => f.repositories.controllerWorktrees.isHeldForOperator(f.workspaceRoot, name),
+        reclaim: async (name) => {
+          reclaimed.push(name);
+          return "refused";
+        },
+        diagnose: (message) => diagnostics.push(message),
+      });
+      expect(result.workspacesRemoved).toBe(0);
+    }
+    expect(reclaimed).toEqual([]);
+    expect(diagnostics).toEqual(Array(3).fill("preserving unmarked workspace child"));
+    for (const { checkout } of [missing, tampered]) expect(existsSync(join(checkout, "README.md"))).toBeTrue();
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("operator release reclaims a pre-protocol REAPING tree already moved to its recorded quarantine", async () => {
+  const f = fixture();
+  try {
+    const custody = f.repositories.controllerWorktrees;
+    const name = "acme-widget-pr54-g1700000000054";
+    const { checkout } = await seed(f, name, 54, "materialized", { protocol: 1 });
+    const reclaim = custody.claimTerminalCleanup(f.workspaceRoot, name);
+    if (!reclaim) throw new Error("expected a REAPING grant");
+    const quarantine = join(f.workspaceRoot, reclaim.quarantineName);
+    renameSync(checkout, quarantine);
+    f.database.sqlite
+      .query(
+        "UPDATE controller_worktree_custody_v1 SET execution_protocol = 0 WHERE workspace_root = ? AND checkout_name = ?",
+      )
+      .run(f.workspaceRoot, name);
+    expect(state(f, name)).toEqual({ state: "REAPING", quarantine_name: reclaim.quarantineName });
+    expect(custody.listReapingCleanup(f.workspaceRoot)).toEqual([]);
+    expect(custody.isHeldForOperator(f.workspaceRoot, reclaim.quarantineName)).toBeTrue();
+    expect(await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: name })).toBe(
+      "reclaimed",
+    );
+    expect(existsSync(quarantine)).toBeFalse();
+    expect(existsSync(checkout)).toBeFalse();
+    expect(state(f, name)).toEqual({ state: "RECLAIMED", quarantine_name: reclaim.quarantineName });
   } finally {
     f.database.close();
     rmSync(f.directory, { recursive: true, force: true });
