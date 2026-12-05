@@ -492,6 +492,108 @@ await running;
   }
 }, 20_000);
 
+test("a live-sweep refusal is named once as it is preserved, not on every later pass", async () => {
+  const f = fixture();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    f.repositories.setDashboardConcurrencyTarget(0);
+    const configPath = join(f.directory, "config.toml");
+    await writeFile(configPath, "[providers.github]\n");
+    const fixturePath = join(f.directory, "live-worker.ts");
+    const readyPath = join(f.directory, "ready");
+    const stopPath = join(f.directory, "stop");
+    const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+    await writeFile(
+      fixturePath,
+      `
+import { existsSync, writeFileSync } from "node:fs";
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+const interval = globalThis.setInterval;
+globalThis.setInterval = ((callback, milliseconds, ...args) => interval(callback, milliseconds === 30_000 ? 25 : milliseconds, ...args));
+const running = runReviewWorker(process.env.CONFIG, {
+  executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+  isWorktreeReclaimable: () => true,
+});
+for (let attempt = 0; attempt < 400; attempt += 1) {
+  try {
+    if ((await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics")).ok) break;
+  } catch {}
+  await Bun.sleep(10);
+}
+writeFileSync(process.env.READY, "ready");
+while (!existsSync(process.env.STOP)) await Bun.sleep(10);
+process.kill(process.pid, "SIGTERM");
+await running;
+`,
+    );
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port!;
+    probe.stop(true);
+    child = Bun.spawn([process.execPath, fixturePath], {
+      env: {
+        ...process.env,
+        CONFIG: configPath,
+        READY: readyPath,
+        STOP: stopPath,
+        PARANG_DATABASE_PATH: f.path,
+        PARANG_WORKSPACE_ROOT: f.workspaceRoot,
+        PARANG_WORKER_METRICS_PORT: String(port),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (typeof child.stdout === "number" || typeof child.stderr === "number") throw new Error("expected pipes");
+    const stderr = new Response(child.stderr).text();
+    for (let attempt = 0; attempt < 500 && !existsSync(readyPath); attempt += 1) await Bun.sleep(10);
+    // A current record, finished after startup: only the live sweep can reach it. Its marker no longer matches.
+    const name = "acme-widget-pr4-aclaim-4";
+    // The worker stays paused: the claim is this test's own, taken in the same tick as the enqueue.
+    f.repositories.setDashboardConcurrencyTarget(1);
+    const seeded = seed(f, name, 4, "materialized", { protocol: 1 });
+    f.repositories.setDashboardConcurrencyTarget(0);
+    const { checkout } = await seeded;
+    await writeFile(join(checkout, ".git", controllerWorktreeMarkerName), "tampered\n");
+    const passes = async (): Promise<number> =>
+      Number(
+        /parang_cleanup_total\{outcome="success"\} (\d+)/.exec(
+          await (await fetch(`http://127.0.0.1:${port}/metrics`)).text(),
+        )?.[1] ?? 0,
+      );
+    for (let attempt = 0; attempt < 500 && state(f, name)?.state !== "PRESERVED"; attempt += 1) await Bun.sleep(10);
+    expect(state(f, name)?.state).toBe("PRESERVED");
+    const preservedAt = await passes();
+    for (let attempt = 0; attempt < 500 && (await passes()) < preservedAt + 5; attempt += 1) await Bun.sleep(10);
+    expect(await passes()).toBeGreaterThanOrEqual(preservedAt + 5);
+    await writeFile(stopPath, "stop");
+    expect(await child.exited).toBe(0);
+    const lines = (await stderr)
+      .split("\n")
+      .filter((line) => line.trim())
+      .map((line) => {
+        const { level, message, fields } = JSON.parse(line);
+        return { level, message, fields };
+      });
+    expect(lines).toEqual([
+      {
+        level: "warn",
+        message: "controller worktree preserved for operator release",
+        fields: {
+          component: "cleanup",
+          checkoutName: name,
+          phase: "live",
+          release: "parang worktree release <checkout-name>",
+        },
+      },
+    ]);
+    expect(readFileSync(join(checkout, "README.md"), "utf8")).toBe("checked out");
+  } finally {
+    if (child?.exitCode === null) child.kill("SIGKILL");
+    await child?.exited;
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("parang worktree list and release act on the deployment named by the environment", async () => {
   const f = fixture();
   try {
