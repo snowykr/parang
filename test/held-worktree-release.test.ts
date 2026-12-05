@@ -36,9 +36,9 @@ const description = createDescriptionObservationV1({ title: "Held", body: "Opera
 // The checkout names of the three production shapes: legacy generation names
 // keep their marker at the root, attempt names inside .git.
 const names = {
-  materialized: "acme-widget-pr7318-g1795773556142",
-  startupPreserved: "acme-widget-pr6742-g1792048471308",
-  reapingPreserved: "acme-widget-pr818-a9592f9f7-311d-437a-b524-14afd32612d9",
+  materialized: "acme-widget-pr41-g1700000000041",
+  startupPreserved: "acme-widget-pr42-g1700000000042",
+  reapingPreserved: "acme-widget-pr43-a00000000-0000-4000-8000-000000000043",
 } as const;
 
 function fixture() {
@@ -143,9 +143,9 @@ async function seed(
 
 async function seedProductionShapes(f: Fixture) {
   return {
-    materialized: await seed(f, names.materialized, 7318, "materialized"),
-    startupPreserved: await seed(f, names.startupPreserved, 6742, "startup_preserved"),
-    reapingPreserved: await seed(f, names.reapingPreserved, 818, "reaping_preserved"),
+    materialized: await seed(f, names.materialized, 41, "materialized"),
+    startupPreserved: await seed(f, names.startupPreserved, 42, "startup_preserved"),
+    reapingPreserved: await seed(f, names.reapingPreserved, 43, "reaping_preserved"),
   };
 }
 
@@ -208,7 +208,7 @@ test("operator release keeps a mismatched tree, a running owner and automaticall
   const f = fixture();
   try {
     const custody = f.repositories.controllerWorktrees;
-    const tampered = await seed(f, names.startupPreserved, 6742, "startup_preserved");
+    const tampered = await seed(f, names.startupPreserved, 42, "startup_preserved");
     await writeFile(join(tampered.checkout, controllerWorktreeMarkerName), "tampered\n");
     expect(
       await releaseHeldControllerWorktree({
@@ -221,8 +221,8 @@ test("operator release keeps a mismatched tree, a running owner and automaticall
     expect(readFileSync(join(tampered.checkout, "README.md"), "utf8")).toBe("checked out");
 
     // An intact marker that the record never committed to is not authority either.
-    const uncommitted = "acme-widget-pr6758-g1792048495723";
-    const intact = await seed(f, uncommitted, 6758, "startup_preserved");
+    const uncommitted = "acme-widget-pr44-g1700000000044";
+    const intact = await seed(f, uncommitted, 44, "startup_preserved");
     f.database.sqlite
       .query(
         "UPDATE controller_worktree_custody_v1 SET marker_digest = ? WHERE workspace_root = ? AND checkout_name = ?",
@@ -235,7 +235,7 @@ test("operator release keeps a mismatched tree, a running owner and automaticall
     expect(readFileSync(join(intact.checkout, "README.md"), "utf8")).toBe("checked out");
 
     // A pre-protocol record whose exact claim still runs is not the operator's to release.
-    await seed(f, names.materialized, 7318, "running");
+    await seed(f, names.materialized, 41, "running");
     expect(custody.isHeldForOperator(f.workspaceRoot, names.materialized)).toBeTrue();
     expect(
       await releaseHeldControllerWorktree({
@@ -315,8 +315,8 @@ test("operator release waits for the owner's unresolved publication", async () =
   const f = fixture();
   try {
     const custody = f.repositories.controllerWorktrees;
-    const { job } = await seed(f, names.materialized, 7318, "materialized");
-    addOwnedAction(f, job, 7318);
+    const { job } = await seed(f, names.materialized, 41, "materialized");
+    addOwnedAction(f, job, 41);
     expect(
       await releaseHeldControllerWorktree({
         workspaceRoot: f.workspaceRoot,
