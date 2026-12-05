@@ -22,7 +22,7 @@
 
 ## CI 승인 대기
 
-GitHub가 워크플로를 메인테이너 승인 전까지 보류해 아직 실행된 체크가 없는 요청 PR은 **Queued** 열에서 **REVIEW REQUESTED**와 같은 흰색 스타일로 **CI APPROVAL WAITING** 태그를 표시하며, 리뷰 접수는 이전처럼 CI를 기다립니다.
+GitHub가 워크플로를 메인테이너 승인 전까지 보류해 아직 완료된 체크가 없는 요청 PR은 다른 체크가 대기 중이어도 **Queued** 열에서 **REVIEW REQUESTED**와 같은 흰색 스타일로 **CI APPROVAL WAITING** 태그를 표시하며, 리뷰 접수는 이전처럼 CI를 기다립니다.
 
 ## 수동 리뷰 요청
 

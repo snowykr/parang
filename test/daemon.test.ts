@@ -4208,6 +4208,7 @@ test("edited webhook with an obsolete same-config digest records evidence withou
             status: "PASSED" as const,
             running: true,
             sourceUrl: "https://ci.example/old-policy-edit",
+            ciApprovalWaiting: true as const,
             ciFingerprint: "f".repeat(64),
             observedDescriptionDigest: staleDescription.observedDescriptionDigest,
             projectionDigest: staleDescription.projection.projectionDigest,
@@ -4228,13 +4229,14 @@ test("edited webhook with an obsolete same-config digest records evidence withou
     expect(
       database.sqlite
         .query(
-          "SELECT status, running, source_url, authorization_fingerprint, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+          "SELECT status, running, source_url, ci_approval_waiting, authorization_fingerprint, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
         )
         .get(),
     ).toEqual({
       status: "PASSED",
       running: 1,
       source_url: "https://ci.example/old-policy-edit",
+      ci_approval_waiting: 1,
       authorization_fingerprint: "f".repeat(64),
       review_config_id: captured.reviewConfigId,
       policy_digest: captured.policyDigest,

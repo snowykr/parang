@@ -217,6 +217,8 @@ async function makeWorld(
     notify?: boolean;
     /** An existing database, such as one a rollback restored, instead of a new in-memory one. */
     database?: ParangDatabase;
+    /** false: the gateway lacks the coherent PR read, so callers use their own PR-checks-PR fallback. */
+    coherentObservation?: false;
   } = {},
 ): Promise<World> {
   const configured = {
@@ -292,6 +294,10 @@ async function makeWorld(
         ...(live.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
       };
     },
+    getPullRequestChecks: async () =>
+      live.ciApprovalWaiting === true
+        ? Object.assign([...live.checks], { ciApprovalWaiting: true as const })
+        : [...live.checks],
     listOpenPullRequests: async () =>
       live.state === "OPEN"
         ? [
@@ -363,6 +369,7 @@ async function makeWorld(
       };
     },
   } as unknown as GhGateway;
+  if (options.coherentObservation === false) delete gateway.getCoherentPullRequestObservation;
   repositories.upsertRepository({ ...configured, githubHost: "github.com" });
 
   const jobs = (): JobView[] =>
@@ -560,8 +567,18 @@ async function assigned(
   return { w, jobId: admitted.job.id };
 }
 
-test("workflows awaiting approval show CI APPROVAL WAITING and admit once checks pass", async () => {
-  const w = await makeWorld();
+const latestCiApprovalWaiting = (w: World) =>
+  w.database.sqlite
+    .query<{ ci_approval_waiting: number }, []>(
+      "SELECT ci_approval_waiting FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+    )
+    .get()?.ci_approval_waiting;
+
+test.each([
+  ["coherent PR read", undefined],
+  ["PR-checks-PR fallback", false],
+] as const)("workflows awaiting approval show CI APPROVAL WAITING and admit once checks pass (%s)", async (_name, coherentObservation) => {
+  const w = await makeWorld(coherentObservation === undefined ? {} : { coherentObservation });
   try {
     w.live.checks = [];
     w.live.ciApprovalWaiting = true;
@@ -575,6 +592,7 @@ test("workflows awaiting approval show CI APPROVAL WAITING and admit once checks
       ciApprovalWaiting: true,
     });
     expect(processCiObservation(w.repositories, waiting!).job).toBeNull();
+    expect(latestCiApprovalWaiting(w)).toBe(1);
     expect(await w.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "CI APPROVAL WAITING" });
 
     w.live.ciApprovalWaiting = false;
@@ -583,6 +601,48 @@ test("workflows awaiting approval show CI APPROVAL WAITING and admit once checks
     expect(passed).toMatchObject({ status: "PASSED" });
     expect(passed).not.toHaveProperty("ciApprovalWaiting");
     expect(processCiObservation(w.repositories, passed!).job).toMatchObject({ state: "QUEUED" });
+  } finally {
+    w.close();
+  }
+});
+
+test("an edited webhook re-records CI with the approval flag", async () => {
+  const w = await makeWorld();
+  try {
+    w.live.checks = [];
+    w.live.ciApprovalWaiting = true;
+    w.observeRequest();
+    const before = w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get();
+    await deliverEditedWebhook(w, "edited-approval-waiting");
+    expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).not.toEqual(before);
+    expect(latestCiApprovalWaiting(w)).toBe(1);
+    expect(await w.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "CI APPROVAL WAITING" });
+  } finally {
+    w.close();
+  }
+});
+
+test.each([
+  ["coherent PR read", undefined],
+  ["PR-checks-PR fallback", false],
+] as const)("an operator retry records the approval flag with its CI observation (%s)", async (_name, coherentObservation) => {
+  const w = await makeWorld(coherentObservation === undefined ? {} : { coherentObservation });
+  try {
+    w.observeRequest();
+    const observation = await w.control.refreshCi(w.configured, 7, HEAD_A);
+    const admitted = processCiObservation(w.repositories, observation!);
+    if (admitted.job === null) throw new Error("assigned exact head did not admit");
+    w.session.mode = "throw";
+    expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
+    expect(w.job(admitted.job.id)).toMatchObject({ state: "FAILED" });
+    w.session.mode = "ok";
+    w.live.checks = [];
+    w.live.ciApprovalWaiting = true;
+    expect(await w.http("/dashboard/api/retry", { jobId: admitted.job.id })).toEqual({
+      status: 202,
+      body: { status: "requeued", jobId: admitted.job.id },
+    });
+    expect(latestCiApprovalWaiting(w)).toBe(1);
   } finally {
     w.close();
   }

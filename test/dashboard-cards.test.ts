@@ -3694,15 +3694,64 @@ test("requested CI awaiting workflow approval is tagged CI APPROVAL WAITING unti
     });
     expect(repositories.claimNextReviewJob()).toBeNull();
 
-    // Once checks appear, run or finish, the card follows the existing CI states.
+    // A pending check beside the held workflows keeps the card and its gate; only the
+    // approval flag is projected so the dashboard can show the tag instead of CI in progress.
     record("PENDING", true, true);
+    expect(card()).toMatchObject({
+      kind: "QUEUED",
+      lane: "Queued",
+      gate: { kind: "CI_RUNNING" },
+      ciObservation: { status: "PENDING", running: true, policyCurrent: true, ciApprovalWaiting: true },
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    // Once checks run or finish without held workflows, the card follows the existing CI states.
+    record("PENDING", false, true);
     expect(card()).toMatchObject({ kind: "QUEUED", gate: { kind: "CI_RUNNING" } });
+    expect((card() as { ciObservation?: object }).ciObservation).not.toHaveProperty("ciApprovalWaiting");
     record("PENDING");
     expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED" });
     record("FAILED");
     expect(card()).toMatchObject({ kind: "CI_BLOCKED", tag: "CI BLOCKED" });
     record("PASSED");
     expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_ADMISSION", tag: "CI OBSERVED" });
+  } finally {
+    database.close();
+  }
+});
+
+test("an admitted job's CI observation carries the approval flag without changing its gate", () => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("d");
+    const { queued, claimed } = queueAutomaticClaim(database, repositories, 627, sha);
+    const retryNotBefore = "2999-01-01T00:00:00.000Z";
+    expect(
+      repositories.deferReviewJob(queued.id, claimed.claimToken!, completion("review_session_stale"), retryNotBefore),
+    ).toBeTrue();
+    const record = (approvalWaiting: boolean) =>
+      recordCurrentCiSnapshot(
+        repositories,
+        repository.id,
+        627,
+        sha,
+        "PENDING",
+        undefined,
+        true,
+        undefined,
+        { reviewConfigId, policyDigest: gjcReviewPolicyDigest() },
+        approvalWaiting,
+      );
+    record(true);
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 627)).toMatchObject({
+      kind: "QUEUED",
+      jobId: queued.id,
+      gate: { kind: "CI_RUNNING" },
+      ciObservation: { status: "PENDING", running: true, policyCurrent: true, ciApprovalWaiting: true },
+    });
+    record(false);
+    const plain = cards(repositories).find((card) => card.pullRequestNumber === 627);
+    expect(plain).toMatchObject({ kind: "QUEUED", jobId: queued.id, gate: { kind: "CI_RUNNING" } });
+    expect((plain as { ciObservation?: object }).ciObservation).not.toHaveProperty("ciApprovalWaiting");
   } finally {
     database.close();
   }

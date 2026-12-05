@@ -22,7 +22,7 @@ The observation has a fixed **120,000 ms (two-minute)** freshness ceiling, deriv
 
 ## CI approval waiting
 
-A requested PR whose workflows GitHub holds for maintainer approval, with no check run yet, stays in **Queued** with the white **REVIEW REQUESTED** styling but is tagged **CI APPROVAL WAITING**; review admission still waits for CI as before.
+A requested PR whose workflows GitHub holds for maintainer approval, with no check completed yet, stays in **Queued** with the white **REVIEW REQUESTED** styling but is tagged **CI APPROVAL WAITING**, even while another check is pending; review admission still waits for CI as before.
 
 ## Manual review requests
 

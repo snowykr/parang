@@ -12,7 +12,7 @@ import {
   makeDescriptionSnapshotKey,
   type ReviewCompletion,
 } from "../src/storage/repository-types.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
+import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { type PublicationDependencies, publishReview } from "../src/workers/publication.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { seedRepositories } from "./fixtures/repositories.js";
@@ -696,6 +696,41 @@ test.each([true, false])("CI approval waiting does not change admission when CI 
     expect(approvalWaiting!.pendingCards).toEqual([
       { kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "CI APPROVAL WAITING" },
     ]);
+  }
+});
+test("a CI snapshot persisted without admission keeps the approval flag", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    seedRepositories(repositories, [
+      {
+        id: "repo-1",
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+      },
+    ]);
+    const flag = () =>
+      database.sqlite
+        .query<{ ci_approval_waiting: number }, []>(
+          "SELECT ci_approval_waiting FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+        )
+        .get()?.ci_approval_waiting;
+    const observation = sealedObservation(repositories, "PENDING");
+    expect(persistCiObservationSnapshot(repositories, { ...observation, ciApprovalWaiting: true })).toBeString();
+    expect(flag()).toBe(1);
+    const cursor = repositories.captureCiObservationCursor("repo-1", 7);
+    expect(
+      persistCiObservationSnapshot(repositories, { ...observation, ciSnapshotCursor: cursor, ciApprovalWaiting: true }),
+    ).toBeString();
+    expect(flag()).toBe(1);
+    expect(persistCiObservationSnapshot(repositories, observation)).toBeString();
+    expect(flag()).toBe(0);
+  } finally {
+    database.close();
   }
 });
 test("CI observations retain the exact-head source artifact before scheduling", () => {

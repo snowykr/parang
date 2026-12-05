@@ -1076,6 +1076,8 @@ export interface DashboardQueuedCard extends DashboardCardBase {
     readonly requirePassedCi: boolean;
     /** Current-policy evidence or an explicit manual CI-policy bypass. */
     readonly policyCurrent: boolean;
+    /** Display-only: the head's workflows await maintainer approval, whatever else is pending. */
+    readonly ciApprovalWaiting?: true;
   };
   readonly tag: DashboardQueuedGate["tag"];
   readonly copy: DashboardQueuedGate["copy"];

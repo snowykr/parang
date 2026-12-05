@@ -1091,7 +1091,7 @@ test("dashboard PR cards render four static queued status badges", async () => {
       className: "queued-review-requested",
     },
     {
-      name: "running CI keeps precedence over approval waiting",
+      name: "approval waiting outranks a pending check",
       item: {
         kind: "REQUESTED_AWAITING_CI",
         lane: "Queued",
@@ -1099,6 +1099,38 @@ test("dashboard PR cards render four static queued status badges", async () => {
         copy: "Review requested · awaiting CI observation.",
         ciRunning: true,
         ciStatus: "PENDING",
+      },
+      label: "CI APPROVAL WAITING",
+      className: "queued-review-requested",
+    },
+    {
+      name: "running CI gate with workflows awaiting approval",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "CI RUNNING",
+        copy: "Waiting for CI checks to finish.",
+        gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+        ciObservation: {
+          status: "PENDING",
+          running: true,
+          requirePassedCi: true,
+          policyCurrent: true,
+          ciApprovalWaiting: true,
+        },
+      },
+      label: "CI APPROVAL WAITING",
+      className: "queued-review-requested",
+    },
+    {
+      name: "running CI gate without held workflows",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "CI RUNNING",
+        copy: "Waiting for CI checks to finish.",
+        gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+        ciObservation: { status: "PENDING", running: true, requirePassedCi: true, policyCurrent: true },
       },
       label: "CI in progress",
       className: "queued-ci-running",

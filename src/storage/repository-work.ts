@@ -2907,6 +2907,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             : job.require_passed_ci === 1,
         policyCurrent:
           job?.request_authority === "manual" ? manualBypass : ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest),
+        ...(ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
       };
     };
     // The card's Retry button and the retry itself share one definition.
@@ -3592,6 +3593,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                   running: ci.running === 1,
                   requirePassedCi: request.require_passed_ci === 1,
                   policyCurrent: ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest),
+                  ...(ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
                 },
               }
             : {}),

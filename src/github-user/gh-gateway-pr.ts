@@ -703,8 +703,9 @@ function mapRollupContexts(values: readonly unknown[]): readonly MappedRollupCon
   });
 }
 
-// Display-only and lenient: nulls or unexpected values simply do not count,
-// so this can never fail the CI observation that admission depends on.
+// Display-only and lenient: null or unexpected suite values simply do not
+// count. A GraphQL error on the field still fails the whole read, as for any
+// other field of the query.
 function awaitingWorkflowApproval(checkSuites: unknown): boolean {
   if (checkSuites === null || typeof checkSuites !== "object") return false;
   const nodes = (checkSuites as Record<string, unknown>).nodes;
