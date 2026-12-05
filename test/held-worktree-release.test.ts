@@ -271,7 +271,11 @@ test("operator release keeps a mismatched tree, a running owner and automaticall
 });
 
 /** An unresolved publication action owned by this job's epoch, as live recovery leaves it. */
-function addOwnedAction(f: Fixture, job: { readonly id: string; readonly evidenceEpoch?: string }, pr: number) {
+function addOwnedAction(
+  f: { readonly database: ParangDatabase },
+  job: { readonly id: string; readonly evidenceEpoch?: string },
+  pr: number,
+) {
   const digest = "9".repeat(64);
   const actionKey = `pub.v2:ci_failure:APPROVED:${digest}`;
   const timestamp = new Date().toISOString();
@@ -313,8 +317,12 @@ function addOwnedAction(f: Fixture, job: { readonly id: string; readonly evidenc
     .run(digest, repository.id, pr, "9".repeat(40), actionKey, job.id, job.evidenceEpoch ?? null, timestamp, timestamp);
 }
 
-test("operator release keeps a checkout recorded before claim tokens while its review still runs", async () => {
-  // A schema-79 file: custody carried no claim token, and v80 gives the row an empty one.
+/**
+ * A schema-79 file migrated to the current schema: custody then carried no
+ * claim token, so v80 gives the row an empty one. The v79 build recorded the
+ * job's evidence epoch on custody, as it is passed here to both rows.
+ */
+async function migratedV79(job: { readonly state: "RUNNING" | "FAILED"; readonly evidenceEpoch: string | null }) {
   const directory = mkdtempSync(join(tmpdir(), "parang-held-v79-"));
   const path = join(directory, "parang.sqlite");
   const workspaceRoot = join(directory, "workspaces");
@@ -327,8 +335,7 @@ test("operator release keeps a checkout recorded before claim tokens while its r
   mkdirSync(join(checkout, ".git", "objects"), { recursive: true });
   await writeFile(join(checkout, controllerWorktreeMarkerName), marker.text);
   await writeFile(join(checkout, "README.md"), "checked out");
-  let legacy: Database | undefined = new Database(path, { create: true, strict: true });
-  let database: ParangDatabase | undefined;
+  const legacy = new Database(path, { create: true, strict: true });
   try {
     legacy.exec("BEGIN IMMEDIATE");
     legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
@@ -344,53 +351,121 @@ test("operator release keeps a checkout recorded before claim tokens while its r
       .run(repository.id, repository.externalId, repository.owner, repository.name, timestamp, timestamp);
     legacy
       .query(`INSERT INTO review_jobs
-        (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, started_at, claim_token)
-        VALUES ('legacy-job', ?, 41, ?, ?, ?, 'RUNNING', ?, ?, 'legacy-claim')`)
-      .run(repository.id, headSha, baseSha, repository.reviewConfigId, timestamp, timestamp);
+        (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, started_at, finished_at, claim_token, evidence_epoch)
+        VALUES ('legacy-job', ?, 41, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        repository.id,
+        headSha,
+        baseSha,
+        repository.reviewConfigId,
+        job.state,
+        timestamp,
+        timestamp,
+        job.state === "RUNNING" ? null : timestamp,
+        job.state === "RUNNING" ? "legacy-claim" : null,
+        job.evidenceEpoch,
+      );
     legacy
       .query(`INSERT INTO controller_worktree_custody_v1
-        (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, state, created_at, updated_at, marker_digest)
-        VALUES (?, ?, 'legacy-job', ?, 41, ?, ?, 'MATERIALIZED', ?, ?, ?)`)
-      .run(workspaceRoot, checkoutName, repository.id, headSha, baseSha, timestamp, timestamp, marker.digest);
+        (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, evidence_epoch, state, created_at, updated_at, marker_digest)
+        VALUES (?, ?, 'legacy-job', ?, 41, ?, ?, ?, 'MATERIALIZED', ?, ?, ?)`)
+      .run(
+        workspaceRoot,
+        checkoutName,
+        repository.id,
+        headSha,
+        baseSha,
+        job.evidenceEpoch,
+        timestamp,
+        timestamp,
+        marker.digest,
+      );
     legacy.exec("COMMIT");
+  } finally {
     legacy.close();
-    legacy = undefined;
-    database = new ParangDatabase(path);
-    const migrated = () =>
-      database!.sqlite
-        .query<Record<string, unknown>, [string, string]>(
-          `SELECT custody.state, custody.claim_token, custody.execution_protocol, custody.quarantine_name, job.state AS job_state
-           FROM controller_worktree_custody_v1 custody JOIN review_jobs job ON job.id = custody.job_id
-           WHERE custody.workspace_root = ? AND custody.checkout_name = ?`,
-        )
-        .get(workspaceRoot, checkoutName);
-    const before = migrated();
+  }
+  const database = new ParangDatabase(path);
+  // The legacy host binding the operator attests once after upgrade.
+  database.sqlite
+    .query("UPDATE repositories SET github_host = 'github.com' WHERE id = ? AND github_host IS NULL")
+    .run(repository.id);
+  const row = () =>
+    database.sqlite
+      .query<Record<string, unknown>, [string, string]>(
+        `SELECT custody.state, custody.claim_token, custody.evidence_epoch, custody.execution_protocol, custody.quarantine_name, job.state AS job_state
+         FROM controller_worktree_custody_v1 custody JOIN review_jobs job ON job.id = custody.job_id
+         WHERE custody.workspace_root = ? AND custody.checkout_name = ?`,
+      )
+      .get(workspaceRoot, checkoutName);
+  const release = () =>
+    releaseHeldControllerWorktree({
+      workspaceRoot,
+      custody: new Repositories(database).controllerWorktrees,
+      checkoutName,
+    });
+  const untouched = () => {
+    expect(readFileSync(join(checkout, controllerWorktreeMarkerName), "utf8")).toBe(marker.text);
+    expect(readFileSync(join(checkout, "README.md"), "utf8")).toBe("checked out");
+    expect(readdirSync(workspaceRoot)).toEqual([checkoutName]);
+  };
+  const close = () => {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  };
+  return { database, workspaceRoot, checkoutName, checkout, row, release, untouched, close };
+}
+
+test("operator release keeps a checkout recorded before claim tokens while its review still runs", async () => {
+  const legacy = await migratedV79({ state: "RUNNING", evidenceEpoch: null });
+  try {
+    const before = legacy.row();
     expect(before).toEqual({
       state: "MATERIALIZED",
       claim_token: "",
+      evidence_epoch: null,
       execution_protocol: 0,
       quarantine_name: null,
       job_state: "RUNNING",
     });
-    const custody = new Repositories(database).controllerWorktrees;
-    expect(custody.isHeldForOperator(workspaceRoot, checkoutName)).toBeTrue();
-    expect(await releaseHeldControllerWorktree({ workspaceRoot, custody, checkoutName })).toBe("owner_running");
-    expect(migrated()).toEqual(before);
-    expect(readFileSync(join(checkout, controllerWorktreeMarkerName), "utf8")).toBe(marker.text);
-    expect(readFileSync(join(checkout, "README.md"), "utf8")).toBe("checked out");
-    expect(readdirSync(workspaceRoot)).toEqual([checkoutName]);
+    const custody = new Repositories(legacy.database).controllerWorktrees;
+    expect(custody.isHeldForOperator(legacy.workspaceRoot, legacy.checkoutName)).toBeTrue();
+    expect(await legacy.release()).toBe("owner_running");
+    expect(legacy.row()).toEqual(before);
+    legacy.untouched();
 
     // A known earlier claim of the same job is not the running one.
-    database.sqlite
+    legacy.database.sqlite
       .query("UPDATE controller_worktree_custody_v1 SET claim_token = 'earlier-claim' WHERE checkout_name = ?")
-      .run(checkoutName);
-    expect(await releaseHeldControllerWorktree({ workspaceRoot, custody, checkoutName })).toBe("reclaimed");
-    expect(migrated()?.state).toBe("RECLAIMED");
-    expect(existsSync(checkout)).toBeFalse();
+      .run(legacy.checkoutName);
+    expect(await legacy.release()).toBe("reclaimed");
+    expect(legacy.row()?.state).toBe("RECLAIMED");
+    expect(existsSync(legacy.checkout)).toBeFalse();
   } finally {
-    legacy?.close();
-    database?.close();
-    rmSync(directory, { recursive: true, force: true });
+    legacy.close();
+  }
+});
+
+test("operator release keeps a checkout recorded before claim tokens while its claim's publication is unresolved", async () => {
+  // The owner stopped; its action reservation carries the job's epoch, as custody does, or no epoch on either.
+  for (const evidenceEpoch of ["e".repeat(64), null]) {
+    const legacy = await migratedV79({ state: "FAILED", evidenceEpoch });
+    try {
+      addOwnedAction(legacy, { id: "legacy-job", ...(evidenceEpoch === null ? {} : { evidenceEpoch }) }, 41);
+      const before = legacy.row();
+      expect(before).toEqual({
+        state: "MATERIALIZED",
+        claim_token: "",
+        evidence_epoch: evidenceEpoch,
+        execution_protocol: 0,
+        quarantine_name: null,
+        job_state: "FAILED",
+      });
+      expect(await legacy.release()).toBe("recovery_live");
+      expect(legacy.row()).toEqual(before);
+      legacy.untouched();
+    } finally {
+      legacy.close();
+    }
   }
 });
 
