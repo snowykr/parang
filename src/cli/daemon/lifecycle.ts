@@ -111,6 +111,19 @@ function activeAdmittedReviewJob(
   return repositories.getActiveReviewJobForHead(repositoryId, pullRequestNumber, headSha);
 }
 
+/** Reconciliation cadences an unchanged failed head with nothing running stays out of the CI window. */
+export const UNCHANGED_FAILED_CI_BACKOFF_CADENCES = 5;
+
+/**
+ * How a CI read may use what earlier reads learned. Only the lifecycle's routine
+ * passes set `reuseNegativeCheckDiagnostics`; an operator's Refresh, a webhook,
+ * a review request or retry, and every admission fence read fresh.
+ */
+export interface CiReadOptions {
+  /** Failed check runs already read in full without a needs-human marker are not read again. */
+  readonly reuseNegativeCheckDiagnostics?: boolean;
+}
+
 /** What the control-plane lifecycle uses; review execution has its own `ReviewWorkerRuntime`. */
 export interface ControlPlaneRuntime {
   readonly refreshCi: (
@@ -118,10 +131,12 @@ export interface ControlPlaneRuntime {
     pullRequestNumber: number,
     headSha: string,
     allowDraft?: boolean,
+    read?: CiReadOptions,
   ) => Promise<CiObservation | undefined>;
   readonly refreshCiBatch?: (
     repository: RepositoryConfig,
     pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[],
+    read?: CiReadOptions,
   ) => Promise<ReadonlyMap<string, CiObservation | undefined>>;
   /** Display-only authenticated read using the independent pre-I/O CAS. */
   readonly refreshWaitingMergeability?: (
@@ -553,7 +568,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       }),
     );
   };
-  const discoverOpenPullRequests = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
+  // An operator's Refresh (`fresh`) reads every failed check run again.
+  const discoverOpenPullRequests = async (refreshedExactHeads = new Set<string>(), fresh = false): Promise<void> => {
     if (stopped || discovering || !runtime.discoverOpenPullRequests || runtime.rateLimitGate?.isBlocked()) return;
     const full = discoveryPass % WAITING_MERGEABILITY_POLL_CYCLE_SIZE === 0;
     discoveryPass += 1;
@@ -641,7 +657,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             if (refreshedExactHeads.has(`${request.repositoryId}:${key}`)) continue;
             bootstrapped.add(key);
             refreshedExactHeads.add(`${request.repositoryId}:${key}`);
-            const observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha);
+            const observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha, false, {
+              reuseNegativeCheckDiagnostics: !fresh,
+            });
             if (stopped) break;
             if (!observation) continue;
             if (
@@ -662,7 +680,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             const key = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
             if (refreshedExactHeads.has(key)) continue;
             refreshedExactHeads.add(key);
-            const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha);
+            const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha, false, {
+              reuseNegativeCheckDiagnostics: !fresh,
+            });
             if (stopped) break;
             if (!observation) continue;
             if (
@@ -748,12 +768,21 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // window of four, where requested heads come before a manual review of any
   // repository and could hold it back for as long as they stay requested. Only
   // heads with queued work are read; nothing new is discovered.
-  const pendingCiHeads = (): readonly PendingCiObservation[] => {
+  //
+  // A failed head with nothing running that its last read found unchanged is
+  // left out of the window for UNCHANGED_FAILED_CI_BACKOFF_CADENCES cadences:
+  // a re-run is then seen within that many cadences plus one, and at once
+  // through a check webhook or an operator's Refresh.
+  const pendingCiHeads = (fresh: boolean): readonly PendingCiObservation[] => {
     const heads = new Map<string, PendingCiObservation>();
     const key = (pending: PendingCiObservation) =>
       `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
     for (const pending of repositories.listQueuedHeadsAwaitingCurrentIdentityCi()) heads.set(key(pending), pending);
-    for (const pending of repositories.listPendingCiObservations(4, true)) heads.set(key(pending), pending);
+    const backoffCutoff = fresh
+      ? undefined
+      : new Date(Date.now() - UNCHANGED_FAILED_CI_BACKOFF_CADENCES * reconciliationCadenceMs).toISOString();
+    for (const pending of repositories.listPendingCiObservations(4, true, backoffCutoff))
+      heads.set(key(pending), pending);
     return [...heads.values()];
   };
   const clearCapturedDisplay = (authority: WaitingMergeabilityAuthority | undefined): void => {
@@ -764,8 +793,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
   };
-  const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
+  const refreshPendingCi = async (refreshedExactHeads = new Set<string>(), fresh = false): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
+    const read: CiReadOptions = { reuseNegativeCheckDiagnostics: !fresh };
     refreshingCi = true;
     // A pass that reached its end records success for every enabled repository that did not fail,
     // so an earlier failure clears also for a repository with nothing pending now.
@@ -782,7 +812,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           string,
           { readonly repository: RepositoryConfig; readonly pending: PendingCiObservation }[]
         >();
-        for (const pending of pendingCiHeads()) {
+        for (const pending of pendingCiHeads(fresh)) {
           const repository = pendingCiRepository(pending);
           if (!repository) continue;
           if (
@@ -821,6 +851,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                         entry.pending.pullRequestNumber,
                         entry.pending.headSha,
                         entry.pending.requestAuthority === "manual",
+                        read,
                       );
                       return [
                         `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
@@ -835,6 +866,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                     pullRequestNumber: entry.pending.pullRequestNumber,
                     headSha: entry.pending.headSha,
                   })),
+                  read,
                 );
             if (stopped) break;
             for (const [index, entry] of eligible.entries()) {
@@ -856,7 +888,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         recordCiSuccess();
         return;
       }
-      for (const pending of pendingCiHeads()) {
+      for (const pending of pendingCiHeads(fresh)) {
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
         const repository = pendingCiRepository(pending);
         if (!repository) continue;
@@ -875,6 +907,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             pending.pullRequestNumber,
             pending.headSha,
             pending.requestAuthority === "manual",
+            read,
           );
           if (stopped) break;
           if (!observation) {
@@ -1041,11 +1074,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         return;
       }
       if (runtime.reconcilePublications) await observeIndependently(runtime.reconcilePublications);
-      await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads));
+      await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads, force));
       // A newer request/head must become a queued card before completed-review
       // discovery can retire the prior exact-head completion.
       await observeIndependently(() => refreshCompletedReviews(force));
-      await observeIndependently(() => refreshPendingCi(refreshedExactHeads));
+      await observeIndependently(() => refreshPendingCi(refreshedExactHeads, force));
       await observeIndependently(refreshWaitingDisplays);
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));

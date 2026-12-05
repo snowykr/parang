@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ControlPlaneRuntime } from "../cli/daemon/lifecycle.js";
+import type { CiReadOptions, ControlPlaneRuntime } from "../cli/daemon/lifecycle.js";
 import type { ReviewWorkerRuntime } from "../cli/daemon/review-worker.js";
 import { resolveGjcPreset } from "../config/gjc-preset.js";
 import { configuredGitHubHost, loadConfigFile } from "../config/load.js";
@@ -336,6 +336,7 @@ async function createProductionRoleRuntime(
     repository: Pick<RepositoryConfig, "owner" | "name" | "ciSource">,
     pr: { readonly owner: string; readonly repo: string; readonly number: number },
     expectedHeadSha?: string,
+    reuseNegativeCheckDiagnostics = false,
   ): Promise<PullRequestChecksObservation> => {
     const explicitGraphQl = repository.ciSource === "graphql_status_check_rollup";
     if (explicitGraphQl && readGateway.getPullRequestGraphQlChecks === undefined)
@@ -343,7 +344,7 @@ async function createProductionRoleRuntime(
     try {
       const checks = explicitGraphQl
         ? await readGateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha)
-        : await (readGateway.getPullRequestRestChecks?.(pr, expectedHeadSha) ??
+        : await (readGateway.getPullRequestRestChecks?.(pr, expectedHeadSha, reuseNegativeCheckDiagnostics) ??
             readGateway.getPullRequestChecks(pr, expectedHeadSha));
       options.metrics?.api("pr_check_observation", "success");
       return checks;
@@ -389,13 +390,14 @@ async function createProductionRoleRuntime(
     repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "ciSource" | "reviewConfigId">,
     pullRequestNumber: number,
     expectedHeadSha: string,
+    reuseNegativeCheckDiagnostics = false,
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
     try {
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
         return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, async (target, expected) =>
-          observeChecks(readGateway, repository, target, expected),
+          observeChecks(readGateway, repository, target, expected, reuseNegativeCheckDiagnostics),
         );
       }
       // Hermetic gateway seams may not expose the concrete helper. Preserve its
@@ -407,7 +409,7 @@ async function createProductionRoleRuntime(
       if (typeof before.title !== "string" || typeof before.body !== "string")
         throw new Error("Pull request title and body are required for coherent observation");
       const description = createDescriptionObservationV1({ title: before.title, body: before.body });
-      const checks = await observeChecks(readGateway, repository, pr, expectedHeadSha);
+      const checks = await observeChecks(readGateway, repository, pr, expectedHeadSha, reuseNegativeCheckDiagnostics);
       const after = await readGateway.getPullRequest(pr);
       const mergeabilityObservedAt = new Date().toISOString();
       if (
@@ -1216,6 +1218,7 @@ async function createProductionRoleRuntime(
   const refreshCiBatch = async (
     repository: RepositoryConfig,
     pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[],
+    read: CiReadOptions = {},
   ): Promise<ReadonlyMap<string, CiObservation | undefined>> => {
     if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
     // Capture every PR before reading the batch; buffered results retain this
@@ -1239,7 +1242,13 @@ async function createProductionRoleRuntime(
         const key = `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`;
         let coherent: CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string };
         try {
-          coherent = await observeCoherentPullRequest(gateway, repository, entry.pullRequestNumber, entry.headSha);
+          coherent = await observeCoherentPullRequest(
+            gateway,
+            repository,
+            entry.pullRequestNumber,
+            entry.headSha,
+            read.reuseNegativeCheckDiagnostics === true,
+          );
         } catch (error) {
           // A force-push or another concurrent PR mutation invalidates only
           // this exact-head candidate. It must not prevent later candidates
@@ -1326,7 +1335,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     allowDraft = false,
-    readGateway = gateway,
+    { readGateway = gateway, reuseNegativeCheckDiagnostics = false }: CiReadOptions & { readGateway?: GhGateway } = {},
   ): Promise<CiObservation | undefined> => {
     const ciSnapshotCursor = options.repositories.captureCiObservationCursor(repository.id, pullRequestNumber);
     const displayAuthority = captureWaitingMergeability(
@@ -1364,7 +1373,13 @@ async function createProductionRoleRuntime(
         clearWaitingDisplay(displayAuthority);
         return undefined;
       }
-      const coherent = await observeCoherentPullRequest(readGateway, repository, pullRequestNumber, headSha);
+      const coherent = await observeCoherentPullRequest(
+        readGateway,
+        repository,
+        pullRequestNumber,
+        headSha,
+        reuseNegativeCheckDiagnostics,
+      );
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
       const display = waitingDisplayObservation(displayAuthority, coherent);
@@ -1587,7 +1602,9 @@ async function createProductionRoleRuntime(
           const login = authenticated.login.toLowerCase();
           if (headSha === job.headSha.toLowerCase() || current.state !== "OPEN" || current.isDraft) return;
           const admissionRepository: RepositoryConfig = { ...repository, enabled: repository.enabled === true };
-          const observation = await refreshCi(admissionRepository, job.pullRequestNumber, headSha, false, gateway);
+          const observation = await refreshCi(admissionRepository, job.pullRequestNumber, headSha, false, {
+            readGateway: gateway,
+          });
           if (!observation || observation.status === "CANCELLED") return;
           const request = await freshReviewRequestAuthority(
             gateway,
@@ -2955,8 +2972,9 @@ async function createProductionRoleRuntime(
           // An incoherent candidate makes the repository pass uncertain, not
           // successfully absent. Let the lifecycle preserve its projection,
           // record failure health and discard the listing cache for retry.
+          // Only the pull request of this read is used, never its checks.
           const coherent = autoCandidate
-            ? await observeCoherentPullRequest(gateway, repository, pr.number, pr.headSha)
+            ? await observeCoherentPullRequest(gateway, repository, pr.number, pr.headSha, true)
             : undefined;
           const current =
             coherent?.pullRequest ??
