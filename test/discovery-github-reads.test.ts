@@ -556,3 +556,85 @@ test("a request for a newer head that arrives during the pass still protects a r
     w.database.close();
   }
 });
+
+test("a newer-head request cleared after its PR was skipped is restored and admitted by the next pass", async () => {
+  const pulls: Record<number, Remote> = {
+    2: { author: "reviewer", requested: false, listedHead: head(2), failing: false },
+    9: { author: "reviewer", requested: false, listedHead: head(9), failing: false },
+  };
+  const w = await world(pulls);
+  const newer = {
+    repositoryId: configured.id,
+    pullRequestNumber: 9,
+    headSha: head(90),
+    requestAuthority: "auto_self" as const,
+    requestEpoch: makeAutoSelfReviewEpoch({
+      host: "github.com",
+      userId: "101",
+      repositoryId: configured.id,
+      pullRequestNumber: 9,
+      headSha: head(90),
+    }),
+    autoSelfReviewUserId: "101",
+    autoSelfReviewHost: "github.com",
+  };
+  /** One lifecycle discovery pass: project the returned requests, clear the rest, read their CI, admit. */
+  const lifecyclePass = async (afterDiscovery?: () => void) => {
+    const discovered = await w.runtime.discoverOpenPullRequests!(configured);
+    afterDiscovery?.();
+    for (const request of discovered)
+      w.repositories.upsertReviewRequest({
+        repositoryId: request.repositoryId,
+        pullRequestNumber: request.pullRequestNumber,
+        headSha: request.headSha,
+        source: "poll",
+        requestAuthority: request.requestAuthority as "auto_self",
+        requestEpoch: request.requestEpoch!,
+        autoSelfReviewUserId: request.autoSelfReviewUserId!,
+        autoSelfReviewHost: request.autoSelfReviewHost!,
+      });
+    for (const open of w.repositories.listOpenReviewRequests(configured.id))
+      if (!discovered.some((request) => request.pullRequestNumber === open.pullRequestNumber))
+        w.repositories.clearReviewRequest(
+          configured.id,
+          open.pullRequestNumber,
+          "Review request is no longer active",
+          open.headSha,
+        );
+    for (const request of discovered)
+      processCiObservation(
+        w.repositories,
+        (await w.runtime.refreshCi(configured, request.pullRequestNumber, request.headSha))!,
+      );
+    return discovered;
+  };
+  try {
+    await w.reviewed(9);
+    w.reset();
+    // PR 9 is skipped; its new head and synchronize webhook land after that decision,
+    // before the lifecycle's clear loop, which then clears the new request.
+    await lifecyclePass(() => {
+      pulls[9]!.remoteHead = head(90);
+      w.repositories.upsertReviewRequest({ ...newer, source: "webhook" });
+    });
+    expect(w.readNumbers()).not.toContain(9);
+    expect(w.repositories.listOpenReviewRequests(configured.id).some((r) => r.pullRequestNumber === 9)).toBeFalse();
+    // The next pass lists the new head, reads it, re-opens the request and admits it.
+    pulls[9]!.listedHead = head(90);
+    const next = await lifecyclePass();
+    expect(next.find((request) => request.pullRequestNumber === 9)).toMatchObject({
+      headSha: head(90),
+      requestAuthority: "auto_self",
+      requestEpoch: newer.requestEpoch,
+    });
+    expect(w.repositories.getActiveReviewJobForHead(configured.id, 9, head(90))).toMatchObject({
+      state: "QUEUED",
+      requestAuthority: "auto_self",
+    });
+    w.repositories.setDashboardConcurrencyTarget(2);
+    const claimed = [w.repositories.claimNextReviewJob(), w.repositories.claimNextReviewJob()];
+    expect(claimed.map((job) => job?.headSha)).toContain(head(90));
+  } finally {
+    w.database.close();
+  }
+});
