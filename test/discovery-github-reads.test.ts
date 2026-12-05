@@ -44,6 +44,13 @@ interface Remote {
   readonly failing: boolean;
   /** Every PR read is rate-limited, once this other PR has been read twice. */
   limited?: { readonly after?: number };
+  listedBase?: string;
+  listedDraft?: boolean;
+  /** What PR reads return; defaults to the listing. */
+  remoteBase?: string;
+  remoteDraft?: boolean;
+  remoteState?: string;
+  body?: string;
 }
 
 type Kind = "list" | "user" | "pr_view" | "graphql" | "check_run" | "reviews" | "timeline";
@@ -75,9 +82,9 @@ async function world(pulls: Record<number, Remote>) {
           number: Number(number),
           user: { login: pull.author },
           head: { sha: pull.listedHead },
-          base: { sha: BASE },
+          base: { sha: pull.listedBase ?? BASE },
           requested_reviewers: pull.requested ? [{ login: "reviewer" }] : [],
-          draft: false,
+          draft: pull.listedDraft === true,
         })),
       );
     }
@@ -100,12 +107,12 @@ async function world(pulls: Record<number, Remote>) {
         author: { login: pull.author },
         reviewRequests: pull.requested ? [{ __typename: "User", login: "reviewer" }] : [],
         headRefOid: sha,
-        baseRefOid: BASE,
+        baseRefOid: pull.remoteBase ?? pull.listedBase ?? BASE,
         baseRefName: "main",
         title: `PR ${number}`,
-        body: "Body",
-        state: "OPEN",
-        isDraft: false,
+        body: pull.body ?? "Body",
+        state: pull.remoteState ?? "OPEN",
+        isDraft: pull.remoteDraft ?? pull.listedDraft === true,
         mergeable: "MERGEABLE",
       });
     }
@@ -118,7 +125,7 @@ async function world(pulls: Record<number, Remote>) {
           repository: {
             pullRequest: {
               headRefOid: sha,
-              baseRefOid: BASE,
+              baseRefOid: pulls[number]!.remoteBase ?? pulls[number]!.listedBase ?? BASE,
               commits: {
                 nodes: [
                   {
@@ -235,8 +242,47 @@ async function world(pulls: Record<number, Remote>) {
       }),
     );
   };
+  /**
+   * Leaves a head as production does after its auto-self review was published: the job
+   * COMPLETED, the completed-review sweep's verified COMMENTED snapshot, and the request
+   * cleared by the next lifecycle pass (whose read finds the head covered).
+   */
+  const reviewed = async (number: number) => {
+    const [job] = await admit(number);
+    database.sqlite
+      .query(
+        "UPDATE review_jobs SET state = 'COMPLETED', completion_code = 'publication_confirmed', finished_at = ? WHERE id = ?",
+      )
+      .run(new Date().toISOString(), job!.id);
+    covered(number);
+    expect(
+      (await runtime.discoverOpenPullRequests!(configured)).some((request) => request.pullRequestNumber === number),
+    ).toBeFalse();
+    repositories.clearReviewRequest(configured.id, number, "Review request is no longer active", job!.headSha);
+    expect(repositories.listOpenReviewRequests(configured.id)).toEqual([]);
+    return job!;
+  };
+  /** Every row of every table, without row identities and timestamps. */
+  const rows = () =>
+    Object.fromEntries(
+      database.sqlite
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .all()
+        .map(({ name }) => [
+          name,
+          database.sqlite
+            .query<Record<string, unknown>, []>(`SELECT * FROM "${name}"`)
+            .all()
+            .map((row) =>
+              JSON.stringify(
+                Object.fromEntries(Object.entries(row).filter(([key]) => key !== "id" && !key.endsWith("_at"))),
+              ),
+            )
+            .sort(),
+        ]),
+    );
   reset();
-  return { database, repositories, runtime, covered, admit, tally, readNumbers, reset };
+  return { database, repositories, runtime, covered, admit, reviewed, rows, tally, readNumbers, reset };
 }
 
 const outcome = (discovered: readonly CiObservation[]) =>
@@ -246,20 +292,21 @@ const outcome = (discovered: readonly CiObservation[]) =>
 
 test("a discovery pass reads uncovered self PRs without CI and skips covered heads entirely", async () => {
   const w = await world({
-    1: { author: "reviewer", requested: false, listedHead: head(1), failing: true }, // self, already reviewed
+    1: { author: "reviewer", requested: false, listedHead: head(1), failing: false }, // self, already reviewed
     2: { author: "reviewer", requested: false, listedHead: head(2), failing: true }, // self, not reviewed
     3: { author: "contributor", requested: false, listedHead: head(3), failing: true }, // not ours to review
     4: { author: "contributor", requested: true, listedHead: head(4), failing: true }, // review requested
   });
   try {
-    w.covered(1);
+    await w.reviewed(1);
+    w.reset();
     const discovered = await w.runtime.discoverOpenPullRequests!(configured);
     expect(outcome(discovered)).toEqual([
       { pullRequestNumber: 2, headSha: head(2), requestAuthority: "auto_self" },
       { pullRequestNumber: 4, headSha: head(4), requestAuthority: "assignment" },
     ]);
-    // Before: PR 1 and PR 2 each took pr view ×3 (before, CI confirm, after), the rollup
-    // query and a REST check-run detail for the failed check: 9 GraphQL + 6 REST in all.
+    // Before (618dafd): PR 1 and PR 2 each took pr view ×3 (before, CI confirm, after) and the
+    // rollup query, and PR 2's failed check a REST check-run detail: 9 GraphQL + 5 REST in all.
     expect(w.tally()).toEqual({ list: 1, pr_view: 3, reviews: 2, timeline: 1 });
     expect(w.readNumbers().sort()).toEqual([2, 4]);
     // The covered PR keeps its author metadata without a read.
@@ -429,6 +476,32 @@ test("a covered listed head is decided without reading the pull request, even if
       { pullRequestNumber: 2, headSha: head(2), requestAuthority: "auto_self" },
     ]);
     expect(w.readNumbers()).toEqual([2]);
+  } finally {
+    w.database.close();
+  }
+});
+
+// The read a skip saves also supplied description, base, draft and state. For a reviewed idle
+// self PR none of them changes what the pass writes: the parent commit, which reads, leaves the
+// same rows as this one, which does not.
+test.each([
+  ["description edited after the review", { body: "Edited body" }],
+  ["base retargeted", { listedBase: "c".repeat(40), remoteBase: "c".repeat(40) }],
+  ["base moved after listing", { remoteBase: "c".repeat(40) }],
+  ["listed as draft", { listedDraft: true }],
+  ["converted to draft after listing", { remoteDraft: true }],
+  ["closed after listing", { remoteState: "CLOSED" }],
+] as const)("a reviewed idle self PR writes nothing when %s", async (_, change) => {
+  const pulls: Record<number, Remote> = {
+    1: { author: "reviewer", requested: false, listedHead: head(1), body: "Body", failing: false },
+  };
+  const w = await world(pulls);
+  try {
+    await w.reviewed(1);
+    Object.assign(pulls[1]!, change);
+    const before = w.rows();
+    expect(await w.runtime.discoverOpenPullRequests!(configured)).toEqual([]);
+    expect(w.rows()).toEqual(before);
   } finally {
     w.database.close();
   }
