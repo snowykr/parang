@@ -2106,6 +2106,54 @@ test("a daemon pass writes about a conflict only from a read made in that pass",
   }
 });
 
+test("an edit that failed is written again as reserved by a pass that has not read the head, whatever was read since", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.conflict(7, head("a"));
+    await w.pass(START);
+    // The head conflicts with a new base, and the edit that says so fails on its way to GitHub.
+    w.at("05:48");
+    w.conflict(7, head("a"), head("d"));
+    w.reset();
+    w.hooks.patch = () => {
+      w.hooks.patch = undefined;
+      throw new GhApiError(1, "gh: Server Error (HTTP 502)");
+    };
+    await w.pass(new Date().toISOString());
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+    expect(w.comments[0]!.body).not.toContain("ddddddd");
+
+    // A later pass reads the head against another base and has no write left for it.
+    w.at("05:50");
+    w.conflict(7, head("a"), head("e"));
+
+    // The pass after that does not read the head. It owes GitHub the edit it reserved, and
+    // writes that one: the base read since is another pass's read, and stays out of it.
+    w.at("05:52");
+    w.reset();
+    await w.pass(new Date().toISOString());
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+    expect(w.comments[0]!.body).toBe(
+      body(
+        w.noticeId(FIRST_COMMENT_ID),
+        struckConflictEntry(head("a"), baseSha, "2026-12-06 05:46 UTC"),
+        conflictEntry(head("a"), head("d"), "2026-12-06 05:48 UTC"),
+      ),
+    );
+
+    // A pass that reads the head against that base writes about it.
+    w.conflict(7, head("a"), head("e"));
+    w.reset();
+    await w.pass(new Date().toISOString());
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+    expect(w.comments[0]!.body).toContain("- Base: `eeeeeee`");
+    expect(w.notices()).toMatchObject([{ state: "ACTIVE" }]);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("only a commit of a conflict whose read found no checks carries the mark", () => {
   const w = world();
   try {
