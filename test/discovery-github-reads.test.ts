@@ -48,6 +48,7 @@ interface Remote {
   listedDraft?: boolean;
   /** What PR reads return; defaults to the listing. */
   remoteBase?: string;
+  remoteRequested?: boolean;
   remoteDraft?: boolean;
   remoteState?: string;
   body?: string;
@@ -113,7 +114,7 @@ async function world(pulls: Record<number, Remote>) {
       return ok({
         number,
         author: { login: pull.author },
-        reviewRequests: pull.requested ? [{ __typename: "User", login: "reviewer" }] : [],
+        reviewRequests: (pull.remoteRequested ?? pull.requested) ? [{ __typename: "User", login: "reviewer" }] : [],
         headRefOid: sha,
         baseRefOid: pull.remoteBase ?? pull.listedBase ?? BASE,
         baseRefName: "main",
@@ -710,6 +711,9 @@ test.each([
   ["closed after a push", { remoteState: "CLOSED", remoteHead: head(40) }],
   ["a draft", { remoteDraft: true }],
   ["a draft against a base that moved", { remoteDraft: true, remoteBase: "c".repeat(40) }],
+  ["no longer asking the reviewer", { remoteRequested: false }],
+  ["no longer asking the reviewer, after a push", { remoteRequested: false, remoteHead: head(40) }],
+  ["no longer asking the reviewer, against a base that moved", { remoteRequested: false, remoteBase: "c".repeat(40) }],
 ] as const)("a requested pull request the read finds %s is gone, not moved", async (_, change) => {
   const pulls: Record<number, Remote> = {
     4: { author: "contributor", requested: true, listedHead: head(4), failing: false },

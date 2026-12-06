@@ -88,7 +88,7 @@ function world() {
       return comments.map((comment) => ({ ...comment }));
     },
   };
-  const pass = () =>
+  const pass = (undecided?: ReadonlySet<string>) =>
     processPullRequestNotices({
       repositories,
       gateway,
@@ -98,6 +98,7 @@ function world() {
       },
       signal: new AbortController().signal,
       logger: new StructuredLogger({ write: (entry) => logs.push(entry) }),
+      ...(undecided === undefined ? {} : { undecided }),
     });
   const request = (number: number, sha: string) =>
     repositories.upsertReviewRequest({
@@ -602,6 +603,47 @@ test("Fixed needs the pass and the review to belong to the repository's current 
     expect(w.comments[0]!.body).toContain("**Fixed.** CI passed on `aaaaaaa`");
   } finally {
     staleJob.database.close();
+  }
+});
+
+test("a pull request the pass left undecided gets no write, and no notice of it is ended, until a pass decides", async () => {
+  const w = world();
+  try {
+    for (const [number, sha] of [
+      [7, head("a")],
+      [8, head("b")],
+    ] as const) {
+      w.request(number, sha);
+      w.observe(number, sha, "FAILED", ["Test"]);
+    }
+    // The key is the pull request in its repository: the same number elsewhere does not count.
+    await w.pass(new Set([`${repository.id}:7`, "another-repository:8"]));
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 8 }]);
+    expect(w.notices().map(({ pull_request_number }) => pull_request_number)).toEqual([8]);
+    await w.pass();
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([
+      { kind: "post", number: 8 },
+      { kind: "post", number: 7 },
+    ]);
+    // An edit and an ending wait as well.
+    w.observe(7, head("a"), "FAILED", ["Lint", "Test"]);
+    w.repositories.clearReviewRequest(repository.id, 8, "Review request is no longer active", head("b"));
+    w.reset();
+    await w.pass(new Set([`${repository.id}:7`, `${repository.id}:8`]));
+    expect(w.calls).toEqual([]);
+    expect(w.notices().map(({ state }) => state)).toEqual(["ACTIVE", "ACTIVE"]);
+    await w.pass();
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "patch", number: 7 }]);
+    expect(
+      w
+        .notices()
+        .map(({ pull_request_number, state, closed_reason }) => ({ pull_request_number, state, closed_reason })),
+    ).toEqual([
+      { pull_request_number: 8, state: "ABANDONED", closed_reason: "ended" },
+      { pull_request_number: 7, state: "ACTIVE", closed_reason: null },
+    ]);
+  } finally {
+    w.database.close();
   }
 });
 
@@ -1235,11 +1277,11 @@ test("a rate-limited notice write waits for its own gate and never blocks discov
       ["Test"],
     );
     const signal = new AbortController().signal;
-    await runtime.processPullRequestNotices!(signal, new Date().toISOString());
+    await runtime.processPullRequestNotices!(signal, new Date().toISOString(), new Set());
     expect(calls).toEqual(["post"]);
     expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
     // The notice gate holds the next notice pass; discovery still lists.
-    await runtime.processPullRequestNotices!(signal, new Date().toISOString());
+    await runtime.processPullRequestNotices!(signal, new Date().toISOString(), new Set());
     await runtime.discoverOpenPullRequests!(repository);
     expect(calls).toEqual(["post", "list"]);
     expect(database.sqlite.query("SELECT state FROM pull_request_notices_v1").all()).toEqual([{ state: "POSTING" }]);
@@ -1314,7 +1356,7 @@ test("a PR already failing at the upgrade is commented on once a poll pass reads
       { status: "FAILED", failed_checks_json: null },
     ]);
     // Without names there is nothing true to say yet.
-    await runtime.processPullRequestNotices!(new AbortController().signal, new Date().toISOString());
+    await runtime.processPullRequestNotices!(new AbortController().signal, new Date().toISOString(), new Set());
     expect(posts).toEqual([]);
     expect(database.sqlite.query("SELECT id FROM pull_request_notices_v1").all()).toEqual([]);
 
