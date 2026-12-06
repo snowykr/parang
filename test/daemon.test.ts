@@ -1426,6 +1426,8 @@ for (const scheduling of ["disabled", "removed"] as const) {
         legacy.exec("COMMIT; PRAGMA foreign_keys = ON");
         database = new ParangDatabase(path, legacy);
         legacy = undefined;
+        // Today's repository code also reads v103's switch; it is dropped again before the upgrade.
+        database.sqlite.exec("ALTER TABLE repositories ADD COLUMN pr_notices INTEGER NOT NULL DEFAULT 1");
         let repositories = new Repositories(database);
         const settings = {
           ...repository,
@@ -1655,12 +1657,13 @@ for (const scheduling of ["disabled", "removed"] as const) {
             .all(),
         ).toEqual([]);
         expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+        database.sqlite.exec("ALTER TABLE repositories DROP COLUMN pr_notices");
         database.close();
         database = undefined;
 
         database = new ParangDatabase(path);
         repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(102);
+        expect(SCHEMA_VERSION).toBe(103);
         expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
           version: SCHEMA_VERSION,
         });
@@ -1694,8 +1697,12 @@ for (const scheduling of ["disabled", "removed"] as const) {
         expect(gjcReviewPolicyBinding()).toEqual(policyBinding);
         expect(gjcReviewPolicyDigest()).toBe(policyDigest);
         expect(ciAuthorizationFingerprint(current, headSha, baseSha, checks)).toBe(ciFingerprint);
-        // v102 only adds the display-only approval flag, unset for existing rows.
-        const ciMigrated = (ciBefore as Record<string, unknown>[]).map((row) => ({ ...row, ci_approval_waiting: 0 }));
+        // v102 and v103 only add display-only columns, unset for existing rows.
+        const ciMigrated = (ciBefore as Record<string, unknown>[]).map((row) => ({
+          ...row,
+          ci_approval_waiting: 0,
+          failed_checks_json: null,
+        }));
         expect(database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciMigrated);
         expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(descriptionsBefore);
         expect(database.sqlite.query("SELECT * FROM review_requests ORDER BY pull_request_number").all()).toEqual(

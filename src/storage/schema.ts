@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 102;
+export const SCHEMA_VERSION = 103;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
 // exact execution claim is still live; the receipt's deferred FK forces the
@@ -3744,6 +3744,39 @@ DELETE FROM completed_review_snapshots WHERE rowid IN (
     // Display-only: the head's workflows await maintainer approval. CI status,
     // fingerprints and admission never read it.
     sql: "ALTER TABLE ci_snapshots ADD COLUMN ci_approval_waiting INTEGER NOT NULL DEFAULT 0 CHECK (ci_approval_waiting IN (0, 1));",
+  },
+  {
+    version: 103,
+    sql: `
+-- Display-only: the failing check names an observation saw, written with its
+-- snapshot. CI status, fingerprints and admission never read it.
+ALTER TABLE ci_snapshots ADD COLUMN failed_checks_json TEXT
+  CHECK (failed_checks_json IS NULL OR (json_valid(failed_checks_json) AND length(failed_checks_json) <= 16384));
+-- Per-repository switch for PR notices; scheduling and review identity never read it.
+ALTER TABLE repositories ADD COLUMN pr_notices INTEGER NOT NULL DEFAULT 1 CHECK (pr_notices IN (0, 1));
+-- One editable PR comment per pull request and kind. Notices report state;
+-- they never grant or revoke review authority.
+CREATE TABLE pull_request_notices_v1 (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (typeof(pull_request_number) = 'integer' AND pull_request_number > 0),
+  kind TEXT NOT NULL CHECK (kind IN ('ci_failed')),
+  state TEXT NOT NULL CHECK (state IN ('PENDING','POSTING','ACTIVE','RESOLVED','ABANDONED')),
+  entries_json TEXT NOT NULL CHECK (json_valid(entries_json) AND json_type(entries_json) = 'array'),
+  comment_id INTEGER CHECK (comment_id IS NULL OR (typeof(comment_id) = 'integer' AND comment_id > 0)),
+  publisher_user_id TEXT CHECK (publisher_user_id IS NULL OR (publisher_user_id GLOB '[1-9]*' AND publisher_user_id NOT GLOB '*[^0-9]*')),
+  applied_body_digest TEXT CHECK (applied_body_digest IS NULL OR (length(applied_body_digest) = 64 AND applied_body_digest NOT GLOB '*[^0-9a-f]*')),
+  closed_reason TEXT,
+  created_at TEXT NOT NULL CHECK (julianday(created_at) IS NOT NULL),
+  updated_at TEXT NOT NULL CHECK (julianday(updated_at) IS NOT NULL),
+  closed_at TEXT CHECK (closed_at IS NULL OR julianday(closed_at) IS NOT NULL),
+  CHECK ((state = 'ACTIVE' OR state = 'RESOLVED') = (comment_id IS NOT NULL) OR state = 'ABANDONED'),
+  CHECK ((state IN ('RESOLVED','ABANDONED')) = (closed_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX pull_request_notices_v1_open
+  ON pull_request_notices_v1(repository_id, pull_request_number, kind)
+  WHERE state IN ('PENDING','POSTING','ACTIVE');
+`,
   },
 ];
 /*

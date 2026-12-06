@@ -3594,6 +3594,7 @@ test("repository CI policy persists and permits a failing exact head without rev
         ...repository,
         enabled: true,
         listed: true,
+        prNotices: true,
         useWebhook: false,
         ciSource: "rest_check_runs",
         webhookState: "disabled",

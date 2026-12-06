@@ -804,6 +804,8 @@ export interface RepositoryInput {
   readonly requiredCiChecks?: readonly string[];
   /** New automatic self admission defaults ON; OFF leaves admitted work intact. */
   readonly autoSelfReview?: boolean;
+  /** CI-failed PR comments; display only, never review identity or scheduling. */
+  readonly prNotices?: boolean;
 
   readonly reviewConfigId?: string;
   /** Current controller policy identity; omitted only by legacy fixtures. */
@@ -951,6 +953,107 @@ export interface DashboardCardBase {
   readonly unresolvedPost?: boolean;
   /** Durable publication boundary state, when publication rather than request admission owns the card. */
   readonly publicationState?: PublicationIntentState;
+}
+
+/** A PR notice shows at most this many failing check names, each at most this many characters. */
+export const NOTICE_CHECK_NAME_LIMIT = 20;
+export const NOTICE_CHECK_NAME_MAX_LENGTH = 100;
+
+/** Failing check names one CI observation saw, bounded for display. Never CI or admission authority. */
+export interface FailedCheckNames {
+  readonly names: readonly string[];
+  /** Distinct failing checks, including any beyond the display limit. */
+  readonly total: number;
+}
+
+/** Distinct, sorted and bounded names; undefined when there are none. */
+export function boundedFailedCheckNames(names: readonly string[] | undefined): FailedCheckNames | undefined {
+  if (names === undefined) return undefined;
+  const distinct = [
+    ...new Set(
+      names
+        .map((name) =>
+          [
+            ...name
+              .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+              .replace(/\s+/g, " ")
+              .trim(),
+          ]
+            .slice(0, NOTICE_CHECK_NAME_MAX_LENGTH)
+            .join(""),
+        )
+        .filter((name) => name.length > 0),
+    ),
+  ].sort();
+  if (distinct.length === 0) return undefined;
+  return { names: distinct.slice(0, NOTICE_CHECK_NAME_LIMIT), total: distinct.length };
+}
+
+export function parseFailedCheckNames(json: string | null): FailedCheckNames | undefined {
+  if (json === null) return undefined;
+  const value = JSON.parse(json) as { names?: unknown; total?: unknown };
+  if (
+    !Array.isArray(value.names) ||
+    value.names.length === 0 ||
+    !value.names.every((name) => typeof name === "string") ||
+    typeof value.total !== "number"
+  )
+    return undefined;
+  return { names: value.names as string[], total: value.total };
+}
+
+/** One dated statement of a PR notice; every entry was true when it was written. */
+export type PullRequestNoticeEntry =
+  | {
+      readonly kind: "ci_failed";
+      readonly headSha: string;
+      readonly snapshotId: string;
+      readonly observedAt: string;
+      readonly checks: FailedCheckNames;
+    }
+  | {
+      readonly kind: "fixed";
+      readonly headSha: string;
+      readonly snapshotId: string;
+      readonly observedAt: string;
+      readonly review: "queued" | "running" | "done";
+    };
+
+export type PullRequestNoticeState = "PENDING" | "POSTING" | "ACTIVE" | "RESOLVED" | "ABANDONED";
+
+/** An open PR notice: one editable issue comment per pull request and kind. */
+export interface PullRequestNotice {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly pullRequestNumber: number;
+  readonly kind: "ci_failed";
+  readonly state: PullRequestNoticeState;
+  readonly entries: readonly PullRequestNoticeEntry[];
+  readonly commentId?: number;
+  readonly publisherUserId?: string;
+  readonly appliedBodyDigest?: string;
+}
+
+/** What committed state says about one pull request's CI-failed notice. */
+export interface PullRequestNoticeSubject {
+  readonly repositoryId: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly pullRequestNumber: number;
+  /** The pull request's latest CI observation, re-checked before every GitHub write. */
+  readonly cursor: string | null;
+  readonly notice?: PullRequestNotice;
+  /** The dashboard's CI failed card holds for a waiting request, with at least one failing name. */
+  readonly failing?: Extract<PullRequestNoticeEntry, { kind: "ci_failed" }>;
+  /** The latest head passed with nothing running and a review exists for it. */
+  readonly fixed?: Extract<PullRequestNoticeEntry, { kind: "fixed" }>;
+  /**
+   * Tracking stops without an edit. `repository`: removed, off, unlisted, switch off or CI no
+   * longer required; it outranks `fixed`. `pull_request`: closed, no open request, or stopped.
+   */
+  readonly ending?: "repository" | "pull_request";
 }
 
 export const WAITING_MERGEABILITY_POLL_INTERVAL_MS = 30_000;

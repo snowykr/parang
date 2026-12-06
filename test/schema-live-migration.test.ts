@@ -221,20 +221,27 @@ for (const failUpgrade of [false, true]) {
           repositoriesBefore.map(({ comment_on_self_review: _removed, ...row }) => row),
         );
         expect(() => database!.sqlite.query("SELECT comment_on_self_review FROM repositories").all()).toThrow();
-        expect(new Repositories(database).getRepository(repositoryId)).toMatchObject({
-          autoSelfReview: false,
-          enabled: false,
-          listed: false,
-          defaultBranch: "trunk",
-          reviewConfigId,
-          policyDigest: identity.policyDigest,
-          githubHost: "github.com",
-          requirePassedCi: true,
-          requiredCiChecks: ["Build"],
-          useWebhook: true,
-          ciSource: "graphql_status_check_rollup",
-          webhookId: 42,
-          webhookUrl: "https://parang.example/hook",
+        // Read the v97 row directly: today's repository code also reads v103's switch.
+        expect(
+          database.sqlite
+            .query(
+              "SELECT auto_self_review, enabled, listed, default_branch, review_config_id, policy_digest, github_host, require_passed_ci, required_ci_checks, use_webhook, ci_source, webhook_id, webhook_url FROM repositories WHERE id = ?",
+            )
+            .get(repositoryId),
+        ).toEqual({
+          auto_self_review: 0,
+          enabled: 0,
+          listed: 0,
+          default_branch: "trunk",
+          review_config_id: reviewConfigId,
+          policy_digest: identity.policyDigest,
+          github_host: "github.com",
+          require_passed_ci: 1,
+          required_ci_checks: JSON.stringify(["Build"]),
+          use_webhook: 1,
+          ci_source: "graphql_status_check_rollup",
+          webhook_id: 42,
+          webhook_url: "https://parang.example/hook",
         });
         expect(
           database.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 96 ORDER BY version").all(),
@@ -364,6 +371,8 @@ test("v94-v96 enable existing rows without admission and preserve native jobs an
         migrated.sqlite.exec("UPDATE review_jobs SET request_authority='invalid' WHERE id='manual'"),
       ).toThrow();
       expect(() => migrated.sqlite.exec("UPDATE repositories SET auto_self_review=2 WHERE id='listed'")).toThrow();
+      // Today's repository code also reads v103's switch; it is dropped again before the upgrade below.
+      migrated.sqlite.exec("ALTER TABLE repositories ADD COLUMN pr_notices INTEGER NOT NULL DEFAULT 1");
       const repositories = new Repositories(migrated);
       const listed = repositories.getRepository("listed")!;
       repositories.upsertRepository({ ...listed, autoSelfReview: false });
@@ -382,6 +391,7 @@ test("v94-v96 enable existing rows without admission and preserve native jobs an
         }),
       ).toBe(true);
       expect(repositories.getRepository("new")?.autoSelfReview).toBe(true);
+      migrated.sqlite.exec("ALTER TABLE repositories DROP COLUMN pr_notices");
       jobsBeforeLatest = migrated.sqlite.query("SELECT rowid, * FROM review_jobs ORDER BY id").all();
     } finally {
       migrated.close();
@@ -1618,6 +1628,7 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         review_config_id: null,
         policy_digest: null,
         ci_approval_waiting: 0,
+        failed_checks_json: null,
       });
       const repositories = new Repositories(migrated);
       repositories.upsertReviewRequest({
@@ -1697,10 +1708,14 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
     const migrated = new ParangDatabase(path);
     try {
       expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 102,
+        version: SCHEMA_VERSION,
       });
       expect(migrated.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(
-        snapshotsBefore.map((row) => ({ ...(row as Record<string, unknown>), ci_approval_waiting: 0 })),
+        snapshotsBefore.map((row) => ({
+          ...(row as Record<string, unknown>),
+          ci_approval_waiting: 0,
+          failed_checks_json: null,
+        })),
       );
       const repositories = new Repositories(migrated);
       repositories.upsertReviewRequest({
@@ -2108,9 +2123,11 @@ test("v101 keeps only the first and last row of each run of identical completed-
         );
       before = readers(seeded);
       expect(readers(seeded)).toEqual(before);
-      // The seeded history is a v100 database: v101 has no DDL; undo v102's column.
+      // The seeded history is a v100 database: v101 has no DDL; undo v102's and v103's objects.
       seeded.sqlite.exec(
-        "ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting; DELETE FROM schema_migrations WHERE version >= 101",
+        `DROP TABLE pull_request_notices_v1; ALTER TABLE repositories DROP COLUMN pr_notices;
+        ALTER TABLE ci_snapshots DROP COLUMN failed_checks_json; ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting;
+        DELETE FROM schema_migrations WHERE version >= 101`,
       );
     } finally {
       seeded.close();
@@ -2222,7 +2239,9 @@ test("v101 keeps an observation that differs in one field from its neighbours an
       row("rowid-1", 200, "2026-11-01T00:02:00.000Z", approved);
       row("rowid-2", 200, "2026-11-01T00:01:00.000Z", approved);
       seeded.sqlite.exec(
-        "ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting; DELETE FROM schema_migrations WHERE version >= 101",
+        `DROP TABLE pull_request_notices_v1; ALTER TABLE repositories DROP COLUMN pr_notices;
+        ALTER TABLE ci_snapshots DROP COLUMN failed_checks_json; ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting;
+        DELETE FROM schema_migrations WHERE version >= 101`,
       );
     } finally {
       seeded.close();
