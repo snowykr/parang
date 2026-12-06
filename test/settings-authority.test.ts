@@ -493,7 +493,7 @@ test("dashboard scheduling, CI source and required checks are saved and survive 
       status: 400,
       body: {
         error:
-          "repositoryId and one of enabled, requirePassedCi, autoSelfReview, ciSource, requiredCiChecks are required",
+          "repositoryId and one of enabled, requirePassedCi, autoSelfReview, prNotices, ciSource, requiredCiChecks are required",
       },
     });
   }
