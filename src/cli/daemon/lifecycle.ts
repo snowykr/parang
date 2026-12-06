@@ -197,7 +197,7 @@ export interface ControlPlaneRuntime {
   readonly reconcilePublications?: () => Promise<void>;
   /** One bounded notice pass, tracked and cancelled with control reconciliation. */
   readonly processCheckoutPolicyNotices?: (signal: AbortSignal) => Promise<void>;
-  /** One bounded pass of CI-failed PR comments over committed state; idle passes call no GitHub API. */
+  /** One bounded pass of CI-failed and merge-conflict PR comments over committed state; idle passes call no GitHub API. */
   readonly processPullRequestNotices?: (signal: AbortSignal) => Promise<void>;
   /** Fresh authenticated assignment or self-authority for this exact head. */
   readonly automaticReviewEligibility?: (

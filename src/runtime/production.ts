@@ -1168,13 +1168,15 @@ async function createProductionRoleRuntime(
   };
   // `lifetimeMs` is the display lifetime the read was given (`CiReadOptions.waitingMergeabilityLifetimeMs`).
   // Every clear of that read is stamped with it too, so the polling order treats all reads alike.
+  // `mergeableObservedAt` is set only where the read itself reported the head MERGEABLE.
   const clearWaitingDisplay = (
     authority: WaitingMergeabilityAuthority | undefined,
     lifetimeMs: number | undefined,
+    mergeableObservedAt?: string,
   ): void => {
     if (!authority) return;
     try {
-      options.repositories.clearWaitingMergeabilityIfCurrent(authority, lifetimeMs);
+      options.repositories.clearWaitingMergeabilityIfCurrent(authority, lifetimeMs, mergeableObservedAt);
     } catch (error) {
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
@@ -1203,7 +1205,8 @@ async function createProductionRoleRuntime(
       return {};
     }
     if (pr.mergeable !== "CONFLICTING") {
-      clearWaitingDisplay(authority, lifetimeMs);
+      // UNKNOWN (GitHub is still computing) clears the conflict without saying there is none.
+      clearWaitingDisplay(authority, lifetimeMs, pr.mergeable === "MERGEABLE" ? observedAt : undefined);
       return { waitingMergeabilityObserved: true };
     }
     return {
