@@ -678,3 +678,37 @@ test("a comment that bumps a PR's updated_at costs a light pass no read and neve
     w.database.close();
   }
 });
+
+test.each([
+  "refreshCi",
+  "refreshCiBatch",
+] as const)("a real %s read stores the failing check names a CI-failed notice reports", async (read) => {
+  const w = await world({ 4: { author: "contributor", requested: true, listedHead: head(4), failing: true } });
+  try {
+    const [request] = await w.runtime.discoverOpenPullRequests!(configured);
+    w.repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 4,
+      headSha: head(4),
+      source: "poll",
+      requestAuthority: "assignment",
+      requestEpoch: request!.requestEpoch!,
+    });
+    const observation =
+      read === "refreshCi"
+        ? await w.runtime.refreshCi(configured, 4, head(4))
+        : (await w.runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 4, headSha: head(4) }])).get(
+            `4:${head(4)}`,
+          );
+    expect(observation).toMatchObject({ status: "FAILED", failedChecks: [{ name: "CI" }] });
+    processCiObservation(w.repositories, observation!);
+    expect(
+      w.database.sqlite.query("SELECT failed_checks_json FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+    ).toEqual({ failed_checks_json: JSON.stringify({ names: ["CI"], total: 1 }) });
+    expect(w.repositories.pullRequestNoticeSubjects()).toMatchObject([
+      { pullRequestNumber: 4, failing: { headSha: head(4), checks: { names: ["CI"], total: 1 } } },
+    ]);
+  } finally {
+    w.database.close();
+  }
+});
