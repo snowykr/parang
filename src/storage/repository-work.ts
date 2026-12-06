@@ -4258,17 +4258,21 @@ export class RepositoryWork extends RepositoryLifecycle {
   /**
    * Every pull request and notice kind whose notice is open or due, judged from committed
    * state only. Notices report state; nothing here grants or revokes review authority.
+   * `conflictReadSince` is when the daemon's pass began: a conflict read before it is not due.
    */
-  pullRequestNoticeSubjects(): readonly PullRequestNoticeSubject[] {
-    return this.derivePullRequestNoticeSubjects();
+  pullRequestNoticeSubjects(conflictReadSince?: string): readonly PullRequestNoticeSubject[] {
+    return this.derivePullRequestNoticeSubjects(undefined, conflictReadSince);
   }
 
   /** `only` narrows the result to one pull request and kind; the committed state read is the same. */
-  private derivePullRequestNoticeSubjects(only?: {
-    readonly repositoryId: string;
-    readonly pullRequestNumber: number;
-    readonly kind: PullRequestNoticeKind;
-  }): readonly PullRequestNoticeSubject[] {
+  private derivePullRequestNoticeSubjects(
+    only?: {
+      readonly repositoryId: string;
+      readonly pullRequestNumber: number;
+      readonly kind: PullRequestNoticeKind;
+    },
+    conflictReadSince?: string,
+  ): readonly PullRequestNoticeSubject[] {
     const notices = this.database.sqlite
       .query<PullRequestNoticeRow, []>(
         `${PULL_REQUEST_NOTICE_SELECT} WHERE notices.state IN ('PENDING','POSTING','ACTIVE') ORDER BY notices.rowid`,
@@ -4414,7 +4418,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       // row says so. A row a read of the pull request alone committed does not, and neither
       // does one whose read found any check, whatever its state. The latest snapshot must
       // still agree: a later read that found checks, or workflows waiting for a maintainer's
-      // approval, says otherwise.
+      // approval, says otherwise. And the read belongs to the pass that writes: a row can
+      // outlive the pass that committed it, and no pass has to read a waiting head again.
       const conflicting =
         switchedOn &&
         request &&
@@ -4422,6 +4427,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         conflict !== undefined &&
         conflict.headSha.toLowerCase() === request.head_sha.toLowerCase() &&
         display?.no_checks === 1 &&
+        (conflictReadSince === undefined || conflict.mergeabilityObservedAt >= conflictReadSince) &&
         latest &&
         latest.head_sha.toLowerCase() === request.head_sha.toLowerCase() &&
         latest.status === "PENDING" &&
@@ -4557,8 +4563,9 @@ export class RepositoryWork extends RepositoryLifecycle {
   private decidePullRequestNoticeEntries(
     notice: PullRequestNotice,
     decide: PullRequestNoticeDecision,
+    conflictReadSince: string | undefined,
   ): readonly PullRequestNoticeEntry[] | undefined {
-    const [subject] = this.derivePullRequestNoticeSubjects(notice);
+    const [subject] = this.derivePullRequestNoticeSubjects(notice, conflictReadSince);
     return subject === undefined ? undefined : decide(subject);
   }
 
@@ -4601,11 +4608,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     id: string,
     publisherUserId: string,
     decide: PullRequestNoticeDecision,
+    conflictReadSince?: string,
   ): PullRequestNotice | undefined {
     return this.database.transaction(() => {
       const notice = this.pullRequestNotice(id);
       if (!notice || (notice.state !== "PENDING" && notice.state !== "POSTING")) return undefined;
-      const entries = this.decidePullRequestNoticeEntries(notice, decide);
+      const entries = this.decidePullRequestNoticeEntries(notice, decide, conflictReadSince);
       if (entries === undefined) return undefined;
       this.database.sqlite
         .query(
@@ -4628,11 +4636,15 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Stores the entries a PATCH is about to apply, chosen as `beginPullRequestNoticePost` chooses them. */
-  beginPullRequestNoticePatch(id: string, decide: PullRequestNoticeDecision): PullRequestNotice | undefined {
+  beginPullRequestNoticePatch(
+    id: string,
+    decide: PullRequestNoticeDecision,
+    conflictReadSince?: string,
+  ): PullRequestNotice | undefined {
     return this.database.transaction(() => {
       const notice = this.pullRequestNotice(id);
       if (!notice || notice.state !== "ACTIVE") return undefined;
-      const entries = this.decidePullRequestNoticeEntries(notice, decide);
+      const entries = this.decidePullRequestNoticeEntries(notice, decide, conflictReadSince);
       if (entries === undefined) return undefined;
       this.database.sqlite
         .query("UPDATE pull_request_notices_v1 SET entries_json = ?, updated_at = ? WHERE id = ?")

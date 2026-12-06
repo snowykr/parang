@@ -100,7 +100,8 @@ function world() {
       return comments.map((comment) => ({ ...comment }));
     },
   };
-  const pass = () =>
+  /** One notice pass; `since` is when the daemon pass that runs it began. */
+  const pass = (since?: string) =>
     processPullRequestNotices({
       repositories,
       gateway,
@@ -109,6 +110,7 @@ function world() {
         return PUBLISHER;
       },
       signal: new AbortController().signal,
+      ...(since === undefined ? {} : { conflictReadSince: since }),
       logger: new StructuredLogger({ write: (entry) => logs.push(entry) }),
     });
   const request = (number: number, sha: string) =>
@@ -549,8 +551,12 @@ test("a review asked for by hand before the reviewer was asked again gets no con
       requestedAt: new Date().toISOString(),
     });
     expect(w.cardKind(7)).toBe("REQUESTED_AWAITING_CI");
-    w.conflict(7, head("a"));
-    expect(w.cardKind(7)).toBe("CONFLICTING");
+    // A read finds the conflict and no checks. The CI state it finds is the one already stored.
+    w.tag(7, head("a"), baseSha, true);
+    // The tag is on the request's card, not on the queued review's.
+    const card = w.repositories.dashboardStatus().cards.find(({ pullRequestNumber }) => pullRequestNumber === 7);
+    expect(card).toMatchObject({ kind: "CONFLICTING", ciStatus: "PENDING" });
+    expect(card).not.toHaveProperty("jobId");
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
     await w.pass();
     expect(w.calls).toEqual([]);
@@ -2024,6 +2030,60 @@ test("a conflict POST that may have reached GitHub is settled by its marker, als
     } finally {
       w.database.close();
     }
+  }
+});
+
+test("a daemon pass writes about a conflict only from a read made in that pass", async () => {
+  const w = world();
+  try {
+    const due = (since: string) =>
+      w.repositories.pullRequestNoticeSubjects(since).map(({ conflicting }) => conflicting !== undefined);
+    w.request(7, head("a"));
+    w.conflict(7, head("a"));
+    // The read was made at 05:46:30. A pass that began then, or earlier, counts it.
+    expect(due("2026-12-06T05:46:00.000Z")).toEqual([true]);
+    expect(due(START)).toEqual([true]);
+    expect(due("2026-12-06T05:46:30.001Z")).toEqual([]);
+
+    // The next pass reads neither the head's checks nor its pull request: the row is as the
+    // earlier pass left it, still current and still marked, and nothing is written from it.
+    w.at("05:48");
+    expect(w.display(7)).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1 });
+    await w.pass(new Date().toISOString());
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toEqual([]);
+
+    // A pass whose own read finds the conflict and no checks writes, although an older read
+    // is committed over the row between the listing and the reservation of the write.
+    w.at("05:50");
+    w.conflict(7, head("a"));
+    w.hooks.publisher = () => {
+      w.hooks.publisher = undefined;
+      w.at("05:49");
+      w.tag(7, head("a"), baseSha, true);
+      w.at("05:50");
+    };
+    await w.pass("2026-12-06T05:50:00.000Z");
+    expect(w.calls).toEqual([]);
+    expect(w.display(7)).toMatchObject({ no_checks: 1, observed_at: "2026-12-06T05:49:00.000Z" });
+
+    w.conflict(7, head("a"));
+    await w.pass("2026-12-06T05:50:00.000Z");
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
+    expect(w.calls[0]!.body).toContain("- Observed: 2026-12-06 05:50 UTC");
+
+    // An edit follows the same rule: a new base read before the pass began waits for a read in a pass.
+    w.at("05:52");
+    w.conflict(7, head("a"), head("d"));
+    w.reset();
+    w.at("05:54");
+    await w.pass(new Date().toISOString());
+    expect(w.calls).toEqual([]);
+    w.conflict(7, head("a"), head("d"));
+    await w.pass(new Date().toISOString());
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+  } finally {
+    w.database.close();
   }
 });
 

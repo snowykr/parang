@@ -2734,7 +2734,7 @@ async function createProductionRoleRuntime(
   return {
     githubLogin: viewer.login,
     rateLimitGate: startupGate,
-    async processPullRequestNotices(signal: AbortSignal): Promise<void> {
+    async processPullRequestNotices(signal: AbortSignal, passStartedAt: string): Promise<void> {
       if (signal.aborted || startupGate.isBlocked()) return;
       const gateway =
         options.seams?.gateway ??
@@ -2767,6 +2767,7 @@ async function createProductionRoleRuntime(
           return viewer.id;
         },
         signal,
+        conflictReadSince: passStartedAt,
       });
     },
     async processCheckoutPolicyNotices(signal: AbortSignal): Promise<void> {

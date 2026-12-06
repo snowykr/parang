@@ -181,6 +181,11 @@ export interface PullRequestNoticeOptions {
   /** The authenticated account's stable user id, read only when a notice needs a write. */
   readonly publisherUserId: () => Promise<string>;
   readonly signal: AbortSignal;
+  /**
+   * When the daemon's pass began. A merge conflict counts only when its read was made since:
+   * a conflict an earlier pass read is not written about until a pass reads it again.
+   */
+  readonly conflictReadSince?: string;
   readonly writeLimit?: number;
   readonly logger?: StructuredLogger;
 }
@@ -191,7 +196,7 @@ export interface PullRequestNoticeOptions {
  * makes at most `writeLimit` of them, and a failed write waits for the next pass.
  */
 export async function processPullRequestNotices(options: PullRequestNoticeOptions): Promise<void> {
-  const { repositories, gateway, signal } = options;
+  const { repositories, gateway, signal, conflictReadSince } = options;
   const writeLimit = options.writeLimit ?? PULL_REQUEST_NOTICE_WRITE_LIMIT;
   const logger = options.logger ?? new StructuredLogger();
   let writes = 0;
@@ -249,8 +254,11 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
       }
       if (!canCall()) return;
       const user = await publisherUserId();
-      const begun = repositories.beginPullRequestNoticePost(notice.id, user, (current) =>
-        unchanged(first, firstNoticeEntries(current)),
+      const begun = repositories.beginPullRequestNoticePost(
+        notice.id,
+        user,
+        (current) => unchanged(first, firstNoticeEntries(current)),
+        conflictReadSince,
       );
       if (!begun) return;
       const body = renderPullRequestNotice(begun);
@@ -280,8 +288,10 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
       return;
     if (!canCall()) return;
     const posted = notice;
-    const begun = repositories.beginPullRequestNoticePatch(notice.id, (current) =>
-      unchanged(entries, postedNoticeEntries(current.notice ?? posted, current)),
+    const begun = repositories.beginPullRequestNoticePatch(
+      notice.id,
+      (current) => unchanged(entries, postedNoticeEntries(current.notice ?? posted, current)),
+      conflictReadSince,
     );
     if (!begun || begun.commentId === undefined) return;
     const body = renderPullRequestNotice(begun);
@@ -297,7 +307,7 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
     repositories.completePullRequestNoticePatch(begun.id, sha256Hex(body));
   };
 
-  for (const subject of repositories.pullRequestNoticeSubjects()) {
+  for (const subject of repositories.pullRequestNoticeSubjects(conflictReadSince)) {
     if (signal.aborted) return;
     try {
       await handle(subject);

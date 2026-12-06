@@ -1073,7 +1073,8 @@ export interface PullRequestNoticeSubject {
    * The dashboard's CONFLICTING card holds for a waiting request, and the read that stored
    * the conflict also read the head's checks and found none at all. Nothing stored since says
    * otherwise: the pull request's latest snapshot is of that head, `PENDING` with nothing
-   * running and no workflow waiting for approval. The card under
+   * running and no workflow waiting for approval. For a daemon pass, that read was made in
+   * the pass itself. The card under
    * the tag must be the request waiting for CI, not a review already queued, and no review
    * asked for by hand is queued or running for the request's head.
    */

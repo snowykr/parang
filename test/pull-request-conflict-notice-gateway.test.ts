@@ -274,6 +274,10 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
         .get(number),
     card: (number: number) =>
       repositories.dashboardStatus().cards.find((candidate) => candidate.pullRequestNumber === number)?.kind,
+    /** Whether the pull request's card is a review job's; otherwise it is the request's. */
+    cardIsReview: (number: number) =>
+      "jobId" in
+      (repositories.dashboardStatus().cards.find((candidate) => candidate.pullRequestNumber === number) ?? {}),
     notices: () =>
       database.sqlite
         .query<{ pull_request_number: number; kind: string; state: string }, []>(
@@ -461,17 +465,61 @@ test("a head a review asked for by hand is queued for gets no conflict comment, 
       if (askedAgain) pulls[7]!.requestedAt = "2026-12-06T05:47:00Z";
       // The head has no check and now conflicts: the review asked for by hand runs all the same.
       pulls[7]!.mergeable = "CONFLICTING";
-      for (const time of ["05:48:30", "05:50:30", "05:52:30"]) await w.pass(time);
-      expect({ askedAgain, card: w.card(7), jobs: w.jobs() }).toEqual({
+      // Past the next full pass, which is the one that stores that the reviewer was asked again.
+      for (const time of ["05:48:30", "05:50:30", "05:52:30", "05:54:30", "05:56:30", "05:58:30"]) await w.pass(time);
+      // Asked again, the tag is on the request's card; otherwise on the queued review's.
+      expect({ askedAgain, card: w.card(7), review: w.cardIsReview(7), jobs: w.jobs() }).toEqual({
         askedAgain,
         card: "CONFLICTING",
+        review: !askedAgain,
         jobs: ["manual QUEUED"],
       });
+      expect(w.display(7)).toEqual({ mergeability: "CONFLICTING", no_checks: 1 });
       expect({ askedAgain, writes: w.writes, notices: w.notices() }).toEqual({ askedAgain, writes: [], notices: [] });
       expect({ unexpected: w.unexpected, diagnostics: w.diagnostics }).toEqual({ unexpected: [], diagnostics: [] });
     } finally {
       await w.close();
     }
+  }
+});
+
+test("with more waiting heads than a pass reads, every comment is posted in a pass that read its head's checks", async () => {
+  const numbers = Array.from({ length: 14 }, (_, index) => index + 1);
+  const sha = (number: number) => number.toString(16).padStart(2, "0").repeat(20);
+  const pulls: Record<number, Remote> = {};
+  for (const number of numbers) pulls[number] = { head: sha(number), mergeable: "CONFLICTING", rollup: null };
+  const w = await world(pulls);
+  try {
+    const posted = () => w.writes.map((write) => Number(write.slice("post #".length)));
+    // Startup reads every head's checks: fourteen comments are due, three are written.
+    expect(numbers.map((number) => w.display(number)?.no_checks)).toEqual(numbers.map(() => 1));
+    expect(posted()).toEqual([1, 2, 3]);
+
+    // While their comments wait, the conflict of #13 is resolved and a check starts on #14.
+    pulls[13]!.mergeable = "MERGEABLE";
+    pulls[14]!.rollup = [checkRun("CI", "IN_PROGRESS", null, 141)];
+
+    let minute = 48;
+    for (let pass = 0; pass < 12; pass += 1) {
+      const readsBefore = w.checksReads(numbers);
+      const writesBefore = w.writes.length;
+      await w.pass(
+        `${String(5 + Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}:30`,
+      );
+      minute += 2;
+      const readThisPass = numbers.filter((_, index) => w.checksReads(numbers)[index]! > readsBefore[index]!);
+      // A pass reads the checks of some heads only, and writes about none of the others,
+      // although their rows from an earlier pass are still current and marked.
+      for (const number of posted().slice(writesBefore)) expect(readThisPass).toContain(number);
+    }
+    // Every head that still conflicts without checks has its one comment; the two that
+    // changed while they waited have none.
+    expect(w.writes.every((write) => write.startsWith("post #"))).toBeTrue();
+    expect(posted().sort((left, right) => left - right)).toEqual(numbers.slice(0, 12));
+    expect(w.comments.map(({ number }) => number).sort((left, right) => left - right)).toEqual(numbers.slice(0, 12));
+    expect({ unexpected: w.unexpected, diagnostics: w.diagnostics }).toEqual({ unexpected: [], diagnostics: [] });
+  } finally {
+    await w.close();
   }
 });
 

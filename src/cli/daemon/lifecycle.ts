@@ -197,8 +197,12 @@ export interface ControlPlaneRuntime {
   readonly reconcilePublications?: () => Promise<void>;
   /** One bounded notice pass, tracked and cancelled with control reconciliation. */
   readonly processCheckoutPolicyNotices?: (signal: AbortSignal) => Promise<void>;
-  /** One bounded pass of CI-failed and merge-conflict PR comments over committed state; idle passes call no GitHub API. */
-  readonly processPullRequestNotices?: (signal: AbortSignal) => Promise<void>;
+  /**
+   * One bounded pass of CI-failed and merge-conflict PR comments over committed state; idle
+   * passes call no GitHub API. `passStartedAt` is when the pass that calls it began: a merge
+   * conflict is written about only from a read made in that pass.
+   */
+  readonly processPullRequestNotices?: (signal: AbortSignal, passStartedAt: string) => Promise<void>;
   /** Fresh authenticated assignment or self-authority for this exact head. */
   readonly automaticReviewEligibility?: (
     repository: RepositoryConfig,
@@ -1086,6 +1090,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
     displayedThisPass.clear();
+    const passStartedAt = new Date().toISOString();
     try {
       if (runtime.rateLimitGate?.isBlocked()) {
         runtime.metrics?.githubBlockedSeconds(
@@ -1101,7 +1106,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       await observeIndependently(() => refreshPendingCi(refreshedExactHeads, force));
       await observeIndependently(refreshWaitingDisplays);
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
-        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal));
+        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt));
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } catch (error) {
@@ -1117,6 +1122,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     try {
       const refreshedExactHeads = new Set<string>();
       displayedThisPass.clear();
+      const passStartedAt = new Date().toISOString();
       if (!runtime.rateLimitGate?.isBlocked() && runtime.reconcilePublications)
         await observeIndependently(runtime.reconcilePublications);
       await observeIndependently(refreshCompletedReviews);
@@ -1124,7 +1130,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       await observeIndependently(() => refreshPendingCi(refreshedExactHeads));
       await observeIndependently(refreshWaitingDisplays);
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
-        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal));
+        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt));
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } finally {

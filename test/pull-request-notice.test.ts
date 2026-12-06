@@ -1235,11 +1235,11 @@ test("a rate-limited notice write waits for its own gate and never blocks discov
       ["Test"],
     );
     const signal = new AbortController().signal;
-    await runtime.processPullRequestNotices!(signal);
+    await runtime.processPullRequestNotices!(signal, new Date().toISOString());
     expect(calls).toEqual(["post"]);
     expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
     // The notice gate holds the next notice pass; discovery still lists.
-    await runtime.processPullRequestNotices!(signal);
+    await runtime.processPullRequestNotices!(signal, new Date().toISOString());
     await runtime.discoverOpenPullRequests!(repository);
     expect(calls).toEqual(["post", "list"]);
     expect(database.sqlite.query("SELECT state FROM pull_request_notices_v1").all()).toEqual([{ state: "POSTING" }]);
@@ -1314,7 +1314,7 @@ test("a PR already failing at the upgrade is commented on once a poll pass reads
       { status: "FAILED", failed_checks_json: null },
     ]);
     // Without names there is nothing true to say yet.
-    await runtime.processPullRequestNotices!(new AbortController().signal);
+    await runtime.processPullRequestNotices!(new AbortController().signal, new Date().toISOString());
     expect(posts).toEqual([]);
     expect(database.sqlite.query("SELECT id FROM pull_request_notices_v1").all()).toEqual([]);
 
