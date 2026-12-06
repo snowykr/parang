@@ -65,6 +65,10 @@ Registered repositories discover the authenticated GitHub account's own OPEN, no
 
 Turning it OFF stops only new automatic self admissions; admitted queued/running reviews and their retries continue, including through review-identity reconciliation. It does not bypass genuine account/host identity, request, head/base/description or CI safety checks. Relisting preserves saved policy, including later OFF. Self-authored reviews always use native `COMMENT`; an explicit manual request for your own PR works with auto self-review OFF. Genuine GitHub review requests remain independent of this scheduling switch. A positively verified COMMENT completion covers that account/host/exact head across restarts, toggles and metadata changes; new commits are eligible. Repository settings do not belong in TOML.
 
+### CI-failed PR notices
+
+When a requested review waits because the pull request's CI failed, Parang says so on the pull request, from the account it already uses: one issue comment with the head, the observation time and the failing checks. It edits that comment when a new head also fails or the failing set changes, and adds **Fixed** once CI passes and a review exists for the head. Other endings stop tracking without an edit. **PR notices** (`prNotices`) is a per-repository switch in Settings, default ON, also changed with `parang repo update <id> --pr-notices true|false`; it never changes reviews. After the upgrade, the first pass comments on every pull request then waiting on failed CI. See [CI-failed PR notices](docs/architecture.md#ci-failed-pr-notices).
+
 ### Review coverage
 
 The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes. These are coverage requirements, not finding quotas: the prompt asks for **real defects supported by evidence**, not a complaint for every category.

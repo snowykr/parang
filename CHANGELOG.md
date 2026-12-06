@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Added
+
+- Tell the author on the pull request itself when its requested review waits because CI failed. Parang posts one issue comment from the account it already uses, naming the head, the observation time and the failing checks, and edits that comment as the state changes: a new failing head or a different failing set strikes the earlier entries through and adds one (the last 5 are kept), and a **Fixed** entry is added once CI passes on the current head and a review exists for it, saying whether that review is queued, running or done. Other endings (closed, merged, draft, request removed, Stop, automatic reviews or the switch off) stop tracking without editing, because every entry was true when it was written; a comment deleted on GitHub is not posted again for the same head. A comment is posted only for an `assignment` or `auto_self` request in a repository that requires passed CI, with settled `FAILED` CI and at least one failing check name; check names are escaped inside `<code>`, capped at 100 characters and at 20 names. Each repository has a **PR notices** switch, default ON, in Settings and as `parang repo update <id> --pr-notices true|false`; it is kept out of review identity. An idle or unchanged pass calls no GitHub API, a pass makes at most 3 comment writes, and a rate-limited write waits for the next pass without pausing discovery. The first pass after the upgrade comments on every pull request then waiting on failed CI, including pull requests in other people's repositories. Schema 103 stores the failing check names with each CI snapshot, the switch, and the notice rows (#216).
+
 ## [0.3.3] - 2026-12-06
 
 ### Added
