@@ -98,6 +98,15 @@ export function persistWaitingMergeability(repositories: Repositories, observati
   }
 }
 
+/** Display-only names stored with the snapshot, in the same cursor-checked write. */
+export function failedCheckNames(observation: Pick<CiObservation, "failedChecks">): {
+  readonly failedCheckNames?: readonly string[];
+} {
+  return observation.failedChecks === undefined
+    ? {}
+    : { failedCheckNames: observation.failedChecks.map((check) => check.name) };
+}
+
 /** Retains captured evidence only while its PR-wide CI cursor is current. */
 export function persistCiObservationSnapshot(
   repositories: Repositories,
@@ -111,6 +120,7 @@ export function persistCiObservationSnapshot(
     ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
     running: observation.running === true,
     ciApprovalWaiting: observation.ciApprovalWaiting === true,
+    ...failedCheckNames(observation),
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
@@ -247,6 +257,7 @@ export function processCiObservation(
     ...(identity === undefined ? {} : { identity }),
     running: observation.running === true,
     ciApprovalWaiting: observation.ciApprovalWaiting === true,
+    ...failedCheckNames(observation),
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),

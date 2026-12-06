@@ -50,6 +50,7 @@ import {
 } from "../workers/checkout-policy-notice.js";
 import { type CiObservation, captureWaitingMergeability, processCiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
+import { processPullRequestNotices } from "../workers/pull-request-notice.js";
 import { REVIEW_WORKER_SHUTDOWN } from "../workers/scheduler.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import {
@@ -1498,6 +1499,9 @@ async function createProductionRoleRuntime(
       status === "MERGED" ? "Pull request was merged" : "Pull request was closed",
     );
   };
+  // PR notice writes trip their own gate: a secondary limit on comment creation
+  // waits for the next notice pass and never pauses discovery.
+  const pullRequestNoticeGate = new RateLimitGate();
   // Both analysis and notice reads share the authenticated gateway, rate gate
   // and caller's shutdown signal; notices never start a review subprocess.
   const boundGateway = (signal: AbortSignal): GhGateway =>
@@ -2703,6 +2707,41 @@ async function createProductionRoleRuntime(
   return {
     githubLogin: viewer.login,
     rateLimitGate: startupGate,
+    async processPullRequestNotices(signal: AbortSignal): Promise<void> {
+      if (signal.aborted || startupGate.isBlocked()) return;
+      const gateway =
+        options.seams?.gateway ??
+        createGhGateway(
+          credential,
+          async (request) => {
+            try {
+              return await runner({ ...request, signal });
+            } catch (error) {
+              if (error instanceof CommandNotStartedError) throw error.cause;
+              throw error;
+            }
+          },
+          environment,
+          pullRequestNoticeGate,
+        );
+      const { createIssueComment, updateIssueComment, listIssueComments } = gateway;
+      if (!createIssueComment || !updateIssueComment || !listIssueComments) return;
+      await processPullRequestNotices({
+        repositories: options.repositories,
+        gateway: {
+          createIssueComment,
+          updateIssueComment,
+          listIssueComments,
+          ...(gateway.rateLimitGate === undefined ? {} : { rateLimitGate: gateway.rateLimitGate }),
+        },
+        publisherUserId: async () => {
+          await ensureSelfIdentity(boundGateway(signal));
+          if (viewer.id === undefined) throw new Error("The GitHub USER id is not verified yet");
+          return viewer.id;
+        },
+        signal,
+      });
+    },
     async processCheckoutPolicyNotices(signal: AbortSignal): Promise<void> {
       if (signal.aborted || startupGate.isBlocked()) return;
       // Snapshot recovery first: a newly fenced/ambiguous delivery gets no

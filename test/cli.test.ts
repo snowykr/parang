@@ -476,6 +476,23 @@ test("auto-self policy option accepts only exact booleans before control access"
   for (const line of output.stderr) expect(JSON.parse(line).error.code).toBe("USAGE");
 });
 
+test("the PR notice switch is a repo update boolean", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  for (const raw of ["false", "true"])
+    expect(await runCli(["repo", "update", "widget", "--pr-notices", raw, "--json"], { control, io: output.io })).toBe(
+      0,
+    );
+  expect(calls).toEqual([
+    { operation: "repo.update", input: { id: "widget", patch: { prNotices: false } } },
+    { operation: "repo.update", input: { id: "widget", patch: { prNotices: true } } },
+  ]);
+  expect(await runCli(["repo", "update", "widget", "--pr-notices", "off", "--json"], { control, io: output.io })).toBe(
+    2,
+  );
+  expect(calls).toHaveLength(2);
+});
+
 test("retired self-review COMMENT option is unsupported without changing durable policy", async () => {
   const database = new ParangDatabase(":memory:");
   try {

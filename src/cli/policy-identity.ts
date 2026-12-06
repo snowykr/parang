@@ -38,6 +38,7 @@ export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, git
         // Constant so that toggling automatic reviews never rotates the identity.
         enabled: true,
         // autoSelfReview is scheduling-only: never hash it or revoke/requeue admitted work on a toggle.
+        // prNotices only controls PR comments, so it is not hashed either.
         requirePassedCi: repository.requirePassedCi !== false,
         requiredCiChecks: repository.requiredCiChecks ?? [],
         ciSource: repository.ciSource ?? "rest_check_runs",

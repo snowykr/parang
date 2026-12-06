@@ -204,21 +204,23 @@ test("Settings renders repository controls and discovery errors without queue co
     "Require passed CI",
     "Webhook",
     "Auto self-review",
+    "PR notices",
     "CI source",
     "Required checks",
     "",
   ]);
   const cells = table.children[0]!.children[0]!.children;
-  expect(cells).toHaveLength(8);
+  expect(cells).toHaveLength(9);
   expect(cells[0]!.children[0]!.textContent).toBe("acme/widget");
   expect(cells[0]!.children[1]!.textContent).toBe("Reading CI fails: rate limited");
   expect(cells[1]!.children[0]!.children[0]!.dataset.enabled).toBe("true");
   expect(cells[2]!.dataset.policyCell).toBe("true");
   expect(cells[3]!.dataset.webhookCell).toBe("true");
   expect(cells[4]!.children[0]!.children[0]!.dataset.autoSelfReview).toBe("true");
-  expect(cells[5]!.children[0]!.dataset.ciSource).toBe("true");
-  expect(cells[6]!.children[0]!.dataset.requiredCiChecks).toBe("true");
-  expect(cells[7]!.children[0]!.textContent).toBe("Remove");
+  expect(cells[5]!.children[0]!.children[0]!.dataset.prNotices).toBe("true");
+  expect(cells[6]!.children[0]!.dataset.ciSource).toBe("true");
+  expect(cells[7]!.children[0]!.dataset.requiredCiChecks).toBe("true");
+  expect(cells[8]!.children[0]!.textContent).toBe("Remove");
 });
 
 test("Settings retains the repositories panel, hash and navigation behavior", async () => {
@@ -2599,7 +2601,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("auto.dataset.autoSelfReview='true'");
   expect(page).toContain("auto.checked=repo.autoSelfReview===true");
   expect(page).toContain("auto.setAttribute('aria-label','Auto self-review for '+label)");
-  expect(page).toContain("<th>Auto self-review</th><th>CI source</th>");
+  expect(page).toContain("<th>Auto self-review</th><th>PR notices</th><th>CI source</th>");
   expect(page).not.toContain("Self-review COMMENT");
   expect(page).not.toContain("Comment on self review");
   expect(page).not.toContain("commentOnSelfReview");
@@ -3330,6 +3332,47 @@ test("dashboard auto self-review control saves only scheduling, reloads OFF, and
   }
 });
 
+test("dashboard settings route saves the PR notice switch", async () => {
+  const patches: unknown[] = [];
+  const dashboard = handler({
+    repositories: {
+      list: () => [
+        {
+          id: "repo",
+          provider: "github",
+          externalId: "acme/repo",
+          owner: "acme",
+          name: "repo",
+          defaultBranch: "main",
+          enabled: true,
+        },
+      ],
+      status: () => [],
+      add: () => undefined,
+      remove: () => false,
+      update: async (id, patch) => {
+        patches.push({ id, patch });
+        return { repository: {} as RepositoryConfig, outcome: "updated", reviewsRequeued: false };
+      },
+    },
+  });
+  const saved = await dashboard(
+    new Request("http://localhost/dashboard/api/repositories/settings", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({ repositoryId: "repo", prNotices: false }),
+    }),
+  );
+  expect(saved.status).toBe(200);
+  expect(await saved.json()).toEqual({
+    status: "updated",
+    repositoryId: "repo",
+    prNotices: false,
+    reviewsRequeued: false,
+  });
+  expect(patches).toEqual([{ id: "repo", patch: { prNotices: false } }]);
+});
+
 test("dashboard settings route persists an auto-only patch and returns saved OFF on reload", async () => {
   const repository: RepositoryConfig = {
     id: "repo",
@@ -3391,7 +3434,7 @@ test("dashboard settings route persists an auto-only patch and returns saved OFF
     expect(rejected.status).toBe(400);
     expect(await rejected.json()).toEqual({
       error:
-        "repositoryId and one of enabled, requirePassedCi, autoSelfReview, ciSource, requiredCiChecks are required",
+        "repositoryId and one of enabled, requirePassedCi, autoSelfReview, prNotices, ciSource, requiredCiChecks are required",
     });
   }
   expect(patches).toEqual([{ id: "repo", patch: { autoSelfReview: false } }]);

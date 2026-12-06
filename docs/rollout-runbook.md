@@ -1201,7 +1201,10 @@ rollback requires the matched runtime and database backup, not an older binary
 against an unproven upgraded schema.
 A post-upgrade database restore needs a separate offline recovery plan with both
 roles stopped: restoring a stale backup can discard later publication evidence
-and cause duplicate reviews. Never remove migration rows or receipts to force a
+and cause duplicate reviews. It also discards the PR notices recorded since the
+backup (schema 103): their comments stay on GitHub, and a pull request that still
+waits on failed CI is commented on a second time once a build with notices runs
+again. Never remove migration rows or receipts to force a
 rollback. These steps do not deploy anything automatically.
 
 ### Preflight

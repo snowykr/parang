@@ -102,6 +102,7 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     defaultBranch: repository.defaultBranch,
     enabled: repository.enabled ?? true,
     autoSelfReview: repository.autoSelfReview !== false,
+    prNotices: repository.prNotices !== false,
     requirePassedCi: requiresPassedCi(repository),
     requiredCiChecks: repository.requiredCiChecks ?? [],
     useWebhook: repository.useWebhook === true,
@@ -137,6 +138,7 @@ export function createRepositoryHostBindingCliApi(
 const policyPatchKeys = [
   "enabled",
   "autoSelfReview",
+  "prNotices",
   "useWebhook",
   "requirePassedCi",
   "requiredCiChecks",
@@ -153,7 +155,7 @@ function invalidPolicyPatch(patch: unknown): boolean {
   )
     return true;
   if (Object.keys(value).length === 0) return true;
-  for (const key of ["enabled", "autoSelfReview", "useWebhook", "requirePassedCi"] as const)
+  for (const key of ["enabled", "autoSelfReview", "prNotices", "useWebhook", "requirePassedCi"] as const)
     if (Object.hasOwn(value, key) && typeof value[key] !== "boolean") return true;
   if (Object.hasOwn(value, "requiredCiChecks")) {
     const checks = value.requiredCiChecks;

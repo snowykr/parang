@@ -27,6 +27,8 @@ export interface RepositoryConfig {
   readonly requiredCiChecks?: readonly string[];
   /** Admit new automatic reviews of authored PRs (default true); OFF drains admitted work. */
   readonly autoSelfReview?: boolean;
+  /** Comment on a waiting PR whose CI failed, and edit that comment as it changes (default true). */
+  readonly prNotices?: boolean;
 
   /** Stable identifier for the complete review policy/configuration generation. */
   readonly reviewConfigId?: string;

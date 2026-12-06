@@ -1,3 +1,4 @@
+import { createIssueComment, type IssueComment, listIssueComments, updateIssueComment } from "./gh-gateway-comments.js";
 import { object, parseGitHubUserJson, parseJson, string } from "./gh-gateway-json.js";
 import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
 import {
@@ -141,6 +142,11 @@ export interface GhGateway {
     headSha: string,
   ): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
   preflightFormalReview?(pr: PullRequestRef): Promise<void>;
+  /** POSTs an issue comment on the pull request; returns its id. */
+  createIssueComment?(pr: PullRequestRef, body: string): Promise<number>;
+  /** PATCHes an issue comment's whole body. */
+  updateIssueComment?(repository: RepositoryRef, commentId: number, body: string): Promise<void>;
+  listIssueComments?(pr: PullRequestRef): Promise<readonly IssueComment[]>;
   run(args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult>;
   readonly rateLimitGate?: RateLimitGate;
 }
@@ -335,6 +341,9 @@ export function createGhGateway(
       preflightRepository(run, gateway.verifyUser, repository, expectedLogin),
     createPullRequestWebhook: (repository, url, secret) =>
       createPullRequestWebhook(run, runner, env, repository, url, secret),
+    createIssueComment: (pr, body) => createIssueComment(run, pr, body),
+    updateIssueComment: (repository, commentId, body) => updateIssueComment(run, repository, commentId, body),
+    listIssueComments: (pr) => listIssueComments(run, pr),
     listOpenPullRequests: (repository) => listOpenPullRequests(run, repository),
     listReviewedByMePullRequests: (repository) => listReviewedByMePullRequests(run, repository),
     listOpenPullRequestNumbers: (repository) => listOpenPullRequestNumbers(run, repository),

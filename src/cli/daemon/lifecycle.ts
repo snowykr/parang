@@ -18,6 +18,7 @@ import { type DiscoveryHealthComponent, REVIEW_REQUEST_RECONCILIATION_LIMIT } fr
 import {
   type CiObservation,
   captureWaitingMergeability,
+  failedCheckNames,
   persistCiObservationSnapshot,
   persistWaitingMergeability,
   processCiObservation,
@@ -187,6 +188,8 @@ export interface ControlPlaneRuntime {
   readonly reconcilePublications?: () => Promise<void>;
   /** One bounded notice pass, tracked and cancelled with control reconciliation. */
   readonly processCheckoutPolicyNotices?: (signal: AbortSignal) => Promise<void>;
+  /** One bounded pass of CI-failed PR comments over committed state; idle passes call no GitHub API. */
+  readonly processPullRequestNotices?: (signal: AbortSignal) => Promise<void>;
   /** Fresh authenticated assignment or self-authority for this exact head. */
   readonly automaticReviewEligibility?: (
     repository: RepositoryConfig,
@@ -1080,6 +1083,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       await observeIndependently(() => refreshCompletedReviews(force));
       await observeIndependently(() => refreshPendingCi(refreshedExactHeads, force));
       await observeIndependently(refreshWaitingDisplays);
+      if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
+        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal));
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } catch (error) {
@@ -1101,6 +1106,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads));
       await observeIndependently(() => refreshPendingCi(refreshedExactHeads));
       await observeIndependently(refreshWaitingDisplays);
+      if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
+        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal));
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } finally {
@@ -1386,6 +1393,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     ...(refreshed.running === undefined ? {} : { running: refreshed.running }),
                     ...(refreshed.sourceUrl === undefined ? {} : { sourceUrl: refreshed.sourceUrl }),
                     ...(refreshed.ciApprovalWaiting === true ? { ciApprovalWaiting: true } : {}),
+                    ...failedCheckNames(refreshed),
                     observedDescriptionDigest: refreshed.observedDescriptionDigest ?? "",
                     projectionDigest: refreshed.projectionDigest ?? "",
                     ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),

@@ -37,6 +37,11 @@ import type {
   OperatorRetryDisposition,
   PendingCiObservation,
   PublicationIntentState,
+  PullRequestNotice,
+  PullRequestNoticeDecision,
+  PullRequestNoticeEntry,
+  PullRequestNoticeState,
+  PullRequestNoticeSubject,
   RetryReviewOutcome,
   ReviewCompletion,
   ReviewDescriptionProjection,
@@ -54,6 +59,7 @@ import type {
 import {
   assertCheckoutPolicyNoticePayload,
   assertReviewCompletion,
+  boundedFailedCheckNames,
   CHECKOUT_POLICY_BLOCK_SUMMARY,
   CHECKOUT_POLICY_DIGEST,
   CHECKOUT_POLICY_NOTICE_TEMPLATE_VERSION,
@@ -65,6 +71,7 @@ import {
   MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES,
   makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
+  parseFailedCheckNames,
   REVIEW_ANALYSIS_RETRY_CODES,
   REVIEW_DEADLINE_MAX_ATTEMPTS,
   ReviewDescriptionSnapshotConflictError,
@@ -145,6 +152,53 @@ function mergeabilityDisplayFresh(observedAt: string, at: number): boolean {
   const age = at - Date.parse(observedAt);
   return Number.isFinite(age) && age >= 0 && age < WAITING_MERGEABILITY_MAX_AGE_MS;
 }
+
+function failedChecksJson(names: readonly string[] | undefined): string | null {
+  const bounded = boundedFailedCheckNames(names);
+  return bounded === undefined ? null : JSON.stringify(bounded);
+}
+
+/** The dashboard's "CI failed" card for a waiting request: settled FAILED CI the policy requires. */
+function ciFailedNoticeCard(card: DashboardCard): boolean {
+  if (card.kind === "CI_BLOCKED") return card.ciStatus === "FAILED";
+  if (card.kind !== "QUEUED") return false;
+  const ci = card.ciObservation;
+  return ci?.policyCurrent === true && ci.requirePassedCi && ci.status === "FAILED" && !ci.running;
+}
+
+type PullRequestNoticeRow = {
+  id: string;
+  repository_id: string;
+  owner: string;
+  name: string;
+  pull_request_number: number;
+  state: PullRequestNoticeState;
+  entries_json: string;
+  comment_id: number | null;
+  publisher_user_id: string | null;
+  applied_body_digest: string | null;
+};
+
+function mapPullRequestNotice(row: PullRequestNoticeRow): PullRequestNotice {
+  return {
+    id: row.id,
+    repositoryId: row.repository_id,
+    owner: row.owner,
+    name: row.name,
+    pullRequestNumber: row.pull_request_number,
+    kind: "ci_failed",
+    state: row.state,
+    entries: JSON.parse(row.entries_json) as PullRequestNoticeEntry[],
+    ...(row.comment_id === null ? {} : { commentId: row.comment_id }),
+    ...(row.publisher_user_id === null ? {} : { publisherUserId: row.publisher_user_id }),
+    ...(row.applied_body_digest === null ? {} : { appliedBodyDigest: row.applied_body_digest }),
+  };
+}
+
+const PULL_REQUEST_NOTICE_SELECT = `SELECT notices.id, notices.repository_id, repositories.owner, repositories.name,
+  notices.pull_request_number, notices.state, notices.entries_json, notices.comment_id, notices.publisher_user_id,
+  notices.applied_body_digest
+  FROM pull_request_notices_v1 AS notices JOIN repositories ON repositories.id = notices.repository_id`;
 
 type DashboardJobRow = {
   checkout_policy_blocked: number;
@@ -455,6 +509,8 @@ export interface AutomaticDescriptionEditAdmission {
   readonly sourceUrl?: string;
   /** Display-only: the head's workflows await maintainer approval. */
   readonly ciApprovalWaiting?: boolean;
+  /** Display-only failing check names, stored with the snapshot for PR notices. */
+  readonly failedCheckNames?: readonly string[];
   readonly observedDescriptionDigest: string;
   readonly projectionDigest: string;
   readonly projection?: ReviewDescriptionProjection;
@@ -479,6 +535,8 @@ export interface CiObservationAdmissionInput {
   readonly running?: boolean;
   /** Display-only: the head's workflows await maintainer approval; never admission authority. */
   readonly ciApprovalWaiting?: boolean;
+  /** Display-only failing check names, stored with the snapshot for PR notices. */
+  readonly failedCheckNames?: readonly string[];
   readonly force?: boolean;
   readonly priority?: number;
   readonly authorizationFingerprint?: string;
@@ -4134,6 +4192,337 @@ export class RepositoryWork extends RepositoryLifecycle {
     return conflict;
   }
 
+  /**
+   * Every pull request whose CI-failed notice is open or due, judged from committed state
+   * only. Notices report state; nothing here grants or revokes review authority.
+   */
+  pullRequestNoticeSubjects(): readonly PullRequestNoticeSubject[] {
+    return this.derivePullRequestNoticeSubjects();
+  }
+
+  /** `only` narrows the result to one pull request; the committed state read is the same. */
+  private derivePullRequestNoticeSubjects(only?: {
+    readonly repositoryId: string;
+    readonly pullRequestNumber: number;
+  }): readonly PullRequestNoticeSubject[] {
+    const notices = this.database.sqlite
+      .query<PullRequestNoticeRow, []>(
+        `${PULL_REQUEST_NOTICE_SELECT} WHERE notices.state IN ('PENDING','POSTING','ACTIVE') ORDER BY notices.rowid`,
+      )
+      .all()
+      .map(mapPullRequestNotice);
+    const keyOf = (repositoryId: string, pullRequestNumber: number) => `${repositoryId}:${pullRequestNumber}`;
+    const subjects = new Map<
+      string,
+      { repositoryId: string; pullRequestNumber: number; notice?: PullRequestNotice; failingCardHead?: string }
+    >();
+    for (const notice of notices)
+      subjects.set(keyOf(notice.repositoryId, notice.pullRequestNumber), {
+        repositoryId: notice.repositoryId,
+        pullRequestNumber: notice.pullRequestNumber,
+        notice,
+      });
+    for (const card of this.readDashboardStatus(false, true).cards) {
+      if (!ciFailedNoticeCard(card)) continue;
+      const key = keyOf(card.repositoryId, card.pullRequestNumber);
+      subjects.set(key, {
+        ...(subjects.get(key) ?? { repositoryId: card.repositoryId, pullRequestNumber: card.pullRequestNumber }),
+        failingCardHead: card.headSha,
+      });
+    }
+    const results: PullRequestNoticeSubject[] = [];
+    for (const subject of subjects.values()) {
+      if (
+        only !== undefined &&
+        (subject.repositoryId !== only.repositoryId || subject.pullRequestNumber !== only.pullRequestNumber)
+      )
+        continue;
+      const repository = this.database.sqlite
+        .query<
+          {
+            owner: string;
+            name: string;
+            enabled: number;
+            listed: number;
+            pr_notices: number;
+            require_passed_ci: number;
+            review_config_id: string | null;
+            policy_digest: string | null;
+          },
+          [string]
+        >(
+          "SELECT owner, name, enabled, listed, pr_notices, require_passed_ci, review_config_id, policy_digest FROM repositories WHERE id = ?",
+        )
+        .get(subject.repositoryId);
+      if (!repository) continue;
+      const cursor = this.captureCiObservationCursor(subject.repositoryId, subject.pullRequestNumber);
+      const latest =
+        cursor === null
+          ? null
+          : this.database.sqlite
+              .query<
+                {
+                  id: string;
+                  head_sha: string;
+                  status: CiStatus;
+                  running: number;
+                  observed_at: string;
+                  failed_checks_json: string | null;
+                  review_config_id: string | null;
+                  policy_digest: string | null;
+                },
+                [string]
+              >(
+                "SELECT id, head_sha, status, running, observed_at, failed_checks_json, review_config_id, policy_digest FROM ci_snapshots WHERE id = ?",
+              )
+              .get(cursor);
+      // The row keeps its head when the request is cleared, so it still names the head last asked for.
+      const requested = this.database.sqlite
+        .query<{ head_sha: string; cleared_at: string | null }, [string, number]>(
+          "SELECT head_sha, cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(subject.repositoryId, subject.pullRequestNumber);
+      const request = requested && requested.cleared_at === null ? requested : null;
+      const switchedOn =
+        repository.enabled === 1 &&
+        repository.listed === 1 &&
+        repository.pr_notices === 1 &&
+        repository.require_passed_ci === 1;
+      const checks = latest ? parseFailedCheckNames(latest.failed_checks_json) : undefined;
+      const failing =
+        switchedOn &&
+        latest &&
+        request &&
+        checks !== undefined &&
+        subject.failingCardHead !== undefined &&
+        subject.failingCardHead.toLowerCase() === request.head_sha.toLowerCase() &&
+        latest.head_sha.toLowerCase() === request.head_sha.toLowerCase() &&
+        latest.status === "FAILED" &&
+        latest.running === 0
+          ? {
+              kind: "ci_failed" as const,
+              headSha: latest.head_sha.toLowerCase(),
+              snapshotId: latest.id,
+              observedAt: latest.observed_at,
+              checks,
+            }
+          : undefined;
+      if (!subject.notice && !failing) continue;
+      if (
+        !subject.notice &&
+        failing &&
+        this.pullRequestNoticeReported(subject.repositoryId, subject.pullRequestNumber, failing.headSha)
+      )
+        continue;
+      // The gates `failing` gets from its card: the head last asked for, under the current review policy.
+      const passed =
+        latest &&
+        latest.status === "PASSED" &&
+        latest.running === 0 &&
+        requested &&
+        latest.head_sha.toLowerCase() === requested.head_sha.toLowerCase() &&
+        repository.review_config_id !== null &&
+        latest.review_config_id === repository.review_config_id &&
+        latest.policy_digest === repository.policy_digest;
+      const job = passed
+        ? this.database.sqlite
+            .query<{ state: JobState }, [string, number, string, string, string | null]>(
+              `SELECT state FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+                  AND review_config_id = ? AND policy_digest IS ? ORDER BY rowid DESC LIMIT 1`,
+            )
+            .get(
+              subject.repositoryId,
+              subject.pullRequestNumber,
+              latest.head_sha,
+              latest.review_config_id!,
+              latest.policy_digest,
+            )
+        : null;
+      const review =
+        job?.state === "QUEUED"
+          ? ("queued" as const)
+          : job?.state === "RUNNING"
+            ? ("running" as const)
+            : job?.state === "COMPLETED"
+              ? ("done" as const)
+              : undefined;
+      // A review that failed or was cancelled still means CI passed: the notice says so and names no state.
+      const fixed =
+        latest && job
+          ? {
+              kind: "fixed" as const,
+              headSha: latest.head_sha.toLowerCase(),
+              snapshotId: latest.id,
+              observedAt: latest.observed_at,
+              ...(review === undefined ? {} : { review }),
+            }
+          : undefined;
+      const ending = !switchedOn
+        ? ("repository" as const)
+        : !request ||
+            latest?.status === "CANCELLED" ||
+            this.activeOperatorStopForHead(subject.repositoryId, subject.pullRequestNumber, request.head_sha) !==
+              undefined
+          ? ("pull_request" as const)
+          : undefined;
+      results.push({
+        repositoryId: subject.repositoryId,
+        owner: repository.owner,
+        name: repository.name,
+        pullRequestNumber: subject.pullRequestNumber,
+        ...(subject.notice === undefined ? {} : { notice: subject.notice }),
+        ...(failing === undefined ? {} : { failing }),
+        ...(fixed === undefined ? {} : { fixed }),
+        ...(ending === undefined ? {} : { ending }),
+      });
+    }
+    return results;
+  }
+
+  /**
+   * A closed notice whose last entry already reports this head's failure keeps it from being
+   * posted again (a deleted or refused comment stays deleted). A notice that never got to
+   * GitHub does not count: one that stopped being due, or one closed before its first POST
+   * was reserved (no publisher recorded).
+   */
+  private pullRequestNoticeReported(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
+    const newest = this.database.sqlite
+      .query<
+        { entries_json: string; closed_reason: string | null; publisher_user_id: string | null },
+        [string, number]
+      >(
+        "SELECT entries_json, closed_reason, publisher_user_id FROM pull_request_notices_v1 WHERE repository_id = ? AND pull_request_number = ? AND kind = 'ci_failed' ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(repositoryId, pullRequestNumber);
+    if (!newest || newest.closed_reason === "not_due" || newest.publisher_user_id === null) return false;
+    const last = (JSON.parse(newest.entries_json) as PullRequestNoticeEntry[]).at(-1);
+    return last?.kind === "ci_failed" && last.headSha === headSha.toLowerCase();
+  }
+
+  /**
+   * What `decide` makes of the notice's pull request as committed state is now. A reservation
+   * calls it inside its own transaction, so no write is reserved for a reason that a change
+   * since the pass read its subjects has already taken away.
+   */
+  private decidePullRequestNoticeEntries(
+    notice: PullRequestNotice,
+    decide: PullRequestNoticeDecision,
+  ): readonly PullRequestNoticeEntry[] | undefined {
+    const [subject] = this.derivePullRequestNoticeSubjects(notice);
+    return subject === undefined ? undefined : decide(subject);
+  }
+
+  private pullRequestNotice(id: string): PullRequestNotice | undefined {
+    const row = this.database.sqlite
+      .query<PullRequestNoticeRow, [string]>(`${PULL_REQUEST_NOTICE_SELECT} WHERE notices.id = ?`)
+      .get(id);
+    return row === null ? undefined : mapPullRequestNotice(row);
+  }
+
+  /**
+   * Records a notice that is due but not yet sent; undefined when the pull request already
+   * has an open one. Nothing reaches GitHub from here: the POST is reserved separately.
+   */
+  createPullRequestNotice(
+    repositoryId: string,
+    pullRequestNumber: number,
+    entry: Extract<PullRequestNoticeEntry, { kind: "ci_failed" }>,
+  ): PullRequestNotice | undefined {
+    return this.database.transaction(() => {
+      const id = randomUUID();
+      const timestamp = now();
+      const inserted = this.database.sqlite
+        .query(
+          `INSERT INTO pull_request_notices_v1 (id, repository_id, pull_request_number, kind, state, entries_json, created_at, updated_at)
+          VALUES (?, ?, ?, 'ci_failed', 'PENDING', ?, ?, ?) ON CONFLICT DO NOTHING`,
+        )
+        .run(id, repositoryId, pullRequestNumber, JSON.stringify([entry]), timestamp, timestamp);
+      return inserted.changes === 1 ? this.pullRequestNotice(id) : undefined;
+    });
+  }
+
+  /**
+   * Marks a notice POSTING just before its POST, with the entries `decide` returns for the
+   * pull request's state in this transaction; undefined, and nothing stored, when it returns
+   * none. A crash after this leaves the row for marker adoption.
+   */
+  beginPullRequestNoticePost(
+    id: string,
+    publisherUserId: string,
+    decide: PullRequestNoticeDecision,
+  ): PullRequestNotice | undefined {
+    return this.database.transaction(() => {
+      const notice = this.pullRequestNotice(id);
+      if (!notice || (notice.state !== "PENDING" && notice.state !== "POSTING")) return undefined;
+      const entries = this.decidePullRequestNoticeEntries(notice, decide);
+      if (entries === undefined) return undefined;
+      this.database.sqlite
+        .query(
+          "UPDATE pull_request_notices_v1 SET state = 'POSTING', publisher_user_id = ?, entries_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(publisherUserId, JSON.stringify(entries), now(), id);
+      return this.pullRequestNotice(id);
+    });
+  }
+
+  /** The POSTed or adopted comment now carries the notice. */
+  activatePullRequestNotice(id: string, commentId: number, bodyDigest: string): boolean {
+    return (
+      this.database.sqlite
+        .query(
+          "UPDATE pull_request_notices_v1 SET state = 'ACTIVE', comment_id = ?, applied_body_digest = ?, updated_at = ? WHERE id = ? AND state = 'POSTING'",
+        )
+        .run(commentId, bodyDigest, now(), id).changes === 1
+    );
+  }
+
+  /** Stores the entries a PATCH is about to apply, chosen as `beginPullRequestNoticePost` chooses them. */
+  beginPullRequestNoticePatch(id: string, decide: PullRequestNoticeDecision): PullRequestNotice | undefined {
+    return this.database.transaction(() => {
+      const notice = this.pullRequestNotice(id);
+      if (!notice || notice.state !== "ACTIVE") return undefined;
+      const entries = this.decidePullRequestNoticeEntries(notice, decide);
+      if (entries === undefined) return undefined;
+      this.database.sqlite
+        .query("UPDATE pull_request_notices_v1 SET entries_json = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(entries), now(), id);
+      return this.pullRequestNotice(id);
+    });
+  }
+
+  /** Records the applied body; a notice whose last entry says Fixed is resolved. */
+  completePullRequestNoticePatch(id: string, bodyDigest: string): boolean {
+    return this.database.transaction(() => {
+      const notice = this.pullRequestNotice(id);
+      if (!notice || notice.state !== "ACTIVE") return false;
+      const resolved = notice.entries.at(-1)?.kind === "fixed";
+      const timestamp = now();
+      this.database.sqlite
+        .query(
+          "UPDATE pull_request_notices_v1 SET state = ?, applied_body_digest = ?, closed_reason = ?, closed_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(
+          resolved ? "RESOLVED" : "ACTIVE",
+          bodyDigest,
+          resolved ? "fixed" : null,
+          resolved ? timestamp : null,
+          timestamp,
+          id,
+        );
+      return true;
+    });
+  }
+
+  /** Stops tracking a notice; its comment, if any, stays as it is. */
+  abandonPullRequestNotice(id: string, reason: string): void {
+    const timestamp = now();
+    this.database.sqlite
+      .query(
+        "UPDATE pull_request_notices_v1 SET state = 'ABANDONED', closed_reason = ?, closed_at = ?, updated_at = ? WHERE id = ? AND state IN ('PENDING','POSTING','ACTIVE')",
+      )
+      .run(reason, timestamp, timestamp, id);
+  }
+
   /** Actual durable attempts, independent of controller sessions and mutable review snapshots. */
   dashboardReviewExecutions(): readonly DashboardReviewExecution[] {
     const rows = this.database.sqlite
@@ -4193,7 +4582,14 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.readDashboardStatus(true);
   }
 
-  private readDashboardStatus(includeMergeability: boolean): DashboardStatus {
+  /**
+   * `everyRequest` reads every open request, not only the page of them the dashboard shows:
+   * a notice is decided from a request's card, and must not depend on which requests fit on
+   * that page. The review history each card is built from stays bounded as it is.
+   */
+  private readDashboardStatus(includeMergeability: boolean, everyRequest = false): DashboardStatus {
+    // SQLite reads a negative LIMIT as no limit.
+    const requestLimit = everyRequest ? -1 : DASHBOARD_JOB_LIMIT;
     const target = this.getDashboardConcurrencyTarget() ?? DEFAULT_DASHBOARD_CONCURRENCY;
     const rows = this.database.sqlite
       .query<
@@ -4417,7 +4813,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND live.state IN ('QUEUED','RUNNING')
       ))
       ORDER BY requests.observed_at DESC, requests.repository_id, requests.pull_request_number
-      LIMIT ${DASHBOARD_JOB_LIMIT}`)
+      LIMIT ${requestLimit}`)
       .all();
     const terminalPullRequestKeys = new Set(
       this.database.sqlite
@@ -4653,6 +5049,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       | "sourceUrl"
       | "running"
       | "ciApprovalWaiting"
+      | "failedCheckNames"
       | "authorizationFingerprint"
       | "observationPolicy"
       | "ciSnapshotCursor"
@@ -4674,6 +5071,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.authorizationFingerprint,
         input.observationPolicy,
         input.ciApprovalWaiting === true,
+        input.failedCheckNames,
       );
     });
   }
@@ -4753,11 +5151,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     authorizationFingerprint?: string,
     observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
     ciApprovalWaiting = false,
+    failedCheckNames?: readonly string[],
   ): string {
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting, failed_checks_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -4772,6 +5171,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         observationPolicy?.reviewConfigId ?? null,
         observationPolicy?.policyDigest ?? null,
         ciApprovalWaiting ? 1 : 0,
+        failedChecksJson(failedCheckNames),
       );
     return id;
   }
@@ -5298,6 +5698,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.ciFingerprint,
           input,
           input.ciApprovalWaiting === true,
+          input.failedCheckNames,
         );
         return { outcome: "stale" };
       }
@@ -5334,6 +5735,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.ciFingerprint,
         input,
         input.ciApprovalWaiting === true,
+        input.failedCheckNames,
       );
       if (input.projection !== undefined)
         this.insertOrGetReviewDescriptionSnapshot({
@@ -5609,6 +6011,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
           input.ciApprovalWaiting === true,
+          input.failedCheckNames,
         );
         return { job: null };
       }
@@ -5634,6 +6037,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.authorizationFingerprint ?? identity?.ciFingerprint,
           input.observationPolicy ?? identity,
           input.ciApprovalWaiting === true,
+          input.failedCheckNames,
         );
         return { job: null };
       }
@@ -5662,6 +6066,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.observationPolicy,
         input.requestAuthority,
         input.ciApprovalWaiting === true,
+        input.failedCheckNames,
       );
       // A review the closure or merge ended records it at once, as discovery
       // would: its card leaves the dashboard while Retry would be refused as
@@ -5694,6 +6099,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
     requestAuthority?: "assignment" | "auto_self" | "manual",
     ciApprovalWaiting = false,
+    failedCheckNames?: readonly string[],
   ): ReviewJob | null {
     // A supplied identity must be complete. Legacy fixture/recovery callers
     // may still create readable unsealed rows; production ingress rejects
@@ -5720,6 +6126,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         authorizationFingerprint ?? identity?.ciFingerprint,
         observationPolicy ?? identity,
         ciApprovalWaiting,
+        failedCheckNames,
       );
       const repository =
         this.getEnabledRepository(repositoryId) ??

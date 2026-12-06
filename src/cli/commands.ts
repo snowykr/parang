@@ -457,7 +457,7 @@ const controlCommands: readonly OperationalCommand[] = [
     kind: "control",
     path: ["repo", "update"],
     usage:
-      "repo update <id> [--enabled <bool>] [--auto-self-review <bool>] [--require-passed-ci <bool>] [--use-webhook <bool>] [--ci-source <source>] [--required-ci-checks <json-array>]",
+      "repo update <id> [--enabled <bool>] [--auto-self-review <bool>] [--pr-notices <bool>] [--require-passed-ci <bool>] [--use-webhook <bool>] [--ci-source <source>] [--required-ci-checks <json-array>]",
     summary: "Update repository policy fields.",
     details: [
       "Example: parang repo update acme/widget --enabled true --required-ci-checks '[\"CI\"]'",
@@ -467,6 +467,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "--enabled turns automatic reviews on or off. Off stops new automatic reviews and the webhook; queued and running reviews continue and manual reviews still work.",
       "--auto-self-review controls only NEW automatic self-review admission. Off leaves admitted queued/running reviews and their retries alone; it does not rotate review identity or affect manual/requested reviews.",
       "Auto self-review defaults ON for new and migrated repositories. The first successful discovery after upgrade can queue existing eligible authored PRs and increase queue/API load.",
+      "--pr-notices controls the comment Parang posts on a waiting PR whose CI failed, and edits when that changes. Default ON. Off stops tracking without editing existing comments; it never changes reviews.",
       "Repository policy is database-owned, not configured in TOML. Self reviews publish COMMENT inherently.",
       "Webhook enable/disable creates or deletes known GitHub hooks; a repository with automatic reviews off cannot enable hooks.",
     ],
@@ -475,6 +476,7 @@ const controlCommands: readonly OperationalCommand[] = [
     options: [
       option("enabled", "Turn automatic reviews on or off", booleanValue, "bool"),
       option("auto-self-review", "Admit new automatic self-reviews (OFF drains admitted work)", booleanValue, "bool"),
+      option("pr-notices", "Comment on waiting PRs whose CI failed", booleanValue, "bool"),
       option("require-passed-ci", "Require passing CI", booleanValue, "bool"),
       option("use-webhook", "Enable or disable webhook delivery", booleanValue, "bool"),
       option(
@@ -492,6 +494,7 @@ const controlCommands: readonly OperationalCommand[] = [
       const patch: Record<string, unknown> = {};
       if (options.enabled !== undefined) patch.enabled = options.enabled;
       if (options["auto-self-review"] !== undefined) patch.autoSelfReview = options["auto-self-review"];
+      if (options["pr-notices"] !== undefined) patch.prNotices = options["pr-notices"];
       if (options["require-passed-ci"] !== undefined) patch.requirePassedCi = options["require-passed-ci"];
       if (options["use-webhook"] !== undefined) patch.useWebhook = options["use-webhook"];
       if (options["ci-source"] !== undefined) patch.ciSource = options["ci-source"];

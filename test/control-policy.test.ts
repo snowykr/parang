@@ -217,6 +217,29 @@ test("auto-self toggles preserve admitted queued and running work without identi
   }
 });
 
+test("the PR notice switch persists through repo update without touching review identity or reviews", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const api = apiFor(repositories);
+    const registered = (await api.addFromSlug!("acme/widget")).repository;
+    expect(registered.prNotices).toBe(true);
+    const result = await api.update!(registered.id, { prNotices: false });
+    expect(result.reviewsRequeued).toBe(false);
+    expect(result.repository).toMatchObject({ prNotices: false, reviewConfigId: registered.reviewConfigId });
+    expect(
+      database.sqlite.query("SELECT pr_notices, review_config_id FROM repositories WHERE id = ?").get(registered.id),
+    ).toEqual({ pr_notices: 0, review_config_id: registered.reviewConfigId! });
+    // Other updates and relisting keep the saved OFF.
+    await api.update!(registered.id, { requiredCiChecks: ["CI"] });
+    await api.remove(registered.id);
+    await api.addFromSlug!("acme/widget");
+    expect(await api.list()).toMatchObject([{ id: registered.id, prNotices: false }]);
+  } finally {
+    database.close();
+  }
+});
+
 for (const registration of ["slug", "config"] as const) {
   test(`${registration} relisting retains stored auto-self OFF instead of registration defaults`, async () => {
     const database = new ParangDatabase(":memory:");

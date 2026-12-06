@@ -20,7 +20,7 @@
 | `parang version` | 버전과 소스 리비전 |
 | `parang daemon` / `parang review-worker` | 두 서비스 프로세스 |
 
-모든 옵션은 `parang help <command>`로 봅니다. `repo update`는 `--enabled`, `--auto-self-review`, `--require-passed-ci`, `--use-webhook`(각각 정확히 소문자 `true`/`false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, `--required-ci-checks '<json 배열>'`(`'[]'`이면 비움)을 받습니다. `repo add <owner/name>`은 GitHub에서 저장소와 기본 브랜치를 읽습니다(`--default-branch`는 그와 같아야 함). `--id`가 없으면 id는 `github-` 뒤에 소문자 `owner/name`의 SHA-256을 붙인 값이며, 대시보드가 붙이는 id도 같습니다. `repo list`에서 확인할 수 있습니다. `repo bind-host`, `repo recovery-list`, `repo attest-publication`은 아래에서 설명하는 오프라인 복구 명령입니다.
+모든 옵션은 `parang help <command>`로 봅니다. `repo update`는 `--enabled`, `--auto-self-review`, `--pr-notices`, `--require-passed-ci`, `--use-webhook`(각각 정확히 소문자 `true`/`false`), `--ci-source rest_check_runs|graphql_status_check_rollup`, `--required-ci-checks '<json 배열>'`(`'[]'`이면 비움)을 받습니다. `repo add <owner/name>`은 GitHub에서 저장소와 기본 브랜치를 읽습니다(`--default-branch`는 그와 같아야 함). `--id`가 없으면 id는 `github-` 뒤에 소문자 `owner/name`의 SHA-256을 붙인 값이며, 대시보드가 붙이는 id도 같습니다. `repo list`에서 확인할 수 있습니다. `repo bind-host`, `repo recovery-list`, `repo attest-publication`은 아래에서 설명하는 오프라인 복구 명령입니다.
 
 
 두 CI 소스 모두 기본 `gh pr checks`가 사용하는 API 범위인 현재 PR head의 GraphQL status-check rollup에서 체크와 기존 status context를 읽습니다. 반환된 CheckRun과 StatusContext를 모두 유지하며, CLI의 클라이언트 측 중복 제거를 실행 권한의 근거로 삼지 않습니다. 커밋에 붙은 모든 체크를 합산하거나 수동 실행이라는 이유만으로 워크플로를 제외하지 않습니다.
@@ -112,6 +112,8 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 **자동 자기 리뷰는 신규 등록에서 기본 ON**입니다. 이 설정을 처음 도입한 마이그레이션은 비활성화되었거나 목록에서 제거된 행을 포함한 모든 기존 저장소를 ON으로 초기화했지만, 이후 업그레이드는 OFF를 포함한 저장값을 유지합니다. 마이그레이션 자체는 작업을 대기열에 넣지 않습니다. 자동 자기 리뷰가 ON인 상태에서 첫 탐색이 성공하면, 인증된 GitHub 계정이 작성한 기존 OPEN·비초안 PR도 리뷰 요청 없이 일반 CI·리뷰 경로에 들어갈 수 있어 대기열과 GitHub API 부하가 늘어날 수 있습니다. 목록 등록·enabled·CI 조건은 계속 적용됩니다. 자기 리뷰는 항상 일반 이슈 댓글이 아닌, 커밋에 묶인 네이티브 `COMMENT` 리뷰와 본문의 검토 결과를 사용합니다.
 
 `repo update <id> --auto-self-review false`는 **새로운** 자동 자기 리뷰 접수만 막습니다. 이미 접수된 대기·실행 중 리뷰와 정상 재시도는 리뷰 식별자 조정 과정에서도 계속됩니다. 이 스케줄링 설정을 바꿔도 리뷰 식별자는 바뀌지 않고, 작업을 취소하거나 무관한 리뷰를 다시 대기열에 넣지 않습니다. 실제 계정·호스트 식별, 리뷰 요청, head·base·설명 및 CI 안전 검사는 그대로 적용됩니다. 자동 자기 리뷰가 OFF여도 내 PR을 명시적으로 수동 요청할 수 있으며, 실제 GitHub 리뷰 요청도 이 스케줄링 스위치와 독립적입니다. `--enabled`를 바꿔도 저장된 자동 자기 리뷰 선호값은 바뀌지 않습니다. 저장소를 제거했다가 다시 추가해도 등록 기본값으로 되돌리지 않고, 운영자가 나중에 선택한 자동 자기 리뷰 OFF를 포함한 저장 정책을 유지합니다.
+
+`repo update <id> --pr-notices false`는 그 저장소의 PR에 Parang이 남기는 CI 실패 댓글을 끕니다([CI 실패 PR 알림](architecture.ko.md#ci-실패-pr-알림) 참고). 기본값은 ON입니다. OFF로 바꾸면 열려 있는 알림의 추적을 멈추고 이미 단 댓글은 고치지 않습니다. 다시 ON으로 바꾸면 그때 CI 실패로 기다리는 PR에 댓글을 달지만, 이미 알린 head의 실패를 다시 알리지는 않습니다. 리뷰, 스케줄링, 리뷰 식별자는 바꾸지 않습니다.
 
 호스트에서 명령이 만든 변경은 영속 행이고, 데몬과 리뷰 워커는 대시보드의 변경과 똑같이 이를 읽습니다(두 프로세스는 원래 SQLite로만 서로 조율합니다). 그래서 재시작이나 신호 없이 반영됩니다.
 
