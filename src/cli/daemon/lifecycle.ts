@@ -207,7 +207,12 @@ export interface ControlPlaneRuntime {
    * passes call no GitHub API. `passStartedAt` is when the pass that calls it began: a merge
    * conflict is written about only from a read made in that pass.
    */
-  readonly processPullRequestNotices?: (signal: AbortSignal, passStartedAt: string) => Promise<void>;
+  readonly processPullRequestNotices?: (
+    signal: AbortSignal,
+    passStartedAt: string,
+    /** Pull requests, as `repositoryId:number`, that this pass's discovery named as moved. */
+    undecided: ReadonlySet<string>,
+  ) => Promise<void>;
   /**
    * The pull requests whose merge-conflict comment, or a new entry of it, waits for a read of
    * the head's checks made in the pass that began at `passStartedAt`; at most as many as a
@@ -533,12 +538,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // until the passes of one polling cycle have had their turn to read it again.
   const displayLifetimeMs = waitingMergeabilityLifetimeMs(reconciliationCadenceMs);
   const displayedThisPass = new Set<string>();
+  // Pull requests, as `repositoryId:number`, whose request this pass left as stored (see `DiscoveryPass.moved`).
+  const undecidedThisPass = new Set<string>();
   /**
    * Starts a pass. Nothing is carried over from the pass before: a head is shown, and a
    * merge conflict written about, only from what this pass reads from here on.
    */
   const beginPass = (): string => {
     displayedThisPass.clear();
+    undecidedThisPass.clear();
     return new Date().toISOString();
   };
 
@@ -634,6 +642,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             listing,
             moved,
           });
+          for (const number of moved) undecidedThisPass.add(`${repository.id}:${number}`);
           if (stopped) break;
           const unique = new Set<string>();
           const uniquePullRequests = new Set<number>();
@@ -1145,7 +1154,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       await observeIndependently(() => refreshPendingCi(passStartedAt, refreshedExactHeads, force));
       await observeIndependently(refreshWaitingDisplays);
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
-        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt));
+        await observeIndependently(() =>
+          runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt, undecidedThisPass),
+        );
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } catch (error) {
@@ -1168,7 +1179,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       await observeIndependently(() => refreshPendingCi(passStartedAt, refreshedExactHeads));
       await observeIndependently(refreshWaitingDisplays);
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
-        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt));
+        await observeIndependently(() =>
+          runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt, undecidedThisPass),
+        );
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } finally {

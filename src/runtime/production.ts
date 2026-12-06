@@ -2738,7 +2738,11 @@ async function createProductionRoleRuntime(
       // No comment is written while the notice gate holds, so no head is read for one.
       return pullRequestNoticeGate.isBlocked() ? [] : conflictNoticesAwaitingRead(options.repositories, passStartedAt);
     },
-    async processPullRequestNotices(signal: AbortSignal, passStartedAt: string): Promise<void> {
+    async processPullRequestNotices(
+      signal: AbortSignal,
+      passStartedAt: string,
+      undecided: ReadonlySet<string>,
+    ): Promise<void> {
       if (signal.aborted || startupGate.isBlocked()) return;
       const gateway =
         options.seams?.gateway ??
@@ -2772,6 +2776,7 @@ async function createProductionRoleRuntime(
         },
         signal,
         conflictReadSince: passStartedAt,
+        undecided,
       });
     },
     async processCheckoutPolicyNotices(signal: AbortSignal): Promise<void> {
@@ -3122,9 +3127,12 @@ async function createProductionRoleRuntime(
             current.headRefOid.toLowerCase() === pr.headSha.toLowerCase() &&
             current.baseRefOid.toLowerCase() === pr.baseSha.toLowerCase();
           // A push, or a commit on the base branch, landed between the listing and
-          // this read. That says nothing about the request, so it is not decided
-          // from two states: the pass leaves it as stored and the next one reads again.
-          if (open && !exactOpen) pass?.moved.add(pr.number);
+          // this read. Unless the read itself shows the request gone (closed, a draft,
+          // the reviewer no longer asked), it is not decided from two states: the pass
+          // leaves it as stored and the next one reads again.
+          const asked =
+            autoCandidate || current.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === viewerLogin);
+          if (open && asked && !exactOpen) pass?.moved.add(pr.number);
           const description =
             typeof current.title === "string" && typeof current.body === "string"
               ? createDescriptionObservationV1({ title: current.title, body: current.body })

@@ -2298,7 +2298,7 @@ test("no head is read for a conflict comment while the notice gate holds comment
     expect(awaiting()).toEqual([7]);
     // GitHub refuses the comment with a secondary rate limit: the notice gate closes, and
     // the gate discovery waits on stays open.
-    await runtime.processPullRequestNotices!(new AbortController().signal, START);
+    await runtime.processPullRequestNotices!(new AbortController().signal, START, new Set());
     expect(calls).toEqual(["post"]);
     expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
     expect(awaiting()).toEqual([]);

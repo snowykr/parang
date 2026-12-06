@@ -211,6 +211,13 @@ export interface PullRequestNoticeOptions {
    * a conflict an earlier pass read is not written about until a pass reads it again.
    */
   readonly conflictReadSince?: string;
+  /**
+   * Pull requests, as `repositoryId:number`, whose request the daemon's pass left as stored
+   * because its listing and its read were of two states. What is stored about them may be of a
+   * head that is no longer theirs, so nothing is written and no notice of theirs is ended
+   * until a pass decides.
+   */
+  readonly undecided?: ReadonlySet<string>;
   readonly writeLimit?: number;
   readonly logger?: StructuredLogger;
 }
@@ -334,6 +341,7 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
 
   for (const subject of repositories.pullRequestNoticeSubjects(conflictReadSince)) {
     if (signal.aborted) return;
+    if (options.undecided?.has(`${subject.repositoryId}:${subject.pullRequestNumber}`)) continue;
     try {
       await handle(subject);
     } catch (error) {
