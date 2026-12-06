@@ -46,3 +46,14 @@ export function parangRevision(root: string = parangRoot()): string | undefined 
 export function shortRevision(commit: string): string {
   return commit.slice(0, 7);
 }
+
+/** A build of Parang: its release version and the full commit it was built from, undefined when it cannot be told. */
+export interface ParangBuild {
+  readonly version: string;
+  readonly revision: string | undefined;
+}
+
+/** The line `parang --version` prints and the dashboard footer shows: `parang 0.4.0 (abc1234)`. */
+export function versionLine(build: ParangBuild): string {
+  return `parang ${build.version} (${build.revision === undefined ? "unknown" : shortRevision(build.revision)})`;
+}

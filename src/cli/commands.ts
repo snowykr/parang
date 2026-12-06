@@ -11,7 +11,7 @@ import { isGitHubPublicationLogin } from "../github-user/types.js";
 import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { validateConfiguredGjcPreset } from "../runtime/gjc-profiles.js";
-import { parangRevision, parangVersion, shortRevision } from "../version.js";
+import { parangRevision, parangVersion, shortRevision, versionLine } from "../version.js";
 import { runDaemon } from "./daemon/run.js";
 import type { RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
@@ -635,8 +635,8 @@ const localCommands: readonly LocalCommand[] = [
       };
     },
     text: (result) => {
-      const { version, revision } = result as { readonly version: string; readonly revision: string | null };
-      return `parang ${version} (${revision ?? "unknown"})\n`;
+      const { version, commit } = result as { readonly version: string; readonly commit: string | null };
+      return `${versionLine({ version, revision: commit ?? undefined })}\n`;
     },
   },
   {

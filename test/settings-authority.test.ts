@@ -325,6 +325,22 @@ test("Slack and Telegram notification targets come from the environment; Telegra
   }
 }, 60_000);
 
+test("the daemon's dashboard status names the running version exactly as parang --version prints it", async () => {
+  await writeFile(configPath, "[providers.github]\n");
+  const printed: string[] = [];
+  expect(
+    await runCli(["--version"], { io: { writeStdout: (value) => printed.push(value), writeStderr: () => {} } }),
+  ).toBe(0);
+  const line = printed.join("").trimEnd();
+  expect(line).toMatch(/^parang \S+ \((?:[0-9a-f]{7}|unknown)\)$/);
+  const daemon = await startDaemon();
+  try {
+    expect(await daemon.http("/dashboard/api/status")).toMatchObject({ status: 200, body: { version: line } });
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
 test("a daemon whose start fails after the webhook timer started exits non-zero", async () => {
   // The production runtime needs real GitHub credentials, so this runs `parang daemon`
   // the way src/cli/bin.ts does, with the fake runtime.

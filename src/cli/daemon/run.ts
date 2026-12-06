@@ -44,6 +44,7 @@ import { createProductionControlRuntime } from "../../runtime/production.js";
 import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
+import { parangRevision, parangVersion } from "../../version.js";
 import { type CiObservation, persistCiObservationSnapshot, processCiObservation } from "../../workers/ci-gate.js";
 import {
   createProductionRepositoryCliApiFromEnvironment,
@@ -157,6 +158,8 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
               ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
               repositoryHost: configuredGitHubHost(config) ?? "github.com",
               controls,
+              // Read once, here: parangRevision may spawn git.
+              version: { version: parangVersion(), revision: parangRevision() },
             })
           : undefined;
       server = startWebhookServer({
