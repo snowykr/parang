@@ -1068,8 +1068,23 @@ export type PullRequestNoticeDecision = (
 
 export const WAITING_MERGEABILITY_POLL_INTERVAL_MS = 30_000;
 export const WAITING_MERGEABILITY_POLL_CYCLE_SIZE = 4;
+/**
+ * How old an authenticated read may be when its result is committed. A committed
+ * row without a stamped expiry also stays current only this long.
+ */
 export const WAITING_MERGEABILITY_MAX_AGE_MS =
   WAITING_MERGEABILITY_POLL_INTERVAL_MS * WAITING_MERGEABILITY_POLL_CYCLE_SIZE;
+
+/**
+ * How long a committed display observation stays current: one polling cycle of the
+ * reconciliation cadence that revisits it. The daemon stamps the expiry on the row,
+ * so a reader needs neither this nor the cadence.
+ */
+export function waitingMergeabilityLifetimeMs(
+  reconciliationIntervalMs = WAITING_MERGEABILITY_POLL_INTERVAL_MS,
+): number {
+  return reconciliationIntervalMs * WAITING_MERGEABILITY_POLL_CYCLE_SIZE;
+}
 
 /** Display-only captured authority. Never admission or execution permission. */
 export interface WaitingMergeabilityAuthority {
