@@ -32,10 +32,11 @@ const { scripts } = (await Bun.file(new URL("../package.json", import.meta.url))
 };
 
 describe("CI workflow contracts", () => {
-  test("covers every branch push and PR target, including retargeted PRs, without tag builds", () => {
+  test("tests a branch commit once through its PR, fork PRs included, and pushes only on integration branches", () => {
     expect(Object.keys(workflow.on).sort()).toEqual(["pull_request", "push", "workflow_dispatch"]);
-    expect(workflow.on.push).toEqual({ branches: ["**"] });
-    expect(workflow.on.pull_request).toEqual({ types: ["opened", "synchronize", "reopened", "edited"] });
+    expect(workflow.on.push).toEqual({ branches: ["develop", "main"] });
+    // No `edited`: a description edit would cancel the in-flight run of the same head.
+    expect(workflow.on.pull_request).toEqual({ types: ["opened", "synchronize", "reopened"] });
   });
 
   test("isolates cancellation by event and PR or full ref", () => {

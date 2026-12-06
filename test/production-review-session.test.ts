@@ -46,6 +46,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
+import { releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { activeReviewJobs, deferClaimedReview } from "./fixtures/repositories.js";
 
@@ -7233,25 +7234,15 @@ test.each([
   ["annotation_rate_limit", "single"],
   ["rate_limit", "batch"],
   ["annotation_rate_limit", "batch"],
-  ["rate_limit", "discovery"],
-  ["annotation_rate_limit", "discovery"],
   ["rate_limit", "batch_buffer"],
   ["annotation_rate_limit", "batch_buffer"],
-  ["rate_limit", "discovery_buffered"],
-  ["annotation_rate_limit", "discovery_buffered"],
 ] as const)("observed CI failure replaces prior queued PASS despite optional %s (%s)", async (failure, entrypoint) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     const rateLimited = failure === "rate_limit" || failure === "annotation_rate_limit";
-    const autoSelf = entrypoint === "discovery" || entrypoint === "discovery_buffered";
-    const buffered = entrypoint === "batch_buffer" || entrypoint === "discovery_buffered";
-    const settings = {
-      ...repository,
-      requirePassedCi: true,
-      githubHost: "github.com",
-      ...(autoSelf ? { autoSelfReview: true, listed: true } : {}),
-    };
+    const buffered = entrypoint === "batch_buffer";
+    const settings = { ...repository, requirePassedCi: true, githubHost: "github.com" };
     const configured = { ...settings, reviewConfigId: policyReviewConfigId(settings, "github.com") };
     repositories.upsertRepository(configured);
     // Single refresh also exercises an initial PR read under the already-closed
@@ -7259,17 +7250,16 @@ test.each([
     const numbers = rateLimited && (entrypoint === "single" || buffered) ? [7, 8] : [7];
     const limitedNumber = buffered ? 8 : 7;
     const requestedAt = new Date().toISOString();
-    if (!autoSelf)
-      for (const number of numbers)
-        repositories.upsertReviewRequest({
-          repositoryId: repository.id,
-          pullRequestNumber: number,
-          headSha,
-          source: "poll",
-          requestAuthority: "assignment",
-          requestedAt,
-          requestEpoch: requestedAt,
-        });
+    for (const number of numbers)
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
     let failed = false;
     let limited = rateLimited;
     let confirmations = 0;
@@ -7278,7 +7268,6 @@ test.each([
     let initialReadError: unknown;
     const commands: string[][] = [];
     const completedFailedObservations: number[] = [];
-    const firstFailedObservation = Promise.withResolvers<void>();
     const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
     const observedGateway = createGhGateway(
       { kind: "github_user", token: "github-token" },
@@ -7330,8 +7319,8 @@ test.each([
           return result({
             ...pullRequest,
             number: Number(args[2]),
-            author: { login: autoSelf ? "reviewer" : pullRequest.authorLogin },
-            reviewRequests: autoSelf ? [] : [{ __typename: "User", login: "reviewer" }],
+            author: { login: pullRequest.authorLogin },
+            reviewRequests: [{ __typename: "User", login: "reviewer" }],
           });
         }
         const checkRun = args[1]?.match(/^repos\/acme\/widget\/check-runs\/(1|2)(\/annotations\?)?/);
@@ -7340,9 +7329,6 @@ test.each([
           const number = id === 1 ? 7 : 8;
           const annotations = checkRun[2] !== undefined;
           if (limited && number === limitedNumber && annotations === (failure === "annotation_rate_limit")) {
-            // Discovery workers run concurrently: do not return B's 403 until
-            // A has completed the real FAILED coherent observation.
-            if (entrypoint === "discovery_buffered") await firstFailedObservation.promise;
             limitedCommandCount = commands.length;
             return { exitCode: 1, stdout: "", stderr: "HTTP 403: API rate limit exceeded; retry after 60" };
           }
@@ -7370,13 +7356,7 @@ test.each([
     );
     const coherentRead: NonNullable<GhGateway["getCoherentPullRequestObservation"]> = async (pr, sha, observe) => {
       const observation = await observedGateway.getCoherentPullRequestObservation!(pr, sha, observe);
-      if (failed) {
-        completedFailedObservations.push(pr.number);
-        if (entrypoint === "discovery_buffered" && pr.number === 7) {
-          expect(observation.checks).toMatchObject([{ name: "CI", bucket: "fail", running: false }]);
-          firstFailedObservation.resolve();
-        }
-      }
+      if (failed) completedFailedObservations.push(pr.number);
       return observation;
     };
     const gateway = nativeGateway({
@@ -7397,12 +7377,12 @@ test.each([
           number,
           headSha,
           baseSha,
-          authorLogin: autoSelf ? "reviewer" : pullRequest.authorLogin,
-          requestedReviewers: autoSelf ? [] : ["reviewer"],
+          authorLogin: pullRequest.authorLogin,
+          requestedReviewers: ["reviewer"],
           draft: false,
         })),
       getPullRequestReviews: async () => [],
-      getPullRequestReviewRequests: async () => (autoSelf ? [] : [{ login: "reviewer", requestedAt }]),
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
       getPullRequestChecks: observedGateway.getPullRequestChecks,
       getPullRequestRestChecks: async (pr, sha) => {
         try {
@@ -7420,32 +7400,10 @@ test.each([
       environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
       seams: { gateway },
     });
-    if (autoSelf) {
-      const discovered = await runtime.discoverOpenPullRequests!(configured);
-      expect(discovered).toHaveLength(numbers.length);
-      expect(discovered.map((observation) => observation.pullRequestNumber).sort()).toEqual(numbers);
-      for (const observation of discovered) {
-        expect(observation).toMatchObject({
-          requestAuthority: "auto_self",
-          autoSelfReviewUserId: "101",
-          autoSelfReviewHost: "github.com",
-        });
-        repositories.upsertReviewRequest({
-          repositoryId: repository.id,
-          pullRequestNumber: observation.pullRequestNumber,
-          headSha,
-          source: "poll",
-          requestAuthority: "auto_self",
-          requestEpoch: observation.requestEpoch!,
-          autoSelfReviewUserId: "101",
-          autoSelfReviewHost: "github.com",
-        });
-      }
-    }
     const initial = await runtime.refreshCi(configured, 7, headSha);
     expect(initial).toMatchObject({ status: "PASSED", policyDigest: configured.policyDigest });
     const queued = processCiObservation(repositories, initial!).job;
-    expect(queued).toMatchObject({ state: "QUEUED", requestAuthority: autoSelf ? "auto_self" : "assignment" });
+    expect(queued).toMatchObject({ state: "QUEUED", requestAuthority: "assignment" });
     const claimed = repositories.claimNextReviewJob();
     expect(claimed).toMatchObject({ id: queued!.id });
     expect(deferClaimedReview(repositories, claimed!)).toBeTrue();
@@ -7454,7 +7412,7 @@ test.each([
       const second = await runtime.refreshCi(configured, 8, headSha);
       expect(second).toMatchObject({ status: "PASSED", running: false, policyDigest: configured.policyDigest });
       const secondQueued = processCiObservation(repositories, second!).job;
-      expect(secondQueued).toMatchObject({ state: "QUEUED", requestAuthority: autoSelf ? "auto_self" : "assignment" });
+      expect(secondQueued).toMatchObject({ state: "QUEUED", requestAuthority: "assignment" });
       queuedJobs.push(secondQueued!);
     }
     const count = () =>
@@ -7508,7 +7466,6 @@ test.each([
           configured,
           numbers.map((number) => ({ pullRequestNumber: number, headSha })),
         );
-      else if (autoSelf) await runtime.discoverOpenPullRequests!(configured);
       else await runtime.refreshCi(configured, 7, headSha);
     };
     failed = true;
@@ -9927,6 +9884,138 @@ for (const failure of ["fetch", "exit"] as const)
       expect(launches).toHaveLength(failure === "fetch" ? 0 : 3);
       expect(new Set(launches).size).toBe(launches.length);
     } finally {
+      release();
+      database.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+for (const failure of ["init", "marker"] as const)
+  test(`a checkout left without its marker (${failure === "init" ? "failed git init" : "marker replaced during checkout"}) is named once and settled by hand after the review`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-kept-checkout-"));
+    const databasePath = join(root, "parang.sqlite");
+    const database = new ParangDatabase(databasePath);
+    const release = await acquireNativeFileLock(databasePath, 0);
+    const logged = spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      });
+      // Something replaces the custody marker in the new checkout; git init then fails, or the
+      // checkout completes (its fetch skipped and the fixture's commits resolving to themselves).
+      const runner = createSupervisedCommandRunner(release.fd, (request) => {
+        if (request.command !== "git") return request;
+        const [subcommand, ...rest] = request.args;
+        if (subcommand === (failure === "init" ? "init" : "fetch"))
+          fs.writeFileSync(join(request.cwd!, ".git", controllerWorktreeMarkerName), "replaced\n");
+        if (subcommand === "init" && failure === "init") return { ...request, command: "false", args: [] };
+        if (subcommand === "fetch" || subcommand === "checkout") return { ...request, command: "true", args: [] };
+        if (subcommand === "merge-base") return { ...request, command: "echo", args: [baseSha] };
+        if (subcommand === "rev-parse") {
+          const revision = rest.at(-1)!.replace(/\^\{commit\}$/, "");
+          return { ...request, command: "echo", args: [revision === "HEAD" ? headSha : revision] };
+        }
+        return request;
+      });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        runner,
+        executionDatabasePath: databasePath,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "github-token",
+          PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+          PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        },
+        seams: {
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => pullRequest,
+            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getPullRequestReviews: async () => [],
+          } as unknown as GhGateway),
+          runReviewSession: async () => {
+            throw new Error("the review must not reach its analysis");
+          },
+        },
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+      const queued = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        headSha,
+        { ...reviewJob(description), requestEpoch: new Date().toISOString() },
+        undefined,
+        true,
+        0,
+        "manual",
+      );
+      if (queued === null) throw new Error("expected a queued review");
+      await expect(runOneReview(repositories, runtime.executeReview)).rejects.toThrow(
+        failure === "init" ? "git init failed" : "controller worktree custody materialization was lost",
+      );
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)).not.toEqual({
+        state: "RUNNING",
+      });
+      const custody = database.sqlite
+        .query<{ workspace_root: string; checkout_name: string; state: string }, []>(
+          "SELECT workspace_root, checkout_name, state FROM controller_worktree_custody_v1",
+        )
+        .all();
+      expect(custody).toHaveLength(1);
+      const { workspace_root: workspaceRoot, checkout_name: checkoutName } = custody[0]!;
+      expect(custody[0]!.state).toBe("QUARANTINED");
+      const kept = logged.mock.calls
+        .map(([line]) => JSON.parse(String(line)))
+        .filter((entry) => entry.message === "controller worktree kept after a failed checkout");
+      expect(kept).toEqual([
+        {
+          timestamp: expect.any(String),
+          level: "warn",
+          message: "controller worktree kept after a failed checkout",
+          fields: {
+            component: "review-worker",
+            checkoutName,
+            release: "parang worktree release <checkout-name> once the review ends",
+          },
+        },
+      ]);
+
+      // Listed without a restart once the review ended; a failed checkout has no exact marker, so
+      // release refuses and keeps the tree.
+      const controllerWorktrees = repositories.controllerWorktrees;
+      expect(controllerWorktrees.listHeldForOperator(workspaceRoot).map((held) => held.reason)).toEqual([
+        "materialization_failed",
+      ]);
+      const checkout = join(workspaceRoot, checkoutName);
+      expect(await releaseHeldControllerWorktree({ workspaceRoot, custody: controllerWorktrees, checkoutName })).toBe(
+        "refused",
+      );
+      expect(fs.existsSync(checkout)).toBeTrue();
+      expect(controllerWorktrees.listHeldForOperator(workspaceRoot).map((held) => held.reason)).toEqual(["preserved"]);
+
+      // The operator removes it by hand; releasing again settles the record.
+      await rm(checkout, { recursive: true, force: true });
+      expect(await releaseHeldControllerWorktree({ workspaceRoot, custody: controllerWorktrees, checkoutName })).toBe(
+        "gone",
+      );
+      expect(
+        database.sqlite
+          .query("SELECT state FROM controller_worktree_custody_v1 WHERE checkout_name = ?")
+          .get(checkoutName),
+      ).toEqual({ state: "RECLAIMED" });
+      expect(controllerWorktrees.listHeldForOperator(workspaceRoot)).toEqual([]);
+    } finally {
+      logged.mockRestore();
       release();
       database.close();
       await rm(root, { recursive: true, force: true });

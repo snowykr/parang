@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 101;
+export const SCHEMA_VERSION = 102;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
 // exact execution claim is still live; the receipt's deferred FK forces the
@@ -3738,6 +3738,12 @@ DELETE FROM completed_review_snapshots WHERE rowid IN (
   WHERE observation IS previous_observation AND observation IS next_observation
 );
 `,
+  },
+  {
+    version: 102,
+    // Display-only: the head's workflows await maintainer approval. CI status,
+    // fingerprints and admission never read it.
+    sql: "ALTER TABLE ci_snapshots ADD COLUMN ci_approval_waiting INTEGER NOT NULL DEFAULT 0 CHECK (ci_approval_waiting IN (0, 1));",
   },
 ];
 /*

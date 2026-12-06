@@ -9,14 +9,20 @@ import {
   reclaimAuthorizedControllerWorktree,
 } from "../runtime/gjc-controller-worktree.js";
 import { evictInactiveRepositoryCaches, repositoryCacheDirectoryName } from "../runtime/repository-object-cache.js";
-import { pruneReviewDiagnostics } from "../runtime/review-diagnostic-store.js";
-import type { ControllerWorktreeCustody } from "../storage/controller-worktree-custody.js";
+import { pruneReviewDiagnostics, reviewDiagnosticsDirectoryName } from "../runtime/review-diagnostic-store.js";
+import type { ControllerWorktreeCustody, OperatorReleaseClaim } from "../storage/controller-worktree-custody.js";
 
 export interface StaleArtifactCleanupOptions {
   readonly workspaceRoot: string;
   readonly maxAgeMs: number;
   /** Durable custody authorizes and performs each reaping decision. */
   readonly reclaim: (name: string) => Promise<"removed" | "gone" | "refused">;
+  /**
+   * Whether custody holds this checkout or quarantine name for the operator.
+   * A held tree is passed silently whatever its marker or path shows; it was
+   * reported when it was kept.
+   */
+  readonly isHeld?: (name: string) => boolean;
   readonly now?: () => Date;
   readonly diagnose?: (message: string) => void;
 }
@@ -24,6 +30,12 @@ export interface StaleArtifactCleanupOptions {
 export interface StaleArtifactCleanupResult {
   readonly workspacesRemoved: number;
 }
+
+const sharedWorkspaceChildren: ReadonlySet<string> = new Set([
+  repositoryCacheDirectoryName,
+  reviewDiagnosticsDirectoryName,
+  ".gjc",
+]);
 
 async function hasControllerWorktreeMarker(root: string, name: string): Promise<boolean> {
   const text = await readControllerWorktreeMarker({ path: resolve(root, name), checkoutName: name });
@@ -46,7 +58,7 @@ function rootedDirectory(path: string, label: string): string {
 async function removeStaleChildren(
   root: string,
   cutoff: number,
-  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose">,
+  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose" | "isHeld">,
   onFailure?: (name: string, error: unknown, reclaimAttempted: boolean) => void,
 ): Promise<number> {
   const rootMetadata = await lstat(root).catch((error: unknown) => {
@@ -84,7 +96,7 @@ async function removeStaleChild(
   root: string,
   entry: Dirent,
   cutoff: number,
-  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose">,
+  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose" | "isHeld">,
   state: { reclaimAttempted: boolean },
 ): Promise<number> {
   const isControllerName = parseControllerWorktreeName(entry.name) !== undefined;
@@ -93,13 +105,15 @@ async function removeStaleChild(
   // Native facts are reconciled with their durable tree by the custody worker.
   // Generic age-based cleanup has no tree authority and must leave them alone.
   if (isNativeFactsName) return 0;
-  // The shared object cache is not a review checkout and has no custody; its
-  // inactive repositories are evicted separately.
-  if (entry.name === repositoryCacheDirectoryName) return 0;
+  // The shared object cache, the retained review diagnostics (pruned by their
+  // own retention) and the shared GJC directory are not review checkouts and
+  // have no custody.
+  if (sharedWorkspaceChildren.has(entry.name)) return 0;
   if (!isControllerName && !isQuarantineName) {
     options.diagnose?.("skipping unknown workspace child");
     return 0;
   }
+  if (options.isHeld?.(entry.name) === true) return 0;
   const candidate = resolve(root, entry.name);
   if (!candidate.startsWith(`${root}${sep}`)) throw new Error("Cleanup path escapes its configured root");
   const metadata = await lstat(candidate).catch((error: unknown) => {
@@ -187,6 +201,57 @@ export interface LiveControllerWorktreeCleanupResult {
     readonly outcome: "deferred" | "refused" | "failed" | "reclaimed" | "gone";
     readonly error?: unknown;
   }[];
+}
+
+export type HeldControllerWorktreeRelease =
+  | "reclaimed"
+  | "gone"
+  | "refused"
+  | Exclude<OperatorReleaseClaim["kind"], "authorized">;
+
+/**
+ * The operator path for a held checkout (`parang worktree release`). It removes
+ * only the exact tree whose marker matches the custody record; a mismatch keeps
+ * it PRESERVED for inspection. A failure leaves REAPING, and the release can be
+ * run again.
+ */
+export async function releaseHeldControllerWorktree(options: {
+  readonly workspaceRoot: string;
+  readonly custody: ControllerWorktreeCustody;
+  readonly checkoutName: string;
+}): Promise<HeldControllerWorktreeRelease> {
+  const workspaceRoot = rootedDirectory(options.workspaceRoot, "workspaceRoot");
+  const claim = options.custody.claimOperatorRelease(workspaceRoot, options.checkoutName);
+  if (claim.kind !== "authorized") return claim.kind;
+  const { reclaim } = claim;
+  const marker = controllerWorktreeMarker({
+    workspaceRoot,
+    checkoutName: reclaim.checkoutName,
+    headSha: reclaim.headSha,
+    baseSha: reclaim.baseSha,
+  });
+  const outcome =
+    marker.digest !== reclaim.markerDigest
+      ? "refused"
+      : await reclaimAuthorizedControllerWorktree({
+          workspaceRoot,
+          name: reclaim.checkoutName,
+          quarantineName: reclaim.quarantineName,
+          marker,
+        });
+  if (outcome === "refused") {
+    options.custody.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+    return "refused";
+  }
+  // A worker reaper may settle the same REAPING grant first (a released record
+  // with drain proof is also its to reclaim). Seeing this half-removed tree, it
+  // keeps it PRESERVED; releasing once more then finds it gone.
+  if (
+    !options.custody.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName) &&
+    options.custody.isHeldForOperator(workspaceRoot, reclaim.checkoutName)
+  )
+    return releaseHeldControllerWorktree(options);
+  return outcome === "removed" ? "reclaimed" : "gone";
 }
 
 /** Age-independent catch-up, not filesystem discovery or permission to bypass a live owner. */

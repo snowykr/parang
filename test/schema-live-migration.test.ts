@@ -1617,6 +1617,7 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         ...(snapshotBefore as Record<string, unknown>),
         review_config_id: null,
         policy_digest: null,
+        ci_approval_waiting: 0,
       });
       const repositories = new Repositories(migrated);
       repositories.upsertReviewRequest({
@@ -1630,6 +1631,107 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         { kind: "REQUESTED_AWAITING_CI", ciRunning: false, headSha },
       ]);
       expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v102 adds a display-only CI approval flag that existing CI snapshots read as not waiting", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v102-ci-approval-migration-"));
+  const path = join(root, "parang.sqlite");
+  const policyDigest = "f".repeat(64);
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    let snapshotsBefore: unknown[] = [];
+    try {
+      legacy.exec("BEGIN IMMEDIATE");
+      legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+      for (const migration of migrations.filter((candidate) => candidate.version <= 101)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy
+          .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+          .run(migration.version, timestamp);
+      }
+      legacy
+        .query(
+          "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, policy_digest, created_at, updated_at) VALUES (?, 'github', 'acme/v102', 'acme', 'v102', 'main', 1, 1, ?, ?, ?, ?)",
+        )
+        .run(repositoryId, reviewConfigId, policyDigest, timestamp, timestamp);
+      const snapshot = legacy.query(
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, running, authorization_fingerprint, review_config_id, policy_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      snapshot.run(
+        "v101-pending",
+        repositoryId,
+        7,
+        headSha,
+        "PENDING",
+        timestamp,
+        0,
+        "d".repeat(64),
+        reviewConfigId,
+        policyDigest,
+      );
+      snapshot.run(
+        "v101-running",
+        repositoryId,
+        8,
+        headSha,
+        "PENDING",
+        timestamp,
+        1,
+        "e".repeat(64),
+        reviewConfigId,
+        policyDigest,
+      );
+      snapshotsBefore = legacy.query("SELECT * FROM ci_snapshots ORDER BY rowid").all();
+      legacy.exec("COMMIT");
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: 102,
+      });
+      expect(migrated.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(
+        snapshotsBefore.map((row) => ({ ...(row as Record<string, unknown>), ci_approval_waiting: 0 })),
+      );
+      const repositories = new Repositories(migrated);
+      repositories.upsertReviewRequest({
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+      const card = () => repositories.dashboardStatus().cards.find((candidate) => candidate.pullRequestNumber === 7);
+      expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED", ciStatus: "PENDING" });
+      repositories.recordCiSnapshot(
+        repositoryId,
+        7,
+        headSha,
+        "PENDING",
+        undefined,
+        false,
+        undefined,
+        {
+          reviewConfigId,
+          policyDigest,
+        },
+        true,
+      );
+      expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "CI APPROVAL WAITING" });
+      expect(() =>
+        migrated.sqlite.query("UPDATE ci_snapshots SET ci_approval_waiting = 2 WHERE id = 'v101-pending'").run(),
+      ).toThrow();
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(migrated.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
     } finally {
       migrated.close();
     }
@@ -2006,8 +2108,10 @@ test("v101 keeps only the first and last row of each run of identical completed-
         );
       before = readers(seeded);
       expect(readers(seeded)).toEqual(before);
-      // The seeded history is a v100 database: v101 has no DDL.
-      seeded.sqlite.query("DELETE FROM schema_migrations WHERE version = 101").run();
+      // The seeded history is a v100 database: v101 has no DDL; undo v102's column.
+      seeded.sqlite.exec(
+        "ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting; DELETE FROM schema_migrations WHERE version >= 101",
+      );
     } finally {
       seeded.close();
     }
@@ -2015,7 +2119,7 @@ test("v101 keeps only the first and last row of each run of identical completed-
     const migrated = new ParangDatabase(path);
     try {
       expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 101,
+        version: SCHEMA_VERSION,
       });
       const rows = migrated.sqlite
         .query(
@@ -2117,7 +2221,9 @@ test("v101 keeps an observation that differs in one field from its neighbours an
       row("rowid-0", 200, "2026-11-01T00:00:00.000Z", approved);
       row("rowid-1", 200, "2026-11-01T00:02:00.000Z", approved);
       row("rowid-2", 200, "2026-11-01T00:01:00.000Z", approved);
-      seeded.sqlite.query("DELETE FROM schema_migrations WHERE version = 101").run();
+      seeded.sqlite.exec(
+        "ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting; DELETE FROM schema_migrations WHERE version >= 101",
+      );
     } finally {
       seeded.close();
     }

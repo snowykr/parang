@@ -12,7 +12,7 @@ import {
   makeDescriptionSnapshotKey,
   type ReviewCompletion,
 } from "../src/storage/repository-types.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
+import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { type PublicationDependencies, publishReview } from "../src/workers/publication.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { seedRepositories } from "./fixtures/repositories.js";
@@ -639,6 +639,96 @@ test("only an exact-head formal review can settle queued work", () => {
     // A cleared request projection is visibility-only: already admitted work
     // stays claimable until positive lifecycle evidence cancels it.
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+  } finally {
+    database.close();
+  }
+});
+test.each([true, false])("CI approval waiting does not change admission when CI is required=%s", (requirePassedCi) => {
+  const outcomes = [false, true].map((ciApprovalWaiting) => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      seedRepositories(repositories, [
+        {
+          id: "repo-1",
+          provider: "github",
+          externalId: "123",
+          owner: "acme",
+          name: "widget",
+          defaultBranch: "main",
+          enabled: true,
+          requirePassedCi,
+        },
+      ]);
+      const pending = processCiObservation(repositories, {
+        ...sealedObservation(repositories, "PENDING"),
+        ...(ciApprovalWaiting ? { ciApprovalWaiting: true as const } : {}),
+      }).job;
+      const stored = database.sqlite
+        .query<{ ci_approval_waiting: number }, []>(
+          "SELECT ci_approval_waiting FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+        )
+        .get();
+      expect(stored).toEqual({ ci_approval_waiting: ciApprovalWaiting ? 1 : 0 });
+      const pendingCards = repositories.dashboardStatus().cards ?? [];
+      const passed = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job;
+      return {
+        pending: pending === null ? null : { state: pending.state, ciFingerprint: pending.ciFingerprint },
+        pendingCards: pendingCards.map((card) => ({ kind: card.kind, lane: card.lane, tag: card.tag })),
+        passed: passed === null ? null : { state: passed.state, ciFingerprint: passed.ciFingerprint },
+        claimed: repositories.claimNextReviewJob()?.state ?? null,
+      };
+    } finally {
+      database.close();
+    }
+  });
+  const [plain, approvalWaiting] = outcomes;
+  expect(approvalWaiting).toEqual({
+    ...plain!,
+    pendingCards: plain!.pendingCards.map((card) =>
+      card.tag === "REVIEW REQUESTED" ? { ...card, tag: "CI APPROVAL WAITING" } : card,
+    ),
+  });
+  expect(plain!.passed?.state).toBe("QUEUED");
+  expect(plain!.claimed).toBe("RUNNING");
+  if (requirePassedCi) {
+    expect(plain!.pending).toBeNull();
+    expect(approvalWaiting!.pendingCards).toEqual([
+      { kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "CI APPROVAL WAITING" },
+    ]);
+  }
+});
+test("a CI snapshot persisted without admission keeps the approval flag", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    seedRepositories(repositories, [
+      {
+        id: "repo-1",
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+      },
+    ]);
+    const flag = () =>
+      database.sqlite
+        .query<{ ci_approval_waiting: number }, []>(
+          "SELECT ci_approval_waiting FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+        )
+        .get()?.ci_approval_waiting;
+    const observation = sealedObservation(repositories, "PENDING");
+    expect(persistCiObservationSnapshot(repositories, { ...observation, ciApprovalWaiting: true })).toBeString();
+    expect(flag()).toBe(1);
+    const cursor = repositories.captureCiObservationCursor("repo-1", 7);
+    expect(
+      persistCiObservationSnapshot(repositories, { ...observation, ciSnapshotCursor: cursor, ciApprovalWaiting: true }),
+    ).toBeString();
+    expect(flag()).toBe(1);
+    expect(persistCiObservationSnapshot(repositories, observation)).toBeString();
+    expect(flag()).toBe(0);
   } finally {
     database.close();
   }

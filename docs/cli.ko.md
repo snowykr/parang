@@ -15,6 +15,7 @@
 | `parang repo list` / `show` / `add` / `update` / `remove` | 저장소 목록과 저장소별 정책 |
 | `parang runtime concurrency get` / `set <0-32>` | 동시에 실행할 리뷰 수(0이면 새 시작을 멈춤) |
 | `parang update ...` | 사용자 유닛 배포의 업데이트·롤백([README](../README.ko.md#업데이트)) |
+| `parang worktree list` / `worktree release <checkout-name>` | 운영자 해제를 기다리는 리뷰 체크아웃 목록과, 확인한 뒤 하나를 지우는 해제([아래](#보류된-리뷰-체크아웃)) |
 | `parang config validate <path>` | 설정 파일 검사(`PARANG_GJC_AGENT_DIR`가 있으면 프리셋도) |
 | `parang version` | 버전과 소스 리비전 |
 | `parang daemon` / `parang review-worker` | 두 서비스 프로세스 |
@@ -28,7 +29,7 @@
 
 선택 규칙 버전도 영속 리뷰 식별자에 포함하므로, 시작 시 정책을 재조정한 뒤에는 이전 규칙으로 저장한 PASS만으로 자동 작업을 실행할 수 없으며 새 식별자에 맞는 CI 근거가 필요합니다. CI 통과가 필요한 자동 리뷰는 마이그레이션으로 남은 NULL을 포함해 저장소나 스냅샷의 정책 식별자가 없으면 실행하지 않습니다. 최신 관측의 식별자가 없을 때 이전 PASS로 되돌아가지 않고 실행을 막으며, 새 CI 조회 대상으로 유지합니다. 게시 시에는 실제 실행에 사용한 스냅샷을 검증하되 이후 같은 head의 CI 상태 변화만으로 정상 실행을 취소하지 않습니다. 명시적 수동 요청과 CI 비필수 예외는 그대로 유지합니다.
 
-기본 `rest_check_runs` 모드는 선택된 실패 체크에 REST 진단 정보(기존 `needs-human` 감지 포함)를 보강하고, `graphql_status_check_rollup`은 그 보강 없이 rollup을 사용합니다. 기본 모드는 조회 한 번당 상세 정보와 annotation 페이지를 합쳐 REST 진단 요청을 최대 10회 수행합니다. 진단이 끝나지 않은 실패 체크는 `needs-human` 예외 없이 실패로 남습니다. 선택적 진단 조회·해석에 오류가 나면 이미 관측한 실패를 유지하고 추가 진단을 중단하되, 마지막 head/base 확인은 수행합니다. 기본 rollup 조회·선택과 최종 확인의 오류는 여전히 관측을 실패시킵니다. 갱신 결과가 확정되지 않으면 CI 통과가 필요한 대기 중 자동 작업은 같은 이전 PASS를 계속 사용할 수 없습니다. 정책에 바인딩된 조건부 `PENDING` 스냅샷으로 새 관측이 필요함을 기록하되, 실제 CI가 실행 중이라고 꾸미지 않도록 `running=false`를 사용합니다. 실패한 일괄 갱신에서 버려진 관측도 포함합니다. 이 기록은 갱신 시작 시 포착한 스냅샷·head·정책·대기 권한이 여전히 현재 상태일 때만 적용하며, 더 새로운 근거나 이미 실행 중인 작업을 덮어쓰지 않습니다. 새 호환 근거가 들어오면 정상적으로 다시 실행할 수 있습니다. 공유 rate-limit gate와 최종 ref 확인을 우회하지 않습니다.
+기본 `rest_check_runs` 모드는 선택된 실패 체크에 REST 진단 정보(기존 `needs-human` 감지 포함)를 보강하고, `graphql_status_check_rollup`은 그 보강 없이 rollup을 사용합니다. 기본 모드는 조회 한 번당 상세 정보와 annotation 페이지를 합쳐 REST 진단 요청을 최대 10회 수행합니다. 진단이 끝나지 않은 실패 체크는 `needs-human` 예외 없이 실패로 남습니다. 정기 polling은 진단을 끝까지 읽어 `needs-human` 표시가 없던 실패 체크를 run ID나 완료 시각이 바뀌기 전까지 다시 읽지 않습니다. `needs-human` 결과는 매번 다시 읽고, **Refresh**·webhook·리뷰 요청·retry는 항상 새로 읽습니다. 선택적 진단 조회·해석에 오류가 나면 이미 관측한 실패를 유지하고 추가 진단을 중단하되, 마지막 head/base 확인은 수행합니다. 기본 rollup 조회·선택과 최종 확인의 오류는 여전히 관측을 실패시킵니다. 갱신 결과가 확정되지 않으면 CI 통과가 필요한 대기 중 자동 작업은 같은 이전 PASS를 계속 사용할 수 없습니다. 정책에 바인딩된 조건부 `PENDING` 스냅샷으로 새 관측이 필요함을 기록하되, 실제 CI가 실행 중이라고 꾸미지 않도록 `running=false`를 사용합니다. 실패한 일괄 갱신에서 버려진 관측도 포함합니다. 이 기록은 갱신 시작 시 포착한 스냅샷·head·정책·대기 권한이 여전히 현재 상태일 때만 적용하며, 더 새로운 근거나 이미 실행 중인 작업을 덮어쓰지 않습니다. 새 호환 근거가 들어오면 정상적으로 다시 실행할 수 있습니다. 공유 rate-limit gate와 최종 ref 확인을 우회하지 않습니다.
 
 성공한 갱신 결과에도 조회 전에 포착한 PR 전체의 최신 CI 스냅샷 ID를 함께 전달합니다. 스냅샷이 없거나 최신 상태가 PENDING인 경우도 포함합니다. CI 근거 저장·CI에 의존하는 실행 허용 트랜잭션은 그 사이 다른 스냅샷이 추가됐다면 이전 결과를 버립니다. 따라서 먼저 읽어 버퍼에 보관한 PASS가 이후의 실패 차단 기록, 동일한 PASS, 다른 head·정책 관측을 덮어쓸 수 없습니다. 이 커서는 정책 식별자를 대신하지 않으며 기존 권한 검증은 별도로 유지합니다. 이후 새 조회로 정상 복구할 수 있고, 실행 중 리뷰나 게시 소유권은 변경하지 않습니다. 명시적 수동 요청은 CI 필수 조건의 예외이므로, 오래된 CI를 저장하지 않고도 일관되게 확인한 PR 식별자를 근거로 진행할 수 있습니다.
 
@@ -99,6 +100,12 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 `.gjc` 직접 항목 정책은 `agents`만 허용합니다. 실제 금지 입력을 해결하고 `parang review retry <job-id>`를 실행하거나, 새 head가 정상 접수 절차를 따르게 하세요. polling과 리뷰 요청·CI·설명 변경만으로 같은 차단 head를 자동 재분석하지 않습니다. 명시적인 수동 Retry는 CI 면제일 뿐 허용 목록 우회가 아니며, 나머지 권한·보안·체크아웃 정책·실제 리뷰 게시 보호는 모두 유지합니다.
 
 선택적인 호스트 작성 알림은 정확한 커밋에 묶인 네이티브 PR `COMMENT` 리뷰이며, 마지막으로 보이는 줄은 **Reported by parang**입니다. LLM을 사용하지 않고 이슈 댓글로 대체 게시하지 않으며, 분석·승인·판정이나 일반 리뷰 수행의 근거가 아닙니다. 보조 알림 상태인 대기(pending)·지연(deferred)·미확정(unconfirmed)·보고됨(reported)·관찰되지 않음(not observed)·중단(stopped)은 **BLOCKED**를 바꾸지 않습니다. 대시보드의 **View notice** 링크는 확인된 알림에만 나옵니다. 제한된 중복 방지·복구는 자동 재전송이나 전달 성공을 보장하지 않으며, 알림이 분석 완료를 뜻하지도 않습니다. 일반 리뷰의 **Reviewed with parang**은 그대로이며, 이미 봉인된 알림·리뷰의 과거 본문 바이트도 유지합니다.
+
+### 보류된 리뷰 체크아웃
+
+리뷰 worker는 리뷰가 끝나고 그 리뷰가 띄운 프로세스가 모두 종료되면 체크아웃을 스스로 회수합니다. **보류된** 체크아웃은 회수하지 못합니다. 마커나 경로가 custody 기록과 맞지 않았거나 시작 시 중단된 체크아웃을 남겨 `PRESERVED`가 된 것, 체크아웃이 실패해 부분 트리가 `QUARANTINED`로 남았고 그 리뷰 claim이 더 이상 실행 중이 아닌 것(`reason: materialization_failed`), 그리고 실행 drain 영수증이 생기기 전에 기록되어(`reason: no_drain_proof`) 프로세스가 종료되었음을 어떤 자동 경로도 증명할 수 없는 것입니다. worker는 시작할 때마다 `controller worktrees await operator release`로 그 이름을 기록하고, 이후 매시간 정리는 로그 없이 지나갑니다.
+
+`parang worktree list`가 작업, 상태, 사유와 함께 보여 줍니다. `PARANG_WORKSPACE_ROOT` 아래 디렉터리를 확인한 뒤 `parang worktree release <checkout-name>`으로 지웁니다. 그 체크아웃을 소유한 리뷰 claim이 더 이상 실행 중이 아니고 확정되지 않은 게시가 없으며, custody 마커가 기록과 일치할 때만 지웁니다. 일치하지 않으면 `CONFLICT`(종료 코드 4)로 거부하고 체크아웃은 `PRESERVED`로 남습니다. 모르는 이름은 `NOT_FOUND`(종료 코드 3)입니다. 비공개 리뷰 진단 자료는 마무리해 보존하고 custody 기록은 `RECLAIMED`가 됩니다. 실패한 체크아웃(`materialization_failed`)은 재시작 없이 목록에 나오고, worker가 `controller worktree kept after a failed checkout`으로 한 번 기록합니다. 정확한 마커가 없으므로 해제는 거부되고 트리는 남습니다. 디렉터리를 직접 지운 뒤 다시 해제하면 기록이 정리됩니다. 파일시스템 오류로 중단된 해제는 다시 실행하면 됩니다. 두 명령 모두 제어 명령처럼 배포의 환경 파일에서 DB와 `PARANG_WORKSPACE_ROOT`를 읽고, DB를 만들거나 마이그레이션하지 않으며, worker를 재시작하지 않아도 적용됩니다. worker는 상대 경로인 `PARANG_DATABASE_PATH`와 `PARANG_WORKSPACE_ROOT`를 자기 작업 디렉터리 기준으로 해석하므로, 두 명령은 상대 경로를 사용 오류(종료 코드 2)로 거부합니다. 두 명령은 리뷰 worker를 실행하는 계정으로 실행하고(시스템 유닛 호스트라면 `sudo -u parang env PARANG_ENV_FILE=/etc/parang/parang.env parang worktree list`), root로는 실행하지 마세요. 체크아웃의 비공개 진단 자료는 worker가 소유하므로, `PARANG_WORKSPACE_ROOT`의 소유자가 아닌 계정은 아무것도 바꾸기 전에 사용 오류(종료 코드 2)로 거부됩니다.
 
 저장소 정책의 소유자는 DB이며 TOML로 설정하지 않습니다. 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다. `repo list`와 `repo show`는 일반 출력과 `--json` 출력 모두에서 `autoSelfReview` 스케줄링 설정을 반환합니다. `repo update`는 지정한 필드만 바꾸고, 생략한 설정은 저장된 값을 유지합니다. `repo add`는 위의 등록 옵션만 받으며 정책 플래그는 받지 않습니다. 등록 후 `repo update`로 변경하세요.
 

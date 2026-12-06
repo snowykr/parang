@@ -1660,7 +1660,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
 
         database = new ParangDatabase(path);
         repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(101);
+        expect(SCHEMA_VERSION).toBe(102);
         expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
           version: SCHEMA_VERSION,
         });
@@ -1694,7 +1694,9 @@ for (const scheduling of ["disabled", "removed"] as const) {
         expect(gjcReviewPolicyBinding()).toEqual(policyBinding);
         expect(gjcReviewPolicyDigest()).toBe(policyDigest);
         expect(ciAuthorizationFingerprint(current, headSha, baseSha, checks)).toBe(ciFingerprint);
-        expect(database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciBefore);
+        // v102 only adds the display-only approval flag, unset for existing rows.
+        const ciMigrated = (ciBefore as Record<string, unknown>[]).map((row) => ({ ...row, ci_approval_waiting: 0 }));
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciMigrated);
         expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(descriptionsBefore);
         expect(database.sqlite.query("SELECT * FROM review_requests ORDER BY pull_request_number").all()).toEqual(
           authorityBefore,
@@ -1791,7 +1793,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
           database.sqlite
             .query("SELECT * FROM ci_snapshots WHERE review_config_id = ? ORDER BY rowid")
             .all(oldReviewConfigId),
-        ).toEqual(ciBefore);
+        ).toEqual(ciMigrated);
         expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(descriptionsBefore);
 
         // Neither the schema upgrade nor continuation grants fresh automatic admission.
@@ -4206,6 +4208,7 @@ test("edited webhook with an obsolete same-config digest records evidence withou
             status: "PASSED" as const,
             running: true,
             sourceUrl: "https://ci.example/old-policy-edit",
+            ciApprovalWaiting: true as const,
             ciFingerprint: "f".repeat(64),
             observedDescriptionDigest: staleDescription.observedDescriptionDigest,
             projectionDigest: staleDescription.projection.projectionDigest,
@@ -4226,13 +4229,14 @@ test("edited webhook with an obsolete same-config digest records evidence withou
     expect(
       database.sqlite
         .query(
-          "SELECT status, running, source_url, authorization_fingerprint, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+          "SELECT status, running, source_url, ci_approval_waiting, authorization_fingerprint, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
         )
         .get(),
     ).toEqual({
       status: "PASSED",
       running: 1,
       source_url: "https://ci.example/old-policy-edit",
+      ci_approval_waiting: 1,
       authorization_fingerprint: "f".repeat(64),
       review_config_id: captured.reviewConfigId,
       policy_digest: captured.policyDigest,

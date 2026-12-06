@@ -26,7 +26,13 @@ type Run = (args: readonly string[]) => Promise<CommandResult>;
 export type ObservePullRequestChecks = (
   pr: PullRequestRef,
   expectedHeadSha: string,
-) => Promise<readonly PullRequestCheck[]>;
+) => Promise<PullRequestChecksObservation>;
+
+/**
+ * Observed checks. `ciApprovalWaiting` is display-only: no check is running or
+ * done yet because GitHub holds the head's workflows for maintainer approval.
+ */
+export type PullRequestChecksObservation = readonly PullRequestCheck[] & { readonly ciApprovalWaiting?: true };
 
 export type CoherentPullRequestObservation = Readonly<{
   readonly pullRequest: PullRequestData;
@@ -34,6 +40,8 @@ export type CoherentPullRequestObservation = Readonly<{
   readonly description: DescriptionObservationV1;
   /** Code-owned final authenticated PR read time for mergeability display only; not CI authority. */
   readonly mergeabilityObservedAt?: string;
+  /** Display-only; never CI or admission authority. */
+  readonly ciApprovalWaiting?: true;
 }>;
 
 const ROLLUP_PAGE_SIZE = 100;
@@ -42,6 +50,7 @@ const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
 const OPEN_PULL_REQUEST_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_ITEM_LIMIT = OPEN_PULL_REQUEST_PAGE_SIZE * OPEN_PULL_REQUEST_PAGE_LIMIT;
 const REVIEW_AUTHORITY_HISTORY_LIMIT = 1_000;
+const CHECK_SUITE_LIMIT = 50;
 const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
@@ -52,6 +61,13 @@ const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
           commit {
             id
             oid
+            checkSuites(first:${CHECK_SUITE_LIMIT}) {
+              nodes {
+                status
+                conclusion
+                checkRuns { totalCount }
+              }
+            }
             statusCheckRollup {
               state
               contexts(first:${ROLLUP_PAGE_SIZE}) {
@@ -144,15 +160,54 @@ function nullableStringRest(value: unknown, field: string): string | null {
   return value;
 }
 
-/** PR-selected CI truth with REST diagnostics for selected failed check runs only. */
+/**
+ * Completed failed check runs whose diagnostics were read in full and carried
+ * no needs-human marker, keyed by run ID, completion time and head. A needs-human
+ * result is never remembered: it exempts the run from gating, so it is read
+ * again on every observation. A remembered run is not read again until its
+ * identity changes (a re-run is a new ID; a re-completion a new time); each hit
+ * still charges the diagnostic budget what its read cost, so later runs are
+ * classified exactly as without the cache. Bounded, least recently used first out.
+ */
+export class NegativeCheckDiagnostics {
+  readonly #costs = new Map<string, number>();
+  constructor(readonly limit = 1_000) {}
+  cost(key: string): number | undefined {
+    const cost = this.#costs.get(key);
+    if (cost === undefined) return undefined;
+    this.#costs.delete(key);
+    this.#costs.set(key, cost);
+    return cost;
+  }
+  remember(key: string, cost: number): void {
+    this.#costs.delete(key);
+    this.#costs.set(key, cost);
+    if (this.#costs.size > this.limit) this.#costs.delete(this.#costs.keys().next().value as string);
+  }
+  forget(key: string): void {
+    this.#costs.delete(key);
+  }
+  get size(): number {
+    return this.#costs.size;
+  }
+}
+
+/**
+ * PR-selected CI truth with REST diagnostics for selected failed check runs only.
+ * Every read keeps `negatives` current (a fresh read also replaces what it
+ * remembered); only with `reuse` are remembered runs not read again.
+ */
 export async function getPullRequestRestChecks(
   run: Run,
   pr: PullRequestRef,
   headSha?: string,
-): Promise<readonly PullRequestCheck[]> {
-  return observePullRequestChecks(run, pr, headSha, true);
+  negatives?: NegativeCheckDiagnostics,
+  reuse = false,
+): Promise<PullRequestChecksObservation> {
+  return observePullRequestChecks(run, pr, headSha, true, negatives, reuse);
 }
 
+/** `complete` is false when the budget ran out before every annotation page was read. */
 async function enrichFailedCheckRun(
   run: Run,
   pr: PullRequestRef,
@@ -160,7 +215,7 @@ async function enrichFailedCheckRun(
   id: number,
   mapped: PullRequestCheck,
   budget: { remaining: number },
-): Promise<PullRequestCheck> {
+): Promise<Readonly<{ check: PullRequestCheck; complete: boolean }>> {
   budget.remaining -= 1;
   const check = object(
     parseJson((await run(["api", `repos/${repositorySlug(pr)}/check-runs/${id}`, "--method", "GET"])).stdout),
@@ -178,13 +233,13 @@ async function enrichFailedCheckRun(
   const annotationsCount = number(output.annotations_count, "check_run.output.annotations_count");
   if (annotationsCount < 0) throw new Error("check-run annotation count must not be negative");
   if (annotationsCount > 1_000) throw new Error("check-run annotations exceed the supported limit");
-  if (needsHuman) return { ...mapped, needsHuman: true };
-  if (annotationsCount === 0) return mapped;
+  if (needsHuman) return { check: { ...mapped, needsHuman: true }, complete: true };
+  if (annotationsCount === 0) return { check: mapped, complete: true };
   const annotations: unknown[] = [];
   for (let page = 1; annotations.length < annotationsCount; page += 1) {
     if (page > 10) throw new Error("check-run annotation pagination exceeded the supported limit");
     // Diagnostics are optional: unclassified failures remain failures, never passes.
-    if (budget.remaining === 0) return mapped;
+    if (budget.remaining === 0) return { check: mapped, complete: false };
     budget.remaining -= 1;
     const pageValues = array(
       parseJson(
@@ -215,7 +270,7 @@ async function enrichFailedCheckRun(
     ];
     if (parts.some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)))) humanBlocked = true;
   }
-  return humanBlocked ? { ...mapped, needsHuman: true as const } : mapped;
+  return { check: humanBlocked ? { ...mapped, needsHuman: true as const } : mapped, complete: true };
 }
 
 function rollupPage(value: unknown): {
@@ -536,6 +591,7 @@ export async function getCoherentPullRequestObservation(
     checks: Object.freeze([...checks]),
     description,
     mergeabilityObservedAt,
+    ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
   });
 }
 
@@ -664,13 +720,14 @@ export async function getPullRequestGraphQlChecks(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
-): Promise<readonly PullRequestCheck[]> {
+): Promise<PullRequestChecksObservation> {
   return observePullRequestChecks(run, pr, expectedHeadSha, false);
 }
 
 type MappedRollupContext = Readonly<{
   check: PullRequestCheck;
   databaseId: number | null;
+  completedAt: string | null;
 }>;
 
 // GitHub's PR rollup is the selection authority. Display names and timestamps
@@ -679,10 +736,31 @@ function mapRollupContexts(values: readonly unknown[]): readonly MappedRollupCon
   return values.map((value) => {
     const context = object(value);
     const check = mapRollupContext(context);
-    if (context.__typename === "StatusContext") return { check, databaseId: null };
+    if (context.__typename === "StatusContext") return { check, databaseId: null, completedAt: null };
     const databaseId = context.databaseId === null ? null : number(context.databaseId, "CheckRun.databaseId");
     if (databaseId !== null && databaseId < 1) throw new Error("CheckRun.databaseId must be a positive integer");
-    return { check, databaseId };
+    return { check, databaseId, completedAt: nullableString(context.completedAt, "CheckRun.completedAt") };
+  });
+}
+
+// Display-only and lenient: null or unexpected suite values simply do not
+// count. A GraphQL error on the field still fails the whole read, as for any
+// other field of the query.
+function awaitingWorkflowApproval(checkSuites: unknown): boolean {
+  if (checkSuites === null || typeof checkSuites !== "object") return false;
+  const nodes = (checkSuites as Record<string, unknown>).nodes;
+  if (!Array.isArray(nodes)) return false;
+  return nodes.some((node: unknown) => {
+    if (node === null || typeof node !== "object") return false;
+    const suite = node as Record<string, unknown>;
+    const checkRuns = suite.checkRuns;
+    return (
+      suite.status === "COMPLETED" &&
+      suite.conclusion === "ACTION_REQUIRED" &&
+      checkRuns !== null &&
+      typeof checkRuns === "object" &&
+      (checkRuns as Record<string, unknown>).totalCount === 0
+    );
   });
 }
 
@@ -690,7 +768,9 @@ async function collectPullRequestRollup(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
-): Promise<Readonly<{ head: string; base: string; contexts: readonly MappedRollupContext[] }>> {
+): Promise<
+  Readonly<{ head: string; base: string; contexts: readonly MappedRollupContext[]; ciApprovalWaiting: boolean }>
+> {
   assertPullRequestRef(pr);
   if (expectedHeadSha !== undefined) assertHeadSha(expectedHeadSha);
   const first = graphQlPayload(
@@ -726,8 +806,10 @@ async function collectPullRequestRollup(
   const commitOid = string(commit.oid, "commit.oid").toLowerCase();
   assertHeadSha(commitOid);
   if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
+  const suiteAwaitsApproval = awaitingWorkflowApproval(commit.checkSuites);
   const rollup = commit.statusCheckRollup;
-  if (rollup === null) return { head: headRefOid, base: baseRefOid, contexts: [] };
+  if (rollup === null)
+    return { head: headRefOid, base: baseRefOid, contexts: [], ciApprovalWaiting: suiteAwaitsApproval };
   let page = rollupPage(object(rollup).contexts);
   const contexts = [...page.nodes];
   let pages = 1;
@@ -763,7 +845,14 @@ async function collectPullRequestRollup(
     contexts.push(...page.nodes);
     pages += 1;
   }
-  return { head: headRefOid, base: baseRefOid, contexts: mapRollupContexts(contexts) };
+  const mapped = mapRollupContexts(contexts);
+  return {
+    head: headRefOid,
+    base: baseRefOid,
+    contexts: mapped,
+    // Nothing has run or finished: no contexts, or only pending ones.
+    ciApprovalWaiting: suiteAwaitsApproval && mapped.every(({ check }) => check.bucket === "pending"),
+  };
 }
 
 async function observePullRequestChecks(
@@ -771,20 +860,39 @@ async function observePullRequestChecks(
   pr: PullRequestRef,
   expectedHeadSha: string | undefined,
   enrich: boolean,
-): Promise<readonly PullRequestCheck[]> {
+  negatives?: NegativeCheckDiagnostics,
+  reuse = false,
+): Promise<PullRequestChecksObservation> {
   const rollup = await collectPullRequestRollup(run, pr, expectedHeadSha);
   const checks: PullRequestCheck[] = [];
   // Share the cap across detail and annotation requests, not separately per check.
   const diagnosticBudget = { remaining: 10 };
-  for (const { check, databaseId } of rollup.contexts) {
+  for (const { check, databaseId, completedAt } of rollup.contexts) {
     let observed = check;
     if (enrich && check.bucket === "fail" && databaseId !== null && diagnosticBudget.remaining > 0) {
-      try {
-        observed = await enrichFailedCheckRun(run, pr, rollup.head, databaseId, check, diagnosticBudget);
-      } catch {
-        // Diagnostics cannot erase a trusted rollup failure or grant an exemption.
-        // Stop after one error rather than retrying an auth/quota failure per check.
-        diagnosticBudget.remaining = 0;
+      // A run without a completion time has no stable identity to remember.
+      const key =
+        negatives === undefined || completedAt === null
+          ? undefined
+          : `${repositorySlug(pr).toLowerCase()}:${rollup.head}:${databaseId}:${completedAt}:${check.state}`;
+      const remembered = key === undefined || !reuse ? undefined : negatives!.cost(key);
+      if (remembered !== undefined) {
+        diagnosticBudget.remaining = Math.max(0, diagnosticBudget.remaining - remembered);
+      } else {
+        try {
+          const before = diagnosticBudget.remaining;
+          const enriched = await enrichFailedCheckRun(run, pr, rollup.head, databaseId, check, diagnosticBudget);
+          observed = enriched.check;
+          // Only a complete read is a negative: a budget cut leaves the run unclassified.
+          if (key !== undefined && enriched.complete && observed.needsHuman !== true)
+            negatives!.remember(key, before - diagnosticBudget.remaining);
+          else if (key !== undefined) negatives!.forget(key);
+        } catch {
+          if (key !== undefined) negatives!.forget(key);
+          // Diagnostics cannot erase a trusted rollup failure or grant an exemption.
+          // Stop after one error rather than retrying an auth/quota failure per check.
+          diagnosticBudget.remaining = 0;
+        }
       }
     }
     checks.push(observed);
@@ -792,7 +900,7 @@ async function observePullRequestChecks(
   const confirmed = await getPullRequest(run, pr);
   if (confirmed.headRefOid.toLowerCase() !== rollup.head || confirmed.baseRefOid.toLowerCase() !== rollup.base)
     throw new Error("Pull request head or base changed while observing CI");
-  return checks;
+  return rollup.ciApprovalWaiting ? Object.assign(checks, { ciApprovalWaiting: true as const }) : checks;
 }
 
 /** Routine CI uses PR-selected contexts with REST failure diagnostics. */
@@ -800,7 +908,7 @@ export async function getPullRequestChecks(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
-): Promise<readonly PullRequestCheck[]> {
+): Promise<PullRequestChecksObservation> {
   return getPullRequestRestChecks(run, pr, expectedHeadSha);
 }
 

@@ -1575,6 +1575,119 @@ test("null and empty PR rollups cannot satisfy required-check policy", async () 
   }
 });
 
+function checkSuite(status: string, conclusion: string | null, runs: number) {
+  return { status, conclusion, checkRuns: { totalCount: runs } };
+}
+
+function suiteRunner(nodes: readonly unknown[] | null, checkSuites: unknown, calls: string[][] = []) {
+  return async (args: readonly string[]): Promise<CommandResult> => {
+    calls.push([...args]);
+    if (args[0] === "api" && args[1] === "graphql") {
+      const response = rollup(nodes);
+      Object.assign(response.data.repository.pullRequest.commits.nodes[0]!.commit, { checkSuites });
+      return result(response);
+    }
+    if (args[0] === "pr" && args[1] === "view") return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
+    throw new Error(`unexpected command: ${args.join(" ")}`);
+  };
+}
+
+const approvalSuites = { nodes: [1, 2, 3].map(() => checkSuite("COMPLETED", "ACTION_REQUIRED", 0)) };
+
+test("both modes flag workflows awaiting approval from the same bounded rollup query", async () => {
+  for (const observe of checkObservers) {
+    for (const nodes of [null, []]) {
+      const calls: string[][] = [];
+      const checks = await observe(suiteRunner(nodes, approvalSuites, calls), PR, HEAD_SHA);
+      expect([...checks]).toEqual([]);
+      expect(checks.ciApprovalWaiting).toBeTrue();
+      // Display-only: CI status and authorization evidence are unchanged.
+      expect(ciStatus({ requiredCiChecks: [] }, checks)).toBe("PENDING");
+      expect(ciAuthorizationFingerprint({ requiredCiChecks: [] }, HEAD_SHA, BASE_SHA, checks)).toBe(
+        ciAuthorizationFingerprint({ requiredCiChecks: [] }, HEAD_SHA, BASE_SHA, []),
+      );
+      expect(calls.map((args) => args.slice(0, 2))).toEqual([
+        ["api", "graphql"],
+        ["pr", "view"],
+      ]);
+      const query = calls[0]?.find((arg) => arg.startsWith("query="));
+      expect(query).toContain("checkSuites(first:50)");
+      expect(query).toContain("checkRuns { totalCount }");
+    }
+  }
+});
+
+test.each([
+  ["no check suites", null, { nodes: [] }],
+  ["a null check-suite connection", null, null],
+  ["queued suites without runs", null, { nodes: [checkSuite("QUEUED", null, 0)] }],
+  ["action-required suites with runs", null, { nodes: [checkSuite("COMPLETED", "ACTION_REQUIRED", 1)] }],
+  ["other completed suites without runs", [], { nodes: [checkSuite("COMPLETED", "STARTUP_FAILURE", 0)] }],
+  [
+    "queued and running checks",
+    [
+      checkRun(1, "queued", { status: "QUEUED", conclusion: null }),
+      checkRun(2, "running", { status: "IN_PROGRESS", conclusion: null }),
+    ],
+    { nodes: [checkSuite("QUEUED", null, 1), checkSuite("IN_PROGRESS", null, 1)] },
+  ],
+  [
+    "a passed check beside an approval-waiting suite",
+    [checkRun(1, "CI")],
+    { nodes: [checkSuite("COMPLETED", "SUCCESS", 1), checkSuite("COMPLETED", "ACTION_REQUIRED", 0)] },
+  ],
+  [
+    "null suite fields",
+    [],
+    {
+      nodes: [
+        null,
+        { status: "COMPLETED", conclusion: "ACTION_REQUIRED", checkRuns: null },
+        { status: "COMPLETED", conclusion: null, checkRuns: { totalCount: 0 } },
+      ],
+    },
+  ],
+] as const)("both modes do not flag approval waiting for %s", async (_name, nodes, checkSuites) => {
+  for (const observe of checkObservers) {
+    const checks = await observe(suiteRunner(nodes, checkSuites), PR, HEAD_SHA);
+    expect(checks.ciApprovalWaiting).toBeUndefined();
+    expect(Object.keys(checks)).toEqual(checks.map((_check, index) => String(index)));
+  }
+});
+
+test("an action-required check run keeps failing CI and is not approval waiting", async () => {
+  for (const observe of checkObservers) {
+    const checks = await observe(
+      suiteRunner([checkRun(1, "CI", { conclusion: "ACTION_REQUIRED" })], {
+        nodes: [checkSuite("COMPLETED", "ACTION_REQUIRED", 1)],
+      }),
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks.ciApprovalWaiting).toBeUndefined();
+    expect(ciStatus({ requiredCiChecks: [] }, checks)).toBe("FAILED");
+  }
+});
+
+test("pending contexts beside an approval-waiting suite still flag approval waiting", async () => {
+  for (const observe of checkObservers) {
+    const checks = await observe(suiteRunner([legacyStatus("external", "PENDING")], approvalSuites), PR, HEAD_SHA);
+    expect(checks.ciApprovalWaiting).toBeTrue();
+    expect(checks.map((check) => check.running)).toEqual([true]);
+  }
+});
+
+test("coherent PR observation carries approval waiting only when the check observer reports it", async () => {
+  const run = async (): Promise<CommandResult> => ({ exitCode: 0, stdout: pullRequestResponse(), stderr: "" });
+  const flagged = await getCoherentPullRequestObservation(run, PR, HEAD_SHA, async () =>
+    Object.assign([], { ciApprovalWaiting: true as const }),
+  );
+  expect(flagged.ciApprovalWaiting).toBeTrue();
+  expect(flagged.checks).toEqual([]);
+  const plain = await getCoherentPullRequestObservation(run, PR, HEAD_SHA, async () => []);
+  expect(plain).not.toHaveProperty("ciApprovalWaiting");
+});
+
 test("both modes reject GraphQL validation errors without REST fallback or passing CI", async () => {
   for (const observe of checkObservers) {
     const calls: string[][] = [];

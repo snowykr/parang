@@ -328,7 +328,18 @@ test.each([
     }
     release();
     const restarted = await replacement(f);
-    expect(restarted).toMatchObject({ code: 0, stderr: "" });
+    expect(restarted.code).toBe(0);
+    // Only the unprovable materialization is kept, and named for the operator once as it is kept.
+    expect(
+      restarted.stderr
+        .split("\n")
+        .filter((line) => line.trim())
+        .map((line) => JSON.parse(line).message),
+    ).toEqual(
+      mode === "unknown"
+        ? ["controller worktree preserved for operator release", "controller worktrees await operator release"]
+        : [],
+    );
     expect(f.database.sqlite.query("SELECT state FROM controller_worktree_custody_v1").get()).toEqual({
       state: mode === "certified" ? "RECLAIMED" : mode === "unknown" ? "PRESERVED" : "MATERIALIZING",
     });

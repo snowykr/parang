@@ -9,6 +9,21 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-06
+
+### Added
+
+- Tag a requested PR **CI APPROVAL WAITING** in **Queued** when GitHub holds its workflows for maintainer approval and no check has completed; the tag also replaces **CI in progress** when another check is still pending. The existing PR/CI GraphQL read supplies the check suites; the tag is display-only, styled like **REVIEW REQUESTED**, and CI admission is unchanged. Schema 102 stores the flag on CI snapshots (#200).
+
+### Changed
+
+- Open-PR discovery reads fewer GitHub resources for self-authored PRs. It no longer reads CI: it never used the result, and the CI refresh that follows reads CI for every request it returns. It also skips a self-authored PR whose listed head this account has already reviewed, when the PR has no queued or running review and no open review request. A self PR it does read now costs two GraphQL PR reads instead of four GraphQL reads plus up to ten REST check-run reads. The before/after head, base, state, draft and description checks are unchanged (#198).
+- Stop re-reading a failed head that has not changed. A completed failed check run whose diagnostics were read in full without a `needs-human` marker is remembered in memory (bounded; keyed by run ID and completion time; a `needs-human` result is never remembered) and is not read again by routine polling, and a failed head with nothing running that its last read found unchanged leaves the CI window for 5 poll intervals instead of being read every interval (a requested head is still read on every 4th, full, discovery pass). A re-run is seen within 6 intervals (12 minutes at the default 120 s), at once from a check webhook. A fresh read replaces what was remembered of the runs it reads. **Refresh**, webhooks, review requests, retries and the authority and claim reads before a review starts always read fresh, and a remembered result can only keep a failure gating, never admit a review. In a test shaped like production (two failed heads with three annotated failed runs each, one approval-held head) check-run REST went from 12 reads per poll (~360/h) to 12 once, and PR/CI GraphQL reads from 324 to 188 per 24 polls (#198).
+
+### Fixed
+
+- Review checkouts that no automatic cleanup may reclaim no longer stay on disk forever with an error every hour. These are checkouts kept `PRESERVED` after a refused or ambiguous reclaim, left `QUARANTINED` by a failed checkout whose review no longer runs, or recorded before execution-drain receipts existed. `parang worktree list` shows them, and `parang worktree release <checkout-name>` removes one after inspection, only when its review claim no longer runs and its custody marker matches. A failed checkout is listed without a restart and named once at warning level; it has no exact marker, so release refuses and keeps the tree: remove it by hand and release again to settle the record. The hourly cleanup passes these checkouts and the shared `.gjc` and `.review-diagnostics` directories silently, instead of logging `production review worker failed` for each on every pass. A checkout is named once, at warning level, when it becomes `PRESERVED`, and again at each worker start until released. Nothing is removed automatically. Run both commands as the account that runs the review worker: any other account, and a relative `PARANG_DATABASE_PATH` or `PARANG_WORKSPACE_ROOT`, is refused as a usage error before anything changes (#206).
+
 ## [0.3.2] - 2026-12-05
 
 ### Changed

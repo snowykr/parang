@@ -22,7 +22,8 @@ export const REVIEW_DIAGNOSTIC_MAX_BYTES = 131_072;
 export const REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES = 32_768;
 export const REVIEW_DIAGNOSTIC_MAX_FILES = 128;
 export const REVIEW_DIAGNOSTIC_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
-const directoryName = ".review-diagnostics";
+export const reviewDiagnosticsDirectoryName = ".review-diagnostics";
+const directoryName = reviewDiagnosticsDirectoryName;
 const evidenceName = /^[0-9a-f]{64}\.json(?:\.tmp)?$/;
 const producerName = /^[0-9a-f]{64}\.producer$/;
 

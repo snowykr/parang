@@ -1,0 +1,973 @@
+import { Database } from "bun:sqlite";
+import { expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli } from "../src/cli/main.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import {
+  controllerWorktreeMarker,
+  controllerWorktreeMarkerName,
+  parseControllerWorktreeName,
+} from "../src/runtime/gjc-controller-worktree.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import { migrations } from "../src/storage/schema.js";
+import { cleanupStaleArtifacts, releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
+
+const repositorySettings = {
+  id: "held-repo",
+  provider: "github" as const,
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+};
+const repository = {
+  ...repositorySettings,
+  githubHost: "github.com",
+  policyDigest: gjcReviewPolicyDigest(),
+  reviewConfigId: policyReviewConfigId(repositorySettings, "github.com"),
+};
+const description = createDescriptionObservationV1({ title: "Held", body: "Operator release" });
+
+// The checkout names of the three production shapes: legacy generation names
+// keep their marker at the root, attempt names inside .git.
+const names = {
+  materialized: "acme-widget-pr41-g1700000000041",
+  startupPreserved: "acme-widget-pr42-g1700000000042",
+  reapingPreserved: "acme-widget-pr43-a00000000-0000-4000-8000-000000000043",
+} as const;
+
+function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), "parang-held-"));
+  const path = join(directory, "parang.sqlite");
+  const workspaceRoot = join(directory, "workspaces");
+  mkdirSync(workspaceRoot);
+  const database = new ParangDatabase(path);
+  const repositories = new Repositories(database);
+  repositories.upsertRepository(repository);
+  return { directory, path, workspaceRoot, database, repositories };
+}
+type Fixture = ReturnType<typeof fixture>;
+
+function state(f: Fixture, checkoutName: string) {
+  return f.database.sqlite
+    .query<{ state: string; quarantine_name: string | null }, [string, string]>(
+      "SELECT state, quarantine_name FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+    )
+    .get(f.workspaceRoot, checkoutName);
+}
+
+/** A custody record and its checkout as an older build left them: no execution receipts. */
+async function seed(
+  f: Fixture,
+  checkoutName: string,
+  pullRequestNumber: number,
+  shape: "materialized" | "startup_preserved" | "reaping_preserved" | "running" | "quarantined",
+  options: { readonly protocol?: 0 | 1 } = {},
+) {
+  const queued = f.repositories.recordCiAndEnqueue(
+    repository.id,
+    pullRequestNumber,
+    pullRequestNumber.toString(16).padStart(40, "a"),
+    "PASSED",
+    undefined,
+    {
+      baseSha: "b".repeat(40),
+      reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    },
+  );
+  if (!queued) throw new Error("expected queued job");
+  const job = f.repositories.claimNextReviewJob();
+  if (!job?.claimToken || job.id !== queued.id) throw new Error("expected running job");
+  const marker = controllerWorktreeMarker({
+    workspaceRoot: f.workspaceRoot,
+    checkoutName,
+    headSha: job.headSha,
+    baseSha: job.baseSha,
+  });
+  const custody = {
+    workspaceRoot: f.workspaceRoot,
+    checkoutName,
+    jobId: job.id,
+    repositoryId: job.repositoryId,
+    pullRequestNumber,
+    headSha: job.headSha,
+    baseSha: job.baseSha,
+    markerDigest: marker.digest,
+    claimToken: job.claimToken,
+    ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+  };
+  const checkout = join(f.workspaceRoot, checkoutName);
+  mkdirSync(join(checkout, ".git", "objects"), { recursive: true });
+  await writeFile(
+    join(
+      parseControllerWorktreeName(checkoutName)?.attemptId === undefined ? checkout : join(checkout, ".git"),
+      controllerWorktreeMarkerName,
+    ),
+    marker.text,
+  );
+  await writeFile(join(checkout, "README.md"), "checked out");
+  const custodyStore = f.repositories.controllerWorktrees;
+  custodyStore.reserve(custody);
+  expect(custodyStore.beginMaterialization(custody)).toBeTrue();
+  if (shape === "startup_preserved") {
+    // A failed checkout kept its partial tree; the next start preserved it.
+    expect(custodyStore.markMaterializationFailed(custody, true)).toBeTrue();
+    expect(f.repositories.cancelReviewJobById(job.id, "fixture")).toBe("cancelled");
+    expect(custodyStore.preserveIncomplete(f.workspaceRoot, checkoutName)).toBeTrue();
+  } else if (shape === "quarantined") {
+    // A failed checkout kept its partial tree while the worker kept running.
+    expect(custodyStore.markMaterializationFailed(custody, true)).toBeTrue();
+  } else {
+    expect(custodyStore.markMaterialized(custody)).toBeTrue();
+    if (shape !== "running") expect(f.repositories.cancelReviewJobById(job.id, "fixture")).toBe("cancelled");
+    if (shape === "reaping_preserved") {
+      // A startup reaper renamed nothing, refused, and kept the quarantine name.
+      const reclaim = custodyStore.claimTerminalCleanup(f.workspaceRoot, checkoutName);
+      if (!reclaim) throw new Error("expected a REAPING grant");
+      expect(custodyStore.markPreserved(f.workspaceRoot, checkoutName, reclaim.quarantineName)).toBeTrue();
+    }
+  }
+  if ((options.protocol ?? 0) === 0)
+    f.database.sqlite
+      .query(
+        "UPDATE controller_worktree_custody_v1 SET execution_protocol = 0 WHERE workspace_root = ? AND checkout_name = ?",
+      )
+      .run(f.workspaceRoot, checkoutName);
+  return { custody, job, marker, checkout };
+}
+
+async function seedProductionShapes(f: Fixture) {
+  return {
+    materialized: await seed(f, names.materialized, 41, "materialized"),
+    startupPreserved: await seed(f, names.startupPreserved, 42, "startup_preserved"),
+    reapingPreserved: await seed(f, names.reapingPreserved, 43, "reaping_preserved"),
+  };
+}
+
+test("held production checkouts: every automatic path refuses them, the operator release reclaims them", async () => {
+  const f = fixture();
+  try {
+    await seedProductionShapes(f);
+    const custody = f.repositories.controllerWorktrees;
+    const reapingQuarantine = state(f, names.reapingPreserved)?.quarantine_name;
+    expect(reapingQuarantine).toStartWith(`.reaping-${names.reapingPreserved}-`);
+    // The stuck state: no automatic claim, however often it is retried.
+    for (const name of Object.values(names)) {
+      expect(custody.claimLiveCleanup(f.workspaceRoot, { checkoutName: name })).toBeUndefined();
+      expect(custody.claimTerminalCleanup(f.workspaceRoot, name)).toBeUndefined();
+    }
+    expect(custody.listReapingCleanup(f.workspaceRoot)).toEqual([]);
+    expect(state(f, names.materialized)?.state).toBe("MATERIALIZED");
+    expect(state(f, names.startupPreserved)?.state).toBe("PRESERVED");
+    expect(state(f, names.reapingPreserved)?.state).toBe("PRESERVED");
+
+    expect(
+      custody.listHeldForOperator(f.workspaceRoot).map(({ checkoutName, state, reason, jobState }) => ({
+        checkoutName,
+        state,
+        reason,
+        jobState,
+      })),
+    ).toEqual([
+      { checkoutName: names.materialized, state: "MATERIALIZED", reason: "no_drain_proof", jobState: "CANCELLED" },
+      { checkoutName: names.startupPreserved, state: "PRESERVED", reason: "preserved", jobState: "CANCELLED" },
+      { checkoutName: names.reapingPreserved, state: "PRESERVED", reason: "preserved", jobState: "CANCELLED" },
+    ]);
+    // The scan sees a recorded quarantine name as well as the checkout name.
+    expect(custody.isHeldForOperator(f.workspaceRoot, reapingQuarantine!)).toBeTrue();
+
+    for (const name of Object.values(names)) {
+      expect(await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: name })).toBe(
+        "reclaimed",
+      );
+      expect(existsSync(join(f.workspaceRoot, name))).toBeFalse();
+      expect(state(f, name)?.state).toBe("RECLAIMED");
+    }
+    // The recorded quarantine was reused, not replaced.
+    expect(state(f, names.reapingPreserved)?.quarantine_name).toBe(reapingQuarantine!);
+    expect(custody.listHeldForOperator(f.workspaceRoot)).toEqual([]);
+    expect(
+      await releaseHeldControllerWorktree({
+        workspaceRoot: f.workspaceRoot,
+        custody,
+        checkoutName: names.materialized,
+      }),
+    ).toBe("not_held");
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("operator release keeps a mismatched tree, a running owner and automatically reclaimable custody", async () => {
+  const f = fixture();
+  try {
+    const custody = f.repositories.controllerWorktrees;
+    const tampered = await seed(f, names.startupPreserved, 42, "startup_preserved");
+    await writeFile(join(tampered.checkout, controllerWorktreeMarkerName), "tampered\n");
+    expect(
+      await releaseHeldControllerWorktree({
+        workspaceRoot: f.workspaceRoot,
+        custody,
+        checkoutName: names.startupPreserved,
+      }),
+    ).toBe("refused");
+    expect(state(f, names.startupPreserved)?.state).toBe("PRESERVED");
+    expect(readFileSync(join(tampered.checkout, "README.md"), "utf8")).toBe("checked out");
+
+    // An intact marker that the record never committed to is not authority either.
+    const uncommitted = "acme-widget-pr44-g1700000000044";
+    const intact = await seed(f, uncommitted, 44, "startup_preserved");
+    f.database.sqlite
+      .query(
+        "UPDATE controller_worktree_custody_v1 SET marker_digest = ? WHERE workspace_root = ? AND checkout_name = ?",
+      )
+      .run("e".repeat(64), f.workspaceRoot, uncommitted);
+    expect(
+      await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: uncommitted }),
+    ).toBe("refused");
+    expect(state(f, uncommitted)?.state).toBe("PRESERVED");
+    expect(readFileSync(join(intact.checkout, "README.md"), "utf8")).toBe("checked out");
+
+    // A pre-protocol record whose exact claim still runs is not the operator's to release.
+    await seed(f, names.materialized, 41, "running");
+    expect(custody.isHeldForOperator(f.workspaceRoot, names.materialized)).toBeTrue();
+    expect(
+      await releaseHeldControllerWorktree({
+        workspaceRoot: f.workspaceRoot,
+        custody,
+        checkoutName: names.materialized,
+      }),
+    ).toBe("owner_running");
+    expect(state(f, names.materialized)?.state).toBe("MATERIALIZED");
+    expect(existsSync(join(f.workspaceRoot, names.materialized))).toBeTrue();
+
+    // A current record with drain receipts belongs to the automatic cleanup.
+    const current = "acme-widget-pr9-g1";
+    await seed(f, current, 9, "materialized", { protocol: 1 });
+    expect(custody.isHeldForOperator(f.workspaceRoot, current)).toBeFalse();
+    expect(
+      await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: current }),
+    ).toBe("not_held");
+    expect(state(f, current)?.state).toBe("MATERIALIZED");
+    expect(
+      await releaseHeldControllerWorktree({
+        workspaceRoot: f.workspaceRoot,
+        custody,
+        checkoutName: "acme-widget-pr1-g1",
+      }),
+    ).toBe("not_found");
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+/** An unresolved publication action owned by this job's epoch, as live recovery leaves it. */
+function addOwnedAction(
+  f: { readonly database: ParangDatabase },
+  job: { readonly id: string; readonly evidenceEpoch?: string },
+  pr: number,
+) {
+  const digest = "9".repeat(64);
+  const actionKey = `pub.v2:ci_failure:APPROVED:${digest}`;
+  const timestamp = new Date().toISOString();
+  f.database.sqlite
+    .query(
+      `INSERT INTO review_publication_intents
+       (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha,
+        verdict, evidence_epoch, review_config_id, policy_digest, observed_description_digest, projection_digest,
+        description_snapshot_key, publisher_login, publisher_host, publisher_user_id,
+        action_key, marker, body, body_digest, state, created_at, updated_at)
+       VALUES (?, 2, ?, 'ci_failure', ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, 'reviewer', 'github.com', '12345', ?, ?, 'test', ?, 'ACTIVE', ?, ?)`,
+    )
+    .run(
+      "held-intent",
+      digest,
+      repository.id,
+      pr,
+      "9".repeat(40),
+      "b".repeat(40),
+      "e".repeat(64),
+      repository.reviewConfigId,
+      "a".repeat(64),
+      "b".repeat(64),
+      "c".repeat(64),
+      "snapshot-held",
+      actionKey,
+      `<!-- parang:pub.v2:${digest} -->`,
+      digest,
+      timestamp,
+      timestamp,
+    );
+  f.database.sqlite
+    .query(
+      `INSERT INTO action_reservations
+       (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key, state,
+        publication_target, owner_job_id, owner_job_epoch, owner_claim_token, created_at, updated_at)
+       VALUES ('held-action', 'held-intent', ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, 'old-claim', ?, ?)`,
+    )
+    .run(digest, repository.id, pr, "9".repeat(40), actionKey, job.id, job.evidenceEpoch ?? null, timestamp, timestamp);
+}
+
+/**
+ * A schema-79 file migrated to the current schema: custody then carried no
+ * claim token, so v80 gives the row an empty one. The v79 build recorded the
+ * job's evidence epoch on custody, as it is passed here to both rows.
+ */
+async function migratedV79(job: { readonly state: "RUNNING" | "FAILED"; readonly evidenceEpoch: string | null }) {
+  const directory = mkdtempSync(join(tmpdir(), "parang-held-v79-"));
+  const path = join(directory, "parang.sqlite");
+  const workspaceRoot = join(directory, "workspaces");
+  const checkoutName = names.materialized;
+  const checkout = join(workspaceRoot, checkoutName);
+  const headSha = "c".repeat(40);
+  const baseSha = "d".repeat(40);
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  const marker = controllerWorktreeMarker({ workspaceRoot, checkoutName, headSha, baseSha });
+  mkdirSync(join(checkout, ".git", "objects"), { recursive: true });
+  await writeFile(join(checkout, controllerWorktreeMarkerName), marker.text);
+  await writeFile(join(checkout, "README.md"), "checked out");
+  const legacy = new Database(path, { create: true, strict: true });
+  try {
+    legacy.exec("BEGIN IMMEDIATE");
+    legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
+    for (const migration of migrations.filter(({ version }) => version <= 79)) {
+      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+      legacy.exec(migration.sql);
+      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+      legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+    }
+    legacy
+      .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, created_at, updated_at)
+        VALUES (?, 'github', ?, ?, ?, 'main', ?, ?)`)
+      .run(repository.id, repository.externalId, repository.owner, repository.name, timestamp, timestamp);
+    legacy
+      .query(`INSERT INTO review_jobs
+        (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, started_at, finished_at, claim_token, evidence_epoch)
+        VALUES ('legacy-job', ?, 41, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        repository.id,
+        headSha,
+        baseSha,
+        repository.reviewConfigId,
+        job.state,
+        timestamp,
+        timestamp,
+        job.state === "RUNNING" ? null : timestamp,
+        job.state === "RUNNING" ? "legacy-claim" : null,
+        job.evidenceEpoch,
+      );
+    legacy
+      .query(`INSERT INTO controller_worktree_custody_v1
+        (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, evidence_epoch, state, created_at, updated_at, marker_digest)
+        VALUES (?, ?, 'legacy-job', ?, 41, ?, ?, ?, 'MATERIALIZED', ?, ?, ?)`)
+      .run(
+        workspaceRoot,
+        checkoutName,
+        repository.id,
+        headSha,
+        baseSha,
+        job.evidenceEpoch,
+        timestamp,
+        timestamp,
+        marker.digest,
+      );
+    legacy.exec("COMMIT");
+  } finally {
+    legacy.close();
+  }
+  const database = new ParangDatabase(path);
+  // The legacy host binding the operator attests once after upgrade.
+  database.sqlite
+    .query("UPDATE repositories SET github_host = 'github.com' WHERE id = ? AND github_host IS NULL")
+    .run(repository.id);
+  const row = () =>
+    database.sqlite
+      .query<Record<string, unknown>, [string, string]>(
+        `SELECT custody.state, custody.claim_token, custody.evidence_epoch, custody.execution_protocol, custody.quarantine_name, job.state AS job_state
+         FROM controller_worktree_custody_v1 custody JOIN review_jobs job ON job.id = custody.job_id
+         WHERE custody.workspace_root = ? AND custody.checkout_name = ?`,
+      )
+      .get(workspaceRoot, checkoutName);
+  const release = () =>
+    releaseHeldControllerWorktree({
+      workspaceRoot,
+      custody: new Repositories(database).controllerWorktrees,
+      checkoutName,
+    });
+  const untouched = () => {
+    expect(readFileSync(join(checkout, controllerWorktreeMarkerName), "utf8")).toBe(marker.text);
+    expect(readFileSync(join(checkout, "README.md"), "utf8")).toBe("checked out");
+    expect(readdirSync(workspaceRoot)).toEqual([checkoutName]);
+  };
+  const close = () => {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  };
+  return { database, workspaceRoot, checkoutName, checkout, row, release, untouched, close };
+}
+
+test("operator release keeps a checkout recorded before claim tokens while its review still runs", async () => {
+  const legacy = await migratedV79({ state: "RUNNING", evidenceEpoch: null });
+  try {
+    const before = legacy.row();
+    expect(before).toEqual({
+      state: "MATERIALIZED",
+      claim_token: "",
+      evidence_epoch: null,
+      execution_protocol: 0,
+      quarantine_name: null,
+      job_state: "RUNNING",
+    });
+    const custody = new Repositories(legacy.database).controllerWorktrees;
+    expect(custody.isHeldForOperator(legacy.workspaceRoot, legacy.checkoutName)).toBeTrue();
+    expect(await legacy.release()).toBe("owner_running");
+    expect(legacy.row()).toEqual(before);
+    legacy.untouched();
+
+    // Quarantined by a failed materialization of the running claim: not the operator's either.
+    legacy.database.sqlite
+      .query("UPDATE controller_worktree_custody_v1 SET state = 'QUARANTINED' WHERE checkout_name = ?")
+      .run(legacy.checkoutName);
+    expect(custody.isHeldForOperator(legacy.workspaceRoot, legacy.checkoutName)).toBeFalse();
+    expect(await legacy.release()).toBe("not_held");
+    legacy.untouched();
+    legacy.database.sqlite
+      .query("UPDATE controller_worktree_custody_v1 SET state = 'MATERIALIZED' WHERE checkout_name = ?")
+      .run(legacy.checkoutName);
+
+    // A known earlier claim of the same job is not the running one.
+    legacy.database.sqlite
+      .query("UPDATE controller_worktree_custody_v1 SET claim_token = 'earlier-claim' WHERE checkout_name = ?")
+      .run(legacy.checkoutName);
+    expect(await legacy.release()).toBe("reclaimed");
+    expect(legacy.row()?.state).toBe("RECLAIMED");
+    expect(existsSync(legacy.checkout)).toBeFalse();
+  } finally {
+    legacy.close();
+  }
+});
+
+test("operator release keeps a checkout recorded before claim tokens while its claim's publication is unresolved", async () => {
+  // The owner stopped; its action reservation carries the job's epoch, as custody does, or no epoch on either.
+  for (const evidenceEpoch of ["e".repeat(64), null]) {
+    const legacy = await migratedV79({ state: "FAILED", evidenceEpoch });
+    try {
+      addOwnedAction(legacy, { id: "legacy-job", ...(evidenceEpoch === null ? {} : { evidenceEpoch }) }, 41);
+      const before = legacy.row();
+      expect(before).toEqual({
+        state: "MATERIALIZED",
+        claim_token: "",
+        evidence_epoch: evidenceEpoch,
+        execution_protocol: 0,
+        quarantine_name: null,
+        job_state: "FAILED",
+      });
+      expect(await legacy.release()).toBe("recovery_live");
+      expect(legacy.row()).toEqual(before);
+      legacy.untouched();
+    } finally {
+      legacy.close();
+    }
+  }
+});
+
+test("operator release waits for the owner's unresolved publication", async () => {
+  const f = fixture();
+  try {
+    const custody = f.repositories.controllerWorktrees;
+    const { job } = await seed(f, names.materialized, 41, "materialized");
+    addOwnedAction(f, job, 41);
+    expect(
+      await releaseHeldControllerWorktree({
+        workspaceRoot: f.workspaceRoot,
+        custody,
+        checkoutName: names.materialized,
+      }),
+    ).toBe("recovery_live");
+    expect(state(f, names.materialized)?.state).toBe("MATERIALIZED");
+    expect(existsSync(join(f.workspaceRoot, names.materialized))).toBeTrue();
+    f.database.sqlite.query("UPDATE action_reservations SET state = 'RELEASED' WHERE id = 'held-action'").run();
+    expect(
+      await releaseHeldControllerWorktree({
+        workspaceRoot: f.workspaceRoot,
+        custody,
+        checkoutName: names.materialized,
+      }),
+    ).toBe("reclaimed");
+    expect(state(f, names.materialized)?.state).toBe("RECLAIMED");
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("a worker reaper that keeps the half-released tree PRESERVED does not leave the release unsettled", async () => {
+  const f = fixture();
+  try {
+    // A current record: once released to REAPING, the worker's sweep may reap it too.
+    const name = "acme-widget-pr5-aclaim-5";
+    await seed(f, name, 5, "reaping_preserved", { protocol: 1 });
+    const custody = f.repositories.controllerWorktrees;
+    let raced = false;
+    const racing = new Proxy(custody, {
+      get(target, property) {
+        if (property === "markReclaimed")
+          return (workspaceRoot: string, checkoutName: string, quarantineName: string) => {
+            if (!raced) {
+              raced = true;
+              // The competing reaper found the marker already removed and refused.
+              expect(target.markPreserved(workspaceRoot, checkoutName, quarantineName)).toBeTrue();
+              return target.markReclaimed(workspaceRoot, checkoutName, quarantineName);
+            }
+            return target.markReclaimed(workspaceRoot, checkoutName, quarantineName);
+          };
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect(
+      await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody: racing, checkoutName: name }),
+    ).toBe("gone");
+    expect(raced).toBeTrue();
+    expect(state(f, name)?.state).toBe("RECLAIMED");
+    expect(existsSync(join(f.workspaceRoot, name))).toBeFalse();
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("the stale scan passes shared children and held checkouts without a diagnostic", async () => {
+  const f = fixture();
+  try {
+    const { materialized } = await seedProductionShapes(f);
+    for (const shared of [".gjc", ".review-diagnostics", ".repository-cache", "unknown-child"])
+      mkdirSync(join(f.workspaceRoot, shared), { mode: 0o700 });
+    const diagnostics: string[] = [];
+    const reclaimed: string[] = [];
+    const result = await cleanupStaleArtifacts({
+      workspaceRoot: f.workspaceRoot,
+      maxAgeMs: 0,
+      now: () => new Date("2100-01-01T00:00:00.000Z"),
+      isHeld: (name) => f.repositories.controllerWorktrees.isHeldForOperator(f.workspaceRoot, name),
+      reclaim: async (name) => {
+        reclaimed.push(name);
+        return "refused";
+      },
+      diagnose: (message) => diagnostics.push(message),
+    });
+    expect(result.workspacesRemoved).toBe(0);
+    expect(reclaimed).toEqual([]);
+    expect(diagnostics).toEqual(["skipping unknown workspace child"]);
+    expect(existsSync(materialized.checkout)).toBeTrue();
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("the stale scan passes a held checkout whose marker is missing or tampered, and still diagnoses an unowned one", async () => {
+  const f = fixture();
+  try {
+    const missing = await seed(f, "acme-widget-pr51-g1700000000051", 51, "startup_preserved");
+    rmSync(join(missing.checkout, controllerWorktreeMarkerName));
+    const tampered = await seed(f, "acme-widget-pr52-a00000000-0000-4000-8000-000000000052", 52, "reaping_preserved");
+    await writeFile(join(tampered.checkout, ".git", controllerWorktreeMarkerName), "tampered\n");
+    // A controller-shaped directory no custody record owns.
+    mkdirSync(join(f.workspaceRoot, "acme-widget-pr53-g1700000000053"));
+    const diagnostics: string[] = [];
+    const reclaimed: string[] = [];
+    for (let pass = 0; pass < 3; pass += 1) {
+      const result = await cleanupStaleArtifacts({
+        workspaceRoot: f.workspaceRoot,
+        maxAgeMs: 0,
+        now: () => new Date("2100-01-01T00:00:00.000Z"),
+        isHeld: (name) => f.repositories.controllerWorktrees.isHeldForOperator(f.workspaceRoot, name),
+        reclaim: async (name) => {
+          reclaimed.push(name);
+          return "refused";
+        },
+        diagnose: (message) => diagnostics.push(message),
+      });
+      expect(result.workspacesRemoved).toBe(0);
+    }
+    expect(reclaimed).toEqual([]);
+    expect(diagnostics).toEqual(Array(3).fill("preserving unmarked workspace child"));
+    for (const { checkout } of [missing, tampered]) expect(existsSync(join(checkout, "README.md"))).toBeTrue();
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("a checkout QUARANTINED by a failed materialization is held once its claim stops, without a restart", async () => {
+  const f = fixture();
+  try {
+    const custody = f.repositories.controllerWorktrees;
+    const listed = () => custody.listHeldForOperator(f.workspaceRoot).map((held) => [held.checkoutName, held.reason]);
+    const kept = "acme-widget-pr45-aclaim-45";
+    const unverified = "acme-widget-pr46-aclaim-46";
+    const first = await seed(f, kept, 45, "quarantined", { protocol: 1 });
+    const second = await seed(f, unverified, 46, "quarantined", { protocol: 1 });
+
+    // The claim that quarantined them still runs: neither is the operator's.
+    expect(listed()).toEqual([]);
+    expect(custody.isHeldForOperator(f.workspaceRoot, kept)).toBeFalse();
+    expect(await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: kept })).toBe(
+      "not_held",
+    );
+    expect(state(f, kept)).toEqual({ state: "QUARANTINED", quarantine_name: null });
+    expect(existsSync(first.checkout)).toBeTrue();
+
+    // The job runs again under a later claim: the quarantining claim has stopped.
+    f.database.sqlite.query("UPDATE review_jobs SET claim_token = 'later-claim' WHERE id = ?").run(first.job.id);
+    expect(listed()).toEqual([[kept, "materialization_failed"]]);
+    expect(f.repositories.cancelReviewJobById(second.job.id, "fixture")).toBe("cancelled");
+    expect(listed()).toEqual([
+      [kept, "materialization_failed"],
+      [unverified, "materialization_failed"],
+    ]);
+
+    // A guard of the release path, not the production outcome: a failed checkout never has its
+    // exact marker (the runtime tests show release refusing it), but the checks alone decide.
+    expect(await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: kept })).toBe(
+      "reclaimed",
+    );
+    expect(state(f, kept)?.state).toBe("RECLAIMED");
+    expect(existsSync(first.checkout)).toBeFalse();
+
+    // The production shape: a partial tree without its marker is kept for inspection.
+    rmSync(join(second.checkout, ".git", controllerWorktreeMarkerName));
+    expect(
+      await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: unverified }),
+    ).toBe("refused");
+    expect(state(f, unverified)?.state).toBe("PRESERVED");
+    expect(readFileSync(join(second.checkout, "README.md"), "utf8")).toBe("checked out");
+    expect(listed()).toEqual([[unverified, "preserved"]]);
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("operator release reclaims a pre-protocol REAPING tree already moved to its recorded quarantine", async () => {
+  const f = fixture();
+  try {
+    const custody = f.repositories.controllerWorktrees;
+    const name = "acme-widget-pr54-g1700000000054";
+    const { checkout } = await seed(f, name, 54, "materialized", { protocol: 1 });
+    const reclaim = custody.claimTerminalCleanup(f.workspaceRoot, name);
+    if (!reclaim) throw new Error("expected a REAPING grant");
+    const quarantine = join(f.workspaceRoot, reclaim.quarantineName);
+    renameSync(checkout, quarantine);
+    f.database.sqlite
+      .query(
+        "UPDATE controller_worktree_custody_v1 SET execution_protocol = 0 WHERE workspace_root = ? AND checkout_name = ?",
+      )
+      .run(f.workspaceRoot, name);
+    expect(state(f, name)).toEqual({ state: "REAPING", quarantine_name: reclaim.quarantineName });
+    expect(custody.listReapingCleanup(f.workspaceRoot)).toEqual([]);
+    expect(custody.isHeldForOperator(f.workspaceRoot, reclaim.quarantineName)).toBeTrue();
+    expect(await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: name })).toBe(
+      "reclaimed",
+    );
+    expect(existsSync(quarantine)).toBeFalse();
+    expect(existsSync(checkout)).toBeFalse();
+    expect(state(f, name)).toEqual({ state: "RECLAIMED", quarantine_name: reclaim.quarantineName });
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("the review worker names held checkouts once at start and its cleanup passes stay quiet", async () => {
+  const f = fixture();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    await seedProductionShapes(f);
+    for (const shared of [".gjc", ".review-diagnostics"]) mkdirSync(join(f.workspaceRoot, shared), { mode: 0o700 });
+    f.repositories.setDashboardConcurrencyTarget(0);
+    const configPath = join(f.directory, "config.toml");
+    await writeFile(configPath, "[providers.github]\n");
+    const fixturePath = join(f.directory, "held-worker.ts");
+    const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+    // Two hourly scans in one run: the second must stay as quiet as the first.
+    await writeFile(
+      fixturePath,
+      `
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+const interval = globalThis.setInterval;
+globalThis.setInterval = ((callback, milliseconds, ...args) => interval(callback, milliseconds === 30_000 ? 25 : milliseconds, ...args));
+const now = Date.now;
+let shift = 0;
+Date.now = () => now() + shift;
+const running = runReviewWorker(process.env.CONFIG, {
+  executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+  isWorktreeReclaimable: () => true,
+});
+const port = process.env.PARANG_WORKER_METRICS_PORT;
+const successes = async () => {
+  try {
+    const text = await (await fetch("http://127.0.0.1:" + port + "/metrics")).text();
+    return Number(/parang_cleanup_total\\{outcome="success"\\} (\\d+)/.exec(text)?.[1] ?? 0);
+  } catch {
+    return 0;
+  }
+};
+for (let attempt = 0; attempt < 400 && (await successes()) < 1; attempt += 1) await Bun.sleep(10);
+shift = 2 * 60 * 60 * 1_000;
+const first = await successes();
+for (let attempt = 0; attempt < 400 && (await successes()) < first + 2; attempt += 1) await Bun.sleep(10);
+console.log("passes " + (await successes()));
+process.kill(process.pid, "SIGTERM");
+await running;
+`,
+    );
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port!;
+    probe.stop(true);
+    child = Bun.spawn([process.execPath, fixturePath], {
+      env: {
+        ...process.env,
+        CONFIG: configPath,
+        PARANG_DATABASE_PATH: f.path,
+        PARANG_WORKSPACE_ROOT: f.workspaceRoot,
+        PARANG_WORKER_METRICS_PORT: String(port),
+        PARANG_CLEANUP_MAX_AGE_MS: "0",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (typeof child.stdout === "number" || typeof child.stderr === "number") throw new Error("expected pipes");
+    const stdout = new Response(child.stdout).text();
+    const stderr = new Response(child.stderr).text();
+    expect(await child.exited).toBe(0);
+    expect(Number(/passes (\d+)/.exec(await stdout)?.[1])).toBeGreaterThanOrEqual(3);
+    const lines = (await stderr)
+      .split("\n")
+      .filter((line) => line.trim())
+      .map((line) => JSON.parse(line) as { level: string; message: string; fields?: Record<string, unknown> });
+    expect(lines).toEqual([
+      expect.objectContaining({
+        level: "warn",
+        message: "controller worktrees await operator release",
+        fields: expect.objectContaining({
+          count: 3,
+          checkoutNames: [names.materialized, names.startupPreserved, names.reapingPreserved],
+        }),
+      }),
+    ]);
+    for (const name of Object.values(names)) expect(existsSync(join(f.workspaceRoot, name))).toBeTrue();
+    expect(state(f, names.materialized)?.state).toBe("MATERIALIZED");
+  } finally {
+    if (child?.exitCode === null) child.kill("SIGKILL");
+    await child?.exited;
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("a live-sweep refusal is named once as it is preserved, not on every later pass", async () => {
+  const f = fixture();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    f.repositories.setDashboardConcurrencyTarget(0);
+    const configPath = join(f.directory, "config.toml");
+    await writeFile(configPath, "[providers.github]\n");
+    const fixturePath = join(f.directory, "live-worker.ts");
+    const readyPath = join(f.directory, "ready");
+    const stopPath = join(f.directory, "stop");
+    const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+    await writeFile(
+      fixturePath,
+      `
+import { existsSync, writeFileSync } from "node:fs";
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+const interval = globalThis.setInterval;
+globalThis.setInterval = ((callback, milliseconds, ...args) => interval(callback, milliseconds === 30_000 ? 25 : milliseconds, ...args));
+const running = runReviewWorker(process.env.CONFIG, {
+  executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+  isWorktreeReclaimable: () => true,
+});
+for (let attempt = 0; attempt < 400; attempt += 1) {
+  try {
+    if ((await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics")).ok) break;
+  } catch {}
+  await Bun.sleep(10);
+}
+writeFileSync(process.env.READY, "ready");
+while (!existsSync(process.env.STOP)) await Bun.sleep(10);
+process.kill(process.pid, "SIGTERM");
+await running;
+`,
+    );
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port!;
+    probe.stop(true);
+    child = Bun.spawn([process.execPath, fixturePath], {
+      env: {
+        ...process.env,
+        CONFIG: configPath,
+        READY: readyPath,
+        STOP: stopPath,
+        PARANG_DATABASE_PATH: f.path,
+        PARANG_WORKSPACE_ROOT: f.workspaceRoot,
+        PARANG_WORKER_METRICS_PORT: String(port),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (typeof child.stdout === "number" || typeof child.stderr === "number") throw new Error("expected pipes");
+    const stderr = new Response(child.stderr).text();
+    for (let attempt = 0; attempt < 500 && !existsSync(readyPath); attempt += 1) await Bun.sleep(10);
+    // A current record, finished after startup: only the live sweep can reach it. Its marker no longer matches.
+    const name = "acme-widget-pr4-aclaim-4";
+    // The worker stays paused: the claim is this test's own, taken in the same tick as the enqueue.
+    f.repositories.setDashboardConcurrencyTarget(1);
+    const seeded = seed(f, name, 4, "materialized", { protocol: 1 });
+    f.repositories.setDashboardConcurrencyTarget(0);
+    const { checkout } = await seeded;
+    await writeFile(join(checkout, ".git", controllerWorktreeMarkerName), "tampered\n");
+    const passes = async (): Promise<number> =>
+      Number(
+        /parang_cleanup_total\{outcome="success"\} (\d+)/.exec(
+          await (await fetch(`http://127.0.0.1:${port}/metrics`)).text(),
+        )?.[1] ?? 0,
+      );
+    for (let attempt = 0; attempt < 500 && state(f, name)?.state !== "PRESERVED"; attempt += 1) await Bun.sleep(10);
+    expect(state(f, name)?.state).toBe("PRESERVED");
+    const preservedAt = await passes();
+    for (let attempt = 0; attempt < 500 && (await passes()) < preservedAt + 5; attempt += 1) await Bun.sleep(10);
+    expect(await passes()).toBeGreaterThanOrEqual(preservedAt + 5);
+    await writeFile(stopPath, "stop");
+    expect(await child.exited).toBe(0);
+    const lines = (await stderr)
+      .split("\n")
+      .filter((line) => line.trim())
+      .map((line) => {
+        const { level, message, fields } = JSON.parse(line);
+        return { level, message, fields };
+      });
+    expect(lines).toEqual([
+      {
+        level: "warn",
+        message: "controller worktree preserved for operator release",
+        fields: {
+          component: "cleanup",
+          checkoutName: name,
+          phase: "live",
+          release: "parang worktree release <checkout-name>",
+        },
+      },
+    ]);
+    expect(readFileSync(join(checkout, "README.md"), "utf8")).toBe("checked out");
+  } finally {
+    if (child?.exitCode === null) child.kill("SIGKILL");
+    await child?.exited;
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("parang worktree list and release act on the deployment named by the environment", async () => {
+  const f = fixture();
+  try {
+    await seedProductionShapes(f);
+    await writeFile(join(f.workspaceRoot, names.startupPreserved, controllerWorktreeMarkerName), "tampered\n");
+    const run = async (...argv: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli([...argv, "--json"], {
+        shell: { HOME: f.directory, PARANG_DATABASE_PATH: f.path, PARANG_WORKSPACE_ROOT: f.workspaceRoot },
+        io: { writeStdout: (value) => (stdout += value), writeStderr: (value) => (stderr += value) },
+      });
+      return { code, out: stdout ? JSON.parse(stdout) : undefined, err: stderr ? JSON.parse(stderr) : undefined };
+    };
+    const listed = await run("worktree", "list");
+    expect(listed.code).toBe(0);
+    expect(listed.out.data.worktrees.map((held: { checkoutName: string }) => held.checkoutName)).toEqual(
+      Object.values(names),
+    );
+    expect(await run("worktree", "release", names.materialized)).toEqual({
+      code: 0,
+      out: { ok: true, data: { checkoutName: names.materialized, outcome: "reclaimed" } },
+      err: undefined,
+    });
+    expect(existsSync(join(f.workspaceRoot, names.materialized))).toBeFalse();
+    const refused = await run("worktree", "release", names.startupPreserved);
+    expect(refused.code).toBe(4);
+    expect(refused.err.error).toEqual({
+      code: "CONFLICT",
+      message: "The checkout's marker or path does not match its custody record; it stays PRESERVED for inspection",
+    });
+    expect(existsSync(join(f.workspaceRoot, names.startupPreserved))).toBeTrue();
+    expect((await run("worktree", "release", "acme-widget-pr1-g1")).code).toBe(3);
+    expect((await run("worktree", "list")).out.data.worktrees).toHaveLength(2);
+
+    // The worker resolves a relative root against its own working directory, which the CLI cannot know.
+    for (const argv of [
+      ["worktree", "list"],
+      ["worktree", "release", names.reapingPreserved],
+    ]) {
+      let stderr = "";
+      const code = await runCli([...argv, "--json"], {
+        shell: { HOME: f.directory, PARANG_DATABASE_PATH: f.path, PARANG_WORKSPACE_ROOT: "workspaces" },
+        io: { writeStdout: () => undefined, writeStderr: (value) => (stderr += value) },
+      });
+      expect(code).toBe(2);
+      expect(JSON.parse(stderr).error.code).toBe("USAGE");
+      expect(JSON.parse(stderr).error.message).toStartWith("PARANG_WORKSPACE_ROOT must be an absolute path");
+    }
+    expect(state(f, names.reapingPreserved)?.state).toBe("PRESERVED");
+
+    // The worker opens the file a relative PARANG_DATABASE_PATH names from its own working directory.
+    let stderr = "";
+    const code = await runCli(["worktree", "list", "--json"], {
+      shell: { HOME: f.directory, PARANG_DATABASE_PATH: "parang.sqlite", PARANG_WORKSPACE_ROOT: f.workspaceRoot },
+      io: { writeStdout: () => undefined, writeStderr: (value) => (stderr += value) },
+    });
+    expect(code).toBe(2);
+    expect(JSON.parse(stderr).error.code).toBe("USAGE");
+    expect(JSON.parse(stderr).error.message).toStartWith("PARANG_DATABASE_PATH must be an absolute path");
+
+    // Another account than the worker's (root on a system-unit host) is refused before any claim.
+    const before = f.database.sqlite.query("SELECT * FROM controller_worktree_custody_v1 ORDER BY checkout_name").all();
+    const tree = readdirSync(f.workspaceRoot).sort();
+    const owner = process.getuid!();
+    const uid = spyOn(process, "getuid").mockReturnValue(owner + 1);
+    try {
+      for (const argv of [
+        ["worktree", "release", names.reapingPreserved],
+        ["worktree", "list"],
+      ]) {
+        const refused = await run(...argv);
+        expect(refused.code).toBe(2);
+        expect(refused.err.error).toEqual({
+          code: "USAGE",
+          message: `worktree commands must run as the account that runs the review worker: PARANG_WORKSPACE_ROOT is owned by UID ${owner}, this process runs as UID ${owner + 1}`,
+        });
+      }
+    } finally {
+      uid.mockRestore();
+    }
+    expect(
+      f.database.sqlite.query("SELECT * FROM controller_worktree_custody_v1 ORDER BY checkout_name").all(),
+    ).toEqual(before);
+    expect(readdirSync(f.workspaceRoot).sort()).toEqual(tree);
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});

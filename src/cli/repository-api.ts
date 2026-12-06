@@ -257,7 +257,12 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
                   });
                   if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
                     throw new Error("Pull request description changed while observing CI");
-                  return { pullRequest: confirmed, checks, description };
+                  return {
+                    pullRequest: confirmed,
+                    checks,
+                    description,
+                    ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
+                  };
                 })()
               : await options.gateway.getCoherentPullRequestObservation(pr, initial.headRefOid, observeChecks);
           const pullRequest = coherent.pullRequest;
@@ -285,6 +290,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             status,
             ciSnapshotCursor,
             running: checks.some((check) => check.running === true),
+            ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
             ciFingerprint: resolvedCiFingerprint,
             observedDescriptionDigest: coherent.description.observedDescriptionDigest,
             projectionDigest: coherent.description.projection.projectionDigest,
