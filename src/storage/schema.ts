@@ -3760,7 +3760,8 @@ CREATE TABLE pull_request_notices_v1 (
   id TEXT PRIMARY KEY,
   repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
   pull_request_number INTEGER NOT NULL CHECK (typeof(pull_request_number) = 'integer' AND pull_request_number > 0),
-  kind TEXT NOT NULL CHECK (kind IN ('ci_failed')),
+  -- merge_conflict is reserved for Part 2 of #216 so it needs no table rebuild.
+  kind TEXT NOT NULL CHECK (kind IN ('ci_failed', 'merge_conflict')),
   state TEXT NOT NULL CHECK (state IN ('PENDING','POSTING','ACTIVE','RESOLVED','ABANDONED')),
   entries_json TEXT NOT NULL CHECK (json_valid(entries_json) AND json_type(entries_json) = 'array'),
   comment_id INTEGER CHECK (comment_id IS NULL OR (typeof(comment_id) = 'integer' AND comment_id > 0)),

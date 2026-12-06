@@ -57,6 +57,7 @@ function world() {
   const repositories = new Repositories(database);
   repositories.upsertRepository(repository);
   const comments: Comment[] = [];
+  const logs: string[] = [];
   const calls: { kind: "post" | "patch" | "list"; number: number; commentId?: number; body?: string }[] = [];
   let nextId = FIRST_COMMENT_ID;
   const hooks: {
@@ -93,7 +94,7 @@ function world() {
         return PUBLISHER;
       },
       signal: new AbortController().signal,
-      logger: new StructuredLogger({ write: () => {} }),
+      logger: new StructuredLogger({ write: (entry) => logs.push(entry) }),
     });
   const request = (number: number, sha: string) =>
     repositories.upsertReviewRequest({
@@ -151,7 +152,7 @@ function world() {
   const reset = () => {
     calls.length = 0;
   };
-  return { database, repositories, comments, calls, hooks, pass, request, observe, notices, reset };
+  return { database, repositories, comments, calls, hooks, pass, request, observe, notices, reset, logs };
 }
 
 const FOOTER = "<sub>Reported by parang. This comment is edited when the state changes.</sub>";
@@ -458,7 +459,7 @@ test("a failure observed under an earlier review policy is not the dashboard's C
   }
 });
 
-test("an operator stop on a head that still shows CI failed creates no notice rows", async () => {
+test("a stopped head whose CI then fails gets no notice and no rows", async () => {
   const w = world();
   try {
     w.request(7, head("a"));
@@ -517,6 +518,7 @@ test("a PATCH that returns 404 stops tracking and the deleted comment is not pos
     await w.pass();
     expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
     expect(w.notices()).toMatchObject([{ state: "ABANDONED", closed_reason: "comment_deleted" }]);
+    expect(w.logs).toEqual([]);
     w.reset();
     await w.pass();
     w.observe(7, head("a"), "FAILED", ["Build"]);
@@ -617,6 +619,7 @@ test("a write GitHub refuses stops tracking; a rejected credential waits for the
       };
       await w.pass();
       expect({ stderr, notices: w.notices() }).toMatchObject({ stderr, notices: [{ state }] });
+      expect(w.logs.some((entry) => entry.includes("refused by GitHub"))).toBe(state === "ABANDONED");
     } finally {
       w.database.close();
     }

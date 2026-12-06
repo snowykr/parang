@@ -141,6 +141,17 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
   };
   const canCall = () => !signal.aborted && writes < writeLimit && gateway.rateLimitGate?.isBlocked() !== true;
 
+  // A refusal other than a deleted comment (a token that cannot comment, say) is worth a look.
+  const stop = (notice: PullRequestNotice, reason: string, error: unknown) => {
+    repositories.abandonPullRequestNotice(notice.id, reason);
+    if (reason !== "comment_deleted")
+      logger.warn("pull request notice refused by GitHub; tracking stopped", {
+        repositoryId: notice.repositoryId,
+        pullRequestNumber: notice.pullRequestNumber,
+        error,
+      });
+  };
+
   const handle = async (subject: PullRequestNoticeSubject): Promise<void> => {
     const pr = { owner: subject.owner, repo: subject.name, number: subject.pullRequestNumber };
     let notice = subject.notice;
@@ -188,7 +199,7 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
       } catch (error) {
         const reason = refusal(error);
         if (reason === undefined) throw error;
-        repositories.abandonPullRequestNotice(begun.id, reason);
+        stop(begun, reason, error);
         return;
       }
       repositories.activatePullRequestNotice(begun.id, commentId, sha256Hex(body));
@@ -214,7 +225,7 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
     } catch (error) {
       const reason = refusal(error);
       if (reason === undefined) throw error;
-      repositories.abandonPullRequestNotice(begun.id, reason);
+      stop(begun, reason, error);
       return;
     }
     repositories.completePullRequestNoticePatch(begun.id, sha256Hex(body));
