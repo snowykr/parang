@@ -255,6 +255,110 @@ test("manual dashboard synchronization bypasses completed cadence and keeps the 
   }
 });
 
+/** What one pass's discovery of one repository does (issue #224). */
+interface ScriptedDiscovery {
+  /** Pull requests it names as moved: their listing and their read were of two states. */
+  readonly moved?: readonly number[];
+  /** The repository cannot be read. */
+  readonly fails?: true;
+  /** It returns a request that cannot be stored. */
+  readonly unstorable?: true;
+}
+
+/**
+ * Runs the daemon over scripted discoveries, one map of repository id to discovery per pass,
+ * and returns the pull requests each pass handed to the PR notice pass as undecided.
+ * `beforePass` runs before every pass after the startup one.
+ */
+async function undecidedPerPass(
+  enabled: readonly (typeof repository)[],
+  passes: readonly Readonly<Record<string, ScriptedDiscovery>>[],
+  beforePass?: (repositories: Repositories, pass: number) => void,
+): Promise<string[][]> {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const handed: string[][] = [];
+  let pass = 0;
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  try {
+    for (const each of enabled) repositories.upsertRepository(each);
+    stop = startControlPlaneLifecycle(repositories, {
+      reconciliationIntervalMs: 120_000,
+      diagnose: () => {},
+      refreshCi: async () => undefined,
+      discoverOpenPullRequests: async (discovered, discovery) => {
+        const scripted = passes[pass]?.[discovered.id] ?? {};
+        for (const number of scripted.moved ?? []) discovery?.moved.add(number);
+        if (scripted.fails) throw new Error("the repository cannot be read");
+        return scripted.unstorable
+          ? [
+              {
+                repositoryId: discovered.id,
+                pullRequestNumber: 99,
+                headSha: "not a commit",
+                status: "PENDING" as const,
+                requestAuthority: "assignment" as const,
+              },
+            ]
+          : [];
+      },
+      processPullRequestNotices: async (_signal, _passStartedAt, undecided) => {
+        handed.push([...undecided].sort());
+      },
+    });
+    await stop.startupReady;
+    for (pass = 1; pass < passes.length; pass += 1) {
+      beforePass?.(repositories, pass);
+      await stop.refresh();
+    }
+    return handed;
+  } finally {
+    await stop?.();
+    database.close();
+  }
+}
+
+const secondRepositorySettings = { ...repositorySettings, id: "repo-2", externalId: "456", name: "gadget" };
+const secondRepository = {
+  ...secondRepositorySettings,
+  reviewConfigId: policyReviewConfigId(secondRepositorySettings, "github.com"),
+  policyDigest: gjcReviewPolicyDigest(),
+};
+
+test("a pull request a discovery named as moved stays undecided until a later discovery of its repository has stored its requests", async () => {
+  expect(
+    await undecidedPerPass(
+      [repository, secondRepository],
+      [
+        { "repo-1": { moved: [7] }, "repo-2": { moved: [7, 9] } },
+        // One repository cannot be read; the other is read again and names one of the two.
+        { "repo-1": { fails: true }, "repo-2": { moved: [9] } },
+        // It is read and names another, but what it returns cannot be stored.
+        { "repo-1": { moved: [8], unstorable: true }, "repo-2": { moved: [9] } },
+        // The read that fails names one more before it does: nothing of it is taken.
+        { "repo-1": { moved: [5], fails: true }, "repo-2": { moved: [9] } },
+        { "repo-1": {}, "repo-2": {} },
+      ],
+    ),
+  ).toEqual([
+    ["repo-1:7", "repo-2:7", "repo-2:9"],
+    ["repo-1:7", "repo-2:9"],
+    ["repo-1:7", "repo-1:8", "repo-2:9"],
+    ["repo-1:7", "repo-1:8", "repo-2:9"],
+    [],
+  ]);
+});
+
+test("a repository that is no longer read leaves no pull request undecided", async () => {
+  expect(
+    await undecidedPerPass(
+      [repository, secondRepository],
+      [{ "repo-1": { moved: [7] }, "repo-2": { moved: [9] } }, { "repo-2": { moved: [9] } }],
+      (repositories) => repositories.upsertRepository({ ...repository, enabled: false }),
+    ),
+  ).toEqual([["repo-1:7", "repo-2:9"], ["repo-2:9"]]);
+});
+
 test("checkout notice lifecycle coalesces manual refresh with tracked startup and drains its own shutdown signal", async () => {
   const database = new ParangDatabase(":memory:");
   const release = Promise.withResolvers<void>();

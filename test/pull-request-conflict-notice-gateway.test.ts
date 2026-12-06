@@ -692,7 +692,7 @@ const passed = (id: number) => [checkRun("CI", "COMPLETED", "SUCCESS", id)];
 /** The time of the nth pass after startup. Every fourth one reads every listed pull request. */
 const passAt = (n: number) => new Date(Date.parse(START) + n * 120_000).toISOString().slice(11, 19);
 
-test("a commit on the base branch between a pass's listing and its reads takes no request away, and the next pass gives each comment its usual edit", async () => {
+test("a base that changes between a pass's listing and its reads takes no request away, and the next pass gives each comment its usual edit", async () => {
   const pulls: Record<number, Remote> = {
     1: { head: head("1"), mergeable: "CONFLICTING", rollup: null },
     2: { head: head("2"), mergeable: "CONFLICTING", rollup: null },
@@ -705,7 +705,7 @@ test("a commit on the base branch between a pass's listing and its reads takes n
     for (const n of [1, 2, 3]) await w.pass(passAt(n));
     expect(w.writes).toEqual(["post #1", "post #2", "post #3", "post #4"]);
     const posted = w.comments.map(({ body }) => body);
-    // One commit on the base moves every pull request on it: listed against the first base, read against the next.
+    // Every pull request is listed against the first base and read against the next.
     w.afterListing(() => {
       for (const pull of Object.values(pulls)) pull.base = NEXT_BASE;
       pulls[5]!.rollup = passed(51);
@@ -795,7 +795,7 @@ test("a push between a pass's listing and its reads keeps the request for that p
   }
 });
 
-test("the reviewing account's own pull requests keep their requests and comments through a commit on the base branch too", async () => {
+test("the reviewing account's own pull requests keep their requests and comments through a base that changes after the listing too", async () => {
   const pulls: Record<number, Remote> = {
     1: { head: head("1"), author: "reviewer", requested: false, mergeable: "CONFLICTING", rollup: null },
     2: { head: head("2"), author: "reviewer", requested: false, mergeable: "MERGEABLE", rollup: failed(21) },
@@ -906,7 +906,7 @@ test("while the listing lags a new base for several passes, the request stays, n
   }
 });
 
-test("a reviewer withdrawn in the same gap as a commit on the base branch loses the request in that pass, and no review is queued", async () => {
+test("a reviewer withdrawn in the same gap as a change of base loses the request in that pass, and no review is queued", async () => {
   const pulls: Record<number, Remote> = {
     1: { head: head("1"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "IN_PROGRESS", null, 11)] },
     2: { head: head("2"), mergeable: "MERGEABLE", rollup: failed(21) },
@@ -977,3 +977,67 @@ test("a CI-failed comment the write budget kept back is not posted about a head 
     await w.close();
   }
 });
+
+// The pass after the race decides nothing either when it cannot read the repository:
+// the stored request is still of the replaced head.
+for (const [how, unreadable] of [
+  ["GitHub answers no read", (w: Awaited<ReturnType<typeof world>>) => w.outage(true)],
+  [
+    "a push to the account's own pull request lands in its gap",
+    (w: Awaited<ReturnType<typeof world>>, pulls: Record<number, Remote>) => {
+      // Two pushes: the listing has the first, and the read of the pull request already the second.
+      pulls[9] = { ...pulls[9]!, head: head("7"), rollup: [checkRun("CI", "IN_PROGRESS", null, 92)] };
+      w.afterListing(() => {
+        pulls[9] = { ...pulls[9]!, head: head("8"), rollup: [checkRun("CI", "IN_PROGRESS", null, 93)] };
+      });
+    },
+  ],
+] as const)
+  test(`a CI-failed comment kept back is not posted about a replaced head while the pass after cannot read the repository: ${how}`, async () => {
+    const pulls: Record<number, Remote> = {};
+    for (const number of [1, 2, 3, 4])
+      pulls[number] = {
+        head: head(String(number)),
+        mergeable: "MERGEABLE",
+        rollup: [checkRun("CI", "IN_PROGRESS", null, number * 10 + 1)],
+      };
+    const w = await world(pulls, undefined, 0, true);
+    try {
+      for (const n of [1, 2]) await w.pass(passAt(n));
+      for (const number of [1, 2, 3, 4]) pulls[number]!.rollup = failed(number * 10 + 1);
+      await w.pass(passAt(3));
+      expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
+      expect(w.notices()).toContain("#4 ci_failed PENDING");
+      // The account opens a pull request of its own, which the repository reviews unasked.
+      pulls[9] = { head: head("9"), author: "reviewer", requested: false, mergeable: "MERGEABLE", rollup: passed(91) };
+      w.afterListing(() => {
+        pulls[4] = { head: head("e"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "IN_PROGRESS", null, 42)] };
+      });
+      await w.pass(passAt(4));
+      expect(w.failedReads()).toEqual([]);
+      expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
+
+      unreadable(w, pulls);
+      await w.pass(passAt(5));
+      w.outage(false);
+      expect(w.failedReads()).toContain("open_prs");
+      expect(w.requests()).toEqual(["#1 11", "#2 22", "#3 33", "#4 44", "#9 99"]);
+      expect(w.notices()).toContain("#4 ci_failed PENDING");
+      expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
+
+      await w.pass(passAt(6));
+      expect(w.failedReads()).toEqual([]);
+      expect(w.requests()).toContain("#4 ee");
+      expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
+      // The new head's CI fails in turn: the one comment the pull request gets is about that head.
+      pulls[4]!.rollup = failed(42);
+      for (const n of [7, 8, 9]) await w.pass(passAt(n));
+      expect(w.writes).toEqual(["post #1", "post #2", "post #3", "post #4"]);
+      const comment = w.comments.find(({ number }) => number === 4)!;
+      expect(comment.body).toContain("- Head: `eeeeeee`");
+      expect(comment.body).not.toContain("4444444");
+      expect(w.unexpected).toEqual([]);
+    } finally {
+      await w.close();
+    }
+  });

@@ -212,10 +212,10 @@ export interface PullRequestNoticeOptions {
    */
   readonly conflictReadSince?: string;
   /**
-   * Pull requests, as `repositoryId:number`, whose request the daemon's pass left as stored
-   * because its listing and its read were of two states. What is stored about them may be of a
-   * head that is no longer theirs, so nothing is written and no notice of theirs is ended
-   * until a pass decides.
+   * Pull requests, as `repositoryId:number`, whose request the daemon left as stored because
+   * the listing and the read of its last discovery were of two states. What is stored about
+   * them may be of a head that is no longer theirs, so nothing is written and no notice of
+   * theirs is ended until a discovery of their repository decides.
    */
   readonly undecided?: ReadonlySet<string>;
   readonly writeLimit?: number;

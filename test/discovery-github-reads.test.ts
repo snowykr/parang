@@ -661,7 +661,7 @@ const discoveryPass = async (
   return { discovered, unchanged: [...pass.unchanged], listing: pass.listing, moved: [...pass.moved] };
 };
 
-// A push, or a commit on the base branch, between the listing and the read says nothing about the request.
+// A push, or a changed base, between the listing and the read says nothing about the request.
 test.each([
   ["a requested pull request whose head moved", "contributor", { remoteHead: head(40) }],
   ["a requested pull request whose base moved", "contributor", { remoteBase: "c".repeat(40) }],
