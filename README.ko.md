@@ -67,7 +67,7 @@ OFF는 새 자동 자체 리뷰 접수만 막으며 이미 접수된 대기·실
 
 ### CI 실패 PR 알림
 
-요청받은 리뷰가 PR의 CI 실패로 기다리고 있으면 Parang은 이미 쓰고 있는 계정으로 그 PR에 알립니다. head, 확인 시각, 실패한 체크를 담은 이슈 댓글 하나입니다. 새 head도 실패하거나 실패한 체크가 바뀌면 그 댓글을 고치고, CI가 통과해 그 head의 리뷰가 생기면 **Fixed**를 덧붙입니다. 그 밖의 이유로 끝나면 댓글을 고치지 않고 추적만 멈춥니다. **PR notices** (`prNotices`)는 Settings의 저장소별 스위치로 기본값은 ON이며, `parang repo update <id> --pr-notices true|false`로도 바꿉니다. 리뷰에는 영향을 주지 않습니다. 업그레이드 후 첫 주기에서 그때 CI 실패로 기다리는 PR마다 댓글을 답니다. 자세한 내용은 [CI 실패 PR 알림](docs/architecture.ko.md#ci-실패-pr-알림)을 보세요.
+요청받은 리뷰가 PR의 CI 실패로 기다리고 있으면 Parang은 이미 쓰고 있는 계정으로 그 PR에 알립니다. head, 확인 시각, 실패한 체크를 담은 이슈 댓글 하나입니다. 새 head도 실패하거나 실패한 체크가 바뀌면 그 댓글을 고치고, CI가 통과해 그 head의 리뷰가 생기면 **Fixed**를 덧붙입니다. 그 밖의 이유로 끝나면 댓글을 고치지 않고 추적만 멈춥니다. **PR notices** (`prNotices`)는 Settings의 저장소별 스위치로 기본값은 ON이며, `parang repo update <id> --pr-notices true|false`로도 바꿉니다. 리뷰에는 영향을 주지 않습니다. 업그레이드 후에는 그때 CI 실패로 기다리는 PR마다 그 CI를 다음에 읽을 때(보통 poll 주기 몇 번 안에) 댓글을 답니다. 자세한 내용은 [CI 실패 PR 알림](docs/architecture.ko.md#ci-실패-pr-알림)을 보세요.
 
 ### 검토 범위
 

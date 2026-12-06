@@ -67,7 +67,7 @@ Turning it OFF stops only new automatic self admissions; admitted queued/running
 
 ### CI-failed PR notices
 
-When a requested review waits because the pull request's CI failed, Parang says so on the pull request, from the account it already uses: one issue comment with the head, the observation time and the failing checks. It edits that comment when a new head also fails or the failing set changes, and adds **Fixed** once CI passes and a review exists for the head. Other endings stop tracking without an edit. **PR notices** (`prNotices`) is a per-repository switch in Settings, default ON, also changed with `parang repo update <id> --pr-notices true|false`; it never changes reviews. After the upgrade, the first pass comments on every pull request then waiting on failed CI. See [CI-failed PR notices](docs/architecture.md#ci-failed-pr-notices).
+When a requested review waits because the pull request's CI failed, Parang says so on the pull request, from the account it already uses: one issue comment with the head, the observation time and the failing checks. It edits that comment when a new head also fails or the failing set changes, and adds **Fixed** once CI passes and a review exists for the head. Other endings stop tracking without an edit. **PR notices** (`prNotices`) is a per-repository switch in Settings, default ON, also changed with `parang repo update <id> --pr-notices true|false`; it never changes reviews. After the upgrade, every pull request then waiting on failed CI gets a comment once its CI is next read, usually within a few poll intervals. See [CI-failed PR notices](docs/architecture.md#ci-failed-pr-notices).
 
 ### Review coverage
 
