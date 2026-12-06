@@ -2219,6 +2219,51 @@ test("a conflict comment or entry that waits for a read is listed for one, in th
   }
 });
 
+test("the pending CI observations asked for by pull request are those pull requests' alone, in their own repository", () => {
+  const w = world();
+  try {
+    const otherPolicy = { ...policy, id: "other-repo", externalId: "acme/gadget", name: "gadget" };
+    const otherConfig = policyReviewConfigId(otherPolicy, "github.com");
+    w.repositories.upsertRepository({
+      ...otherPolicy,
+      reviewConfigId: otherConfig,
+      policyDigest: gjcReviewPolicyDigest(),
+    });
+    for (const number of [7, 8]) {
+      w.request(number, head("a"));
+      w.observe(number, head("a"), "PENDING");
+    }
+    w.repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: "other-repo",
+      pullRequestNumber: 7,
+      headSha: head("c"),
+      source: "poll",
+      requestedAt: new Date().toISOString(),
+    });
+    w.repositories.recordCiAndEnqueue("other-repo", 7, head("c"), "PENDING", undefined, {
+      ...identity,
+      reviewConfigId: otherConfig,
+    });
+    const pending = (only?: readonly { repositoryId: string; pullRequestNumber: number }[]) =>
+      w.repositories
+        .listPendingCiObservations(200, true, undefined, only)
+        .map(({ repositoryId, pullRequestNumber }) => `${repositoryId}#${pullRequestNumber}`)
+        .sort();
+    expect(pending()).toEqual(["notice-repo#7", "notice-repo#8", "other-repo#7"]);
+    expect(pending([{ repositoryId: "other-repo", pullRequestNumber: 7 }])).toEqual(["other-repo#7"]);
+    expect(
+      pending([
+        { repositoryId: repository.id, pullRequestNumber: 8 },
+        { repositoryId: "other-repo", pullRequestNumber: 7 },
+      ]),
+    ).toEqual(["notice-repo#8", "other-repo#7"]);
+    expect(pending([])).toEqual([]);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("no head is read for a conflict comment while the notice gate holds comment writes back", async () => {
   const w = world();
   const calls: string[] = [];
