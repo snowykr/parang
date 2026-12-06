@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -941,6 +941,31 @@ test("parang worktree list and release act on the deployment named by the enviro
     expect(code).toBe(2);
     expect(JSON.parse(stderr).error.code).toBe("USAGE");
     expect(JSON.parse(stderr).error.message).toStartWith("PARANG_DATABASE_PATH must be an absolute path");
+
+    // Another account than the worker's (root on a system-unit host) is refused before any claim.
+    const before = f.database.sqlite.query("SELECT * FROM controller_worktree_custody_v1 ORDER BY checkout_name").all();
+    const tree = readdirSync(f.workspaceRoot).sort();
+    const owner = process.getuid!();
+    const uid = spyOn(process, "getuid").mockReturnValue(owner + 1);
+    try {
+      for (const argv of [
+        ["worktree", "release", names.reapingPreserved],
+        ["worktree", "list"],
+      ]) {
+        const refused = await run(...argv);
+        expect(refused.code).toBe(2);
+        expect(refused.err.error).toEqual({
+          code: "USAGE",
+          message: `worktree commands must run as the account that runs the review worker: PARANG_WORKSPACE_ROOT is owned by UID ${owner}, this process runs as UID ${owner + 1}`,
+        });
+      }
+    } finally {
+      uid.mockRestore();
+    }
+    expect(
+      f.database.sqlite.query("SELECT * FROM controller_worktree_custody_v1 ORDER BY checkout_name").all(),
+    ).toEqual(before);
+    expect(readdirSync(f.workspaceRoot).sort()).toEqual(tree);
   } finally {
     f.database.close();
     rmSync(f.directory, { recursive: true, force: true });

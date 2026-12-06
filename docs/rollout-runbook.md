@@ -644,8 +644,9 @@ operator**. Each worker start logs `controller worktrees await operator release`
 with their names, and the hourly scan passes them without a diagnostic. The
 scan also passes the shared `.gjc`, `.review-diagnostics` and `.repository-cache`
 children silently. After inspecting a held checkout, `parang worktree list` and
-`parang worktree release <checkout-name>` ([CLI](cli.md#held-review-checkouts))
-remove it through the same recorded quarantine. The release requires that the
+`parang worktree release <checkout-name>` ([CLI](cli.md#held-review-checkouts)),
+run as the account that runs the review worker (never root; another account is
+refused before anything changes), remove it through the same recorded quarantine. The release requires that the
 owning claim no longer runs, that no owner recovery action is unresolved, and
 that the custody marker matches. A mismatch stays `PRESERVED`. The operator's
 release stands in for the drain proof; nothing is removed automatically.

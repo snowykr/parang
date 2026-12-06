@@ -1,4 +1,4 @@
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { ConfigError } from "../config/load.js";
 import { ControlError } from "../control/protocol.js";
@@ -28,6 +28,15 @@ async function withCustody<T>(
   if (!isAbsolute(workspaceRoot))
     throw new ConfigError(
       `PARANG_WORKSPACE_ROOT must be an absolute path to release held checkouts: the worker resolves "${workspaceRoot}" against its own working directory, which this command cannot know`,
+    );
+  // The worker owns the workspace root and its private diagnostics, which a
+  // release finalizes only as that account; another account would leave the
+  // claimed record REAPING (and could leave database files the worker cannot open).
+  const owner = (await lstat(workspaceRoot)).uid;
+  const uid = process.getuid?.();
+  if (uid !== undefined && uid !== owner)
+    throw new ConfigError(
+      `worktree commands must run as the account that runs the review worker: PARANG_WORKSPACE_ROOT is owned by UID ${owner}, this process runs as UID ${uid}`,
     );
   let database: ParangDatabase;
   try {
