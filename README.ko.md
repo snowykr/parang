@@ -317,9 +317,9 @@ bun test        # 전체 테스트
 bun run cli -- config validate config/parang.example.toml
 ```
 
-`CI` 워크플로는 모든 PR(draft·stacked·fork PR 포함)을 열거나 갱신하거나 다시 열 때, 그리고 `develop`과 `main`에 push될 때(병합 결과 검증) `Check`와 `Test`를 실행합니다. 따라서 기능 브랜치의 커밋은 PR 실행으로 한 번만 검증됩니다(`develop` → `main` promotion PR만 `develop` push가 이미 검증한 커밋을 한 번 더 검증합니다). PR 없이 브랜치만 push하면 CI가 돌지 않고, PR 설명을 바꿔도 다시 돌지 않습니다. 대상 브랜치를 바꿔도 다시 돌지 않으므로, 새 merge 후보를 검증하려면 PR을 닫았다가 다시 열거나 push하세요. fork PR은 GitHub의 fork 규칙(읽기 전용 토큰, secret 없음, 기본 설정에서는 첫 기여자 승인 필요)으로 실행됩니다. PR에 merge conflict가 있는 동안 GitHub는 PR 실행을 시작하지 않습니다. 대상 브랜치를 바꾸거나 base 쪽을 고쳐 충돌이 풀려도 실행은 시작되지 않으며, 충돌이 풀린 뒤 PR 브랜치에 새로 push해야 실행이 시작됩니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지하지만, 수동 실행의 체크는 PR의 체크로 인정되지 않습니다. 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 러너의 ShellCheck로 워크플로와 그 안의 `run:` 스크립트도 검사합니다.
+`CI` 워크플로는 모든 PR(draft·stacked·fork PR 포함)을 열거나 갱신하거나 다시 열 때, 그리고 `develop`과 `main`에 push될 때(병합 결과 검증) `Check`와 `Test`를 실행합니다. 따라서 기능 브랜치의 커밋은 PR 실행으로 한 번만 검증됩니다(`develop` → `main` promotion PR만 `develop` push가 이미 검증한 커밋을 한 번 더 검증합니다). PR 없이 브랜치만 push하면 CI가 돌지 않고, CI는 항상 PR의 head 커밋을 검증하므로 PR 설명이나 대상 브랜치를 바꿔도 다시 돌지 않습니다. fork PR은 GitHub의 fork 규칙(읽기 전용 토큰, secret 없음, 기본 설정에서는 첫 기여자 승인 필요)으로 실행됩니다. PR에 merge conflict가 있는 동안 GitHub는 PR 실행을 시작하지 않습니다. 대상 브랜치를 바꾸거나 base 쪽을 고쳐 충돌이 풀려도 실행은 시작되지 않으며, 충돌이 풀린 뒤 PR 브랜치에 새로 push해야 실행이 시작됩니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지하지만, 수동 실행의 체크는 PR의 체크로 인정되지 않습니다. 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 러너의 ShellCheck로 워크플로와 그 안의 `run:` 스크립트도 검사합니다.
 
-PR 실행은 GitHub의 merge 후보(`refs/pull/N/merge`, 실행의 `github.sha`)를 checkout해 검증하므로, 실행 시점의 base도 브랜치와 함께 검증합니다(그 뒤에 base가 움직이면 다음 push나 다시 열기 전까지 재검증하지 않습니다). 결과 체크는 그대로 PR의 head 커밋에 붙습니다. `develop`·`main`의 push 실행은 push된 커밋을 검증합니다. 기존 브랜치도 새 정책을 사용하려면 갱신된 워크플로를 포함해야 합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
+CI는 가상의 merge 결과가 아니라 PR의 실제 head 커밋(`develop`·`main`에서는 push된 커밋)을 checkout해 검증합니다. 기존 브랜치도 새 정책을 사용하려면 갱신된 워크플로를 포함해야 합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
 
 ```text
 src/cli/             CLI · control plane · worker · update 진입점

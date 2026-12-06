@@ -4,9 +4,7 @@ name: CI
 # included); only a develop -> main promotion PR tests a develop commit again.
 # Pushes run only for the integration branches, where they test the merged
 # result. Description edits never rerun CI: an `edited` run cancelled the
-# in-flight run of the same head and left a CANCELLED check on it. After
-# changing a pull request's base branch, close and reopen it (or push) so CI
-# tests the new merge candidate.
+# in-flight run of the same head and left a CANCELLED check on it.
 on:
   push:
     branches: [develop, main]
@@ -21,24 +19,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# A pull request run tests GitHub's merge candidate (github.sha is the
-# refs/pull/N/merge commit), so the base as of the run is tested together with
-# the branch; its checks are still reported on the pull request's head commit.
-# A push run tests the pushed commit.
-env:
-  CI_SOURCE_SHA: ${{ github.sha }}
-
 jobs:
   check:
     name: Check
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.CI_SOURCE_SHA }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Verify the checked-out commit
+      - name: Verify checked-out source head
         run: |
           head="$(git rev-parse HEAD)"
           test "$head" = "$CI_SOURCE_SHA" || {
@@ -73,12 +66,14 @@ jobs:
     name: Test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.CI_SOURCE_SHA }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Verify the checked-out commit
+      - name: Verify checked-out source head
         run: |
           head="$(git rev-parse HEAD)"
           test "$head" = "$CI_SOURCE_SHA" || {
