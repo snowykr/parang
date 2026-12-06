@@ -175,7 +175,7 @@ test("the fold toggle redraws from the last status without a request and its mod
     Inactive: { count: "2", rows: cards(32, 31) },
   });
   expect(page.metrics()).toEqual(["6", "7", "5", "2"]);
-  expect(page.$("fold-cards").textContent).toBe("All cards");
+  expect(page.$("fold-cards-label").textContent).toBe("All cards");
   expect(page.$("fold-cards").attributes.get("aria-pressed")).toBe("true");
   expect(page.$("fold-cards").attributes.get("aria-label")).toBe("All cards; show the top 5 PR cards per lane");
   expect(page.$("fold-cards").title).toBe("All cards. Switch to the top 5 per lane.");
@@ -198,7 +198,7 @@ test("the fold toggle redraws from the last status without a request and its mod
 test("the fold choice works before the first status response", async () => {
   const page = await board();
   page.toggleCardFold();
-  expect(page.$("fold-cards").textContent).toBe("All cards");
+  expect(page.$("fold-cards-label").textContent).toBe("All cards");
   expect(page.$("board").children).toEqual([]);
   expect(page.requests).toEqual([]);
   page.drawCards({ cards: mixed });
@@ -212,7 +212,7 @@ test("the fold button sits directly left of the sort button and starts as two to
     page.html.indexOf('<div id="board"'),
   );
   const button = toolbar.match(
-    /id="message"[^>]*>[^<]*<\/p><div class="board-controls"><button class="secondary small-button" id="fold-cards" type="button" aria-label="([^"]*)" aria-pressed="([^"]*)" title="([^"]*)">([^<]*)<\/button><button class="secondary small-button card-sort" id="sort-cards"/,
+    /id="message"[^>]*>[^<]*<\/p><div class="board-controls"><button class="secondary small-button card-fold" id="fold-cards" type="button" aria-label="([^"]*)" aria-pressed="([^"]*)" title="([^"]*)"><svg viewBox="0 0 20 20" aria-hidden="true"><path class="fold-in" d="[^"]*"\/><path class="fold-out" d="[^"]*"\/><\/svg><span id="fold-cards-label">([^<]*)<\/span><\/button><button class="secondary small-button card-sort" id="sort-cards"/,
   );
   expect(button?.slice(1)).toEqual([
     "Top 5; show all PR cards",
@@ -224,6 +224,10 @@ test("the fold button sits directly left of the sort button and starts as two to
   expect(page.html).toContain(
     ".board-controls{display:flex;align-items:center;gap:8px;margin-left:auto;flex-shrink:0}.board-controls .card-sort{margin-left:0}",
   );
+  // The icon follows the mode in CSS alone: inward chevrons while folded, outward while all cards show.
+  expect(page.html).toContain(
+    '.card-fold[aria-pressed="false"] .fold-out,.card-fold[aria-pressed="true"] .fold-in{display:none}',
+  );
   expect(page.script).toContain("state.showAllCards=false;");
   expect(page.script).toContain("$('fold-cards').onclick=toggleCardFold;");
 
@@ -234,6 +238,6 @@ test("the fold button sits directly left of the sort button and starts as two to
     fold.attributes.get("aria-label"),
     fold.attributes.get("aria-pressed"),
     fold.title,
-    fold.textContent,
+    page.$("fold-cards-label").textContent,
   ]).toEqual(button!.slice(1));
 });
