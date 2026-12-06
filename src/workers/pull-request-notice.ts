@@ -187,7 +187,9 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
     const pr = { owner: subject.owner, repo: subject.name, number: subject.pullRequestNumber };
     let notice = subject.notice;
     if (subject.ending === "repository") {
-      if (notice) repositories.abandonPullRequestNotice(notice.id, "switched_off");
+      // A reserved POST may have reached GitHub. Its row stays open and untouched, and is
+      // settled by its marker once the repository is back on.
+      if (notice && notice.state !== "POSTING") repositories.abandonPullRequestNotice(notice.id, "switched_off");
       return;
     }
     if (!notice) {

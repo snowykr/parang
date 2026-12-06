@@ -4222,7 +4222,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         pullRequestNumber: notice.pullRequestNumber,
         notice,
       });
-    for (const card of this.readDashboardStatus(false).cards) {
+    for (const card of this.readDashboardStatus(false, true).cards) {
       if (!ciFailedNoticeCard(card)) continue;
       const key = keyOf(card.repositoryId, card.pullRequestNumber);
       subjects.set(key, {
@@ -4582,7 +4582,14 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.readDashboardStatus(true);
   }
 
-  private readDashboardStatus(includeMergeability: boolean): DashboardStatus {
+  /**
+   * `everyRequest` reads every open request, not only the page of them the dashboard shows:
+   * a notice is decided from a request's card, and must not depend on which requests fit on
+   * that page. The review history each card is built from stays bounded as it is.
+   */
+  private readDashboardStatus(includeMergeability: boolean, everyRequest = false): DashboardStatus {
+    // SQLite reads a negative LIMIT as no limit.
+    const requestLimit = everyRequest ? -1 : DASHBOARD_JOB_LIMIT;
     const target = this.getDashboardConcurrencyTarget() ?? DEFAULT_DASHBOARD_CONCURRENCY;
     const rows = this.database.sqlite
       .query<
@@ -4806,7 +4813,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND live.state IN ('QUEUED','RUNNING')
       ))
       ORDER BY requests.observed_at DESC, requests.repository_id, requests.pull_request_number
-      LIMIT ${DASHBOARD_JOB_LIMIT}`)
+      LIMIT ${requestLimit}`)
       .all();
     const terminalPullRequestKeys = new Set(
       this.database.sqlite

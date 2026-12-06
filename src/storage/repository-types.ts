@@ -966,27 +966,27 @@ export interface FailedCheckNames {
   readonly total: number;
 }
 
-/** Distinct, sorted and bounded names; undefined when there are none. */
+/**
+ * Distinct, sorted and bounded names; undefined when there are none. The checks are counted
+ * before their names are clipped, so names that differ only past the clip stay separate checks.
+ */
 export function boundedFailedCheckNames(names: readonly string[] | undefined): FailedCheckNames | undefined {
   if (names === undefined) return undefined;
   const distinct = [
     ...new Set(
       names
         .map((name) =>
-          [
-            ...name
-              .replace(/[\p{Cc}\p{Cf}]/gu, " ")
-              .replace(/\s+/g, " ")
-              .trim(),
-          ]
-            .slice(0, NOTICE_CHECK_NAME_MAX_LENGTH)
-            .join(""),
+          name
+            .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+            .replace(/\s+/g, " ")
+            .trim(),
         )
         .filter((name) => name.length > 0),
     ),
   ].sort();
   if (distinct.length === 0) return undefined;
-  return { names: distinct.slice(0, NOTICE_CHECK_NAME_LIMIT), total: distinct.length };
+  const shown = new Set(distinct.map((name) => [...name].slice(0, NOTICE_CHECK_NAME_MAX_LENGTH).join("")));
+  return { names: [...shown].slice(0, NOTICE_CHECK_NAME_LIMIT), total: distinct.length };
 }
 
 export function parseFailedCheckNames(json: string | null): FailedCheckNames | undefined {

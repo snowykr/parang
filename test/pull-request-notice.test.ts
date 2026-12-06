@@ -12,6 +12,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { boundedFailedCheckNames, NOTICE_CHECK_NAME_MAX_LENGTH } from "../src/storage/repository-types.js";
 import { persistCiObservationSnapshot } from "../src/workers/ci-gate.js";
 import {
   escapeCheckName,
@@ -844,6 +845,30 @@ test("a pass makes at most three writes and leaves the rest for the next pass", 
   }
 });
 
+test("every waiting request is a candidate, however many the dashboard would list", async () => {
+  const w = world();
+  try {
+    // More than one dashboard page of requests, all waiting on failed CI.
+    const numbers = Array.from({ length: 203 }, (_, index) => index + 1);
+    for (const number of numbers) {
+      const sha = number.toString(16).padStart(40, "0");
+      w.request(number, sha);
+      w.observe(number, sha, "FAILED", ["Test"]);
+    }
+    expect(w.repositories.pullRequestNoticeSubjects().filter((subject) => subject.failing)).toHaveLength(203);
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["post", "post", "post"]);
+    expect(
+      w
+        .notices()
+        .map((notice) => notice.pull_request_number)
+        .sort((left, right) => left - right),
+    ).toEqual(numbers);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("a notice that never reached GitHub is posted after the switch is turned off and on again", async () => {
   const w = world();
   try {
@@ -872,6 +897,83 @@ test("a notice that never reached GitHub is posted after the switch is turned of
     await w.pass();
     expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: waiting }]);
     expect(w.comments).toHaveLength(4);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a POST reserved before the repository went off is settled by its marker once it is back on", async () => {
+  for (const [remote, off] of [
+    ["posted", { prNotices: false }],
+    ["lost", { prNotices: false }],
+    ["posted", { enabled: false }],
+    ["lost", { enabled: false }],
+  ] as const) {
+    const w = world();
+    try {
+      w.request(7, head("a"));
+      w.observe(7, head("a"), "FAILED", ["Test"]);
+      w.hooks.post = (body) => {
+        w.hooks.post = undefined;
+        if (remote === "posted") w.comments.push({ id: 42, body, userId: PUBLISHER });
+        throw new Error("connection reset after the POST");
+      };
+      await w.pass();
+      expect(w.notices()).toMatchObject([{ state: "POSTING", comment_id: null }]);
+
+      // Whether the POST landed is unknown, so the reservation stays open and nothing is called.
+      w.repositories.upsertRepository({ ...repository, ...off });
+      w.reset();
+      await w.pass();
+      await w.pass();
+      expect(w.calls).toEqual([]);
+      expect(w.notices()).toMatchObject([{ state: "POSTING", comment_id: null, closed_reason: null }]);
+
+      w.repositories.upsertRepository({ ...repository, prNotices: true });
+      await w.pass();
+      expect(w.calls.map(({ kind }) => kind)).toEqual(remote === "posted" ? ["list"] : ["list", "post"]);
+      expect(w.notices()).toMatchObject([{ state: "ACTIVE", comment_id: remote === "posted" ? 42 : FIRST_COMMENT_ID }]);
+      expect(w.comments).toHaveLength(1);
+
+      // The adopted or posted comment is the one later edits go to.
+      w.observe(7, head("a"), "PASSED");
+      w.reset();
+      await w.pass();
+      expect(w.calls.map(({ kind, commentId }) => ({ kind, commentId }))).toEqual([
+        { kind: "patch", commentId: remote === "posted" ? 42 : FIRST_COMMENT_ID },
+      ]);
+      expect(w.comments[0]!.body).toContain("**Fixed.**");
+    } finally {
+      w.database.close();
+    }
+  }
+});
+
+test("a reserved POST that did not land and is no longer due after a switch-off leaves the head unreported", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.observe(7, head("a"), "FAILED", ["Test"]);
+    w.hooks.post = () => {
+      w.hooks.post = undefined;
+      throw new Error("connection reset before the POST");
+    };
+    await w.pass();
+    w.repositories.upsertRepository({ ...repository, prNotices: false });
+    await w.pass();
+    // CI is running again when notices return: nothing is due, and the listing shows no comment.
+    w.observe(7, head("a"), "PENDING", [], true);
+    w.repositories.upsertRepository({ ...repository, prNotices: true });
+    w.reset();
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["list"]);
+    expect(w.notices()).toMatchObject([{ state: "ABANDONED", closed_reason: "not_due", comment_id: null }]);
+    // The same head failing again was never reported, so it is.
+    w.observe(7, head("a"), "FAILED", ["Test"]);
+    w.reset();
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["post"]);
+    expect(w.comments).toHaveLength(1);
   } finally {
     w.database.close();
   }
@@ -952,6 +1054,29 @@ test("failing check names are stored with the snapshot under the same cursor che
     // A stale observation drops its names with its snapshot.
     expect(persistCiObservationSnapshot(w.repositories, observation)).toBeUndefined();
     expect(w.database.sqlite.query("SELECT COUNT(*) AS rows FROM ci_snapshots").get()).toEqual({ rows: 1 });
+  } finally {
+    w.database.close();
+  }
+});
+
+test("failing checks are counted before their names are clipped for display", async () => {
+  const shared = "x".repeat(NOTICE_CHECK_NAME_MAX_LENGTH);
+  expect(boundedFailedCheckNames([`${shared} unit`, `${shared} lint`, "Build", "Build"])).toEqual({
+    names: ["Build", shared],
+    total: 3,
+  });
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.observe(7, head("a"), "FAILED", [`${shared} unit`, `${shared} lint`]);
+    await w.pass();
+    expect(w.comments[0]!.body).toContain(`- Failing checks: <code>${shared}</code>, and 1 more`);
+    // One of the two is fixed: the count changes although the one displayed name does not.
+    w.observe(7, head("a"), "FAILED", [`${shared} lint`], false, "2026-12-06T05:50:00.000Z");
+    w.reset();
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+    expect(w.comments[0]!.body).toContain(`- Failing checks: <code>${shared}</code>\n`);
   } finally {
     w.database.close();
   }
