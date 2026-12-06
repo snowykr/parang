@@ -4,7 +4,9 @@ name: CI
 # included); only a develop -> main promotion PR tests a develop commit again.
 # Pushes run only for the integration branches, where they test the merged
 # result. Description edits never rerun CI: an `edited` run cancelled the
-# in-flight run of the same head and left a CANCELLED check on it.
+# in-flight run of the same head and left a CANCELLED check on it. After
+# changing a pull request's base branch, close and reopen it (or push) so CI
+# tests the new merge candidate.
 on:
   push:
     branches: [develop, main]
@@ -19,29 +21,34 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# A pull request run tests GitHub's merge candidate (github.sha is the
+# refs/pull/N/merge commit), so a base that moved on is tested together with
+# the branch; its checks are still reported on the pull request's head commit.
+# A push run tests the pushed commit.
+env:
+  CI_SOURCE_SHA: ${{ github.sha }}
+
 jobs:
   check:
     name: Check
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ env.CI_SOURCE_SHA }}
           persist-credentials: false
-      - name: Verify checked-out source head
+      - name: Verify the checked-out commit
         run: |
           head="$(git rev-parse HEAD)"
           test "$head" = "$CI_SOURCE_SHA" || {
             echo "Checked-out SHA $head does not match $CI_SOURCE_SHA"
             exit 1
           }
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.2
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
@@ -59,31 +66,29 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
           shellcheck_path="$(command -v shellcheck)"
           "$shellcheck_path" --version
-          "$RUNNER_TEMP/actionlint" -shellcheck "$shellcheck_path" .github/workflows/ci.yml
+          "$RUNNER_TEMP/actionlint" -shellcheck "$shellcheck_path" .github/workflows/*.yml
       - run: bun run check
 
   test:
     name: Test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ env.CI_SOURCE_SHA }}
           persist-credentials: false
-      - name: Verify checked-out source head
+      - name: Verify the checked-out commit
         run: |
           head="$(git rev-parse HEAD)"
           test "$head" = "$CI_SOURCE_SHA" || {
             echo "Checked-out SHA $head does not match $CI_SOURCE_SHA"
             exit 1
           }
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.2
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}

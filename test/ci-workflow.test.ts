@@ -12,7 +12,7 @@ type Job = {
   name: string;
   if?: string;
   permissions?: unknown;
-  env: Record<string, string>;
+  env?: Record<string, string>;
   steps: Step[];
 };
 
@@ -20,6 +20,7 @@ type Workflow = {
   name: string;
   on: Record<string, Record<string, unknown> | null>;
   permissions: Record<string, string>;
+  env: Record<string, string>;
   concurrency: { group: string; "cancel-in-progress": boolean };
   jobs: Record<string, Job>;
 };
@@ -62,17 +63,18 @@ describe("CI workflow contracts", () => {
   });
 
   for (const id of ["check", "test"]) {
-    test(`${id} validates the exact source head with the pinned runtime and safe installation`, () => {
+    test(`${id} validates the exact merge candidate or pushed commit with the pinned runtime and safe installation`, () => {
       const job = workflow.jobs[id]!;
       const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
       const setup = job.steps.find((step) => step.uses?.startsWith("oven-sh/setup-bun@"));
-      const source = `\${{ github.event.pull_request.head.sha || github.sha }}`;
-      expect(job.env.CI_SOURCE_SHA).toBe(source);
-      expect(checkout?.with).toEqual({ ref: source, "persist-credentials": false });
+      // A pull request run's github.sha is its refs/pull/N/merge commit, not the source head.
+      expect(workflow.env).toEqual({ CI_SOURCE_SHA: `\${{ github.sha }}` });
+      expect(job.env).toBeUndefined();
+      expect(checkout?.with).toEqual({ ref: `\${{ env.CI_SOURCE_SHA }}`, "persist-credentials": false });
       expect(setup?.with?.["bun-version"]).toBe("1.4.2");
       const runs = job.steps.flatMap((step) => (step.run === undefined ? [] : [step.run]));
       expect(runs).toContain("bun install --frozen-lockfile --ignore-scripts");
-      const verify = job.steps.find((step) => step.name === "Verify checked-out source head");
+      const verify = job.steps.find((step) => step.name === "Verify the checked-out commit");
       expect(verify?.run).toContain("git rev-parse HEAD");
       expect(verify?.run).toContain('test "$head" = "$CI_SOURCE_SHA"');
       expect(verify?.run).toContain("exit 1");
@@ -129,7 +131,7 @@ describe("CI workflow contracts", () => {
     expect(step?.run).toContain('"$ACTIONLINT_SHA256" "$archive" | sha256sum --check');
     expect(step?.run).toContain("command -v shellcheck");
     expect(step?.run).toContain('"$shellcheck_path" --version');
-    expect(step?.run).toContain('-shellcheck "$shellcheck_path" .github/workflows/ci.yml');
+    expect(step?.run).toContain('-shellcheck "$shellcheck_path" .github/workflows/*.yml');
     expect(step?.run).not.toContain("|| true");
   });
 });
