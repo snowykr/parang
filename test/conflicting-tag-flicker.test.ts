@@ -1,0 +1,615 @@
+import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type CiReadOptions,
+  type ControlPlaneRuntime,
+  type DiscoveryPass,
+  dispatchDaemonWebhook,
+  startDaemonLifecycle,
+} from "../src/cli/daemon/lifecycle.js";
+import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { createProductionControlRuntime } from "../src/runtime/production.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import {
+  WAITING_MERGEABILITY_MAX_AGE_MS,
+  WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
+} from "../src/storage/repository-types.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
+
+// The daemon's default poll interval (`PARANG_POLL_INTERVAL_MS` in src/cli/daemon/run.ts),
+// which is also the cadence of its reconciliation passes.
+const DEFAULT_POLL_INTERVAL_MS = 120_000;
+// How long a conflict that a pass of that daemon committed stays on its card.
+const DEFAULT_LIFETIME_MS = WAITING_MERGEABILITY_POLL_CYCLE_SIZE * DEFAULT_POLL_INTERVAL_MS;
+
+const headSha = "a".repeat(40);
+const baseSha = "b".repeat(40);
+const requestEpoch = "2026-12-01T00:00:00.000Z";
+const repository = {
+  id: "repo-1",
+  provider: "github" as const,
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+  githubHost: "github.com",
+  reviewConfigId: "c".repeat(64),
+  policyDigest: gjcReviewPolicyDigest(),
+  requirePassedCi: true,
+};
+const pullRequest = {
+  number: 7,
+  headRefOid: headSha,
+  baseRefOid: baseSha,
+  baseRefName: "main",
+  title: "Conflicting fixture",
+  body: "Conflicting fixture body",
+  authorLogin: "contributor",
+  requestedReviewers: ["reviewer"],
+  state: "OPEN" as const,
+  isDraft: false,
+  // GitHub reports the conflict on every read of this pull request.
+  mergeable: "CONFLICTING" as "CONFLICTING" | "MERGEABLE",
+};
+
+const databases: ParangDatabase[] = [];
+afterEach(() => {
+  setSystemTime();
+  for (const database of databases.splice(0)) database.close();
+});
+
+/**
+ * An open, requested pull request with a real merge conflict whose required CI
+ * never starts: every authenticated read returns CONFLICTING and pending checks.
+ */
+async function conflictingRequestFixture(databasePath = ":memory:") {
+  const database = new ParangDatabase(databasePath);
+  databases.push(database);
+  const repositories = new Repositories(database);
+  repositories.upsertRepository(repository);
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestedAt: requestEpoch,
+    requestEpoch,
+    requestAuthority: "assignment",
+  });
+  let duringRead = () => {};
+  let mergeable = pullRequest.mergeable;
+  const gateway = {
+    verifyUser: async () => ({ id: "101", login: "reviewer" }),
+    getPullRequest: async () => ({ ...pullRequest, mergeable }),
+    getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestEpoch }],
+    getPullRequestReviews: async () => [],
+    getCoherentPullRequestObservation: async () => {
+      duringRead();
+      return {
+        pullRequest: { ...pullRequest, mergeable },
+        checks: [{ name: "CI", state: "PENDING", bucket: "pending", running: false, link: null }],
+        description: createDescriptionObservationV1(pullRequest),
+        mergeabilityObservedAt: new Date().toISOString(),
+      };
+    },
+  } as unknown as GhGateway;
+  const runtime = await createProductionControlRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+    seams: { gateway },
+  });
+  const cardKind = () =>
+    repositories
+      .dashboardStatus()
+      .cards.find((card) => card.repositoryId === repository.id && card.pullRequestNumber === 7)?.kind;
+  return {
+    database,
+    repositories,
+    runtime,
+    cardKind,
+    /** One CI read of the requested head stored as a pass stores it, outside any lifecycle. */
+    readCi: async () => {
+      const observation = await runtime.refreshCi(repository, 7, headSha);
+      if (!observation) throw new Error("expected a CI observation of the requested head");
+      processCiObservation(repositories, observation);
+    },
+    /** Runs `callback` while a pass is reading the pull request from GitHub, before it stores the result. */
+    duringRead: (callback: () => void) => {
+      duringRead = callback;
+    },
+    /** The conflict is resolved on GitHub: every later read reports the pull request as mergeable. */
+    resolveConflict: () => {
+      mergeable = "MERGEABLE";
+    },
+    /** The daemon as it runs by default, reading GitHub through the production runtime. */
+    startDaemon: (discovery: Partial<ControlPlaneRuntime> = {}) =>
+      startDaemonLifecycle(repositories, {
+        reconciliationIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+        refreshCi: runtime.refreshCi,
+        refreshCiBatch: runtime.refreshCiBatch!,
+        refreshWaitingMergeability: runtime.refreshWaitingMergeability!,
+        ...discovery,
+      }),
+    /**
+     * Discovery as its contract has it: a full pass returns every listed request, and the
+     * lifecycle then reads its CI at once; a light pass leaves an unchanged request to the
+     * pending-CI read. Completed-review discovery finds the pull request not reviewed.
+     */
+    discovery: (): Partial<ControlPlaneRuntime> => ({
+      discoverOpenPullRequests: async (_repository, pass?: DiscoveryPass) => {
+        const listingKey = `${headSha}:${baseSha}`;
+        pass?.listing.set(7, listingKey);
+        if (pass !== undefined && !pass.full && pass.previous?.get(7) === listingKey) {
+          pass.unchanged.add(`7:${headSha}`);
+          return [];
+        }
+        return [
+          {
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            status: "PENDING" as const,
+            requestEpoch,
+            reviewRequestAt: requestEpoch,
+            requestAuthority: "assignment" as const,
+          },
+        ];
+      },
+      discoverCompletedReviews: async () => [
+        { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "STALE", staleReason: "not_resolved" },
+      ],
+    }),
+    /** The stored display observation of the pull request. */
+    stored: () =>
+      database.sqlite
+        .query<{ observed_at: string | null; expires_at: string | null }, [string]>(
+          "SELECT observed_at, expires_at FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = 7",
+        )
+        .get(repository.id),
+    /** What completed-review discovery returns for a requested pull request the reviewer has not reviewed. */
+    notReviewed: () => ({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "STALE" as const,
+      staleReason: "not_resolved",
+    }),
+  };
+}
+
+test("a pull request that conflicts on every read keeps its CONFLICTING tag from one default-interval pass to the next", async () => {
+  const start = Date.now();
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  await fixture.readCi();
+  let lastReadAt = start;
+  const stop = startDaemonLifecycle(fixture.repositories, {
+    reconciliationIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+    refreshCi: fixture.runtime.refreshCi,
+    refreshCiBatch: fixture.runtime.refreshCiBatch!,
+    refreshWaitingMergeability: fixture.runtime.refreshWaitingMergeability!,
+  });
+  try {
+    await stop.startupReady;
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+
+    // Each pass starts one poll interval after the previous one, but reads this head a
+    // little earlier or later within the pass: at once, about 10 s later when a full
+    // discovery pass reads backed-off heads first, and over a minute later when the
+    // pass refreshes completed reviews before it reads pending CI.
+    const seen: { readonly readLateByMs: number; readonly cardWhileReading: string | undefined }[] = [];
+    for (const readLateByMs of [0, 10_000, 75_000]) {
+      lastReadAt += DEFAULT_POLL_INTERVAL_MS + readLateByMs;
+      setSystemTime(new Date(lastReadAt));
+      // What the dashboard shows while the pass is still reading GitHub.
+      fixture.duringRead(() => seen.push({ readLateByMs, cardWhileReading: fixture.cardKind() }));
+      await stop.refresh();
+      expect(fixture.cardKind()).toBe("CONFLICTING");
+    }
+    expect(seen).toEqual([
+      { readLateByMs: 0, cardWhileReading: "CONFLICTING" },
+      { readLateByMs: 10_000, cardWhileReading: "CONFLICTING" },
+      { readLateByMs: 75_000, cardWhileReading: "CONFLICTING" },
+    ]);
+  } finally {
+    await stop();
+  }
+});
+
+test("observing the same completed-review state again keeps the CONFLICTING tag and its changed time", async () => {
+  const fixture = await conflictingRequestFixture();
+  // The first observation of the pull request's review state.
+  fixture.repositories.recordCompletedReviewSnapshot(fixture.notReviewed());
+  await fixture.readCi();
+  const before = fixture.repositories.dashboardStatus().cards[0];
+  expect(before?.kind).toBe("CONFLICTING");
+  expect(before?.updatedAt).toBeDefined();
+
+  // Completed-review discovery records what it reads on each of its refreshes. Nothing
+  // changed here: the second row repeats the first, and the third also replaces the second
+  // (only the first and last row of a run of identical observations are kept).
+  const seen: (string | undefined)[] = [];
+  for (let refresh = 0; refresh < 2; refresh++) {
+    fixture.repositories.recordCompletedReviewSnapshot(fixture.notReviewed());
+    seen.push(fixture.cardKind());
+    await fixture.readCi();
+  }
+  expect(seen).toEqual(["CONFLICTING", "CONFLICTING"]);
+  expect(fixture.repositories.dashboardStatus().cards[0]?.updatedAt).toBe(before?.updatedAt);
+});
+
+test("a pass that refreshes completed reviews leaves the CONFLICTING tag on the card", async () => {
+  const fixture = await conflictingRequestFixture();
+  let reading = "startup";
+  const whileReading: string[] = [];
+  fixture.duringRead(() => whileReading.push(`${reading}: ${fixture.cardKind()}`));
+  const stop = fixture.startDaemon(fixture.discovery());
+  try {
+    await stop.startupReady;
+    const afterPass = [`startup: ${fixture.cardKind()}`];
+    // An operator's Refresh runs the periodic pass with its completed-review refresh;
+    // every fourth pass is a full discovery pass.
+    for (const pass of ["light 1", "light 2", "light 3", "full"]) {
+      reading = pass;
+      await stop.refresh();
+      afterPass.push(`${pass}: ${fixture.cardKind()}`);
+    }
+    expect({ whileReading, afterPass }).toEqual({
+      whileReading: [
+        expect.stringMatching(/^startup: /),
+        "light 1: CONFLICTING",
+        "light 2: CONFLICTING",
+        "light 3: CONFLICTING",
+        "full: CONFLICTING",
+      ],
+      afterPass: [
+        "startup: CONFLICTING",
+        "light 1: CONFLICTING",
+        "light 2: CONFLICTING",
+        "light 3: CONFLICTING",
+        "full: CONFLICTING",
+      ],
+    });
+  } finally {
+    await stop();
+  }
+});
+
+/**
+ * `count` requested pull requests, 1 to `count`, of which only number 7 conflicts. None has
+ * a CI snapshot, so no CI read carries its mergeability: each is read only by the
+ * display pass, which reads four heads per pass.
+ */
+async function waitingHeadsFixture(count: number) {
+  const database = new ParangDatabase(":memory:");
+  databases.push(database);
+  const repositories = new Repositories(database);
+  repositories.upsertRepository(repository);
+  const head = (number: number) => number.toString(16).padStart(40, "0");
+  for (let number = 1; number <= count; number += 1)
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: head(number),
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+      requestAuthority: "assignment",
+    });
+  let duringRead = (_number: number) => {};
+  let ciReads = 0;
+  const gateway = {
+    verifyUser: async () => ({ id: "101", login: "reviewer" }),
+    getPullRequest: async ({ number }: { readonly number: number }) => {
+      duringRead(number);
+      return {
+        ...pullRequest,
+        number,
+        headRefOid: head(number),
+        mergeable: number === 7 ? "CONFLICTING" : "MERGEABLE",
+      };
+    },
+    getCoherentPullRequestObservation: async () => {
+      ciReads += 1;
+      throw new Error("no CI read is expected of a head without a CI snapshot");
+    },
+  } as unknown as GhGateway;
+  const runtime = await createProductionControlRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+    seams: { gateway },
+  });
+  return {
+    repositories,
+    runtime,
+    ciReads: () => ciReads,
+    cardKind: () =>
+      repositories
+        .dashboardStatus()
+        .cards.find((card) => card.repositoryId === repository.id && card.pullRequestNumber === 7)?.kind,
+    /** Runs `callback` while the display pass is reading a pull request, before it stores the result. */
+    duringRead: (callback: (number: number) => void) => {
+      duringRead = callback;
+    },
+  };
+}
+
+test("with more waiting heads than one pass reads, the conflicting one keeps its tag between its reads", async () => {
+  // Twelve waiting heads at four display reads a pass: each head is read on every third pass.
+  const fixture = await waitingHeadsFixture(12);
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  let reading: { read: number[]; tagWhileReading: (string | undefined)[] } = { read: [], tagWhileReading: [] };
+  // What the dashboard shows of pull request 7 while a pass is reading one of the heads.
+  fixture.duringRead((number) => {
+    reading.read.push(number);
+    reading.tagWhileReading.push(fixture.cardKind());
+  });
+  const stop = startDaemonLifecycle(fixture.repositories, {
+    reconciliationIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+    refreshCi: fixture.runtime.refreshCi,
+    refreshCiBatch: fixture.runtime.refreshCiBatch!,
+    refreshWaitingMergeability: fixture.runtime.refreshWaitingMergeability!,
+  });
+  try {
+    await stop.startupReady;
+    const passes = [{ ...reading, tagAfterPass: fixture.cardKind() }];
+    // Ten more passes, one poll interval apart, each reading a little earlier or later.
+    for (let pass = 1; pass <= 10; pass += 1) {
+      setSystemTime(new Date(start + pass * DEFAULT_POLL_INTERVAL_MS + [0, 75_000, 10_000, 40_000][pass % 4]!));
+      reading = { read: [], tagWhileReading: [] };
+      await stop.refresh();
+      passes.push({ ...reading, tagAfterPass: fixture.cardKind() });
+    }
+    const untagged = "REQUESTED_AWAITING_CI";
+    expect(passes).toEqual(
+      passes.map((_, pass) => ({
+        read: [
+          [1, 2, 3, 4],
+          [5, 6, 7, 8],
+          [9, 10, 11, 12],
+        ][pass % 3]!,
+        // Pull request 7 is first read in the second pass; its result is stored after the read.
+        tagWhileReading:
+          pass === 0
+            ? [untagged, untagged, untagged, untagged]
+            : pass === 1
+              ? [untagged, untagged, untagged, "CONFLICTING"]
+              : ["CONFLICTING", "CONFLICTING", "CONFLICTING", "CONFLICTING"],
+        tagAfterPass: pass === 0 ? untagged : "CONFLICTING",
+      })),
+    );
+    expect(passes).toHaveLength(11);
+    expect(fixture.ciReads()).toBe(0);
+  } finally {
+    await stop();
+  }
+});
+
+test("a conflict the daemon committed ends one polling cycle after its read when the daemon stops reading", async () => {
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  await fixture.readCi();
+  const stop = fixture.startDaemon();
+  await stop.startupReady;
+  await stop();
+  expect(fixture.stored()).toEqual({
+    observed_at: new Date(start).toISOString(),
+    expires_at: new Date(start + DEFAULT_LIFETIME_MS).toISOString(),
+  });
+  // Nothing reads the pull request any more: the tag outlives the freshness a commit needs,
+  // and ends when the passes of one polling cycle would all have had their turn.
+  for (const [afterMs, kind] of [
+    [WAITING_MERGEABILITY_MAX_AGE_MS, "CONFLICTING"],
+    [DEFAULT_LIFETIME_MS - 1, "CONFLICTING"],
+    [DEFAULT_LIFETIME_MS, "REQUESTED_AWAITING_CI"],
+    [DEFAULT_LIFETIME_MS + 1, "REQUESTED_AWAITING_CI"],
+  ] as const) {
+    setSystemTime(new Date(start + afterMs));
+    expect(`${afterMs}: ${fixture.cardKind()}`).toBe(`${afterMs}: ${kind}`);
+  }
+});
+
+test("a read that finds no conflict removes the tag at once, long before the committed lifetime ends", async () => {
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  await fixture.readCi();
+  const stop = fixture.startDaemon();
+  try {
+    await stop.startupReady;
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    fixture.resolveConflict();
+    setSystemTime(new Date(start + DEFAULT_POLL_INTERVAL_MS));
+    await stop.refresh();
+    expect(fixture.cardKind()).toBe("REQUESTED_AWAITING_CI");
+  } finally {
+    await stop();
+  }
+});
+
+test("a new head of the pull request removes the tag at once, whatever lifetime the old head's conflict had", async () => {
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  await fixture.readCi();
+  const stop = fixture.startDaemon();
+  await stop.startupReady;
+  await stop();
+  expect(fixture.cardKind()).toBe("CONFLICTING");
+  // Discovery records the request of the pushed head; nothing has read its mergeability yet.
+  fixture.repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha: "d".repeat(40),
+    source: "poll",
+    requestedAt: requestEpoch,
+    requestEpoch,
+    requestAuthority: "assignment",
+  });
+  expect(fixture.repositories.dashboardStatus().cards.map(({ kind }) => kind)).not.toContain("CONFLICTING");
+});
+
+test("another process that opens the same database shows the same card for the whole committed lifetime", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-conflicting-tag-"));
+  try {
+    const start = Date.parse("2026-12-05T00:00:00.000Z");
+    setSystemTime(new Date(start));
+    const fixture = await conflictingRequestFixture(join(directory, "parang.sqlite"));
+    const stop = fixture.startDaemon();
+    await stop.startupReady;
+    await stop();
+    // As `parang status` does on the deployment host: its own connection and its own
+    // `Repositories`, which knows nothing of the daemon's poll interval.
+    const other = ParangDatabase.openExisting(join(directory, "parang.sqlite"));
+    databases.push(other);
+    const cli = new Repositories(other);
+    for (const [afterMs, kind] of [
+      [0, "CONFLICTING"],
+      [WAITING_MERGEABILITY_MAX_AGE_MS, "CONFLICTING"],
+      [DEFAULT_LIFETIME_MS - 1, "CONFLICTING"],
+      [DEFAULT_LIFETIME_MS, "REQUESTED_AWAITING_CI"],
+    ] as const) {
+      setSystemTime(new Date(start + afterMs));
+      const cards = cli.dashboardStatus().cards;
+      expect(cards.map((card) => `${afterMs}: ${card.kind}`)).toEqual([`${afterMs}: ${kind}`]);
+      expect(cards).toEqual(fixture.repositories.dashboardStatus().cards);
+    }
+  } finally {
+    for (const database of databases.splice(0)) database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the passes of a daemon with discovery keep the tag at the default interval, whichever of them read the head", async () => {
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  let pass = 0;
+  const whileReading: string[] = [];
+  fixture.duringRead(() => whileReading.push(`pass ${pass}: ${fixture.cardKind()}`));
+  const stop = fixture.startDaemon(fixture.discovery());
+  try {
+    await stop.startupReady;
+    const afterPass = [`pass 0: ${fixture.cardKind()}`];
+    // The startup pass and every fourth pass after it are full: discovery reads the head's CI.
+    // The light passes between them leave it to the pending-CI read. Some passes read late.
+    for (pass = 1; pass <= 9; pass += 1) {
+      setSystemTime(new Date(start + pass * DEFAULT_POLL_INTERVAL_MS + [75_000, 0, 10_000][pass % 3]!));
+      await stop.refresh();
+      afterPass.push(`pass ${pass}: ${fixture.cardKind()}`);
+    }
+    expect(whileReading.slice(1)).toEqual(
+      whileReading.slice(1).map((entry) => `${entry.slice(0, entry.indexOf(":"))}: CONFLICTING`),
+    );
+    expect(new Set(whileReading.map((entry) => entry.slice(0, entry.indexOf(":")))).size).toBe(10);
+    expect(afterPass).toEqual(afterPass.map((_, index) => `pass ${index}: CONFLICTING`));
+  } finally {
+    await stop();
+  }
+});
+
+test("a pass whose display read fails stamps its clear like any other commit", async () => {
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  const stop = startDaemonLifecycle(fixture.repositories, {
+    reconciliationIntervalMs: 90_000,
+    refreshCi: async () => undefined,
+    refreshWaitingMergeability: async () => {
+      throw new Error("fixture display read unavailable");
+    },
+  });
+  await stop.startupReady;
+  await stop();
+  expect(fixture.stored()).toEqual({
+    observed_at: new Date(start).toISOString(),
+    expires_at: new Date(start + 4 * 90_000).toISOString(),
+  });
+});
+
+test("a review request and a webhook read name the lifetime of the daemon's own cadence", async () => {
+  const database = new ParangDatabase(":memory:");
+  databases.push(database);
+  const repositories = new Repositories(database);
+  repositories.upsertRepository({ ...repository, useWebhook: true });
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestedAt: requestEpoch,
+    requestEpoch,
+    requestAuthority: "assignment",
+  });
+  processCiObservation(repositories, { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" });
+  const named: { readonly path: string; readonly read: CiReadOptions | undefined }[] = [];
+  let debounced = () => {};
+  const runtime = (path: string): ControlPlaneRuntime => ({
+    reconciliationIntervalMs: 90_000,
+    webhookDebounceMs: 0,
+    automaticReviewEligibility: async () => ({ requested: true, requestEpoch, requestAuthority: "assignment" }),
+    resolvePullRequest: async () => {
+      const description = createDescriptionObservationV1(pullRequest);
+      return {
+        headSha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        intentProjection: description.projection,
+      };
+    },
+    refreshCi: async (_repository, _number, _head, _allowDraft, read) => {
+      named.push({ path, read });
+      debounced();
+      return undefined;
+    },
+  });
+  const github = { full_name: "acme/widget", html_url: "https://github.com/acme/widget" };
+
+  await dispatchDaemonWebhook(repositories, runtime("pull request webhook"), {
+    deliveryId: "synchronize-1",
+    event: "pull_request",
+    payload: {
+      action: "synchronize",
+      number: 7,
+      repository: github,
+      pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+    },
+  } as never);
+
+  const read = new Promise<void>((resolve) => {
+    debounced = resolve;
+  });
+  await dispatchDaemonWebhook(repositories, runtime("check webhook"), {
+    deliveryId: "check-run-1",
+    event: "check_run",
+    payload: { action: "completed", repository: github, check_run: { head_sha: headSha } },
+  } as never);
+  await read;
+
+  const requesting = runtime("review request");
+  const controls = createDashboardControls(
+    repositories,
+    { list: () => [], status: () => [], add: () => {}, remove: () => true },
+    createReviewIngress(repositories, requesting, repository.policyDigest),
+  );
+  await controls.submitReview!("https://github.com/acme/widget/pull/7");
+
+  const lifetime = { waitingMergeabilityLifetimeMs: 4 * 90_000 };
+  expect(named).toEqual([
+    { path: "pull request webhook", read: lifetime },
+    { path: "check webhook", read: lifetime },
+    { path: "review request", read: lifetime },
+  ]);
+});

@@ -44,6 +44,7 @@ import { createProductionControlRuntime } from "../../runtime/production.js";
 import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
+import { waitingMergeabilityLifetimeMs } from "../../storage/repository-types.js";
 import { parangRevision, parangVersion } from "../../version.js";
 import { type CiObservation, persistCiObservationSnapshot, processCiObservation } from "../../workers/ci-gate.js";
 import {
@@ -473,6 +474,7 @@ export function createReviewIngress(
         intent.pullRequestNumber,
         headSha,
         intent.headSha === undefined,
+        { waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs) },
       );
       const observedDescriptionDigest =
         observation?.observedDescriptionDigest ??

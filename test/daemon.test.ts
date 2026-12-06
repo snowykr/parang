@@ -4449,6 +4449,9 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
       { id: repository.id, reviewConfigId: repository.reviewConfigId },
       7,
       headSha,
+      false,
+      // The display lifetime of the default cadence; the read is otherwise fresh.
+      { waitingMergeabilityLifetimeMs: 120_000 },
     ]);
     const job = repositories.claimNextReviewJob();
     expect(job).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha, state: "RUNNING" });
