@@ -12,6 +12,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 ### Added
 
 - Each dashboard status column shows its first five cards in the current sort order by default and ends with a muted `+N more` line when it holds more; column counts and the metrics still count every card. A **Top 5 / All cards** button directly left of the sort button switches the whole board. Like the sort choice it is kept in memory only: it survives refreshes and tab changes, redraws from the last status without a request, and starts folded after a reload. **In progress** folds too, so the **Stop** button of a sixth or later running review needs **All cards** (#217).
+- The dashboard shows the running version in a footer on every tab, as `parang --version` prints it: `parang 0.4.0 (abc1234)`, with `(unknown)` when the revision cannot be told. The daemon reads it once at start and the dashboard's `/dashboard/api/status` carries it, so every status refresh rewrites the footer: a page left open across `parang update` or a rollback shows what is actually running, and a response without it (a daemon from before this change) clears it. `parang status --json` keeps its shape (#218).
 
 ## [0.3.3] - 2026-12-06
 

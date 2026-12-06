@@ -15,6 +15,7 @@ import {
   UnresolvedPostSettleError,
 } from "../storage/repository-types.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
+import { type ParangBuild, versionLine } from "../version.js";
 
 export type { DashboardCard } from "../storage/repository-types.js";
 
@@ -178,6 +179,8 @@ export interface DashboardHandlerOptions {
   readonly password?: string;
   /** Maximum JSON mutation body size. Defaults to 16 KiB. */
   readonly maxBodyBytes?: number;
+  /** The running build. Its `parang --version` line rides on every status response and fills the page footer. */
+  readonly version?: ParangBuild;
 }
 
 export type DashboardHandler = (request: Request) => Promise<Response>;
@@ -510,6 +513,7 @@ function renderDashboard(): string {
 .board-status{display:flex;align-items:center;gap:12px;margin-bottom:16px}.board-status .inline-message{margin:0;min-width:0;overflow-wrap:anywhere}.card-sort{margin-left:auto;flex-shrink:0;display:inline-flex;align-items:center;gap:6px}.card-sort svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7}.card-sort[aria-pressed="true"] svg{transform:scaleY(-1)}
 .board-controls{display:flex;align-items:center;gap:8px;margin-left:auto;flex-shrink:0}.board-controls .card-sort{margin-left:0}
 .lane-more{margin-top:10px;color:var(--muted);font-size:12px;text-align:center}
+.version-footer{margin-top:40px;color:var(--muted);font-size:12px;text-align:center}
 .card-actions select.select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 17px) center,calc(100% - 12px) center;background-size:5px 5px;background-repeat:no-repeat}
 @media (forced-colors: active){.card-actions select.select{appearance:auto;background-image:none}}
 .toggle-switch{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none}.toggle-switch input{appearance:none;width:38px;height:22px;margin:0;padding:2px;border:1px solid #3b3e46;border-radius:999px;background:#24262c;display:inline-flex;align-items:center;transition:background-color .16s ease,border-color .16s ease,box-shadow .16s ease}.toggle-switch input::after{content:"";width:16px;height:16px;border-radius:50%;background:#a0a0a8;box-shadow:0 1px 3px #0009;transform:translateX(0);transition:transform .16s ease,background-color .16s ease}.toggle-switch input:checked{border-color:#828fff;background:#5e6ad2;box-shadow:0 0 0 1px #828fff33}.toggle-switch input:checked::after{background:#fff;transform:translateX(16px)}.toggle-switch input:disabled{cursor:not-allowed;opacity:.55}.toggle-switch:has(input:disabled){cursor:not-allowed;color:var(--muted)}
@@ -520,6 +524,7 @@ function renderDashboard(): string {
 <section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div></div><div class="metric"><div class="metric-label">Completed</div><div class="metric-value" id="metric-completed">—</div></div><div class="metric"><div class="metric-label">Inactive</div><div class="metric-value" id="metric-inactive">—</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><label class="sr-only" for="concurrency">Concurrency target</label><input class="field number" id="concurrency" type="number" min="0" max="32" step="1" required inputmode="numeric" placeholder="Concurrency"><button class="secondary small-button" id="save-concurrency" type="button">Save</button></div></div><p class="inline-message error" id="update-hold" role="status" hidden></p><div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><div class="board-controls"><button class="secondary small-button" id="fold-cards" type="button" aria-label="Top 5; show all PR cards" aria-pressed="false" title="Top 5 cards per lane. Switch to all cards.">Top 5</button><button class="secondary small-button card-sort" id="sort-cards" type="button" aria-label="Newest first; sort PR cards oldest first" aria-pressed="false" title="Newest changes first. Switch to oldest changes first."><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v14m-3-3 3 3 3-3M10 5h8M10 10h6M10 15h3"/></svg><span id="sort-cards-label">Newest first</span></button></div></div><div id="board" class="board" aria-live="polite"></div></section>
 <section class="tab-panel" data-panel="reviews"><div class="section-head"><h2>Manual review request</h2></div><p class="inline-message" id="review-message" role="status" aria-live="polite"></p><form id="review-form" class="panel"><label class="form-label" for="review-url">Pull request URL<input class="field" id="review-url" name="pullRequestUrl" type="url" required placeholder="https://github.com/org/repository/pull/123"></label><div class="card-actions"><button class="primary" type="submit">Queue review</button></div></form><div class="section-head"><h2>Review executions</h2><button class="secondary" id="refresh-sessions" type="button">Refresh</button></div><p class="inline-message">Latest 200 execution attempts. Queued requests appear in Overview. Times use your browser's local time zone.</p><p class="inline-message" id="sessions-message" role="status" aria-live="polite"></p><div id="sessions" class="table-wrap"><div class="empty">Loading review executions…</div></div></section>
 <section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label wide">Repository URL<input class="field" name="repositoryUrl" type="url" required placeholder="https://github.com/owner/repository"></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Automatic reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="autoSelfReview" type="checkbox" checked> Auto self-review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
+<footer class="version-footer" id="parang-version"></footer>
 </main><dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title"><div class="dialog-inner"><h2 id="stop-title">Stop this review?</h2><p id="stop-copy">This cancels the durable review and stops active runtime work.</p><div class="dialog-actions"><button class="secondary" id="stop-close" type="button">Keep running</button><button class="danger" id="stop-confirm" type="button">Stop review</button></div></div></dialog><dialog id="dismiss-dialog" aria-modal="true" aria-labelledby="dismiss-title"><div class="dialog-inner"><h2 id="dismiss-title">Dismiss this merged review?</h2><p id="dismiss-copy">This durably hides the merged PR evidence from every dashboard lane. It reappears only if the pull request genuinely reopens on GitHub.</p><div class="dialog-actions"><button class="secondary" id="dismiss-close" type="button">Keep visible</button><button class="danger" id="dismiss-confirm" type="button">Dismiss</button></div></div></dialog>
 <script>
 const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null,refreshSequence:0,refreshInFlight:0,cardSortDirection:'desc'};
@@ -781,7 +786,7 @@ function renderTypedCard(item){
   }
   return el;
 }
-function drawCards(status){state.lastStatus=status;const cards=status.cards;renderCardBoard(cards);const concurrency=status.concurrency||{};const active=Number(concurrency.active??cards.filter(item=>item.kind==='RUNNING').length);const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;const hold=status.updateHold,holdNote=$('update-hold');holdNote.hidden=!hold;holdNote.textContent=hold?(hold.kind==='rollback'?'Rollback ':'Update ')+hold.id+' to '+hold.target+' holds concurrency at 0 ('+hold.phase+'). It restores '+(hold.savedConcurrency??'the default')+' when it ends; see parang update --status.':'';say(message,'Updated '+new Date().toLocaleTimeString())}
+function drawCards(status){state.lastStatus=status;const cards=status.cards;renderCardBoard(cards);const concurrency=status.concurrency||{};const active=Number(concurrency.active??cards.filter(item=>item.kind==='RUNNING').length);const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;const hold=status.updateHold,holdNote=$('update-hold');holdNote.hidden=!hold;holdNote.textContent=hold?(hold.kind==='rollback'?'Rollback ':'Update ')+hold.id+' to '+hold.target+' holds concurrency at 0 ('+hold.phase+'). It restores '+(hold.savedConcurrency??'the default')+' when it ends; see parang update --status.':'';$('parang-version').textContent=status.version??'';say(message,'Updated '+new Date().toLocaleTimeString())}
 function sortedCards(cards,direction){
   return [...cards].sort((left,right)=>{
     const a=typeof left.updatedAt==='string'?Date.parse(left.updatedAt):NaN,b=typeof right.updatedAt==='string'?Date.parse(right.updatedAt):NaN;
@@ -941,6 +946,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
   const maximum = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   if (!Number.isSafeInteger(maximum) || maximum < 1)
     throw new TypeError("Dashboard body limit must be a positive safe integer");
+  const version = options.version === undefined ? undefined : versionLine(options.version);
   return async (request: Request): Promise<Response> => {
     if (suppliedAuth !== undefined && !authenticated(request, suppliedAuth)) return unauthorized();
     const url = new URL(request.url);
@@ -953,8 +959,12 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         : methodNotAllowed("GET");
     }
     if (path.indexOf("/dashboard/api/") !== 0) return text("Not found", 404);
-    if (path === "/dashboard/api/status")
-      return request.method === "GET" ? json(options.controls.status()) : apiMethodNotAllowed("GET");
+    if (path === "/dashboard/api/status") {
+      if (request.method !== "GET") return apiMethodNotAllowed("GET");
+      // Only this route carries the version: the shared status operation keeps its shape.
+      const status = options.controls.status();
+      return json(version === undefined ? status : { ...status, version });
+    }
     if (path === "/dashboard/api/concurrency" && request.method === "GET") return json(options.controls.concurrency());
     if ((path === "/dashboard/api/cancel" || path === "/dashboard/api/cancel-queued") && request.method !== "POST")
       return apiMethodNotAllowed("POST");
