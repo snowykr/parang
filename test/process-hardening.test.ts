@@ -58,7 +58,9 @@ test("importing the review process hardens /proc before the SDK graph loads", as
   // The pinned SDK loads <GJC_CODING_AGENT_DIR>/.env while it is imported, so the
   // hardening call must be the first dependency of the review child module.
   const source = await Bun.file(new URL("../src/runtime/gjc-review-process.ts", import.meta.url)).text();
-  const specifiers = [...source.matchAll(/^import\s+(?:[^"']*?from\s+)?["']([^"']+)["'];/gm)].map((match) => match[1]);
+  // Bun's own scanner sees every runtime import form (side-effect, multi-line, a comment before the
+  // specifier) in source order, and leaves out type-only imports, which load nothing.
+  const specifiers = new Bun.Transpiler({ loader: "ts" }).scanImports(source).map((entry) => entry.path);
   expect(specifiers[0]).toBe("./review-process-hardening.js");
   expect(specifiers.findIndex((specifier) => specifier!.startsWith("@gajae-code/"))).toBeGreaterThan(0);
 

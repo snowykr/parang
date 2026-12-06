@@ -129,7 +129,7 @@ describe("CI workflow contracts", () => {
     expect(step?.run).toContain('"$ACTIONLINT_SHA256" "$archive" | sha256sum --check');
     expect(step?.run).toContain("command -v shellcheck");
     expect(step?.run).toContain('"$shellcheck_path" --version');
-    expect(step?.run).toContain('-shellcheck "$shellcheck_path" .github/workflows/ci.yml');
+    expect(step?.run).toContain('-shellcheck "$shellcheck_path" .github/workflows/*.yml');
     expect(step?.run).not.toContain("|| true");
   });
 });
