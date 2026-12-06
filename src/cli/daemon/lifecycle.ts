@@ -520,6 +520,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // until the passes of one polling cycle have had their turn to read it again.
   const displayLifetimeMs = waitingMergeabilityLifetimeMs(reconciliationCadenceMs);
   const displayedThisPass = new Set<string>();
+  /**
+   * Starts a pass. Nothing is carried over from the pass before: a head is shown, and a
+   * merge conflict written about, only from what this pass reads from here on.
+   */
+  const beginPass = (): string => {
+    displayedThisPass.clear();
+    return new Date().toISOString();
+  };
 
   const isSqliteBusy = (error: unknown): boolean =>
     error instanceof Error &&
@@ -1089,8 +1097,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     if (stopped || periodicReconciliation) return;
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
-    displayedThisPass.clear();
-    const passStartedAt = new Date().toISOString();
+    const passStartedAt = beginPass();
     try {
       if (runtime.rateLimitGate?.isBlocked()) {
         runtime.metrics?.githubBlockedSeconds(
@@ -1121,8 +1128,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     periodicReconciliation = true;
     try {
       const refreshedExactHeads = new Set<string>();
-      displayedThisPass.clear();
-      const passStartedAt = new Date().toISOString();
+      const passStartedAt = beginPass();
       if (!runtime.rateLimitGate?.isBlocked() && runtime.reconcilePublications)
         await observeIndependently(runtime.reconcilePublications);
       await observeIndependently(refreshCompletedReviews);

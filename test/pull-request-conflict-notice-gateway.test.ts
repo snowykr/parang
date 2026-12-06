@@ -15,6 +15,8 @@ import { Repositories } from "../src/storage/repositories.js";
 const BASE = "b".repeat(40);
 const START = "2026-12-06T05:46:30.000Z";
 const head = (digit: string) => digit.repeat(40);
+/** A head for each of many pull requests. */
+const headOf = (number: number) => number.toString(16).padStart(2, "0").repeat(20);
 afterEach(() => setSystemTime());
 
 type Context = Record<string, unknown>;
@@ -51,7 +53,8 @@ interface Remote {
   needsHuman?: readonly number[];
 }
 
-async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly string[]) {
+/** `tickMs` is how far every call to GitHub moves the clock, which otherwise stands still within a pass. */
+async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly string[], tickMs = 0) {
   setSystemTime(new Date(START));
   const settings = {
     id: "repo-1",
@@ -78,10 +81,15 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
   const checksReads = new Map<number, number>();
   const unexpected: string[] = [];
   const ok = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+  /** GitHub answers no read; comments can still be listed and written. */
+  let outage = false;
   const runner: CommandRunner = async ({ command, args, stdin }) => {
     if (command !== "gh") throw new Error(`unexpected command ${command}`);
+    if (tickMs > 0) setSystemTime(new Date(Date.now() + tickMs));
     const path = args[1] ?? "";
     if (args[0] === "api" && path === "user") return ok({ id: 101, login: "reviewer" });
+    if (outage && !/^repos\/acme\/widget\/issues\/(?:\d+\/comments|comments\/\d+)/.test(path))
+      return { exitCode: 1, stdout: "", stderr: "gh: HTTP 502: Bad Gateway (fixture)" };
     if (args[0] === "api" && path.startsWith("repos/acme/widget/pulls?state=open"))
       return ok(
         Object.entries(pulls).map(([number, pull]) => ({
@@ -206,26 +214,40 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
     unexpected.push(args.join(" ").slice(0, 200));
     return { exitCode: 1, stdout: "", stderr: `unexpected gh command: ${args.join(" ").slice(0, 120)}` };
   };
-  const runtime = await createProductionControlRuntime({
-    config: { providers: { github: {} } },
-    repositories,
-    runner,
-    environment: { PARANG_GITHUB_USER_TOKEN: "token" },
-    seams: { gateway: createGhGateway({ kind: "github_user", token: "token" }, runner) },
-  });
   const diagnostics: string[] = [];
-  const lifecycle = startDaemonLifecycle(
-    repositories,
-    {
-      ...runtime,
-      reconciliationIntervalMs: 120_000,
-      diagnose: ({ component, error }) =>
-        diagnostics.push(`${component}: ${error instanceof Error ? error.message : String(error)}`),
-    },
-    createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
-  );
-  await lifecycle.startupReady;
+  /** A daemon process on the database: its runtime, and its startup pass. */
+  const start = async () => {
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway: createGhGateway({ kind: "github_user", token: "token" }, runner) },
+    });
+    const started = startDaemonLifecycle(
+      repositories,
+      {
+        ...runtime,
+        reconciliationIntervalMs: 120_000,
+        diagnose: ({ component, error }) =>
+          diagnostics.push(`${component}: ${error instanceof Error ? error.message : String(error)}`),
+      },
+      createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
+    );
+    await started.startupReady;
+    return started;
+  };
+  let lifecycle = await start();
   return {
+    outage: (on: boolean) => {
+      outage = on;
+    },
+    /** The daemon stops, and a new one starts on the same database at `time`. */
+    restart: async (time: string) => {
+      await lifecycle();
+      setSystemTime(new Date(`2026-12-06T${time}.000Z`));
+      lifecycle = await start();
+    },
     comments,
     writes,
     checksReads: (numbers: readonly number[]) => numbers.map((number) => checksReads.get(number) ?? 0),
@@ -485,10 +507,10 @@ test("a head a review asked for by hand is queued for gets no conflict comment, 
 
 test("with more waiting heads than a pass reads, every comment is posted in a pass that read its head's checks", async () => {
   const numbers = Array.from({ length: 14 }, (_, index) => index + 1);
-  const sha = (number: number) => number.toString(16).padStart(2, "0").repeat(20);
   const pulls: Record<number, Remote> = {};
-  for (const number of numbers) pulls[number] = { head: sha(number), mergeable: "CONFLICTING", rollup: null };
-  const w = await world(pulls);
+  for (const number of numbers) pulls[number] = { head: headOf(number), mergeable: "CONFLICTING", rollup: null };
+  // Time passes within a pass here: every call to GitHub takes 50 ms.
+  const w = await world(pulls, undefined, 50);
   try {
     const posted = () => w.writes.map((write) => Number(write.slice("post #".length)));
     // Startup reads every head's checks: fourteen comments are due, three are written.
@@ -518,6 +540,44 @@ test("with more waiting heads than a pass reads, every comment is posted in a pa
     expect(posted().sort((left, right) => left - right)).toEqual(numbers.slice(0, 12));
     expect(w.comments.map(({ number }) => number).sort((left, right) => left - right)).toEqual(numbers.slice(0, 12));
     expect({ unexpected: w.unexpected, diagnostics: w.diagnostics }).toEqual({ unexpected: [], diagnostics: [] });
+  } finally {
+    await w.close();
+  }
+});
+
+test("after a restart, a conflict the earlier process read is written about only once this process has read it", async () => {
+  const numbers = Array.from({ length: 12 }, (_, index) => index + 1);
+  const pulls: Record<number, Remote> = {};
+  for (const number of numbers) pulls[number] = { head: headOf(number), mergeable: "CONFLICTING", rollup: null };
+  const w = await world(pulls, undefined, 50);
+  try {
+    const posted = () => w.writes.map((write) => Number(write.slice("post #".length)));
+    expect(posted()).toEqual([1, 2, 3]);
+
+    // The daemon restarts a minute later, and GitHub answers none of its reads.
+    w.outage(true);
+    await w.restart("05:47:30");
+    expect(w.checksReads(numbers)).toEqual(numbers.map(() => 1));
+    // Its failed reads took the conflict off eight heads. The rows of the other four are as the
+    // earlier process left them, still current and marked, and nothing is written from them.
+    expect(numbers.filter((number) => w.display(number)?.no_checks === 1)).toEqual([9, 10, 11, 12]);
+    expect(w.display(12)).toEqual({ mergeability: "CONFLICTING", no_checks: 1 });
+    expect(posted()).toEqual([1, 2, 3]);
+
+    // GitHub answers again. Every comment still owed is posted in a pass that read its head's checks.
+    w.outage(false);
+    let minute = 49;
+    for (let pass = 0; pass < 12; pass += 1) {
+      const readsBefore = w.checksReads(numbers);
+      const writesBefore = w.writes.length;
+      await w.pass(`05:${String(minute).padStart(2, "0")}:30`);
+      minute += 2;
+      const readThisPass = numbers.filter((_, index) => w.checksReads(numbers)[index]! > readsBefore[index]!);
+      for (const number of posted().slice(writesBefore)) expect(readThisPass).toContain(number);
+    }
+    expect(w.writes.every((write) => write.startsWith("post #"))).toBeTrue();
+    expect(posted().sort((left, right) => left - right)).toEqual(numbers);
+    expect(w.unexpected).toEqual([]);
   } finally {
     await w.close();
   }

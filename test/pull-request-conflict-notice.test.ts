@@ -2079,8 +2079,27 @@ test("a daemon pass writes about a conflict only from a read made in that pass",
     w.at("05:54");
     await w.pass(new Date().toISOString());
     expect(w.calls).toEqual([]);
+    // The time of the read decides, not the time of its commit: a read made before the pass
+    // began and committed after it did is not that pass's read.
+    w.at("05:55");
+    expect(
+      w.repositories.commitWaitingMergeabilityIfCurrent(
+        w.authority(7, head("a")),
+        {
+          headSha: head("a"),
+          baseSha: head("d"),
+          mergeability: "CONFLICTING",
+          observedAt: "2026-12-06T05:54:30.000Z",
+          noChecks: true,
+        },
+        LIFETIME_MS,
+      ),
+    ).toBe("applied");
+    expect(w.display(7)).toMatchObject({ observed_at: "2026-12-06T05:54:30.000Z", no_checks: 1 });
+    await w.pass("2026-12-06T05:54:45.000Z");
+    expect(w.calls).toEqual([]);
     w.conflict(7, head("a"), head("d"));
-    await w.pass(new Date().toISOString());
+    await w.pass("2026-12-06T05:54:45.000Z");
     expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
   } finally {
     w.database.close();
