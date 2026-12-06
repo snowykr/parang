@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-06
+
 ### Added
 
 - Tag a requested PR **CI APPROVAL WAITING** in **Queued** when GitHub holds its workflows for maintainer approval and no check has completed; the tag also replaces **CI in progress** when another check is still pending. The existing PR/CI GraphQL read supplies the check suites; the tag is display-only, styled like **REVIEW REQUESTED**, and CI admission is unchanged. Schema 102 stores the flag on CI snapshots (#200).
@@ -20,7 +22,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Fixed
 
-- Review checkouts that no automatic cleanup may reclaim no longer stay on disk forever with an error every hour. These are checkouts kept `PRESERVED` after a refused or ambiguous reclaim, left `QUARANTINED` by a failed checkout whose review no longer runs, or recorded before execution-drain receipts existed. `parang worktree list` shows them, and `parang worktree release <checkout-name>` removes one after inspection, only when its review claim no longer runs and its custody marker matches. A failed checkout is listed without a restart and named once at warning level; it has no exact marker, so release refuses and keeps the tree: remove it by hand and release again to settle the record. The hourly cleanup passes these checkouts and the shared `.gjc` and `.review-diagnostics` directories silently, instead of logging `production review worker failed` for each on every pass. A checkout is named once, at warning level, when it becomes `PRESERVED`, and again at each worker start until released. Nothing is removed automatically.
+- Review checkouts that no automatic cleanup may reclaim no longer stay on disk forever with an error every hour. These are checkouts kept `PRESERVED` after a refused or ambiguous reclaim, left `QUARANTINED` by a failed checkout whose review no longer runs, or recorded before execution-drain receipts existed. `parang worktree list` shows them, and `parang worktree release <checkout-name>` removes one after inspection, only when its review claim no longer runs and its custody marker matches. A failed checkout is listed without a restart and named once at warning level; it has no exact marker, so release refuses and keeps the tree: remove it by hand and release again to settle the record. The hourly cleanup passes these checkouts and the shared `.gjc` and `.review-diagnostics` directories silently, instead of logging `production review worker failed` for each on every pass. A checkout is named once, at warning level, when it becomes `PRESERVED`, and again at each worker start until released. Nothing is removed automatically. Run both commands as the account that runs the review worker: any other account, and a relative `PARANG_DATABASE_PATH` or `PARANG_WORKSPACE_ROOT`, is refused as a usage error before anything changes (#206).
 
 ## [0.3.2] - 2026-12-05
 
