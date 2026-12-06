@@ -390,6 +390,29 @@ test("Fixed names the review's state: running or done", async () => {
   }
 });
 
+test("Fixed names no review state when the review of the passing head failed or was cancelled", async () => {
+  for (const state of ["FAILED", "CANCELLED"] as const) {
+    const w = world();
+    try {
+      w.request(7, head("a"));
+      w.observe(7, head("a"), "FAILED", ["Test"]);
+      await w.pass();
+      w.request(7, head("c"));
+      w.observe(7, head("c"), "PASSED", [], false, "2026-12-06T06:10:00.000Z");
+      w.database.sqlite.query("UPDATE review_jobs SET state = ?").run(state);
+      await w.pass();
+      // CI did pass, so the comment stops saying the review waits on it.
+      expect(w.comments[0]!.body).toContain(
+        `\n\n**Fixed.** CI passed on \`ccccccc\` (observed 2026-12-06 06:10 UTC).\n\n${FOOTER}`,
+      );
+      expect(w.comments[0]!.body).not.toContain("The review is");
+      expect(w.notices()).toMatchObject([{ state: "RESOLVED", closed_reason: "fixed" }]);
+    } finally {
+      w.database.close();
+    }
+  }
+});
+
 test("other endings stop tracking without editing the comment", async () => {
   const endings: readonly [string, (w: ReturnType<typeof world>) => void][] = [
     ["closed, merged or draft", (w) => w.observe(7, head("a"), "CANCELLED")],
@@ -607,6 +630,8 @@ test("a pass makes at most three writes and leaves the rest for the next pass", 
 test("a write GitHub refuses stops tracking; a rejected credential waits for the next pass", async () => {
   for (const [stderr, state] of [
     ["gh: Unprocessable Entity (HTTP 422)", "ABANDONED"],
+    // A 404 on the POST is the pull request or repository, so it is logged like any refusal.
+    ["gh: Not Found (HTTP 404)", "ABANDONED"],
     ["gh: Bad credentials (HTTP 401)", "POSTING"],
     ["gh: Server Error (HTTP 502)", "POSTING"],
   ] as const) {

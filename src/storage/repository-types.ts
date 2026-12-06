@@ -1016,7 +1016,8 @@ export type PullRequestNoticeEntry =
       readonly headSha: string;
       readonly snapshotId: string;
       readonly observedAt: string;
-      readonly review: "queued" | "running" | "done";
+      /** Absent when the review of the passing head failed or was cancelled. */
+      readonly review?: "queued" | "running" | "done";
     };
 
 export type PullRequestNoticeState = "PENDING" | "POSTING" | "ACTIVE" | "RESOLVED" | "ABANDONED";

@@ -4306,14 +4306,15 @@ export class RepositoryWork extends RepositoryLifecycle {
             : job?.state === "COMPLETED"
               ? ("done" as const)
               : undefined;
+      // A review that failed or was cancelled still means CI passed: the notice says so and names no state.
       const fixed =
-        latest && review !== undefined
+        latest && job
           ? {
               kind: "fixed" as const,
               headSha: latest.head_sha.toLowerCase(),
               snapshotId: latest.id,
               observedAt: latest.observed_at,
-              review,
+              ...(review === undefined ? {} : { review }),
             }
           : undefined;
       const ending = !switchedOn

@@ -51,7 +51,9 @@ function renderEntry(entry: PullRequestNoticeEntry, struck: boolean): string {
   const strike = (text: string) => (struck ? `<del>${text}</del>` : text);
   if (entry.kind === "fixed")
     return strike(
-      `**Fixed.** CI passed on \`${entry.headSha.slice(0, 7)}\` (observed ${observed(entry.observedAt)}). The review is ${entry.review}.`,
+      `**Fixed.** CI passed on \`${entry.headSha.slice(0, 7)}\` (observed ${observed(entry.observedAt)}).${
+        entry.review === undefined ? "" : ` The review is ${entry.review}.`
+      }`,
     );
   return [
     strike(
@@ -199,7 +201,8 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
       } catch (error) {
         const reason = refusal(error);
         if (reason === undefined) throw error;
-        stop(begun, reason, error);
+        // A 404 here is the pull request or repository, not a deleted comment.
+        stop(begun, "write_refused", error);
         return;
       }
       repositories.activatePullRequestNotice(begun.id, commentId, sha256Hex(body));
