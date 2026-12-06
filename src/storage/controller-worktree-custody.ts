@@ -43,6 +43,44 @@ export interface IncompleteControllerWorktreeCustody {
   readonly state: "MATERIALIZING" | "QUARANTINED" | "NEVER_MATERIALIZED";
 }
 
+/** A checkout no automatic cleanup path will reclaim; only an operator release frees it. */
+export interface HeldControllerWorktree {
+  readonly checkoutName: string;
+  readonly state: ControllerWorktreeCustodyState;
+  /**
+   * `preserved`: a refused or ambiguous reclaim kept it; `materialization_failed`:
+   * a failed checkout of a claim that no longer runs; `no_drain_proof`: it predates execution receipts.
+   */
+  readonly reason: "preserved" | "materialization_failed" | "no_drain_proof";
+  readonly jobId: string;
+  readonly jobState: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type OperatorReleaseClaim =
+  | { readonly kind: "authorized"; readonly reclaim: AuthorizedControllerWorktreeReclaim }
+  | { readonly kind: "not_found" | "not_held" | "owner_running" | "recovery_live" | "changed" };
+
+/**
+ * PRESERVED, or no execution-drain receipt can ever settle it: a pre-protocol
+ * record that is not yet RECLAIMED, or a REAPING grant without drain proof.
+ * Every automatic claim requires that proof, so these wait for the operator.
+ * A checkout QUARANTINED by a failed materialization joins them once its
+ * claim no longer runs; until a restart nothing else moves it.
+ */
+const heldCondition = `(custody.state = 'PRESERVED'
+  OR (custody.state = 'QUARANTINED' AND NOT EXISTS (
+    SELECT 1 FROM review_jobs owner WHERE owner.id = custody.job_id AND owner.state = 'RUNNING'
+      AND (custody.claim_token = '' OR owner.claim_token IS custody.claim_token)))
+  OR (custody.execution_protocol = 0 AND custody.state IN ('RESERVED', 'MATERIALIZING', 'MATERIALIZED'))
+  OR (custody.state = 'REAPING' AND (custody.execution_protocol = 0 OR EXISTS (
+    SELECT 1 FROM controller_worktree_executions_v1 execution
+    WHERE execution.workspace_root = custody.workspace_root AND execution.checkout_name = custody.checkout_name
+      AND execution.state NOT IN ('DRAINED', 'NOT_STARTED')))))`;
+
 type CustodyRow = ControllerWorktreeCustodyIdentity & { readonly state: ControllerWorktreeCustodyState };
 
 function sameIdentity(row: CustodyRow, identity: ControllerWorktreeCustodyIdentity): boolean {
@@ -649,5 +687,117 @@ export class ControllerWorktreeCustody {
         )
         .run(new Date().toISOString(), workspaceRoot, checkoutName, quarantineName).changes === 1
     );
+  }
+
+  /** Accepts the checkout name or its recorded quarantine name, as the workspace scan sees either. */
+  isHeldForOperator(workspaceRoot: string, pathName: string): boolean {
+    return (
+      this.database.sqlite
+        .query<{ found: number }, [string, string, string]>(
+          `SELECT 1 AS found FROM controller_worktree_custody_v1 custody
+           WHERE custody.workspace_root = ? AND (custody.checkout_name = ? OR custody.quarantine_name = ?) AND ${heldCondition}`,
+        )
+        .get(workspaceRoot, pathName, pathName)?.found === 1
+    );
+  }
+
+  listHeldForOperator(workspaceRoot: string): readonly HeldControllerWorktree[] {
+    return this.database.sqlite
+      .query<
+        {
+          checkout_name: string;
+          state: ControllerWorktreeCustodyState;
+          job_id: string;
+          job_state: string;
+          repository_id: string;
+          pull_request_number: number;
+          created_at: string;
+          updated_at: string;
+        },
+        [string]
+      >(
+        `SELECT custody.checkout_name, custody.state, custody.job_id, job.state AS job_state, custody.repository_id,
+           custody.pull_request_number, custody.created_at, custody.updated_at
+         FROM controller_worktree_custody_v1 custody JOIN review_jobs job ON job.id = custody.job_id
+         WHERE custody.workspace_root = ? AND ${heldCondition}
+         ORDER BY custody.created_at, custody.checkout_name`,
+      )
+      .all(workspaceRoot)
+      .map((row) => ({
+        checkoutName: row.checkout_name,
+        state: row.state,
+        reason:
+          row.state === "PRESERVED"
+            ? "preserved"
+            : row.state === "QUARANTINED"
+              ? "materialization_failed"
+              : "no_drain_proof",
+        jobId: row.job_id,
+        jobState: row.job_state,
+        repositoryId: row.repository_id,
+        pullRequestNumber: row.pull_request_number,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      }));
+  }
+
+  /**
+   * The operator's release stands in for the drain proof no automatic path can
+   * obtain for a held record. It still requires that this exact claim no longer
+   * runs and that no recovery action of the owner is unresolved; the caller
+   * then reclaims through the same marker-verified quarantine path.
+   */
+  claimOperatorRelease(workspaceRoot: string, checkoutName: string): OperatorReleaseClaim {
+    return this.database.transaction((): OperatorReleaseClaim => {
+      const row = this.database.sqlite
+        .query<
+          {
+            state: ControllerWorktreeCustodyState;
+            held: number;
+            owner_running: number;
+            recovery_live: number;
+            quarantine_name: string | null;
+            head_sha: string;
+            base_sha: string;
+            marker_digest: string;
+          },
+          [string, string]
+        >(
+          `SELECT custody.state, ${heldCondition} AS held,
+             -- A record migrated before claim tokens has no claim provenance: any running owner job may be its owner.
+             (job.state = 'RUNNING' AND (custody.claim_token = '' OR job.claim_token IS custody.claim_token)) AS owner_running,
+             EXISTS(SELECT 1 FROM action_reservations action
+               WHERE action.owner_job_id = custody.job_id AND action.owner_job_epoch IS custody.evidence_epoch
+                 AND action.state IN ('PENDING','DEFERRED','RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING')) AS recovery_live,
+             custody.quarantine_name, custody.head_sha, custody.base_sha, custody.marker_digest
+           FROM controller_worktree_custody_v1 custody JOIN review_jobs job ON job.id = custody.job_id
+           WHERE custody.workspace_root = ? AND custody.checkout_name = ?`,
+        )
+        .get(workspaceRoot, checkoutName);
+      if (!row) return { kind: "not_found" };
+      if (row.held !== 1) return { kind: "not_held" };
+      if (row.owner_running === 1) return { kind: "owner_running" };
+      if (row.recovery_live === 1) return { kind: "recovery_live" };
+      // A recorded quarantine may already hold the renamed tree; reuse it.
+      const quarantineName = row.quarantine_name ?? `.reaping-${checkoutName}-${randomUUID()}`;
+      const changed = this.database.sqlite
+        .query(
+          `UPDATE controller_worktree_custody_v1 SET state = 'REAPING', quarantine_name = ?, updated_at = ?
+           WHERE workspace_root = ? AND checkout_name = ? AND state = ?`,
+        )
+        .run(quarantineName, new Date().toISOString(), workspaceRoot, checkoutName, row.state).changes;
+      if (changed !== 1) return { kind: "changed" };
+      return {
+        kind: "authorized",
+        reclaim: {
+          workspaceRoot,
+          checkoutName,
+          quarantineName,
+          headSha: row.head_sha,
+          baseSha: row.base_sha,
+          markerDigest: row.marker_digest,
+        },
+      };
+    });
   }
 }

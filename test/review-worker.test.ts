@@ -605,7 +605,39 @@ await running;
     const stdout = new Response(child.stdout).text();
     const stderr = new Response(child.stderr).text();
     expect(await barrier(child.exited, 10_000)).toBe(0);
-    expect(await stderr).toBe("");
+    // Each refusal is named once when it is preserved, then once more as waiting for the operator.
+    const preservedNames = [preserved.checkoutName, ...(fifoName === undefined ? [] : [fifoName])];
+    expect(
+      (await stderr)
+        .split("\n")
+        .filter((line) => line.trim())
+        .map((line) => {
+          const { level, message, fields } = JSON.parse(line);
+          return { level, message, fields };
+        }),
+    ).toEqual([
+      ...preservedNames.map((checkoutName) => ({
+        level: "warn",
+        message: "controller worktree preserved for operator release",
+        fields: {
+          component: "cleanup",
+          checkoutName,
+          phase: "reaping",
+          release: "parang worktree release <checkout-name>",
+        },
+      })),
+      {
+        level: "warn",
+        message: "controller worktrees await operator release",
+        fields: {
+          component: "review-worker",
+          count: preservedNames.length,
+          checkoutNames: preservedNames,
+          inspect: "parang worktree list",
+          release: "parang worktree release <checkout-name>",
+        },
+      },
+    ]);
     const metricLines = (await stdout).split("\n").filter((line) => line.startsWith("parang_worktree_reclaims_total{"));
     expect(metricLines).toEqual([
       'parang_worktree_reclaims_total{outcome="ambiguous"} 1',
@@ -1052,7 +1084,21 @@ await running;
     child.kill("SIGTERM");
     expect(await barrier(child.exited, 10_000)).toBe(0);
     if (typeof child.stderr === "number" || typeof child.stdout === "number") throw new Error("expected worker pipes");
-    const diagnostics = (await new Response(child.stderr).text()).split("\n").filter((line) => line.trim());
+    const lines = (await new Response(child.stderr).text()).split("\n").filter((line) => line.trim());
+    // The interrupted tree is named once when startup preserves it; the passes after it stay quiet about it.
+    expect(lines.slice(0, 2).map((line) => JSON.parse(line))).toEqual([
+      expect.objectContaining({
+        level: "warn",
+        message: "controller worktree preserved for operator release",
+        fields: expect.objectContaining({ checkoutName: restarted.checkoutName, phase: "startup" }),
+      }),
+      expect.objectContaining({
+        level: "warn",
+        message: "controller worktrees await operator release",
+        fields: expect.objectContaining({ count: 1, checkoutNames: [restarted.checkoutName] }),
+      }),
+    ]);
+    const diagnostics = lines.slice(2);
     expect(diagnostics.length).toBeGreaterThan(0);
     for (const diagnostic of diagnostics)
       expect(JSON.parse(diagnostic)).toMatchObject({

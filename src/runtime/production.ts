@@ -128,6 +128,18 @@ function boundedReviewCheckContext(checks: readonly PullRequestCheck[]) {
 }
 
 /**
+ * Said once when a failed checkout leaves a tree without its exact marker
+ * QUARANTINED: the hourly scan passes it silently while it waits for the operator.
+ */
+function reportKeptCheckout(checkoutName: string): void {
+  new StructuredLogger().warn("controller worktree kept after a failed checkout", {
+    component: "review-worker",
+    checkoutName: checkoutName.slice(0, 200),
+    release: "parang worktree release <checkout-name> once the review ends",
+  });
+}
+
+/**
  * Settles `work()` or rejects with the abort reason the moment `signal` aborts.
  * Gateway reads carry no per-call signal, so the publication preflight must
  * bind them to the review signal or they outlive its deadline and shutdown.
@@ -1952,11 +1964,11 @@ async function createProductionRoleRuntime(
                   markerText: marker.text,
                   markerDigest: marker.digest,
                 }));
-              if (
-                !exactMarker &&
-                !options.repositories.controllerWorktrees.markMaterializationFailed(custody, preserved)
-              )
-                throw new Error("controller worktree custody failure transition was lost", { cause: error });
+              if (!exactMarker) {
+                if (!options.repositories.controllerWorktrees.markMaterializationFailed(custody, preserved))
+                  throw new Error("controller worktree custody failure transition was lost", { cause: error });
+                if (preserved) reportKeptCheckout(worktreeName);
+              }
             }
             // A fetch from GitHub that failed is the outage a GitHub read
             // defers for; a head that is gone is the next run's admission.
@@ -1987,7 +1999,8 @@ async function createProductionRoleRuntime(
             });
             const materialized = exactMarker && options.repositories.controllerWorktrees.markMaterialized(custody);
             if (!materialized) {
-              if (!exactMarker) options.repositories.controllerWorktrees.markMaterializationFailed(custody, true);
+              if (!exactMarker && options.repositories.controllerWorktrees.markMaterializationFailed(custody, true))
+                reportKeptCheckout(worktreeName);
               throw new Error("controller worktree custody materialization was lost");
             }
           }

@@ -19,6 +19,7 @@ import { defaultUpdateDeps, runUpdateCommand, type UpdateDeps, type UpdateResult
 import { migrateDatabaseCopy } from "./update/migrate-copy.js";
 import { renderUpdateResult } from "./update/render.js";
 import { UpdateError } from "./update/system.js";
+import { listHeldWorktrees, releaseHeldWorktree } from "./worktree-release.js";
 
 export interface CliIo {
   writeStdout(value: string): void;
@@ -39,6 +40,8 @@ export interface CliDependencies {
   readonly logger?: StructuredLogger;
   /** Replaces parts of what `update` uses to reach systemd, git, gh and bun (tests). */
   readonly update?: Partial<UpdateDeps>;
+  /** The shell `worktree` reads the deployment from; default `process.env`. */
+  readonly shell?: Readonly<Record<string, string | undefined>>;
 }
 
 interface ParsedArguments {
@@ -581,6 +584,38 @@ const localCommands: readonly LocalCommand[] = [
   ...storageCommands,
   {
     kind: "local",
+    path: ["worktree", "list"],
+    usage: "worktree list",
+    summary: "List review checkouts that wait for an operator release.",
+    details: [
+      "Reads the deployment's database and PARANG_WORKSPACE_ROOT from its environment file, as the review worker does.",
+      "reason preserved: a reclaim was refused (marker or path mismatch) or an interrupted materialization was kept at startup.",
+      "reason materialization_failed: a failed checkout left a partial tree QUARANTINED and its review claim no longer runs.",
+      "reason no_drain_proof: the record predates execution-drain receipts, so no automatic cleanup can prove its processes exited.",
+    ],
+    positionals: noPositionals,
+    options: noOptions,
+    writesOutput: true,
+    run: async (_parsed, dependencies) => ({ worktrees: await listHeldWorktrees(dependencies.shell ?? process.env) }),
+  },
+  {
+    kind: "local",
+    path: ["worktree", "release"],
+    usage: "worktree release <checkout-name>",
+    summary: "Remove one held review checkout after inspecting it.",
+    details: [
+      "Only a checkout listed by worktree list, whose review claim no longer runs and has no unresolved publication.",
+      "Removes the directory only when its custody marker matches the record; otherwise it stays PRESERVED (CONFLICT).",
+      "Private review diagnostics are finalized and kept. The custody record becomes RECLAIMED; a failure leaves it releasable again.",
+    ],
+    positionals: [positional("checkout-name", "Checkout directory name from worktree list")],
+    options: noOptions,
+    writesOutput: true,
+    run: async ({ positionals }, dependencies) =>
+      releaseHeldWorktree(dependencies.shell ?? process.env, positionals[0] as string),
+  },
+  {
+    kind: "local",
     path: ["version"],
     usage: "version",
     summary: "Print the Parang version and source revision (also --version).",
@@ -874,7 +909,8 @@ function localErrorMessage(error: unknown, path: readonly string[]): string {
     return error.message;
   // `update` and the `db` command it runs report the real cause of any failure: files, units and
   // commands (remote URLs without credentials).
-  if ((path[0] === "update" || path[0] === "db") && error instanceof Error) return error.message;
+  if ((path[0] === "update" || path[0] === "db" || path[0] === "worktree") && error instanceof Error)
+    return error.message;
   if (error instanceof Error) {
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
     if (known !== undefined) return known;

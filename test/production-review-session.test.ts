@@ -46,6 +46,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
+import { releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { activeReviewJobs, deferClaimedReview } from "./fixtures/repositories.js";
 
@@ -9883,6 +9884,138 @@ for (const failure of ["fetch", "exit"] as const)
       expect(launches).toHaveLength(failure === "fetch" ? 0 : 3);
       expect(new Set(launches).size).toBe(launches.length);
     } finally {
+      release();
+      database.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+for (const failure of ["init", "marker"] as const)
+  test(`a checkout left without its marker (${failure === "init" ? "failed git init" : "marker replaced during checkout"}) is named once and settled by hand after the review`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-kept-checkout-"));
+    const databasePath = join(root, "parang.sqlite");
+    const database = new ParangDatabase(databasePath);
+    const release = await acquireNativeFileLock(databasePath, 0);
+    const logged = spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      });
+      // Something replaces the custody marker in the new checkout; git init then fails, or the
+      // checkout completes (its fetch skipped and the fixture's commits resolving to themselves).
+      const runner = createSupervisedCommandRunner(release.fd, (request) => {
+        if (request.command !== "git") return request;
+        const [subcommand, ...rest] = request.args;
+        if (subcommand === (failure === "init" ? "init" : "fetch"))
+          fs.writeFileSync(join(request.cwd!, ".git", controllerWorktreeMarkerName), "replaced\n");
+        if (subcommand === "init" && failure === "init") return { ...request, command: "false", args: [] };
+        if (subcommand === "fetch" || subcommand === "checkout") return { ...request, command: "true", args: [] };
+        if (subcommand === "merge-base") return { ...request, command: "echo", args: [baseSha] };
+        if (subcommand === "rev-parse") {
+          const revision = rest.at(-1)!.replace(/\^\{commit\}$/, "");
+          return { ...request, command: "echo", args: [revision === "HEAD" ? headSha : revision] };
+        }
+        return request;
+      });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        runner,
+        executionDatabasePath: databasePath,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "github-token",
+          PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+          PARANG_GJC_AGENT_DIR: join(root, "agent"),
+        },
+        seams: {
+          gateway: nativeGateway({
+            verifyUser: async () => ({ login: "reviewer" }),
+            getPullRequest: async () => pullRequest,
+            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getPullRequestReviews: async () => [],
+          } as unknown as GhGateway),
+          runReviewSession: async () => {
+            throw new Error("the review must not reach its analysis");
+          },
+        },
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+      const queued = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        headSha,
+        { ...reviewJob(description), requestEpoch: new Date().toISOString() },
+        undefined,
+        true,
+        0,
+        "manual",
+      );
+      if (queued === null) throw new Error("expected a queued review");
+      await expect(runOneReview(repositories, runtime.executeReview)).rejects.toThrow(
+        failure === "init" ? "git init failed" : "controller worktree custody materialization was lost",
+      );
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)).not.toEqual({
+        state: "RUNNING",
+      });
+      const custody = database.sqlite
+        .query<{ workspace_root: string; checkout_name: string; state: string }, []>(
+          "SELECT workspace_root, checkout_name, state FROM controller_worktree_custody_v1",
+        )
+        .all();
+      expect(custody).toHaveLength(1);
+      const { workspace_root: workspaceRoot, checkout_name: checkoutName } = custody[0]!;
+      expect(custody[0]!.state).toBe("QUARANTINED");
+      const kept = logged.mock.calls
+        .map(([line]) => JSON.parse(String(line)))
+        .filter((entry) => entry.message === "controller worktree kept after a failed checkout");
+      expect(kept).toEqual([
+        {
+          timestamp: expect.any(String),
+          level: "warn",
+          message: "controller worktree kept after a failed checkout",
+          fields: {
+            component: "review-worker",
+            checkoutName,
+            release: "parang worktree release <checkout-name> once the review ends",
+          },
+        },
+      ]);
+
+      // Listed without a restart once the review ended; a failed checkout has no exact marker, so
+      // release refuses and keeps the tree.
+      const controllerWorktrees = repositories.controllerWorktrees;
+      expect(controllerWorktrees.listHeldForOperator(workspaceRoot).map((held) => held.reason)).toEqual([
+        "materialization_failed",
+      ]);
+      const checkout = join(workspaceRoot, checkoutName);
+      expect(await releaseHeldControllerWorktree({ workspaceRoot, custody: controllerWorktrees, checkoutName })).toBe(
+        "refused",
+      );
+      expect(fs.existsSync(checkout)).toBeTrue();
+      expect(controllerWorktrees.listHeldForOperator(workspaceRoot).map((held) => held.reason)).toEqual(["preserved"]);
+
+      // The operator removes it by hand; releasing again settles the record.
+      await rm(checkout, { recursive: true, force: true });
+      expect(await releaseHeldControllerWorktree({ workspaceRoot, custody: controllerWorktrees, checkoutName })).toBe(
+        "gone",
+      );
+      expect(
+        database.sqlite
+          .query("SELECT state FROM controller_worktree_custody_v1 WHERE checkout_name = ?")
+          .get(checkoutName),
+      ).toEqual({ state: "RECLAIMED" });
+      expect(controllerWorktrees.listHeldForOperator(workspaceRoot)).toEqual([]);
+    } finally {
+      logged.mockRestore();
       release();
       database.close();
       await rm(root, { recursive: true, force: true });
