@@ -53,6 +53,8 @@ interface Remote {
   body?: string;
   /** Runs once, when this PR is first read. */
   onFirstRead?: () => void;
+  /** The listing's `updated_at`, which any comment bumps. */
+  updatedAt?: string;
 }
 
 type Kind = "list" | "user" | "pr_view" | "graphql" | "check_run" | "reviews" | "timeline";
@@ -87,6 +89,7 @@ async function world(pulls: Record<number, Remote>) {
           base: { sha: pull.listedBase ?? BASE },
           requested_reviewers: pull.requested ? [{ login: "reviewer" }] : [],
           draft: pull.listedDraft === true,
+          updated_at: pull.updatedAt ?? "2026-12-01T00:00:00Z",
         })),
       );
     }
@@ -634,6 +637,43 @@ test("a newer-head request cleared after its PR was skipped is restored and admi
     w.repositories.setDashboardConcurrencyTarget(2);
     const claimed = [w.repositories.claimNextReviewJob(), w.repositories.claimNextReviewJob()];
     expect(claimed.map((job) => job?.headSha)).toContain(head(90));
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a comment that bumps a PR's updated_at costs a light pass no read and never loops", async () => {
+  const pull: Remote = { author: "contributor", requested: true, listedHead: head(4), failing: true };
+  const w = await world({ 4: pull });
+  try {
+    const light = async (previous?: ReadonlyMap<number, string>) => {
+      const listing = new Map<number, string>();
+      const unchanged = new Set<string>();
+      const discovered = await w.runtime.discoverOpenPullRequests!(configured, {
+        full: false,
+        ...(previous === undefined ? {} : { previous }),
+        unchanged,
+        listing,
+      });
+      return { discovered, listing, unchanged };
+    };
+    const first = await light();
+    expect(outcome(first.discovered)).toEqual([
+      { pullRequestNumber: 4, headSha: head(4), requestAuthority: "assignment" },
+    ]);
+    expect(w.tally()).toEqual({ list: 1, pr_view: 1, reviews: 1, timeline: 1 });
+    let previous: ReadonlyMap<number, string> = first.listing;
+    // Each pass posts or edits a PR notice, which bumps updated_at; the next pass lists only.
+    for (const updatedAt of ["2026-12-06T05:46:00Z", "2026-12-06T05:47:00Z", "2026-12-06T05:48:00Z"]) {
+      w.reset();
+      pull.updatedAt = updatedAt;
+      const next = await light(previous);
+      expect(w.tally()).toEqual({ list: 1 });
+      expect(next.discovered).toEqual([]);
+      expect([...next.unchanged]).toEqual([`4:${head(4)}`]);
+      expect(next.listing).toEqual(first.listing);
+      previous = next.listing;
+    }
   } finally {
     w.database.close();
   }
