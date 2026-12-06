@@ -20,7 +20,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { WAITING_MERGEABILITY_MAX_AGE_MS, waitingMergeabilityLifetimeMs } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
+import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import {
   type PullRequestNoticeOptions,
   processPullRequestNotices,
@@ -1483,10 +1483,17 @@ async function runtimeWorld() {
     requestEpoch,
     requestAuthority: "assignment",
   });
-  const github: { mergeable: Mergeable; headRefOid: string; fail: boolean } = {
+  const github: {
+    mergeable: Mergeable;
+    headRefOid: string;
+    fail: boolean;
+    check: { state: string; bucket: string; running: boolean };
+  } = {
     mergeable: "CONFLICTING",
     headRefOid: head("a"),
     fail: false,
+    // No check has started: what GitHub reports while the pull request conflicts.
+    check: { state: "PENDING", bucket: "pending", running: false },
   };
   const pullRequest = () => {
     if (github.fail) throw new Error("fixture read unavailable");
@@ -1515,7 +1522,7 @@ async function runtimeWorld() {
       const observed = pullRequest();
       return {
         pullRequest: observed,
-        checks: [{ name: "CI", state: "PENDING", bucket: "pending", running: false, link: null }],
+        checks: [{ name: "CI", ...github.check, link: null }],
         description: createDescriptionObservationV1(observed),
         mergeabilityObservedAt: new Date().toISOString(),
       };
@@ -1616,6 +1623,70 @@ test("a read that returns MERGEABLE is stored as an explicit one; UNKNOWN, a fai
       expect({ path, row: w.stored() }).toMatchObject({
         path,
         row: { head_sha: head("a"), mergeability: null, mergeable: 0 },
+      });
+    } finally {
+      w.database.close();
+    }
+  }
+});
+
+test("a conflict read is stored only together with the CI state of the same read", async () => {
+  const snapshots = (w: Awaited<ReturnType<typeof runtimeWorld>>) =>
+    w.database.sqlite
+      .query<{ status: string; running: number }, []>("SELECT status, running FROM ci_snapshots ORDER BY rowid")
+      .all();
+  const read = (w: Awaited<ReturnType<typeof runtimeWorld>>) =>
+    w.runtime.refreshCi(repository, 7, head("a"), false, { waitingMergeabilityLifetimeMs: LIFETIME_MS });
+  for (const [path, store] of [
+    ["the CI gate", processCiObservation],
+    ["a snapshot-only write", persistCiObservationSnapshot],
+  ] as const) {
+    for (const [seen, check] of [
+      ["failed checks", { state: "FAILURE", bucket: "fail", running: false }],
+      ["running checks", { state: "IN_PROGRESS", bucket: "pending", running: true }],
+    ] as const) {
+      const w = await runtimeWorld();
+      try {
+        // This read finds the conflict, and checks that did run for the head.
+        w.github.check = check;
+        const observation = await read(w);
+        expect({ path, seen, conflict: observation?.waitingMergeability?.observation.mergeability }).toEqual({
+          path,
+          seen,
+          conflict: "CONFLICTING",
+        });
+        // Before it is stored, another read of the pull request stores that no check has started.
+        w.repositories.recordCiAndEnqueue(repository.id, 7, head("a"), "PENDING");
+        store(w.repositories, observation!);
+        // Its CI state is dropped as stale. Its conflict next to the other read's CI state would
+        // say "conflicting, and CI has not run", which neither read saw.
+        expect({ path, seen, snapshots: snapshots(w) }).toEqual({
+          path,
+          seen,
+          snapshots: [{ status: "PENDING", running: 0 }],
+        });
+        expect({ path, seen, row: w.stored() }).toMatchObject({ path, seen, row: { mergeability: null } });
+        expect({ path, seen, subjects: w.repositories.pullRequestNoticeSubjects() }).toEqual({
+          path,
+          seen,
+          subjects: [],
+        });
+      } finally {
+        w.database.close();
+      }
+    }
+    // A read whose CI state is stored keeps its conflict, and the comment is due.
+    const w = await runtimeWorld();
+    try {
+      store(w.repositories, (await read(w))!);
+      expect({ path, snapshots: snapshots(w) }).toEqual({ path, snapshots: [{ status: "PENDING", running: 0 }] });
+      expect({ path, row: w.stored() }).toMatchObject({
+        path,
+        row: { head_sha: head("a"), mergeability: "CONFLICTING" },
+      });
+      expect({ path, subjects: w.repositories.pullRequestNoticeSubjects() }).toMatchObject({
+        path,
+        subjects: [{ kind: "merge_conflict", conflicting: { headSha: head("a"), baseSha } }],
       });
     } finally {
       w.database.close();

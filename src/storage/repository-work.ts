@@ -567,6 +567,8 @@ export interface CiObservationAdmissionInput {
 
 export interface CiObservationAdmissionOutcome {
   readonly job: ReviewJob | null;
+  /** The observation's CI cursor was no longer current, so nothing of it was stored. */
+  readonly stale?: true;
 }
 
 /** The least wait before a review deferred by a failure before its publication intent runs again. */
@@ -6130,7 +6132,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.ciSnapshotCursor !== undefined &&
         this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
       )
-        return { job: null };
+        return { job: null, stale: true };
       const repository =
         this.getEnabledRepository(input.repositoryId) ??
         (this.hasLiveAutoSelfReview(input.repositoryId, input.pullRequestNumber, input.headSha)

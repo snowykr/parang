@@ -1387,6 +1387,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   );
                 } else {
                   const authority = withReviewAdmissionAuthority(repositories, refreshed, revalidated);
+                  const ciCursorBefore = repositories.captureCiObservationCursor(
+                    refreshed.repositoryId,
+                    refreshed.pullRequestNumber,
+                  );
                   const outcome = repositories.reconcileAutomaticDescriptionEdit({
                     repositoryId: refreshed.repositoryId,
                     pullRequestNumber: refreshed.pullRequestNumber,
@@ -1418,8 +1422,13 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
                   });
                   // Keep the pre-read payload: a changed description/job makes
-                  // this CAS stale rather than transferring old evidence.
-                  persistWaitingMergeability(repositories, refreshed);
+                  // this CAS stale rather than transferring old evidence. A read
+                  // whose CI state was not stored does not keep its conflict.
+                  if (
+                    repositories.captureCiObservationCursor(refreshed.repositoryId, refreshed.pullRequestNumber) !==
+                    ciCursorBefore
+                  )
+                    persistWaitingMergeability(repositories, refreshed);
                   repositories.appendAudit(
                     refreshed.repositoryId,
                     "review.description_edit_admission",

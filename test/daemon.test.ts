@@ -4461,7 +4461,7 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
   }
 });
 
-for (const scenario of ["unchanged", "changed authority", "display store failure"] as const) {
+for (const scenario of ["unchanged", "changed authority", "display store failure", "superseded CI state"] as const) {
   test(`waiting mergeability edited webhook retains original evidence after ${scenario} CI reconciliation`, async () => {
     const database = new ParangDatabase(":memory:");
     let restoreCommit = () => {};
@@ -4570,6 +4570,9 @@ for (const scenario of ["unchanged", "changed authority", "display store failure
                 observation: { headSha, baseSha, mergeability: "CONFLICTING", observedAt },
               },
             };
+            // Another read of the pull request is stored while this one is still in flight.
+            if (scenario === "superseded CI state")
+              repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED");
             return refreshed;
           },
           executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
@@ -4594,12 +4597,21 @@ for (const scenario of ["unchanged", "changed authority", "display store failure
       );
       const refreshedDisplay = refreshed?.waitingMergeability?.observation;
       if (!refreshedDisplay) throw new Error("expected original refreshed display observation");
-      expect(commit).toHaveBeenCalledTimes(1);
-      expect(commit.mock.calls[0]![0]).toBe(original);
-      expect(commit.mock.calls[0]![1]).toBe(refreshedDisplay);
-      expect(database.sqlite.query("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
-        status: "PENDING",
-      });
+      if (scenario === "superseded CI state") {
+        // The read's CI state was dropped as stale, so its conflict is not kept next to the
+        // CI state of the other read.
+        expect(commit).toHaveBeenCalledTimes(0);
+        expect(database.sqlite.query("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
+          status: "FAILED",
+        });
+      } else {
+        expect(commit).toHaveBeenCalledTimes(1);
+        expect(commit.mock.calls[0]![0]).toBe(original);
+        expect(commit.mock.calls[0]![1]).toBe(refreshedDisplay);
+        expect(database.sqlite.query("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
+          status: "PENDING",
+        });
+      }
       expect(processed).toHaveBeenCalledTimes(1);
       expect(processed.mock.calls[0]![0]).toBe(`waiting-edited-${scenario}`);
       const display = database.sqlite
