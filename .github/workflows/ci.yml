@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: true
 
 # A pull request run tests GitHub's merge candidate (github.sha is the
-# refs/pull/N/merge commit), so a base that moved on is tested together with
+# refs/pull/N/merge commit), so the base as of the run is tested together with
 # the branch; its checks are still reported on the pull request's head commit.
 # A push run tests the pushed commit.
 env:
