@@ -1043,12 +1043,13 @@ export interface PullRequestNoticeSubject {
   readonly owner: string;
   readonly name: string;
   readonly pullRequestNumber: number;
-  /** The pull request's latest CI observation, re-checked before every GitHub write. */
-  readonly cursor: string | null;
   readonly notice?: PullRequestNotice;
   /** The dashboard's CI failed card holds for a waiting request, with at least one failing name. */
   readonly failing?: Extract<PullRequestNoticeEntry, { kind: "ci_failed" }>;
-  /** The latest head passed with nothing running and a review exists for it. */
+  /**
+   * The head last asked for passed with nothing running, and a review exists for it, both
+   * under the repository's current review policy.
+   */
   readonly fixed?: Extract<PullRequestNoticeEntry, { kind: "fixed" }>;
   /**
    * Tracking stops without an edit. `repository`: removed, off, unlisted, switch off or CI no
@@ -1056,6 +1057,14 @@ export interface PullRequestNoticeSubject {
    */
   readonly ending?: "repository" | "pull_request";
 }
+
+/**
+ * The entries a notice's next GitHub write carries, judged from the subject a reservation
+ * derives inside its transaction; undefined when no write is due any more.
+ */
+export type PullRequestNoticeDecision = (
+  subject: PullRequestNoticeSubject,
+) => readonly PullRequestNoticeEntry[] | undefined;
 
 export const WAITING_MERGEABILITY_POLL_INTERVAL_MS = 30_000;
 export const WAITING_MERGEABILITY_POLL_CYCLE_SIZE = 4;

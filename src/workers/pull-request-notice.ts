@@ -99,6 +99,35 @@ function sameChecks(left: FailedCheckNames, right: FailedCheckNames): boolean {
   );
 }
 
+/**
+ * The first entry of a notice that is not on GitHub yet; undefined when it is not due.
+ */
+function firstNoticeEntries(
+  subject: Pick<PullRequestNoticeSubject, "failing" | "ending">,
+): readonly PullRequestNoticeEntry[] | undefined {
+  return subject.failing && !subject.ending ? [subject.failing] : undefined;
+}
+
+/**
+ * The entries a posted notice should carry; undefined when tracking ends without an edit.
+ * Fixed outranks the pull request's own endings, never the repository's.
+ */
+function postedNoticeEntries(
+  notice: Pick<PullRequestNotice, "entries">,
+  subject: Pick<PullRequestNoticeSubject, "failing" | "fixed" | "ending">,
+): readonly PullRequestNoticeEntry[] | undefined {
+  if (subject.ending === "repository" || (!subject.fixed && subject.ending)) return undefined;
+  return nextNoticeEntries(notice, subject);
+}
+
+/** A reservation's decision: the same entries, only if committed state still asks for them. */
+function unchanged(
+  planned: readonly PullRequestNoticeEntry[],
+  now: readonly PullRequestNoticeEntry[] | undefined,
+): readonly PullRequestNoticeEntry[] | undefined {
+  return now !== undefined && JSON.stringify(now) === JSON.stringify(planned) ? planned : undefined;
+}
+
 /** The entries the notice should show now; the stored ones when nothing new is true. */
 export function nextNoticeEntries(
   notice: Pick<PullRequestNotice, "entries">,
@@ -163,12 +192,7 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
     }
     if (!notice) {
       if (!subject.failing || subject.ending) return;
-      notice = repositories.createPullRequestNotice(
-        subject.repositoryId,
-        subject.pullRequestNumber,
-        subject.cursor,
-        subject.failing,
-      );
+      notice = repositories.createPullRequestNotice(subject.repositoryId, subject.pullRequestNumber, subject.failing);
       if (!notice) return;
     }
     if (notice.state === "POSTING") {
@@ -185,13 +209,16 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
     }
     if (notice.state !== "ACTIVE") {
       // Nothing is on GitHub yet: post only what is still true.
-      if (!subject.failing || subject.ending) {
+      const first = firstNoticeEntries(subject);
+      if (first === undefined) {
         repositories.abandonPullRequestNotice(notice.id, "not_due");
         return;
       }
       if (!canCall()) return;
       const user = await publisherUserId();
-      const begun = repositories.beginPullRequestNoticePost(notice.id, subject.cursor, user, [subject.failing]);
+      const begun = repositories.beginPullRequestNoticePost(notice.id, user, (current) =>
+        unchanged(first, firstNoticeEntries(current)),
+      );
       if (!begun) return;
       const body = renderPullRequestNotice(begun);
       writes += 1;
@@ -208,18 +235,21 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
       repositories.activatePullRequestNotice(begun.id, commentId, sha256Hex(body));
       return;
     }
-    if (!subject.fixed && subject.ending) {
+    const entries = postedNoticeEntries(notice, subject);
+    if (entries === undefined) {
       repositories.abandonPullRequestNotice(notice.id, "ended");
       return;
     }
-    const entries = nextNoticeEntries(notice, subject);
     if (
       entries === notice.entries &&
       sha256Hex(renderPullRequestNotice({ id: notice.id, entries })) === notice.appliedBodyDigest
     )
       return;
     if (!canCall()) return;
-    const begun = repositories.beginPullRequestNoticePatch(notice.id, subject.cursor, entries);
+    const posted = notice;
+    const begun = repositories.beginPullRequestNoticePatch(notice.id, (current) =>
+      unchanged(entries, postedNoticeEntries(current.notice ?? posted, current)),
+    );
     if (!begun || begun.commentId === undefined) return;
     const body = renderPullRequestNotice(begun);
     writes += 1;

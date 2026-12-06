@@ -437,6 +437,127 @@ test("a Stop of the review of a head whose CI passed still writes Fixed first", 
   }
 });
 
+test("a pass on an earlier head is not Fixed once the request moved to a newer head", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.observe(7, head("a"), "FAILED", ["Test"]);
+    await w.pass();
+    w.request(7, head("c"));
+    w.observe(7, head("c"), "PASSED", [], false, "2026-12-06T06:10:00.000Z");
+    expect(w.database.sqlite.query("SELECT count(*) AS jobs FROM review_jobs").get()).toEqual({ jobs: 1 });
+    // The pull request gets another head before the pass: nothing is known about its CI yet.
+    w.request(7, head("d"));
+    w.reset();
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toMatchObject([{ state: "ACTIVE" }]);
+
+    w.observe(7, head("d"), "PASSED", [], false, "2026-12-06T06:20:00.000Z");
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+    expect(w.comments[0]!.body).toContain(
+      `\n\n**Fixed.** CI passed on \`ddddddd\` (observed 2026-12-06 06:20 UTC). The review is queued.\n\n${FOOTER}`,
+    );
+    expect(w.comments[0]!.body).not.toContain("ccccccc");
+  } finally {
+    w.database.close();
+  }
+});
+
+test("Fixed needs the pass and the review to belong to the repository's current review policy", async () => {
+  const earlier = "f".repeat(64);
+  // A pass observed under an earlier policy says nothing about the current one.
+  const stalePass = world();
+  try {
+    const w = stalePass;
+    w.request(7, head("a"));
+    // A review queued for the head, whose CI then fails on a re-run, is waiting on CI too.
+    w.observe(7, head("a"), "PASSED");
+    w.observe(7, head("a"), "FAILED", ["Test"]);
+    await w.pass();
+    expect(w.notices()).toMatchObject([{ state: "ACTIVE" }]);
+    w.repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      head("a"),
+      "PASSED",
+      undefined,
+      { ...identity, reviewConfigId: earlier },
+      false,
+      false,
+      0,
+    );
+    expect(
+      w.database.sqlite.query("SELECT status, review_config_id FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+    ).toEqual({ status: "PASSED", review_config_id: earlier });
+    w.reset();
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toMatchObject([{ state: "ACTIVE" }]);
+
+    w.observe(7, head("a"), "PASSED", [], false, "2026-12-06T06:10:00.000Z");
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+    expect(w.comments[0]!.body).toContain("**Fixed.** CI passed on `aaaaaaa` (observed 2026-12-06 06:10 UTC).");
+  } finally {
+    stalePass.database.close();
+  }
+  // A pass and its review that both belong to a policy the repository has since left.
+  const leftPolicy = world();
+  try {
+    const w = leftPolicy;
+    w.request(7, head("a"));
+    w.observe(7, head("a"), "PASSED");
+    w.observe(7, head("a"), "FAILED", ["Test"]);
+    await w.pass();
+    w.repositories.upsertRepository({ ...repository, reviewConfigId: earlier });
+    w.observe(7, head("a"), "PASSED", [], false, "2026-12-06T06:10:00.000Z");
+    expect(
+      w.database.sqlite
+        .query(
+          `SELECT (SELECT review_config_id FROM ci_snapshots ORDER BY rowid DESC LIMIT 1) AS pass,
+            (SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1) AS status,
+            (SELECT review_config_id FROM review_jobs) AS job, (SELECT review_config_id FROM repositories) AS current`,
+        )
+        .get(),
+    ).toEqual({ pass: reviewConfigId, status: "PASSED", job: reviewConfigId, current: earlier });
+    w.reset();
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toMatchObject([{ state: "ACTIVE" }]);
+
+    w.repositories.upsertRepository(repository);
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+    expect(w.comments[0]!.body).toContain("**Fixed.** CI passed on `aaaaaaa` (observed 2026-12-06 06:10 UTC).");
+  } finally {
+    leftPolicy.database.close();
+  }
+  // A review that an earlier policy queued is not the review of this pass.
+  const staleJob = world();
+  try {
+    const w = staleJob;
+    w.request(7, head("a"));
+    w.observe(7, head("a"), "PASSED");
+    w.observe(7, head("a"), "FAILED", ["Test"]);
+    await w.pass();
+    w.database.sqlite.query("UPDATE review_jobs SET review_config_id = ?").run(earlier);
+    w.repositories.recordCiSnapshot(repository.id, 7, head("a"), "PASSED", undefined, false, undefined, identity);
+    w.reset();
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toMatchObject([{ state: "ACTIVE" }]);
+
+    w.database.sqlite.query("UPDATE review_jobs SET review_config_id = ?").run(reviewConfigId);
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+    expect(w.comments[0]!.body).toContain("**Fixed.** CI passed on `aaaaaaa`");
+  } finally {
+    staleJob.database.close();
+  }
+});
+
 test("other endings stop tracking without editing the comment", async () => {
   const endings: readonly [string, (w: ReturnType<typeof world>) => void][] = [
     ["closed, merged or draft", (w) => w.observe(7, head("a"), "CANCELLED")],
@@ -581,7 +702,7 @@ test("a PATCH that returns 404 stops tracking and the deleted comment is not pos
   }
 });
 
-test("the CI cursor is re-checked right before each write", async () => {
+test("a CI observation that lands during a pass keeps the write it contradicts from being made", async () => {
   const w = world();
   try {
     w.request(7, head("a"));
@@ -628,6 +749,78 @@ test("the CI cursor is re-checked right before each write", async () => {
   }
 });
 
+test("a write is reserved only while its reason still holds in committed state", async () => {
+  const changes: readonly [string, (w: ReturnType<typeof world>, number: number, sha: string) => void][] = [
+    ["repository disabled", (w) => w.repositories.upsertRepository({ ...repository, enabled: false })],
+    ["repository removed", (w) => expect(w.repositories.removeRepository(repository.id)).toBe(true)],
+    ["passed CI no longer required", (w) => w.repositories.upsertRepository({ ...repository, requirePassedCi: false })],
+    ["switch off", (w) => w.repositories.upsertRepository({ ...repository, prNotices: false })],
+    [
+      "request removed",
+      (w, number, sha) =>
+        w.repositories.clearReviewRequest(repository.id, number, "Review request is no longer active", sha),
+    ],
+    ["a newer head", (w, number) => w.request(number, head("e"))],
+  ];
+  for (const [label, change] of changes) {
+    // The POST: the state changes while the pass waits for the publisher id.
+    const posting = world();
+    try {
+      const w = posting;
+      w.request(7, head("a"));
+      w.observe(7, head("a"), "FAILED", ["Test"]);
+      w.hooks.publisher = () => {
+        w.hooks.publisher = undefined;
+        change(w, 7, head("a"));
+      };
+      await w.pass();
+      await w.pass();
+      expect({ label, calls: w.calls }).toEqual({ label, calls: [] });
+      expect(w.notices()).toMatchObject([{ state: "ABANDONED", comment_id: null }]);
+    } finally {
+      posting.database.close();
+    }
+    // The PATCH: two edits are due, and the state changes while the first one is on its way.
+    for (const due of ["a new failing set", "Fixed"] as const) {
+      const patching = world();
+      try {
+        const w = patching;
+        const sha = (number: number) => (number === 7 ? head("a") : head("8"));
+        for (const number of [7, 8]) {
+          w.request(number, sha(number));
+          w.observe(number, sha(number), "FAILED", ["Test"]);
+        }
+        await w.pass();
+        expect(w.notices().filter((notice) => notice.state === "ACTIVE")).toHaveLength(2);
+        for (const number of [7, 8])
+          if (due === "Fixed") w.observe(number, sha(number), "PASSED", [], false, "2026-12-06T06:10:00.000Z");
+          else w.observe(number, sha(number), "FAILED", ["Lint"]);
+        const bodies = new Map(w.comments.map((comment) => [comment.id, comment.body]));
+        w.reset();
+        w.hooks.patch = () => {
+          w.hooks.patch = undefined;
+          const raced = w.calls[0]!.number === 7 ? 8 : 7;
+          change(w, raced, sha(raced));
+        };
+        await w.pass();
+        await w.pass();
+        const other = w.comments.find((comment) => comment.id !== w.calls[0]!.commentId)!;
+        if (due === "Fixed" && label === "request removed") {
+          // Fixed outranks the pull request's own endings: the head already qualifies.
+          expect(w.calls.map(({ kind }) => kind)).toEqual(["patch", "patch"]);
+          expect(other.body).toContain("**Fixed.** CI passed on");
+          continue;
+        }
+        // Only the first edit is made; the other comment stays as it was.
+        expect({ label, due, calls: w.calls.map(({ kind }) => kind) }).toEqual({ label, due, calls: ["patch"] });
+        expect(other.body).toBe(bodies.get(other.id)!);
+      } finally {
+        patching.database.close();
+      }
+    }
+  }
+});
+
 test("a pass makes at most three writes and leaves the rest for the next pass", async () => {
   const w = world();
   try {
@@ -646,6 +839,39 @@ test("a pass makes at most three writes and leaves the rest for the next pass", 
     w.reset();
     await w.pass();
     expect(w.calls).toEqual([]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a notice that never reached GitHub is posted after the switch is turned off and on again", async () => {
+  const w = world();
+  try {
+    for (const number of [1, 2, 3, 4]) {
+      w.request(number, head(String(number)));
+      w.observe(number, head(String(number)), "FAILED", ["Test"]);
+    }
+    await w.pass();
+    const posted = w.calls.map(({ number }) => number);
+    expect(posted).toHaveLength(3);
+    const waiting = [1, 2, 3, 4].find((number) => !posted.includes(number))!;
+    expect(w.notices().find((notice) => notice.pull_request_number === waiting)).toMatchObject({
+      state: "PENDING",
+      publisher_user_id: null,
+    });
+
+    w.repositories.upsertRepository({ ...repository, prNotices: false });
+    w.reset();
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices().map(({ state }) => state)).toEqual(["ABANDONED", "ABANDONED", "ABANDONED", "ABANDONED"]);
+
+    // The three comments that exist are not posted again; the one that never existed is.
+    w.repositories.upsertRepository({ ...repository, prNotices: true });
+    await w.pass();
+    await w.pass();
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: waiting }]);
+    expect(w.comments).toHaveLength(4);
   } finally {
     w.database.close();
   }
