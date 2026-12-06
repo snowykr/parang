@@ -13,6 +13,7 @@ import { sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { CommandRunner } from "../src/github-user/types.js";
 import { StructuredLogger } from "../src/observability/logger.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
@@ -22,6 +23,7 @@ import { WAITING_MERGEABILITY_MAX_AGE_MS, waitingMergeabilityLifetimeMs } from "
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import {
+  conflictNoticesAwaitingRead,
   type PullRequestNoticeOptions,
   processPullRequestNotices,
   renderPullRequestNotice,
@@ -2149,6 +2151,116 @@ test("an edit that failed is written again as reserved by a pass that has not re
     expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
     expect(w.comments[0]!.body).toContain("- Base: `eeeeeee`");
     expect(w.notices()).toMatchObject([{ state: "ACTIVE" }]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a conflict comment or entry that waits for a read is listed for one, in the order a pass writes, and nothing else is", async () => {
+  const w = world();
+  try {
+    const awaiting = (since: string, limit?: number) =>
+      conflictNoticesAwaitingRead(w.repositories, since, limit).map(({ pullRequestNumber }) => pullRequestNumber);
+    // Nothing is due: nothing waits.
+    w.request(7, head("a"));
+    expect(awaiting("2026-12-06T05:47:00.000Z")).toEqual([]);
+    // A first comment waits when its read is an earlier pass's, not when this pass made it.
+    w.conflict(7, head("a"));
+    expect(awaiting(START)).toEqual([]);
+    expect(awaiting("2026-12-06T05:47:00.000Z")).toEqual([7]);
+    // A conflict stored without the mark has no comment due, and a failed head gets the
+    // other comment, which rests on no such read.
+    w.request(8, head("c"));
+    w.observe(8, head("c"), "PENDING");
+    w.tag(8, head("c"));
+    w.request(9, head("d"));
+    w.observe(9, head("d"), "FAILED", ["Test"]);
+    expect(awaiting("2026-12-06T05:47:00.000Z")).toEqual([7]);
+
+    // What a comment already says does not wait.
+    await w.pass(START);
+    expect(w.calls.map(({ kind, number }) => `${kind} #${number}`).sort()).toEqual(["post #7", "post #9"]);
+    expect(awaiting("2026-12-06T05:47:00.000Z")).toEqual([]);
+    // An entry it does not have does: the same head against a new base.
+    w.at("05:48");
+    w.conflict(7, head("a"), head("e"));
+    expect(awaiting("2026-12-06T05:48:00.000Z")).toEqual([]);
+    expect(awaiting("2026-12-06T05:49:00.000Z")).toEqual([7]);
+
+    // More wait than a pass writes: as many as it writes, and the ones it would write.
+    for (const digit of ["1", "2", "3", "4"]) {
+      w.request(Number(digit) + 10, head(digit));
+      w.conflict(Number(digit) + 10, head(digit));
+    }
+    const all = awaiting("2026-12-06T05:49:00.000Z", 9);
+    expect([...all].sort((left, right) => left - right)).toEqual([7, 11, 12, 13, 14]);
+    const next = awaiting("2026-12-06T05:49:00.000Z");
+    expect(next).toEqual(all.slice(0, 3));
+    w.at("05:50");
+    for (const number of all)
+      w.conflict(number, head(number === 7 ? "a" : String(number - 10)), number === 7 ? head("e") : baseSha);
+    w.reset();
+    await w.pass(new Date().toISOString());
+    expect(w.calls.map(({ number }) => number)).toEqual(next);
+
+    // A comment found deleted is not posted again for the head and base of its last entry.
+    w.at("05:52");
+    w.conflict(7, head("a"), head("f"));
+    w.hooks.patch = () => {
+      w.hooks.patch = undefined;
+      throw new GhApiError(1, "gh: Not Found (HTTP 404)");
+    };
+    await w.pass(new Date().toISOString());
+    w.at("05:54");
+    w.conflict(7, head("a"), head("f"));
+    expect(awaiting("2026-12-06T05:55:00.000Z")).not.toContain(7);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("no head is read for a conflict comment while the notice gate holds comment writes back", async () => {
+  const w = world();
+  const calls: string[] = [];
+  const runner: CommandRunner = async ({ args }) => {
+    const ok = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+    if (args[1] === "user") return ok({ id: 101, login: "reviewer" });
+    if (args[1] === "repos/acme/widget/issues/7/comments" && args[3] === "POST") {
+      calls.push("post");
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr:
+          "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)",
+      };
+    }
+    if (args[1] === "rate_limit") return ok({ resources: { core: { reset: Math.floor(Date.now() / 1000) + 60 } } });
+    throw new Error(`unexpected gh command: ${args.join(" ")}`);
+  };
+  try {
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories: w.repositories,
+      runner,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+    });
+    const awaiting = () =>
+      runtime.conflictNoticesAwaitingRead!("2026-12-06T05:47:00.000Z").map(
+        ({ pullRequestNumber }) => pullRequestNumber,
+      );
+    w.request(7, head("a"));
+    w.conflict(7, head("a"));
+    expect(awaiting()).toEqual([7]);
+    // GitHub refuses the comment with a secondary rate limit: the notice gate closes, and
+    // the gate discovery waits on stays open.
+    await runtime.processPullRequestNotices!(new AbortController().signal, START);
+    expect(calls).toEqual(["post"]);
+    expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
+    expect(awaiting()).toEqual([]);
+    // Once comments can be written again, the read is owed again.
+    w.at("05:52");
+    expect(w.display(7)).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1 });
+    expect(awaiting()).toEqual([7]);
   } finally {
     w.database.close();
   }

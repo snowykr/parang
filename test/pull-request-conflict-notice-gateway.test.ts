@@ -505,40 +505,53 @@ test("a head a review asked for by hand is queued for gets no conflict comment, 
   }
 });
 
-test("with more waiting heads than a pass reads, every comment is posted in a pass that read its head's checks", async () => {
-  const numbers = Array.from({ length: 14 }, (_, index) => index + 1);
+test("with more waiting heads than a pass reads, three comments a pass are written from reads of that pass, and the reads for them stop when none waits", async () => {
+  const numbers = Array.from({ length: 24 }, (_, index) => index + 1);
   const pulls: Record<number, Remote> = {};
   for (const number of numbers) pulls[number] = { head: headOf(number), mergeable: "CONFLICTING", rollup: null };
   // Time passes within a pass here: every call to GitHub takes 50 ms.
   const w = await world(pulls, undefined, 50);
   try {
     const posted = () => w.writes.map((write) => Number(write.slice("post #".length)));
-    // Startup reads every head's checks: fourteen comments are due, three are written.
+    // Startup reads every head's checks: twenty-four comments are due, three are written.
     expect(numbers.map((number) => w.display(number)?.no_checks)).toEqual(numbers.map(() => 1));
     expect(posted()).toEqual([1, 2, 3]);
 
-    // While their comments wait, the conflict of #13 is resolved and a check starts on #14.
-    pulls[13]!.mergeable = "MERGEABLE";
-    pulls[14]!.rollup = [checkRun("CI", "IN_PROGRESS", null, 141)];
+    // While their comments wait, the conflict of #23 is resolved and a check starts on #24.
+    pulls[23]!.mergeable = "MERGEABLE";
+    pulls[24]!.rollup = [checkRun("CI", "IN_PROGRESS", null, 241)];
 
+    const reads: number[] = [];
+    const written: number[] = [];
     let minute = 48;
-    for (let pass = 0; pass < 12; pass += 1) {
+    for (let pass = 0; pass < 14; pass += 1) {
       const readsBefore = w.checksReads(numbers);
       const writesBefore = w.writes.length;
       await w.pass(
         `${String(5 + Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}:30`,
       );
       minute += 2;
-      const readThisPass = numbers.filter((_, index) => w.checksReads(numbers)[index]! > readsBefore[index]!);
-      // A pass reads the checks of some heads only, and writes about none of the others,
-      // although their rows from an earlier pass are still current and marked.
+      const readsAfter = w.checksReads(numbers);
+      const readThisPass = numbers.filter((_, index) => readsAfter[index]! > readsBefore[index]!);
+      // No pass reads a head's checks twice, and none writes about a head it did not read,
+      // although the rows an earlier pass left for the others are still current and marked.
+      expect(numbers.filter((_, index) => readsAfter[index]! > readsBefore[index]! + 1)).toEqual([]);
       for (const number of posted().slice(writesBefore)) expect(readThisPass).toContain(number);
+      reads.push(readThisPass.length);
+      written.push(w.writes.length - writesBefore);
     }
+    // A pass between two full ones reads four heads by itself. While comments wait, it also
+    // reads the heads of the three it can write, so the twenty-fourth head does not wait for
+    // the full passes. Once none waits, the reads are the four again.
+    expect({ reads, written }).toEqual({
+      reads: [6, 7, 7, 24, 7, 7, 5, 24, 4, 4, 4, 24, 4, 4],
+      written: [3, 3, 3, 3, 3, 3, 1, 0, 0, 0, 0, 0, 0, 0],
+    });
     // Every head that still conflicts without checks has its one comment; the two that
     // changed while they waited have none.
     expect(w.writes.every((write) => write.startsWith("post #"))).toBeTrue();
-    expect(posted().sort((left, right) => left - right)).toEqual(numbers.slice(0, 12));
-    expect(w.comments.map(({ number }) => number).sort((left, right) => left - right)).toEqual(numbers.slice(0, 12));
+    expect(posted().sort((left, right) => left - right)).toEqual(numbers.slice(0, 22));
+    expect(w.comments.map(({ number }) => number).sort((left, right) => left - right)).toEqual(numbers.slice(0, 22));
     expect({ unexpected: w.unexpected, diagnostics: w.diagnostics }).toEqual({ unexpected: [], diagnostics: [] });
   } finally {
     await w.close();
@@ -558,9 +571,9 @@ test("after a restart, a conflict the earlier process read is written about only
     w.outage(true);
     await w.restart("05:47:30");
     expect(w.checksReads(numbers)).toEqual(numbers.map(() => 1));
-    // Its failed reads took the conflict off eight heads. The rows of the other four are as the
+    // Its failed reads took the conflict off ten heads. The rows of the other two are as the
     // earlier process left them, still current and marked, and nothing is written from them.
-    expect(numbers.filter((number) => w.display(number)?.no_checks === 1)).toEqual([9, 10, 11, 12]);
+    expect(numbers.filter((number) => w.display(number)?.no_checks === 1)).toEqual([11, 12]);
     expect(w.display(12)).toEqual({ mergeability: "CONFLICTING", no_checks: 1 });
     expect(posted()).toEqual([1, 2, 3]);
 
@@ -583,7 +596,7 @@ test("after a restart, a conflict the earlier process read is written about only
   }
 });
 
-test("a comment kept back by the write budget is posted by the pass that reads its head's checks again", async () => {
+test("comments the write budget kept back are read again and written by the next passes", async () => {
   const numbers = [1, 2, 3, 4, 5, 6, 7];
   const pulls: Record<number, Remote> = {};
   for (const number of numbers) pulls[number] = { head: head(String(number)), mergeable: "CONFLICTING", rollup: null };
@@ -593,25 +606,29 @@ test("a comment kept back by the write budget is posted by the pass that reads i
     expect(numbers.map((number) => w.display(number)?.no_checks)).toEqual([1, 1, 1, 1, 1, 1, 1]);
     expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
 
-    // The next pass reads the checks of four heads again, and the pull requests of the others
-    // alone: their conflict is stored again without the mark, so their comments are not due
-    // and the notices kept for them are closed.
+    // The next pass reads the checks of the four heads read longest ago, and of the three whose
+    // comments it can write. The seventh is read alone: its conflict is stored again without
+    // the mark, so its comment is not due, and the notice kept for it is closed.
     await w.pass("05:48:30");
-    expect(w.checksReads(numbers)).toEqual([2, 2, 2, 2, 1, 1, 1]);
-    expect(numbers.map((number) => w.display(number)?.no_checks)).toEqual([1, 1, 1, 1, 0, 0, 0]);
-    expect(w.writes).toEqual(["post #1", "post #2", "post #3", "post #4"]);
-    expect(w.notices().slice(4)).toEqual([
-      "#5 merge_conflict ABANDONED",
-      "#6 merge_conflict ABANDONED",
-      "#7 merge_conflict ABANDONED",
-    ]);
+    expect(w.checksReads(numbers)).toEqual([2, 2, 2, 2, 2, 2, 1]);
+    expect(numbers.map((number) => w.display(number)?.no_checks)).toEqual([1, 1, 1, 1, 1, 1, 0]);
+    expect(w.writes).toEqual(["post #1", "post #2", "post #3", "post #4", "post #5", "post #6"]);
+    expect(w.notices().slice(6)).toEqual(["#7 merge_conflict ABANDONED"]);
 
+    // The pass after it comes to the seventh by itself, and nothing waits any more.
     await w.pass("05:50:30");
-    expect(w.checksReads(numbers)).toEqual([3, 2, 2, 2, 2, 2, 2]);
-    expect(w.writes).toEqual(["post #1", "post #2", "post #3", "post #4", "post #5", "post #6", "post #7"]);
+    expect(w.checksReads(numbers)).toEqual([3, 3, 3, 2, 2, 2, 2]);
+    expect(w.writes.slice(6)).toEqual(["post #7"]);
 
     // Later passes keep moving the mark and never touch a comment: one for each pull request.
-    for (const time of ["05:52:30", "05:54:30", "05:56:30", "05:58:30"]) await w.pass(time);
+    // They read four heads each, and the full pass every head once.
+    const reads: number[] = [];
+    for (const time of ["05:52:30", "05:54:30", "05:56:30", "05:58:30"]) {
+      const before = w.checksReads(numbers);
+      await w.pass(time);
+      reads.push(w.checksReads(numbers).reduce((sum, count, index) => sum + count - before[index]!, 0));
+    }
+    expect(reads).toEqual([4, 7, 4, 4]);
     expect(w.writes).toHaveLength(7);
     expect(w.comments.map(({ number }) => number)).toEqual(numbers);
     expect(w.notices().filter((notice) => notice.endsWith("ACTIVE"))).toEqual(

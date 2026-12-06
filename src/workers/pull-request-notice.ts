@@ -173,6 +173,31 @@ export function nextNoticeEntries(
   return [...notice.entries, next].slice(-PULL_REQUEST_NOTICE_ENTRY_LIMIT);
 }
 
+/**
+ * The pull requests whose merge-conflict comment, or a new entry of it, waits for a read of
+ * the head's checks: committed state asks for that write, and the read it rests on was made
+ * before `passStartedAt`, so the pass will not write it. At most `limit`, in the order a pass
+ * writes. The daemon reads these heads before its notice pass.
+ */
+export function conflictNoticesAwaitingRead(
+  repositories: Repositories,
+  passStartedAt: string,
+  limit = PULL_REQUEST_NOTICE_WRITE_LIMIT,
+): readonly Pick<PullRequestNoticeSubject, "repositoryId" | "pullRequestNumber">[] {
+  const awaiting: Pick<PullRequestNoticeSubject, "repositoryId" | "pullRequestNumber">[] = [];
+  for (const subject of repositories.pullRequestNoticeSubjects()) {
+    if (awaiting.length >= limit) break;
+    const conflict = subject.conflicting;
+    if (!conflict || conflict.observedAt >= passStartedAt) continue;
+    const notice = subject.notice;
+    const entries = notice?.state === "ACTIVE" ? postedNoticeEntries(notice, subject) : firstNoticeEntries(subject);
+    // The pass would write this conflict: a first comment, or an entry the comment does not have.
+    if (entries?.at(-1) === conflict)
+      awaiting.push({ repositoryId: subject.repositoryId, pullRequestNumber: subject.pullRequestNumber });
+  }
+  return awaiting;
+}
+
 export interface PullRequestNoticeOptions {
   readonly repositories: Repositories;
   /** A gateway whose rate-limit gate is not the one discovery waits on. */

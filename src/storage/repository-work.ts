@@ -6402,14 +6402,20 @@ export class RepositoryWork extends RepositoryLifecycle {
    * With `unchangedFailedObservedAfter`, a head whose latest observation is a failure
    * with nothing running, unchanged from the observation before it and made after
    * that time, is left out, so it yields its place in the window until then.
+   * With `only`, the observations of those pull requests and no others.
    */
   listPendingCiObservations(
     limit = REVIEW_REQUEST_RECONCILIATION_LIMIT,
     pollableOnly = false,
     unchangedFailedObservedAfter?: string,
+    only?: readonly Pick<PendingCiObservation, "repositoryId" | "pullRequestNumber">[],
   ): readonly PendingCiObservation[] {
     if (!Number.isSafeInteger(limit) || limit < 1)
       throw new TypeError("pending CI observation limit must be a positive safe integer");
+    const wanted =
+      only === undefined
+        ? null
+        : JSON.stringify(only.map(({ repositoryId, pullRequestNumber }) => `${repositoryId}:${pullRequestNumber}`));
     const rows = this.database.sqlite
       .query<
         {
@@ -6423,7 +6429,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           auto_self_review_user_id: string | null;
           auto_self_review_host: string | null;
         },
-        [number, string | null, string | null, number]
+        [number, string | null, string | null, string | null, string | null, number]
       >(`WITH latest_ci_by_pr AS (
       SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
       FROM ci_snapshots GROUP BY repository_id, pull_request_number
@@ -6485,11 +6491,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           WHERE previous.repository_id = current.repository_id AND previous.pull_request_number = current.pull_request_number
             AND previous.head_sha = current.head_sha AND previous.rowid < current.rowid
           ORDER BY previous.rowid DESC LIMIT 1))
+      AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(?) AS wanted
+        WHERE wanted.value = current.repository_id || ':' || current.pull_request_number))
     ORDER BY authorities.review_request_at IS NULL, current.rowid LIMIT ?`)
       .all(
         pollableOnly ? 1 : 0,
         unchangedFailedObservedAfter ?? null,
         unchangedFailedObservedAfter ?? null,
+        wanted,
+        wanted,
         Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT),
       );
     return rows

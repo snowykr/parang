@@ -50,7 +50,7 @@ import {
 } from "../workers/checkout-policy-notice.js";
 import { type CiObservation, captureWaitingMergeability, processCiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
-import { processPullRequestNotices } from "../workers/pull-request-notice.js";
+import { conflictNoticesAwaitingRead, processPullRequestNotices } from "../workers/pull-request-notice.js";
 import { REVIEW_WORKER_SHUTDOWN } from "../workers/scheduler.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import {
@@ -2734,6 +2734,10 @@ async function createProductionRoleRuntime(
   return {
     githubLogin: viewer.login,
     rateLimitGate: startupGate,
+    conflictNoticesAwaitingRead(passStartedAt: string) {
+      // No comment is written while the notice gate holds, so no head is read for one.
+      return pullRequestNoticeGate.isBlocked() ? [] : conflictNoticesAwaitingRead(options.repositories, passStartedAt);
+    },
     async processPullRequestNotices(signal: AbortSignal, passStartedAt: string): Promise<void> {
       if (signal.aborted || startupGate.isBlocked()) return;
       const gateway =
