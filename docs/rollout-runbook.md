@@ -928,14 +928,19 @@ review**) of a repository with no row creates one once from GitHub metadata with
 the `repo add` defaults, not listed and with automatic reviews off; a pull
 request GitHub reports as not found is a usage error (dashboard 400).
 
-Overview's **Updated** row has a right-aligned **Newest first / Oldest first**
-toggle. Each status column is sorted independently by the card's recorded
-`updatedAt` activity timestamp, not by the API response time or worker heartbeat.
-Equal timestamps retain their incoming order and absent timestamps stay last in
-both directions. The choice is local to the open page and survives polling/tab
-changes; a full reload starts newest-first. Toggling does not make a request,
-change priority, overwrite an edited concurrency target, or replace a refresh
-error with a success message. Worker scheduling remains unchanged.
+Overview's **Updated** row has two right-aligned toggles: **Top 5 / All cards**
+and, to its right, **Newest first / Oldest first**. Each status column is sorted
+independently by the card's recorded `updatedAt` activity timestamp, not by the
+API response time or worker heartbeat. Equal timestamps retain their incoming
+order and absent timestamps stay last in both directions. Under **Top 5** (the
+default) a column shows only its first five cards in that order and ends with
+`+N more` when it holds more; column counts and the metrics still count every
+card. This includes **In progress**: the **Stop** button of a sixth or later
+running review is reachable only under **All cards**. Both choices are local to
+the open page and survive polling/tab changes; a full reload starts folded and
+newest-first. Toggling either does not make a request, change priority,
+overwrite an edited concurrency target, or replace a refresh error with a
+success message. Worker scheduling remains unchanged.
 Activity uses the displayed request/job/run, CI status transition, submitted
 review, publication event, or operator stop. Repeated unchanged observations and
 heartbeat renewals do not make a card newer. A merged card uses first recorded

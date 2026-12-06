@@ -9,6 +9,10 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Added
+
+- Each dashboard status column shows its first five cards in the current sort order by default and ends with a muted `+N more` line when it holds more; column counts and the metrics still count every card. A **Top 5 / All cards** button directly left of the sort button switches the whole board. Like the sort choice it is kept in memory only: it survives refreshes and tab changes, redraws from the last status without a request, and starts folded after a reload. **In progress** folds too, so the **Stop** button of a sixth or later running review needs **All cards** (#217).
+
 ## [0.3.3] - 2026-12-06
 
 ### Added
