@@ -36,6 +36,8 @@ export interface DiscoveryPass {
   readonly previous?: ReadonlyMap<number, string>;
   readonly unchanged: Set<string>;
   readonly listing: Map<number, string>;
+  /** Pull requests whose read gave another head or base than the listing did. */
+  readonly moved: Set<number>;
 }
 export interface AutomaticReviewEligibility {
   readonly requested: boolean;
@@ -164,7 +166,10 @@ export interface ControlPlaneRuntime {
    * are not read again: their `number:headSha` keys are added to `unchanged` and only
    * freshly validated requests are returned. The listing just read is written to
    * `listing`; the lifecycle keeps it as the next `previous` only once it has applied
-   * the result.
+   * the result. An open pull request whose read gave another head or base than the
+   * listing did is neither returned nor known to be gone: its number is added to
+   * `moved`, the lifecycle leaves its request as stored, and its listing entry is left
+   * out so that the next pass reads it again.
    */
   readonly discoverOpenPullRequests?: (
     repository: RepositoryConfig,
@@ -618,6 +623,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           const repository = policyRepository(stored);
           const unchanged = new Set<string>();
           const listing = new Map<number, string>();
+          const moved = new Set<number>();
           // A pass that fails before the end leaves no memory, so the next one reads every listed request.
           const previous = appliedListings.get(repository.id);
           appliedListings.delete(repository.id);
@@ -626,6 +632,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             ...(previous === undefined ? {} : { previous }),
             unchanged,
             listing,
+            moved,
           });
           if (stopped) break;
           const unique = new Set<string>();
@@ -664,6 +671,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             });
           }
           for (const current of repositories.listOpenReviewRequests(repository.id)) {
+            // The listing and the read of this pull request were of two states: the next pass decides.
+            if (moved.has(current.pullRequestNumber)) continue;
             if (
               !unique.has(`${current.repositoryId}:${current.pullRequestNumber}:${current.headSha.toLowerCase()}`) &&
               !unchanged.has(`${current.pullRequestNumber}:${current.headSha.toLowerCase()}`)

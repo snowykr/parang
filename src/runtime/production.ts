@@ -3116,11 +3116,15 @@ async function createProductionRoleRuntime(
               number: pr.number,
             }));
           options.repositories.recordPullRequestAuthor(repository.id, pr.number, current.authorLogin);
+          const open = current.state.toUpperCase() === "OPEN" && !current.isDraft;
           const exactOpen =
-            current.state.toUpperCase() === "OPEN" &&
-            !current.isDraft &&
+            open &&
             current.headRefOid.toLowerCase() === pr.headSha.toLowerCase() &&
             current.baseRefOid.toLowerCase() === pr.baseSha.toLowerCase();
+          // A push, or a commit on the base branch, landed between the listing and
+          // this read. That says nothing about the request, so it is not decided
+          // from two states: the pass leaves it as stored and the next one reads again.
+          if (open && !exactOpen) pass?.moved.add(pr.number);
           const description =
             typeof current.title === "string" && typeof current.body === "string"
               ? createDescriptionObservationV1({ title: current.title, body: current.body })
@@ -3144,7 +3148,8 @@ async function createProductionRoleRuntime(
         for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
         throw error;
       }
-      for (const pr of pullRequests) pass?.listing.set(pr.number, listingKey(pr));
+      for (const pr of pullRequests)
+        if (pass?.moved.has(pr.number) !== true) pass?.listing.set(pr.number, listingKey(pr));
       return requested.flatMap(({ pr, authority, description }) => {
         if (!authority.requested || authority.requestAuthority === undefined) return [];
         return [

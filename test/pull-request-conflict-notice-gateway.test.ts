@@ -42,6 +42,17 @@ const statusContext = (context: string, state: string): Context => ({
 
 interface Remote {
   head: string;
+  /** The base commit; the fixture's first one unless given. */
+  base?: string;
+  /** What the listing of open pull requests still reports as the base, while it lags `base`. */
+  listedBase?: string;
+  /** The author; someone else than the reviewing account unless given. */
+  author?: string;
+  /** false: the reviewing account is not asked. */
+  requested?: boolean;
+  /** What a read of the pull request reports, while the listing still has it open and ready. */
+  closed?: boolean;
+  draft?: boolean;
   mergeable: "CONFLICTING" | "MERGEABLE" | "UNKNOWN";
   /** null: GitHub has no status-check rollup for the head, as no check or status exists. */
   rollup: Context[] | null;
@@ -53,8 +64,16 @@ interface Remote {
   needsHuman?: readonly number[];
 }
 
-/** `tickMs` is how far every call to GitHub moves the clock, which otherwise stands still within a pass. */
-async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly string[], tickMs = 0) {
+/**
+ * `tickMs` is how far every call to GitHub moves the clock, which otherwise stands still within a pass.
+ * With `autoSelfReview` the repository reviews the reviewing account's own pull requests unasked.
+ */
+async function world(
+  pulls: Record<number, Remote>,
+  requiredCiChecks?: readonly string[],
+  tickMs = 0,
+  autoSelfReview = false,
+) {
   setSystemTime(new Date(START));
   const settings = {
     id: "repo-1",
@@ -65,7 +84,7 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
     defaultBranch: "main",
     enabled: true,
     listed: true,
-    autoSelfReview: false,
+    autoSelfReview,
     githubHost: "github.com",
     policyDigest: gjcReviewPolicyDigest(),
     requirePassedCi: true,
@@ -79,6 +98,8 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
   const writes: string[] = [];
   /** Reads that asked GitHub for a head's checks, per pull request. */
   const checksReads = new Map<number, number>();
+  /** Runs once, when the listing of open pull requests has next been answered. */
+  let afterListing: (() => void) | undefined;
   const unexpected: string[] = [];
   const ok = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
   /** GitHub answers no read; comments can still be listed and written. */
@@ -90,32 +111,37 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
     if (args[0] === "api" && path === "user") return ok({ id: 101, login: "reviewer" });
     if (outage && !/^repos\/acme\/widget\/issues\/(?:\d+\/comments|comments\/\d+)/.test(path))
       return { exitCode: 1, stdout: "", stderr: "gh: HTTP 502: Bad Gateway (fixture)" };
-    if (args[0] === "api" && path.startsWith("repos/acme/widget/pulls?state=open"))
-      return ok(
+    if (args[0] === "api" && path.startsWith("repos/acme/widget/pulls?state=open")) {
+      const listed = ok(
         Object.entries(pulls).map(([number, pull]) => ({
           number: Number(number),
-          user: { login: "contributor" },
+          user: { login: pull.author ?? "contributor" },
           head: { sha: pull.head },
-          base: { sha: BASE },
-          requested_reviewers: [{ login: "reviewer" }],
+          base: { sha: pull.listedBase ?? pull.base ?? BASE },
+          requested_reviewers: pull.requested === false ? [] : [{ login: "reviewer" }],
           draft: false,
           updated_at: "2026-12-01T00:00:00Z",
         })),
       );
+      const then = afterListing;
+      afterListing = undefined;
+      then?.();
+      return listed;
+    }
     if (args[0] === "pr" && path === "view") {
       const number = Number(args[2]);
       const pull = pulls[number]!;
       return ok({
         number,
-        author: { login: "contributor" },
-        reviewRequests: [{ __typename: "User", login: "reviewer" }],
+        author: { login: pull.author ?? "contributor" },
+        reviewRequests: pull.requested === false ? [] : [{ __typename: "User", login: "reviewer" }],
         headRefOid: pull.head,
-        baseRefOid: BASE,
+        baseRefOid: pull.base ?? BASE,
         baseRefName: "main",
         title: `PR ${number}`,
         body: "Body",
-        state: "OPEN",
-        isDraft: false,
+        state: pull.closed === true ? "CLOSED" : "OPEN",
+        isDraft: pull.draft === true,
         mergeable: pull.mergeable,
       });
     }
@@ -134,7 +160,7 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
           repository: {
             pullRequest: {
               headRefOid: pull.head,
-              baseRefOid: BASE,
+              baseRefOid: pull.base ?? BASE,
               commits: {
                 nodes: [
                   {
@@ -251,6 +277,24 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
     comments,
     writes,
     checksReads: (numbers: readonly number[]) => numbers.map((number) => checksReads.get(number) ?? 0),
+    /** What happens on GitHub between the next listing of open pull requests and the reads that follow it. */
+    afterListing: (change: () => void) => {
+      afterListing = change;
+    },
+    /** The open review requests, as `#number head`. */
+    requests: () =>
+      repositories
+        .listOpenReviewRequests(settings.id)
+        .map((request) => `#${request.pullRequestNumber} ${request.headSha.slice(0, 2)}`)
+        .sort(),
+    /** The repository's discovery reads that last failed. */
+    failedReads: () =>
+      database.sqlite
+        .query<{ component: string }, []>(
+          "SELECT component FROM discovery_health WHERE last_error_kind IS NOT NULL ORDER BY component",
+        )
+        .all()
+        .map(({ component }) => component),
     unexpected,
     diagnostics,
     /** A review of the head asked for by hand: it is queued whatever CI says. */
@@ -635,6 +679,218 @@ test("comments the write budget kept back are read again and written by the next
       numbers.map((number) => `#${number} merge_conflict ACTIVE`),
     );
     expect({ unexpected: w.unexpected, diagnostics: w.diagnostics }).toEqual({ unexpected: [], diagnostics: [] });
+  } finally {
+    await w.close();
+  }
+});
+
+// A change on GitHub between a pass's listing of open pull requests and its reads of them: the request is
+// not known to be gone, so it and the comments that hang on it stay, for both kinds of notice.
+const NEXT_BASE = "c".repeat(40);
+const failed = (id: number) => [checkRun("CI", "COMPLETED", "FAILURE", id)];
+const passed = (id: number) => [checkRun("CI", "COMPLETED", "SUCCESS", id)];
+/** The time of the nth pass after startup. Every fourth one reads every listed pull request. */
+const passAt = (n: number) => new Date(Date.parse(START) + n * 120_000).toISOString().slice(11, 19);
+
+test("a commit on the base branch between a pass's listing and its reads takes no request away, and each comment gets its usual edit", async () => {
+  const pulls: Record<number, Remote> = {
+    1: { head: head("1"), mergeable: "CONFLICTING", rollup: null },
+    2: { head: head("2"), mergeable: "CONFLICTING", rollup: null },
+    3: { head: head("3"), mergeable: "MERGEABLE", rollup: failed(31) },
+    4: { head: head("4"), mergeable: "MERGEABLE", rollup: failed(41) },
+    5: { head: head("5"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "IN_PROGRESS", null, 51)] },
+  };
+  const w = await world(pulls);
+  try {
+    for (const n of [1, 2, 3]) await w.pass(passAt(n));
+    expect(w.writes).toEqual(["post #1", "post #2", "post #3", "post #4"]);
+    const posted = w.comments.map(({ body }) => body);
+    // One commit on the base moves every pull request on it: listed against the first base, read against the next.
+    w.afterListing(() => {
+      for (const pull of Object.values(pulls)) pull.base = NEXT_BASE;
+      pulls[5]!.rollup = passed(51);
+    });
+    await w.pass(passAt(4));
+    expect(w.requests()).toEqual(["#1 11", "#2 22", "#3 33", "#4 44", "#5 55"]);
+    expect(w.notices()).toEqual([
+      "#1 merge_conflict ACTIVE",
+      "#2 merge_conflict ACTIVE",
+      "#3 ci_failed ACTIVE",
+      "#4 ci_failed ACTIVE",
+    ]);
+    // What the pass read is applied all the same: each conflict's new base, and the CI that passed meanwhile.
+    expect(w.writes.slice(4)).toEqual(["patch #1", "patch #2"]);
+    expect(w.jobs()).toEqual(["assignment QUEUED"]);
+    expect(w.failedReads()).toEqual([]);
+    pulls[3]!.rollup = passed(31);
+    for (const n of [5, 6, 7, 8]) await w.pass(passAt(n));
+    expect(w.writes.slice(6)).toEqual(["patch #3"]);
+    expect(w.comments.map(({ number }) => number)).toEqual([1, 2, 3, 4]);
+    for (const comment of w.comments.slice(0, 2)) {
+      expect(comment.body).toContain("- <del>Base: `bbbbbbb`</del>");
+      expect(comment.body).toContain("- Base: `ccccccc`");
+      expect(comment.body.match(/Base: `/g)).toHaveLength(2);
+    }
+    expect(w.comments[2]!.body).toContain("**Fixed.** CI passed on `3333333`");
+    expect(w.comments[3]!.body).toBe(posted[3]!);
+    expect(w.notices()).toEqual([
+      "#1 merge_conflict ACTIVE",
+      "#2 merge_conflict ACTIVE",
+      "#3 ci_failed RESOLVED",
+      "#4 ci_failed ACTIVE",
+    ]);
+    expect(w.diagnostics).toEqual([]);
+    expect(w.unexpected).toEqual([]);
+  } finally {
+    await w.close();
+  }
+});
+
+test("a push between a pass's listing and its reads keeps the request for that pass, and the next pass edits the same comment", async () => {
+  const pulls: Record<number, Remote> = {
+    1: { head: head("1"), mergeable: "MERGEABLE", rollup: failed(11) },
+    2: { head: head("2"), mergeable: "CONFLICTING", rollup: null },
+    3: { head: head("3"), mergeable: "MERGEABLE", rollup: failed(31) },
+  };
+  const w = await world(pulls);
+  try {
+    for (const n of [1, 2, 3]) await w.pass(passAt(n));
+    expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
+    // Listed at the heads commented on; read at new ones: CI passes on one, one still conflicts, one still fails.
+    w.afterListing(() => {
+      pulls[1] = { head: head("a"), mergeable: "MERGEABLE", rollup: passed(12) };
+      pulls[2] = { head: head("d"), mergeable: "CONFLICTING", rollup: null };
+      pulls[3] = { head: head("e"), mergeable: "MERGEABLE", rollup: failed(32) };
+    });
+    await w.pass(passAt(4));
+    expect(w.requests()).toEqual(["#1 11", "#2 22", "#3 33"]);
+    expect(w.notices()).toEqual(["#1 ci_failed ACTIVE", "#2 merge_conflict ACTIVE", "#3 ci_failed ACTIVE"]);
+    expect(w.writes.slice(3)).toEqual([]);
+    expect(w.failedReads()).toEqual([]);
+    await w.pass(passAt(5));
+    expect(w.requests()).toEqual(["#1 aa", "#2 dd", "#3 ee"]);
+    expect(w.writes.slice(3)).toEqual(["patch #1", "patch #2", "patch #3"]);
+    expect(w.jobs()).toEqual(["assignment QUEUED"]);
+    for (const n of [6, 7, 8]) await w.pass(passAt(n));
+    expect(w.writes).toHaveLength(6);
+    expect(w.comments.map(({ number }) => number)).toEqual([1, 2, 3]);
+    expect(w.comments[0]!.body).toContain("**Fixed.** CI passed on `aaaaaaa`");
+    expect(w.comments[1]!.body).toContain("- <del>Head: `2222222`</del>");
+    expect(w.comments[1]!.body).toContain("- Head: `ddddddd`");
+    expect(w.comments[2]!.body).toContain("- <del>Head: `3333333`</del>");
+    expect(w.comments[2]!.body).toContain("- Head: `eeeeeee`");
+    expect(w.notices()).toEqual(["#1 ci_failed RESOLVED", "#2 merge_conflict ACTIVE", "#3 ci_failed ACTIVE"]);
+    expect(w.diagnostics).toEqual([]);
+    expect(w.unexpected).toEqual([]);
+  } finally {
+    await w.close();
+  }
+});
+
+test("the reviewing account's own pull requests keep their requests and comments through a commit on the base branch too", async () => {
+  const pulls: Record<number, Remote> = {
+    1: { head: head("1"), author: "reviewer", requested: false, mergeable: "CONFLICTING", rollup: null },
+    2: { head: head("2"), author: "reviewer", requested: false, mergeable: "MERGEABLE", rollup: failed(21) },
+  };
+  const w = await world(pulls, undefined, 0, true);
+  try {
+    for (const n of [1, 2, 3]) await w.pass(passAt(n));
+    expect(w.writes).toEqual(["post #1", "post #2"]);
+    w.afterListing(() => {
+      for (const pull of Object.values(pulls)) pull.base = NEXT_BASE;
+    });
+    await w.pass(passAt(4));
+    expect(w.requests()).toEqual(["#1 11", "#2 22"]);
+    expect(w.notices()).toEqual(["#1 merge_conflict ACTIVE", "#2 ci_failed ACTIVE"]);
+    expect(w.writes.slice(2)).toEqual(["patch #1"]);
+    expect(w.failedReads()).toEqual([]);
+    pulls[2]!.rollup = passed(21);
+    for (const n of [5, 6, 7, 8]) await w.pass(passAt(n));
+    expect(w.writes.slice(3)).toEqual(["patch #2"]);
+    expect(w.jobs()).toEqual(["auto_self QUEUED"]);
+    expect(w.comments.map(({ number }) => number)).toEqual([1, 2]);
+    expect(w.comments[0]!.body.match(/Base: `/g)).toHaveLength(2);
+    expect(w.comments[1]!.body).toContain("**Fixed.** CI passed on `2222222`");
+    expect(w.notices()).toEqual(["#1 merge_conflict ACTIVE", "#2 ci_failed RESOLVED"]);
+    expect(w.diagnostics).toEqual([]);
+    expect(w.unexpected).toEqual([]);
+  } finally {
+    await w.close();
+  }
+});
+
+test("a pull request the read finds closed or a draft, and one whose reviewer is no longer asked, lose the request in that pass, whatever else moved", async () => {
+  const pulls: Record<number, Remote> = {
+    1: { head: head("1"), mergeable: "MERGEABLE", rollup: failed(11) },
+    2: { head: head("2"), mergeable: "MERGEABLE", rollup: failed(21) },
+    3: { head: head("3"), mergeable: "MERGEABLE", rollup: failed(31) },
+    4: { head: head("4"), mergeable: "MERGEABLE", rollup: failed(41) },
+  };
+  const w = await world(pulls);
+  try {
+    for (const n of [1, 2, 3]) await w.pass(passAt(n));
+    expect(w.writes).toEqual(["post #1", "post #2", "post #3", "post #4"]);
+    const posted = w.comments.map(({ body }) => body);
+    pulls[4]!.requested = false;
+    // Between the listing and the reads: a base that moved, a close after a push, and a draft against the new base.
+    w.afterListing(() => {
+      pulls[1]!.base = NEXT_BASE;
+      pulls[2]!.head = head("e");
+      pulls[2]!.closed = true;
+      pulls[3]!.base = NEXT_BASE;
+      pulls[3]!.draft = true;
+    });
+    await w.pass(passAt(4));
+    expect(w.requests()).toEqual(["#1 11"]);
+    expect(w.notices()).toEqual([
+      "#1 ci_failed ACTIVE",
+      "#2 ci_failed ABANDONED",
+      "#3 ci_failed ABANDONED",
+      "#4 ci_failed ABANDONED",
+    ]);
+    pulls[1]!.rollup = passed(11);
+    for (const n of [5, 6]) await w.pass(passAt(n));
+    expect(w.writes.slice(4)).toEqual(["patch #1"]);
+    expect(w.comments[0]!.body).toContain("**Fixed.** CI passed on `1111111`");
+    expect(w.comments.slice(1).map(({ body }) => body)).toEqual(posted.slice(1));
+    expect(w.diagnostics).toEqual([]);
+    expect(w.unexpected).toEqual([]);
+  } finally {
+    await w.close();
+  }
+});
+
+test("while the listing lags a new base for several passes, the request stays, no read fails, and the comments are edited once", async () => {
+  const pulls: Record<number, Remote> = {
+    1: { head: head("1"), mergeable: "CONFLICTING", rollup: null },
+    2: { head: head("2"), mergeable: "MERGEABLE", rollup: failed(21) },
+  };
+  const w = await world(pulls);
+  try {
+    for (const n of [1, 2, 3]) await w.pass(passAt(n));
+    expect(w.writes).toEqual(["post #1", "post #2"]);
+    for (const pull of Object.values(pulls)) {
+      pull.listedBase = BASE;
+      pull.base = NEXT_BASE;
+    }
+    for (const n of [4, 5, 6]) {
+      await w.pass(passAt(n));
+      expect(w.requests()).toEqual(["#1 11", "#2 22"]);
+      expect(w.failedReads()).toEqual([]);
+      // The pass that first read the new base wrote it; the ones after have nothing to add.
+      expect(w.writes.slice(2)).toEqual(["patch #1"]);
+    }
+    for (const pull of Object.values(pulls)) delete pull.listedBase;
+    pulls[2]!.rollup = passed(21);
+    for (const n of [7, 8, 9]) await w.pass(passAt(n));
+    expect(w.requests()).toEqual(["#1 11", "#2 22"]);
+    expect(w.writes.slice(2)).toEqual(["patch #1", "patch #2"]);
+    expect(w.comments.map(({ number }) => number)).toEqual([1, 2]);
+    expect(w.comments[0]!.body.match(/Base: `/g)).toHaveLength(2);
+    expect(w.comments[1]!.body).toContain("**Fixed.** CI passed on `2222222`");
+    expect(w.notices()).toEqual(["#1 merge_conflict ACTIVE", "#2 ci_failed RESOLVED"]);
+    expect(w.diagnostics).toEqual([]);
+    expect(w.unexpected).toEqual([]);
   } finally {
     await w.close();
   }

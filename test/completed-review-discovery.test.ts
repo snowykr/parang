@@ -482,7 +482,7 @@ test("new auto admission fails closed when authenticated remote review history c
     });
     const listing = new Map<number, string>();
     await expect(
-      runtime.discoverOpenPullRequests!(configured, { full: false, listing, unchanged: new Set() }),
+      runtime.discoverOpenPullRequests!(configured, { full: false, listing, unchanged: new Set(), moved: new Set() }),
     ).rejects.toThrow("remote review history unavailable");
     await expect(runtime.automaticReviewEligibility!(configured, 1, pr.headRefOid)).rejects.toThrow(
       "remote review history unavailable",
