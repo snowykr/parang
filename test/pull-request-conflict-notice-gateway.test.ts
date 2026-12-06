@@ -30,6 +30,14 @@ const checkRun = (name: string, status: string, conclusion: string | null, datab
   checkSuite: { workflowRun: { workflow: { name: "CI" } } },
 });
 
+/** One commit status in the head's status-check rollup, as an external service reports it. */
+const statusContext = (context: string, state: string): Context => ({
+  __typename: "StatusContext",
+  context,
+  state,
+  targetUrl: null,
+});
+
 interface Remote {
   head: string;
   mergeable: "CONFLICTING" | "MERGEABLE" | "UNKNOWN";
@@ -286,6 +294,13 @@ test("a conflicting head GitHub reports no check at all for gets the comment", a
 test("a conflicting head that carries a check gets no conflict comment, although its CI state reads as for no checks", async () => {
   const cases: readonly [string, readonly string[] | undefined, Context[], readonly number[]][] = [
     ["its only run was cancelled", undefined, [checkRun("build", "COMPLETED", "CANCELLED", 11)], []],
+    // A commit status is a check of the head as much as a check run is.
+    [
+      "an external status passed and a required check is not among the head's",
+      ["build"],
+      [statusContext("ci/external", "SUCCESS")],
+      [],
+    ],
     [
       "every run passed and a required check is not among them",
       ["build"],
@@ -327,6 +342,23 @@ test("a conflicting head that carries a check gets no conflict comment, although
     } finally {
       await w.close();
     }
+  }
+});
+
+test("a conflicting head with a status that is expected and not reported yet gets no conflict comment", async () => {
+  const w = await world({
+    7: { head: head("a"), mergeable: "CONFLICTING", rollup: [statusContext("build", "EXPECTED")] },
+  });
+  try {
+    await w.pass("05:48:30");
+    // GitHub lists the status, so it counts as a check that has not finished.
+    expect(w.ciStates(7)).toEqual(["PENDING/1", "PENDING/1"]);
+    expect(w.display(7)?.no_checks ?? 0).toBe(0);
+    expect(w.writes).toEqual([]);
+    expect(w.notices()).toEqual([]);
+    expect({ unexpected: w.unexpected, diagnostics: w.diagnostics }).toEqual({ unexpected: [], diagnostics: [] });
+  } finally {
+    await w.close();
   }
 });
 

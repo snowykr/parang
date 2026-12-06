@@ -76,12 +76,14 @@ function world() {
   const calls: { kind: "post" | "patch" | "list"; number: number; commentId?: number; body?: string }[] = [];
   let nextId = FIRST_COMMENT_ID;
   const hooks: {
+    post?: ((body: string) => void) | undefined;
     patch?: ((commentId: number) => void) | undefined;
     publisher?: (() => void) | undefined;
   } = {};
   const gateway: PullRequestNoticeOptions["gateway"] = {
     async createIssueComment(pr, body) {
       calls.push({ kind: "post", number: pr.number, body });
+      hooks.post?.(body);
       const id = nextId++;
       comments.push({ id, body, userId: PUBLISHER });
       return id;
@@ -1969,6 +1971,101 @@ test("the daemon's passes post no conflict comment while every read of the head'
     } finally {
       await lifecycle();
     }
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a conflict POST that may have reached GitHub is settled by its marker, also in a pass in which the comment is not due", async () => {
+  for (const remote of ["posted", "lost"] as const) {
+    const w = world();
+    try {
+      w.request(7, head("a"));
+      w.conflict(7, head("a"));
+      w.hooks.post = (body) => {
+        w.hooks.post = undefined;
+        if (remote === "posted") w.comments.push({ id: 42, body, userId: PUBLISHER });
+        throw new Error("connection reset after the POST");
+      };
+      await w.pass();
+      expect({ remote, notices: w.notices() }).toMatchObject({
+        remote,
+        notices: [{ state: "POSTING", comment_id: null }],
+      });
+
+      // The next pass does not read the head's checks: its read of the pull request alone
+      // stores the conflict again, and the comment is not due.
+      w.at("05:48");
+      w.tag(7, head("a"));
+      expect(w.repositories.pullRequestNoticeSubjects().map(({ conflicting }) => conflicting)).toEqual([undefined]);
+      w.reset();
+      await w.pass();
+      expect({ remote, calls: w.calls.map(({ kind }) => kind) }).toEqual({ remote, calls: ["list"] });
+      expect({ remote, notices: w.notices() }).toMatchObject({
+        remote,
+        notices: [
+          remote === "posted"
+            ? { state: "ACTIVE", comment_id: 42 }
+            : { state: "ABANDONED", comment_id: null, closed_reason: "not_due" },
+        ],
+      });
+
+      // The next read of the head's checks: nothing for the adopted comment, one POST for the lost one.
+      w.at("05:50");
+      w.conflict(7, head("a"));
+      w.reset();
+      await w.pass();
+      await w.pass();
+      expect({ remote, calls: w.calls.map(({ kind }) => kind) }).toEqual({
+        remote,
+        calls: remote === "posted" ? [] : ["post"],
+      });
+      expect(w.comments).toHaveLength(1);
+    } finally {
+      w.database.close();
+    }
+  }
+});
+
+test("only a commit of a conflict whose read found no checks carries the mark", () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    const commit = (mergeability: string | null, base: string | null, noChecks: boolean) => {
+      expect(
+        w.repositories.commitWaitingMergeabilityIfCurrent(
+          w.authority(7, head("a")),
+          {
+            headSha: head("a"),
+            baseSha: base,
+            mergeability,
+            observedAt: new Date().toISOString(),
+            ...(noChecks ? { noChecks: true } : {}),
+          },
+          LIFETIME_MS,
+        ),
+      ).toBe("applied");
+      return w.display(7)!.no_checks;
+    };
+    const marked = () => expect(commit("CONFLICTING", baseSha, true)).toBe(1);
+    marked();
+    // Whatever a read found of the checks, it leaves no mark without a conflict it can show.
+    expect(commit("MERGEABLE", baseSha, true)).toBe(0);
+    marked();
+    expect(commit("UNKNOWN", baseSha, true)).toBe(0);
+    marked();
+    expect(commit(null, baseSha, true)).toBe(0);
+    marked();
+    expect(commit("CONFLICTING", null, true)).toBe(0);
+    marked();
+    // The same conflict from a read that did not find the head without checks.
+    expect(commit("CONFLICTING", baseSha, false)).toBe(0);
+    marked();
+    w.clear(7, head("a"));
+    expect(w.display(7)!.no_checks).toBe(0);
+    marked();
+    w.mergeable(7, head("a"));
+    expect(w.display(7)).toMatchObject({ mergeable: 1, no_checks: 0 });
   } finally {
     w.database.close();
   }
