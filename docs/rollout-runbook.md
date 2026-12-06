@@ -1203,8 +1203,8 @@ A post-upgrade database restore needs a separate offline recovery plan with both
 roles stopped: restoring a stale backup can discard later publication evidence
 and cause duplicate reviews. It also discards the PR notices recorded since the
 backup (schema 103): their comments stay on GitHub, and a pull request that still
-waits on failed CI is commented on a second time once a build with notices runs
-again. Never remove migration rows or receipts to force a
+waits on failed CI, or on a merge conflict with no CI, is commented on a second
+time once a build with notices runs again. Never remove migration rows or receipts to force a
 rollback. These steps do not deploy anything automatically.
 
 ### Preflight
@@ -1928,7 +1928,12 @@ from four 30000 ms polling cadences, not a guarantee to revisit every PR within 
 minutes. Backlog, coalescing and rate-limit gates cannot extend that ceiling. There
 is no TTL setting. Since schema 104 that ceiling is the age up to which a read is
 committed; a committed observation stays for four of the daemon's poll intervals
-(see `docs/dashboard.md`), and rows committed before schema 104 keep the ceiling. `UNKNOWN`, computing, errors, missing timestamps, stale evidence
+(see `docs/dashboard.md`), and rows committed before schema 104 keep the ceiling.
+Schema 105 adds a `mergeable` flag to the row, 0 on existing rows: 1 when the
+committed observation was an explicit `MERGEABLE` read younger than that ceiling.
+Only the merge-conflict PR notice reads it (see "PR notices" in
+`docs/architecture.md`); the card and the polling order do not, and no step of this
+procedure changes. `UNKNOWN`, computing, errors, missing timestamps, stale evidence
 and head/base/request/policy changes clear the indication rather than proving a
 conflict. Effective request-only visibility changes also invalidate it, including
 ABA transitions that return to the previous visible value.
