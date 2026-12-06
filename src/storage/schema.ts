@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 103;
+export const SCHEMA_VERSION = 104;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
 // exact execution claim is still live; the receipt's deferred FK forces the
@@ -149,6 +149,16 @@ END;
 `,
   )
   .join("\n");
+
+// What one completed-review row says, as the readers of the table compare it
+// (COMPLETED_REVIEW_OBSERVATION_SQL): everything but the row's id and time.
+const completedReviewObservationSql = (row: string): string =>
+  `json_array(${row}.head_sha, ${row}.status, ${row}.review_state, ${row}.stale_reason, ${row}.submitted_at, ${row}.verified_comment_review, ${row}.request_epoch, ${row}.publisher_user_id, ${row}.github_host)`;
+// The nearest row of the same pull request before or after the given one.
+const completedReviewNeighbourSql = (row: string, side: "older" | "newer"): string =>
+  `(SELECT ${side === "older" ? "MAX" : "MIN"}(${side}.rowid) FROM completed_review_snapshots AS ${side}
+      WHERE ${side}.repository_id = ${row}.repository_id AND ${side}.pull_request_number = ${row}.pull_request_number
+        AND ${side}.rowid ${side === "older" ? "<" : ">"} ${row}.rowid)`;
 
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
@@ -3777,6 +3787,40 @@ CREATE TABLE pull_request_notices_v1 (
 CREATE UNIQUE INDEX pull_request_notices_v1_open
   ON pull_request_notices_v1(repository_id, pull_request_number, kind)
   WHERE state IN ('PENDING','POSTING','ACTIVE');
+`,
+  },
+  {
+    version: 104,
+    sql: `
+-- Until when a committed display observation stays current: its read time plus
+-- one polling cycle of the cadence of the daemon that committed it. A commit
+-- without a known cadence leaves NULL and keeps the fixed ceiling. It means
+-- something only on a committed row: invalidation leaves the value in place
+-- and every commit replaces it.
+ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN expires_at TEXT
+  CHECK (expires_at IS NULL OR julianday(expires_at) IS NOT NULL);
+-- Recording again what a neighbouring row of the pull request already says is
+-- not an identity change. Completed-review discovery does that on every
+-- refresh: one insert, and one delete that keeps only the first and last row
+-- of a run of identical observations.
+DROP TRIGGER completed_review_snapshots_mergeability_display_insert;
+CREATE TRIGGER completed_review_snapshots_mergeability_display_insert AFTER INSERT ON completed_review_snapshots
+WHEN NOT EXISTS (SELECT 1 FROM completed_review_snapshots AS neighbour
+  WHERE neighbour.rowid = ${completedReviewNeighbourSql("NEW", "older")}
+    AND ${completedReviewObservationSql("neighbour")} = ${completedReviewObservationSql("NEW")})
+BEGIN ${mergeabilityDisplayInvalidationSql("NEW.repository_id", "NEW.pull_request_number")} END;
+DROP TRIGGER completed_review_snapshots_mergeability_display_delete;
+CREATE TRIGGER completed_review_snapshots_mergeability_display_delete BEFORE DELETE ON completed_review_snapshots
+WHEN NOT EXISTS (SELECT 1 FROM completed_review_snapshots AS neighbour
+  WHERE neighbour.rowid IN (${completedReviewNeighbourSql("OLD", "older")},
+    ${completedReviewNeighbourSql("OLD", "newer")})
+    AND ${completedReviewObservationSql("neighbour")} = ${completedReviewObservationSql("OLD")})
+BEGIN
+  UPDATE pull_request_mergeability_display_v1 SET display_cursor = lower(hex(randomblob(16))),
+    authority_digest = NULL, head_sha = NULL, base_sha = NULL, mergeability = NULL,
+    observed_at = NULL, committed_at = NULL, commit_order = NULL, changed_at = NULL
+    WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
+END;
 `,
   },
 ];

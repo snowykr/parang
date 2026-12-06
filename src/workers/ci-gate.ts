@@ -30,6 +30,8 @@ export interface CiObservation {
       readonly mergeability: string | null;
       readonly observedAt: string;
     };
+    /** How long the committed observation stays current; unset keeps the fixed ceiling. */
+    readonly lifetimeMs?: number;
   };
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -92,6 +94,7 @@ export function persistWaitingMergeability(repositories: Repositories, observati
     repositories.commitWaitingMergeabilityIfCurrent(
       observation.waitingMergeability.authority,
       observation.waitingMergeability.observation,
+      observation.waitingMergeability.lifetimeMs,
     );
   } catch (error) {
     new StructuredLogger().error("unable to persist waiting mergeability display", { error });

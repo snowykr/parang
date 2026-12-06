@@ -1663,7 +1663,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
 
         database = new ParangDatabase(path);
         repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(103);
+        expect(SCHEMA_VERSION).toBe(104);
         expect(database.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
           version: SCHEMA_VERSION,
         });
@@ -4449,6 +4449,9 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
       { id: repository.id, reviewConfigId: repository.reviewConfigId },
       7,
       headSha,
+      false,
+      // The display lifetime of the default cadence; the read is otherwise fresh.
+      { waitingMergeabilityLifetimeMs: 120_000 },
     ]);
     const job = repositories.claimNextReviewJob();
     expect(job).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha, state: "RUNNING" });

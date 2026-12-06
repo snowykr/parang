@@ -129,6 +129,7 @@ type MergeabilityDisplayRow = {
   committed_at: string | null;
   commit_order: number | null;
   changed_at: string | null;
+  expires_at: string | null;
 };
 
 /** A closed display slot allowlist: never replace execution, owner decisions,
@@ -151,6 +152,19 @@ function isWaitingMergeabilityCard(card: DashboardCard): card is WaitingMergeabi
 function mergeabilityDisplayFresh(observedAt: string, at: number): boolean {
   const age = at - Date.parse(observedAt);
   return Number.isFinite(age) && age >= 0 && age < WAITING_MERGEABILITY_MAX_AGE_MS;
+}
+
+/**
+ * Whether a committed observation still counts: until the expiry its commit stamped,
+ * or, for a row committed without one, while it is as fresh as a commit requires.
+ */
+function mergeabilityDisplayCurrent(
+  display: Pick<MergeabilityDisplayRow, "observed_at" | "expires_at">,
+  at: number,
+): boolean {
+  if (display.observed_at === null) return false;
+  if (display.expires_at === null) return mergeabilityDisplayFresh(display.observed_at, at);
+  return at >= Date.parse(display.observed_at) && at < Date.parse(display.expires_at);
 }
 
 function failedChecksJson(names: readonly string[] | undefined): string | null {
@@ -4044,7 +4058,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (!authority) return [];
       const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber)!;
       const missing = display.committed_at === null;
-      const expired = display.observed_at !== null && !mergeabilityDisplayFresh(display.observed_at, at);
+      const expired = display.observed_at !== null && !mergeabilityDisplayCurrent(display, at);
       return [{ authority, rank: missing ? 0 : expired ? 1 : 2, commitOrder: display.commit_order ?? 0 }];
     });
     candidates.sort(
@@ -4078,9 +4092,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     ).every((field) => current[field] === expected[field]);
   }
 
+  /**
+   * `lifetimeMs` is how long the committed observation stays current, counted from its
+   * read (`waitingMergeabilityLifetimeMs` of the caller's reconciliation cadence). The
+   * read itself must still be fresh now, whatever the lifetime.
+   */
   commitWaitingMergeabilityIfCurrent(
     authority: WaitingMergeabilityAuthority,
     observation: WaitingMergeabilityObservation,
+    lifetimeMs?: number,
   ): "applied" | "stale" {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
@@ -4106,14 +4126,15 @@ export class RepositoryWork extends RepositoryLifecycle {
         conflicting ? baseSha : null,
         conflicting,
         new Date(observation.observedAt).toISOString(),
+        lifetimeMs,
       );
     });
   }
 
-  clearWaitingMergeabilityIfCurrent(authority: WaitingMergeabilityAuthority): "applied" | "stale" {
+  clearWaitingMergeabilityIfCurrent(authority: WaitingMergeabilityAuthority, lifetimeMs?: number): "applied" | "stale" {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
-      return this.writeWaitingMergeabilityDisplay(authority, null, false, now());
+      return this.writeWaitingMergeabilityDisplay(authority, null, false, now(), lifetimeMs);
     });
   }
 
@@ -4122,6 +4143,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     baseSha: string | null,
     conflicting: boolean,
     observedAt: string,
+    lifetimeMs: number | undefined,
   ): "applied" | "stale" {
     const previous = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
     if (!previous) return "stale";
@@ -4136,7 +4158,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.sqlite
       .query(`UPDATE pull_request_mergeability_display_v1 SET
       display_cursor = lower(hex(randomblob(16))), authority_digest = ?, head_sha = ?, base_sha = ?,
-      mergeability = ?, observed_at = ?, committed_at = ?, changed_at = ?,
+      mergeability = ?, observed_at = ?, committed_at = ?, changed_at = ?, expires_at = ?,
       commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
       WHERE repository_id = ? AND pull_request_number = ? AND display_cursor IS ?`)
       .run(
@@ -4147,6 +4169,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         observedAt,
         timestamp,
         changedAt,
+        // Written on every commit, so a value an invalidation left behind never outlives it.
+        lifetimeMs === undefined ? null : new Date(Date.parse(observedAt) + lifetimeMs).toISOString(),
         authority.repositoryId,
         authority.pullRequestNumber,
         authority.expectedDisplayCursor,
@@ -4176,7 +4200,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       display.mergeability !== "CONFLICTING" ||
       display.observed_at === null ||
       display.base_sha === null ||
-      !mergeabilityDisplayFresh(display.observed_at, Date.now())
+      !mergeabilityDisplayCurrent(display, Date.now())
     )
       return changedAt === undefined ? card : { ...card, updatedAt: changedAt };
     const conflict: DashboardConflictingCard = {

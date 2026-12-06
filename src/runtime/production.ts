@@ -1166,10 +1166,15 @@ async function createProductionRoleRuntime(
     if (abortError !== undefined) throw abortError;
     return observations.filter((observation): observation is CompletedReviewObservation => observation !== undefined);
   };
-  const clearWaitingDisplay = (authority: WaitingMergeabilityAuthority | undefined): void => {
+  // `lifetimeMs` is the display lifetime the read was given (`CiReadOptions.waitingMergeabilityLifetimeMs`).
+  // Every clear of that read is stamped with it too, so the polling order treats all reads alike.
+  const clearWaitingDisplay = (
+    authority: WaitingMergeabilityAuthority | undefined,
+    lifetimeMs: number | undefined,
+  ): void => {
     if (!authority) return;
     try {
-      options.repositories.clearWaitingMergeabilityIfCurrent(authority);
+      options.repositories.clearWaitingMergeabilityIfCurrent(authority, lifetimeMs);
     } catch (error) {
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
@@ -1177,6 +1182,7 @@ async function createProductionRoleRuntime(
   const waitingDisplayObservation = (
     authority: WaitingMergeabilityAuthority | undefined,
     coherent: Pick<CoherentPullRequestObservation, "pullRequest"> & { readonly mergeabilityObservedAt?: string },
+    lifetimeMs: number | undefined,
   ): Pick<CiObservation, "waitingMergeability" | "waitingMergeabilityObserved"> => {
     if (!authority) return {};
     const pr = coherent.pullRequest;
@@ -1193,11 +1199,11 @@ async function createProductionRoleRuntime(
       (pr.isDraft && authority.requestAuthority !== "manual") ||
       !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid)
     ) {
-      clearWaitingDisplay(authority);
+      clearWaitingDisplay(authority, lifetimeMs);
       return {};
     }
     if (pr.mergeable !== "CONFLICTING") {
-      clearWaitingDisplay(authority);
+      clearWaitingDisplay(authority, lifetimeMs);
       return { waitingMergeabilityObserved: true };
     }
     return {
@@ -1209,12 +1215,14 @@ async function createProductionRoleRuntime(
           mergeability: pr.mergeable,
           observedAt,
         },
+        ...(lifetimeMs === undefined ? {} : { lifetimeMs }),
       },
     };
   };
   const refreshWaitingMergeability = async (
     repository: RepositoryConfig,
     authority: WaitingMergeabilityAuthority,
+    lifetimeMs?: number,
   ): Promise<void> => {
     try {
       const currentRepository = options.repositories.getRepository(repository.id);
@@ -1224,7 +1232,7 @@ async function createProductionRoleRuntime(
         (currentRepository.githubHost ?? null) !== authority.githubHost ||
         currentRepository.githubHost !== identityHost
       ) {
-        clearWaitingDisplay(authority);
+        clearWaitingDisplay(authority, lifetimeMs);
         return;
       }
       // Display-only authenticated PR reads neither observe CI nor admit work.
@@ -1234,19 +1242,20 @@ async function createProductionRoleRuntime(
         number: authority.pullRequestNumber,
       });
       const mergeabilityObservedAt = new Date().toISOString();
-      const display = waitingDisplayObservation(authority, {
-        pullRequest: pr,
-        mergeabilityObservedAt,
-      });
+      const display = waitingDisplayObservation(authority, { pullRequest: pr, mergeabilityObservedAt }, lifetimeMs);
       if (display.waitingMergeability) {
         try {
-          options.repositories.commitWaitingMergeabilityIfCurrent(authority, display.waitingMergeability.observation);
+          options.repositories.commitWaitingMergeabilityIfCurrent(
+            authority,
+            display.waitingMergeability.observation,
+            lifetimeMs,
+          );
         } catch (error) {
           new StructuredLogger().error("unable to persist waiting mergeability display", { error });
         }
       }
     } catch (error) {
-      clearWaitingDisplay(authority);
+      clearWaitingDisplay(authority, lifetimeMs);
       throw error;
     }
   };
@@ -1256,6 +1265,7 @@ async function createProductionRoleRuntime(
     read: CiReadOptions = {},
   ): Promise<ReadonlyMap<string, CiObservation | undefined>> => {
     if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
+    const lifetimeMs = read.waitingMergeabilityLifetimeMs;
     // Capture every PR before reading the batch; buffered results retain this
     // cursor even while later entries await their final coherent view.
     const captured = pending.map((entry) => ({
@@ -1289,14 +1299,14 @@ async function createProductionRoleRuntime(
           // this exact-head candidate. It must not prevent later candidates
           // in the same repository batch from being refreshed and admitted.
           if (error instanceof CoherentPullRequestObservationError) {
-            clearWaitingDisplay(entry.displayAuthority);
+            clearWaitingDisplay(entry.displayAuthority, lifetimeMs);
             output.set(key, undefined);
             continue;
           }
           throw error;
         }
         const observed = coherent.pullRequest;
-        const display = waitingDisplayObservation(entry.displayAuthority, coherent);
+        const display = waitingDisplayObservation(entry.displayAuthority, coherent, lifetimeMs);
         if (observed.state === "CLOSED" || observed.state === "MERGED") {
           output.set(key, {
             repositoryId: repository.id,
@@ -1361,7 +1371,7 @@ async function createProductionRoleRuntime(
       // None of the buffered observations reach storage when the batch throws,
       // including a FAILED result observed before a later rate-limited entry.
       for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
-      for (const entry of captured) clearWaitingDisplay(entry.displayAuthority);
+      for (const entry of captured) clearWaitingDisplay(entry.displayAuthority, lifetimeMs);
       throw error;
     }
   };
@@ -1370,7 +1380,11 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     allowDraft = false,
-    { readGateway = gateway, reuseNegativeCheckDiagnostics = false }: CiReadOptions & { readGateway?: GhGateway } = {},
+    {
+      readGateway = gateway,
+      reuseNegativeCheckDiagnostics = false,
+      waitingMergeabilityLifetimeMs: lifetimeMs,
+    }: CiReadOptions & { readGateway?: GhGateway } = {},
   ): Promise<CiObservation | undefined> => {
     const ciSnapshotCursor = options.repositories.captureCiObservationCursor(repository.id, pullRequestNumber);
     const displayAuthority = captureWaitingMergeability(
@@ -1390,11 +1404,11 @@ async function createProductionRoleRuntime(
       });
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pr.authorLogin);
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) {
-        clearWaitingDisplay(displayAuthority);
+        clearWaitingDisplay(displayAuthority, lifetimeMs);
         return undefined;
       }
       if (pr.state === "CLOSED" || pr.state === "MERGED") {
-        clearWaitingDisplay(displayAuthority);
+        clearWaitingDisplay(displayAuthority, lifetimeMs);
         return {
           repositoryId: repository.id,
           pullRequestNumber,
@@ -1405,7 +1419,7 @@ async function createProductionRoleRuntime(
         };
       }
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) {
-        clearWaitingDisplay(displayAuthority);
+        clearWaitingDisplay(displayAuthority, lifetimeMs);
         return undefined;
       }
       const coherent = await observeCoherentPullRequest(
@@ -1417,7 +1431,7 @@ async function createProductionRoleRuntime(
       );
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
-      const display = waitingDisplayObservation(displayAuthority, coherent);
+      const display = waitingDisplayObservation(displayAuthority, coherent, lifetimeMs);
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (observed.state === "CLOSED" || observed.state === "MERGED")
@@ -1482,7 +1496,7 @@ async function createProductionRoleRuntime(
     } catch (error) {
       options.metrics?.api("refresh_ci", classifyGhError(error) ? "rate_limited" : "failure");
       fenceUnresolvedQueuedCiRefresh(authority, error);
-      clearWaitingDisplay(displayAuthority);
+      clearWaitingDisplay(displayAuthority, lifetimeMs);
       throw error;
     }
   };

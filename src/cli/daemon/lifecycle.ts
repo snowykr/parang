@@ -13,6 +13,7 @@ import {
   WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
   WAITING_MERGEABILITY_POLL_INTERVAL_MS,
   type WaitingMergeabilityAuthority,
+  waitingMergeabilityLifetimeMs,
 } from "../../storage/repository-types.js";
 import { type DiscoveryHealthComponent, REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
 import {
@@ -123,6 +124,12 @@ export const UNCHANGED_FAILED_CI_BACKOFF_CADENCES = 5;
 export interface CiReadOptions {
   /** Failed check runs already read in full without a needs-human marker are not read again. */
   readonly reuseNegativeCheckDiagnostics?: boolean;
+  /**
+   * How long the display observation this read commits (a conflict or its absence)
+   * stays current: `waitingMergeabilityLifetimeMs` of the daemon's cadence. A read
+   * without it leaves the fixed ceiling.
+   */
+  readonly waitingMergeabilityLifetimeMs?: number;
 }
 
 /** What the control-plane lifecycle uses; review execution has its own `ReviewWorkerRuntime`. */
@@ -143,6 +150,8 @@ export interface ControlPlaneRuntime {
   readonly refreshWaitingMergeability?: (
     repository: RepositoryConfig,
     authority: WaitingMergeabilityAuthority,
+    /** As `CiReadOptions.waitingMergeabilityLifetimeMs`. */
+    lifetimeMs?: number,
   ) => Promise<void>;
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly reconciliationIntervalMs?: number;
@@ -503,6 +512,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   const discoveryCiFailures = new Set<string>();
   let lastCompletedRefreshAt = 0;
   const reconciliationCadenceMs = runtime.reconciliationIntervalMs ?? WAITING_MERGEABILITY_POLL_INTERVAL_MS;
+  // Stamped on every display observation a pass commits: a conflict stays on its card
+  // until the passes of one polling cycle have had their turn to read it again.
+  const displayLifetimeMs = waitingMergeabilityLifetimeMs(reconciliationCadenceMs);
   const displayedThisPass = new Set<string>();
 
   const isSqliteBusy = (error: unknown): boolean =>
@@ -662,6 +674,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             refreshedExactHeads.add(`${request.repositoryId}:${key}`);
             const observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha, false, {
               reuseNegativeCheckDiagnostics: !fresh,
+              waitingMergeabilityLifetimeMs: displayLifetimeMs,
             });
             if (stopped) break;
             if (!observation) continue;
@@ -685,6 +698,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             refreshedExactHeads.add(key);
             const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha, false, {
               reuseNegativeCheckDiagnostics: !fresh,
+              waitingMergeabilityLifetimeMs: displayLifetimeMs,
             });
             if (stopped) break;
             if (!observation) continue;
@@ -791,14 +805,17 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   const clearCapturedDisplay = (authority: WaitingMergeabilityAuthority | undefined): void => {
     if (!authority) return;
     try {
-      repositories.clearWaitingMergeabilityIfCurrent(authority);
+      repositories.clearWaitingMergeabilityIfCurrent(authority, displayLifetimeMs);
     } catch (error) {
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
   };
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>(), fresh = false): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
-    const read: CiReadOptions = { reuseNegativeCheckDiagnostics: !fresh };
+    const read: CiReadOptions = {
+      reuseNegativeCheckDiagnostics: !fresh,
+      waitingMergeabilityLifetimeMs: displayLifetimeMs,
+    };
     refreshingCi = true;
     // A pass that reached its end records success for every enabled repository that did not fail,
     // so an earlier failure clears also for a repository with nothing pending now.
@@ -961,7 +978,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       if (!repository) continue;
       read++;
       try {
-        await runtime.refreshWaitingMergeability(policyRepository(repository), authority);
+        await runtime.refreshWaitingMergeability(policyRepository(repository), authority, displayLifetimeMs);
       } catch (error) {
         clearCapturedDisplay(authority);
         repositoryFailed(authority.repositoryId, "ci", error);
@@ -1335,6 +1352,8 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
               policyRepository(repository),
               pending.pullRequestNumber,
               pending.headSha,
+              false,
+              { waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs) },
             );
             if (action === "edited") {
               if (refreshed) {
@@ -1519,7 +1538,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 const liveBeforeRefresh = repositories.getEnabledRepository(item.repository.id);
                 if (!liveBeforeRefresh || liveBeforeRefresh.useWebhook !== true) return;
                 void runtime
-                  .refreshCi(item.repository, item.pullRequestNumber, item.headSha)
+                  .refreshCi(item.repository, item.pullRequestNumber, item.headSha, false, {
+                    waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs),
+                  })
                   .then(async (observation) => {
                     if (state.stopped) return;
                     const liveAfterRefresh = repositories.getEnabledRepository(item.repository.id);
