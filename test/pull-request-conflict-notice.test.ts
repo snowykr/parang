@@ -460,6 +460,35 @@ test("a review asked for by hand and queued for the request's head does not wait
   }
 });
 
+test("a review asked for by hand before the reviewer was asked again gets no conflict comment either", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.queueManualReview(7, head("a"), "PENDING");
+    expect(w.cardKind(7)).toBe("QUEUED");
+    // Asked again later, the request is newer than the queued review, and the dashboard shows
+    // the request waiting for CI. The queued review still runs whatever CI says.
+    w.at("06:10");
+    w.repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head("a"),
+      source: "poll",
+      requestedAt: new Date().toISOString(),
+    });
+    expect(w.cardKind(7)).toBe("REQUESTED_AWAITING_CI");
+    w.conflict(7, head("a"));
+    expect(w.cardKind(7)).toBe("CONFLICTING");
+    expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toEqual([]);
+  } finally {
+    w.database.close();
+  }
+});
+
 test.each([
   ["passed CI is not required", { requirePassedCi: false }],
   ["the PR notice switch is off", { prNotices: false }],
@@ -770,6 +799,13 @@ test("only an explicit, fresh MERGEABLE read of the head last asked for resolves
         });
         w.conflict(7, head("a"));
         expect(w.display(7)).toMatchObject({ head_sha: head("a"), mergeability: "CONFLICTING", mergeable: 0 });
+      },
+    ],
+    [
+      "a MERGEABLE read whose lifetime has ended",
+      (w) => {
+        w.mergeable(7, head("a"));
+        setSystemTime(new Date(Date.now() + LIFETIME_MS));
       },
     ],
     [

@@ -258,6 +258,52 @@ test.each([
   }
 });
 
+test("a head a review asked for by hand is queued for gets no CI-failed comment", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      head("a"),
+      "FAILED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      undefined,
+      "manual",
+      false,
+      ["Test"],
+    );
+    expect(
+      w.database.sqlite
+        .query<{ state: string; request_authority: string }, []>("SELECT state, request_authority FROM review_jobs")
+        .all(),
+    ).toEqual([{ state: "QUEUED", request_authority: "manual" }]);
+    expect(w.repositories.dashboardStatus().cards.map((card) => card.kind)).toEqual(["QUEUED"]);
+    // Asked again later, the request is newer than the queued review, and the dashboard shows
+    // the request waiting on failed CI. The queued review still runs whatever CI says.
+    w.repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head("a"),
+      source: "poll",
+      requestedAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(w.repositories.dashboardStatus().cards).toMatchObject([{ kind: "CI_BLOCKED", ciStatus: "FAILED" }]);
+    expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toEqual([]);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("check names render inert inside <code>", async () => {
   const hostile = [
     "lint `rm -rf` **bold** [link](https://example.com)",

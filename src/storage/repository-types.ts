@@ -1064,13 +1064,17 @@ export interface PullRequestNoticeSubject {
   readonly pullRequestNumber: number;
   readonly kind: PullRequestNoticeKind;
   readonly notice?: PullRequestNotice;
-  /** The dashboard's CI failed card holds for a waiting request, with at least one failing name. */
+  /**
+   * The dashboard's CI failed card holds for a waiting request, with at least one failing name,
+   * and no review asked for by hand is queued or running for the request's head.
+   */
   readonly failing?: Extract<PullRequestNoticeEntry, { kind: "ci_failed" }>;
   /**
    * The dashboard's CONFLICTING card holds for a waiting request whose head CI has not run
    * for: no snapshot of that head, or the pull request's latest snapshot is of that head,
    * `PENDING` with nothing running and no workflow waiting for approval. The card under
-   * the tag must be the request waiting for CI, not a review already queued.
+   * the tag must be the request waiting for CI, not a review already queued, and no review
+   * asked for by hand is queued or running for the request's head.
    */
   readonly conflicting?: Extract<PullRequestNoticeEntry, { kind: "merge_conflict" }>;
   /**
@@ -1079,8 +1083,8 @@ export interface PullRequestNoticeSubject {
    */
   readonly fixed?: Extract<PullRequestNoticeEntry, { kind: "fixed" }>;
   /**
-   * The committed display observation of the head last asked for is an explicit `MERGEABLE`
-   * read. A display row that is cleared, invalidated or expired says nothing.
+   * The committed, still current display observation of the head last asked for is an explicit
+   * `MERGEABLE` read. A display row that is cleared, invalidated or expired says nothing.
    */
   readonly mergeable?: Extract<PullRequestNoticeEntry, { kind: "mergeable" }>;
   /**

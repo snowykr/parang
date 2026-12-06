@@ -4365,10 +4365,20 @@ export class RepositoryWork extends RepositoryLifecycle {
         repository.pr_notices === 1 &&
         repository.require_passed_ci === 1;
       const checks = latest ? parseFailedCheckNames(latest.failed_checks_json) : undefined;
+      // A review asked for by hand runs whatever CI says. While one is queued or running for
+      // the request's head, "the requested review waits" is not said, whichever card shows.
+      const handReview =
+        request !== null &&
+        this.database.sqlite
+          .query<{ id: string }, [string, number, string]>(
+            "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND request_authority = 'manual' AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
+          )
+          .get(subject.repositoryId, subject.pullRequestNumber, request.head_sha) !== null;
       const failing =
         switchedOn &&
         latest &&
         request &&
+        !handReview &&
         checks !== undefined &&
         subject.failingCardHead !== undefined &&
         subject.failingCardHead.toLowerCase() === request.head_sha.toLowerCase() &&
@@ -4390,6 +4400,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const conflicting =
         switchedOn &&
         request &&
+        !handReview &&
         conflict !== undefined &&
         conflict.headSha.toLowerCase() === request.head_sha.toLowerCase() &&
         (latest && latest.head_sha.toLowerCase() === request.head_sha.toLowerCase()
@@ -4458,8 +4469,9 @@ export class RepositoryWork extends RepositoryLifecycle {
               ...(review === undefined ? {} : { review }),
             }
           : undefined;
-      // Only an explicit MERGEABLE read of the head last asked for counts. An invalidation
-      // clears the row's head and time and leaves the flag, so the head is what proves a commit.
+      // Only an explicit MERGEABLE read of the head last asked for counts, and only for as long
+      // as the dashboard would count a conflict read at the same time. An invalidation clears
+      // the row's head and time and leaves the flag, so the head is what proves a commit.
       const display =
         subject.kind === "merge_conflict"
           ? this.readMergeabilityDisplay(subject.repositoryId, subject.pullRequestNumber)
@@ -4469,6 +4481,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         requested &&
         display.mergeable === 1 &&
         display.observed_at !== null &&
+        mergeabilityDisplayCurrent(display, Date.now()) &&
         display.head_sha === requested.head_sha.toLowerCase()
           ? { kind: "mergeable" as const, headSha: display.head_sha, observedAt: display.observed_at }
           : undefined;
