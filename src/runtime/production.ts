@@ -1185,6 +1185,8 @@ async function createProductionRoleRuntime(
     authority: WaitingMergeabilityAuthority | undefined,
     coherent: Pick<CoherentPullRequestObservation, "pullRequest"> & { readonly mergeabilityObservedAt?: string },
     lifetimeMs: number | undefined,
+    /** The same read asked GitHub for the head's checks, and it reported none at all. */
+    noChecks = false,
   ): Pick<CiObservation, "waitingMergeability" | "waitingMergeabilityObserved"> => {
     if (!authority) return {};
     const pr = coherent.pullRequest;
@@ -1217,6 +1219,7 @@ async function createProductionRoleRuntime(
           baseSha: pr.baseRefOid,
           mergeability: pr.mergeable,
           observedAt,
+          ...(noChecks ? { noChecks: true } : {}),
         },
         ...(lifetimeMs === undefined ? {} : { lifetimeMs }),
       },
@@ -1309,7 +1312,13 @@ async function createProductionRoleRuntime(
           throw error;
         }
         const observed = coherent.pullRequest;
-        const display = waitingDisplayObservation(entry.displayAuthority, coherent, lifetimeMs);
+        // Counted before any check is left out of the CI state.
+        const display = waitingDisplayObservation(
+          entry.displayAuthority,
+          coherent,
+          lifetimeMs,
+          coherent.checks.length === 0,
+        );
         if (observed.state === "CLOSED" || observed.state === "MERGED") {
           output.set(key, {
             repositoryId: repository.id,
@@ -1434,7 +1443,8 @@ async function createProductionRoleRuntime(
       );
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
-      const display = waitingDisplayObservation(displayAuthority, coherent, lifetimeMs);
+      // Counted before any check is left out of the CI state.
+      const display = waitingDisplayObservation(displayAuthority, coherent, lifetimeMs, coherent.checks.length === 0);
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (observed.state === "CLOSED" || observed.state === "MERGED")

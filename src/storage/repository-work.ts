@@ -133,6 +133,11 @@ type MergeabilityDisplayRow = {
   expires_at: string | null;
   /** 1 when the committed observation was an explicit MERGEABLE read; an invalidation leaves it behind. */
   mergeable: number;
+  /**
+   * 1 when the committed observation is a conflict whose read also read the head's checks and
+   * found none at all; an invalidation leaves it behind.
+   */
+  no_checks: number;
 };
 
 /** A closed display slot allowlist: never replace execution, owner decisions,
@@ -4138,6 +4143,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         new Date(observation.observedAt).toISOString(),
         lifetimeMs,
         observation.mergeability === "MERGEABLE" && fresh,
+        conflicting && observation.noChecks === true,
       );
     });
   }
@@ -4162,6 +4168,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         mergeable ? new Date(mergeableObservedAt).toISOString() : now(),
         lifetimeMs,
         mergeable,
+        false,
       );
     });
   }
@@ -4173,6 +4180,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     observedAt: string,
     lifetimeMs: number | undefined,
     mergeable: boolean,
+    noChecks: boolean,
   ): "applied" | "stale" {
     const previous = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
     if (!previous) return "stale";
@@ -4187,7 +4195,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.sqlite
       .query(`UPDATE pull_request_mergeability_display_v1 SET
       display_cursor = lower(hex(randomblob(16))), authority_digest = ?, head_sha = ?, base_sha = ?,
-      mergeability = ?, observed_at = ?, committed_at = ?, changed_at = ?, expires_at = ?, mergeable = ?,
+      mergeability = ?, observed_at = ?, committed_at = ?, changed_at = ?, expires_at = ?, mergeable = ?, no_checks = ?,
       commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
       WHERE repository_id = ? AND pull_request_number = ? AND display_cursor IS ?`)
       .run(
@@ -4198,9 +4206,10 @@ export class RepositoryWork extends RepositoryLifecycle {
         observedAt,
         timestamp,
         changedAt,
-        // Both written on every commit, so a value an invalidation left behind never outlives it.
+        // All written on every commit, so a value an invalidation left behind never outlives it.
         lifetimeMs === undefined ? null : new Date(Date.parse(observedAt) + lifetimeMs).toISOString(),
         mergeable ? 1 : 0,
+        noChecks ? 1 : 0,
         authority.repositoryId,
         authority.pullRequestNumber,
         authority.expectedDisplayCursor,
@@ -4396,17 +4405,23 @@ export class RepositoryWork extends RepositoryLifecycle {
             }
           : undefined;
       const conflict = subject.conflictingCard;
-      // GitHub runs no pull request workflows while the conflict lasts. A head whose checks are
-      // running or have settled, or whose workflows wait for a maintainer's approval, says
-      // otherwise, so only a head CI has not run for is reported. That is a stored read of the
-      // head's checks, never the lack of one: the conflict can come from a read of the pull
-      // request alone, while every read of its checks fails.
+      const display =
+        subject.kind === "merge_conflict"
+          ? this.readMergeabilityDisplay(subject.repositoryId, subject.pullRequestNumber)
+          : null;
+      // GitHub runs no pull request workflows while the conflict lasts, so the comment is due
+      // only when one read saw both: the conflict, and no check at all on the head. The display
+      // row says so. A row a read of the pull request alone committed does not, and neither
+      // does one whose read found any check, whatever its state. The latest snapshot must
+      // still agree: a later read that found checks, or workflows waiting for a maintainer's
+      // approval, says otherwise.
       const conflicting =
         switchedOn &&
         request &&
         !handReview &&
         conflict !== undefined &&
         conflict.headSha.toLowerCase() === request.head_sha.toLowerCase() &&
+        display?.no_checks === 1 &&
         latest &&
         latest.head_sha.toLowerCase() === request.head_sha.toLowerCase() &&
         latest.status === "PENDING" &&
@@ -4474,10 +4489,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       // Only an explicit MERGEABLE read of the head last asked for counts, and only for as long
       // as the dashboard would count a conflict read at the same time. An invalidation clears
       // the row's head and time and leaves the flag, so the head is what proves a commit.
-      const display =
-        subject.kind === "merge_conflict"
-          ? this.readMergeabilityDisplay(subject.repositoryId, subject.pullRequestNumber)
-          : null;
       const mergeable =
         display &&
         requested &&

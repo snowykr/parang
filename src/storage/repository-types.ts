@@ -1070,9 +1070,10 @@ export interface PullRequestNoticeSubject {
    */
   readonly failing?: Extract<PullRequestNoticeEntry, { kind: "ci_failed" }>;
   /**
-   * The dashboard's CONFLICTING card holds for a waiting request whose head CI has not run
-   * for: the pull request's latest snapshot is of that head, `PENDING` with nothing running
-   * and no workflow waiting for approval. A head with no snapshot is not reported. The card under
+   * The dashboard's CONFLICTING card holds for a waiting request, and the read that stored
+   * the conflict also read the head's checks and found none at all. Nothing stored since says
+   * otherwise: the pull request's latest snapshot is of that head, `PENDING` with nothing
+   * running and no workflow waiting for approval. The card under
    * the tag must be the request waiting for CI, not a review already queued, and no review
    * asked for by hand is queued or running for the request's head.
    */
@@ -1139,6 +1140,11 @@ export interface WaitingMergeabilityObservation {
   readonly baseSha: string | null;
   readonly mergeability: string | null;
   readonly observedAt: string;
+  /**
+   * The same read also read the head's checks and GitHub reported none at all. Left out by a
+   * read of the pull request alone, and by a read that found any check, whatever its state.
+   */
+  readonly noChecks?: boolean;
 }
 
 export interface DashboardConflictingCard extends DashboardCardBase {

@@ -8,7 +8,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
-import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
@@ -110,12 +109,7 @@ function world() {
       signal: new AbortController().signal,
       logger: new StructuredLogger({ write: (entry) => logs.push(entry) }),
     });
-  /**
-   * A request as the daemon's discovery leaves it: asked for, with one stored read of the
-   * head's checks that found none started. `idle: false` leaves the head without any stored
-   * read of its checks.
-   */
-  const request = (number: number, sha: string, idle = true) => {
+  const request = (number: number, sha: string) =>
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -123,8 +117,6 @@ function world() {
       headSha: sha,
       source: "poll",
     });
-    if (idle) observe(number, sha, "PENDING");
-  };
   /** One CI observation of the head, stored now. */
   const observe = (
     number: number,
@@ -190,15 +182,33 @@ function world() {
     if (!captured) throw new Error(`expected pull request ${number} to be waiting on ${sha.slice(0, 7)}`);
     return captured;
   };
-  /** A read, made now, that reports the head CONFLICTING with `base`. */
-  const conflict = (number: number, sha: string, base = baseSha) =>
+  /**
+   * A read, made now, that reports the head CONFLICTING with `base`. Without `noChecks` it is
+   * the conflict as most reads store it: a read of the pull request alone (the display pass),
+   * or a read that found checks on the head, whose CI state `observe` stores.
+   */
+  const tag = (number: number, sha: string, base = baseSha, noChecks = false) =>
     expect(
       repositories.commitWaitingMergeabilityIfCurrent(
         authority(number, sha),
-        { headSha: sha, baseSha: base, mergeability: "CONFLICTING", observedAt: new Date().toISOString() },
+        {
+          headSha: sha,
+          baseSha: base,
+          mergeability: "CONFLICTING",
+          observedAt: new Date().toISOString(),
+          ...(noChecks ? { noChecks: true } : {}),
+        },
         LIFETIME_MS,
       ),
     ).toBe("applied");
+  /**
+   * One read, made now, that found no check at all on the head and reports it CONFLICTING
+   * with `base`: it stores its CI state, then the conflict. This is the production sample.
+   */
+  const conflict = (number: number, sha: string, base = baseSha) => {
+    observe(number, sha, "PENDING");
+    tag(number, sha, base, true);
+  };
   /** A read that explicitly reports the head MERGEABLE, made now unless `observedAt` says otherwise. */
   const mergeable = (number: number, sha: string, observedAt = new Date().toISOString()) =>
     expect(repositories.clearWaitingMergeabilityIfCurrent(authority(number, sha), LIFETIME_MS, observedAt)).toBe(
@@ -215,12 +225,13 @@ function world() {
           base_sha: string | null;
           mergeability: string | null;
           mergeable: number;
+          no_checks: number;
           observed_at: string | null;
           committed_at: string | null;
         },
         [number]
       >(
-        "SELECT head_sha, base_sha, mergeability, mergeable, observed_at, committed_at FROM pull_request_mergeability_display_v1 WHERE pull_request_number = ?",
+        "SELECT head_sha, base_sha, mergeability, mergeable, no_checks, observed_at, committed_at FROM pull_request_mergeability_display_v1 WHERE pull_request_number = ?",
       )
       .get(number);
   const cardKind = (number: number) =>
@@ -262,6 +273,7 @@ function world() {
     manualReviewOnly,
     authority,
     conflict,
+    tag,
     mergeable,
     clear,
     display,
@@ -335,17 +347,19 @@ test("a waiting request whose head conflicts, and for which CI has not run, gets
   }
 });
 
-test("a conflicting head no read of its checks is stored for gets no comment until one is", async () => {
+test("a conflict stored by a read of the pull request alone gets no comment until one read finds the conflict and no checks", async () => {
   const w = world();
   try {
-    // The conflict came from a read of the pull request alone. Nothing is stored about the
-    // head's checks, so "CI has not run" would rest on no read at all.
-    w.request(7, head("a"), false);
-    w.conflict(7, head("a"));
-    // The same next to an older head's snapshot: that read says nothing about this head.
+    // The display pass reads the pull request alone: it stores the conflict and says nothing
+    // about the head's checks.
+    w.request(7, head("a"));
+    w.tag(7, head("a"));
+    // The same next to an earlier read of the checks that found none: that read saw no
+    // conflict, and checks may have started since.
     w.request(8, head("1"));
-    w.request(8, head("2"), false);
-    w.conflict(8, head("2"));
+    w.observe(8, head("1"), "PENDING");
+    w.at("05:48");
+    w.tag(8, head("1"));
     expect([7, 8].map(w.cardKind)).toEqual(["CONFLICTING", "CONFLICTING"]);
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
     await w.pass();
@@ -353,15 +367,23 @@ test("a conflicting head no read of its checks is stored for gets no comment unt
     expect(w.calls).toEqual([]);
     expect(w.notices()).toEqual([]);
 
-    // A read of the head's checks that found none started is stored: the comment is due.
+    // One read finds both on #7: the comment is due, dated by that read.
     w.at("05:50");
-    w.observe(7, head("a"), "PENDING");
+    w.conflict(7, head("a"));
     expect(w.repositories.pullRequestNoticeSubjects().map(({ pullRequestNumber }) => pullRequestNumber)).toEqual([7]);
     await w.pass();
     expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
     expect(w.calls[0]!.body).toBe(
-      body(w.noticeId(FIRST_COMMENT_ID), conflictEntry(head("a"), baseSha, "2026-12-06 05:46 UTC")),
+      body(w.noticeId(FIRST_COMMENT_ID), conflictEntry(head("a"), baseSha, "2026-12-06 05:50 UTC")),
     );
+
+    // The display pass commits the same conflict again: the comment stays as it is.
+    w.at("05:52");
+    w.tag(7, head("a"));
+    w.reset();
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toMatchObject([{ pull_request_number: 7, state: "ACTIVE" }]);
   } finally {
     w.database.close();
   }
@@ -394,41 +416,50 @@ test("every waiting request can get a conflict comment, however many the dashboa
   }
 });
 
-test("a head whose checks are running or whose CI has settled gets no conflict comment", async () => {
+test("a head that carries any check, or whose latest snapshot says otherwise, gets no conflict comment", async () => {
   const w = world();
   try {
     await w.pass();
-    // Checks are running: GitHub did start workflows, so the sentence would be false.
+    // One read found the conflict and checks on the head. Running:
     w.request(1, head("1"));
     w.observe(1, head("1"), "PENDING", [], true);
-    w.conflict(1, head("1"));
-    // CI passed and the review is queued.
+    w.tag(1, head("1"));
+    // passed, and the review is queued:
     w.request(2, head("2"));
     w.observe(2, head("2"), "PASSED");
-    w.conflict(2, head("2"));
-    // No CI, and a read that found no conflict.
+    w.tag(2, head("2"));
+    // or neither passed, failed nor running, as a cancelled run or a missing required check
+    // reads. Workflows did run for this head.
     w.request(3, head("3"));
     w.observe(3, head("3"), "PENDING");
-    w.clear(3, head("3"));
-    // The request's head has an older snapshot, and the latest one is of another head: CI ran for it.
+    w.tag(3, head("3"));
+    // One read found no checks and no conflict.
+    w.request(6, head("8"));
+    w.observe(6, head("8"), "PENDING");
+    w.clear(6, head("8"));
+    // One read found the conflict and no checks, and the latest snapshot is of another head since.
     w.request(4, head("4"));
-    w.observe(4, head("4"), "PENDING", [], true);
-    w.request(4, head("5"));
-    w.request(4, head("4"), false);
     w.conflict(4, head("4"));
+    w.observe(4, head("5"), "PENDING");
     // The request was removed: the conflict is on the card of a review asked for by hand, which is no request.
     w.request(5, head("7"));
     w.manualReviewOnly(5, head("7"), "PENDING");
     w.conflict(5, head("7"));
-    expect([1, 2, 4, 5].map(w.cardKind)).toEqual(["CONFLICTING", "CONFLICTING", "CONFLICTING", "CONFLICTING"]);
+    expect([1, 2, 3, 4, 5].map(w.cardKind)).toEqual([
+      "CONFLICTING",
+      "CONFLICTING",
+      "CONFLICTING",
+      "CONFLICTING",
+      "CONFLICTING",
+    ]);
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
     await w.pass();
     await w.pass();
     expect(w.calls).toEqual([]);
     expect(w.notices()).toEqual([]);
 
-    // A new head whose checks were read, and none had started, is reported whatever the
-    // earlier heads' snapshots say.
+    // A new head on which one read finds the conflict and no checks is reported, whatever
+    // the earlier heads' snapshots say.
     w.request(4, head("6"));
     w.conflict(4, head("6"));
     await w.pass();
@@ -443,7 +474,8 @@ test("a head whose workflows wait for a maintainer's approval gets no conflict c
   const w = world();
   try {
     w.request(7, head("a"));
-    // PENDING with nothing running because GitHub holds the workflows: CI waits for the approval.
+    // One read found the conflict and no checks, because GitHub holds the workflows: CI waits
+    // for the approval.
     const held = (approvalWaiting: boolean) =>
       w.repositories.recordCiAndEnqueue(
         repository.id,
@@ -461,7 +493,7 @@ test("a head whose workflows wait for a maintainer's approval gets no conflict c
         approvalWaiting,
       );
     held(true);
-    w.conflict(7, head("a"));
+    w.tag(7, head("a"), baseSha, true);
     expect(w.cardKind(7)).toBe("CONFLICTING");
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
     await w.pass();
@@ -470,47 +502,9 @@ test("a head whose workflows wait for a maintainer's approval gets no conflict c
 
     // The same head and conflict with no workflow held is reported.
     held(false);
-    w.conflict(7, head("a"));
+    w.tag(7, head("a"), baseSha, true);
     await w.pass();
     expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
-  } finally {
-    w.database.close();
-  }
-});
-
-test("a head whose CI settled under an earlier review policy gets no conflict comment", async () => {
-  const w = world();
-  try {
-    // After a deploy or a settings change the stored read of a head is under the earlier
-    // review policy, and its card falls back to the request waiting for CI until the head is
-    // read again. The checks ran all the same, so "CI has not run" would be false. (Checks
-    // still running always show the CI RUNNING card, under any policy.)
-    const earlier = { reviewConfigId, policyDigest: "f".repeat(64) };
-    const settled: readonly [number, string, "FAILED" | "PASSED"][] = [
-      [1, head("1"), "FAILED"],
-      [3, head("3"), "PASSED"],
-    ];
-    for (const [number, sha, status] of settled) {
-      w.request(number, sha, false);
-      w.repositories.recordCiSnapshot(repository.id, number, sha, status, undefined, false, undefined, earlier);
-      expect({ number, card: w.cardKind(number) }).toEqual({ number, card: "REQUESTED_AWAITING_CI" });
-      w.conflict(number, sha);
-    }
-    w.request(2, head("2"), false);
-    w.repositories.recordCiSnapshot(repository.id, 2, head("2"), "PENDING", undefined, true, undefined, earlier);
-    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 2)).toMatchObject({
-      kind: "QUEUED",
-      gate: { kind: "CI_RUNNING" },
-    });
-    // A read under the earlier policy that found no check started says what the comment says.
-    w.request(4, head("4"), false);
-    w.repositories.recordCiSnapshot(repository.id, 4, head("4"), "PENDING", undefined, false, undefined, earlier);
-    w.conflict(4, head("4"));
-    expect([1, 3, 4].map(w.cardKind)).toEqual(["CONFLICTING", "CONFLICTING", "CONFLICTING"]);
-    expect(w.repositories.pullRequestNoticeSubjects().map(({ pullRequestNumber }) => pullRequestNumber)).toEqual([4]);
-    await w.pass();
-    await w.pass();
-    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 4 }]);
   } finally {
     w.database.close();
   }
@@ -586,9 +580,10 @@ test.each([
 test("settled FAILED CI and a conflict on the same head get the CI-failed comment only", async () => {
   const w = world();
   try {
+    // One read found the failing check and the conflict.
     w.request(7, head("a"));
     w.observe(7, head("a"), "FAILED", ["Test"]);
-    w.conflict(7, head("a"));
+    w.tag(7, head("a"));
     expect(w.cardKind(7)).toBe("CONFLICTING");
     expect(w.repositories.pullRequestNoticeSubjects()).toMatchObject([
       { pullRequestNumber: 7, kind: "ci_failed", failing: { kind: "ci_failed", headSha: head("a") } },
@@ -961,10 +956,13 @@ test("other endings stop tracking a conflict notice without editing the comment"
     ["repository disabled", (w) => w.repositories.upsertRepository({ ...repository, enabled: false })],
     ["passed CI no longer required", (w) => w.repositories.upsertRepository({ ...repository, requirePassedCi: false })],
     [
+      // A review asked for by hand after the comment, then stopped from the dashboard.
       "operator stop",
       (w) => {
+        w.queueManualReview(7, head("a"), "PENDING");
         const job = w.database.sqlite.query<{ id: string }, []>("SELECT id FROM review_jobs").get()!;
         expect(w.repositories.cancelReviewJobById(job.id, "cancelled_by_dashboard")).toBe("cancelled");
+        expect(w.cardKind(7)).toBe("INACTIVE");
       },
     ],
   ];
@@ -972,11 +970,6 @@ test("other endings stop tracking a conflict notice without editing the comment"
     const w = world();
     try {
       w.request(7, head("a"));
-      // A review queued for the head whose checks were then reset is waiting on CI again.
-      if (label === "operator stop") {
-        w.observe(7, head("a"), "PASSED");
-        w.observe(7, head("a"), "PENDING");
-      }
       w.conflict(7, head("a"));
       await w.pass();
       expect({ label, notices: w.notices() }).toMatchObject({ label, notices: [{ state: "ACTIVE" }] });
@@ -1563,15 +1556,15 @@ async function runtimeWorld() {
     headRefOid: string;
     fail: boolean;
     failChecks: boolean;
-    check: { state: string; bucket: string; running: boolean };
+    checks: { state: string; bucket: string; running: boolean; needsHuman?: boolean }[];
   } = {
     mergeable: "CONFLICTING",
     headRefOid: head("a"),
     fail: false,
     // Only the read that also asks for the head's checks fails; the pull request alone is readable.
     failChecks: false,
-    // No check has started: what GitHub reports while the pull request conflicts.
-    check: { state: "PENDING", bucket: "pending", running: false },
+    // No check at all: what GitHub reports for the head while the pull request conflicts.
+    checks: [],
   };
   const pullRequest = () => {
     if (github.fail) throw new Error("fixture read unavailable");
@@ -1601,7 +1594,7 @@ async function runtimeWorld() {
       const observed = pullRequest();
       return {
         pullRequest: observed,
-        checks: [{ name: "CI", ...github.check, link: null }],
+        checks: github.checks.map((check) => ({ name: "CI", link: null, ...check })),
         description: createDescriptionObservationV1(observed),
         mergeabilityObservedAt: new Date().toISOString(),
       };
@@ -1626,8 +1619,17 @@ async function runtimeWorld() {
   });
   const stored = () =>
     database.sqlite
-      .query<{ head_sha: string | null; mergeability: string | null; mergeable: number; observed_at: string }, []>(
-        "SELECT head_sha, mergeability, mergeable, observed_at FROM pull_request_mergeability_display_v1 WHERE pull_request_number = 7",
+      .query<
+        {
+          head_sha: string | null;
+          mergeability: string | null;
+          mergeable: number;
+          no_checks: number;
+          observed_at: string;
+        },
+        []
+      >(
+        "SELECT head_sha, mergeability, mergeable, no_checks, observed_at FROM pull_request_mergeability_display_v1 WHERE pull_request_number = 7",
       )
       .get();
   /** Each way the runtime reads a waiting head's mergeability. */
@@ -1680,15 +1682,22 @@ async function runtimeWorld() {
   return { database, repositories, runtime, github, stored, reads, comments, calls, startDaemon, snapshots };
 }
 
-test("a read that returns MERGEABLE is stored as an explicit one; UNKNOWN, a failed read and a conflict are not", async () => {
+test("a read that returns MERGEABLE is stored as an explicit one; UNKNOWN, a failed read and a conflict are not; no flag says the head has no checks then", async () => {
   for (const path of ["the display pass", "a CI read", "a batched CI read"] as const) {
     const w = await runtimeWorld();
     try {
       const read = w.reads[path];
       await read();
+      // GitHub reports no check for the head. Only a read that asked for them can say so.
       expect({ path, row: w.stored() }).toEqual({
         path,
-        row: { head_sha: head("a"), mergeability: "CONFLICTING", mergeable: 0, observed_at: START },
+        row: {
+          head_sha: head("a"),
+          mergeability: "CONFLICTING",
+          mergeable: 0,
+          no_checks: path === "the display pass" ? 0 : 1,
+          observed_at: START,
+        },
       });
 
       setSystemTime(new Date("2026-12-06T05:50:00.000Z"));
@@ -1696,7 +1705,13 @@ test("a read that returns MERGEABLE is stored as an explicit one; UNKNOWN, a fai
       await read();
       expect({ path, row: w.stored() }).toEqual({
         path,
-        row: { head_sha: head("a"), mergeability: null, mergeable: 1, observed_at: "2026-12-06T05:50:00.000Z" },
+        row: {
+          head_sha: head("a"),
+          mergeability: null,
+          mergeable: 1,
+          no_checks: 0,
+          observed_at: "2026-12-06T05:50:00.000Z",
+        },
       });
 
       // GitHub is computing again: the row keeps the head and says nothing.
@@ -1751,18 +1766,18 @@ test("a conflict read is stored only together with the CI state of the same read
       const w = await runtimeWorld();
       try {
         // This read finds the conflict, and checks that did run for the head.
-        w.github.check = check;
+        w.github.checks = [check];
         const observation = await read(w);
         expect({ path, seen, conflict: observation?.waitingMergeability?.observation.mergeability }).toEqual({
           path,
           seen,
           conflict: "CONFLICTING",
         });
-        // Before it is stored, another read of the pull request stores that no check has started.
+        // Before it is stored, another read of the pull request stores its own CI state.
         w.repositories.recordCiAndEnqueue(repository.id, 7, head("a"), "PENDING");
         store(w.repositories, observation!);
-        // Its CI state is dropped as stale. Its conflict next to the other read's CI state would
-        // say "conflicting, and CI has not run", which neither read saw.
+        // Its CI state is dropped as stale, and its conflict with it: the two stored together
+        // would be what neither read saw.
         expect({ path, seen, snapshots: snapshots(w) }).toEqual({
           path,
           seen,
@@ -1797,32 +1812,74 @@ test("a conflict read is stored only together with the CI state of the same read
   }
 });
 
-test("a review already queued whose head is read again with no check started gets no conflict comment", async () => {
+test("only a read of the head's checks that finds none at all marks its conflict, whatever the checks it finds add up to", async () => {
+  const found: readonly [string, { state: string; bucket: string; running: boolean; needsHuman?: boolean }][] = [
+    // Neither passed, failed nor running: the CI state is PENDING with nothing running, as for no checks.
+    ["a cancelled run", { state: "CANCELLED", bucket: "cancel", running: false }],
+    // Left out of the CI state, which then reads as for no checks; the check is there all the same.
+    ["a failed check that needs a human", { state: "FAILURE", bucket: "fail", running: false, needsHuman: true }],
+    ["a failed check", { state: "FAILURE", bucket: "fail", running: false }],
+    ["a running check", { state: "IN_PROGRESS", bucket: "pending", running: true }],
+  ];
+  const conflictSubjects = (w: Awaited<ReturnType<typeof runtimeWorld>>) =>
+    w.repositories.pullRequestNoticeSubjects().filter(({ kind }) => kind === "merge_conflict");
+  for (const path of ["a CI read", "a batched CI read"] as const) {
+    for (const [seen, check] of found) {
+      const w = await runtimeWorld();
+      try {
+        w.github.checks = [check];
+        // Twice, so a card the first read's CI state changed is tagged by the second.
+        await w.reads[path]();
+        await w.reads[path]();
+        expect({ path, seen, row: w.stored() }).toMatchObject({
+          path,
+          seen,
+          row: { head_sha: head("a"), mergeability: "CONFLICTING", no_checks: 0 },
+        });
+        expect({ path, seen, subjects: conflictSubjects(w) }).toEqual({ path, seen, subjects: [] });
+
+        // The checks are gone from the head (a new fixture state, not something GitHub does):
+        // the same read path marks its conflict, and the comment is due.
+        w.github.checks = [];
+        await w.reads[path]();
+        if (seen === "a cancelled run" || seen === "a failed check that needs a human") {
+          expect({ path, seen, row: w.stored() }).toMatchObject({ path, seen, row: { no_checks: 1 } });
+          expect({ path, seen, subjects: conflictSubjects(w) }).toMatchObject({
+            path,
+            seen,
+            subjects: [{ conflicting: { headSha: head("a"), baseSha } }],
+          });
+        }
+      } finally {
+        w.database.close();
+      }
+    }
+  }
+});
+
+test("the display pass commits the conflict again without the mark, and the next read of the checks restores it", async () => {
   const w = await runtimeWorld();
   try {
-    // CI passed, and the production dispatcher queued the review: the card is the review's.
-    w.github.check = { state: "SUCCESS", bucket: "pass", running: false };
-    w.github.mergeable = "MERGEABLE";
-    const passed = await w.runtime.refreshCi(repository, 7, head("a"), false, {
-      waitingMergeabilityLifetimeMs: LIFETIME_MS,
-    });
-    await createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest())(passed!);
-    const card = () => w.repositories.dashboardStatus().cards.find(({ pullRequestNumber }) => pullRequestNumber === 7);
-    expect(card()).toMatchObject({ kind: "QUEUED", jobId: expect.any(String) });
-
-    // A check of the same head is asked for again and has not started, and the pull request conflicts.
-    w.github.check = { state: "PENDING", bucket: "pending", running: false };
-    w.github.mergeable = "CONFLICTING";
+    const subjects = () =>
+      w.repositories.pullRequestNoticeSubjects().map(({ conflicting }) => conflicting !== undefined);
     await w.reads["a CI read"]();
-    expect(w.snapshots()).toEqual([
-      { status: "PASSED", running: 0 },
-      { status: "PENDING", running: 0 },
-    ]);
-    // The tag is on the queued review's card, not on a request waiting for CI.
-    expect(card()).toMatchObject({ kind: "CONFLICTING", jobId: expect.any(String) });
-    expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
-    await w.runtime.processPullRequestNotices!(new AbortController().signal);
-    expect(w.calls).toEqual([]);
+    expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1 });
+    expect(subjects()).toEqual([true]);
+
+    // A pass that does not read this head's checks reads its pull request alone.
+    setSystemTime(new Date("2026-12-06T05:48:30.000Z"));
+    await w.reads["the display pass"]();
+    expect(w.stored()).toMatchObject({
+      mergeability: "CONFLICTING",
+      no_checks: 0,
+      observed_at: "2026-12-06T05:48:30.000Z",
+    });
+    expect(subjects()).toEqual([]);
+
+    setSystemTime(new Date("2026-12-06T05:50:30.000Z"));
+    await w.reads["a batched CI read"]();
+    expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1 });
+    expect(subjects()).toEqual([true]);
   } finally {
     w.database.close();
   }
@@ -1917,7 +1974,7 @@ test("the daemon's passes post no conflict comment while every read of the head'
   }
 });
 
-test("migration 105 adds the explicit-MERGEABLE flag, 0 on existing rows, and leaves migrations 100 to 104 as they were", async () => {
+test("migration 105 adds the two notice flags, 0 on existing rows, and leaves migrations 100 to 104 as they were", async () => {
   expect(SCHEMA_VERSION).toBe(105);
   expect(migrations.filter(({ version }) => version >= 100).map(({ version }) => version)).toEqual([
     100, 101, 102, 103, 104, 105,
@@ -1935,9 +1992,15 @@ test("migration 105 adds the explicit-MERGEABLE flag, 0 on existing rows, and le
     103: "883b70bfad68aaea4e735e978ee0110a334feab8e51d3554d5f1a0e1f571d52b",
     104: "336293c6c52d7654533cbb4db7ea997ca8dacf70933c4b6b2ddd139d3d2c8eb8",
   });
-  expect(migrations.find(({ version }) => version === 105)!.sql).toBe(
+  expect(
+    migrations
+      .find(({ version }) => version === 105)!
+      .sql.split("\n")
+      .filter((line) => line !== ""),
+  ).toEqual([
     "ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN mergeable INTEGER NOT NULL DEFAULT 0 CHECK (mergeable IN (0, 1));",
-  );
+    "ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN no_checks INTEGER NOT NULL DEFAULT 0 CHECK (no_checks IN (0, 1));",
+  ]);
 
   const root = await mkdtemp(join(tmpdir(), "parang-v105-mergeable-flag-migration-"));
   const path = join(root, "parang.sqlite");
@@ -2014,6 +2077,7 @@ test("migration 105 adds the explicit-MERGEABLE flag, 0 on existing rows, and le
       columnsBefore = columns(legacy);
       objectsBefore = schemaObjects(legacy);
       expect(columnsBefore).not.toContain("mergeable");
+      expect(columnsBefore).not.toContain("no_checks");
       legacy.exec("COMMIT");
     } finally {
       legacy.close();
@@ -2023,43 +2087,65 @@ test("migration 105 adds the explicit-MERGEABLE flag, 0 on existing rows, and le
     try {
       const sqlite = migrated.sqlite;
       expect(sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 105 });
-      // One column more, at the end; every other row value and every other schema object is as it was.
-      expect(columns(sqlite)).toEqual([...columnsBefore, "mergeable"]);
-      expect(rows(sqlite)).toEqual(before.map((row) => ({ ...row, mergeable: 0 })));
+      // Two columns more, at the end; every other row value and every other schema object is as it was.
+      expect(columns(sqlite)).toEqual([...columnsBefore, "mergeable", "no_checks"]);
+      expect(rows(sqlite)).toEqual(before.map((row) => ({ ...row, mergeable: 0, no_checks: 0 })));
       expect(schemaObjects(sqlite)).toEqual(objectsBefore);
       expect(
         sqlite
           .query<{ name: string; notnull: number; dflt_value: string | null; type: string }, []>(
-            "SELECT name, \"notnull\", dflt_value, type FROM pragma_table_info('pull_request_mergeability_display_v1') WHERE name = 'mergeable'",
+            "SELECT name, \"notnull\", dflt_value, type FROM pragma_table_info('pull_request_mergeability_display_v1') WHERE name IN ('mergeable', 'no_checks') ORDER BY cid",
           )
-          .get(),
-      ).toEqual({ name: "mergeable", notnull: 1, dflt_value: "0", type: "INTEGER" });
+          .all(),
+      ).toEqual([
+        { name: "mergeable", notnull: 1, dflt_value: "0", type: "INTEGER" },
+        { name: "no_checks", notnull: 1, dflt_value: "0", type: "INTEGER" },
+      ]);
 
-      // The flag is 0 or 1; every write of the row still needs a new cursor.
-      const flag = (value: number | null) =>
-        sqlite
-          .query(
-            "UPDATE pull_request_mergeability_display_v1 SET display_cursor = lower(hex(randomblob(16))), mergeable = ? WHERE pull_request_number = 8",
-          )
-          .run(value);
-      expect(() => flag(2)).toThrow(/CHECK constraint failed/);
-      expect(() => flag(null)).toThrow(/NOT NULL constraint failed/);
-      expect(() => sqlite.exec("UPDATE pull_request_mergeability_display_v1 SET mergeable = 1")).toThrow(
-        /mergeability display writes require a new committed cursor/,
-      );
-      flag(1);
-      expect(rows(sqlite)).toMatchObject([{ mergeable: 0 }, { mergeable: 1 }, { mergeable: 0 }]);
+      // Each flag is 0 or 1; every write of the row still needs a new cursor.
+      for (const column of ["mergeable", "no_checks"] as const) {
+        const flag = (value: number | null) =>
+          sqlite
+            .query(
+              `UPDATE pull_request_mergeability_display_v1 SET display_cursor = lower(hex(randomblob(16))), ${column} = ? WHERE pull_request_number = 8`,
+            )
+            .run(value);
+        expect(() => flag(2)).toThrow(/CHECK constraint failed/);
+        expect(() => flag(null)).toThrow(/NOT NULL constraint failed/);
+        expect(() => sqlite.exec(`UPDATE pull_request_mergeability_display_v1 SET ${column} = 1`)).toThrow(
+          /mergeability display writes require a new committed cursor/,
+        );
+        flag(1);
+        expect(rows(sqlite)).toMatchObject([{ [column]: 0 }, { [column]: 1 }, { [column]: 0 }]);
+      }
       // Today's code commits onto the migrated rows: the tombstone of pull request 9 takes an explicit read.
       setSystemTime(new Date(timestamp));
       const repositories = new Repositories(migrated);
       const waiting = repositories.captureWaitingMergeabilityAuthority(repository.id, 9, head("a"));
       if (!waiting) throw new Error("expected the migrated request to be a waiting display candidate");
       expect(repositories.clearWaitingMergeabilityIfCurrent(waiting, LIFETIME_MS, timestamp)).toBe("applied");
-      expect(rows(sqlite)[2]).toMatchObject({ head_sha: head("a"), mergeable: 1, observed_at: timestamp });
+      expect(rows(sqlite)[2]).toMatchObject({
+        head_sha: head("a"),
+        mergeable: 1,
+        no_checks: 0,
+        observed_at: timestamp,
+      });
+      // And a read that finds the conflict and no checks on it.
+      const conflicted = repositories.captureWaitingMergeabilityAuthority(repository.id, 9, head("a"));
+      if (!conflicted) throw new Error("expected the migrated request to stay a waiting display candidate");
+      expect(
+        repositories.commitWaitingMergeabilityIfCurrent(
+          conflicted,
+          { headSha: head("a"), baseSha, mergeability: "CONFLICTING", observedAt: timestamp, noChecks: true },
+          LIFETIME_MS,
+        ),
+      ).toBe("applied");
+      expect(rows(sqlite)[2]).toMatchObject({ mergeability: "CONFLICTING", mergeable: 0, no_checks: 1 });
       expect(sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
 
       // What the fixtures of older schemas do to undo it.
+      sqlite.exec("ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN no_checks");
       sqlite.exec("ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN mergeable");
       expect(columns(sqlite)).toEqual(columnsBefore);
     } finally {
@@ -2070,8 +2156,9 @@ test("migration 105 adds the explicit-MERGEABLE flag, 0 on existing rows, and le
   }
 });
 
-test("the dashboard card and the display polling order do not read the flag", () => {
-  // Two worlds that differ only in whether pull request 2's clear was an explicit MERGEABLE read.
+test("the dashboard card and the display polling order do not read the flags", () => {
+  // Two worlds that differ only in the flags: whether pull request 2's clear was an explicit
+  // MERGEABLE read, and whether the read of pull request 1's conflict found no checks.
   const snapshot = (explicit: boolean) => {
     const w = world();
     try {
@@ -2079,7 +2166,9 @@ test("the dashboard card and the display polling order do not read the flag", ()
       w.observe(3, head("3"), "FAILED", ["Test"]);
       w.clear(3, head("3"));
       w.at("05:47");
-      w.conflict(1, head("1"));
+      w.observe(1, head("1"), "PENDING");
+      w.tag(1, head("1"), baseSha, explicit);
+      expect(w.display(1)).toMatchObject({ mergeability: "CONFLICTING", no_checks: explicit ? 1 : 0 });
       // The last commit, with the shortest lifetime: it moves up the polling order once it expires.
       w.at("05:48");
       expect(

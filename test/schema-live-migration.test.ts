@@ -28,8 +28,11 @@ const COMPLETED_REVIEW_DISPLAY_TRIGGERS = [
   "completed_review_snapshots_mergeability_display_insert",
   "completed_review_snapshots_mergeability_display_delete",
 ] as const;
-/** Undoes migration 105 on a database at today's schema: the explicit-MERGEABLE flag gone. */
-const UNDO_V105_SQL = "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN mergeable;";
+/** Undoes migration 105 on a database at today's schema: its two notice flags gone. */
+const UNDO_V105_SQL = [
+  "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN no_checks;",
+  "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN mergeable;",
+].join("\n");
 /** Undoes migration 104 on a database at schema 104: migration 100's two triggers back, the expiry column gone. */
 const UNDO_V104_SQL = [
   ...COMPLETED_REVIEW_DISPLAY_TRIGGERS.map((name) => {
@@ -2385,9 +2388,11 @@ test("v104 leaves existing display rows without an expiry and makes only the com
       expect(sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
         version: SCHEMA_VERSION,
       });
-      // Migration 105 then adds its flag, 0 on every existing row.
-      expect(columns(sqlite)).toEqual([...columnsBefore, "expires_at", "mergeable"]);
-      expect(display(sqlite)).toEqual(displayBefore.map((row) => ({ ...row, expires_at: null, mergeable: 0 })));
+      // Migration 105 then adds its two flags, 0 on every existing row.
+      expect(columns(sqlite)).toEqual([...columnsBefore, "expires_at", "mergeable", "no_checks"]);
+      expect(display(sqlite)).toEqual(
+        displayBefore.map((row) => ({ ...row, expires_at: null, mergeable: 0, no_checks: 0 })),
+      );
 
       // Only the two triggers changed, and only by their condition.
       const triggersAfter = triggers(sqlite);
