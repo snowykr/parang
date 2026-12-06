@@ -1,9 +1,11 @@
 // CI-failed PR notices (#216): one editable issue comment per waiting pull request whose CI
 // failed, rendered only from the stored row and corrected as the state changes.
 import { expect, test } from "bun:test";
+import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
-import { createGhGateway } from "../src/github-user/gh-gateway.js";
+import { createGhGateway, type GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { StructuredLogger } from "../src/observability/logger.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
@@ -410,6 +412,28 @@ test("Fixed names no review state when the review of the passing head failed or 
     } finally {
       w.database.close();
     }
+  }
+});
+
+test("a Stop of the review of a head whose CI passed still writes Fixed first", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.observe(7, head("a"), "FAILED", ["Test"]);
+    await w.pass();
+    w.request(7, head("c"));
+    w.observe(7, head("c"), "PASSED", [], false, "2026-12-06T06:10:00.000Z");
+    const job = w.database.sqlite.query<{ id: string }, []>("SELECT id FROM review_jobs").get()!;
+    expect(w.repositories.cancelReviewJobById(job.id, "cancelled_by_dashboard")).toBe("cancelled");
+    w.reset();
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch"]);
+    expect(w.comments[0]!.body).toContain(
+      `\n\n**Fixed.** CI passed on \`ccccccc\` (observed 2026-12-06 06:10 UTC).\n\n${FOOTER}`,
+    );
+    expect(w.notices()).toMatchObject([{ state: "RESOLVED", closed_reason: "fixed" }]);
+  } finally {
+    w.database.close();
   }
 });
 
@@ -822,6 +846,110 @@ test("a rate-limited notice write waits for its own gate and never blocks discov
     await runtime.discoverOpenPullRequests!(repository);
     expect(calls).toEqual(["post", "list"]);
     expect(database.sqlite.query("SELECT state FROM pull_request_notices_v1").all()).toEqual([{ state: "POSTING" }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("a PR already failing at the upgrade is commented on once a poll pass reads its CI again", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  repositories.upsertRepository(repository);
+  const requestEpoch = "2026-12-01T00:00:00.000Z";
+  const pullRequest = {
+    number: 7,
+    headRefOid: head("a"),
+    baseRefOid: baseSha,
+    baseRefName: "main",
+    title: "Failing fixture",
+    body: "Failing fixture body",
+    authorLogin: "contributor",
+    requestedReviewers: ["reviewer"],
+    state: "OPEN" as const,
+    isDraft: false,
+    mergeable: "MERGEABLE" as const,
+  };
+  const posts: string[] = [];
+  let ciReads = 0;
+  const gateway = {
+    verifyUser: async () => ({ id: PUBLISHER, login: "reviewer" }),
+    getPullRequest: async () => pullRequest,
+    getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestEpoch }],
+    getPullRequestReviews: async () => [],
+    getCoherentPullRequestObservation: async () => {
+      ciReads += 1;
+      return {
+        pullRequest,
+        checks: [{ name: "Test", state: "FAILURE", bucket: "fail", running: false, link: null }],
+        description: createDescriptionObservationV1(pullRequest),
+        mergeabilityObservedAt: new Date().toISOString(),
+      };
+    },
+    createIssueComment: async (_pr: unknown, body: string) => {
+      posts.push(body);
+      return FIRST_COMMENT_ID;
+    },
+    updateIssueComment: async () => {
+      throw new Error("the first comment needs no edit");
+    },
+    listIssueComments: async () => [],
+  } as unknown as GhGateway;
+  try {
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    // What a daemon from before schema 103 leaves: a waiting request whose settled FAILED
+    // snapshot carries no check names.
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head("a"),
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    repositories.recordCiAndEnqueue(repository.id, 7, head("a"), "FAILED", undefined, identity, false, false, 0);
+    expect(database.sqlite.query("SELECT status, failed_checks_json FROM ci_snapshots").all()).toEqual([
+      { status: "FAILED", failed_checks_json: null },
+    ]);
+    // Without names there is nothing true to say yet.
+    await runtime.processPullRequestNotices!(new AbortController().signal);
+    expect(posts).toEqual([]);
+    expect(database.sqlite.query("SELECT id FROM pull_request_notices_v1").all()).toEqual([]);
+
+    // The daemon's own passes: an unchanged failing head is read again, its names are stored
+    // with the new snapshot, and the notice step of that same pass comments.
+    const lifecycle = startDaemonLifecycle(repositories, {
+      reconciliationIntervalMs: 120_000,
+      refreshCi: runtime.refreshCi,
+      refreshCiBatch: runtime.refreshCiBatch!,
+      refreshWaitingMergeability: runtime.refreshWaitingMergeability!,
+      processPullRequestNotices: runtime.processPullRequestNotices!,
+    });
+    try {
+      await lifecycle.startupReady;
+      let passes = 0;
+      while (posts.length === 0 && passes < 8) {
+        passes += 1;
+        await lifecycle.refresh();
+      }
+      expect({ passes, ciReads, posts: posts.length }).toEqual({ passes: 0, ciReads: 1, posts: 1 });
+      expect(posts[0]).toContain("- Failing checks: <code>Test</code>");
+      expect(posts[0]).toContain("- Head: `aaaaaaa`");
+      expect(
+        database.sqlite.query("SELECT failed_checks_json FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+      ).toEqual({ failed_checks_json: JSON.stringify({ names: ["Test"], total: 1 }) });
+      // Later passes read the head again and say nothing new.
+      await lifecycle.refresh();
+      await lifecycle.refresh();
+      expect(posts).toHaveLength(1);
+    } finally {
+      await lifecycle();
+    }
   } finally {
     database.close();
   }
