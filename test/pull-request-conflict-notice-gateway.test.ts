@@ -70,7 +70,8 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
   };
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
-  repositories.upsertRepository({ ...settings, reviewConfigId: policyReviewConfigId(settings, "github.com") });
+  const reviewConfigId = policyReviewConfigId(settings, "github.com");
+  repositories.upsertRepository({ ...settings, reviewConfigId });
   const comments: { id: number; number: number; body: string }[] = [];
   const writes: string[] = [];
   /** Reads that asked GitHub for a head's checks, per pull request. */
@@ -230,6 +231,28 @@ async function world(pulls: Record<number, Remote>, requiredCiChecks?: readonly 
     checksReads: (numbers: readonly number[]) => numbers.map((number) => checksReads.get(number) ?? 0),
     unexpected,
     diagnostics,
+    /** A review of the head asked for by hand: it is queued whatever CI says. */
+    queueManualReview: (number: number) =>
+      repositories.recordCiAndEnqueue(
+        settings.id,
+        number,
+        pulls[number]!.head,
+        "PENDING",
+        undefined,
+        {
+          baseSha: BASE,
+          reviewConfigId,
+          policyDigest: settings.policyDigest,
+          observedDescriptionDigest: "d".repeat(64),
+          projectionDigest: "e".repeat(64),
+        },
+        false,
+        false,
+        0,
+        undefined,
+        undefined,
+        "manual",
+      ),
     /** The next periodic pass, at `time` of the fixture's day. */
     pass: async (time: string) => {
       setSystemTime(new Date(`2026-12-06T${time}.000Z`));
@@ -424,6 +447,31 @@ test("a queued review whose reviewer is asked again while every read of the chec
     ]);
   } finally {
     await w.close();
+  }
+});
+
+test("a head a review asked for by hand is queued for gets no conflict comment, also once the reviewer is asked again", async () => {
+  for (const askedAgain of [false, true]) {
+    const pulls: Record<number, Remote> = { 7: { head: head("a"), mergeable: "MERGEABLE", rollup: null } };
+    const w = await world(pulls);
+    try {
+      expect(w.ciStates(7)).toEqual(["PENDING/0"]);
+      w.queueManualReview(7);
+      expect(w.jobs()).toEqual(["manual QUEUED"]);
+      if (askedAgain) pulls[7]!.requestedAt = "2026-12-06T05:47:00Z";
+      // The head has no check and now conflicts: the review asked for by hand runs all the same.
+      pulls[7]!.mergeable = "CONFLICTING";
+      for (const time of ["05:48:30", "05:50:30", "05:52:30"]) await w.pass(time);
+      expect({ askedAgain, card: w.card(7), jobs: w.jobs() }).toEqual({
+        askedAgain,
+        card: "CONFLICTING",
+        jobs: ["manual QUEUED"],
+      });
+      expect({ askedAgain, writes: w.writes, notices: w.notices() }).toEqual({ askedAgain, writes: [], notices: [] });
+      expect({ unexpected: w.unexpected, diagnostics: w.diagnostics }).toEqual({ unexpected: [], diagnostics: [] });
+    } finally {
+      await w.close();
+    }
   }
 });
 
