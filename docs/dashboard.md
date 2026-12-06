@@ -18,7 +18,7 @@ A fresh final authenticated GitHub read reporting `CONFLICTING` for the exact cu
 
 This is display-only: it changes neither CI status nor review admission or execution gates, and a queued job's public state remains `QUEUED`. `UNKNOWN`, computing, read errors, a missing observation timestamp, stale evidence or a head, base, request or policy change clears the conflict indication rather than retaining an unproven conflict. Normal review coverage and publication behavior are unchanged.
 
-The observation has a fixed **120,000 ms (two-minute)** freshness ceiling, derived from four 30,000 ms polling cadences, not a promise to revisit every PR within that time. Backlog, coalescing and rate-limit gates do not extend it; an expired indication disappears until fresh positive evidence arrives. There is no configurable TTL.
+A conflict the daemon has committed stays on the card for four of its poll intervals, counted from the read that found it: **eight minutes** at the default `PARANG_POLL_INTERVAL_MS` of 120,000 ms. The daemon normally reads a waiting PR again well within that time, so the tag stays for as long as the PR conflicts, and a read that finds no conflict, a new head or a new base removes it at once. The lifetime is not a promise to revisit every PR within it. Backlog, coalescing and rate-limit gates do not extend it; an indication whose lifetime has ended disappears until fresh positive evidence arrives. A read is committed only while it is less than 120,000 ms old. `parang status` shows the same card as the dashboard. There is no configurable TTL.
 
 ## CI approval waiting
 

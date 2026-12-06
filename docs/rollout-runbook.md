@@ -1926,7 +1926,9 @@ fences and the schemas 98–99 blocked-notice behavior above are unchanged.
 Positive evidence has a strict **120-second (120000 ms)** freshness ceiling derived
 from four 30000 ms polling cadences, not a guarantee to revisit every PR within two
 minutes. Backlog, coalescing and rate-limit gates cannot extend that ceiling. There
-is no TTL setting. `UNKNOWN`, computing, errors, missing timestamps, stale evidence
+is no TTL setting. Since schema 104 that ceiling is the age up to which a read is
+committed; a committed observation stays for four of the daemon's poll intervals
+(see `docs/dashboard.md`), and rows committed before schema 104 keep the ceiling. `UNKNOWN`, computing, errors, missing timestamps, stale evidence
 and head/base/request/policy changes clear the indication rather than proving a
 conflict. Effective request-only visibility changes also invalidate it, including
 ABA transitions that return to the previous visible value.
