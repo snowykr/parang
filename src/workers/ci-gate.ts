@@ -89,9 +89,10 @@ export function captureWaitingMergeability(
 }
 
 /**
- * Commits the conflict a read found. Call it only once the CI state of the same read is
- * stored: a read whose CI state was dropped as stale must not leave its conflict next to the
- * CI state of another read, where the two together could say what neither read saw.
+ * Commits the conflict a read found. For a read that also read the head's checks, call it
+ * only once that CI state is stored: a read whose CI state was dropped as stale must not
+ * leave its conflict next to the CI state of another read, where the two together could say
+ * what neither read saw.
  */
 export function persistWaitingMergeability(repositories: Repositories, observation: CiObservation): void {
   if (!observation.waitingMergeability) return;

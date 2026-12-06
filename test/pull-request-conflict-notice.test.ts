@@ -8,6 +8,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
@@ -109,7 +110,12 @@ function world() {
       signal: new AbortController().signal,
       logger: new StructuredLogger({ write: (entry) => logs.push(entry) }),
     });
-  const request = (number: number, sha: string) =>
+  /**
+   * A request as the daemon's discovery leaves it: asked for, with one stored read of the
+   * head's checks that found none started. `idle: false` leaves the head without any stored
+   * read of its checks.
+   */
+  const request = (number: number, sha: string, idle = true) => {
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -117,6 +123,8 @@ function world() {
       headSha: sha,
       source: "poll",
     });
+    if (idle) observe(number, sha, "PENDING");
+  };
   /** One CI observation of the head, stored now. */
   const observe = (
     number: number,
@@ -283,50 +291,79 @@ const body = (id: string, ...entries: string[]) =>
   [...entries, FOOTER, `<!-- parang:pr-notice.v1:${id} -->`].join("\n\n");
 
 test("a waiting request whose head conflicts, and for which CI has not run, gets one comment", async () => {
-  for (const ci of ["no snapshot of the head", "PENDING with nothing running"] as const) {
-    const w = world();
-    try {
-      w.request(7, head("a"));
-      // The production sample: the latest snapshot is PENDING with running 0, the display row CONFLICTING.
-      if (ci === "PENDING with nothing running") w.observe(7, head("a"), "PENDING");
-      w.conflict(7, head("a"));
-      // The pass runs a few minutes after the read: the entry is dated by the read.
-      w.at("05:50");
-      expect(w.cardKind(7)).toBe("CONFLICTING");
-      expect(w.repositories.pullRequestNoticeSubjects()).toEqual([
-        {
-          repositoryId: repository.id,
-          owner: "acme",
-          name: "widget",
-          pullRequestNumber: 7,
-          kind: "merge_conflict",
-          conflicting: { kind: "merge_conflict", headSha: head("a"), baseSha, observedAt: START },
-        },
-      ]);
-      await w.pass();
-      expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
-      expect(w.calls[0]!.body).toBe(
-        body(w.noticeId(FIRST_COMMENT_ID), conflictEntry(head("a"), baseSha, "2026-12-06 05:46 UTC")),
-      );
-      expect(w.notices()).toEqual([
-        {
-          pull_request_number: 7,
-          kind: "merge_conflict",
-          state: "ACTIVE",
-          comment_id: FIRST_COMMENT_ID,
-          closed_reason: null,
-        },
-      ]);
+  const w = world();
+  try {
+    // The production sample: the latest snapshot is PENDING with running 0, the display row CONFLICTING.
+    w.request(7, head("a"));
+    w.conflict(7, head("a"));
+    // The pass runs a few minutes after the read: the entry is dated by the read.
+    w.at("05:50");
+    expect(w.cardKind(7)).toBe("CONFLICTING");
+    expect(w.repositories.pullRequestNoticeSubjects()).toEqual([
+      {
+        repositoryId: repository.id,
+        owner: "acme",
+        name: "widget",
+        pullRequestNumber: 7,
+        kind: "merge_conflict",
+        conflicting: { kind: "merge_conflict", headSha: head("a"), baseSha, observedAt: START },
+      },
+    ]);
+    await w.pass();
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
+    expect(w.calls[0]!.body).toBe(
+      body(w.noticeId(FIRST_COMMENT_ID), conflictEntry(head("a"), baseSha, "2026-12-06 05:46 UTC")),
+    );
+    expect(w.notices()).toEqual([
+      {
+        pull_request_number: 7,
+        kind: "merge_conflict",
+        state: "ACTIVE",
+        comment_id: FIRST_COMMENT_ID,
+        closed_reason: null,
+      },
+    ]);
 
-      // Idle and repeated passes call nothing.
-      w.reset();
-      await w.pass();
-      await w.pass();
-      expect({ ci, calls: w.calls }).toEqual({ ci, calls: [] });
-      expect(w.notices()).toHaveLength(1);
-    } finally {
-      w.database.close();
-    }
+    // Idle and repeated passes call nothing.
+    w.reset();
+    await w.pass();
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toHaveLength(1);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a conflicting head no read of its checks is stored for gets no comment until one is", async () => {
+  const w = world();
+  try {
+    // The conflict came from a read of the pull request alone. Nothing is stored about the
+    // head's checks, so "CI has not run" would rest on no read at all.
+    w.request(7, head("a"), false);
+    w.conflict(7, head("a"));
+    // The same next to an older head's snapshot: that read says nothing about this head.
+    w.request(8, head("1"));
+    w.request(8, head("2"), false);
+    w.conflict(8, head("2"));
+    expect([7, 8].map(w.cardKind)).toEqual(["CONFLICTING", "CONFLICTING"]);
+    expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
+    await w.pass();
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toEqual([]);
+
+    // A read of the head's checks that found none started is stored: the comment is due.
+    w.at("05:50");
+    w.observe(7, head("a"), "PENDING");
+    expect(w.repositories.pullRequestNoticeSubjects().map(({ pullRequestNumber }) => pullRequestNumber)).toEqual([7]);
+    await w.pass();
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
+    expect(w.calls[0]!.body).toBe(
+      body(w.noticeId(FIRST_COMMENT_ID), conflictEntry(head("a"), baseSha, "2026-12-06 05:46 UTC")),
+    );
+  } finally {
+    w.database.close();
   }
 });
 
@@ -377,8 +414,7 @@ test("a head whose checks are running or whose CI has settled gets no conflict c
     w.request(4, head("4"));
     w.observe(4, head("4"), "PENDING", [], true);
     w.request(4, head("5"));
-    w.observe(4, head("5"), "PENDING");
-    w.request(4, head("4"));
+    w.request(4, head("4"), false);
     w.conflict(4, head("4"));
     // The request was removed: the conflict is on the card of a review asked for by hand, which is no request.
     w.request(5, head("7"));
@@ -391,7 +427,8 @@ test("a head whose checks are running or whose CI has settled gets no conflict c
     expect(w.calls).toEqual([]);
     expect(w.notices()).toEqual([]);
 
-    // A head without any snapshot is reported even when the latest snapshot is of another head.
+    // A new head whose checks were read, and none had started, is reported whatever the
+    // earlier heads' snapshots say.
     w.request(4, head("6"));
     w.conflict(4, head("6"));
     await w.pass();
@@ -436,6 +473,44 @@ test("a head whose workflows wait for a maintainer's approval gets no conflict c
     w.conflict(7, head("a"));
     await w.pass();
     expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a head whose CI settled under an earlier review policy gets no conflict comment", async () => {
+  const w = world();
+  try {
+    // After a deploy or a settings change the stored read of a head is under the earlier
+    // review policy, and its card falls back to the request waiting for CI until the head is
+    // read again. The checks ran all the same, so "CI has not run" would be false. (Checks
+    // still running always show the CI RUNNING card, under any policy.)
+    const earlier = { reviewConfigId, policyDigest: "f".repeat(64) };
+    const settled: readonly [number, string, "FAILED" | "PASSED"][] = [
+      [1, head("1"), "FAILED"],
+      [3, head("3"), "PASSED"],
+    ];
+    for (const [number, sha, status] of settled) {
+      w.request(number, sha, false);
+      w.repositories.recordCiSnapshot(repository.id, number, sha, status, undefined, false, undefined, earlier);
+      expect({ number, card: w.cardKind(number) }).toEqual({ number, card: "REQUESTED_AWAITING_CI" });
+      w.conflict(number, sha);
+    }
+    w.request(2, head("2"), false);
+    w.repositories.recordCiSnapshot(repository.id, 2, head("2"), "PENDING", undefined, true, undefined, earlier);
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 2)).toMatchObject({
+      kind: "QUEUED",
+      gate: { kind: "CI_RUNNING" },
+    });
+    // A read under the earlier policy that found no check started says what the comment says.
+    w.request(4, head("4"), false);
+    w.repositories.recordCiSnapshot(repository.id, 4, head("4"), "PENDING", undefined, false, undefined, earlier);
+    w.conflict(4, head("4"));
+    expect([1, 3, 4].map(w.cardKind)).toEqual(["CONFLICTING", "CONFLICTING", "CONFLICTING"]);
+    expect(w.repositories.pullRequestNoticeSubjects().map(({ pullRequestNumber }) => pullRequestNumber)).toEqual([4]);
+    await w.pass();
+    await w.pass();
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 4 }]);
   } finally {
     w.database.close();
   }
@@ -1487,11 +1562,14 @@ async function runtimeWorld() {
     mergeable: Mergeable;
     headRefOid: string;
     fail: boolean;
+    failChecks: boolean;
     check: { state: string; bucket: string; running: boolean };
   } = {
     mergeable: "CONFLICTING",
     headRefOid: head("a"),
     fail: false,
+    // Only the read that also asks for the head's checks fails; the pull request alone is readable.
+    failChecks: false,
     // No check has started: what GitHub reports while the pull request conflicts.
     check: { state: "PENDING", bucket: "pending", running: false },
   };
@@ -1519,6 +1597,7 @@ async function runtimeWorld() {
     getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestEpoch }],
     getPullRequestReviews: async () => [],
     getCoherentPullRequestObservation: async () => {
+      if (github.failChecks) throw new Error("fixture checks read unavailable");
       const observed = pullRequest();
       return {
         pullRequest: observed,
@@ -1574,7 +1653,31 @@ async function runtimeWorld() {
       if (observation) processCiObservation(repositories, observation);
     },
   } as const;
-  return { database, repositories, runtime, github, stored, reads, comments, calls };
+  /** The daemon as it runs in production: discovery lists the request, so each pass reads the head's checks. */
+  const startDaemon = () =>
+    startDaemonLifecycle(repositories, {
+      reconciliationIntervalMs: 120_000,
+      refreshCi: runtime.refreshCi,
+      refreshCiBatch: runtime.refreshCiBatch!,
+      refreshWaitingMergeability: runtime.refreshWaitingMergeability!,
+      processPullRequestNotices: runtime.processPullRequestNotices!,
+      discoverOpenPullRequests: async () => [
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: github.headRefOid,
+          status: "PENDING" as const,
+          requestEpoch,
+          reviewRequestAt: requestEpoch,
+          requestAuthority: "assignment" as const,
+        },
+      ],
+    });
+  const snapshots = () =>
+    database.sqlite
+      .query<{ status: string; running: number }, []>("SELECT status, running FROM ci_snapshots ORDER BY rowid")
+      .all();
+  return { database, repositories, runtime, github, stored, reads, comments, calls, startDaemon, snapshots };
 }
 
 test("a read that returns MERGEABLE is stored as an explicit one; UNKNOWN, a failed read and a conflict are not", async () => {
@@ -1694,19 +1797,46 @@ test("a conflict read is stored only together with the CI state of the same read
   }
 });
 
+test("a review already queued whose head is read again with no check started gets no conflict comment", async () => {
+  const w = await runtimeWorld();
+  try {
+    // CI passed, and the production dispatcher queued the review: the card is the review's.
+    w.github.check = { state: "SUCCESS", bucket: "pass", running: false };
+    w.github.mergeable = "MERGEABLE";
+    const passed = await w.runtime.refreshCi(repository, 7, head("a"), false, {
+      waitingMergeabilityLifetimeMs: LIFETIME_MS,
+    });
+    await createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest())(passed!);
+    const card = () => w.repositories.dashboardStatus().cards.find(({ pullRequestNumber }) => pullRequestNumber === 7);
+    expect(card()).toMatchObject({ kind: "QUEUED", jobId: expect.any(String) });
+
+    // A check of the same head is asked for again and has not started, and the pull request conflicts.
+    w.github.check = { state: "PENDING", bucket: "pending", running: false };
+    w.github.mergeable = "CONFLICTING";
+    await w.reads["a CI read"]();
+    expect(w.snapshots()).toEqual([
+      { status: "PASSED", running: 0 },
+      { status: "PENDING", running: 0 },
+    ]);
+    // The tag is on the queued review's card, not on a request waiting for CI.
+    expect(card()).toMatchObject({ kind: "CONFLICTING", jobId: expect.any(String) });
+    expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
+    await w.runtime.processPullRequestNotices!(new AbortController().signal);
+    expect(w.calls).toEqual([]);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("the daemon's own passes comment on a conflicting pull request and write Fixed once GitHub reports it mergeable", async () => {
   const w = await runtimeWorld();
   try {
-    const lifecycle = startDaemonLifecycle(w.repositories, {
-      reconciliationIntervalMs: 120_000,
-      refreshCi: w.runtime.refreshCi,
-      refreshCiBatch: w.runtime.refreshCiBatch!,
-      refreshWaitingMergeability: w.runtime.refreshWaitingMergeability!,
-      processPullRequestNotices: w.runtime.processPullRequestNotices!,
-    });
+    const lifecycle = w.startDaemon();
     try {
       await lifecycle.startupReady;
       const id = () => w.database.sqlite.query<{ id: string }, []>("SELECT id FROM pull_request_notices_v1").get()!.id;
+      // The pass read the head's checks, found none started, and stored that with the conflict.
+      expect(w.snapshots()).toEqual([{ status: "PENDING", running: 0 }]);
       expect(w.calls.map(({ kind }) => kind)).toEqual(["post"]);
       expect(w.comments[0]!.body).toBe(body(id(), conflictEntry(head("a"), baseSha, "2026-12-06 05:46 UTC")));
 
@@ -1744,6 +1874,41 @@ test("the daemon's own passes comment on a conflicting pull request and write Fi
       setSystemTime(new Date("2026-12-06T06:12:00.000Z"));
       await lifecycle.refresh();
       expect(w.calls).toHaveLength(2);
+    } finally {
+      await lifecycle();
+    }
+  } finally {
+    w.database.close();
+  }
+});
+
+test("the daemon's passes post no conflict comment while every read of the head's checks fails, and post once one succeeds", async () => {
+  const w = await runtimeWorld();
+  try {
+    w.github.failChecks = true;
+    const lifecycle = w.startDaemon();
+    try {
+      await lifecycle.startupReady;
+      for (const time of ["05:48:30", "05:50:30"]) {
+        setSystemTime(new Date(`2026-12-06T${time}.000Z`));
+        await lifecycle.refresh();
+      }
+      // The display pass reads the pull request alone, so the card is tagged. Nothing is
+      // stored about the head's checks, and "CI has not run" is not said on no read at all.
+      expect(w.repositories.dashboardStatus().cards.map(({ kind }) => kind)).toEqual(["CONFLICTING"]);
+      expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", observed_at: "2026-12-06T05:50:30.000Z" });
+      expect(w.snapshots()).toEqual([]);
+      expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
+      expect(w.calls).toEqual([]);
+
+      // A read of the checks succeeds and finds none started: the comment is posted in that pass.
+      w.github.failChecks = false;
+      setSystemTime(new Date("2026-12-06T05:52:30.000Z"));
+      await lifecycle.refresh();
+      expect(w.snapshots()).toEqual([{ status: "PENDING", running: 0 }]);
+      expect(w.calls.map(({ kind }) => kind)).toEqual(["post"]);
+      const id = w.database.sqlite.query<{ id: string }, []>("SELECT id FROM pull_request_notices_v1").get()!.id;
+      expect(w.comments[0]!.body).toBe(body(id, conflictEntry(head("a"), baseSha, "2026-12-06 05:52 UTC")));
     } finally {
       await lifecycle();
     }

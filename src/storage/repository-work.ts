@@ -4398,20 +4398,20 @@ export class RepositoryWork extends RepositoryLifecycle {
       const conflict = subject.conflictingCard;
       // GitHub runs no pull request workflows while the conflict lasts. A head whose checks are
       // running or have settled, or whose workflows wait for a maintainer's approval, says
-      // otherwise, so only a head CI has not run for is reported.
+      // otherwise, so only a head CI has not run for is reported. That is a stored read of the
+      // head's checks, never the lack of one: the conflict can come from a read of the pull
+      // request alone, while every read of its checks fails.
       const conflicting =
         switchedOn &&
         request &&
         !handReview &&
         conflict !== undefined &&
         conflict.headSha.toLowerCase() === request.head_sha.toLowerCase() &&
-        (latest && latest.head_sha.toLowerCase() === request.head_sha.toLowerCase()
-          ? latest.status === "PENDING" && latest.running === 0 && latest.ci_approval_waiting === 0
-          : this.database.sqlite
-              .query<{ id: string }, [string, number, string]>(
-                "SELECT id FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) LIMIT 1",
-              )
-              .get(subject.repositoryId, subject.pullRequestNumber, request.head_sha) === null)
+        latest &&
+        latest.head_sha.toLowerCase() === request.head_sha.toLowerCase() &&
+        latest.status === "PENDING" &&
+        latest.running === 0 &&
+        latest.ci_approval_waiting === 0
           ? {
               kind: "merge_conflict" as const,
               headSha: request.head_sha.toLowerCase(),

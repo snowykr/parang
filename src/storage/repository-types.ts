@@ -1071,8 +1071,8 @@ export interface PullRequestNoticeSubject {
   readonly failing?: Extract<PullRequestNoticeEntry, { kind: "ci_failed" }>;
   /**
    * The dashboard's CONFLICTING card holds for a waiting request whose head CI has not run
-   * for: no snapshot of that head, or the pull request's latest snapshot is of that head,
-   * `PENDING` with nothing running and no workflow waiting for approval. The card under
+   * for: the pull request's latest snapshot is of that head, `PENDING` with nothing running
+   * and no workflow waiting for approval. A head with no snapshot is not reported. The card under
    * the tag must be the request waiting for CI, not a review already queued, and no review
    * asked for by hand is queued or running for the request's head.
    */
