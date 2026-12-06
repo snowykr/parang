@@ -4045,7 +4045,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     pullRequestNumber: number,
     headSha: string,
   ): WaitingMergeabilityAuthority | undefined {
-    const card = this.readDashboardStatus(false).cards.find(
+    // Every open request, as the notice pass reads them: a conflict notice needs the display
+    // of a waiting head whether or not the dashboard's page shows its request.
+    const card = this.readDashboardStatus(false, true).cards.find(
       (candidate) =>
         candidate.repositoryId === repositoryId &&
         candidate.pullRequestNumber === pullRequestNumber &&
@@ -4057,7 +4059,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   listWaitingMergeabilityCandidates(limit = 25): readonly WaitingMergeabilityAuthority[] {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("mergeability candidate limit must be positive");
     const at = Date.now();
-    const candidates = this.readDashboardStatus(false).cards.flatMap((card) => {
+    const candidates = this.readDashboardStatus(false, true).cards.flatMap((card) => {
       const authority = this.waitingMergeabilityAuthorityForCard(card);
       if (!authority) return [];
       const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber)!;
@@ -4294,9 +4296,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     };
     for (const card of this.readDashboardStatus(false, true).cards) {
       if (ciFailedNoticeCard(card)) cardSubject(card, "ci_failed").failingCardHead = card.headSha;
-      // The dashboard's own predicate, applied to the card it would replace.
+      // The dashboard's own predicate, applied to the card it would replace, and only where
+      // that card is a request waiting for CI: a review already queued (one asked for by hand
+      // runs whatever CI says) is not kept waiting by the conflict.
       const shown = this.mergeabilityDisplayCard(card);
-      if (shown.kind === "CONFLICTING") cardSubject(card, "merge_conflict").conflictingCard = shown;
+      if (shown.kind === "CONFLICTING" && card.kind === "REQUESTED_AWAITING_CI")
+        cardSubject(card, "merge_conflict").conflictingCard = shown;
     }
     const results: PullRequestNoticeSubject[] = [];
     for (const subject of subjects.values()) {
@@ -4336,6 +4341,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                   head_sha: string;
                   status: CiStatus;
                   running: number;
+                  ci_approval_waiting: number;
                   observed_at: string;
                   failed_checks_json: string | null;
                   review_config_id: string | null;
@@ -4343,7 +4349,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                 },
                 [string]
               >(
-                "SELECT id, head_sha, status, running, observed_at, failed_checks_json, review_config_id, policy_digest FROM ci_snapshots WHERE id = ?",
+                "SELECT id, head_sha, status, running, ci_approval_waiting, observed_at, failed_checks_json, review_config_id, policy_digest FROM ci_snapshots WHERE id = ?",
               )
               .get(cursor);
       // The row keeps its head when the request is cleared, so it still names the head last asked for.
@@ -4379,14 +4385,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           : undefined;
       const conflict = subject.conflictingCard;
       // GitHub runs no pull request workflows while the conflict lasts. A head whose checks are
-      // running or have settled says otherwise, so only a head CI has not run for is reported.
+      // running or have settled, or whose workflows wait for a maintainer's approval, says
+      // otherwise, so only a head CI has not run for is reported.
       const conflicting =
         switchedOn &&
         request &&
         conflict !== undefined &&
         conflict.headSha.toLowerCase() === request.head_sha.toLowerCase() &&
         (latest && latest.head_sha.toLowerCase() === request.head_sha.toLowerCase()
-          ? latest.status === "PENDING" && latest.running === 0
+          ? latest.status === "PENDING" && latest.running === 0 && latest.ci_approval_waiting === 0
           : this.database.sqlite
               .query<{ id: string }, [string, number, string]>(
                 "SELECT id FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) LIMIT 1",

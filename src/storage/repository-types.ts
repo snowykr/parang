@@ -1069,7 +1069,8 @@ export interface PullRequestNoticeSubject {
   /**
    * The dashboard's CONFLICTING card holds for a waiting request whose head CI has not run
    * for: no snapshot of that head, or the pull request's latest snapshot is of that head,
-   * `PENDING` with nothing running.
+   * `PENDING` with nothing running and no workflow waiting for approval. The card under
+   * the tag must be the request waiting for CI, not a review already queued.
    */
   readonly conflicting?: Extract<PullRequestNoticeEntry, { kind: "merge_conflict" }>;
   /**

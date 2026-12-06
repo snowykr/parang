@@ -330,6 +330,33 @@ test("a waiting request whose head conflicts, and for which CI has not run, gets
   }
 });
 
+test("every waiting request can get a conflict comment, however many the dashboard would list", async () => {
+  const w = world();
+  try {
+    // More open requests than the dashboard's page; the display pass and a CI read reach each of them.
+    const numbers = Array.from({ length: 203 }, (_, index) => index + 1);
+    for (const number of numbers) w.request(number, number.toString(16).padStart(40, "0"));
+    expect(
+      w.repositories
+        .listWaitingMergeabilityCandidates(500)
+        .map((candidate) => candidate.pullRequestNumber)
+        .sort((left, right) => left - right),
+    ).toEqual(numbers);
+    for (const number of numbers) w.conflict(number, number.toString(16).padStart(40, "0"));
+    expect(w.repositories.pullRequestNoticeSubjects().filter((subject) => subject.conflicting)).toHaveLength(203);
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["post", "post", "post"]);
+    expect(
+      w
+        .notices()
+        .map((notice) => notice.pull_request_number)
+        .sort((left, right) => left - right),
+    ).toEqual(numbers);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("a head whose checks are running or whose CI has settled gets no conflict comment", async () => {
   const w = world();
   try {
@@ -375,23 +402,53 @@ test("a head whose checks are running or whose CI has settled gets no conflict c
   }
 });
 
-test("a conflict read for the card of another head is not reported for the request's head", async () => {
+test("a head whose workflows wait for a maintainer's approval gets no conflict comment", async () => {
   const w = world();
   try {
-    // The request of pull request 7 is the oldest of more open requests than the dashboard reads, so
-    // the card of the pull request is the one of a review asked for by hand, of another head.
     w.request(7, head("a"));
-    w.queueManualReview(7, head("c"), "PENDING");
-    w.at("05:47");
-    for (let number = 100; number < 300; number += 1) w.request(number, head("1"));
-    w.conflict(7, head("c"));
+    // PENDING with nothing running because GitHub holds the workflows: CI waits for the approval.
+    const held = (approvalWaiting: boolean) =>
+      w.repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        head("a"),
+        "PENDING",
+        undefined,
+        identity,
+        false,
+        false,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        approvalWaiting,
+      );
+    held(true);
+    w.conflict(7, head("a"));
+    expect(w.cardKind(7)).toBe("CONFLICTING");
+    expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toEqual([]);
+
+    // The same head and conflict with no workflow held is reported.
+    held(false);
+    w.conflict(7, head("a"));
+    await w.pass();
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a review asked for by hand and queued for the request's head does not wait for CI, so it gets no conflict comment", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.queueManualReview(7, head("a"), "PENDING");
+    w.conflict(7, head("a"));
     expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 7)).toMatchObject({
       kind: "CONFLICTING",
-      headSha: head("c"),
-    });
-    expect(
-      w.repositories.listOpenReviewRequests(repository.id).find((open) => open.pullRequestNumber === 7),
-    ).toMatchObject({
       headSha: head("a"),
     });
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
