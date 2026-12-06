@@ -640,13 +640,15 @@ test("a checkout QUARANTINED by a failed materialization is held once its claim 
       [unverified, "materialization_failed"],
     ]);
 
+    // A guard of the release path, not the production outcome: a failed checkout never has its
+    // exact marker (the runtime tests show release refusing it), but the checks alone decide.
     expect(await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: kept })).toBe(
       "reclaimed",
     );
     expect(state(f, kept)?.state).toBe("RECLAIMED");
     expect(existsSync(first.checkout)).toBeFalse();
 
-    // A partial tree without its marker is kept for inspection.
+    // The production shape: a partial tree without its marker is kept for inspection.
     rmSync(join(second.checkout, ".git", controllerWorktreeMarkerName));
     expect(
       await releaseHeldControllerWorktree({ workspaceRoot: f.workspaceRoot, custody, checkoutName: unverified }),
