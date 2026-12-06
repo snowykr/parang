@@ -813,9 +813,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   //
   // A merge-conflict comment is written only from a read made in the pass that
   // writes it, and the window alone would leave a head beyond its reach to the
-  // full passes. So the heads whose comment, or a new entry of it, waits for
-  // such a read are read too, on top of the window: at most as many as a pass
-  // writes, and none once nothing waits.
+  // full passes. So the heads that an earlier pass read as conflicting with
+  // no checks, and has not written about, are read too, on top of the window:
+  // at most as many as a pass writes, and none once nothing waits. They share
+  // the repository's batch, and its fate when a read of it fails.
   const pendingCiHeads = (fresh: boolean, passStartedAt: string): readonly PendingCiObservation[] => {
     const heads = new Map<string, PendingCiObservation>();
     const key = (pending: PendingCiObservation) =>
