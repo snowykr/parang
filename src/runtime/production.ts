@@ -3126,8 +3126,8 @@ async function createProductionRoleRuntime(
             open &&
             current.headRefOid.toLowerCase() === pr.headSha.toLowerCase() &&
             current.baseRefOid.toLowerCase() === pr.baseSha.toLowerCase();
-          // A push, or a commit on the base branch, landed between the listing and
-          // this read. Unless the read itself shows the request gone (closed, a draft,
+          // A push to the pull request, or a change of its base, landed between the listing
+          // and this read. Unless the read itself shows the request gone (closed, a draft,
           // the reviewer no longer asked), it is not decided from two states: the pass
           // leaves it as stored and the next one reads again.
           const asked =

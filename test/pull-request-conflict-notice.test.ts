@@ -707,7 +707,7 @@ test("a new conflicting head, and the same head against a new base, edit the sam
       ),
     );
 
-    // The base branch moved and the same head conflicts with it too.
+    // The base GitHub reports changed and the same head conflicts with it too.
     w.at("05:55");
     w.conflict(7, head("c"), head("d"));
     w.reset();
