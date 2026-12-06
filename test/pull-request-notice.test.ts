@@ -88,7 +88,10 @@ function world() {
       return comments.map((comment) => ({ ...comment }));
     },
   };
-  const pass = (undecided?: ReadonlySet<string>) =>
+  /** One notice pass. `undecided` names what the daemon's pass did not decide: repository ids, and pull requests as `repositoryId:number`. */
+  const pass = (
+    undecided: { readonly repositories?: readonly string[]; readonly pullRequests?: readonly string[] } = {},
+  ) =>
     processPullRequestNotices({
       repositories,
       gateway,
@@ -98,7 +101,7 @@ function world() {
       },
       signal: new AbortController().signal,
       logger: new StructuredLogger({ write: (entry) => logs.push(entry) }),
-      ...(undecided === undefined ? {} : { undecided }),
+      undecided: { repositories: new Set(undecided.repositories), pullRequests: new Set(undecided.pullRequests) },
     });
   const request = (number: number, sha: string) =>
     repositories.upsertReviewRequest({
@@ -617,7 +620,7 @@ test("a pull request the pass left undecided gets no write, and no notice of it 
       w.observe(number, sha, "FAILED", ["Test"]);
     }
     // The key is the pull request in its repository: the same number elsewhere does not count.
-    await w.pass(new Set([`${repository.id}:7`, "another-repository:8"]));
+    await w.pass({ pullRequests: [`${repository.id}:7`, "another-repository:8"] });
     expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 8 }]);
     expect(w.notices().map(({ pull_request_number }) => pull_request_number)).toEqual([8]);
     await w.pass();
@@ -629,7 +632,7 @@ test("a pull request the pass left undecided gets no write, and no notice of it 
     w.observe(7, head("a"), "FAILED", ["Lint", "Test"]);
     w.repositories.clearReviewRequest(repository.id, 8, "Review request is no longer active", head("b"));
     w.reset();
-    await w.pass(new Set([`${repository.id}:7`, `${repository.id}:8`]));
+    await w.pass({ pullRequests: [`${repository.id}:7`, `${repository.id}:8`] });
     expect(w.calls).toEqual([]);
     expect(w.notices().map(({ state }) => state)).toEqual(["ACTIVE", "ACTIVE"]);
     await w.pass();
@@ -641,6 +644,42 @@ test("a pull request the pass left undecided gets no write, and no notice of it 
     ).toEqual([
       { pull_request_number: 8, state: "ABANDONED", closed_reason: "ended" },
       { pull_request_number: 7, state: "ACTIVE", closed_reason: null },
+    ]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("nothing is written about a repository the pass did not read, and none of its notices is ended, until a pass has read it", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.observe(7, head("a"), "FAILED", ["Test"]);
+    // By repository id: another repository the pass did not read holds nothing here.
+    await w.pass({ repositories: [repository.id] });
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toEqual([]);
+    await w.pass({ repositories: ["another-repository"] });
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
+    // An edit and an ending wait as well.
+    w.request(8, head("b"));
+    w.observe(8, head("b"), "FAILED", ["Test"]);
+    await w.pass();
+    w.observe(7, head("a"), "FAILED", ["Lint", "Test"]);
+    w.repositories.clearReviewRequest(repository.id, 8, "Review request is no longer active", head("b"));
+    w.reset();
+    await w.pass({ repositories: [repository.id] });
+    expect(w.calls).toEqual([]);
+    expect(w.notices().map(({ state }) => state)).toEqual(["ACTIVE", "ACTIVE"]);
+    await w.pass();
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "patch", number: 7 }]);
+    expect(
+      w
+        .notices()
+        .map(({ pull_request_number, state, closed_reason }) => ({ pull_request_number, state, closed_reason })),
+    ).toEqual([
+      { pull_request_number: 7, state: "ACTIVE", closed_reason: null },
+      { pull_request_number: 8, state: "ABANDONED", closed_reason: "ended" },
     ]);
   } finally {
     w.database.close();
@@ -1277,11 +1316,17 @@ test("a rate-limited notice write waits for its own gate and never blocks discov
       ["Test"],
     );
     const signal = new AbortController().signal;
-    await runtime.processPullRequestNotices!(signal, new Date().toISOString(), new Set());
+    await runtime.processPullRequestNotices!(signal, new Date().toISOString(), {
+      repositories: new Set(),
+      pullRequests: new Set(),
+    });
     expect(calls).toEqual(["post"]);
     expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
     // The notice gate holds the next notice pass; discovery still lists.
-    await runtime.processPullRequestNotices!(signal, new Date().toISOString(), new Set());
+    await runtime.processPullRequestNotices!(signal, new Date().toISOString(), {
+      repositories: new Set(),
+      pullRequests: new Set(),
+    });
     await runtime.discoverOpenPullRequests!(repository);
     expect(calls).toEqual(["post", "list"]);
     expect(database.sqlite.query("SELECT state FROM pull_request_notices_v1").all()).toEqual([{ state: "POSTING" }]);
@@ -1356,7 +1401,10 @@ test("a PR already failing at the upgrade is commented on once a poll pass reads
       { status: "FAILED", failed_checks_json: null },
     ]);
     // Without names there is nothing true to say yet.
-    await runtime.processPullRequestNotices!(new AbortController().signal, new Date().toISOString(), new Set());
+    await runtime.processPullRequestNotices!(new AbortController().signal, new Date().toISOString(), {
+      repositories: new Set(),
+      pullRequests: new Set(),
+    });
     expect(posts).toEqual([]);
     expect(database.sqlite.query("SELECT id FROM pull_request_notices_v1").all()).toEqual([]);
 

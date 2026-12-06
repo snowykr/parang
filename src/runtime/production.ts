@@ -50,7 +50,11 @@ import {
 } from "../workers/checkout-policy-notice.js";
 import { type CiObservation, captureWaitingMergeability, processCiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
-import { conflictNoticesAwaitingRead, processPullRequestNotices } from "../workers/pull-request-notice.js";
+import {
+  conflictNoticesAwaitingRead,
+  type PullRequestNoticeUndecided,
+  processPullRequestNotices,
+} from "../workers/pull-request-notice.js";
 import { REVIEW_WORKER_SHUTDOWN } from "../workers/scheduler.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import {
@@ -2741,7 +2745,7 @@ async function createProductionRoleRuntime(
     async processPullRequestNotices(
       signal: AbortSignal,
       passStartedAt: string,
-      undecided: ReadonlySet<string>,
+      undecided: PullRequestNoticeUndecided,
     ): Promise<void> {
       if (signal.aborted || startupGate.isBlocked()) return;
       const gateway =
