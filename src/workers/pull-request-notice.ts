@@ -198,6 +198,20 @@ export function conflictNoticesAwaitingRead(
   return awaiting;
 }
 
+/**
+ * What a pass of the daemon did not decide. What is stored about these may be of a state that
+ * is no longer theirs, so the notice pass writes nothing about them and ends none of their notices.
+ */
+export interface PullRequestNoticeUndecided {
+  /** Enabled repositories whose review requests the pass did not read and store. */
+  readonly repositories: ReadonlySet<string>;
+  /**
+   * Pull requests, as `repositoryId:number`, whose request the pass left as stored because
+   * its listing and its read of them were of two states.
+   */
+  readonly pullRequests: ReadonlySet<string>;
+}
+
 export interface PullRequestNoticeOptions {
   readonly repositories: Repositories;
   /** A gateway whose rate-limit gate is not the one discovery waits on. */
@@ -211,13 +225,7 @@ export interface PullRequestNoticeOptions {
    * a conflict an earlier pass read is not written about until a pass reads it again.
    */
   readonly conflictReadSince?: string;
-  /**
-   * Pull requests, as `repositoryId:number`, whose request the daemon left as stored because
-   * the listing and the read of its last discovery were of two states. What is stored about
-   * them may be of a head that is no longer theirs, so nothing is written and no notice of
-   * theirs is ended until a discovery of their repository decides.
-   */
-  readonly undecided?: ReadonlySet<string>;
+  readonly undecided?: PullRequestNoticeUndecided;
   readonly writeLimit?: number;
   readonly logger?: StructuredLogger;
 }
@@ -341,7 +349,11 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
 
   for (const subject of repositories.pullRequestNoticeSubjects(conflictReadSince)) {
     if (signal.aborted) return;
-    if (options.undecided?.has(`${subject.repositoryId}:${subject.pullRequestNumber}`)) continue;
+    if (
+      options.undecided?.repositories.has(subject.repositoryId) ||
+      options.undecided?.pullRequests.has(`${subject.repositoryId}:${subject.pullRequestNumber}`)
+    )
+      continue;
     try {
       await handle(subject);
     } catch (error) {

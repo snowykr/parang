@@ -24,6 +24,7 @@ import {
   persistWaitingMergeability,
   processCiObservation,
 } from "../../workers/ci-gate.js";
+import type { PullRequestNoticeUndecided } from "../../workers/pull-request-notice.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 export interface DaemonDiagnostic {
@@ -210,8 +211,8 @@ export interface ControlPlaneRuntime {
   readonly processPullRequestNotices?: (
     signal: AbortSignal,
     passStartedAt: string,
-    /** Pull requests, as `repositoryId:number`, that the last discovery of their repository named as moved. */
-    undecided: ReadonlySet<string>,
+    /** What this pass did not decide: the notice pass leaves it alone. */
+    undecided: PullRequestNoticeUndecided,
   ) => Promise<void>;
   /**
    * The pull requests whose merge-conflict comment, or a new entry of it, waits for a read of
@@ -538,19 +539,35 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // until the passes of one polling cycle have had their turn to read it again.
   const displayLifetimeMs = waitingMergeabilityLifetimeMs(reconciliationCadenceMs);
   const displayedThisPass = new Set<string>();
-  // Pull requests whose request a discovery of their repository left as stored (see
-  // `DiscoveryPass.moved`), by repository. They stay until the requests of a later discovery
-  // that does not name them are stored: a pass that could not read the repository, or could
-  // not store what it read, has decided nothing about them either.
-  const undecided = new Map<string, Set<number>>();
-  const undecidedPullRequests = (): ReadonlySet<string> =>
-    new Set([...undecided].flatMap(([id, numbers]) => [...numbers].map((number) => `${id}:${number}`)));
+  // What this pass's discovery decided, for the PR notice pass: the repositories whose review
+  // requests it read and stored, and the pull requests among them, as `repositoryId:number`,
+  // whose request it left as stored (see `DiscoveryPass.moved`).
+  const storedThisPass = new Set<string>();
+  const movedThisPass = new Set<string>();
+  /**
+   * What the PR notice pass leaves alone. A repository this pass did not read and store counts
+   * whatever kept the pass from it: what is stored about its pull requests is of an earlier pass.
+   * A runtime that discovers nothing has only what its webhooks stored, and holds nothing back.
+   */
+  const undecidedThisPass = (): PullRequestNoticeUndecided => ({
+    repositories: new Set(
+      runtime.discoverOpenPullRequests === undefined
+        ? []
+        : repositories
+            .listEnabledRepositories()
+            .map(({ id }) => id)
+            .filter((id) => !storedThisPass.has(id)),
+    ),
+    pullRequests: new Set(movedThisPass),
+  });
   /**
    * Starts a pass. Nothing is carried over from the pass before: a head is shown, and a
    * merge conflict written about, only from what this pass reads from here on.
    */
   const beginPass = (): string => {
     displayedThisPass.clear();
+    storedThisPass.clear();
+    movedThisPass.clear();
     return new Date().toISOString();
   };
 
@@ -627,11 +644,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     discoveryPass += 1;
     discovering = true;
     try {
-      const enabled = repositories.listEnabledRepositories();
-      // A repository that is no longer read has nothing undecided: its notices end by its own rule.
-      for (const id of [...undecided.keys()])
-        if (!enabled.some((repository) => repository.id === id)) undecided.delete(id);
-      for (const stored of enabled) {
+      for (const stored of repositories.listEnabledRepositories()) {
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
         // Which read a failure belongs to: the request listing, then the CI of its heads.
         let reading: DiscoveryHealthComponent = "open_prs";
@@ -650,9 +663,6 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             listing,
             moved,
           });
-          // Named at once, next to what an earlier discovery named: storing the requests below may fail.
-          if (moved.size > 0)
-            undecided.set(repository.id, new Set([...(undecided.get(repository.id) ?? []), ...moved]));
           if (stopped) break;
           const unique = new Set<string>();
           const uniquePullRequests = new Set<number>();
@@ -703,9 +713,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                 current.headSha,
               );
           }
-          // The stored requests are this discovery's now, so only what it named is left undecided.
-          if (moved.size > 0) undecided.set(repository.id, moved);
-          else undecided.delete(repository.id);
+          // The stored requests are this pass's now, but for the pull requests it named as moved.
+          storedThisPass.add(repository.id);
+          for (const number of moved) movedThisPass.add(`${repository.id}:${number}`);
           // A request projection is durable before CI exists. Bootstrap the
           // bounded set of exact heads whose CI/job lifecycle is stale or
           // stranded so a fresh/reasserted request can advance without waiting
@@ -1168,7 +1178,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       await observeIndependently(refreshWaitingDisplays);
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
         await observeIndependently(() =>
-          runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt, undecidedPullRequests()),
+          runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt, undecidedThisPass()),
         );
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
@@ -1193,7 +1203,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       await observeIndependently(refreshWaitingDisplays);
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
         await observeIndependently(() =>
-          runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt, undecidedPullRequests()),
+          runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt, undecidedThisPass()),
         );
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));

@@ -263,47 +263,58 @@ interface ScriptedDiscovery {
   readonly fails?: true;
   /** It returns a request that cannot be stored. */
   readonly unstorable?: true;
+  /** While it reads, another repository is switched on. */
+  readonly switchesOn?: typeof repository;
 }
 
 /**
  * Runs the daemon over scripted discoveries, one map of repository id to discovery per pass,
- * and returns the pull requests each pass handed to the PR notice pass as undecided.
- * `beforePass` runs before every pass after the startup one.
+ * and returns what each pass handed to the PR notice pass as undecided. `beforePass` runs
+ * before every pass after the startup one. With `discovers` false the runtime has no discovery.
  */
 async function undecidedPerPass(
   enabled: readonly (typeof repository)[],
   passes: readonly Readonly<Record<string, ScriptedDiscovery>>[],
   beforePass?: (repositories: Repositories, pass: number) => void,
-): Promise<string[][]> {
+  discovers = true,
+): Promise<{ readonly repositories: string[]; readonly pullRequests: string[] }[]> {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
-  const handed: string[][] = [];
+  const handed: { readonly repositories: string[]; readonly pullRequests: string[] }[] = [];
   let pass = 0;
   let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
   try {
     for (const each of enabled) repositories.upsertRepository(each);
+    const discoverOpenPullRequests: NonNullable<ControlPlaneRuntime["discoverOpenPullRequests"]> = async (
+      discovered,
+      discovery,
+    ) => {
+      const scripted = passes[pass]?.[discovered.id] ?? {};
+      for (const number of scripted.moved ?? []) discovery?.moved.add(number);
+      if (scripted.switchesOn) repositories.upsertRepository(scripted.switchesOn);
+      if (scripted.fails) throw new Error("the repository cannot be read");
+      return scripted.unstorable
+        ? [
+            {
+              repositoryId: discovered.id,
+              pullRequestNumber: 99,
+              headSha: "not a commit",
+              status: "PENDING" as const,
+              requestAuthority: "assignment" as const,
+            },
+          ]
+        : [];
+    };
     stop = startControlPlaneLifecycle(repositories, {
       reconciliationIntervalMs: 120_000,
       diagnose: () => {},
       refreshCi: async () => undefined,
-      discoverOpenPullRequests: async (discovered, discovery) => {
-        const scripted = passes[pass]?.[discovered.id] ?? {};
-        for (const number of scripted.moved ?? []) discovery?.moved.add(number);
-        if (scripted.fails) throw new Error("the repository cannot be read");
-        return scripted.unstorable
-          ? [
-              {
-                repositoryId: discovered.id,
-                pullRequestNumber: 99,
-                headSha: "not a commit",
-                status: "PENDING" as const,
-                requestAuthority: "assignment" as const,
-              },
-            ]
-          : [];
-      },
+      ...(discovers ? { discoverOpenPullRequests } : {}),
       processPullRequestNotices: async (_signal, _passStartedAt, undecided) => {
-        handed.push([...undecided].sort());
+        handed.push({
+          repositories: [...undecided.repositories].sort(),
+          pullRequests: [...undecided.pullRequests].sort(),
+        });
       },
     });
     await stop.startupReady;
@@ -325,7 +336,7 @@ const secondRepository = {
   policyDigest: gjcReviewPolicyDigest(),
 };
 
-test("a pull request a discovery named as moved stays undecided until a later discovery of its repository has stored its requests", async () => {
+test("the PR notice pass is handed the repositories a pass did not read and store, and the pull requests it named as moved, of that pass alone", async () => {
   expect(
     await undecidedPerPass(
       [repository, secondRepository],
@@ -334,29 +345,39 @@ test("a pull request a discovery named as moved stays undecided until a later di
         // One repository cannot be read; the other is read again and names one of the two.
         { "repo-1": { fails: true }, "repo-2": { moved: [9] } },
         // It is read and names another, but what it returns cannot be stored.
-        { "repo-1": { moved: [8], unstorable: true }, "repo-2": { moved: [9] } },
-        // The read that fails names one more before it does: nothing of it is taken.
-        { "repo-1": { moved: [5], fails: true }, "repo-2": { moved: [9] } },
+        { "repo-1": { moved: [8], unstorable: true }, "repo-2": {} },
         { "repo-1": {}, "repo-2": {} },
       ],
     ),
   ).toEqual([
-    ["repo-1:7", "repo-2:7", "repo-2:9"],
-    ["repo-1:7", "repo-2:9"],
-    ["repo-1:7", "repo-1:8", "repo-2:9"],
-    ["repo-1:7", "repo-1:8", "repo-2:9"],
-    [],
+    { repositories: [], pullRequests: ["repo-1:7", "repo-2:7", "repo-2:9"] },
+    { repositories: ["repo-1"], pullRequests: ["repo-2:9"] },
+    { repositories: ["repo-1"], pullRequests: [] },
+    { repositories: [], pullRequests: [] },
   ]);
 });
 
-test("a repository that is no longer read leaves no pull request undecided", async () => {
+test("a repository switched off is not held back, and one switched on while a pass runs is until a pass reads it", async () => {
   expect(
-    await undecidedPerPass(
-      [repository, secondRepository],
-      [{ "repo-1": { moved: [7] }, "repo-2": { moved: [9] } }, { "repo-2": { moved: [9] } }],
-      (repositories) => repositories.upsertRepository({ ...repository, enabled: false }),
+    await undecidedPerPass([repository, secondRepository], [{ "repo-1": { moved: [7] } }, {}], (repositories) =>
+      repositories.upsertRepository({ ...repository, enabled: false }),
     ),
-  ).toEqual([["repo-1:7", "repo-2:9"], ["repo-2:9"]]);
+  ).toEqual([
+    { repositories: [], pullRequests: ["repo-1:7"] },
+    { repositories: [], pullRequests: [] },
+  ]);
+  expect(await undecidedPerPass([repository], [{}, { "repo-1": { switchesOn: secondRepository } }, {}])).toEqual([
+    { repositories: [], pullRequests: [] },
+    { repositories: ["repo-2"], pullRequests: [] },
+    { repositories: [], pullRequests: [] },
+  ]);
+});
+
+test("a daemon that discovers nothing holds no repository back from the PR notice pass", async () => {
+  expect(await undecidedPerPass([repository, secondRepository], [{}, {}], undefined, false)).toEqual([
+    { repositories: [], pullRequests: [] },
+    { repositories: [], pullRequests: [] },
+  ]);
 });
 
 test("checkout notice lifecycle coalesces manual refresh with tracked startup and drains its own shutdown signal", async () => {

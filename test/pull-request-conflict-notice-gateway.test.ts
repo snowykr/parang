@@ -268,6 +268,8 @@ async function world(
     outage: (on: boolean) => {
       outage = on;
     },
+    /** The operator switches the repository off, or on again. */
+    switchRepository: (on: boolean) => repositories.upsertRepository({ ...settings, reviewConfigId, enabled: on }),
     /** The daemon stops, and a new one starts on the same database at `time`. */
     restart: async (time: string) => {
       await lifecycle();
@@ -978,22 +980,89 @@ test("a CI-failed comment the write budget kept back is not posted about a head 
   }
 });
 
-// The pass after the race decides nothing either when it cannot read the repository:
-// the stored request is still of the replaced head.
+// A pass that could not read the repository writes nothing about its pull requests: what is
+// stored about them is of an earlier pass. Here that is a request of a head since replaced.
+type World = Awaited<ReturnType<typeof world>>;
+const push = (pulls: Record<number, Remote>, number: number, digit: string, checkRunId: number) => () => {
+  pulls[number] = { ...pulls[number]!, head: head(digit), rollup: [checkRun("CI", "IN_PROGRESS", null, checkRunId)] };
+};
+/** The account opens a pull request of its own, which the repository reviews unasked. */
+const openOwn = (pulls: Record<number, Remote>) => {
+  pulls[9] = { head: head("9"), author: "reviewer", requested: false, mergeable: "MERGEABLE", rollup: passed(91) };
+};
 for (const [how, unreadable] of [
-  ["GitHub answers no read", (w: Awaited<ReturnType<typeof world>>) => w.outage(true)],
   [
-    "a push to the account's own pull request lands in its gap",
-    (w: Awaited<ReturnType<typeof world>>, pulls: Record<number, Remote>) => {
+    "the pass after a push between a listing and its read, when GitHub answers no read",
+    async (w: World, pulls: Record<number, Remote>) => {
+      w.afterListing(push(pulls, 4, "e", 42));
+      await w.pass(passAt(4));
+      expect(w.failedReads()).toEqual([]);
+      w.outage(true);
+      await w.pass(passAt(5));
+      return 5;
+    },
+  ],
+  [
+    "the pass after a push between a listing and its read, when the account's own pull request is pushed in its gap",
+    async (w: World, pulls: Record<number, Remote>) => {
+      openOwn(pulls);
+      w.afterListing(push(pulls, 4, "e", 42));
+      await w.pass(passAt(4));
+      expect(w.failedReads()).toEqual([]);
       // Two pushes: the listing has the first, and the read of the pull request already the second.
-      pulls[9] = { ...pulls[9]!, head: head("7"), rollup: [checkRun("CI", "IN_PROGRESS", null, 92)] };
+      push(pulls, 9, "7", 92)();
+      w.afterListing(push(pulls, 9, "8", 93));
+      await w.pass(passAt(5));
+      return 5;
+    },
+  ],
+  [
+    "the pass of that push itself, when the account's own pull request is pushed in the same gap",
+    async (w: World, pulls: Record<number, Remote>) => {
+      openOwn(pulls);
       w.afterListing(() => {
-        pulls[9] = { ...pulls[9]!, head: head("8"), rollup: [checkRun("CI", "IN_PROGRESS", null, 93)] };
+        push(pulls, 4, "e", 42)();
+        push(pulls, 9, "7", 92)();
       });
+      await w.pass(passAt(4));
+      return 4;
+    },
+  ],
+  [
+    "the pass after a push between two passes, when GitHub answers no read",
+    async (w: World, pulls: Record<number, Remote>) => {
+      push(pulls, 4, "e", 42)();
+      w.outage(true);
+      await w.pass(passAt(4));
+      return 4;
+    },
+  ],
+  [
+    "the first pass of a restarted daemon, when GitHub has answered no read since the push",
+    async (w: World, pulls: Record<number, Remote>) => {
+      w.afterListing(push(pulls, 4, "e", 42));
+      await w.pass(passAt(4));
+      w.outage(true);
+      await w.pass(passAt(5));
+      await w.restart(passAt(6));
+      return 6;
+    },
+  ],
+  [
+    "the first pass after the repository was switched off and on again, when GitHub answers no read",
+    async (w: World, pulls: Record<number, Remote>) => {
+      w.afterListing(push(pulls, 4, "e", 42));
+      await w.pass(passAt(4));
+      w.switchRepository(false);
+      await w.pass(passAt(5));
+      w.switchRepository(true);
+      w.outage(true);
+      await w.pass(passAt(6));
+      return 6;
     },
   ],
 ] as const)
-  test(`a CI-failed comment kept back is not posted about a replaced head while the pass after cannot read the repository: ${how}`, async () => {
+  test(`a CI-failed comment kept back is not posted about a replaced head in a pass that cannot read the repository: ${how}`, async () => {
     const pulls: Record<number, Remote> = {};
     for (const number of [1, 2, 3, 4])
       pulls[number] = {
@@ -1006,36 +1075,28 @@ for (const [how, unreadable] of [
       for (const n of [1, 2]) await w.pass(passAt(n));
       for (const number of [1, 2, 3, 4]) pulls[number]!.rollup = failed(number * 10 + 1);
       await w.pass(passAt(3));
+      // Four comments are due and three are written; the fourth is kept for the next pass.
       expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
       expect(w.notices()).toContain("#4 ci_failed PENDING");
-      // The account opens a pull request of its own, which the repository reviews unasked.
-      pulls[9] = { head: head("9"), author: "reviewer", requested: false, mergeable: "MERGEABLE", rollup: passed(91) };
-      w.afterListing(() => {
-        pulls[4] = { head: head("e"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "IN_PROGRESS", null, 42)] };
-      });
-      await w.pass(passAt(4));
-      expect(w.failedReads()).toEqual([]);
-      expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
 
-      unreadable(w, pulls);
-      await w.pass(passAt(5));
+      const last = await unreadable(w, pulls);
       w.outage(false);
       expect(w.failedReads()).toContain("open_prs");
-      expect(w.requests()).toEqual(["#1 11", "#2 22", "#3 33", "#4 44", "#9 99"]);
-      expect(w.notices()).toContain("#4 ci_failed PENDING");
-      expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
+      expect(w.requests()).toContain("#4 44");
+      expect(w.comments.filter(({ number }) => number === 4)).toEqual([]);
 
-      await w.pass(passAt(6));
+      // The next pass reads the repository: the request moves, and there is still nothing to say about #4.
+      await w.pass(passAt(last + 1));
       expect(w.failedReads()).toEqual([]);
       expect(w.requests()).toContain("#4 ee");
-      expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
+      expect(w.comments.filter(({ number }) => number === 4)).toEqual([]);
       // The new head's CI fails in turn: the one comment the pull request gets is about that head.
       pulls[4]!.rollup = failed(42);
-      for (const n of [7, 8, 9]) await w.pass(passAt(n));
-      expect(w.writes).toEqual(["post #1", "post #2", "post #3", "post #4"]);
-      const comment = w.comments.find(({ number }) => number === 4)!;
-      expect(comment.body).toContain("- Head: `eeeeeee`");
-      expect(comment.body).not.toContain("4444444");
+      for (const n of [2, 3, 4, 5, 6]) await w.pass(passAt(last + n));
+      const about4 = w.comments.filter(({ number }) => number === 4);
+      expect(about4).toHaveLength(1);
+      expect(about4[0]!.body).toContain("- Head: `eeeeeee`");
+      expect(about4[0]!.body).not.toContain("4444444");
       expect(w.unexpected).toEqual([]);
     } finally {
       await w.close();
