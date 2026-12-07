@@ -140,7 +140,8 @@ export class RemoteWorktreeCustody {
               "UPDATE remote_worktree_custody SET result_digest=COALESCE(result_digest,?),updated_at=? WHERE custody_id=?",
             )
             .run(message.resultDigest, now, old.custody_id);
-        if (message.drained)
+        // Preserve original-owner drain evidence across authenticated restart replay.
+        if (message.drained && (old.drain_receipt_json === null || message.agentIncarnation === old.agent_incarnation))
           this.database.sqlite
             .query(
               "UPDATE remote_worktree_custody SET drain_receipt_json=?,updated_at=? WHERE custody_id=? AND state<>'RECLAIMED'",
@@ -194,6 +195,8 @@ export class RemoteWorktreeCustody {
           AND receipt.claim_token=custody.attempt_id AND receipt.environment_id=custody.environment_id
           AND receipt.descriptor_digest=custody.descriptor_digest
           AND receipt.agent_incarnation=custody.agent_incarnation
+          AND receipt.configuration_revision=custody.configuration_revision
+          AND receipt.configuration_json=custody.configuration_json
           AND receipt.result_digest=custody.result_digest
         WHERE custody.attempt_id=? AND custody.custody_disposition='normal_success'
           AND custody.disposition_ambiguous=0 AND custody.drain_receipt_json IS NOT NULL
@@ -214,8 +217,13 @@ export class RemoteWorktreeCustody {
         !drain.drained ||
         drain.attemptId !== row.attempt_id ||
         drain.environmentId !== row.environment_id ||
+        drain.agentIncarnation !== row.agent_incarnation ||
         drain.descriptorDigest !== row.descriptor_digest ||
-        drain.markerDigest !== row.marker_digest
+        drain.markerDigest !== row.marker_digest ||
+        drain.workspaceRoot !== row.workspace_root ||
+        drain.checkoutName !== row.checkout_name ||
+        drain.custodyDisposition !== row.custody_disposition ||
+        drain.resultDigest !== row.result_digest
       )
         return null;
       // Preserve explicit operator intent, including when it predates result acceptance.

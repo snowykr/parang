@@ -245,7 +245,12 @@ class TransportFixture implements ComputeSshSession {
     this.exit({ exitCode: 255, stderr });
   }
 }
-function seedControllerAttempt(database: ParangDatabase, digest = descriptorDigest, startAcknowledged = true) {
+function seedControllerAttempt(
+  database: ParangDatabase,
+  digest = descriptorDigest,
+  startAcknowledged = true,
+  agentId: string | null = "agent",
+) {
   const repositories = new Repositories(database);
   const at = new Date().toISOString();
   repositories.upsertRepository({
@@ -273,10 +278,11 @@ function seedControllerAttempt(database: ParangDatabase, digest = descriptorDige
   database.sqlite
     .query(`INSERT INTO compute_environment_reservations
     (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,descriptor_digest,started_at,reserved_at,updated_at)
-    VALUES ('attempt','job','remote',2,?,?,'agent','incarnation',?,?,?,?)`)
+    VALUES ('attempt','job','remote',2,?,?,?,'incarnation',?,?,?,?)`)
     .run(
       JSON.stringify({ connection: environments.connection, pinnedHostKey: environments.pinnedHostKey }),
       startAcknowledged ? "RUNNING" : "DISPATCHING",
+      agentId,
       digest,
       startAcknowledged ? at : null,
       at,
@@ -1736,6 +1742,234 @@ test("lost negative ACK survives controller restart and retires only exact remot
   expect(registry.accepted.size).toBe(0);
   expect(registry.negatives.size).toBe(1);
 });
+
+function seedAcceptedRelease(database: ParangDatabase, unknownAgent = false) {
+  const repositories = seedControllerAttempt(database, descriptorDigest, true, unknownAgent ? null : "agent");
+  const custody = new RemoteWorktreeCustody(database);
+  const message: Extract<ReviewAgentMessage, { type: "worktree_custody" }> = {
+    version: 1,
+    type: "worktree_custody",
+    environmentId: "remote",
+    agentIncarnation: "incarnation",
+    attemptId: "attempt",
+    descriptorDigest,
+    markerDigest: "e".repeat(64),
+    workspaceRoot: "/host-only/workspaces",
+    checkoutName: "attempt",
+    custodyDisposition: "normal_success",
+    resultDigest: reviewAgentResultDigest(result),
+    drained: true,
+  };
+  expect(custody.recordHeld(message, "attempt", "incarnation")).toBeTrue();
+  database.sqlite
+    .query(`UPDATE compute_environment_reservations SET state='RESULT_ACCEPTED',
+      accepted_at=?,result_digest=?,seal_identity_digest=? WHERE claim_token='attempt'`)
+    .run(new Date().toISOString(), message.resultDigest!, "f".repeat(64));
+  if (unknownAgent) repositories.computeEnvironments.releaseReservation("attempt", "drained");
+  else
+    expect(
+      repositories.computeEnvironments.recordReservationDrain("attempt", {
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        descriptorDigest,
+        evidence: "authenticated_drain",
+      }),
+    ).toBeTrue();
+  return { repositories, custody, message };
+}
+
+for (const replayResult of [false, true]) {
+  test(`stable-agent release reconstruction survives persisted restart and retries, result replay=${replayResult}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-release-restart-"));
+    roots.push(root);
+    const path = join(root, "controller.sqlite");
+    let database = new ParangDatabase(path);
+    const { message } = seedAcceptedRelease(database);
+    expect(new RemoteWorktreeCustody(database).listHeld()).toMatchObject([
+      { state: "HELD", drained: true, releaseRequestId: null },
+    ]);
+    database.close();
+    database = new ParangDatabase(path);
+    let requestId: string | undefined;
+    let manager: ComputeSessionManager | undefined;
+    try {
+      for (const incarnation of ["restarted", "restarted-again"]) {
+        const repositories = new Repositories(database);
+        const custody = new RemoteWorktreeCustody(database);
+        const reservation = repositories.computeEnvironments.listReservations();
+        const drain = database.sqlite.query("SELECT * FROM compute_reservation_drains").all();
+        const receipt = repositories.readAcceptedComputeResult("attempt");
+        const custodyDrain = database.sqlite.query("SELECT drain_receipt_json FROM remote_worktree_custody").get();
+        const f = fixture({
+          hello: { ...hello, agentIncarnation: incarnation },
+          options: { ...controllerCallbacks(repositories), custody },
+          onMessage: (frame, transport) => {
+            if (frame.type === "reconcile")
+              transport.emit({
+                version: 1,
+                type: "reconcile_ack",
+                attempts: replayResult
+                  ? [{ attemptId: "attempt", descriptorDigest, state: "drained", resultDigest: message.resultDigest! }]
+                  : [],
+              });
+          },
+        });
+        manager = f.manager;
+        await f.manager.poll();
+        await until(
+          () =>
+            database.sqlite
+              .query<{ status: string }, []>(
+                "SELECT status FROM compute_environment_observations WHERE environment_id='remote'",
+              )
+              .get()?.status === "ready",
+        );
+        const releases = f.transports[0]!.messages.filter((frame) => frame.type === "worktree_release");
+        expect(releases).toHaveLength(1);
+        requestId ??= releases[0]!.requestId;
+        expect(releases[0]).toEqual({
+          version: 1,
+          type: "worktree_release",
+          environmentId: "remote",
+          agentIncarnation: incarnation,
+          attemptId: "attempt",
+          descriptorDigest,
+          markerDigest: message.markerDigest,
+          requestId,
+        });
+        expect(custody.listHeld()).toMatchObject([{ state: "RELEASE_REQUESTED", releaseRequestId: requestId }]);
+        expect(repositories.computeEnvironments.listReservations()).toEqual(reservation);
+        expect(repositories.readAcceptedComputeResult("attempt")).toEqual(receipt);
+        expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual(drain);
+        expect(f.transports[0]!.messages.some((frame) => ["start", "authorize"].includes(frame.type))).toBeFalse();
+        f.transports[0]!.emit({ ...message, agentIncarnation: incarnation });
+        await until(() => f.transports[0]!.messages.filter((frame) => frame.type === "worktree_release").length === 2);
+        expect(f.transports[0]!.messages.filter((frame) => frame.type === "worktree_release")).toEqual([
+          releases[0]!,
+          releases[0]!,
+        ]);
+        expect(database.sqlite.query("SELECT drain_receipt_json FROM remote_worktree_custody").get()).toEqual(
+          custodyDrain,
+        );
+        if (incarnation === "restarted-again") {
+          f.transports[0]!.emit({ ...releases[0]!, type: "worktree_release_ack", outcome: "reclaimed", drained: true });
+          await until(() => custody.listHeld().length === 0);
+          expect(custody.pendingReleases("remote", incarnation)).toEqual([]);
+          expect(custody.queueAcceptedRelease("attempt")).toBeNull();
+        }
+        await f.manager.stop();
+        database.close();
+        database = new ParangDatabase(path);
+      }
+    } finally {
+      await manager?.stop();
+      database.close();
+    }
+  });
+}
+
+for (const defect of [
+  "negative",
+  "unaccepted",
+  "unknown-agent",
+  "different-agent",
+  "configuration",
+  "configuration-revision",
+  "conflicting-marker",
+  "no-drain",
+  "drain-incarnation",
+  "drain-environment",
+  "drain-attempt",
+  "drain-descriptor",
+  "drain-marker",
+  "drain-undrained",
+  "drain-workspace",
+  "drain-checkout",
+  "drain-result",
+  "drain-disposition",
+] as const) {
+  test(`stable-agent release reconstruction fails closed for persisted ${defect}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const { repositories, custody, message } = seedAcceptedRelease(database, defect === "unknown-agent");
+    let manager: ComputeSessionManager | undefined;
+    try {
+      if (defect === "unaccepted" || defect === "negative") {
+        database.sqlite
+          .query(
+            "UPDATE compute_environment_reservations SET accepted_at=NULL,result_digest=NULL,seal_identity_digest=NULL",
+          )
+          .run();
+        if (defect === "negative")
+          expect(
+            repositories.recordNegativeComputeResult({
+              claimToken: "attempt",
+              jobId: "job",
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              descriptorDigest,
+              resultDigest: message.resultDigest!,
+              outcome: { kind: "analysis_process_failed", reason: "Remote analysis process failed" },
+            }),
+          ).toBeTrue();
+      }
+      if (defect === "configuration")
+        database.sqlite
+          .query("UPDATE remote_worktree_custody SET configuration_json=?")
+          .run(JSON.stringify({ connection: { host: "other" }, pinnedHostKey: environments.pinnedHostKey }));
+      if (defect === "configuration-revision")
+        database.sqlite.query("UPDATE remote_worktree_custody SET configuration_revision=1").run();
+      if (defect === "conflicting-marker")
+        expect(custody.recordHeld({ ...message, markerDigest: "a".repeat(64) }, "attempt", "incarnation")).toBeFalse();
+      if (defect === "no-drain")
+        database.sqlite.query("UPDATE remote_worktree_custody SET drain_receipt_json=NULL").run();
+      if (defect.startsWith("drain-")) {
+        const drain = {
+          ...message,
+          ...(defect === "drain-incarnation" ? { agentIncarnation: "unrelated" } : {}),
+          ...(defect === "drain-environment" ? { environmentId: "other" } : {}),
+          ...(defect === "drain-attempt" ? { attemptId: "other" } : {}),
+          ...(defect === "drain-descriptor" ? { descriptorDigest: "a".repeat(64) } : {}),
+          ...(defect === "drain-marker" ? { markerDigest: "a".repeat(64) } : {}),
+          ...(defect === "drain-undrained" ? { drained: false } : {}),
+          ...(defect === "drain-workspace" ? { workspaceRoot: "/other" } : {}),
+          ...(defect === "drain-checkout" ? { checkoutName: "other" } : {}),
+          ...(defect === "drain-result" ? { resultDigest: "a".repeat(64) } : {}),
+          ...(defect === "drain-disposition" ? { custodyDisposition: "operator_hold" } : {}),
+        };
+        database.sqlite.query("UPDATE remote_worktree_custody SET drain_receipt_json=?").run(JSON.stringify(drain));
+      }
+      const held = custody.listHeld();
+      const f = fixture({
+        hello: {
+          ...hello,
+          agentIncarnation: "restarted",
+          ...(defect === "different-agent" ? { agentId: "other" } : {}),
+        },
+        options: { ...controllerCallbacks(repositories), custody },
+        onMessage: (frame, transport) => {
+          if (frame.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+        },
+      });
+      manager = f.manager;
+      await f.manager.poll();
+      await until(
+        () =>
+          database.sqlite
+            .query<{ status: string }, []>(
+              "SELECT status FROM compute_environment_observations WHERE environment_id='remote'",
+            )
+            .get()?.status === "ready",
+      );
+      expect(custody.listHeld()).toEqual(held);
+      expect(f.transports[0]!.messages.some((frame) => frame.type === "worktree_release")).toBeFalse();
+    } finally {
+      await manager?.stop();
+      database.close();
+    }
+  });
+}
 
 test("result ACK requires exact durable acceptance and never authorizes drain", async () => {
   const f = await runningAttempt();

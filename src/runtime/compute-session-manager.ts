@@ -1377,11 +1377,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (
       !receipt ||
       !session.hello ||
+      receipt.claimToken !== attemptId ||
+      receipt.environmentId !== session.environment.id ||
       receipt.agentId === null ||
       receipt.agentId !== session.hello.agentId ||
-      receipt.agentIncarnation !== session.hello.agentIncarnation
+      !this.options.store
+        .listReservations(session.environment.id)
+        .some((row) => row.claimToken === attemptId && this.key(row.environmentId, row.configuration) === session.key)
     )
       return;
+    // Stable identity may reconstruct a missing outbox request after restart;
+    // custody still requires the original exact acceptance and durable drain.
     this.options.custody?.queueAcceptedRelease(attemptId);
   }
   private async sendReleases(session: Session): Promise<void> {

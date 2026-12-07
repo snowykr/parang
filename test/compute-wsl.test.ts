@@ -18,8 +18,10 @@ import { parseReviewAgentArguments, verifyReviewAgentRootManifest } from "../src
 import {
   assertComputeLinuxPath,
   buildComputeWindowsDiscoveryCommand,
+  buildComputeWslEntrypointProbeCommand,
   buildComputeWslProbeCommand,
   buildWslAgentCommand,
+  COMPUTE_ENTRYPOINT_PROBE_COMMAND,
   COMPUTE_LINUX_PROBE_COMMAND,
   COMPUTE_LINUX_PROBE_MARKER,
   type ComputeLanding,
@@ -226,6 +228,14 @@ test("read-only WSL probe has fixed commands and the same tested Windows argumen
     "/bin/sh",
     "-c",
     COMPUTE_LINUX_PROBE_COMMAND,
+  ]);
+  expect(bootstrapArguments(buildComputeWslEntrypointProbeCommand(distribution)).arguments).toEqual([
+    "--distribution",
+    distribution,
+    "--exec",
+    "/bin/sh",
+    "-c",
+    COMPUTE_ENTRYPOINT_PROBE_COMMAND,
   ]);
   expect(COMPUTE_LINUX_PROBE_COMMAND).toContain("uname -s; uname -m; uname -r; getconf GNU_LIBC_VERSION");
   const discovery = buildComputeWindowsDiscoveryCommand();

@@ -143,6 +143,9 @@ export class ResidentReviewAgent {
   >();
   private readonly coldRetried = new Set<string>();
   private readonly cleanups = new Set<Promise<void>>();
+  private readonly handlers = new Set<Promise<void>>();
+  private closing = false;
+  private closePromise: Promise<void> | undefined;
   private readonly now: () => number;
   constructor(readonly options: ResidentReviewAgentOptions) {
     this.now = options.now ?? (() => performance.now());
@@ -244,12 +247,12 @@ export class ResidentReviewAgent {
             message.type === "result_ack" ||
             message.type === "worktree_release"
           ) {
-            void this.handle(socket, message).catch(() => socket.destroy());
+            void this.dispatch(socket, message).catch(() => socket.destroy());
             continue;
           }
           if (++pending > 64) throw new Error("Agent input backlog exceeded");
           queue = queue
-            .then(() => this.handle(socket, message))
+            .then(() => this.dispatch(socket, message))
             .finally(() => {
               pending--;
             });
@@ -301,6 +304,17 @@ export class ResidentReviewAgent {
     const attempt = this.journal.get(attemptId);
     if (!attempt || attempt.descriptorDigest !== descriptorDigest) throw new Error("Unknown or conflicting attempt");
     return attempt;
+  }
+  private dispatch(socket: Socket, message: ReviewAgentMessage): Promise<void> {
+    if (this.closing) return Promise.reject(new Error("Resident shutdown closed admission"));
+    const task = this.handle(socket, message);
+    const settled = task.then(
+      () => {},
+      () => {},
+    );
+    this.handlers.add(settled);
+    void settled.then(() => this.handlers.delete(settled));
+    return task;
   }
   private async handle(socket: Socket, message: ReviewAgentMessage): Promise<void> {
     parseReviewAgentMessage(message);
@@ -746,34 +760,7 @@ export class ResidentReviewAgent {
         this.journal.cancel(attemptId, attempt.descriptorDigest);
         run.abort.abort(new Error("Execution authorization expired"));
       }
-      if (run.abort.signal.aborted && !run.started && !run.preparing) {
-        let proof: ReviewAgentDrainReceipt | null | undefined;
-        try {
-          const cancelled = this.exact(attemptId, attempt.descriptorDigest);
-          proof = this.options.fenceNoStart?.(cancelled) ?? this.options.recoverDrainProof?.(cancelled);
-        } catch {
-          // Failure to persist the fence leaves the reservation in custody.
-          continue;
-        }
-        if (proof) {
-          if (proof.agentId !== this.options.agentId) continue;
-          this.recordRecoveredDrain(attempt, proof);
-          this.running.delete(attemptId);
-          this.preparingDescriptors.delete(attemptId);
-          const cleanup = this.discardPreparation(attempt)
-            .catch(() => {})
-            .finally(() => this.cleanups.delete(cleanup));
-          this.cleanups.add(cleanup);
-          this.broadcast({
-            version: 1,
-            type: "cancel_ack",
-            attemptId,
-            descriptorDigest: attempt.descriptorDigest,
-            state: "drained",
-            ...this.drainEvidence(attemptId, attempt.descriptorDigest),
-          });
-        }
-      }
+      this.settlePreparation(attemptId, run);
       if (
         !run.abort.signal.aborted &&
         this.options.supervisorAlive?.(attemptId, attempt.descriptorDigest, this.options.agentIncarnation) === true
@@ -792,15 +779,57 @@ export class ResidentReviewAgent {
       }
     }
   }
-  async close(): Promise<void> {
+  private settlePreparation(attemptId: string, run: Running): void {
+    if (!run.abort.signal.aborted || run.started || run.preparing) return;
+    const attempt = this.journal.get(attemptId)!;
+    let proof: ReviewAgentDrainReceipt | null | undefined;
+    try {
+      proof = this.options.fenceNoStart?.(attempt) ?? this.options.recoverDrainProof?.(attempt);
+    } catch {
+      // Failure to persist the fence leaves the reservation in custody.
+      return;
+    }
+    if (!proof || proof.agentId !== this.options.agentId) return;
+    this.recordRecoveredDrain(attempt, proof);
+    this.running.delete(attemptId);
+    this.preparingDescriptors.delete(attemptId);
+    const cleanup = this.discardPreparation(attempt)
+      .catch(() => {})
+      .finally(() => this.cleanups.delete(cleanup));
+    this.cleanups.add(cleanup);
+    this.broadcast({
+      version: 1,
+      type: "cancel_ack",
+      attemptId,
+      descriptorDigest: attempt.descriptorDigest,
+      state: "drained",
+      ...this.drainEvidence(attemptId, attempt.descriptorDigest),
+    });
+  }
+  close(): Promise<void> {
+    if (!this.closePromise) {
+      this.closing = true;
+      this.closePromise = this.shutdown();
+    }
+    return this.closePromise;
+  }
+  private async shutdown(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
-    for (const run of this.running.values()) run.abort.abort(new Error("Resident shutdown"));
+    for (const [attemptId, run] of this.running) {
+      const attempt = this.journal.get(attemptId)!;
+      this.journal.cancel(attemptId, attempt.descriptorDigest);
+      run.abort.abort(new Error("Resident shutdown"));
+    }
     for (const socket of this.sockets) socket.destroy();
     await new Promise<void>((resolve) => {
       if (this.server) this.server.close(() => resolve());
       else resolve();
     });
+    // Await the whole preparation handler, not just its native operation: it
+    // may still be syncing a transfer or leaving the preparation scope.
+    await Promise.all(this.handlers);
     await Promise.all([...this.running.values()].map((run) => run.promise));
+    for (const [attemptId, run] of this.running) this.settlePreparation(attemptId, run);
     for (const transfer of this.transfers.values()) await transfer.file.close().catch(() => {});
     await Promise.all(this.cleanups);
     this.custody?.close();

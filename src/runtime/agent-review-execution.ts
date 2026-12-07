@@ -87,8 +87,8 @@ export function createAgentReviewExecutor(options: {
   ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_no_start_fences (
     attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id)
   ) STRICT;`);
-  // Only the executor that first admitted this owner can positively close an
-  // empty launch ledger. Reopening SQLite after a crash cannot recreate this capability.
+  // Only the executor that first admitted this owner can positively close
+  // launch admission. Reopening SQLite after a crash cannot recreate this capability.
   const originalOwners = new Set<string>();
   const live = new Map<string, { descriptorDigest: string; agentIncarnation: string; checks: Set<() => boolean> }>();
   const commandOwners = new Map<string, string>();
@@ -324,16 +324,16 @@ export function createAgentReviewExecutor(options: {
             [string]
           >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
           .get(descriptor.attemptId);
-        const unresolved = ledger
-          .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state<>'NOT_STARTED' LIMIT 1")
-          .get(descriptor.attemptId);
+        const rows = ledger
+          .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
+          .all(descriptor.attemptId);
         const eligible =
           owner &&
           owner.environment_id === descriptor.environmentId &&
           owner.agent_id === options.agentId &&
           owner.agent_incarnation === descriptor.agentIncarnation &&
           owner.descriptor_digest === descriptorDigest &&
-          !unresolved;
+          rows.every((row) => row.state === "DRAINED" || row.state === "NOT_STARTED");
         if (eligible)
           ledger.query("INSERT OR IGNORE INTO agent_execution_no_start_fences VALUES (?)").run(descriptor.attemptId);
         ledger.exec("COMMIT");
@@ -344,7 +344,9 @@ export function createAgentReviewExecutor(options: {
           environmentId: owner.environment_id,
           agentId: owner.agent_id,
           agentIncarnation: owner.agent_incarnation,
-          evidence: "not_started",
+          // Source preparation may already have run Git. Closing future launch
+          // admission does not turn those drained children into no-start proof.
+          evidence: rows.some((row) => row.state === "DRAINED") ? "supervisor_drained" : "not_started",
         };
       } catch (error) {
         ledger.exec("ROLLBACK");

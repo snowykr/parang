@@ -1,8 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { CommandRequest } from "../src/github-user/types.js";
 import {
   approveComputeSshHostKey,
   buildComputeSshInvocation,
@@ -20,13 +21,13 @@ import {
 
 import {
   buildWslAgentCommand,
-  COMPUTE_ENTRYPOINT_PROBE_COMMAND,
   COMPUTE_ENTRYPOINT_PROBE_MARKER,
-  COMPUTE_LINUX_PROBE_COMMAND,
   COMPUTE_LINUX_PROBE_MARKER,
   COMPUTE_WINDOWS_PROBE_MARKER,
   selectComputeExecution,
 } from "../src/runtime/compute-wsl.js";
+
+const fish = Bun.which("fish");
 
 function hostKey() {
   const { publicKey } = generateKeyPairSync("ed25519");
@@ -82,7 +83,11 @@ test("SSH pins exactly the environment key even on localhost; no config, auth pr
     expect(invocation.args).toContain(option);
   expect(invocation.args).toContain(config.identityFile!);
   expect(invocation.args).toContain("IdentitiesOnly=yes");
-  expect(invocation.args.slice(-3)).toEqual(["--", "localhost", "exec '/opt/parang/bin/parang' review-agent attach"]);
+  expect(invocation.args.slice(-3)).toEqual([
+    "--",
+    "localhost",
+    `/bin/sh -c 'exec "$@"' parang-compute '/opt/parang/bin/parang' 'review-agent' 'attach'`,
+  ]);
   expect(computeSshKnownHosts(config)).toBe(`parang-compute-test-env ${config.hostKey.publicKey}\n`);
   expect(
     Object.keys(invocation.env).every((name) =>
@@ -114,25 +119,27 @@ test("invalid endpoint data and expansion-bearing paths fail before invoking SSH
 test("Linux entrypoint shell quoting preserves spaces, Unicode and metacharacters as data", async () => {
   const directory = await mkdtemp(join(tmpdir(), "parang-ssh-quote-"));
   try {
-    const path = join(directory, "검토 agent's $HOME; not-a-command");
+    const path = join(directory, "검토 agent's \\\\ $HOME; not-a-command");
     await writeFile(path, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", { mode: 0o700 });
     const roots = {
       runtimePath: "/home/검토/runtime's $HOME; literal",
       workspaceRoot: '/home/작업 space/"workspace"',
-      cacheRoot: "/home/cache\\literal & data",
+      cacheRoot: "/home/cache\\literal & data\\",
     };
     const invocation = buildComputeSshInvocation(configuration({ entrypoint: path, ...roots }), "/tmp/pin");
-    const child = Bun.spawn(["/bin/sh", "-c", invocation.args.at(-1)!], { stdout: "pipe", stderr: "pipe" });
-    const [output, error, exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    expect(exitCode).toBe(0);
-    expect(error).toBe("");
-    expect(output).toBe(
-      `review-agent\nattach\n--runtime-root\n${roots.runtimePath}\n--workspace-root\n${roots.workspaceRoot}\n--cache-root\n${roots.cacheRoot}\n`,
-    );
+    for (const shell of ["/bin/sh", ...(fish === null ? [] : [fish])]) {
+      const child = Bun.spawn([shell, "-c", invocation.args.at(-1)!], { stdout: "pipe", stderr: "pipe" });
+      const [output, error, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect(exitCode).toBe(0);
+      expect(error).toBe("");
+      expect(output).toBe(
+        `review-agent\nattach\n--runtime-root\n${roots.runtimePath}\n--workspace-root\n${roots.workspaceRoot}\n--cache-root\n${roots.cacheRoot}\n`,
+      );
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -291,8 +298,10 @@ test("host-only Auto discovers an existing native or selected WSL executable wit
         runner: async (request) => {
           expect(request.args).toContain("StrictHostKeyChecking=yes");
           expect(request.timeoutMs).toBe(30_000);
-          if (execution.mode === "native-linux") expect(request.args.at(-1)).toBe(COMPUTE_ENTRYPOINT_PROBE_COMMAND);
-          else {
+          if (execution.mode === "native-linux") {
+            expect(request.args.at(-1)).toStartWith("/bin/sh -c ");
+            expect(request.args.at(-1)).toContain("command -v parang");
+          } else {
             const script = Buffer.from(request.args.at(-1)!.split(" ").at(-1)!, "base64").toString("utf16le");
             expect(script).toContain("Ubuntu 工作 空間");
             expect(script).toContain("command -v parang");
@@ -331,7 +340,7 @@ test("fixed executable discovery resolves a real existing executable with spaces
     const { entrypoint: _entrypoint, ...hostOnly } = configuration();
     const discovered = await discoverComputeSshEntrypoint(hostOnly, {
       runner: async (request) => {
-        expect(request.args.at(-1)).toBe(COMPUTE_ENTRYPOINT_PROBE_COMMAND);
+        expect(request.args.at(-1)).toStartWith("/bin/sh -c ");
         const child = Bun.spawn(["/bin/sh", "-c", request.args.at(-1)!], {
           env: { PATH: `${directory}:/usr/bin:/bin` },
           stdout: "pipe",
@@ -351,6 +360,78 @@ test("fixed executable discovery resolves a real existing executable with spaces
   }
 });
 
+test.skipIf(process.platform !== "linux" || fish === null)("native SSH works through real fish", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-fish-"));
+  try {
+    const install = join(await realpath(directory), "existing 空間's \\\\ $HOME; $(touch injected)");
+    await mkdir(install);
+    const entrypoint = join(install, "parang");
+    await writeFile(entrypoint, '#!/bin/sh\nprintf "%s\\n" "$@"\ncat\n', { mode: 0o700 });
+    const config = configuration();
+    const { entrypoint: _entrypoint, ...hostOnly } = config;
+    const env = { PATH: `${install}:/usr/bin:/bin`, HOME: directory, LANG: "C.UTF-8" };
+    const runner = async (request: CommandRequest) => {
+      expect(request.command).toBe("/usr/bin/ssh");
+      expect(request.args).toContain("StrictHostKeyChecking=yes");
+      expect(request.args).toContain("NoHostAuthenticationForLocalhost=no");
+      expect(request.args).toContain("HostKeyAlias=parang-compute-test-env");
+      const pin = request.args.find((value) => value.startsWith("UserKnownHostsFile="))!;
+      expect(await readFile(pin.slice('UserKnownHostsFile="'.length, -1), "utf8")).toBe(computeSshKnownHosts(config));
+      const child = Bun.spawn([fish!, "--no-config", "-c", request.args.at(-1)!], {
+        cwd: directory,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      return { stdout, stderr, exitCode };
+    };
+    const landing = await probeComputeSshLanding(hostOnly, { runner });
+    expect(selectComputeExecution(landing.landing)).toEqual({ mode: "native-linux" });
+    const discovered = await discoverComputeSshEntrypoint(hostOnly, { runner });
+    expect(discovered).toBe(entrypoint);
+    const roots = {
+      runtimePath: "/home/공간's \\\\ $HOME; $(touch injected)",
+      workspaceRoot: '/home/작업/"workspace" & `touch injected`',
+      cacheRoot: "/home/cache\\literal\\",
+    };
+    const invocation = buildComputeSshInvocation({ ...config, entrypoint: discovered, ...roots }, "/tmp/pin");
+    expect(invocation.args.at(-1)).toStartWith("/bin/sh -c ");
+    const child = Bun.spawn([fish!, "--no-config", "-c", invocation.args.at(-1)!], {
+      cwd: directory,
+      env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const payload = new Uint8Array([0, 255, 10, 39, 92, 36]);
+    child.stdin.write(payload);
+    await child.stdin.end();
+    const [output, error, exitCode] = await Promise.all([
+      new Response(child.stdout).arrayBuffer(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    expect(error).toBe("");
+    expect(Buffer.from(output)).toEqual(
+      Buffer.concat([
+        Buffer.from(
+          `review-agent\nattach\n--runtime-root\n${roots.runtimePath}\n--workspace-root\n${roots.workspaceRoot}\n--cache-root\n${roots.cacheRoot}\n`,
+        ),
+        payload,
+      ]),
+    );
+    expect(await stat(join(directory, "injected")).catch(() => null)).toBeNull();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("authenticated fixed Linux probe uses strict pinned trust and tolerates shell initialization noise", async () => {
   let calls = 0;
   const { entrypoint: _entrypoint, ...hostOnly } = configuration();
@@ -359,7 +440,8 @@ test("authenticated fixed Linux probe uses strict pinned trust and tolerates she
       calls++;
       expect(request.command).toBe("/usr/bin/ssh");
       expect(request.args).toContain("StrictHostKeyChecking=yes");
-      expect(request.args.at(-1)).toBe(COMPUTE_LINUX_PROBE_COMMAND);
+      expect(request.args.at(-1)).toStartWith("/bin/sh -c ");
+      expect(request.args.at(-1)).toContain(COMPUTE_LINUX_PROBE_MARKER);
       expect(request.timeoutMs).toBe(30_000);
       expect(request.maxStdoutBytes).toBe(131_072);
       return { exitCode: 0, stdout: `Welcome to the server\n${linuxProbe()}`, stderr: "" };

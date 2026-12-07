@@ -192,8 +192,17 @@ function noForwarding(resolvingConfig = false): string[] {
   ];
 }
 
-function posixArgument(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
+function shellArgument(value: string): string {
+  // Fish unescapes backslashes inside single quotes, unlike POSIX shells.
+  // Quote those outside the literal so both account shells preserve the bytes.
+  return value
+    .split("\\")
+    .map((part) => `'${part.replaceAll("'", `'"'"'`)}'`)
+    .join("\\\\");
+}
+
+function nativeCommand(script: string, args: readonly string[] = []): string {
+  return ["/bin/sh", "-c", shellArgument(script), "parang-compute", ...args.map(shellArgument)].join(" ");
 }
 
 /** No shell-command parameter: this adapter can only attach to the Parang agent. */
@@ -252,7 +261,7 @@ export function buildComputeSshInvocation(config: ComputeSshConfig, knownHostsPa
   const remote =
     execution.mode === "wsl"
       ? buildWslAgentCommand(execution, config.entrypoint, roots)
-      : `exec ${posixArgument(config.entrypoint)} review-agent attach${rootArgs.map((value) => ` ${posixArgument(value)}`).join("")}`;
+      : nativeCommand('exec "$@"', [config.entrypoint, "review-agent", "attach", ...rootArgs]);
   args.push("--", config.host, remote);
   return { command: "/usr/bin/ssh", args, env: sshEnvironment() };
 }
@@ -469,7 +478,7 @@ export async function probeComputeSshLanding(
         throw new Error("SSH probe output exceeded its byte limit");
       return result;
     };
-    const native = await run(COMPUTE_LINUX_PROBE_COMMAND);
+    const native = await run(nativeCommand(COMPUTE_LINUX_PROBE_COMMAND));
     let direct: ReturnType<typeof parseComputeLinuxProbe> | undefined;
     try {
       direct = parseComputeLinuxProbe(native.stdout);
@@ -537,7 +546,7 @@ export async function discoverComputeSshEntrypoint(
   const command =
     execution.mode === "wsl"
       ? buildComputeWslEntrypointProbeCommand(execution.distribution)
-      : COMPUTE_ENTRYPOINT_PROBE_COMMAND;
+      : nativeCommand(COMPUTE_ENTRYPOINT_PROBE_COMMAND);
   const directory = await mkdtemp(join(tmpdir(), "parang-entrypoint-probe-"));
   try {
     await chmod(directory, 0o700);

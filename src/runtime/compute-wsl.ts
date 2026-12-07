@@ -183,11 +183,11 @@ function wslProcessCommand(args: readonly string[]): string {
 }
 
 export const COMPUTE_LINUX_PROBE_MARKER = "PARANG_COMPUTE_LINUX_V1";
-/** Fixed, read-only and stdin-independent; never includes operator shell text. */
+/** POSIX source for /bin/sh, not the SSH account shell. Fixed, read-only and stdin-independent. */
 export const COMPUTE_LINUX_PROBE_COMMAND = `printf '%s\\n' '${COMPUTE_LINUX_PROBE_MARKER}'; uname -s; uname -m; uname -r; getconf GNU_LIBC_VERSION`;
 export const COMPUTE_WINDOWS_PROBE_MARKER = "PARANG_COMPUTE_WINDOWS_V1";
 export const COMPUTE_ENTRYPOINT_PROBE_MARKER = "PARANG_COMPUTE_ENTRYPOINT_V1";
-/** No operator data or installation side effects: discover an existing executable. */
+/** POSIX source for /bin/sh: discover an existing executable without operator code or installation. */
 export const COMPUTE_ENTRYPOINT_PROBE_COMMAND = `p=$(command -v parang) || exit 78; case "$p" in /*) ;; *) exit 78 ;; esac; [ -f "$p" ] && [ -x "$p" ] || exit 78; p=$(realpath -e -- "$p") || exit 78; printf '%s\\n%s\\n' '${COMPUTE_ENTRYPOINT_PROBE_MARKER}' "$p"`;
 
 export function parseComputeEntrypointProbe(output: string): string {
