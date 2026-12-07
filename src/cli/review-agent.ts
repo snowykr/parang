@@ -377,6 +377,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     const { createAgentReviewExecutor } = await import("../runtime/agent-review-execution.js");
     const backend = createAgentReviewExecutor({
       runtimeRoot,
+      agentId,
       workspaceRoot,
       cacheRoot,
       agentDir: settings.agentDir,
@@ -402,7 +403,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       laneLimit: 32,
       execute: backend.execute,
       supervisorAlive: backend.supervisorAlive,
-      recoverDrainProof: (attempt) => backend.recoverDrainProof(attempt.descriptor.attemptId),
+      recoverDrainProof: backend.recoverDrainProof,
     });
     await resident.listen();
     try {

@@ -120,7 +120,8 @@ export const cancelPath = (stateDir: string, id: string): string => join(stateDi
 export const runnerUnit = (id: string): string => `parang-update-${id}.service`;
 /**
  * A scalar target written by the still-running v0.4.0 daemon during bootstrap. New releases
- * never write this sidecar; pre-migration abort recovery alone can restore its value.
+ * never write this sidecar; the updater snapshots its final value after stopping the daemon,
+ * before migration, or restores it when aborting before migration.
  */
 export const heldConcurrencyPath = (stateDir: string, id: string): string => join(stateDir, `${id}.concurrency`);
 
@@ -144,11 +145,25 @@ export async function readState(stateDir: string, id: string): Promise<UpdateSta
   return withHeldConcurrency(stateDir, JSON.parse(await readFile(path, "utf8")) as UpdateState);
 }
 
+export function readHeldConcurrency(stateDir: string, id: string): number | undefined {
+  const path = heldConcurrencyPath(stateDir, id);
+  if (!existsSync(path)) return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    throw new UpdateError(`Invalid legacy concurrency sidecar: ${path}`);
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+    throw new UpdateError(`Invalid legacy concurrency sidecar: ${path}`);
+  return value;
+}
+
 /** An unfinished update's saved target is the one the operator saved during the hold, if any. */
 function withHeldConcurrency(stateDir: string, state: UpdateState): UpdateState {
-  const path = heldConcurrencyPath(stateDir, state.id);
-  if (state.outcome !== undefined || state.savedConcurrency === undefined || !existsSync(path)) return state;
-  return { ...state, savedConcurrency: JSON.parse(readFileSync(path, "utf8")) as number };
+  if (state.outcome !== undefined || state.savedConcurrency === undefined) return state;
+  const saved = readHeldConcurrency(stateDir, state.id);
+  return saved === undefined ? state : { ...state, savedConcurrency: saved };
 }
 
 /** All updates and rollbacks, newest first (ids sort by their start time). */

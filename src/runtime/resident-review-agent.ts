@@ -11,6 +11,7 @@ import {
   parseReviewAgentMessage,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_SOURCE_BYTES,
+  type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
   reviewAgentResultDigest,
@@ -111,7 +112,7 @@ export interface ResidentReviewAgentOptions {
     signal: AbortSignal,
   ) => Promise<void>;
   supervisorAlive?: (attemptId: string, descriptorDigest: string, agentIncarnation: string) => boolean;
-  recoverDrainProof?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainProof | null;
+  recoverDrainProof?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   /** Monotonic test clock; never derived from peer wall clocks. */
   now?: () => number;
 }
@@ -162,7 +163,7 @@ export class ResidentReviewAgent {
     for (const attempt of this.journal.list())
       if (attempt.state !== "drained") {
         const proof = this.options.recoverDrainProof?.(attempt);
-        if (proof) this.journal.markDrained(attempt.descriptor.attemptId, attempt.descriptorDigest, proof);
+        if (proof && proof.agentId === this.options.agentId) this.recordRecoveredDrain(attempt, proof);
         else this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
       }
     for (const name of await readdir(join(this.options.runtimeRoot, "transfers"))) {
@@ -266,6 +267,27 @@ export class ResidentReviewAgent {
     socket.on("error", () => {});
     socket.on("close", () => {
       this.sockets.delete(socket);
+    });
+  }
+  private recordRecoveredDrain(attempt: ReviewAgentAttempt, receipt: ReviewAgentDrainReceipt): void {
+    this.journal.markDrained(
+      attempt.descriptor.attemptId,
+      attempt.descriptorDigest,
+      receipt.evidence === "not_started" ? { notStarted: true } : { waitpidEchild: true, outputEof: true },
+      receipt,
+    );
+  }
+  private markDrained(attemptId: string, descriptorDigest: string, proof: ReviewAgentDrainProof): void {
+    const attempt = this.exact(attemptId, descriptorDigest);
+    if (attempt.descriptor.agentIncarnation !== this.options.agentIncarnation)
+      throw new Error("Cannot relabel an original drain owner");
+    this.journal.markDrained(attemptId, descriptorDigest, proof, {
+      attemptId,
+      descriptorDigest,
+      environmentId: attempt.descriptor.environmentId,
+      agentId: this.options.agentId,
+      agentIncarnation: attempt.descriptor.agentIncarnation,
+      evidence: "notStarted" in proof ? "not_started" : "supervisor_drained",
     });
   }
   private exact(attemptId: string, descriptorDigest: string) {
@@ -552,7 +574,7 @@ export class ResidentReviewAgent {
               resultDigest: reviewAgentResultDigest(result),
             };
             this.journal.recordResult(envelope);
-            this.journal.markDrained(descriptor.attemptId, message.descriptorDigest, drainProof);
+            this.markDrained(descriptor.attemptId, message.descriptorDigest, drainProof);
             // The durable bounded result journal now owns these bytes; the local
             // terminal checkpoint is disposable only after positive process drain.
             await rm(join(this.options.runtimeRoot, "diagnostics", `${descriptor.attemptId}.analysis.json`), {
@@ -717,7 +739,8 @@ export class ResidentReviewAgent {
       if (run.abort.signal.aborted && !run.started && !run.preparing) {
         const proof = this.options.recoverDrainProof?.(attempt);
         if (proof) {
-          this.journal.markDrained(attemptId, attempt.descriptorDigest, proof);
+          if (proof.agentId !== this.options.agentId) continue;
+          this.recordRecoveredDrain(attempt, proof);
           this.running.delete(attemptId);
           this.preparingDescriptors.delete(attemptId);
           const cleanup = this.discardPreparation(attempt)

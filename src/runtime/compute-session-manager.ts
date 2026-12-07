@@ -44,6 +44,7 @@ import {
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_SOURCE_BYTES,
   REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES,
+  type ReviewAgentDrainReceipt,
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
   reviewAttemptDescriptorDigest,
@@ -65,6 +66,7 @@ interface NegativeReceipt {
   readonly resultDigest: string;
   readonly outcome: RemoteReviewNegativeOutcome;
 }
+type OrphanReceipt = Omit<NegativeReceipt, "outcome">;
 export interface ComputeSessionManagerOptions {
   readonly store: ComputeEnvironmentStore;
   readonly custody?: RemoteWorktreeCustody;
@@ -94,6 +96,9 @@ export interface ComputeSessionManagerOptions {
   readonly readAcceptedResult: (claimToken: string) => AcceptedReceipt | null;
   readonly readNegativeResult: (claimToken: string) => NegativeReceipt | null;
   readonly recordNegativeResult: (receipt: NegativeReceipt) => boolean;
+  readonly cancelUnrestoredAttempt: (jobId: string, claimToken: string) => boolean;
+  readonly readOrphanResult: (claimToken: string) => OrphanReceipt | null;
+  readonly recordOrphanResult: (receipt: OrphanReceipt) => boolean;
   readonly pollIntervalMs?: number;
   readonly responseTimeoutMs?: number;
   readonly livenessTimeoutMs?: number;
@@ -120,6 +125,7 @@ interface Session {
   journalReconciled?: boolean;
   readonly retainedAcks: Map<string, RemoteReviewDelivery>;
   readonly retainedNegativeAcks: Map<string, RemoteReviewDelivery>;
+  readonly retainedOrphanAcks: Map<string, RemoteReviewDelivery>;
   quarantineAfterAck?: { readonly attemptId: string; readonly channel: ComputeAgentChannel };
   operation?: Promise<void>;
 }
@@ -223,7 +229,21 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       if (this.stopped) return;
       const desired = this.options.store.list().filter((environment) => environment.kind === "ssh");
-      const reservations = this.options.store.listReservations().filter((row) => row.state !== "RELEASED");
+      const allReservations = this.options.store.listReservations();
+      const reservations = allReservations.filter((row) => row.state !== "RELEASED");
+      // Process recovery cannot restore an in-memory validator merely by finding
+      // a live lease or SSH peer. Revoke before reconnect, even while offline.
+      for (const reservation of allReservations) {
+        if (
+          reservation.environmentId !== "local" &&
+          reservation.descriptorDigest !== null &&
+          (reservation.state !== "RELEASED" || this.options.hasLiveClaim(reservation.jobId, reservation.claimToken)) &&
+          !this.hasValidationContext(reservation) &&
+          !this.options.readAcceptedResult(reservation.claimToken) &&
+          !this.options.readNegativeResult(reservation.claimToken)
+        )
+          await this.cancelUnrestored(reservation);
+      }
       const held = this.options.custody?.listHeld() ?? [];
       const wanted = new Map<string, ComputeEnvironment>();
       for (const environment of desired) {
@@ -279,6 +299,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             seenSequences: new Map(),
             retainedAcks: new Map(),
             retainedNegativeAcks: new Map(),
+            retainedOrphanAcks: new Map(),
           };
           this.sessions.set(key, session);
         } else if (session.environment.revision !== environment.revision) {
@@ -728,8 +749,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         (row) =>
           row.claimToken === remote.attemptId &&
           row.descriptorDigest === remote.descriptorDigest &&
-          row.agentIncarnation === session.hello!.agentIncarnation &&
-          (row.agentId === null || row.agentId === session.hello!.agentId),
+          ((row.agentIncarnation === session.hello!.agentIncarnation &&
+            (row.agentId === null || row.agentId === session.hello!.agentId)) ||
+            (remote.state === "drained" &&
+              remote.drainReceipt !== undefined &&
+              row.environmentId === remote.drainReceipt.environmentId &&
+              row.agentId !== null &&
+              row.agentId === remote.drainReceipt.agentId &&
+              row.agentId === session.hello!.agentId &&
+              row.agentIncarnation === remote.drainReceipt.agentIncarnation &&
+              row.claimToken === remote.drainReceipt.attemptId &&
+              row.descriptorDigest === remote.drainReceipt.descriptorDigest)),
       );
       const negative = this.options.readNegativeResult(remote.attemptId);
       if (negative) {
@@ -748,10 +778,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         if (remote.resultDigest === negative.resultDigest) this.queueNegativeAck(session, delivery);
-        // Only independently authenticated physical drain on the original
-        // incarnation can release occupancy; the receipt and ACK cannot.
-        if (remote.state === "drained" && reservation !== undefined)
-          this.options.store.releaseReservation(remote.attemptId, "drained");
+        // Only exact physical drain (including authenticated recovery of the
+        // original owner) releases occupancy; a result receipt and ACK cannot.
+        if (
+          remote.state === "drained" &&
+          reservation !== undefined &&
+          !this.recordDrain(session, reservation, remote.drainReceipt)
+        )
+          reconciled = false;
         continue;
       }
       const receipt = this.options.readAcceptedResult(remote.attemptId);
@@ -764,6 +798,24 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           resultDigest: receipt.resultDigest,
         });
       }
+      if (remote.resultDigest !== null) {
+        const retained = this.options.store
+          .listReservations(session.environment.id)
+          .find(
+            (row) =>
+              row.claimToken === remote.attemptId &&
+              row.descriptorDigest === remote.descriptorDigest &&
+              this.key(row.environmentId, row.configuration) === session.key,
+          );
+        if (retained)
+          this.retireOrphanResult(session, retained, {
+            attemptId: remote.attemptId,
+            environmentId: retained.environmentId,
+            agentIncarnation: retained.agentIncarnation!,
+            descriptorDigest: remote.descriptorDigest,
+            resultDigest: remote.resultDigest,
+          });
+      }
       if (reservation === undefined) {
         const belongsToOtherRevision = inventory.some(
           (row) =>
@@ -773,7 +825,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             (row.agentId === null || row.agentId === session.hello!.agentId),
         );
         if (belongsToOtherRevision) continue;
-        // An owned attempt from a previous incarnation is never drain proof.
+        // State or absence alone cannot speak for a previous incarnation.
         if (reservations.some((row) => row.claimToken === remote.attemptId)) reconciled = false;
         if (remote.state !== "drained" && remote.state !== "unknown") {
           reconciled = false;
@@ -788,9 +840,21 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         continue;
       }
       if (remote.state === "drained") {
+        if (!receipt && !this.hasValidationContext(reservation)) await this.cancelUnrestored(reservation);
         // Physical drain does not discard retained result identity or receipt
         // authority. In particular it must never manufacture start proof.
-        this.options.store.releaseReservation(remote.attemptId, "drained");
+        if (!this.recordDrain(session, reservation, remote.drainReceipt)) reconciled = false;
+        else if (remote.resultDigest !== null)
+          this.retireOrphanResult(session, reservation, {
+            attemptId: remote.attemptId,
+            environmentId: reservation.environmentId,
+            agentIncarnation: reservation.agentIncarnation!,
+            descriptorDigest: remote.descriptorDigest,
+            resultDigest: remote.resultDigest,
+          });
+      } else if (!receipt && !this.hasValidationContext(reservation)) {
+        reconciled = false;
+        await this.cancelUnrestored(reservation);
       } else if (reservation.state === "CANCELLING") {
         reconciled = false;
         if (remote.state !== "unknown")
@@ -864,6 +928,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     session.retainedAcks.clear();
     for (const delivery of session.retainedNegativeAcks.values()) await this.sendNegativeAck(session, delivery);
     session.retainedNegativeAcks.clear();
+    for (const delivery of session.retainedOrphanAcks.values()) await this.sendOrphanAck(session, delivery);
+    session.retainedOrphanAcks.clear();
     if (session.channel !== channel) return;
     session.ready = reconciled;
     session.lastReconcile = performance.now();
@@ -873,6 +939,23 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       reconciled ? undefined : "Waiting for unresolved executions to drain",
     );
     await this.sendReleases(session);
+  }
+  private recordDrain(session: Session, reservation: ComputeReservation, receipt?: ReviewAgentDrainReceipt): boolean {
+    const hello = session.hello;
+    if (!hello || reservation.agentId !== hello.agentId || !reservation.descriptorDigest) return false;
+    if (receipt) {
+      if (receipt.agentId !== hello.agentId || receipt.attemptId !== reservation.claimToken) return false;
+      return this.options.store.recordReservationDrain(reservation.claimToken, receipt);
+    }
+    if (reservation.agentIncarnation === hello.agentIncarnation)
+      return this.options.store.recordReservationDrain(reservation.claimToken, {
+        environmentId: reservation.environmentId,
+        agentId: hello.agentId,
+        agentIncarnation: hello.agentIncarnation,
+        descriptorDigest: reservation.descriptorDigest,
+        evidence: "authenticated_drain",
+      });
+    return false;
   }
   private receive(session: Session, message: ReviewAgentMessage): void {
     if (message.type === "hello" || message.type === "reconcile_ack" || !("attemptId" in message)) return;
@@ -929,12 +1012,23 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     )
       return;
     if (
+      message.type === "result" &&
+      this.retireOrphanResult(session, reservation, {
+        attemptId: message.attemptId,
+        environmentId: reservation.environmentId,
+        agentIncarnation: message.agentIncarnation,
+        descriptorDigest: message.descriptorDigest,
+        resultDigest: message.resultDigest,
+      })
+    )
+      return;
+    if (
       reservation.agentIncarnation !== session.hello.agentIncarnation ||
       (reservation.agentId !== null && reservation.agentId !== session.hello.agentId)
     )
       return;
     if (message.type === "cancel_ack" || message.type === "start_ack") {
-      if (message.state === "drained") this.options.store.releaseReservation(reservation.claimToken, "drained");
+      if (message.state === "drained") this.recordDrain(session, reservation);
       else if (
         message.type === "start_ack" &&
         message.state === "running" &&
@@ -947,7 +1041,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         });
     }
     if (message.type === "heartbeat" && message.agentIncarnation === session.hello.agentIncarnation) {
-      if (reservation.state === "CANCELLING") {
+      if (!this.hasValidationContext(reservation)) {
+        void this.cancelUnrestored(reservation).catch(() => {});
+        return;
+      }
+      if (reservation.state === "CANCELLING" || reservation.state === "RELEASED") {
         void this.cancel(message.attemptId, "claim_revoked").catch(() => {});
         return;
       }
@@ -1052,6 +1150,88 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       resultDigest: message.resultDigest,
     });
     task.resolve(outcome);
+  }
+  private hasValidationContext(reservation: ComputeReservation): boolean {
+    const task = this.attempts.get(reservation.claimToken);
+    return !!(
+      task &&
+      (!task.settled || task.completedDelivery !== undefined) &&
+      !task.input.signal.aborted &&
+      task.input.jobId === reservation.jobId &&
+      task.digest === reservation.descriptorDigest
+    );
+  }
+  private async cancelUnrestored(reservation: ComputeReservation): Promise<void> {
+    if (
+      !this.options.readAcceptedResult(reservation.claimToken) &&
+      !this.options.readNegativeResult(reservation.claimToken)
+    )
+      this.options.cancelUnrestoredAttempt(reservation.jobId, reservation.claimToken);
+    await this.cancel(reservation.claimToken, "claim_revoked");
+  }
+  private matchesOrphanReceipt(session: Session, delivery: RemoteReviewDelivery): boolean {
+    const receipt = this.options.readOrphanResult(delivery.attemptId);
+    return !!(
+      session.channel &&
+      session.hello &&
+      receipt &&
+      receipt.claimToken === delivery.attemptId &&
+      receipt.environmentId === session.environment.id &&
+      receipt.environmentId === delivery.environmentId &&
+      receipt.agentId === session.hello.agentId &&
+      receipt.agentIncarnation === delivery.agentIncarnation &&
+      receipt.descriptorDigest === delivery.descriptorDigest &&
+      receipt.resultDigest === delivery.resultDigest
+    );
+  }
+  private retireOrphanResult(
+    session: Session,
+    reservation: ComputeReservation,
+    delivery: RemoteReviewDelivery,
+  ): boolean {
+    if (!this.matchesOrphanReceipt(session, delivery)) {
+      if (
+        !session.hello ||
+        !reservation.agentIncarnation ||
+        reservation.agentId !== session.hello.agentId ||
+        reservation.agentIncarnation !== delivery.agentIncarnation ||
+        this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) ||
+        this.attempts.has(reservation.claimToken) ||
+        this.options.readAcceptedResult(reservation.claimToken) ||
+        this.options.readNegativeResult(reservation.claimToken)
+      )
+        return false;
+      if (
+        !this.options.recordOrphanResult({
+          claimToken: reservation.claimToken,
+          jobId: reservation.jobId,
+          environmentId: reservation.environmentId,
+          agentId: session.hello.agentId,
+          agentIncarnation: delivery.agentIncarnation,
+          descriptorDigest: delivery.descriptorDigest,
+          resultDigest: delivery.resultDigest,
+        })
+      )
+        return false;
+      if (!this.matchesOrphanReceipt(session, delivery)) return false;
+    }
+    if (!session.journalReconciled) {
+      if (session.retainedOrphanAcks.size >= 256 && !session.retainedOrphanAcks.has(delivery.attemptId))
+        throw new Error("Retained orphan acknowledgement backlog exceeded");
+      session.retainedOrphanAcks.set(delivery.attemptId, delivery);
+    } else void this.sendOrphanAck(session, delivery).catch(() => {});
+    return true;
+  }
+  private async sendOrphanAck(session: Session, delivery: RemoteReviewDelivery): Promise<void> {
+    if (!session.journalReconciled || !this.matchesOrphanReceipt(session, delivery) || !session.channel)
+      throw new RemoteReviewEnvironmentError("Orphan result identity is not authorized for acknowledgement");
+    await session.channel.send({
+      version: 1,
+      type: "result_ack",
+      attemptId: delivery.attemptId,
+      descriptorDigest: delivery.descriptorDigest,
+      resultDigest: delivery.resultDigest,
+    });
   }
   private matchesNegativeReceipt(session: Session, delivery: RemoteReviewDelivery): boolean {
     const receipt = this.options.readNegativeResult(delivery.attemptId);

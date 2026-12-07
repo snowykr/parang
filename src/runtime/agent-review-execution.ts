@@ -13,8 +13,9 @@ import {
 } from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
 import { CommandExecutionError, CommandNotStartedError, createSupervisedCommandRunner } from "./production-command.js";
-import type { ReviewAgentDrainProof } from "./review-agent-journal.js";
+import type { ReviewAgentAttempt, ReviewAgentDrainProof } from "./review-agent-journal.js";
 import {
+  type ReviewAgentDrainReceipt,
   type ReviewAgentResult,
   type ReviewAttemptDescriptor,
   reviewAttemptDescriptorDigest,
@@ -36,6 +37,7 @@ export type AgentReviewExecutor = (input: AgentReviewExecutionInput) => Promise<
 /** The resident owns this local ledger and the supervisor lock, never the SSH bridge. */
 export function createAgentReviewExecutor(options: {
   runtimeRoot: string;
+  agentId: string;
   workspaceRoot?: string;
   cacheRoot?: string;
   agentDir: string;
@@ -47,7 +49,7 @@ export function createAgentReviewExecutor(options: {
   sourceInventory(descriptor: ReviewAttemptDescriptor, signal: AbortSignal): Promise<readonly string[]>;
   prepareSource(descriptor: ReviewAttemptDescriptor, bundlePath: string, signal: AbortSignal): Promise<void>;
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
-  recoverDrainProof(attemptId: string): ReviewAgentDrainProof | null;
+  recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   close(): void;
 } {
   const ledgerPath = join(options.runtimeRoot, "supervisors.sqlite");
@@ -77,6 +79,10 @@ export function createAgentReviewExecutor(options: {
   ledger.exec(
     "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS controller_worktree_executions_v1 (id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('OPEN','DRAINED','NOT_STARTED')));",
   );
+  ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_owners (
+    attempt_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+    agent_incarnation TEXT NOT NULL, descriptor_digest TEXT NOT NULL
+  ) STRICT;`);
   const live = new Map<string, { descriptorDigest: string; agentIncarnation: string; checks: Set<() => boolean> }>();
   const commandOwners = new Map<string, string>();
   const supervised = createSupervisedCommandRunner(options.lockFd, undefined, (request, alive) => {
@@ -118,6 +124,44 @@ export function createAgentReviewExecutor(options: {
   >();
   const context = (descriptor: ReviewAttemptDescriptor, signal: AbortSignal) => {
     const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+    ledger.exec("BEGIN IMMEDIATE");
+    try {
+      const owner = ledger
+        .query<
+          { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+          [string]
+        >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
+        .get(descriptor.attemptId);
+      if (owner) {
+        if (
+          owner.environment_id !== descriptor.environmentId ||
+          owner.agent_id !== options.agentId ||
+          owner.agent_incarnation !== descriptor.agentIncarnation ||
+          owner.descriptor_digest !== descriptorDigest
+        )
+          throw new Error("Execution owner conflicts with original identity");
+      } else {
+        if (
+          ledger
+            .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? LIMIT 1")
+            .get(descriptor.attemptId)
+        )
+          throw new Error("Cannot reconstruct missing original execution owner");
+        ledger
+          .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+          .run(
+            descriptor.attemptId,
+            descriptor.environmentId,
+            options.agentId,
+            descriptor.agentIncarnation,
+            descriptorDigest,
+          );
+      }
+      ledger.exec("COMMIT");
+    } catch (error) {
+      ledger.exec("ROLLBACK");
+      throw error;
+    }
     live.set(descriptor.attemptId, {
       descriptorDigest,
       agentIncarnation: descriptor.agentIncarnation,
@@ -248,14 +292,36 @@ export function createAgentReviewExecutor(options: {
         live.delete(descriptor.attemptId);
       }
     },
-    recoverDrainProof: (attemptId) => {
+    recoverDrainProof: (attempt) => {
+      const { descriptor, descriptorDigest } = attempt;
+      const owner = ledger
+        .query<
+          { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+          [string]
+        >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
+        .get(descriptor.attemptId);
+      if (
+        !owner ||
+        owner.environment_id !== descriptor.environmentId ||
+        owner.agent_id !== options.agentId ||
+        owner.agent_incarnation !== descriptor.agentIncarnation ||
+        owner.descriptor_digest !== descriptorDigest ||
+        descriptorDigest !== reviewAttemptDescriptorDigest(descriptor)
+      )
+        return null;
       const rows = ledger
         .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
-        .all(attemptId);
-      if (rows.some((row) => row.state !== "DRAINED" && row.state !== "NOT_STARTED")) return null;
-      return rows.some((row) => row.state === "DRAINED")
-        ? { waitpidEchild: true, outputEof: true }
-        : { notStarted: true };
+        .all(descriptor.attemptId);
+      // Neither missing native custody nor absence of a PID is positive drain proof.
+      if (!rows.length || rows.some((row) => row.state !== "DRAINED" && row.state !== "NOT_STARTED")) return null;
+      return {
+        attemptId: descriptor.attemptId,
+        descriptorDigest,
+        environmentId: owner.environment_id,
+        agentId: owner.agent_id,
+        agentIncarnation: owner.agent_incarnation,
+        evidence: rows.some((row) => row.state === "DRAINED") ? "supervisor_drained" : "not_started",
+      };
     },
     supervisorAlive: (attemptId, descriptorDigest, agentIncarnation) => {
       const owner = live.get(attemptId);

@@ -362,7 +362,7 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
   // remains deterministic and credential-free, while Git import/verification and
   // cache publication use the production native-supervisor ledger.
   const backend = coordinator
-    ? createAgentReviewExecutor({ ...computeRoots, agentDir, lockFd: release.fd })
+    ? createAgentReviewExecutor({ ...computeRoots, agentId: "isolated-ssh-agent", agentDir, lockFd: release.fd })
     : undefined;
   await recordReviewAgentRootManifest({ ...computeRoots, agentDir });
   const resident = new ResidentReviewAgent({
@@ -391,11 +391,9 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
             const provider = ledger
               .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE id=?")
               .get(attempt.descriptor.attemptId);
-            if (provider?.state === "OPEN" || backend.recoverDrainProof(attempt.descriptor.attemptId) === null)
-              return null;
-            return provider
-              ? { waitpidEchild: true as const, outputEof: true as const }
-              : backend.recoverDrainProof(attempt.descriptor.attemptId);
+            const proof = backend.recoverDrainProof(attempt);
+            if (provider?.state === "OPEN" || proof === null) return null;
+            return provider ? { ...proof, evidence: "supervisor_drained" as const } : proof;
           },
         }),
     execute: async ({ descriptor, signal }) => {

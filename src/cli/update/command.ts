@@ -344,8 +344,21 @@ async function preflight(
       `${deployment.backupsDir} has ${Math.floor(free / 2 ** 20)} MiB free; the copies need ${Math.ceil(needed / 2 ** 20)} MiB`,
     );
   checks.push(`disk: ${Math.floor(free / 2 ** 20)} MiB free`);
-  if (deployment.agentDir === undefined)
-    throw new UpdateError(`${deployment.envFile} does not set PARANG_GJC_AGENT_DIR, which the review worker needs`);
+  // Desired Local capacity, not transient readiness or an admission hold, determines whether
+  // local provisioning is required. The legacy bootstrap remains local-only.
+  const needsLocalProvisioning =
+    current.schemaVersion < COMPUTE_CUTOVER_SCHEMA ||
+    withDatabase(deployment.databasePath, (database) => {
+      const local = database
+        .query<{ enabled: number; lane_limit: number }, []>(
+          "SELECT enabled, lane_limit FROM compute_environments WHERE id = 'local' AND kind = 'local' AND removed_at IS NULL",
+        )
+        .get();
+      if (!local) throw new UpdateError("The database has no Local compute environment");
+      return local.enabled === 1 && local.lane_limit > 0;
+    });
+  if (needsLocalProvisioning && deployment.agentDir === undefined)
+    throw new UpdateError(`${deployment.envFile} does not set PARANG_GJC_AGENT_DIR, which Local execution needs`);
   const run = (args: readonly string[], what: string, env: Record<string, string | undefined> = {}) =>
     runChecked(exec, [deployment.bun, "run", "src/cli/bin.ts", ...args, "--json"], what, {
       cwd: targetRoot,
@@ -353,7 +366,9 @@ async function preflight(
     });
   const validation = JSON.parse(
     await run(["config", "validate", deployment.configPath], `config validate with ${release.tag}`, {
-      PARANG_GJC_AGENT_DIR: deployment.agentDir,
+      // Clear even a stale deployment/shell directory: only the controller configuration applies
+      // while Local is disabled or has zero desired lanes. Remote presets are checked on executors.
+      PARANG_GJC_AGENT_DIR: needsLocalProvisioning ? deployment.agentDir : "",
     }),
   ) as { data: { warnings: string[] } };
   checks.push(`config validate ${deployment.configPath} with ${release.tag}`);

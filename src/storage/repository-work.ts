@@ -108,6 +108,8 @@ export interface NegativeComputeResultReceipt {
   readonly receivedAt: string;
 }
 
+export type OrphanComputeResultReceipt = Omit<NegativeComputeResultReceipt, "outcome">;
+
 /** Only controller-authored summaries, never untrusted process diagnostics, enter durable receipts. */
 function canonicalNegativeComputeOutcome(outcome: NegativeComputeOutcome): string | null {
   if (outcome === null || typeof outcome !== "object" || Array.isArray(outcome)) return null;
@@ -7684,6 +7686,126 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  /** A restarted controller has no validator/result consumer for this exact attempt. Never release its lane here. */
+  cancelUnrestoredComputeAttempt(jobId: string, claimToken: string): boolean {
+    return this.database.transaction(() => {
+      if (this.hasFencedReviewPost(jobId)) return false;
+      const timestamp = now();
+      const changed = this.database.sqlite
+        .query(`UPDATE review_jobs SET state='CANCELLED',finished_at=?,
+        error='controller_context_lost',completion_code='controller_context_lost',retry_not_before=NULL,
+        heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+        WHERE id=? AND claim_token=? AND state='RUNNING'
+          AND EXISTS (SELECT 1 FROM compute_environment_reservations r WHERE r.job_id=review_jobs.id
+            AND r.claim_token=? AND r.environment_id<>'local' AND r.accepted_at IS NULL)
+          AND EXISTS (SELECT 1 FROM review_runs run WHERE run.id=? AND run.job_id=review_jobs.id AND run.state='RUNNING')
+        RETURNING id`)
+        .get(timestamp, jobId, claimToken, claimToken, claimToken);
+      if (changed === null) return false;
+      this.database.sqlite
+        .query(`UPDATE review_runs SET state='CANCELLED',finished_at=?,error='controller_context_lost',
+        outcome_kind='operator_stopped',outcome_code='controller_context_lost',phase='operator'
+        WHERE id=? AND job_id=? AND state='RUNNING'`)
+        .run(timestamp, claimToken, jobId);
+      return true;
+    });
+  }
+
+  /** Transport retirement only; neither acceptance, checkout deletion, nor physical drain authority. */
+  recordOrphanComputeResult(input: Omit<OrphanComputeResultReceipt, "receivedAt">): boolean {
+    if (
+      input.environmentId === "local" ||
+      !input.agentId ||
+      input.agentId.length > 255 ||
+      !input.agentIncarnation ||
+      input.agentIncarnation.length > 255 ||
+      ![input.descriptorDigest, input.resultDigest].every((value) => /^[a-f0-9]{64}$/.test(value))
+    )
+      return false;
+    return this.database.transaction(() => {
+      const existing = this.readOrphanComputeResult(input.claimToken);
+      if (existing)
+        return (
+          existing.jobId === input.jobId &&
+          existing.environmentId === input.environmentId &&
+          existing.agentId === input.agentId &&
+          existing.agentIncarnation === input.agentIncarnation &&
+          existing.descriptorDigest === input.descriptorDigest &&
+          existing.resultDigest === input.resultDigest
+        );
+      if (this.hasFencedReviewPost(input.jobId)) return false;
+      // Expired leases, RELEASED alone, not_started, and replacement agents supply no authority.
+      const proof = this.database.sqlite
+        .query(`SELECT 1 FROM compute_environment_reservations r
+        JOIN compute_reservation_drains d ON d.claim_token=r.claim_token
+        JOIN review_runs run ON run.id=r.claim_token AND run.job_id=r.job_id
+        JOIN review_jobs j ON j.id=r.job_id
+        WHERE r.claim_token=? AND r.job_id=? AND r.environment_id=? AND r.agent_id=?
+          AND r.agent_incarnation=? AND r.descriptor_digest=? AND r.state='RELEASED'
+          AND r.started_at IS NOT NULL AND r.accepted_at IS NULL
+          AND d.environment_id=r.environment_id AND d.agent_id=r.agent_id
+          AND d.agent_incarnation=r.agent_incarnation AND d.descriptor_digest=r.descriptor_digest
+          AND d.evidence IN ('authenticated_drain','supervisor_drained')
+          AND run.state IN ('CANCELLED','FAILED','COMPLETED') AND run.finished_at IS NOT NULL
+          AND NOT (j.state='RUNNING' AND j.claim_token IS r.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)`)
+        .get(
+          input.claimToken,
+          input.jobId,
+          input.environmentId,
+          input.agentId,
+          input.agentIncarnation,
+          input.descriptorDigest,
+        );
+      if (!proof) return false;
+      return (
+        this.database.sqlite
+          .query(`INSERT INTO compute_orphan_result_receipts
+        (claim_token,job_id,environment_id,agent_id,agent_incarnation,descriptor_digest,result_digest,received_at)
+        VALUES (?,?,?,?,?,?,?,?)`)
+          .run(
+            input.claimToken,
+            input.jobId,
+            input.environmentId,
+            input.agentId,
+            input.agentIncarnation,
+            input.descriptorDigest,
+            input.resultDigest,
+            now(),
+          ).changes === 1
+      );
+    });
+  }
+
+  readOrphanComputeResult(claimToken: string): OrphanComputeResultReceipt | null {
+    const row = this.database.sqlite
+      .query<
+        {
+          job_id: string;
+          environment_id: string;
+          agent_id: string;
+          agent_incarnation: string;
+          descriptor_digest: string;
+          result_digest: string;
+          received_at: string;
+        },
+        [string]
+      >("SELECT * FROM compute_orphan_result_receipts WHERE claim_token=?")
+      .get(claimToken);
+    return row === null
+      ? null
+      : {
+          claimToken,
+          jobId: row.job_id,
+          environmentId: row.environment_id,
+          agentId: row.agent_id,
+          agentIncarnation: row.agent_incarnation,
+          descriptorDigest: row.descriptor_digest,
+          resultDigest: row.result_digest,
+          receivedAt: row.received_at,
+        };
+  }
+
   /** Retain an authenticated failure before ACK, without granting acceptance, lease, or drain authority. */
   recordNegativeComputeResult(input: Omit<NegativeComputeResultReceipt, "receivedAt">): boolean {
     const outcome = canonicalNegativeComputeOutcome(input.outcome);
@@ -7700,6 +7822,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     )
       return false;
     return this.database.transaction(() => {
+      if (this.readOrphanComputeResult(input.claimToken)) return false;
       const existing = this.readNegativeComputeResult(input.claimToken);
       if (existing)
         return (
@@ -7834,7 +7957,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         return false;
       // Replay after claim completion is safe only for this exact receipt. Never
       // permit a second result to overwrite the accepted payload identity.
-      if (this.readNegativeComputeResult(input.claimToken) !== null) return false;
+      if (
+        this.readNegativeComputeResult(input.claimToken) !== null ||
+        this.readOrphanComputeResult(input.claimToken) !== null
+      )
+        return false;
       if (reservation.accepted_at !== null)
         return (
           reservation.result_digest === input.resultDigest &&
@@ -7950,7 +8077,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         FROM compute_environment_reservations r
         JOIN compute_environment_observations o ON o.environment_id=r.environment_id AND o.agent_incarnation=r.agent_incarnation
         WHERE r.claim_token=? AND r.job_id=? AND r.environment_id=? AND r.agent_incarnation=? AND r.descriptor_digest=?
-          AND r.state IN ('DISPATCHING','RUNNING','RESULT_ACCEPTED','CANCELLING')`)
+          AND r.state IN ('DISPATCHING','RUNNING','RESULT_ACCEPTED')`)
         .get(claimToken, jobId, evidence.environmentId, evidence.agentIncarnation, evidence.descriptorDigest);
       if (!reservation) return "revoked";
       if (!this.hasLiveReviewClaim(jobId, claimToken)) return this.reviewHeartbeatFailure(jobId, claimToken, timestamp);

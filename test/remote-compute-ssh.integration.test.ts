@@ -299,7 +299,18 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
         "reconcile_ack",
       );
       expect(reconciled.attempts).toEqual([
-        { ...identity, state: "drained", resultDigest: journal.get(descriptor.attemptId)!.resultDigest },
+        {
+          ...identity,
+          state: "drained",
+          resultDigest: journal.get(descriptor.attemptId)!.resultDigest,
+          drainReceipt: {
+            ...identity,
+            environmentId: remote.id,
+            agentId: first.hello.agentId,
+            agentIncarnation: first.hello.agentIncarnation,
+            evidence: "supervisor_drained",
+          },
+        },
       ]);
       const result = (await replayedResult) as Message<"result">;
       const pending = journal.pendingResults();

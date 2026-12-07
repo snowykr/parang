@@ -4,6 +4,13 @@ import { assertComputeLinuxPath } from "../runtime/compute-wsl.js";
 import type { ParangDatabase } from "./database.js";
 
 export type AdmissionHoldReason = "local_confirmation" | "operator_pause" | "update";
+export interface ComputeReservationDrainProof {
+  readonly environmentId: string;
+  readonly agentId: string;
+  readonly agentIncarnation: string;
+  readonly descriptorDigest: string;
+  readonly evidence: "authenticated_drain" | "supervisor_drained" | "not_started";
+}
 export interface SSHConnection {
   readonly host: string;
   readonly user?: string;
@@ -819,6 +826,70 @@ export class ComputeEnvironmentStore {
           details.agentIncarnation ?? null,
         ).changes === 1
     );
+  }
+  /** Persist verified physical evidence and release exactly its original reservation atomically. */
+  recordReservationDrain(claimToken: string, proof: ComputeReservationDrainProof): boolean {
+    for (const [name, value] of Object.entries({
+      environment: proof.environmentId,
+      agent: proof.agentId,
+      incarnation: proof.agentIncarnation,
+    }))
+      text(value, name, 255);
+    if (
+      !/^[a-f0-9]{64}$/.test(proof.descriptorDigest) ||
+      !["authenticated_drain", "supervisor_drained", "not_started"].includes(proof.evidence)
+    )
+      throw new ComputeEnvironmentValidationError("Invalid physical drain proof");
+    return this.database.transaction(() => {
+      const row = this.database.sqlite
+        .query<{ state: string }, [string, string, string, string, string]>(
+          "SELECT state FROM compute_environment_reservations WHERE claim_token=? AND environment_id=? AND agent_id=? AND agent_incarnation=? AND descriptor_digest=?",
+        )
+        .get(claimToken, proof.environmentId, proof.agentId, proof.agentIncarnation, proof.descriptorDigest);
+      if (!row) return false;
+      const existing = this.database.sqlite
+        .query<
+          {
+            environment_id: string;
+            agent_id: string;
+            agent_incarnation: string;
+            descriptor_digest: string;
+            evidence: string;
+          },
+          [string]
+        >("SELECT * FROM compute_reservation_drains WHERE claim_token=?")
+        .get(claimToken);
+      if (
+        existing &&
+        (existing.environment_id !== proof.environmentId ||
+          existing.agent_id !== proof.agentId ||
+          existing.agent_incarnation !== proof.agentIncarnation ||
+          existing.descriptor_digest !== proof.descriptorDigest ||
+          existing.evidence !== proof.evidence)
+      )
+        return false;
+      const recordedAt = new Date().toISOString();
+      if (!existing)
+        this.database.sqlite
+          .query(`INSERT INTO compute_reservation_drains
+        (claim_token,environment_id,agent_id,agent_incarnation,descriptor_digest,evidence,recorded_at)
+        VALUES (?,?,?,?,?,?,?)`)
+          .run(
+            claimToken,
+            proof.environmentId,
+            proof.agentId,
+            proof.agentIncarnation,
+            proof.descriptorDigest,
+            proof.evidence,
+            recordedAt,
+          );
+      this.database.sqlite
+        .query(
+          "UPDATE compute_environment_reservations SET state='RELEASED',updated_at=? WHERE claim_token=? AND state<>'RELEASED'",
+        )
+        .run(recordedAt, claimToken);
+      return true;
+    });
   }
   /** 'drained' is accepted only from coordinator-verified agent/native drain
    * evidence; a timeout, disconnect or expired central lease is never proof. */

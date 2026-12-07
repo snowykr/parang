@@ -75,14 +75,16 @@ export function setConcurrencyTarget(database: Database, target: number | null):
     .run(target, new Date().toISOString());
 }
 
-/** The migration must not mistake a temporary updater zero for an operator pause. */
+/**
+ * Persist the migration's operator intent while holding admission at zero.
+ * Refresh with the final sidecar target only after the old daemon stops.
+ */
 export function holdBootstrapConcurrency(database: Database, saved: number | null): void {
   assertBootstrapDatabase(database);
   database.transaction(() => {
     database.exec("CREATE TABLE IF NOT EXISTS compute_update_bootstrap(saved_concurrency INTEGER)");
-    database
-      .query("INSERT INTO compute_update_bootstrap SELECT ? WHERE NOT EXISTS (SELECT 1 FROM compute_update_bootstrap)")
-      .run(saved);
+    database.exec("DELETE FROM compute_update_bootstrap");
+    database.query("INSERT INTO compute_update_bootstrap VALUES (?)").run(saved);
     setConcurrencyTarget(database, 0);
   })();
 }

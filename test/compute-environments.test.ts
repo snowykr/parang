@@ -427,6 +427,67 @@ test("probe requests are durable generations and stale probe completions cannot 
   });
 });
 
+test("physical drain proof atomically releases only its exact original reservation and survives incarnation changes", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store);
+    store.recordObservation(remote.id, observation(remote.revision, { agentId: "original-agent" }));
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBe(true);
+    expect(
+      store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+    ).toBe(true);
+    expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "UNRESOLVED")).toBe(true);
+    store.recordObservation(
+      remote.id,
+      observation(remote.revision, { agentId: "original-agent", agentIncarnation: "worker-2" }),
+    );
+    const proof = {
+      environmentId: remote.id,
+      agentId: "original-agent",
+      agentIncarnation: "worker-1",
+      descriptorDigest: "a".repeat(64),
+      evidence: "supervisor_drained" as const,
+    };
+    for (const changed of [
+      { environmentId: "local" },
+      { agentId: "replacement" },
+      { agentIncarnation: "worker-2" },
+      { descriptorDigest: "b".repeat(64) },
+    ]) {
+      expect(store.recordReservationDrain(claim.claimToken, { ...proof, ...changed })).toBe(false);
+      expect(store.listReservations()[0]?.state).toBe("UNRESOLVED");
+    }
+    expect(store.recordReservationDrain("absent", proof)).toBe(false);
+    database.sqlite.exec(`CREATE TRIGGER prevent_test_release BEFORE UPDATE OF state ON compute_environment_reservations
+      WHEN NEW.state='RELEASED' BEGIN SELECT RAISE(ABORT,'blocked test release'); END;`);
+    expect(() => store.recordReservationDrain(claim.claimToken, proof)).toThrow("blocked test release");
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    expect(store.listReservations()[0]?.state).toBe("UNRESOLVED");
+    database.sqlite.exec("DROP TRIGGER prevent_test_release");
+    expect(store.recordReservationDrain(claim.claimToken, proof)).toBe(true);
+    expect(store.listReservations()[0]).toMatchObject({
+      state: "RELEASED",
+      agentId: "original-agent",
+      agentIncarnation: "worker-1",
+    });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT environment_id,agent_id,agent_incarnation,descriptor_digest,evidence FROM compute_reservation_drains WHERE claim_token=?",
+        )
+        .get(claim.claimToken),
+    ).toEqual({
+      environment_id: remote.id,
+      agent_id: "original-agent",
+      agent_incarnation: "worker-1",
+      descriptor_digest: "a".repeat(64),
+      evidence: "supervisor_drained",
+    });
+    expect(store.recordReservationDrain(claim.claimToken, proof)).toBe(true);
+    expect(database.sqlite.query("SELECT count(*) AS n FROM compute_reservation_drains").get()).toEqual({ n: 1 });
+  });
+});
+
 test("reservation atomically checks claims, limits, holds, and unresolved occupancy without double-counting RUNNING", () => {
   withStore((store, database) => {
     store.update("local", 1, { laneLimit: 1 });

@@ -166,6 +166,99 @@ test(
 );
 
 test(
+  "post-cutover remote-only update validates controller config without local provisioning",
+  async () => {
+    for (const [enabled, lanes] of [
+      [0, 4],
+      [1, 0],
+    ] as const) {
+      const d = await makeDeployment({ postCutover: true });
+      try {
+        withDatabase(d.databasePath, (database) => {
+          database
+            .query("UPDATE compute_environments SET enabled = ?, lane_limit = ? WHERE id = 'local'")
+            .run(enabled, lanes);
+          database.exec(`INSERT INTO compute_environments
+            (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+            VALUES ('remote','Remote','ssh',1,2,0,1,'{"host":"executor"}',datetime('now'),datetime('now'))`);
+        });
+        cloneThisCodeAsRelease(d);
+        d.execOverride = async (argv, options) =>
+          argv[0] === FAKE_BUN && argv[1] === "run" && argv[3] === "config"
+            ? realExec([process.execPath, ...argv.slice(1)], options)
+            : undefined;
+        // Neither a directory from the caller's shell nor an unusable local preset is relevant.
+        d.environment.PARANG_GJC_AGENT_DIR = join(d.root, "shell-agent");
+        for (const agentDir of [undefined, d.agentDir]) {
+          const env = readFileSync(d.envFile, "utf8").replace(/^PARANG_GJC_AGENT_DIR=.*\n/m, "");
+          writeFileSync(d.envFile, `${env}${agentDir === undefined ? "" : `PARANG_GJC_AGENT_DIR=${agentDir}\n`}`);
+          writeFileSync(join(d.agentDir, "models.yml"), "profiles: {}\n");
+          const result = await cli(["update", "--dry-run"], d.deps());
+          expect(result).toMatchObject({ exit: 0, stderr: "" });
+          expect(result.stdout).toContain(`ok: config validate ${d.configPath} with v0.5.0`);
+          expect(result.stdout).toContain("gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set");
+          const validations = d.execCalls.filter((call) => call.argv[3] === "config");
+          expect(validations.at(-1)?.env?.PARANG_GJC_AGENT_DIR).toBe("");
+        }
+        writeFileSync(d.configPath, "not valid TOML [");
+        const invalid = await cli(["update", "--dry-run"], d.deps());
+        expect(invalid.exit).toBe(1);
+        expect(invalid.stderr).toContain("config validate with v0.5.0 failed");
+        expect(d.services.events).toEqual([]);
+        expect(d.services.sourceRoot()).toBe(d.oldRoot);
+        expect(withDatabase(d.databasePath, schemaVersion)).toBe(SCHEMA_VERSION);
+        expect(
+          withDatabase(d.databasePath, (database) =>
+            database.query("SELECT enabled,lane_limit FROM compute_environments WHERE id='local'").get(),
+          ),
+        ).toEqual({ enabled, lane_limit: lanes });
+      } finally {
+        d.cleanup();
+      }
+    }
+  },
+  T,
+);
+
+test(
+  "update still requires local provisioning for enabled Local capacity and the legacy cutover",
+  async () => {
+    for (const postCutover of [false, true]) {
+      const d = await makeDeployment({ postCutover });
+      try {
+        cloneThisCodeAsRelease(d);
+        d.execOverride = async (argv, options) =>
+          argv[0] === FAKE_BUN && argv[1] === "run" && argv[3] === "config"
+            ? realExec([process.execPath, ...argv.slice(1)], options)
+            : undefined;
+        if (postCutover) {
+          // Holds and absent readiness do not change desired Local capacity.
+          withDatabase(d.databasePath, (database) => database.exec("UPDATE compute_admission_holds SET held = 1"));
+        }
+        const env = readFileSync(d.envFile, "utf8");
+        writeFileSync(d.envFile, env.replace(/^PARANG_GJC_AGENT_DIR=.*\n/m, ""));
+        const missing = await cli(["update", "--dry-run"], d.deps());
+        expect(missing.exit).toBe(1);
+        expect(missing.stderr).toContain("does not set PARANG_GJC_AGENT_DIR");
+        writeFileSync(d.envFile, env);
+        writeFileSync(join(d.agentDir, "models.yml"), "profiles: {}\n");
+        const invalid = await cli(["update", "--dry-run"], d.deps());
+        expect(invalid.exit).toBe(1);
+        expect(invalid.stderr).toContain("config validate with v0.5.0 failed");
+        expect(d.execCalls.filter((call) => call.argv[3] === "config").at(-1)?.env?.PARANG_GJC_AGENT_DIR).toBe(
+          d.agentDir,
+        );
+        expect(d.services.events).toEqual([]);
+        expect(withDatabase(d.databasePath, schemaVersion)).toBe(d.initialSchema);
+      } finally {
+        d.cleanup();
+      }
+    }
+  },
+  T,
+);
+
+test(
   "the release must be newer; an update with linger off needs --foreground; usage errors",
   async () => {
     const d = await makeDeployment({ versions: ["0.4.0", "0.5.0"], current: "0.5.0", postCutover: true });

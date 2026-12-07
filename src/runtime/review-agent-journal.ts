@@ -3,11 +3,13 @@ import { closeSync, constants, lstatSync, openSync, realpathSync } from "node:fs
 import { dirname, resolve } from "node:path";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import {
+  parseReviewAgentDrainReceipt,
   parseReviewAgentMessage,
   parseReviewAgentResult,
   parseReviewAttemptDescriptor,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
   type ReviewAgentAttemptState,
+  type ReviewAgentDrainReceipt,
   type ReviewAgentMessage,
   type ReviewAgentResult,
   type ReviewAttemptDescriptor,
@@ -162,6 +164,10 @@ export class ReviewAgentJournal {
           throw new Error("Unsupported agent journal identity or schema version");
         }
       });
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_drain_receipts (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        receipt_json TEXT NOT NULL
+      ) STRICT;`);
       this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
       this.sqlite.close();
@@ -319,7 +325,16 @@ export class ReviewAgentJournal {
         const row = this.row(attemptId);
         if (!row) return { attemptId, descriptorDigest, state: "unknown" as const, resultDigest: null };
         this.require(attemptId, descriptorDigest);
-        return { attemptId, descriptorDigest, state: row.state, resultDigest: row.result_digest };
+        const receipt = this.sqlite
+          .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
+          .get(attemptId);
+        return {
+          attemptId,
+          descriptorDigest,
+          state: row.state,
+          resultDigest: row.result_digest,
+          ...(receipt ? { drainReceipt: parseReviewAgentDrainReceipt(JSON.parse(receipt.receipt_json)) } : {}),
+        };
       }),
     }));
   }
@@ -341,7 +356,12 @@ export class ReviewAgentJournal {
   markUnresolved(attemptId: string, descriptorDigest: string): ReviewAgentAttempt {
     return this.changeState(attemptId, descriptorDigest, "unresolved");
   }
-  markDrained(attemptId: string, descriptorDigest: string, proof: ReviewAgentDrainProof): ReviewAgentAttempt {
+  markDrained(
+    attemptId: string,
+    descriptorDigest: string,
+    proof: ReviewAgentDrainProof,
+    receipt?: ReviewAgentDrainReceipt,
+  ): ReviewAgentAttempt {
     if (
       !proof ||
       ("notStarted" in proof
@@ -353,7 +373,29 @@ export class ReviewAgentJournal {
         "Positive not-started or supervisor ECHILD and output EOF proof is required for drain",
       );
     return this.transaction(() => {
-      this.require(attemptId, descriptorDigest);
+      const row = this.require(attemptId, descriptorDigest);
+      if (receipt) {
+        parseReviewAgentDrainReceipt(receipt);
+        const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
+        if (
+          receipt.attemptId !== attemptId ||
+          receipt.descriptorDigest !== descriptorDigest ||
+          receipt.environmentId !== descriptor.environmentId ||
+          receipt.agentIncarnation !== descriptor.agentIncarnation ||
+          receipt.evidence !== ("notStarted" in proof ? "not_started" : "supervisor_drained")
+        )
+          throw new ReviewAgentJournalError(
+            "identity_conflict",
+            "Drain receipt conflicts with original execution identity",
+          );
+        const json = canonicalizeJson(receipt as unknown as JsonValue);
+        const existing = this.sqlite
+          .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
+          .get(attemptId);
+        if (existing && existing.receipt_json !== json)
+          throw new ReviewAgentJournalError("identity_conflict", "Drain receipt conflicts with durable proof");
+        this.sqlite.query("INSERT INTO agent_drain_receipts VALUES (?,?) ON CONFLICT DO NOTHING").run(attemptId, json);
+      }
       this.sqlite.query("UPDATE agent_attempts SET state = 'drained' WHERE attempt_id = ?").run(attemptId);
       return this.snapshot(this.require(attemptId, descriptorDigest));
     });

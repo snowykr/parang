@@ -109,6 +109,8 @@ Environment controls need the deployment database, not GitHub credentials or a r
 
 One lane runs one whole PR review, not one critic. Local (`id: local`) is built in: fresh databases configure **3 lanes**, but no lane is online until the worker verifies readiness. It has its own enabled state, lane limit and dispatch priority; it cannot be removed or given SSH settings. Missing local providers, preset or sandbox readiness blocks only Local, not healthy SSH environments.
 
+For remote-only deployments on schema 106+, disable Local or set its desired lanes to zero. `parang update` still validates the controller configuration, but skips local provider-directory and preset checks in that case, even if `PARANG_GJC_AGENT_DIR` points to an unusable directory. Enabled Local with positive desired lanes still requires that directory and a valid preset; temporary holds or blocked/offline readiness do not waive those checks. The v0.4.0/schema-105 cutover also retains the local provisioning requirement. Remote presets are verified on each executor, not by this controller-side preflight.
+
 ```text
 parang env list
 parang env show <id>

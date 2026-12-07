@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli/commands.js";
-import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
+import { BACKUP_DATABASE, listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
 import { runUpdateCommand, type UpdateDeps, type UpdateResult } from "../src/cli/update/command.js";
 import { ensureLauncher, LAUNCHER_SOURCE } from "../src/cli/update/launcher.js";
 import {
@@ -36,6 +36,8 @@ import {
   writeState,
 } from "../src/cli/update/state.js";
 import { systemdServices } from "../src/cli/update/system.js";
+import { ComputeEnvironmentStore } from "../src/storage/compute-environments.js";
+import { ParangDatabase } from "../src/storage/database.js";
 import { SCHEMA_VERSION } from "../src/storage/schema.js";
 import {
   CONTROL,
@@ -1557,6 +1559,187 @@ for (const original of [null, 0, 4])
         expect(held(d)).toBe(0);
         expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(0);
         expect(() => withDatabase(d.databasePath, bootstrapTarget)).toThrow("Legacy concurrency SQL");
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
+
+for (const [original, final] of [
+  [4, 0],
+  [0, 6],
+] as const)
+  for (const point of [
+    "completed",
+    "stop:control",
+    "bootstrap:saved",
+    "bootstrap:reconciled",
+    "backup",
+    "start:control",
+    "restoring:hold",
+    "concurrency",
+  ])
+    test(
+      `bootstrap final drain intent ${original}→${final} survives ${point} and local confirmation`,
+      async () => {
+        const d = await makeBaseDeployment({ concurrency: original });
+        try {
+          const crash = killAt(point);
+          const { runner } = await schedule(
+            d,
+            {},
+            d.deps({
+              checkpoint: async (step) => {
+                if (step === "hold:zero") {
+                  expect(d.services.units.get(CONTROL)!.active).toBe(true);
+                  const id = readUpdateHold(d.stateDir)!.id;
+                  writeFileSync(join(d.stateDir, `${id}.concurrency`), `${final}\n`);
+                }
+                if (step === "start:control") {
+                  expect(held(d, "operator_pause")).toBe(final === 0 ? 1 : 0);
+                  expect(held(d, "local_confirmation")).toBe(1);
+                  expect(held(d)).toBe(1);
+                }
+                await crash.checkpoint(step);
+              },
+            }),
+          );
+          let state: UpdateState;
+          if (point === "completed") state = await runner();
+          else {
+            await crash.killed;
+            kill(d);
+            state = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+          }
+          if (["stop:control", "bootstrap:saved", "bootstrap:reconciled", "backup"].includes(point)) {
+            expect(state.outcome).toBe("failed");
+            expectSettled(d, "old", final);
+            // A new bootstrap after abort must preserve the same final operator intent.
+            state = await update(d);
+          }
+          expect(state.outcome).toBe("completed");
+          expect(held(d, "local_confirmation")).toBe(1);
+          expect(held(d)).toBe(0);
+          expect(existsSync(join(d.stateDir, `${state.id}.concurrency`))).toBe(false);
+          const database = new ParangDatabase(d.databasePath);
+          try {
+            const store = new ComputeEnvironmentStore(database);
+            const local = store.confirmLocal(1, { laneLimit: 3 });
+            expect(
+              store.recordObservation("local", {
+                configurationRevision: local.revision,
+                agentIncarnation: "confirmed-local",
+                status: "ready",
+                ready: true,
+                compatible: true,
+                reconciled: true,
+                heartbeatAt: new Date().toISOString(),
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              }),
+            ).toBe(true);
+            expect(store.admissionHold().reasons).toEqual(final === 0 ? ["operator_pause"] : []);
+            expect(store.get("local")!.availableLanes).toBe(final === 0 ? 0 : 3);
+          } finally {
+            database.close();
+          }
+          expect(state.savedConcurrency).toBe(final);
+          expect(held(d, "operator_pause")).toBe(final === 0 ? 1 : 0);
+          const backup = await readBackup(d.backupsDir, state.backupId!);
+          expect(backup.savedConcurrency).toBe(final);
+          expect(
+            withDatabase(join(d.backupsDir, state.backupId!, BACKUP_DATABASE), (database) =>
+              database.query("SELECT saved_concurrency FROM compute_update_bootstrap").get(),
+            ),
+          ).toEqual({ saved_concurrency: final });
+        } finally {
+          d.cleanup();
+        }
+      },
+      T,
+    );
+
+test(
+  "bootstrap snapshots the last edit during old control-plane stop, not the drain value",
+  async () => {
+    const d = await makeBaseDeployment({ concurrency: 4 });
+    try {
+      d.services.onControlStop = () => {
+        const id = readUpdateHold(d.stateDir)!.id;
+        writeFileSync(join(d.stateDir, `${id}.concurrency`), "6\n");
+      };
+      const state = await update(
+        d,
+        {},
+        d.deps({
+          checkpoint: async (step) => {
+            if (step !== "hold:zero") return;
+            const id = readUpdateHold(d.stateDir)!.id;
+            writeFileSync(join(d.stateDir, `${id}.concurrency`), "0\n");
+          },
+        }),
+      );
+      expect(state.outcome).toBe("completed");
+      expect(state.savedConcurrency).toBe(6);
+      expect(held(d, "operator_pause")).toBe(0);
+      expect(held(d, "local_confirmation")).toBe(1);
+      expect(held(d)).toBe(0);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+for (const corrupt of ["{", "null", "-1", "1.5", '"4"'])
+  test(
+    `bootstrap refuses corrupt final sidecar ${corrupt} without migrating or clearing a pause`,
+    async () => {
+      const d = await makeBaseDeployment({ concurrency: 0 });
+      try {
+        let resume!: () => void;
+        const paused = new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+        let reached!: () => void;
+        const stopped = new Promise<void>((resolve) => {
+          reached = resolve;
+        });
+        const { result, runner } = await schedule(
+          d,
+          {},
+          d.deps({
+            checkpoint: async (step) => {
+              if (step !== "stop:control") return;
+              reached();
+              await paused;
+            },
+          }),
+        );
+        await stopped;
+        const id = stateOf(result).id;
+        const sidecar = join(d.stateDir, `${id}.concurrency`);
+        writeFileSync(sidecar, corrupt);
+        resume();
+        await expect(runner()).rejects.toThrow("Invalid legacy concurrency sidecar");
+        expect(withDatabase(d.databasePath, schemaVersion)).toBe(105);
+        expect(withDatabase(d.databasePath, bootstrapTarget)).toBe(0);
+        expect(
+          withDatabase(d.databasePath, (database) =>
+            database.query("SELECT saved_concurrency FROM compute_update_bootstrap").get(),
+          ),
+        ).toEqual({ saved_concurrency: 0 });
+        // Recovery remains closed until the operator repairs the unreadable intent.
+        await expect(runUpdateCommand({ status: true }, d.deps())).rejects.toThrow(
+          "Invalid legacy concurrency sidecar",
+        );
+        writeFileSync(sidecar, "0\n");
+        const recovered = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+        expect(recovered.outcome).toBe("failed");
+        expectSettled(d, "old", 0);
+        expect((await update(d)).outcome).toBe("completed");
+        expect(held(d, "operator_pause")).toBe(1);
+        expect(held(d, "local_confirmation")).toBe(1);
       } finally {
         d.cleanup();
       }

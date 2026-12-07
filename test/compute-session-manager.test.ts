@@ -157,6 +157,20 @@ class RegistryFixture {
     this.reservations[index] = { ...this.reservations[index]!, ...details, state: to };
     return true;
   }
+  drains = new Map<string, Parameters<ComputeEnvironmentStore["recordReservationDrain"]>[1]>();
+  recordReservationDrain(token: string, proof: Parameters<ComputeEnvironmentStore["recordReservationDrain"]>[1]) {
+    const row = this.reservations.find((item) => item.claimToken === token);
+    if (
+      !row ||
+      row.environmentId !== proof.environmentId ||
+      row.agentId !== proof.agentId ||
+      row.agentIncarnation !== proof.agentIncarnation ||
+      row.descriptorDigest !== proof.descriptorDigest
+    )
+      return false;
+    this.drains.set(token, proof);
+    return this.releaseReservation(token, "drained");
+  }
   releaseReservation(token: string, proof: "not_dispatched" | "drained") {
     const row = this.reservations.find((item) => item.claimToken === token)!;
     if (proof === "not_dispatched" && row.state !== "RESERVED") throw new Error("Not drain proof");
@@ -221,6 +235,515 @@ class TransportFixture implements ComputeSshSession {
     this.exit({ exitCode: 255, stderr });
   }
 }
+function seedControllerAttempt(database: ParangDatabase, digest = descriptorDigest) {
+  const repositories = new Repositories(database);
+  const at = new Date().toISOString();
+  repositories.upsertRepository({
+    id: "repo",
+    provider: "github",
+    externalId: "owner/repo",
+    owner: "owner",
+    name: "repo",
+    defaultBranch: "main",
+  });
+  database.sqlite
+    .query(`INSERT INTO compute_environments
+    (id,label,kind,enabled,lane_limit,priority,revision,connection_json,pinned_host_key_json,created_at,updated_at)
+    VALUES ('remote','Remote','ssh',1,3,0,2,?,?,?,?)`)
+    .run(JSON.stringify(environments.connection), JSON.stringify(environments.pinnedHostKey), at, at);
+  database.sqlite
+    .query(`INSERT INTO review_jobs
+    (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,requested_at,started_at,claim_token,heartbeat_at,lease_expires_at)
+    VALUES ('job','repo',1,?,?,?,'RUNNING',?,?,'attempt',?,?)`)
+    .run("1".repeat(40), "2".repeat(40), "c".repeat(64), at, at, at, new Date(Date.now() + 60_000).toISOString());
+  database.sqlite
+    .query(`INSERT INTO review_runs (id,job_id,attempt,state,started_at,environment_id)
+    VALUES ('attempt','job',1,'RUNNING',?,'remote')`)
+    .run(at);
+  database.sqlite
+    .query(`INSERT INTO compute_environment_reservations
+    (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,descriptor_digest,started_at,reserved_at,updated_at)
+    VALUES ('attempt','job','remote',2,?,'RUNNING','agent','incarnation',?,?,?,?)`)
+    .run(
+      JSON.stringify({ connection: environments.connection, pinnedHostKey: environments.pinnedHostKey }),
+      digest,
+      at,
+      at,
+      at,
+    );
+  return repositories;
+}
+
+function controllerCallbacks(repositories: Repositories): Partial<ComputeSessionManagerOptions> {
+  return {
+    store: repositories.computeEnvironments,
+    hasLiveClaim: (job, token) => repositories.hasLiveReviewClaim(job, token),
+    cancelUnrestoredAttempt: (job, token) => repositories.cancelUnrestoredComputeAttempt(job, token),
+    heartbeat: (job, token, evidence) => repositories.heartbeatRemoteReviewJob(job, token, evidence),
+    readAcceptedResult: (token) => repositories.readAcceptedComputeResult(token),
+    readNegativeResult: (token) => repositories.readNegativeComputeResult(token),
+    recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
+    readOrphanResult: (token) => repositories.readOrphanComputeResult(token),
+    recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
+  };
+}
+
+test("physical drain receipt exact replay is immutable and conflicting evidence cannot change occupancy", () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database);
+  const store = repositories.computeEnvironments;
+  const proof = {
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    descriptorDigest,
+    evidence: "authenticated_drain" as const,
+  };
+  try {
+    expect(store.recordReservationDrain("attempt", proof)).toBeTrue();
+    const receipt = database.sqlite.query("SELECT * FROM compute_reservation_drains").all();
+    const released = store.listReservations();
+    expect(store.recordReservationDrain("attempt", proof)).toBeTrue();
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual(receipt);
+    expect(store.listReservations()).toEqual(released);
+    database.sqlite
+      .query("UPDATE compute_environment_reservations SET state='CANCELLING' WHERE claim_token='attempt'")
+      .run();
+    const occupied = store.listReservations();
+    expect(store.recordReservationDrain("attempt", { ...proof, evidence: "supervisor_drained" })).toBeFalse();
+    expect(store.recordReservationDrain("attempt", { ...proof, agentId: "replacement" })).toBeFalse();
+    expect(store.listReservations()).toEqual(occupied);
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual(receipt);
+    expect(() =>
+      database.sqlite
+        .query(`INSERT OR REPLACE INTO compute_reservation_drains
+      (claim_token,environment_id,agent_id,agent_incarnation,descriptor_digest,evidence,recorded_at)
+      VALUES ('attempt','remote','agent','incarnation',?,'supervisor_drained',?)`)
+        .run(descriptorDigest, new Date().toISOString()),
+    ).toThrow("immutable");
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual(receipt);
+    expect(store.listReservations()).toEqual(occupied);
+  } finally {
+    database.close();
+  }
+});
+
+for (const released of [false, true]) {
+  test(`controller restart revokes taskless claim even offline, previously released=${released}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database);
+    if (released)
+      repositories.computeEnvironments.recordReservationDrain("attempt", {
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        descriptorDigest,
+        evidence: "authenticated_drain",
+      });
+    const proof = database.sqlite.query("SELECT * FROM compute_reservation_drains").all();
+    const f = fixture({
+      options: {
+        ...controllerCallbacks(repositories),
+        connect: async () => {
+          throw new Error("Offline");
+        },
+      },
+    });
+    try {
+      await f.manager.poll();
+      expect(repositories.hasLiveReviewClaim("job", "attempt")).toBeFalse();
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe(released ? "RELEASED" : "CANCELLING");
+      expect(database.sqlite.query("SELECT state FROM review_runs WHERE id='attempt'").get()).toEqual({
+        state: "CANCELLED",
+      });
+      expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual(proof);
+    } finally {
+      await f.manager.stop();
+      database.close();
+    }
+  });
+}
+
+test("controller restart durably terminates taskless claim before independent remote drain", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-taskless-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  let database = new ParangDatabase(path);
+  seedControllerAttempt(database);
+  database.close();
+  database = new ParangDatabase(path);
+  const repositories = new Repositories(database);
+  const f = fixture({ options: controllerCallbacks(repositories) });
+  try {
+    await f.manager.poll();
+    await until(() => f.transports[0]?.messages.some((message) => message.type === "cancel") === true);
+    expect(repositories.hasLiveReviewClaim("job", "attempt")).toBeFalse();
+    expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
+    const heartbeat: Extract<ReviewAgentMessage, { type: "heartbeat" }> = {
+      version: 1,
+      type: "heartbeat",
+      attemptId: "attempt",
+      descriptorDigest,
+      agentIncarnation: "incarnation",
+      supervisorSequence: 1,
+      authorizationRemainingMs: 1000,
+    };
+    f.transports[0]!.emit(heartbeat);
+    await Bun.sleep(10);
+    expect(
+      repositories.heartbeatRemoteReviewJob("job", "attempt", {
+        environmentId: "remote",
+        agentIncarnation: "incarnation",
+        descriptorDigest,
+        observedAt: new Date().toISOString(),
+        supervisorSequence: 2,
+      }),
+    ).toBe("revoked");
+    expect(f.transports[0]!.messages.some((message) => message.type === "authorize")).toBeFalse();
+    expect(database.sqlite.query("SELECT lease_expires_at,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+      lease_expires_at: null,
+      claim_token: null,
+    });
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    f.transports[0]!.emit({ version: 1, type: "cancel_ack", attemptId: "attempt", descriptorDigest, state: "drained" });
+    await until(() => repositories.computeEnvironments.listReservations()[0]?.state === "RELEASED");
+    expect(database.sqlite.query("SELECT evidence FROM compute_reservation_drains").get()).toEqual({
+      evidence: "authenticated_drain",
+    });
+    expect(database.sqlite.query("SELECT state FROM review_runs WHERE id='attempt'").get()).toEqual({
+      state: "CANCELLED",
+    });
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+  } finally {
+    await f.manager.stop();
+    database.close();
+  }
+});
+
+for (const defect of [
+  "no-terminal-run",
+  "expired-only",
+  "released-only",
+  "not-started-proof",
+  "no-start-proof",
+  "agent",
+  "incarnation",
+  "descriptor",
+  "accepted",
+  "negative",
+] as const) {
+  test(`orphan storage refuses insufficient independent authority: ${defect}`, () => {
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database);
+    try {
+      if (defect === "expired-only")
+        database.sqlite.query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z'").run();
+      else if (defect !== "no-terminal-run") repositories.cancelUnrestoredComputeAttempt("job", "attempt");
+      if (defect === "released-only") repositories.computeEnvironments.releaseReservation("attempt", "drained");
+      else
+        repositories.computeEnvironments.recordReservationDrain("attempt", {
+          environmentId: "remote",
+          agentId: "agent",
+          agentIncarnation: "incarnation",
+          descriptorDigest,
+          evidence: defect === "not-started-proof" ? "not_started" : "authenticated_drain",
+        });
+      if (defect === "no-start-proof")
+        database.sqlite.query("UPDATE compute_environment_reservations SET started_at=NULL").run();
+      if (defect === "accepted")
+        database.sqlite
+          .query("UPDATE compute_environment_reservations SET accepted_at=?")
+          .run(new Date().toISOString());
+      if (defect === "negative")
+        database.sqlite
+          .query(`INSERT INTO compute_negative_result_receipts
+        VALUES ('attempt','job','remote','agent','incarnation',?,?,'{}',?)`)
+          .run(descriptorDigest, "e".repeat(64), new Date().toISOString());
+      expect(
+        repositories.recordOrphanComputeResult({
+          claimToken: "attempt",
+          jobId: "job",
+          environmentId: "remote",
+          agentId: defect === "agent" ? "replacement" : "agent",
+          agentIncarnation: defect === "incarnation" ? "new" : "incarnation",
+          descriptorDigest: defect === "descriptor" ? "f".repeat(64) : descriptorDigest,
+          resultDigest: "e".repeat(64),
+        }),
+      ).toBeFalse();
+      expect(repositories.readOrphanComputeResult("attempt")).toBeNull();
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("restart cancels taskless persisted attempt without renewal or freeing occupancy", async () => {
+  const registry = new RegistryFixture();
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  let live = true;
+  const cancellation = {
+    cancelUnrestoredAttempt: () => {
+      live = false;
+      return true;
+    },
+  };
+  const f = fixture({ registry, options: { ...cancellation, hasLiveClaim: () => live } });
+  await f.manager.poll();
+  await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+  await Bun.sleep(10);
+  f.transports[0]!.emit({
+    version: 1,
+    type: "heartbeat",
+    attemptId: "attempt",
+    descriptorDigest,
+    agentIncarnation: "incarnation",
+    supervisorSequence: 1,
+    authorizationRemainingMs: 1000,
+  });
+  await Bun.sleep(10);
+  expect(f.heartbeats).toEqual([]);
+  expect(live).toBeFalse();
+  expect(registry.reservations[0]?.state).toBe("CANCELLING");
+  expect(f.transports[0]!.messages.some((message) => message.type === "authorize")).toBeFalse();
+  expect(f.transports[0]!.messages.some((message) => message.type === "cancel")).toBeTrue();
+});
+
+test("orphan retirement survives controller restart and lost ACK to unblock expired retained spool only", async () => {
+  const original = await runningAttempt();
+  const start = original.transports[0]!.messages.find((message) => message.type === "start");
+  if (start?.type !== "start") throw new Error("Missing actual descriptor");
+  await original.manager.stop();
+  const root = await mkdtemp(join(tmpdir(), "parang-orphan-spool-"));
+  roots.push(root);
+  await chmod(root, 0o700);
+  const path = join(root, "controller.sqlite");
+  let database = new ParangDatabase(path);
+  let repositories = seedControllerAttempt(database, start.descriptorDigest);
+  expect(repositories.cancelUnrestoredComputeAttempt("job", "attempt")).toBeTrue();
+  expect(
+    repositories.computeEnvironments.recordReservationDrain("attempt", {
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      descriptorDigest: start.descriptorDigest,
+      evidence: "authenticated_drain",
+    }),
+  ).toBeTrue();
+  const custody = new RemoteWorktreeCustody(database);
+  const digest = reviewAgentResultDigest(result);
+  expect(
+    custody.recordHeld(
+      {
+        version: 1,
+        type: "worktree_custody",
+        environmentId: "remote",
+        agentIncarnation: "incarnation",
+        attemptId: "attempt",
+        descriptorDigest: start.descriptorDigest,
+        markerDigest: "c".repeat(64),
+        workspaceRoot: "/authenticated/workspaces",
+        checkoutName: "attempt",
+        custodyDisposition: "normal_success",
+        resultDigest: digest,
+        drained: true,
+      },
+      "attempt",
+      "incarnation",
+    ),
+  ).toBeTrue();
+  const held = custody.listHeld();
+  const reservation = repositories.computeEnvironments.listReservations();
+  const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+  const journalPath = join(root, "journal.sqlite");
+  let journal = new ReviewAgentJournal(journalPath);
+  const now = Date.now();
+  journal.start(start.descriptor, 3, now);
+  const message: Extract<ReviewAgentMessage, { type: "result" }> = {
+    version: 1,
+    type: "result",
+    attemptId: "attempt",
+    descriptorDigest: start.descriptorDigest,
+    agentIncarnation: "incarnation",
+    result,
+    resultDigest: digest,
+  };
+  journal.recordResult(message, now);
+  journal.markDrained("attempt", start.descriptorDigest, { waitpidEchild: true, outputEof: true });
+  const later = now + REVIEW_AGENT_RESULT_RETENTION_MS + 1;
+  const next = { ...start.descriptor, attemptId: "next", deadlineMs: later + 30_000 };
+  expect(() => journal.prepare(next, 3, later)).toThrow("Retained results require controller reconciliation");
+  const create = (loseAck: boolean, defect = "") =>
+    fixture({
+      hello: { ...hello, agentIncarnation: "restarted", ...(defect === "agent" ? { agentId: "replacement" } : {}) },
+      options: { ...controllerCallbacks(repositories), custody: new RemoteWorktreeCustody(database) },
+      onMessage: (item, transport) => {
+        if (item.type === "reconcile") {
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: [
+              {
+                attemptId: "attempt",
+                state: "drained",
+                descriptorDigest: defect === "descriptor" ? "f".repeat(64) : start.descriptorDigest,
+                resultDigest: defect === "result" ? "f".repeat(64) : digest,
+              },
+            ],
+          });
+          if (loseAck) {
+            const write = transport.write.bind(transport);
+            transport.write = async (bytes) => {
+              if (new ReviewAgentFrameDecoder().push(bytes).some((frame) => frame.type === "result_ack")) {
+                expect(repositories.readOrphanComputeResult("attempt")?.resultDigest).toBe(digest);
+                throw new Error("Lost orphan ACK");
+              }
+              await write(bytes);
+            };
+          }
+        }
+        if (item.type === "result_ack")
+          journal.acknowledgeResult(item.attemptId, item.descriptorDigest, item.resultDigest);
+      },
+    });
+  try {
+    const first = create(true);
+    await first.manager.poll();
+    await until(() => repositories.readOrphanComputeResult("attempt") !== null);
+    await until(() => first.transports[0]?.ended === true);
+    expect(journal.pendingResults()).toHaveLength(1);
+    await first.manager.stop();
+    journal.close();
+    database.close();
+    database = new ParangDatabase(path);
+    repositories = new Repositories(database);
+    journal = new ReviewAgentJournal(journalPath);
+    for (const defect of ["agent", "descriptor", "result"]) {
+      const refused = create(false, defect);
+      await refused.manager.poll();
+      await until(() => refused.transports[0]?.messages.some((frame) => frame.type === "reconcile") === true);
+      await Bun.sleep(10);
+      expect(refused.transports[0]!.messages.some((frame) => frame.type === "result_ack")).toBeFalse();
+      expect(journal.pendingResults()).toHaveLength(1);
+      await refused.manager.stop();
+    }
+    const replay = create(false);
+    await replay.manager.poll();
+    await until(() => journal.pendingResults().length === 0);
+    expect(() => journal.prepare(next, 3, later)).not.toThrow();
+    replay.transports[0]!.emit({ ...message, agentIncarnation: "restarted" });
+    await Bun.sleep(10);
+    expect(replay.transports[0]!.messages.filter((frame) => frame.type === "result_ack")).toHaveLength(1);
+    replay.transports[0]!.emit(message);
+    await until(() => replay.transports[0]!.messages.filter((frame) => frame.type === "result_ack").length === 2);
+    expect(repositories.readAcceptedComputeResult("attempt")).toBeNull();
+    expect(repositories.readNegativeComputeResult("attempt")).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+    expect(repositories.computeEnvironments.listReservations()).toEqual(reservation);
+    expect(new RemoteWorktreeCustody(database).listHeld()).toEqual(held);
+    expect(
+      replay.transports[0]!.messages.some((frame) => ["authorize", "worktree_release"].includes(frame.type)),
+    ).toBeFalse();
+    expect(() =>
+      database.sqlite.query("UPDATE compute_orphan_result_receipts SET result_digest=?").run("f".repeat(64)),
+    ).toThrow("immutable");
+    expect(() => database.sqlite.query("DELETE FROM compute_orphan_result_receipts").run()).toThrow("retained");
+    expect(
+      repositories.recordOrphanComputeResult({
+        ...repositories.readOrphanComputeResult("attempt")!,
+        resultDigest: "f".repeat(64),
+      }),
+    ).toBeFalse();
+    await replay.manager.stop();
+  } finally {
+    journal.close();
+    database.close();
+  }
+});
+
+for (const failure of ["rejected", "throws"] as const) {
+  test(`orphan retirement sends no ACK when persistence ${failure}`, async () => {
+    const registry = new RegistryFixture();
+    registry.reserve("attempt", "RELEASED", descriptorDigest);
+    const f = fixture({
+      registry,
+      options: {
+        hasLiveClaim: () => false,
+        recordOrphanResult: () => {
+          if (failure === "throws") throw new Error("Disk failure");
+          return false;
+        },
+      },
+    });
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready");
+    f.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest,
+      agentIncarnation: "incarnation",
+      result,
+      resultDigest: reviewAgentResultDigest(result),
+    });
+    await Bun.sleep(10);
+    expect(f.transports[0]!.messages.some((frame) => frame.type === "result_ack")).toBeFalse();
+    expect(registry.reservations[0]?.state).toBe("RELEASED");
+    expect(registry.accepted.size).toBe(0);
+    expect(registry.negatives.size).toBe(0);
+  });
+}
+
+test("exact orphan result obtains transport-only retirement after independent terminal claim and drain", async () => {
+  const registry = new RegistryFixture();
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  registry.recordReservationDrain("attempt", {
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    descriptorDigest,
+    evidence: "authenticated_drain",
+  });
+  const receipts = new Map<
+    string,
+    {
+      claimToken: string;
+      jobId: string;
+      environmentId: string;
+      agentId: string;
+      agentIncarnation: string;
+      descriptorDigest: string;
+      resultDigest: string;
+    }
+  >();
+  const retirement = {
+    readOrphanResult: (token: string) => receipts.get(token) ?? null,
+    recordOrphanResult: (receipt: NonNullable<ReturnType<typeof receipts.get>>) => {
+      receipts.set(receipt.claimToken, receipt);
+      return true;
+    },
+  };
+  const f = fixture({ registry, options: { ...retirement, hasLiveClaim: () => false } });
+  await f.manager.poll();
+  await until(() => registry.environment.status === "ready");
+  f.transports[0]!.emit({
+    version: 1,
+    type: "result",
+    attemptId: "attempt",
+    descriptorDigest,
+    agentIncarnation: "incarnation",
+    result,
+    resultDigest: reviewAgentResultDigest(result),
+  });
+  await Bun.sleep(15);
+  expect(receipts.size).toBe(1);
+  expect(f.transports[0]!.messages.filter((message) => message.type === "result_ack")).toHaveLength(1);
+  expect(registry.accepted.size).toBe(0);
+  expect(registry.negatives.size).toBe(0);
+  expect(f.heartbeats).toEqual([]);
+  expect(f.transports[0]!.messages.some((message) => message.type === "worktree_release")).toBeFalse();
+});
+
 const managers: ComputeSessionManager[] = [];
 const roots: string[] = [];
 afterEach(async () => {
@@ -256,6 +779,9 @@ function fixture(
     readAcceptedResult: (token) => registry.accepted.get(token) ?? null,
     readNegativeResult: (token) => registry.negatives.get(token) ?? null,
     recordNegativeResult: (receipt) => registry.recordNegative(receipt),
+    cancelUnrestoredAttempt: () => true,
+    readOrphanResult: () => null,
+    recordOrphanResult: () => false,
     heartbeat: (_job, token) => {
       heartbeats.push(token);
       return "renewed";
@@ -448,16 +974,118 @@ test("startup reconciliation holds unknown reservations and rejects stale incarn
   await f.manager.poll();
   await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
   await Bun.sleep(5);
-  expect(registry.reservations[0]!.state).toBe("RUNNING");
+  expect(registry.reservations[0]!.state).toBe("CANCELLING");
   expect(registry.environment.onlineLanes).toBe(0);
 });
 
-test("loss excludes remote immediately, preserves lane, and reattaches only after journal ACK", async () => {
+test("recovered drain releases only its original reservation across resident incarnation without result authority", async () => {
   const registry = new RegistryFixture();
-  registry.reserve("attempt", "RUNNING", descriptorDigest);
-  const f = fixture({ registry });
+  registry.reserve("original", "UNRESOLVED", descriptorDigest);
+  registry.reserve("untouched");
+  const f = fixture({
+    registry,
+    hello: { ...hello, agentIncarnation: "restarted-incarnation" },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) => ({
+            ...item,
+            state: "drained",
+            resultDigest: null,
+            drainReceipt: {
+              ...item,
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              evidence: "supervisor_drained",
+            },
+          })),
+        });
+    },
+  });
   await f.manager.poll();
   await until(() => registry.environment.status === "ready");
+  expect(registry.reservations[0]).toMatchObject({
+    state: "RELEASED",
+    agentIncarnation: "incarnation",
+    descriptorDigest,
+  });
+  expect(registry.reservations[1]?.state).toBe("RESERVED");
+  expect(registry.drains.get("original")).toMatchObject({
+    agentIncarnation: "incarnation",
+    agentId: "agent",
+    descriptorDigest,
+    evidence: "supervisor_drained",
+  });
+  expect(registry.drains.has("untouched")).toBe(false);
+  expect(registry.accepted.size).toBe(0);
+  expect(registry.negatives.size).toBe(0);
+  expect(
+    f.transports[0]?.messages.some((message) => message.type === "result_ack" || message.type === "worktree_release"),
+  ).toBe(false);
+});
+
+for (const defect of [
+  "no-receipt",
+  "unknown",
+  "environment",
+  "stable-agent",
+  "reporter",
+  "incarnation",
+  "descriptor",
+  "attempt",
+  "missing-original-agent",
+] as const) {
+  test(`recovered drain holds original reservation on ${defect}`, async () => {
+    const registry = new RegistryFixture();
+    registry.reserve("original", "UNRESOLVED", descriptorDigest);
+    if (defect === "missing-original-agent") registry.reservations[0] = { ...registry.reservations[0]!, agentId: null };
+    const f = fixture({
+      registry,
+      hello: {
+        ...hello,
+        agentIncarnation: "restarted-incarnation",
+        ...(defect === "reporter" ? { agentId: "replacement-agent" } : {}),
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((item) => ({
+              ...item,
+              state: defect === "unknown" ? "unknown" : "drained",
+              resultDigest: null,
+              ...(["no-receipt", "unknown"].includes(defect)
+                ? {}
+                : {
+                    drainReceipt: {
+                      ...item,
+                      environmentId: defect === "environment" ? "other" : "remote",
+                      agentId: defect === "stable-agent" ? "other" : "agent",
+                      agentIncarnation: defect === "incarnation" ? "restarted-incarnation" : "incarnation",
+                      evidence: "supervisor_drained" as const,
+                      ...(defect === "descriptor" ? { descriptorDigest: "f".repeat(64) } : {}),
+                      ...(defect === "attempt" ? { attemptId: "different" } : {}),
+                    },
+                  }),
+            })),
+          });
+      },
+    });
+    await f.manager.poll();
+    await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+    await Bun.sleep(10);
+    expect(registry.reservations[0]?.state).toBe("CANCELLING");
+    expect(registry.environment.onlineLanes).toBe(0);
+  });
+}
+
+test("loss excludes remote immediately, preserves lane, and reattaches only after journal ACK", async () => {
+  const f = await runningAttempt();
+  const registry = f.registry;
   await f.transports[0]!.close();
   await until(() => registry.environment.status === "offline");
   expect(registry.reservations[0]!.state).toBe("UNRESOLVED");
@@ -470,11 +1098,8 @@ test("loss excludes remote immediately, preserves lane, and reattaches only afte
 });
 
 test("only fresh current-attempt supervisor heartbeat renews authorization", async () => {
-  const registry = new RegistryFixture();
-  registry.reserve("attempt", "RUNNING", descriptorDigest);
-  const f = fixture({ registry });
-  await f.manager.poll();
-  await until(() => registry.environment.status === "ready");
+  const f = await runningAttempt();
+  const descriptorDigest = f.registry.reservations[0]!.descriptorDigest!;
   const transport = f.transports[0]!;
   transport.emit({
     version: 1,
@@ -621,7 +1246,7 @@ for (const scenario of ["exact", "missing_identity", "changed_digest", "unaccept
         });
     } else expect(messages).toEqual(["reconcile"]);
     expect(f.heartbeats).toHaveLength(0);
-    expect(registry.reservations[0]!.state).toBe(scenario === "unaccepted" ? "RUNNING" : "RESULT_ACCEPTED");
+    expect(registry.reservations[0]!.state).toBe(scenario === "unaccepted" ? "CANCELLING" : "RESULT_ACCEPTED");
     expect(registry.accepted.size).toBe(scenario === "unaccepted" ? 0 : 1);
   });
 }
@@ -804,11 +1429,9 @@ test("lost negative ACK survives controller restart and retires only exact remot
 });
 
 test("result ACK requires exact durable acceptance and never authorizes drain", async () => {
-  const registry = new RegistryFixture();
-  registry.reserve("attempt", "RUNNING", descriptorDigest);
-  const f = fixture({ registry });
-  await f.manager.poll();
-  await until(() => registry.environment.status === "ready");
+  const f = await runningAttempt();
+  const registry = f.registry;
+  const descriptorDigest = registry.reservations[0]!.descriptorDigest!;
   const delivery = {
     attemptId: "attempt",
     environmentId: "remote",
@@ -2119,11 +2742,9 @@ for (const undrained of [false, true]) {
 }
 
 test("scheduling revision edits reuse the approved attachment and reconcile old attempts", async () => {
-  const registry = new RegistryFixture();
-  registry.reserve("attempt", "RUNNING", descriptorDigest);
-  const f = fixture({ registry });
-  await f.manager.poll();
-  await until(() => registry.environment.status === "ready");
+  const f = await runningAttempt();
+  const registry = f.registry;
+  const descriptorDigest = registry.reservations[0]!.descriptorDigest!;
   registry.environment = { ...registry.environment, revision: 3, laneLimit: 5, priority: 20 };
   await f.manager.poll();
   expect(f.connections).toHaveLength(1);

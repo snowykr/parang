@@ -59,6 +59,27 @@ interface AttemptIdentity {
   readonly attemptId: string;
   readonly descriptorDigest: string;
 }
+/** Host-local positive drain evidence for one original execution identity. */
+export interface ReviewAgentDrainReceipt extends AttemptIdentity {
+  readonly environmentId: string;
+  readonly agentId: string;
+  readonly agentIncarnation: string;
+  readonly evidence: "supervisor_drained" | "not_started";
+}
+export function parseReviewAgentDrainReceipt(value: unknown): ReviewAgentDrainReceipt {
+  const receipt = object(value, [
+    "attemptId",
+    "descriptorDigest",
+    "environmentId",
+    "agentId",
+    "agentIncarnation",
+    "evidence",
+  ]);
+  for (const key of ["attemptId", "environmentId", "agentId", "agentIncarnation"]) identity(receipt[key]);
+  digest(receipt.descriptorDigest);
+  member(receipt.evidence, ["supervisor_drained", "not_started"]);
+  return value as ReviewAgentDrainReceipt;
+}
 type Versioned<T> = Readonly<T & { version: 1 }>;
 export interface ReviewWorktreeIdentity extends AttemptIdentity {
   readonly environmentId: string;
@@ -150,6 +171,7 @@ export type ReviewAgentMessage =
       attempts: readonly (AttemptIdentity & {
         state: ReviewAgentAttemptState | "unknown";
         resultDigest: string | null;
+        drainReceipt?: ReviewAgentDrainReceipt;
       })[];
     }>;
 
@@ -479,7 +501,15 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
           item,
           record.type === "reconcile"
             ? ["attemptId", "descriptorDigest"]
-            : ["attemptId", "descriptorDigest", "state", "resultDigest"],
+            : [
+                "attemptId",
+                "descriptorDigest",
+                "state",
+                "resultDigest",
+                ...(item !== null && typeof item === "object" && Object.hasOwn(item, "drainReceipt")
+                  ? ["drainReceipt"]
+                  : []),
+              ],
         );
         identity(entry.attemptId);
         digest(entry.descriptorDigest);
@@ -489,6 +519,15 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
           member(entry.state, [...states, "unknown"]);
           if (entry.resultDigest !== null) digest(entry.resultDigest);
           if (entry.state === "unknown" && entry.resultDigest !== null) fail("Unknown attempt cannot have a result");
+          if (Object.hasOwn(entry, "drainReceipt")) {
+            const receipt = parseReviewAgentDrainReceipt(entry.drainReceipt);
+            if (
+              entry.state !== "drained" ||
+              receipt.attemptId !== entry.attemptId ||
+              receipt.descriptorDigest !== entry.descriptorDigest
+            )
+              fail("Drain receipt does not match drained attempt");
+          }
         }
       }
       break;

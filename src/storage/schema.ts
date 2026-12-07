@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 108;
+export const SCHEMA_VERSION = 109;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
@@ -4152,6 +4152,58 @@ WHEN NEW.authorizing_block_receipt_id IS NOT OLD.authorizing_block_receipt_id AN
   OLD.state NOT IN ('PENDING','DEFERRED','RESERVED') OR OLD.post_fenced_at IS NOT NULL OR NEW.state <> 'PENDING'
   OR NEW.claim_token IS NOT NULL OR NEW.retry_not_before IS NOT NULL OR NOT ${checkoutNoticeLiveRemoteReceiptSql})
 BEGIN SELECT RAISE(ABORT, 'checkout notice reauthorization requires a new exact live block transaction'); END;
+`,
+  },
+  {
+    version: 109,
+    sql: `
+-- Never backfill physical proof from historical RELEASED rows.
+CREATE TABLE compute_reservation_drains (
+  claim_token TEXT PRIMARY KEY REFERENCES compute_environment_reservations(claim_token) ON DELETE RESTRICT,
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id) CHECK (environment_id <> 'local'),
+  agent_id TEXT NOT NULL CHECK (length(agent_id) BETWEEN 1 AND 255),
+  agent_incarnation TEXT NOT NULL CHECK (length(agent_incarnation) BETWEEN 1 AND 255),
+  descriptor_digest TEXT NOT NULL CHECK (length(descriptor_digest) = 64 AND descriptor_digest NOT GLOB '*[^0-9a-f]*'),
+  evidence TEXT NOT NULL CHECK (evidence IN ('authenticated_drain','supervisor_drained','not_started')),
+  recorded_at TEXT NOT NULL CHECK (julianday(recorded_at) IS NOT NULL)
+);
+CREATE TRIGGER compute_reservation_drains_no_replace BEFORE INSERT ON compute_reservation_drains
+WHEN EXISTS (SELECT 1 FROM compute_reservation_drains d WHERE d.claim_token=NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'physical drain receipts are immutable'); END;
+CREATE TRIGGER compute_reservation_drains_immutable BEFORE UPDATE ON compute_reservation_drains
+BEGIN SELECT RAISE(ABORT, 'physical drain receipts are immutable'); END;
+CREATE TRIGGER compute_reservation_drains_retained BEFORE DELETE ON compute_reservation_drains
+BEGIN SELECT RAISE(ABORT, 'physical drain receipts must be retained'); END;
+CREATE TABLE compute_orphan_result_receipts (
+  claim_token TEXT PRIMARY KEY REFERENCES compute_reservation_drains(claim_token) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id) CHECK (environment_id <> 'local'),
+  agent_id TEXT NOT NULL CHECK (length(agent_id) BETWEEN 1 AND 255),
+  agent_incarnation TEXT NOT NULL CHECK (length(agent_incarnation) BETWEEN 1 AND 255),
+  descriptor_digest TEXT NOT NULL CHECK (length(descriptor_digest) = 64 AND descriptor_digest NOT GLOB '*[^0-9a-f]*'),
+  result_digest TEXT NOT NULL CHECK (length(result_digest) = 64 AND result_digest NOT GLOB '*[^0-9a-f]*'),
+  received_at TEXT NOT NULL CHECK (julianday(received_at) IS NOT NULL)
+);
+CREATE TRIGGER compute_orphan_result_receipts_authority BEFORE INSERT ON compute_orphan_result_receipts
+WHEN NOT EXISTS (
+  SELECT 1 FROM compute_environment_reservations r
+  JOIN compute_reservation_drains d ON d.claim_token=r.claim_token
+  JOIN review_runs run ON run.id=r.claim_token AND run.job_id=r.job_id
+  JOIN review_jobs j ON j.id=r.job_id
+  WHERE r.claim_token=NEW.claim_token AND r.job_id=NEW.job_id AND r.environment_id=NEW.environment_id
+    AND r.agent_id=NEW.agent_id AND r.agent_incarnation=NEW.agent_incarnation AND r.descriptor_digest=NEW.descriptor_digest
+    AND d.environment_id=r.environment_id AND d.agent_id=r.agent_id AND d.agent_incarnation=r.agent_incarnation
+    AND d.descriptor_digest=r.descriptor_digest AND d.evidence IN ('authenticated_drain','supervisor_drained')
+    AND r.state='RELEASED' AND r.started_at IS NOT NULL AND r.accepted_at IS NULL
+    AND run.state IN ('CANCELLED','FAILED','COMPLETED') AND run.finished_at IS NOT NULL
+    AND NOT (j.state='RUNNING' AND j.claim_token IS r.claim_token)
+    AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)
+) OR EXISTS (SELECT 1 FROM compute_orphan_result_receipts o WHERE o.claim_token=NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'orphan result requires exact terminated and physically drained attempt'); END;
+CREATE TRIGGER compute_orphan_result_receipts_immutable BEFORE UPDATE ON compute_orphan_result_receipts
+BEGIN SELECT RAISE(ABORT, 'orphan result receipts are immutable'); END;
+CREATE TRIGGER compute_orphan_result_receipts_retained BEFORE DELETE ON compute_orphan_result_receipts
+BEGIN SELECT RAISE(ABORT, 'orphan result receipts must be retained'); END;
 `,
   },
 ];

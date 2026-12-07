@@ -253,6 +253,9 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         readAcceptedResult: (claimToken) => repositories.readAcceptedComputeResult(claimToken),
         readNegativeResult: (claimToken) => repositories.readNegativeComputeResult(claimToken),
         recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
+        cancelUnrestoredAttempt: (jobId, claimToken) => repositories.cancelUnrestoredComputeAttempt(jobId, claimToken),
+        readOrphanResult: (claimToken) => repositories.readOrphanComputeResult(claimToken),
+        recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
         sourceGit: async (gitDir, args, signal) => {
           const result = await supervisedRunner({
             command: "git",

@@ -25,11 +25,12 @@ import {
   ResidentReviewAgent,
   type ResidentReviewAgentOptions,
 } from "../src/runtime/resident-review-agent.js";
-import { ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
+import { type ReviewAgentAttempt, ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
   agentWorktreeMarker,
   encodeReviewAgentFrame,
   REVIEW_AGENT_MAX_SOURCE_BYTES,
+  type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
@@ -60,6 +61,19 @@ function descriptor(): ReviewAttemptDescriptor {
     preset: "review-luna",
     deadlineMs: Date.now() + 60_000,
     limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 10_000 },
+  };
+}
+function drainReceipt(
+  attempt: ReviewAgentAttempt,
+  evidence: ReviewAgentDrainReceipt["evidence"] = "supervisor_drained",
+): ReviewAgentDrainReceipt {
+  return {
+    attemptId: attempt.descriptor.attemptId,
+    descriptorDigest: attempt.descriptorDigest,
+    environmentId: attempt.descriptor.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: attempt.descriptor.agentIncarnation,
+    evidence,
   };
 }
 const failedResult = {
@@ -186,7 +200,7 @@ test("cancellation bypasses blocked source inventory and never authorizes comput
           signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true }),
         ),
       prepareSource: async () => {},
-      recoverDrainProof: () => ({ notStarted: true }),
+      recoverDrainProof: (attempt) => drainReceipt(attempt, "not_started"),
     },
   );
   const d = descriptor();
@@ -398,7 +412,7 @@ test("retained bundle bytes backpressure after restart and ACK without drain ret
   ]);
   expect(await Bun.file(join(f.runtimeRoot, "transfers", "overflow.bundle")).exists()).toBe(false);
   await recovered.close();
-  const drained = await restart(f, { recoverDrainProof: () => ({ waitpidEchild: true, outputEof: true }) });
+  const drained = await restart(f, { recoverDrainProof: (attempt) => drainReceipt(attempt) });
   await waitForFile(path, false);
   await transfer(drained.peer, { ...d, attemptId: "next" });
 });
@@ -835,6 +849,139 @@ test("private roots reject symlink and world-readable directories", async () => 
 });
 
 test.skipIf(process.platform !== "linux")(
+  "restart recovers original drain from durable independent native supervisor proof, never identity or absence",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Recovered work must not relaunch");
+    });
+    const d = descriptor();
+    const digest = reviewAttemptDescriptorDigest(d);
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    const original = journal.start(d, 1).attempt;
+    journal.close();
+    await f.close();
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+    };
+    let backend = createAgentReviewExecutor(options);
+    try {
+      expect(backend.recoverDrainProof(original)).toBeNull();
+      const bundlePath = join(f.root, "broken.bundle");
+      await writeFile(bundlePath, "invalid source evidence");
+      const output = await backend.execute({ descriptor: d, bundlePath, signal: new AbortController().signal });
+      expect(output.drainProof).toEqual({ waitpidEchild: true, outputEof: true });
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+      try {
+        expect(
+          ledger
+            .query("SELECT agent_incarnation,descriptor_digest FROM agent_execution_owners WHERE attempt_id=?")
+            .get(d.attemptId),
+        ).toEqual({ agent_incarnation: "boot-1", descriptor_digest: digest });
+        expect(
+          ledger.query("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?").all(d.attemptId)
+            .length,
+        ).toBeGreaterThan(0);
+        expect(
+          ledger
+            .query("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state<>'DRAINED'")
+            .all(d.attemptId),
+        ).toEqual([]);
+        backend.close();
+        backend = createAgentReviewExecutor(options);
+        expect(backend.recoverDrainProof(original)).toEqual(drainReceipt(original));
+        const legacy = { ...d, attemptId: "legacy-without-owner" };
+        ledger
+          .query("INSERT INTO controller_worktree_executions_v1 VALUES ('legacy-drained',?,'DRAINED')")
+          .run(legacy.attemptId);
+        expect(
+          backend.recoverDrainProof({
+            ...original,
+            descriptor: legacy,
+            descriptorDigest: reviewAttemptDescriptorDigest(legacy),
+          }),
+        ).toBeNull();
+        await expect(
+          backend.execute({ descriptor: legacy, bundlePath, signal: new AbortController().signal }),
+        ).rejects.toThrow("Cannot reconstruct missing original execution owner");
+        expect(
+          ledger.query("SELECT * FROM agent_execution_owners WHERE attempt_id=?").get(legacy.attemptId),
+        ).toBeNull();
+        for (const changed of [{ environmentId: "other" }, { agentIncarnation: "boot-2" }, { attemptId: "absent" }])
+          expect(backend.recoverDrainProof({ ...original, descriptor: { ...d, ...changed } })).toBeNull();
+        expect(backend.recoverDrainProof({ ...original, descriptorDigest: "f".repeat(64) })).toBeNull();
+        const changedAgent = createAgentReviewExecutor({ ...options, agentId: "different-stable-agent" });
+        expect(changedAgent.recoverDrainProof(original)).toBeNull();
+        changedAgent.close();
+        ledger
+          .query("INSERT INTO controller_worktree_executions_v1 VALUES ('unresolved-lock',?,'OPEN')")
+          .run(d.attemptId);
+        expect(backend.recoverDrainProof(original)).toBeNull();
+        ledger.query("DELETE FROM controller_worktree_executions_v1 WHERE id='unresolved-lock'").run();
+        // A new PID/incarnation cannot claim the original supervisor's execution.
+        expect(backend.supervisorAlive(d.attemptId, digest, "boot-2")).toBe(false);
+        const noStart = { ...d, attemptId: "no-native-record" };
+        const aborter = new AbortController();
+        aborter.abort();
+        await backend.execute({ descriptor: noStart, bundlePath, signal: aborter.signal });
+        expect(
+          backend.recoverDrainProof({
+            ...original,
+            descriptor: noStart,
+            descriptorDigest: reviewAttemptDescriptorDigest(noStart),
+          }),
+        ).toBeNull();
+      } finally {
+        ledger.close();
+      }
+      const restarted = await restart(f, { agentIncarnation: "boot-2", recoverDrainProof: backend.recoverDrainProof });
+      restarted.peer.send({
+        version: 1,
+        type: "reconcile",
+        attempts: [{ attemptId: d.attemptId, descriptorDigest: digest }],
+      });
+      expect((await restarted.peer.next("reconcile_ack")).attempts[0]).toEqual({
+        attemptId: d.attemptId,
+        descriptorDigest: digest,
+        state: "drained",
+        resultDigest: null,
+        drainReceipt: drainReceipt(original),
+      });
+      await restarted.close();
+      const durable = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      expect(
+        durable.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts[0]?.drainReceipt,
+      ).toEqual(drainReceipt(original));
+      expect(() =>
+        durable.markDrained(
+          d.attemptId,
+          digest,
+          { waitpidEchild: true, outputEof: true },
+          { ...drainReceipt(original), agentId: "replacement" },
+        ),
+      ).toThrow("conflicts with durable proof");
+      expect(() =>
+        durable.markDrained(
+          d.attemptId,
+          digest,
+          { waitpidEchild: true, outputEof: true },
+          { ...drainReceipt(original), agentIncarnation: "boot-2" },
+        ),
+      ).toThrow("conflicts with original execution identity");
+      durable.close();
+    } finally {
+      backend.close();
+      lock();
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
   "native supervisor evidence rejects exited children and reused PIDs",
   async () => {
     const { nativeSupervisorLivenessProbe } = await import("../src/runtime/native-child-process.js");
@@ -868,6 +1015,7 @@ test.skipIf(process.platform !== "linux")(
     const lock = await acquireNativeFileLock(join(root, "lock"), 0);
     const backend = createAgentReviewExecutor({
       runtimeRoot: join(root, "agent"),
+      agentId: "agent-1",
       agentDir: join(root, "provider"),
       lockFd: lock.fd,
     });

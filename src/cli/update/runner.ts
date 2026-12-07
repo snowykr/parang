@@ -47,6 +47,7 @@ import {
   assertCutoverAwareState,
   cancelPath,
   heldConcurrencyPath,
+  readHeldConcurrency,
   readState,
   type UpdateOutcome,
   type UpdatePhase,
@@ -127,7 +128,7 @@ class Run {
     // A target saved during the hold after concurrency was restored, before the outcome above ended the hold.
     const held = heldConcurrencyPath(this.deps.stateDir, this.state.id);
     if (existsSync(held)) {
-      const value = JSON.parse(await readFile(held, "utf8")) as number;
+      const value = readHeldConcurrency(this.deps.stateDir, this.state.id)!;
       const legacy = withDatabase(this.settings.databasePath, (database) => {
         if (schemaVersion(database) >= COMPUTE_CUTOVER_SCHEMA) return false;
         setConcurrencyTarget(database, value);
@@ -162,6 +163,18 @@ async function holdConcurrency(run: Run): Promise<void> {
     );
   }
   await run.step("hold:zero");
+}
+
+/** The old daemon can change the sidecar until its stop completes. Snapshot only after quiescence. */
+async function reconcileBootstrapConcurrency(run: Run): Promise<void> {
+  if (withDatabase(run.settings.databasePath, schemaVersion) >= COMPUTE_CUTOVER_SCHEMA) return;
+  const saved = (await readState(run.deps.stateDir, run.state.id)).savedConcurrency;
+  if (saved === undefined) throw new UpdateError("The bootstrap concurrency snapshot is missing");
+  await run.save({ savedConcurrency: saved });
+  await run.step("bootstrap:saved");
+  withDatabase(run.settings.databasePath, (database) => holdBootstrapConcurrency(database, saved));
+  await rm(heldConcurrencyPath(run.deps.stateDir, run.state.id), { force: true });
+  await run.step("bootstrap:reconciled");
 }
 
 async function restoreConcurrency(run: Run): Promise<void> {
@@ -576,6 +589,7 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
     await run.step("drained");
     await run.enter("stopping");
     await stopServices(run);
+    await reconcileBootstrapConcurrency(run);
   } catch (error) {
     return abort(run, error);
   }
