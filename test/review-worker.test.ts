@@ -20,7 +20,7 @@ import { type DaemonLifecycleStop, startDaemonLifecycle } from "../src/cli/daemo
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
-import { sha256Hex } from "../src/contracts/canonical.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
@@ -28,6 +28,8 @@ import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/r
 import { validateConfiguredGjcPreset } from "../src/runtime/gjc-profiles.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import { bunCommandRunner } from "../src/runtime/production-command.js";
+import { verifyRemoteCheckoutPolicyBlock } from "../src/runtime/remote-review-compute.js";
 import { agentWorktreeMarker } from "../src/runtime/review-agent-protocol.js";
 import { createReviewDiagnosticStore, REVIEW_DIAGNOSTIC_MAX_AGE_MS } from "../src/runtime/review-diagnostic-store.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -2958,10 +2960,38 @@ test("remote checkout policy block settles through worker and restart with exact
   try {
     const remote = readyRemote(f.control);
     const requestEpoch = "2026-12-07T00:00:00.000Z";
+    const gitDir = join(f.directory, "policy-evidence.git");
+    mkdirSync(gitDir);
+    const git = (args: string[], stdin?: string): string => {
+      const result = Bun.spawnSync(["git", ...args], {
+        cwd: gitDir,
+        env: {
+          PATH: process.env.PATH,
+          HOME: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_AUTHOR_NAME: "Policy fixture",
+          GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+          GIT_COMMITTER_NAME: "Policy fixture",
+          GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+        },
+        ...(stdin === undefined ? {} : { stdin: Buffer.from(stdin) }),
+      });
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+      return result.stdout.toString().trim();
+    };
+    git(["init", "--bare", "--quiet"]);
+    const emptyTree = git(["mktree"], "");
+    const baseSha = git(["commit-tree", emptyTree], "base\n");
+    const blob = git(["hash-object", "-w", "--stdin"], "policy fixture\n");
+    const configTree = git(["mktree"], `100644 blob ${blob}\tfixture.txt\n`);
+    const headTree = git(["mktree"], `040000 tree ${configTree}\t.gjc\n`);
+    const headSha = git(["commit-tree", headTree, "-p", baseSha], "head\n");
+    git(["update-ref", "refs/heads/fixture", headSha]);
     f.control.upsertReviewRequest({
       repositoryId: repository.id,
       pullRequestNumber: 7,
-      headSha: "a".repeat(40),
+      headSha,
       source: "poll",
       requestEpoch,
       requestAuthority: "assignment",
@@ -2969,14 +2999,15 @@ test("remote checkout policy block settles through worker and restart with exact
     f.control.insertOrGetReviewDescriptionSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 7,
-      headSha: "a".repeat(40),
-      baseSha: identity.baseSha,
+      headSha,
+      baseSha,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
       projection: description.projection,
     });
-    const queued = f.control.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, {
+    const queued = f.control.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
       ...identity,
+      baseSha,
       requestEpoch,
     })!;
     let claimToken = "";
@@ -2993,13 +3024,26 @@ test("remote checkout policy block settles through worker and restart with exact
           }),
         ).toBeTrue();
         expect(f.worker.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
-        const checkoutPolicyBlock = {
-          schemaVersion: 1 as const,
-          checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
-          blockedInputsDigest: "c".repeat(64),
-          paths: [".gjc/fixture.txt"],
-          omittedPathCount: 0,
-        };
+        const checkoutPolicyBlock = await verifyRemoteCheckoutPolicyBlock({
+          attemptId: claimToken,
+          headSha: job.headSha,
+          baseSha: job.baseSha!,
+          source: {
+            attemptId: claimToken,
+            generationId: "worker-fixture",
+            gitDir,
+            graph: { headSha, baseSha, mergeBaseSha: baseSha },
+          },
+          block: {
+            schemaVersion: 1,
+            checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+            blockedInputsDigest: sha256Hex(canonicalizeJson(["fixture.txt"])),
+            paths: [".gjc/fixture.txt"],
+            omittedPathCount: 0,
+          },
+          runner: bunCommandRunner,
+          signal: new AbortController().signal,
+        });
         expect(
           f.worker.recordNegativeComputeResult({
             claimToken,

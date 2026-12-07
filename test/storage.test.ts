@@ -8472,7 +8472,9 @@ test("local lane configuration accepts zero and rejects invalid limits without c
 test.each([
   { version: 0, beforeCommit: true },
   { version: 0, beforeCommit: false },
+  { version: 1, beforeCommit: true },
   { version: 1, beforeCommit: false },
+  { version: 105, beforeCommit: true },
   { version: 105, beforeCommit: false },
   { version: 106, beforeCommit: true },
   { version: 106, beforeCommit: false },

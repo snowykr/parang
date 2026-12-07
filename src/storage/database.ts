@@ -1,10 +1,9 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
 import { COMPUTE_ENVIRONMENT_SCHEMA_VERSION, migrations, SCHEMA_VERSION } from "./schema.js";
 
 const publicationMarkerPattern = /<!-- parang:[A-Za-z0-9._:-]+ -->/g;
-const transactionRetryWait = new Int32Array(new SharedArrayBuffer(4));
+const sqliteRetryWait = new Int32Array(new SharedArrayBuffer(4));
 
 function isSqliteBusy(error: unknown): boolean {
   if (error === null || typeof error !== "object") return false;
@@ -74,34 +73,39 @@ export class ParangDatabase {
       this.sqlite = existing;
       return;
     }
-    const created = path !== ":memory:" && !existsSync(path);
     this.sqlite = new Database(path, { create: true, strict: true });
     this.sqlite.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     const journalMode = this.sqlite.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode;
-    if (created || journalMode?.toLowerCase() !== "wal") this.sqlite.exec("PRAGMA journal_mode = WAL;");
+    if (journalMode?.toLowerCase() !== "wal") this.execWithBusyRetry("PRAGMA journal_mode = WAL");
     this.migrate();
   }
 
   private migrate(): void {
-    this.transaction(() => {
-      // Inspect and record emptiness under the same write lock, before any
-      // incremental migration can commit. An absent settings row or existing
-      // migration history alone never proves a fresh installation.
-      const fresh =
-        this.sqlite
-          .query<{ count: number }, []>("SELECT count(*) AS count FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-          .get()!.count === 0 &&
-        this.sqlite.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version === 0;
-      this.sqlite.exec(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
-      );
-      if (fresh) {
+    // Established databases must open without competing for the writer lock.
+    if (
+      this.sqlite.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get() ===
+      null
+    ) {
+      this.transaction(() => {
+        // Inspect and record emptiness under the same write lock, before any
+        // incremental migration can commit. Another opener may have initialized
+        // the database while we waited; only the first empty initialization is fresh.
+        const fresh =
+          this.sqlite
+            .query<{ count: number }, []>("SELECT count(*) AS count FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+            .get()!.count === 0 &&
+          this.sqlite.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version === 0;
         this.sqlite.exec(
-          `CREATE TABLE fresh_install_provenance (version INTEGER PRIMARY KEY CHECK (version = ${COMPUTE_ENVIRONMENT_SCHEMA_VERSION}));
-           INSERT INTO fresh_install_provenance VALUES (${COMPUTE_ENVIRONMENT_SCHEMA_VERSION});`,
+          "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
         );
-      }
-    });
+        if (fresh) {
+          this.sqlite.exec(
+            `CREATE TABLE fresh_install_provenance (version INTEGER PRIMARY KEY CHECK (version = ${COMPUTE_ENVIRONMENT_SCHEMA_VERSION}));
+             INSERT INTO fresh_install_provenance VALUES (${COMPUTE_ENVIRONMENT_SCHEMA_VERSION});`,
+          );
+        }
+      });
+    }
     const applied = this.sqlite
       .query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version")
       .all();
@@ -122,6 +126,11 @@ export class ParangDatabase {
       if (rewritesSchema) this.sqlite.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON");
       try {
         this.transaction(() => {
+          // A concurrent opener may have committed this migration since our read.
+          if (
+            this.sqlite.query("SELECT version FROM schema_migrations WHERE version = ?").get(migration.version) !== null
+          )
+            return;
           this.sqlite.exec(migration.sql);
           if (migration.version === 108 && this.sqlite.query("PRAGMA foreign_key_check").all().length !== 0)
             throw new Error("Remote checkout block migration violated foreign key integrity");
@@ -231,10 +240,11 @@ export class ParangDatabase {
     }
   }
 
-  private beginImmediate(): void {
+  // Retry only lock acquisition, never a transaction body or migration.
+  private execWithBusyRetry(sql: string): void {
     let failure: unknown;
     try {
-      this.sqlite.exec("BEGIN IMMEDIATE");
+      this.sqlite.exec(sql);
       return;
     } catch (error) {
       if (!isSqliteBusy(error)) throw error;
@@ -249,12 +259,12 @@ export class ParangDatabase {
       while (true) {
         const remaining = deadline - performance.now();
         if (remaining <= 0) throw failure;
-        Atomics.wait(transactionRetryWait, 0, 0, Math.min(remaining, delay * (0.5 + Math.random() * 0.5)));
+        Atomics.wait(sqliteRetryWait, 0, 0, Math.min(remaining, delay * (0.5 + Math.random() * 0.5)));
         const retryTimeout = Math.floor(deadline - performance.now());
         if (retryTimeout <= 0) throw failure;
         this.sqlite.exec(`PRAGMA busy_timeout = ${Math.min(busyTimeout, retryTimeout)}`);
         try {
-          this.sqlite.exec("BEGIN IMMEDIATE");
+          this.sqlite.exec(sql);
           return;
         } catch (error) {
           if (!isSqliteBusy(error)) throw error;
@@ -271,7 +281,7 @@ export class ParangDatabase {
     const savepoint = `parang_tx_${this.transactionDepth}`;
     const nested = this.transactionDepth > 0;
     if (nested) this.sqlite.exec(`SAVEPOINT ${savepoint}`);
-    else this.beginImmediate();
+    else this.execWithBusyRetry("BEGIN IMMEDIATE");
     this.transactionDepth += 1;
     try {
       const result = operation();
