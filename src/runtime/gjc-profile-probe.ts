@@ -8,9 +8,19 @@
  * Usage: gjc-profile-probe.ts <agentDir> <preset>. Prints a JSON array of names.
  */
 import { join } from "node:path";
-import { loadEffectiveModelProfiles } from "@gajae-code/coding-agent/config/model-preset-registry";
-import { resolveModelProfileName } from "@gajae-code/coding-agent/config/model-profile-contract";
-import { ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
+import { disableProcessDumpable } from "./process-hardening.js";
+
+// Readiness can run while untrusted reviews are active. The SDK may load
+// provider .env credentials at import time, so harden before those imports.
+if (process.platform === "linux" && !disableProcessDumpable()) {
+  process.stderr.write("GJC profile probe /proc hardening failed\n");
+  process.exit(1);
+}
+const [{ loadEffectiveModelProfiles }, { resolveModelProfileName }, { ModelsConfigFile }] = await Promise.all([
+  import("@gajae-code/coding-agent/config/model-preset-registry"),
+  import("@gajae-code/coding-agent/config/model-profile-contract"),
+  import("@gajae-code/coding-agent/config/model-registry"),
+]);
 
 const [agentDir, preset] = process.argv.slice(2);
 if (!agentDir || !preset) {

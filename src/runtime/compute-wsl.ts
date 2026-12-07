@@ -1,9 +1,29 @@
 import { constants } from "node:fs";
-import { open, readFile, realpath } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
 import { posix } from "node:path";
 
 export type ComputeExecutionMode = "auto" | "native-linux" | "wsl";
 export type WindowsSshShell = "cmd" | "powershell";
+export interface ComputeAgentRootOptions {
+  readonly runtimeRoot?: string;
+  readonly workspaceRoot?: string;
+  readonly cacheRoot?: string;
+}
+
+/** Fixed named flags only; root values are never interpreted as commands. */
+export function computeAgentRootArguments(roots: ComputeAgentRootOptions): string[] {
+  const args: string[] = [];
+  for (const [name, value] of [
+    ["runtime-root", roots.runtimeRoot],
+    ["workspace-root", roots.workspaceRoot],
+    ["cache-root", roots.cacheRoot],
+  ] as const) {
+    if (value === undefined) continue;
+    assertComputeLinuxPath(value);
+    args.push(`--${name}`, value);
+  }
+  return args;
+}
 export interface ComputeLinuxFacts {
   readonly os: string;
   readonly architecture: string;
@@ -125,11 +145,20 @@ function powershellLiteral(value: string): string {
 export function buildWslAgentCommand(
   execution: Extract<ComputeExecution, { mode: "wsl" }>,
   entrypoint: string,
+  roots: ComputeAgentRootOptions = {},
 ): string {
   assertComputeWslDistribution(execution.distribution);
   assertComputeLinuxPath(entrypoint);
   if (!["cmd", "powershell"].includes(execution.shell)) throw new TypeError("Unsupported Windows SSH shell");
-  return wslProcessCommand(["--distribution", execution.distribution, "--exec", entrypoint, "review-agent", "attach"]);
+  return wslProcessCommand([
+    "--distribution",
+    execution.distribution,
+    "--exec",
+    entrypoint,
+    "review-agent",
+    "attach",
+    ...computeAgentRootArguments(roots),
+  ]);
 }
 
 function encodedPowershell(script: string): string {
@@ -268,11 +297,18 @@ export function verifyResolvedComputeMount(input: {
         !/^\d+:\d+$/u.test(fields[2]!)
       )
         throw new Error("Malformed Linux mount identity");
-      return { mountId: Number(fields[0]), device: fields[2]!, mountPoint: mountPath(fields[4]!), filesystem: fs };
+      return {
+        mountId: Number(fields[0]),
+        device: fields[2]!,
+        mountPoint: mountPath(fields[4]!),
+        filesystem: fs,
+        writable: fields[5]!.split(",").includes("rw") && !(right?.split(" ")[2] ?? "").split(",").includes("ro"),
+      };
     });
   const matching = entries.filter((entry) => entry.mountId === input.mountId);
   if (matching.length !== 1) throw new Error("Resolved mount identity is missing or ambiguous");
-  const mount = matching[0]!;
+  const { writable, ...mount } = matching[0]!;
+  if (!writable) throw new Error("Compute roots require a writable filesystem mount");
   const relative = posix.relative(mount.mountPoint, input.resolvedPath);
   if (relative === ".." || relative.startsWith("../") || posix.isAbsolute(relative))
     throw new Error("Resolved path does not belong to mount");
@@ -280,6 +316,79 @@ export function verifyResolvedComputeMount(input: {
   if (!["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs"].includes(mount.filesystem))
     throw new Error(`Compute roots require Linux-backed durable storage, not ${mount.filesystem}`);
   return mount;
+}
+
+async function privateComputeDirectory(path: string, create: boolean): Promise<string> {
+  assertComputeLinuxPath(path);
+  if (posix.normalize(path) !== path) throw new Error("Compute root must be a normalized absolute path");
+  let current = "/";
+  for (const component of path.slice(1).split("/")) {
+    const parent = await lstat(current);
+    if (
+      !parent.isDirectory() ||
+      parent.isSymbolicLink() ||
+      (parent.uid !== 0 && parent.uid !== process.getuid?.()) ||
+      ((parent.mode & 0o022) !== 0 && !(parent.uid === 0 && (parent.mode & 0o1000) !== 0))
+    )
+      throw new Error("Compute root has an unsafe ancestor");
+    current = posix.join(current, component);
+    if (create)
+      await mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+    const metadata = await lstat(current);
+    if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error("Compute root must not contain symlinks");
+  }
+  const metadata = await lstat(path);
+  if (metadata.uid !== process.getuid?.() || (metadata.mode & 0o777) !== 0o700)
+    throw new Error("Compute root must be a private UID-owned mode 0700 directory");
+  return path;
+}
+
+/** Create only private directories; never follow a symlink or repair unsafe permissions. */
+export async function ensurePrivateComputeDirectory(path: string): Promise<string> {
+  return privateComputeDirectory(path, true);
+}
+
+/** Provisioned provider state must already exist; validation never mutates it. */
+export async function validateProvisionedComputeAgentDirectory(path: string): Promise<string> {
+  if (process.platform !== "linux")
+    throw new Error("Filesystem verification must run inside the Linux execution environment");
+  return (await validateComputeLinuxRoot(await privateComputeDirectory(path, false))).resolvedPath;
+}
+
+export async function prepareComputeAgentRoots(
+  input: ComputeAgentRootOptions & { readonly runtimeRoot: string },
+): Promise<Required<ComputeAgentRootOptions> & { readonly temporaryRoot: string }> {
+  if (process.platform !== "linux")
+    throw new Error("Filesystem verification must run inside the Linux execution environment");
+  const runtimeRoot = (await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(input.runtimeRoot)))
+    .resolvedPath;
+  let workspaceRoot = input.workspaceRoot ?? posix.join(runtimeRoot, "workspaces");
+  let cacheRoot = input.cacheRoot ?? posix.join(runtimeRoot, "source-cache");
+  const temporaryRoot = posix.join(runtimeRoot, "tmp");
+  const contains = (root: string, path: string): boolean => root === path || path.startsWith(`${root}/`);
+  const overlaps = (left: string, right: string): boolean => contains(left, right) || contains(right, left);
+  for (const root of [workspaceRoot, cacheRoot]) {
+    if (
+      contains(root, runtimeRoot) ||
+      ["tmp", "transfers", "evidence", "diagnostics"].some((name) => overlaps(root, posix.join(runtimeRoot, name)))
+    )
+      throw new Error("Workspace/cache roots must not overlap private agent state");
+  }
+  if (overlaps(workspaceRoot, cacheRoot)) throw new Error("Workspace and cache roots must not overlap");
+  workspaceRoot = (await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(workspaceRoot))).resolvedPath;
+  cacheRoot = (await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(cacheRoot))).resolvedPath;
+  // Journals and their SQLite companions live directly in runtimeRoot. Validate
+  // each allocation directory too: a child may be a separate bind mount.
+  for (const root of [
+    temporaryRoot,
+    posix.join(workspaceRoot, ".review-diagnostics"),
+    ...["transfers", "evidence", "diagnostics"].map((name) => posix.join(runtimeRoot, name)),
+  ]) {
+    await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(root));
+  }
+  return { runtimeRoot, workspaceRoot, cacheRoot, temporaryRoot };
 }
 
 export async function validateComputeLinuxRoot(
@@ -293,6 +402,10 @@ export async function validateComputeLinuxRoot(
   const directory = await open(resolvedPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
     const openedPath = await realpath(`/proc/self/fd/${directory.fd}`);
+    if (openedPath !== resolvedPath) throw new Error("Compute root changed during validation");
+    const metadata = await directory.stat();
+    if (!metadata.isDirectory() || metadata.uid !== process.getuid?.() || (metadata.mode & 0o777) !== 0o700)
+      throw new Error("Compute root must be a private UID-owned mode 0700 directory");
     const [fdInfo, mountInfo] = await Promise.all([
       readFile(`/proc/self/fdinfo/${directory.fd}`, "utf8"),
       readFile("/proc/self/mountinfo", "utf8"),

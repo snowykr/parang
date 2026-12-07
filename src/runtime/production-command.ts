@@ -279,6 +279,7 @@ function snapshotCommandRequest(
 export function createSupervisedCommandRunner(
   lockFd: number,
   prepareRequest?: (request: CommandRequest) => CommandRequest,
+  onSupervisorStarted?: (request: CommandRequest, alive: () => boolean) => void,
 ): SupervisedCommandRunner {
   if (!Number.isSafeInteger(lockFd) || lockFd < 0) throw new TypeError("lockFd must be a non-negative safe integer");
   const runner: CommandRunner = (request) => {
@@ -307,7 +308,14 @@ export function createSupervisedCommandRunner(
     }
     return runCommand(
       prepared,
-      (stdin) => spawnSupervisedCommand({ ...spawnInput, ...(stdin === undefined ? {} : { stdin }) }),
+      (stdin) =>
+        spawnSupervisedCommand({
+          ...spawnInput,
+          ...(stdin === undefined ? {} : { stdin }),
+          ...(onSupervisorStarted === undefined
+            ? {}
+            : { onSupervisorStarted: (alive: () => boolean) => onSupervisorStarted(prepared, alive) }),
+        }),
       false,
       true,
     );

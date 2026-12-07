@@ -50,6 +50,7 @@ export interface GjcReviewSessionInput {
   readonly runner: CommandRunner;
   readonly cwd: string;
   readonly agentDir: string;
+  readonly temporaryRoot?: string;
   readonly preset: string;
   readonly pullRequestUrl: string;
   readonly headSha: string;
@@ -204,22 +205,29 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
   const criticFile = await open(criticPath, "wx", 0o600);
   let handoff: Awaited<ReturnType<typeof startReviewTerminalHandoff>> | undefined;
   let providerView: Awaited<ReturnType<typeof buildGjcReviewSandbox>>["provider"] | undefined;
+  let safeToCleanup = true;
   try {
     await criticFile.writeFile(GJC_REVIEW_CRITIC);
     if (input.diagnostics)
       handoff = await startReviewTerminalHandoff(
         input.diagnostics.retainTerminalAnalysis,
         input.diagnostics.rejectTerminalResult,
+        input.temporaryRoot,
       );
     const sandbox = await buildGjcReviewSandbox({
       cwd: input.cwd,
       agentDir: input.agentDir,
+      ...(input.temporaryRoot === undefined ? {} : { temporaryRoot: input.temporaryRoot }),
       // The entrypoint changes into the checkout it is given below, after the
       // SDK environment module can no longer read a pull request's dotenv.
       startOutsideCheckout: true,
       // Refresher-capable credentials are served by one worker-lifetime host
       // store, so concurrent reviews share the store refresh lease.
-      acquireAuthBroker: () => acquireReviewAuthBroker(input.agentDir),
+      acquireAuthBroker: () =>
+        acquireReviewAuthBroker(
+          input.agentDir,
+          input.temporaryRoot === undefined ? {} : { temporaryRoot: input.temporaryRoot },
+        ),
       ...(input.diagnostics ? { executionPath: input.diagnostics.executionPath, terminalSocket: handoff!.path } : {}),
     });
     providerView = sandbox.provider;
@@ -286,14 +294,17 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     }
     handoff?.assertRetained();
     return { stdout: result.stdout, stderr: result.stderr };
+  } catch (error) {
+    if (error instanceof Error && error.name === "UndrainedCommandError") safeToCleanup = false;
+    throw error;
   } finally {
-    // Teardown is total and never converts a completed review into a failure:
-    // the retained analysis was already acknowledged over the handoff socket,
-    // and an abandoned view is removed by the stale sweep. The checkout is
-    // model-writable, so every scratch removal here is best effort.
-    await handoff?.close().catch(() => {});
     await criticFile.close().catch(() => {});
-    await removeTreeBestEffort(criticPath);
-    await providerView?.cleanup();
+    // An unresolved physical tree retains every path it may still use. Neither
+    // timeout nor transport loss authorizes teardown before positive drain.
+    if (safeToCleanup) {
+      await handoff?.close().catch(() => {});
+      await removeTreeBestEffort(criticPath);
+      await providerView?.cleanup();
+    }
   }
 }

@@ -68,6 +68,41 @@ function buildView(startupAuth: StartupAuthConfigSnapshot = directStartupAuth())
   return buildGjcReviewProviderView(agentDir, { acquireBroker: stubBroker(startupAuth) });
 }
 
+test("explicit agent scratch wins over a writable provider parent and is cleaned", async () => {
+  const temporaryRoot = join(root, "private scratch 작업");
+  await mkdir(temporaryRoot, { mode: 0o700 });
+  const view = await buildGjcReviewProviderView(agentDir, { temporaryRoot, acquireBroker: stubBroker() });
+  expect(dirname(view.directory)).toBe(temporaryRoot);
+  expect((await lstat(view.directory)).mode & 0o777).toBe(0o700);
+  expect((await readdir(root)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
+  await view.cleanup();
+  expect(await readdir(temporaryRoot)).toEqual([]);
+});
+
+test("explicit agent scratch rejects unsafe roots without falling back beside provider", async () => {
+  const temporaryRoot = join(root, "unsafe scratch");
+  await mkdir(temporaryRoot, { mode: 0o755 });
+  await chmod(temporaryRoot, 0o755);
+  await expect(buildGjcReviewProviderView(agentDir, { temporaryRoot, acquireBroker: stubBroker() })).rejects.toThrow(
+    "private",
+  );
+  await rm(temporaryRoot, { recursive: true });
+  await symlink(agentDir, temporaryRoot);
+  await expect(buildGjcReviewProviderView(agentDir, { temporaryRoot, acquireBroker: stubBroker() })).rejects.toThrow(
+    "symlinks",
+  );
+  expect((await readdir(root)).filter((name) => name.startsWith(".review-provider-"))).toEqual([]);
+});
+
+test.skipIf(process.platform !== "linux")("agent sandbox forwards its explicit private scratch", async () => {
+  const temporaryRoot = join(root, "sandbox scratch");
+  await mkdir(temporaryRoot, { mode: 0o700 });
+  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir, temporaryRoot, acquireAuthBroker: stubBroker() });
+  expect(dirname(sandbox.provider.directory)).toBe(temporaryRoot);
+  await sandbox.provider.cleanup();
+  expect(await readdir(temporaryRoot)).toEqual([]);
+});
+
 function createCredentialDatabase(rows: readonly { id: number; data: string }[], provider = "openai"): void {
   const database = new Database(join(agentDir, "agent.db"));
   try {

@@ -2,6 +2,7 @@ import { chmod, lstat, mkdtemp, realpath } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ensurePrivateComputeDirectory } from "./compute-wsl.js";
 import { removeTreeBestEffort } from "./tree-cleanup.js";
 
 const MAX_BYTES = 65_536;
@@ -12,8 +13,10 @@ export type TerminalHandoffRejection = "byte_budget" | "utf8" | "framing";
 export async function startReviewTerminalHandoff(
   retain: (text: string) => void,
   reject: (reason: TerminalHandoffRejection, observedBytes: number, declaredBytes: number | null) => void,
+  temporaryRoot?: string,
 ) {
-  const parent = await realpath(tmpdir());
+  const parent =
+    temporaryRoot === undefined ? await realpath(tmpdir()) : await ensurePrivateComputeDirectory(temporaryRoot);
   const metadata = await lstat(parent);
   if (
     !metadata.isDirectory() ||

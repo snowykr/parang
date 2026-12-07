@@ -1609,6 +1609,46 @@ test.each([
   });
 });
 
+test.skipIf(process.platform !== "linux")(
+  "undrained execution retains its critic and private provider view",
+  async () => {
+    await withCheckout(async (cwd) => {
+      const temporaryRoot = join(dirname(cwd), "private-tmp");
+      await mkdir(temporaryRoot, { mode: 0o700 });
+      const original = Bun.spawn;
+      const children: ReturnType<typeof Bun.spawn>[] = [];
+      let viewPath: string | undefined;
+      Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
+        const child = original(...args);
+        children.push(child);
+        return child;
+      }) as typeof Bun.spawn;
+      try {
+        const failure = new Error("Physical drain remains unresolved");
+        failure.name = "UndrainedCommandError";
+        const error = await runGjcReviewSession({
+          ...sessionInput(cwd, async (request) => {
+            viewPath = request.env?.GJC_CODING_AGENT_DIR;
+            throw failure;
+          }),
+          temporaryRoot,
+        }).catch((cause: unknown) => cause);
+        expect(error).toBe(failure);
+        expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBe(true);
+        expect(viewPath).toBeDefined();
+        expect(dirname(viewPath!)).toBe(temporaryRoot);
+        expect((await lstat(viewPath!)).isDirectory()).toBe(true);
+      } finally {
+        Bun.spawn = original;
+        // The injected runner launched no process. Stop only the test broker
+        // before withCheckout removes the intentionally retained fixture paths.
+        for (const child of children) child.kill("SIGKILL");
+        await Promise.all(children.map((child) => child.exited));
+      }
+    });
+  },
+);
+
 test("cleans up the scoped critic when the runner throws", async () => {
   await withCheckout(async (cwd) => {
     const failure = new Error("runner failed");
