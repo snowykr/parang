@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { copyFile, link, lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
+export type ReviewObjectGit = (gitDir: string, ...args: string[]) => Promise<string>;
+
 export interface ReviewObjectGraph {
   readonly headSha: string;
   readonly baseSha: string;
@@ -18,11 +20,16 @@ export function validateReviewTransferId(value: string): void {
 
 /** An explicit controller-owned root, not an untrusted checkout or a symlink. */
 export async function ensureReviewObjectRoot(root: string): Promise<string> {
-  if (!isAbsolute(root) || resolve(root) !== root) throw new TypeError("Review object root must be an absolute normalized path");
+  if (!isAbsolute(root) || resolve(root) !== root)
+    throw new TypeError("Review object root must be an absolute normalized path");
   await mkdir(root, { recursive: true, mode: 0o700 });
   const metadata = await lstat(root);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink() ||
-      (process.getuid !== undefined && metadata.uid !== process.getuid()) || (metadata.mode & 0o022) !== 0)
+  if (
+    !metadata.isDirectory() ||
+    metadata.isSymbolicLink() ||
+    (process.getuid !== undefined && metadata.uid !== process.getuid()) ||
+    (metadata.mode & 0o022) !== 0
+  )
     throw new Error("Review object root is not controller-owned and private");
   // Resolve ancestors once, so subsequent paths never traverse a mutable symlink.
   return realpath(root);
@@ -30,36 +37,69 @@ export async function ensureReviewObjectRoot(root: string): Promise<string> {
 
 /** Git used here is deliberately incapable of fetching missing objects. */
 export async function runReviewObjectGit(gitDir: string, ...args: string[]): Promise<string> {
-  const child = Bun.spawn(["git", "--no-replace-objects", "-c", "protocol.allow=never", "-c", "core.hooksPath=/dev/null",
-    "-c", "core.fsmonitor=false", ...args], {
-    cwd: "/",
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: "/dev/null", LC_ALL: "C",
-      GIT_DIR: gitDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
+  const child = Bun.spawn(
+    [
+      "git",
+      "--no-replace-objects",
+      "-c",
+      "protocol.allow=never",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+      ...args,
+    ],
+    {
+      cwd: "/",
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: "/dev/null",
+        LC_ALL: "C",
+        GIT_DIR: gitDir,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_NO_LAZY_FETCH: "1",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_OPTIONAL_LOCKS: "0",
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
     },
-    stdin: "ignore", stdout: "pipe", stderr: "pipe",
-  });
+  );
   const [stdout, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
   ]);
   if (code !== 0) throw new Error(`Immutable Git evidence ${args[0]} failed: ${stderr.trim()}`);
   return stdout.trim();
 }
 
 async function exists(path: string): Promise<boolean> {
-  return lstat(path).then(() => true, (error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
-    throw error;
-  });
+  return lstat(path).then(
+    () => true,
+    (error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+      throw error;
+    },
+  );
 }
 
 /** Reject filesystem and Git mechanisms that can hide an incomplete graph. */
-export async function assertIsolatedReviewObjectRepository(gitDir: string): Promise<void> {
-  if (!isAbsolute(gitDir) || resolve(gitDir) !== gitDir) throw new TypeError("Evidence repository path must be absolute and normalized");
+export async function assertIsolatedReviewObjectRepository(
+  gitDir: string,
+  git: ReviewObjectGit = runReviewObjectGit,
+): Promise<void> {
+  if (!isAbsolute(gitDir) || resolve(gitDir) !== gitDir)
+    throw new TypeError("Evidence repository path must be absolute and normalized");
   const root = await lstat(gitDir);
-  if (!root.isDirectory() || root.isSymbolicLink() ||
-      (process.getuid !== undefined && root.uid !== process.getuid()) || (root.mode & 0o022) !== 0)
+  if (
+    !root.isDirectory() ||
+    root.isSymbolicLink() ||
+    (process.getuid !== undefined && root.uid !== process.getuid()) ||
+    (root.mode & 0o022) !== 0
+  )
     throw new Error("Evidence repository must be a controller-owned real directory");
   const scan = async (directory: string): Promise<void> => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -73,12 +113,16 @@ export async function assertIsolatedReviewObjectRepository(gitDir: string): Prom
     if (await exists(join(gitDir, path))) throw new Error(`Unsupported evidence repository: ${path}`);
   if ((await readdir(join(gitDir, "objects", "pack"))).some((name) => name.endsWith(".promisor")))
     throw new Error("Promisor evidence repository is forbidden");
-  const configuration = await runReviewObjectGit(gitDir, "config", "--local", "--list");
-  if (/^(?:remote\..*\.(?:promisor|partialclonefilter)|extensions\.partialclone|include(?:if\..*)?\.path|core\.alternateRefsCommand)=/im.test(configuration))
+  const configuration = await git(gitDir, "config", "--local", "--list");
+  if (
+    /^(?:remote\..*\.(?:promisor|partialclonefilter)|extensions\.partialclone|include(?:if\..*)?\.path|core\.alternateRefsCommand)=/im.test(
+      configuration,
+    )
+  )
     throw new Error("External or partial evidence configuration is forbidden");
-  if (await runReviewObjectGit(gitDir, "for-each-ref", "--format=%(refname)", "refs/replace") !== "")
+  if ((await git(gitDir, "for-each-ref", "--format=%(refname)", "refs/replace")) !== "")
     throw new Error("Replacement evidence refs are forbidden");
-  if (await runReviewObjectGit(gitDir, "rev-parse", "--is-bare-repository") !== "true")
+  if ((await git(gitDir, "rev-parse", "--is-bare-repository")) !== "true")
     throw new Error("Evidence repository must be bare");
 }
 
@@ -87,31 +131,43 @@ export async function verifyReviewObjectGraph(input: {
   readonly gitDir: string;
   readonly headSha: string;
   readonly baseSha: string;
+  readonly git?: ReviewObjectGit;
 }): Promise<ReviewObjectGraph> {
+  const git = input.git ?? runReviewObjectGit;
   validateReviewObjectId(input.headSha);
   validateReviewObjectId(input.baseSha);
   if (input.headSha.length !== input.baseSha.length) throw new TypeError("Mixed Git object formats are forbidden");
-  await assertIsolatedReviewObjectRepository(input.gitDir);
-  await runReviewObjectGit(input.gitDir, "cat-file", "-e", `${input.headSha}^{commit}`);
-  await runReviewObjectGit(input.gitDir, "cat-file", "-e", `${input.baseSha}^{commit}`);
+  await assertIsolatedReviewObjectRepository(input.gitDir, git);
+  await git(input.gitDir, "cat-file", "-e", `${input.headSha}^{commit}`);
+  await git(input.gitDir, "cat-file", "-e", `${input.baseSha}^{commit}`);
   // fsck checks object hashes as well as recursive connectivity. No shallow,
   // graft, replacement or promisor boundary is permitted above.
-  await runReviewObjectGit(input.gitDir, "fsck", "--full", "--strict", "--no-reflogs", input.headSha, input.baseSha);
-  const mergeBaseSha = await runReviewObjectGit(input.gitDir, "merge-base", input.headSha, input.baseSha);
+  await git(input.gitDir, "fsck", "--full", "--strict", "--no-reflogs", input.headSha, input.baseSha);
+  const mergeBaseSha = await git(input.gitDir, "merge-base", input.headSha, input.baseSha);
   validateReviewObjectId(mergeBaseSha);
   return { headSha: input.headSha, baseSha: input.baseSha, mergeBaseSha };
 }
 
 /** Copy immutable objects, never config, refs, alternates, or a mutable checkout. */
-export async function linkReviewObjectFiles(sourceGitDir: string, targetGitDir: string): Promise<void> {
-  await assertIsolatedReviewObjectRepository(sourceGitDir);
+export async function linkReviewObjectFiles(
+  sourceGitDir: string,
+  targetGitDir: string,
+  git: ReviewObjectGit = runReviewObjectGit,
+): Promise<void> {
+  await assertIsolatedReviewObjectRepository(sourceGitDir, git);
   for (const entry of await readdir(join(sourceGitDir, "objects"), { withFileTypes: true })) {
     if (!entry.isDirectory() || !(entry.name === "pack" || /^[a-f0-9]{2}$/.test(entry.name))) continue;
     const source = join(sourceGitDir, "objects", entry.name);
     const target = join(targetGitDir, "objects", entry.name);
     await mkdir(target, { recursive: true, mode: 0o700 });
     for (const file of await readdir(source, { withFileTypes: true })) {
-      if (!file.isFile() || !(entry.name === "pack" ? /^pack-[a-f0-9]+\.(?:pack|idx|rev)$/.test(file.name) : /^(?:[a-f0-9]{38}|[a-f0-9]{62})$/.test(file.name))) continue;
+      if (
+        !file.isFile() ||
+        !(entry.name === "pack"
+          ? /^pack-[a-f0-9]+\.(?:pack|idx|rev)$/.test(file.name)
+          : /^(?:[a-f0-9]{38}|[a-f0-9]{62})$/.test(file.name))
+      )
+        continue;
       await link(join(source, file.name), join(target, file.name));
     }
   }
@@ -125,7 +181,9 @@ export async function createReviewObjectBundle(input: {
   readonly transferRoot: string;
   readonly transferId: string;
   readonly prerequisiteShas?: readonly string[];
+  readonly git?: ReviewObjectGit;
 }): Promise<{ readonly bundlePath: string; readonly graph: ReviewObjectGraph }> {
+  const git = input.git ?? runReviewObjectGit;
   validateReviewTransferId(input.transferId);
   const graph = await verifyReviewObjectGraph(input);
   const root = await ensureReviewObjectRoot(input.transferRoot);
@@ -134,20 +192,27 @@ export async function createReviewObjectBundle(input: {
   try {
     for (const sha of input.prerequisiteShas ?? []) {
       validateReviewObjectId(sha);
-      await verifyReviewObjectGraph({ gitDir: input.gitDir, headSha: sha, baseSha: sha });
+      await verifyReviewObjectGraph({ gitDir: input.gitDir, headSha: sha, baseSha: sha, git });
     }
     const bundlePath = join(directory, "objects.bundle");
     // Temporary refs let bundle advertise the immutable SHA tips, even when
     // the caller retained only per-attempt refs rather than mutable cache refs.
     const prefix = `refs/parang/transfers/${randomUUID()}`;
     try {
-      await runReviewObjectGit(input.gitDir, "update-ref", `${prefix}/head`, graph.headSha);
-      await runReviewObjectGit(input.gitDir, "update-ref", `${prefix}/base`, graph.baseSha);
-      await runReviewObjectGit(input.gitDir, "bundle", "create", bundlePath, `${prefix}/head`, `${prefix}/base`,
-        ...(input.prerequisiteShas ?? []).map((sha) => `^${sha}`));
+      await git(input.gitDir, "update-ref", `${prefix}/head`, graph.headSha);
+      await git(input.gitDir, "update-ref", `${prefix}/base`, graph.baseSha);
+      await git(
+        input.gitDir,
+        "bundle",
+        "create",
+        bundlePath,
+        `${prefix}/head`,
+        `${prefix}/base`,
+        ...(input.prerequisiteShas ?? []).map((sha) => `^${sha}`),
+      );
     } finally {
-      await runReviewObjectGit(input.gitDir, "update-ref", "-d", `${prefix}/head`);
-      await runReviewObjectGit(input.gitDir, "update-ref", "-d", `${prefix}/base`);
+      await git(input.gitDir, "update-ref", "-d", `${prefix}/head`);
+      await git(input.gitDir, "update-ref", "-d", `${prefix}/base`);
     }
     return { bundlePath, graph };
   } catch (error) {
@@ -164,7 +229,9 @@ export async function acceptReviewObjectBundle(input: {
   readonly headSha: string;
   readonly baseSha: string;
   readonly prerequisiteGitDir?: string;
+  readonly git?: ReviewObjectGit;
 }): Promise<{ readonly gitDir: string; readonly graph: ReviewObjectGraph }> {
+  const git = input.git ?? runReviewObjectGit;
   validateReviewTransferId(input.attemptId);
   validateReviewObjectId(input.headSha);
   validateReviewObjectId(input.baseSha);
@@ -179,18 +246,29 @@ export async function acceptReviewObjectBundle(input: {
     if (!bundle.isFile() || bundle.isSymbolicLink()) throw new Error("Bundle must be a regular file");
     const incoming = join(staging, "objects.bundle");
     await copyFile(input.bundlePath, incoming);
-    await runReviewObjectGit(gitDir, "init", "--bare", "--quiet", `--object-format=${input.headSha.length === 64 ? "sha256" : "sha1"}`, gitDir);
-    if (input.prerequisiteGitDir !== undefined) await linkReviewObjectFiles(input.prerequisiteGitDir, gitDir);
-    await runReviewObjectGit(gitDir, "bundle", "verify", incoming);
-    await runReviewObjectGit(gitDir, "bundle", "unbundle", incoming);
+    await git(
+      gitDir,
+      "init",
+      "--bare",
+      "--quiet",
+      `--object-format=${input.headSha.length === 64 ? "sha256" : "sha1"}`,
+      gitDir,
+    );
+    if (input.prerequisiteGitDir !== undefined) await linkReviewObjectFiles(input.prerequisiteGitDir, gitDir, git);
+    await git(gitDir, "bundle", "verify", incoming);
+    await git(gitDir, "bundle", "unbundle", incoming);
     const graph = await verifyReviewObjectGraph({ ...input, gitDir });
-    await runReviewObjectGit(gitDir, "update-ref", "refs/parang/head", graph.headSha);
-    await runReviewObjectGit(gitDir, "update-ref", "refs/parang/base", graph.baseSha);
+    await git(gitDir, "update-ref", "refs/parang/head", graph.headSha);
+    await git(gitDir, "update-ref", "refs/parang/base", graph.baseSha);
     await rm(incoming);
     // mkdir reserves the identity without rename replacing an existing attempt.
     await mkdir(target, { mode: 0o700 });
-    try { await rename(gitDir, join(target, "repository.git")); }
-    catch (error) { await rm(target, { recursive: true, force: true }); throw error; }
+    try {
+      await rename(gitDir, join(target, "repository.git"));
+    } catch (error) {
+      await rm(target, { recursive: true, force: true });
+      throw error;
+    }
     return { gitDir: join(target, "repository.git"), graph };
   } finally {
     await rm(staging, { recursive: true, force: true });
