@@ -292,7 +292,7 @@ function world() {
   };
 }
 
-const FOOTER = "<sub>Reported by parang. This comment is edited when the state changes.</sub>";
+const FOOTER = "<sub>Reported by parang.</sub>";
 const LEAD =
   "**This pull request has a merge conflict with its base branch.** GitHub runs no pull request workflows while it does, so CI and the requested review wait. Please resolve the conflict.";
 const conflictEntry = (sha: string, base: string, observed: string) =>
@@ -348,6 +348,34 @@ test("a waiting request whose head conflicts, and for which CI has not run, gets
     await w.pass();
     expect(w.calls).toEqual([]);
     expect(w.notices()).toHaveLength(1);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a conflict comment written with an earlier wording is rewritten with the current text, also in a pass that read no conflict", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.conflict(7, head("a"));
+    w.at("05:50");
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["post"]);
+    const current = w.calls[0]!.body!;
+    // As after an upgrade that changes the wording: the comment and its stored digest hold an older body.
+    const comment = w.comments[0]!;
+    comment.body = comment.body.replace("<sub>Reported by parang.</sub>", "<sub>Older footer.</sub>");
+    w.database.sqlite
+      .query("UPDATE pull_request_notices_v1 SET applied_body_digest = ? WHERE comment_id = ?")
+      .run(sha256Hex(comment.body), comment.id);
+    w.reset();
+    // The pass began after the conflict was read, so it read none.
+    await w.pass("2026-12-06T05:49:00.000Z");
+    expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "patch", number: 7 }]);
+    expect(comment.body).toBe(current);
+    w.reset();
+    await w.pass("2026-12-06T05:49:00.000Z");
+    expect(w.calls).toEqual([]);
   } finally {
     w.database.close();
   }
