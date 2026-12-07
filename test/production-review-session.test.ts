@@ -7280,7 +7280,8 @@ for (const negative of ["UNKNOWN", "MERGEABLE"] as const) {
       await stop.startupReady;
       expect(ciReads).toBe(1);
       expect(displayReads).toBe(0);
-      expect(fixture.display()?.mergeability ?? null).toBeNull();
+      // UNKNOWN says nothing about the conflict the first read found, which is still current.
+      expect(fixture.display()?.mergeability ?? null).toBe(negative === "UNKNOWN" ? "CONFLICTING" : null);
     } finally {
       await stop?.();
       fixture.database.close();
@@ -7302,19 +7303,37 @@ test("waiting mergeability production carries a fresh authenticated conflict thr
   }
 });
 
-for (const invalid of ["UNKNOWN", "MERGEABLE", "error", "missing timestamp", "expired timestamp"] as const) {
-  test(`waiting mergeability production clears original display authority on ${invalid}`, async () => {
+test("waiting mergeability production clears original display authority on MERGEABLE", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    await fixture.refresh();
+    expect(fixture.display()?.mergeability).toBe("CONFLICTING");
+    fixture.setMergeable("MERGEABLE");
+    await fixture.refresh();
+    expect(fixture.display()?.mergeability ?? null).toBeNull();
+  } finally {
+    fixture.database.close();
+  }
+});
+
+for (const silent of ["UNKNOWN", "error", "missing timestamp", "expired timestamp"] as const) {
+  test(`waiting mergeability production leaves a current conflict as committed on ${silent}`, async () => {
     const fixture = await waitingDisplayFixture();
     try {
       await fixture.refresh();
-      expect(fixture.display()?.mergeability).toBe("CONFLICTING");
-      if (invalid === "error") fixture.fail(new Error("authenticated remote read failed"));
-      else if (invalid === "missing timestamp") fixture.setObservedAt(undefined);
-      else if (invalid === "expired timestamp") fixture.setObservedAt(new Date(Date.now() - 120_001).toISOString());
-      else fixture.setMergeable(invalid);
-      if (invalid === "error") await expect(fixture.refresh()).rejects.toThrow("authenticated remote read failed");
+      const committed = fixture.display() as { mergeability: string | null };
+      expect(committed.mergeability).toBe("CONFLICTING");
+      if (silent === "error") fixture.fail(new Error("authenticated remote read failed"));
+      else if (silent === "missing timestamp") fixture.setObservedAt(undefined);
+      else if (silent === "expired timestamp") fixture.setObservedAt(new Date(Date.now() - 120_001).toISOString());
+      else fixture.setMergeable(silent);
+      if (silent === "error") await expect(fixture.refresh()).rejects.toThrow("authenticated remote read failed");
       else await fixture.refresh();
-      expect(fixture.display()?.mergeability ?? null).toBeNull();
+      const observation = (row: unknown) => {
+        const { display_cursor: _cursor, commit_order: _order, ...rest } = row as Record<string, unknown>;
+        return rest;
+      };
+      expect(observation(fixture.display())).toEqual(observation(committed));
     } finally {
       fixture.database.close();
     }
@@ -7340,7 +7359,7 @@ test("waiting mergeability production clears at exactly 120000ms without extendi
   }
 });
 
-test("waiting mergeability production clears a 120000ms old read also when the read names a longer lifetime", async () => {
+test("waiting mergeability production commits no 120000ms old read although the read names a longer lifetime", async () => {
   const fixture = await waitingDisplayFixture();
   try {
     const refresh = async () => {
@@ -7356,8 +7375,18 @@ test("waiting mergeability production clears a 120000ms old read also when the r
     const clock = spyOn(Date, "now").mockReturnValue(Date.parse(observedAt) + 120_000 - 1);
     try {
       await refresh();
-      expect(fixture.display()).toMatchObject({ mergeability: "CONFLICTING", observed_at: observedAt });
+      const committed = fixture.display();
+      expect(committed).toMatchObject({ mergeability: "CONFLICTING", observed_at: observedAt });
+      // Not committed: the conflict keeps the read time and the stamp of the read that found it.
       clock.mockReturnValue(Date.parse(observedAt) + 120_000);
+      await refresh();
+      const observation = (row: unknown) => {
+        const { display_cursor: _cursor, commit_order: _order, ...rest } = row as Record<string, unknown>;
+        return rest;
+      };
+      expect(observation(fixture.display())).toEqual(observation(committed));
+      // Past that stamp the same old read clears it.
+      clock.mockReturnValue(Date.parse(observedAt) + 480_000);
       await refresh();
       expect(fixture.display()?.mergeability ?? null).toBeNull();
     } finally {
@@ -7485,44 +7514,67 @@ test("waiting mergeability production stamps the lifetime a read names on the co
       await read();
       expect({ path, ...committed() }).toEqual({ path, mergeability: null, lifetimeMs: null });
     }
-    // A read that ends without an observation clears with the lifetime it named, however it ends.
+    // A read that ends without an observation clears with the lifetime it named, however it ends,
+    // except that one which says nothing about the conflict leaves a current conflict as it is.
     const conflict = async () => {
       fixture.setMergeable("CONFLICTING");
       await reads.CI(lifetimeMs);
       expect(committed()).toEqual({ mergeability: "CONFLICTING", lifetimeMs });
     };
-    await conflict();
-    fixture.setObservedAt(undefined);
-    await fixture.runtime
-      .refreshCi(fixture.configured, 7, headSha, false, { waitingMergeabilityLifetimeMs: lifetimeMs })
-      .then((observation) => observation && processCiObservation(fixture.repositories, observation));
-    expect({ ended: "no observation time", ...committed() }).toEqual({
-      ended: "no observation time",
-      mergeability: null,
-      lifetimeMs,
-    });
+    // Mergeable, committed without a lifetime: what a clear stamps shows on the row.
+    const unstamped = async () => {
+      fixture.setMergeable("MERGEABLE");
+      await reads.CI();
+      expect(committed()).toEqual({ mergeability: null, lifetimeMs: null });
+    };
+    const endings: readonly [string, () => void, () => Promise<unknown>, () => void][] = [
+      [
+        "no observation time",
+        () => fixture.setObservedAt(undefined),
+        () =>
+          fixture.runtime
+            .refreshCi(fixture.configured, 7, headSha, false, { waitingMergeabilityLifetimeMs: lifetimeMs })
+            .then((observation) => observation && processCiObservation(fixture.repositories, observation)),
+        () => fixture.setObservedAt(new Date().toISOString()),
+      ],
+      [
+        "read failed",
+        () => fixture.fail(new Error("fixture coherent read unavailable")),
+        async () => {
+          await expect(reads.CI(lifetimeMs)).rejects.toThrow("fixture coherent read unavailable");
+        },
+        () => fixture.fail(undefined),
+      ],
+      [
+        "batch failed",
+        () => fixture.fail(new Error("fixture coherent read unavailable")),
+        async () => {
+          await expect(
+            fixture.runtime.refreshCiBatch!(fixture.configured, [{ pullRequestNumber: 7, headSha }], {
+              waitingMergeabilityLifetimeMs: lifetimeMs,
+            }),
+          ).rejects.toThrow("fixture coherent read unavailable");
+        },
+        () => fixture.fail(undefined),
+      ],
+    ];
+    for (const [ended, arrange, end, restore] of endings) {
+      await conflict();
+      arrange();
+      await end();
+      expect({ ended, ...committed() }).toEqual({ ended, mergeability: "CONFLICTING", lifetimeMs });
+      restore();
+      await unstamped();
+      arrange();
+      await end();
+      expect({ ended, ...committed() }).toEqual({ ended, mergeability: null, lifetimeMs });
+      restore();
+    }
     await conflict();
     fixture.setRemoteHead("e".repeat(40));
     await reads.CI(lifetimeMs);
     expect({ ended: "head moved", ...committed() }).toEqual({ ended: "head moved", mergeability: null, lifetimeMs });
     fixture.setRemoteHead(headSha);
-    await conflict();
-    fixture.fail(new Error("fixture coherent read unavailable"));
-    await expect(reads.CI(lifetimeMs)).rejects.toThrow("fixture coherent read unavailable");
-    expect({ ended: "read failed", ...committed() }).toEqual({ ended: "read failed", mergeability: null, lifetimeMs });
-    fixture.fail(undefined);
-    await conflict();
-    fixture.fail(new Error("fixture coherent read unavailable"));
-    await expect(
-      fixture.runtime.refreshCiBatch!(fixture.configured, [{ pullRequestNumber: 7, headSha }], {
-        waitingMergeabilityLifetimeMs: lifetimeMs,
-      }),
-    ).rejects.toThrow("fixture coherent read unavailable");
-    expect({ ended: "batch failed", ...committed() }).toEqual({
-      ended: "batch failed",
-      mergeability: null,
-      lifetimeMs,
-    });
   } finally {
     fixture.database.close();
   }
@@ -7565,9 +7617,11 @@ test("waiting mergeability production display persistence errors do not discard 
       commit.mockRestore();
     }
     fixture.setMergeable("UNKNOWN");
-    const clear = spyOn(fixture.repositories, "clearWaitingMergeabilityIfCurrent").mockImplementation(() => {
-      throw new Error("fixture display-only clear unavailable");
-    });
+    const clear = spyOn(fixture.repositories, "clearWaitingMergeabilityUnlessConflictCurrent").mockImplementation(
+      () => {
+        throw new Error("fixture display-only clear unavailable");
+      },
+    );
     try {
       expect((await fixture.refresh())?.status).toBe("PENDING");
       expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 3 });

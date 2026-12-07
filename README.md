@@ -105,7 +105,7 @@ The walkthrough below starts with no repositories configured, so you can open th
 
 ### Requirements
 
-- **Linux x86-64 or ARM64 / glibc** — the native process implementation loads `libc.so.6` through the system dynamic loader. CI runs on Ubuntu 24.04.
+- **Linux x86-64 or ARM64 / glibc** — the native process implementation loads `libc.so.6` through the system dynamic loader. CI runs on Ubuntu 24.04, x86-64 and ARM64.
 - **Bun 1.4.0 or newer** — required by the pinned GJC SDK; CI uses Bun 1.4.2.
 - **Git and GitHub CLI (`gh`)**
 - **Linux `setsid` (util-linux)** on PATH for native child-process supervision; development TLS tests also require OpenSSL.
@@ -359,7 +359,7 @@ bun test        # Full test suite
 bun run cli -- config validate config/parang.example.toml
 ```
 
-The `CI` workflow runs `Check` and `Test` on every pull request (draft, stacked and fork PRs included) when it is opened, updated or reopened, and on every push to `develop` and `main`, which tests the merged result. A feature branch commit is therefore tested once, by its PR run (only a `develop` → `main` promotion PR tests a commit that its `develop` push already tested); pushing a branch without a PR does not run CI, and editing or retargeting a PR does not rerun it, because CI always tests the PR's head commit. A fork PR runs under GitHub's fork rules (read-only token, no secrets, and by default approval for first-time contributors). GitHub starts no pull request run while a PR has a merge conflict, and resolving the conflict by retargeting or by changing the base branch starts none either; a new push to the PR branch after the conflict is resolved starts the run. Tag pushes do not trigger CI; manual runs remain available, but checks from a manually started run do not count as a PR's checks. Cancellation is scoped to the event and PR/ref. `Check` also validates the workflow, including its `run:` scripts, with checksum-pinned actionlint and the runner's ShellCheck.
+The `CI` workflow runs `Check`, `Test` (x86-64) and `Test (arm64)` on every pull request (draft, stacked and fork PRs included) when it is opened, updated or reopened, and on every push to `develop` and `main`, which tests the merged result. A feature branch commit is therefore tested once, by its PR run (only a `develop` → `main` promotion PR tests a commit that its `develop` push already tested); pushing a branch without a PR does not run CI, and editing or retargeting a PR does not rerun it, because CI always tests the PR's head commit. A fork PR runs under GitHub's fork rules (read-only token, no secrets, and by default approval for first-time contributors). GitHub starts no pull request run while a PR has a merge conflict, and resolving the conflict by retargeting or by changing the base branch starts none either; a new push to the PR branch after the conflict is resolved starts the run. Tag pushes do not trigger CI; manual runs remain available, but checks from a manually started run do not count as a PR's checks. Cancellation is scoped to the event and PR/ref. `Check` also validates the workflow, including its `run:` scripts, with checksum-pinned actionlint and the runner's ShellCheck.
 
 CI checks out and validates the PR's actual head commit (or the pushed commit on `develop` and `main`), not the simulated merge result. Existing branches must carry the updated workflow to use the new policy. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
 

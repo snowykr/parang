@@ -422,6 +422,8 @@ async function createProductionRoleRuntime(
     expectedHeadSha: string,
     /** `reuse_negative` may reuse remembered non-`needs-human` diagnostics; `skip` reads no CI. */
     checks: "fresh" | "reuse_negative" | "skip" = "fresh",
+    /** Told the base of each read of the pull request as it returns, also when the observation then fails. */
+    onBaseRead?: (baseSha: string) => void,
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
@@ -431,12 +433,13 @@ async function createProductionRoleRuntime(
         : observeChecks(readGateway, repository, target, expected, checks === "reuse_negative");
     try {
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
-        return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, observe);
+        return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, observe, onBaseRead);
       }
       // Hermetic gateway seams may not expose the concrete helper. Preserve its
       // authenticated read contract locally rather than falling back to a
       // head/base-only observation.
       const before = await readGateway.getPullRequest(pr);
+      onBaseRead?.(before.baseRefOid);
       if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
         throw new Error("Pull request head does not match the expected exact SHA");
       if (typeof before.title !== "string" || typeof before.body !== "string")
@@ -444,6 +447,7 @@ async function createProductionRoleRuntime(
       const description = createDescriptionObservationV1({ title: before.title, body: before.body });
       const checks = await observe(pr, expectedHeadSha);
       const after = await readGateway.getPullRequest(pr);
+      onBaseRead?.(after.baseRefOid);
       const mergeabilityObservedAt = new Date().toISOString();
       if (
         after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
@@ -1186,6 +1190,9 @@ async function createProductionRoleRuntime(
   // `lifetimeMs` is the display lifetime the read was given (`CiReadOptions.waitingMergeabilityLifetimeMs`).
   // Every clear of that read is stamped with it too, so the polling order treats all reads alike.
   // `mergeableObservedAt` is set only where the read itself reported the head MERGEABLE.
+  // A clear is for a read that says the conflict no longer holds for the captured request:
+  // MERGEABLE, another head, a pull request no longer open or now a draft, another base while
+  // a review is queued for the old one. A read that says nothing about it uses `releaseWaitingDisplay`.
   const clearWaitingDisplay = (
     authority: WaitingMergeabilityAuthority | undefined,
     lifetimeMs: number | undefined,
@@ -1198,6 +1205,36 @@ async function createProductionRoleRuntime(
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
   };
+  /** What a read saw of the base, for `releaseWaitingDisplay`: nothing when it saw none. */
+  const seenBase = (baseSha: string | undefined): { readonly baseSha?: string } =>
+    baseSha === undefined ? {} : { baseSha };
+  // For a read that did not report the head free of conflicts (it failed, GitHub answered
+  // UNKNOWN, it is not fresh, or the description changed while it was made): a conflict an
+  // earlier read found against the base this read saw stays on the card until its own stamp
+  // ends. `read.baseSha` is the base the read saw, when it saw one.
+  const releaseWaitingDisplay = (
+    authority: WaitingMergeabilityAuthority | undefined,
+    lifetimeMs: number | undefined,
+    read: { readonly baseSha?: string } = {},
+  ) => {
+    if (!authority) return;
+    try {
+      options.repositories.clearWaitingMergeabilityUnlessConflictCurrent(authority, lifetimeMs, read);
+    } catch (error) {
+      new StructuredLogger().error("unable to clear waiting mergeability display", { error });
+    }
+  };
+  // A change of the description during the read says nothing about the conflict, only about
+  // the base both reads reported. Every other change does as a read that saw it would: another
+  // head or base, a closed or draft pull request.
+  const settleChangedDuringRead = (
+    authority: WaitingMergeabilityAuthority | undefined,
+    lifetimeMs: number | undefined,
+    error: CoherentPullRequestObservationError,
+  ): void =>
+    error.kind === "description_drift"
+      ? releaseWaitingDisplay(authority, lifetimeMs, seenBase(error.baseSha))
+      : clearWaitingDisplay(authority, lifetimeMs);
   const waitingDisplayObservation = (
     authority: WaitingMergeabilityAuthority | undefined,
     coherent: Pick<CoherentPullRequestObservation, "pullRequest"> & { readonly mergeabilityObservedAt?: string },
@@ -1210,22 +1247,33 @@ async function createProductionRoleRuntime(
     const observedAt = coherent.mergeabilityObservedAt;
     const age = observedAt === undefined ? Number.NaN : Date.now() - Date.parse(observedAt);
     if (
-      observedAt === undefined ||
-      !Number.isFinite(age) ||
-      age < 0 ||
-      age >= WAITING_MERGEABILITY_MAX_AGE_MS ||
       pr.state !== "OPEN" ||
       pr.headRefOid.toLowerCase() !== authority.headSha.toLowerCase() ||
       (authority.baseSha !== null && pr.baseRefOid.toLowerCase() !== authority.baseSha.toLowerCase()) ||
-      (pr.isDraft && authority.requestAuthority !== "manual") ||
-      !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid)
+      (pr.isDraft && authority.requestAuthority !== "manual")
     ) {
       clearWaitingDisplay(authority, lifetimeMs);
       return {};
     }
+    const validBase = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid);
+    const seen = seenBase(pr.baseRefOid);
+    if (
+      observedAt === undefined ||
+      !Number.isFinite(age) ||
+      age < 0 ||
+      age >= WAITING_MERGEABILITY_MAX_AGE_MS ||
+      !validBase
+    ) {
+      releaseWaitingDisplay(authority, lifetimeMs, seen);
+      return {};
+    }
+    if (pr.mergeable === "MERGEABLE") {
+      clearWaitingDisplay(authority, lifetimeMs, observedAt);
+      return { waitingMergeabilityObserved: true };
+    }
     if (pr.mergeable !== "CONFLICTING") {
-      // UNKNOWN (GitHub is still computing) clears the conflict without saying there is none.
-      clearWaitingDisplay(authority, lifetimeMs, pr.mergeable === "MERGEABLE" ? observedAt : undefined);
+      // UNKNOWN: GitHub is still computing, which says nothing about the conflict.
+      releaseWaitingDisplay(authority, lifetimeMs, seen);
       return { waitingMergeabilityObserved: true };
     }
     return {
@@ -1278,7 +1326,7 @@ async function createProductionRoleRuntime(
         }
       }
     } catch (error) {
-      clearWaitingDisplay(authority, lifetimeMs);
+      releaseWaitingDisplay(authority, lifetimeMs);
       throw error;
     }
   };
@@ -1305,6 +1353,8 @@ async function createProductionRoleRuntime(
       captureQueuedCiRefreshAuthority(repository, entry.pullRequestNumber, entry.headSha),
     );
     const output = new Map<string, CiObservation | undefined>();
+    // The base each entry's read saw, for the entries a failed batch discards.
+    const seenBases = new Map<(typeof captured)[number], string>();
     try {
       for (const entry of captured) {
         const key = `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`;
@@ -1316,19 +1366,21 @@ async function createProductionRoleRuntime(
             entry.pullRequestNumber,
             entry.headSha,
             read.reuseNegativeCheckDiagnostics === true ? "reuse_negative" : "fresh",
+            (baseSha) => seenBases.set(entry, baseSha),
           );
         } catch (error) {
           // A force-push or another concurrent PR mutation invalidates only
           // this exact-head candidate. It must not prevent later candidates
           // in the same repository batch from being refreshed and admitted.
           if (error instanceof CoherentPullRequestObservationError) {
-            clearWaitingDisplay(entry.displayAuthority, lifetimeMs);
+            settleChangedDuringRead(entry.displayAuthority, lifetimeMs, error);
             output.set(key, undefined);
             continue;
           }
           throw error;
         }
         const observed = coherent.pullRequest;
+        seenBases.set(entry, observed.baseRefOid);
         // Counted before any check is left out of the CI state.
         const display = waitingDisplayObservation(
           entry.displayAuthority,
@@ -1400,7 +1452,8 @@ async function createProductionRoleRuntime(
       // None of the buffered observations reach storage when the batch throws,
       // including a FAILED result observed before a later rate-limited entry.
       for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
-      for (const entry of captured) clearWaitingDisplay(entry.displayAuthority, lifetimeMs);
+      for (const entry of captured)
+        releaseWaitingDisplay(entry.displayAuthority, lifetimeMs, seenBase(seenBases.get(entry)));
       throw error;
     }
   };
@@ -1423,6 +1476,8 @@ async function createProductionRoleRuntime(
       headSha,
     );
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, headSha);
+    // The base the latest read of the pull request saw, for a read that fails after it.
+    let readBase: string | undefined;
     try {
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
@@ -1431,6 +1486,7 @@ async function createProductionRoleRuntime(
         repo: repository.name,
         number: pullRequestNumber,
       });
+      readBase = pr.baseRefOid;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pr.authorLogin);
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) {
         clearWaitingDisplay(displayAuthority, lifetimeMs);
@@ -1457,9 +1513,13 @@ async function createProductionRoleRuntime(
         pullRequestNumber,
         headSha,
         reuseNegativeCheckDiagnostics ? "reuse_negative" : "fresh",
+        (baseSha) => {
+          readBase = baseSha;
+        },
       );
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
+      readBase = observed.baseRefOid;
       // Counted before any check is left out of the CI state.
       const display = waitingDisplayObservation(displayAuthority, coherent, lifetimeMs, coherent.checks.length === 0);
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
@@ -1526,7 +1586,9 @@ async function createProductionRoleRuntime(
     } catch (error) {
       options.metrics?.api("refresh_ci", classifyGhError(error) ? "rate_limited" : "failure");
       fenceUnresolvedQueuedCiRefresh(authority, error);
-      clearWaitingDisplay(displayAuthority, lifetimeMs);
+      if (error instanceof CoherentPullRequestObservationError)
+        settleChangedDuringRead(displayAuthority, lifetimeMs, error);
+      else releaseWaitingDisplay(displayAuthority, lifetimeMs, seenBase(readBase));
       throw error;
     }
   };

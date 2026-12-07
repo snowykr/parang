@@ -4204,6 +4204,51 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /**
+   * For a read that did not report the pull request free of conflicts: it failed, GitHub
+   * had not computed the mergeability yet (`UNKNOWN`), it is no longer fresh, or the pull
+   * request's description changed while it was made. Such a read says nothing about a
+   * conflict an earlier read found against the base it saw, so a conflict still current on
+   * the card stays, with its read time, base and stamp (`"kept"`). The read still counts as
+   * one: the cursor rotates and the row moves to the end of the polling order, as a commit
+   * moves it. The conflict no longer says the head has no checks, as a cleared row did not:
+   * a merge-conflict comment waits for a read that finds the conflict again. Anything else, a
+   * conflict against another base included, is cleared as `clearWaitingMergeabilityIfCurrent`
+   * clears it.
+   *
+   * `read.baseSha` is the base the read saw, when it saw one; a value that is not a commit id
+   * says nothing.
+   */
+  clearWaitingMergeabilityUnlessConflictCurrent(
+    authority: WaitingMergeabilityAuthority,
+    lifetimeMs?: number,
+    read: { readonly baseSha?: string } = {},
+  ): "applied" | "stale" | "kept" {
+    return this.database.transaction(() => {
+      if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
+      const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
+      const seenBase =
+        read.baseSha !== undefined && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(read.baseSha)
+          ? read.baseSha.toLowerCase()
+          : undefined;
+      if (
+        display?.mergeability === "CONFLICTING" &&
+        mergeabilityDisplayCurrent(display, Date.now()) &&
+        (seenBase === undefined || display.base_sha === seenBase)
+      ) {
+        this.database.sqlite
+          .query(`UPDATE pull_request_mergeability_display_v1 SET
+            display_cursor = lower(hex(randomblob(16))),
+            no_checks = 0,
+            commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
+            WHERE repository_id = ? AND pull_request_number = ?`)
+          .run(authority.repositoryId, authority.pullRequestNumber);
+        return "kept";
+      }
+      return this.writeWaitingMergeabilityDisplay(authority, null, false, now(), lifetimeMs, false, false);
+    });
+  }
+
   private writeWaitingMergeabilityDisplay(
     authority: WaitingMergeabilityAuthority,
     baseSha: string | null,

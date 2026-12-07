@@ -12,6 +12,8 @@ type Job = {
   name: string;
   if?: string;
   permissions?: unknown;
+  "runs-on": string;
+  strategy?: { "fail-fast"?: boolean; matrix: { include: Record<string, string>[] } };
   env: Record<string, string>;
   steps: Step[];
 };
@@ -51,7 +53,8 @@ describe("CI workflow contracts", () => {
     expect(workflow.permissions).toEqual({ contents: "read" });
     expect(Object.keys(workflow.jobs).sort()).toEqual(["check", "test"]);
     expect(workflow.jobs.check!.name).toBe("Check");
-    expect(workflow.jobs.test!.name).toBe("Test");
+    expect(workflow.jobs.check!["runs-on"]).toBe("ubuntu-24.04");
+    expect(workflow.jobs.check!.strategy).toBeUndefined();
     for (const job of Object.values(workflow.jobs)) {
       expect(job.if).toBeUndefined();
       expect(job.permissions).toBeUndefined();
@@ -59,6 +62,22 @@ describe("CI workflow contracts", () => {
         if (step.uses !== undefined) expect(step.uses).toMatch(/^[\w-]+\/[\w-]+@[a-f0-9]{40}$/);
       }
     }
+  });
+
+  test("tests on x64 under the required name Test and on arm64, the production architecture", () => {
+    const job = workflow.jobs.test!;
+    expect(job.name).toBe(`\${{ matrix.name }}`);
+    expect(job["runs-on"]).toBe(`\${{ matrix.runner }}`);
+    // With fail-fast off, a failing leg lets its sibling finish instead of leaving it CANCELLED.
+    expect(job.strategy).toEqual({
+      "fail-fast": false,
+      matrix: {
+        include: [
+          { name: "Test", runner: "ubuntu-24.04" },
+          { name: "Test (arm64)", runner: "ubuntu-24.04-arm" },
+        ],
+      },
+    });
   });
 
   for (const id of ["check", "test"]) {
@@ -70,6 +89,9 @@ describe("CI workflow contracts", () => {
       expect(job.env.CI_SOURCE_SHA).toBe(source);
       expect(checkout?.with).toEqual({ ref: source, "persist-credentials": false });
       expect(setup?.with?.["bun-version"]).toBe("1.4.2");
+      // Per architecture, so the x64 and arm64 legs do not share one dependency cache.
+      const cache = job.steps.find((step) => step.uses?.startsWith("actions/cache@"));
+      expect(cache?.with?.key).toBe(`bun-\${{ runner.os }}-\${{ runner.arch }}-\${{ hashFiles('bun.lock') }}`);
       const runs = job.steps.flatMap((step) => (step.run === undefined ? [] : [step.run]));
       expect(runs).toContain("bun install --frozen-lockfile --ignore-scripts");
       const verify = job.steps.find((step) => step.name === "Verify checked-out source head");
