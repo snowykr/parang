@@ -569,7 +569,7 @@ test("waiting mergeability lifecycle fairly polls request-only candidates withou
   }
 });
 
-test("waiting mergeability lifecycle invalidates successful siblings discarded by a manual refresh group failure", async () => {
+test("waiting mergeability lifecycle commits nothing from siblings a manual refresh group failure discarded, and leaves their current conflicts", async () => {
   const database = new ParangDatabase(":memory:");
   let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
   try {
@@ -627,6 +627,9 @@ test("waiting mergeability lifecycle invalidates successful siblings discarded b
       ).toBe("applied");
     }
     const beforeCi = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const displays = () =>
+      database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1 ORDER BY pull_request_number").all();
+    const beforeDisplays = displays();
     let calls = 0;
     let buffered: CiObservation | undefined;
     const ready = Promise.withResolvers<void>();
@@ -669,11 +672,18 @@ test("waiting mergeability lifecycle invalidates successful siblings discarded b
     expect(buffered?.waitingMergeability?.observation.mergeability).toBe("CONFLICTING");
     expect(buffered?.waitingMergeability?.authority.expectedDisplayCursor).toBeDefined();
     expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
-    expect(
-      database.sqlite
-        .query("SELECT mergeability FROM pull_request_mergeability_display_v1 ORDER BY pull_request_number")
-        .all(),
-    ).toEqual([{ mergeability: null }, { mergeability: null }]);
+    // The failed group says nothing about either conflict, which are still current: both rows
+    // keep the observation committed before, and the discarded sibling's read wrote nothing.
+    const observations = (rows: unknown[]) =>
+      rows.map((row) => {
+        const { display_cursor: _cursor, commit_order: _order, ...rest } = row as Record<string, unknown>;
+        return rest;
+      });
+    expect(observations(displays())).toEqual(observations(beforeDisplays));
+    expect(beforeDisplays.map((row) => (row as { mergeability: string | null }).mergeability)).toEqual([
+      "CONFLICTING",
+      "CONFLICTING",
+    ]);
     expect(database.sqlite.query("SELECT state FROM review_jobs ORDER BY pull_request_number").all()).toEqual([
       { state: "QUEUED" },
       { state: "QUEUED" },

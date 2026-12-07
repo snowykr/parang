@@ -1189,35 +1189,40 @@ async function createProductionRoleRuntime(
     }
   };
   // For a read that did not report the head free of conflicts (it failed, GitHub answered
-  // UNKNOWN, it is not fresh, or the pull request changed while it was made): a conflict an
-  // earlier read found stays on the card until its own stamp ends.
+  // UNKNOWN, it is not fresh, or the description changed while it was made): a conflict an
+  // earlier read found against the base this read saw stays on the card until its own stamp
+  // ends. `read` is what the read saw, when it saw anything.
   const releaseWaitingDisplay = (
     authority: WaitingMergeabilityAuthority | undefined,
     lifetimeMs: number | undefined,
+    read: { readonly baseSha?: string; readonly checksFound?: boolean } = {},
   ) => {
     if (!authority) return;
     try {
-      options.repositories.clearWaitingMergeabilityUnlessConflictCurrent(authority, lifetimeMs);
+      options.repositories.clearWaitingMergeabilityUnlessConflictCurrent(authority, lifetimeMs, read);
     } catch (error) {
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
   };
-  // A change during the read to another head says the captured head's conflict no longer
-  // shows; any other change says nothing about the conflict.
+  // A change of the description during the read says nothing about the conflict. Every other
+  // change does as a read that saw it would: another head or base, a closed or draft pull request.
   const settleChangedDuringRead = (
     authority: WaitingMergeabilityAuthority | undefined,
     lifetimeMs: number | undefined,
     error: CoherentPullRequestObservationError,
   ): void =>
-    error.kind === "expected_head_mismatch" || error.kind === "head_drift"
-      ? clearWaitingDisplay(authority, lifetimeMs)
-      : releaseWaitingDisplay(authority, lifetimeMs);
+    error.kind === "description_drift"
+      ? releaseWaitingDisplay(authority, lifetimeMs)
+      : clearWaitingDisplay(authority, lifetimeMs);
   const waitingDisplayObservation = (
     authority: WaitingMergeabilityAuthority | undefined,
     coherent: Pick<CoherentPullRequestObservation, "pullRequest"> & { readonly mergeabilityObservedAt?: string },
     lifetimeMs: number | undefined,
-    /** The same read asked GitHub for the head's checks, and it reported none at all. */
-    noChecks = false,
+    /**
+     * Whether the head had no check at all, when the same read asked GitHub for its checks;
+     * undefined when it did not ask.
+     */
+    noChecks?: boolean,
   ): Pick<CiObservation, "waitingMergeability" | "waitingMergeabilityObserved"> => {
     if (!authority) return {};
     const pr = coherent.pullRequest;
@@ -1232,14 +1237,16 @@ async function createProductionRoleRuntime(
       clearWaitingDisplay(authority, lifetimeMs);
       return {};
     }
+    const validBase = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid);
+    const seen = { ...(validBase ? { baseSha: pr.baseRefOid } : {}), checksFound: noChecks === false };
     if (
       observedAt === undefined ||
       !Number.isFinite(age) ||
       age < 0 ||
       age >= WAITING_MERGEABILITY_MAX_AGE_MS ||
-      !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid)
+      !validBase
     ) {
-      releaseWaitingDisplay(authority, lifetimeMs);
+      releaseWaitingDisplay(authority, lifetimeMs, seen);
       return {};
     }
     if (pr.mergeable === "MERGEABLE") {
@@ -1248,7 +1255,7 @@ async function createProductionRoleRuntime(
     }
     if (pr.mergeable !== "CONFLICTING") {
       // UNKNOWN: GitHub is still computing, which says nothing about the conflict.
-      releaseWaitingDisplay(authority, lifetimeMs);
+      releaseWaitingDisplay(authority, lifetimeMs, seen);
       return { waitingMergeabilityObserved: true };
     }
     return {

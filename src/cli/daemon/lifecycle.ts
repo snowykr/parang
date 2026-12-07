@@ -976,8 +976,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             }
             repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
           } catch (error) {
-            // Promise.all can discard successful siblings; invalidate only the
-            // original independent captures, never recapture buffered results.
+            // Promise.all can discard successful siblings, so none of their reads
+            // counts: settle only the original independent captures, as after a read
+            // that said nothing, and never recapture buffered results.
             for (const authority of displayAuthorities) clearCapturedDisplay(authority);
             repositoryFailed(eligible[0]!.pending.repositoryId, "ci", error);
             failed.add(eligible[0]!.pending.repositoryId);

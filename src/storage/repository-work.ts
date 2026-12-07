@@ -4176,19 +4176,44 @@ export class RepositoryWork extends RepositoryLifecycle {
   /**
    * For a read that did not report the pull request free of conflicts: it failed, GitHub
    * had not computed the mergeability yet (`UNKNOWN`), it is no longer fresh, or the pull
-   * request changed while it was made. Such a read says nothing about a conflict an earlier
-   * read found, so a conflict still current on the card stays as committed, with its read
-   * time and its stamp (`"kept"`). Anything else is cleared as
+   * request's description changed while it was made. Such a read says nothing about a
+   * conflict an earlier read found against the base it saw, so a conflict still current on
+   * the card stays, with its read time, base and stamp (`"kept"`). The read still counts as
+   * one: the cursor rotates and the row moves to the end of the polling order, as a commit
+   * moves it. When the read also found checks on the head, the conflict no longer says the
+   * head has none. Anything else, a conflict against another base included, is cleared as
    * `clearWaitingMergeabilityIfCurrent` clears it.
+   *
+   * `read.baseSha` is the base the read saw, when it saw one; `read.checksFound` is true when
+   * it read the head's checks and found at least one.
    */
   clearWaitingMergeabilityUnlessConflictCurrent(
     authority: WaitingMergeabilityAuthority,
     lifetimeMs?: number,
+    read: { readonly baseSha?: string; readonly checksFound?: boolean } = {},
   ): "applied" | "stale" | "kept" {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
       const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
-      if (display?.mergeability === "CONFLICTING" && mergeabilityDisplayCurrent(display, Date.now())) return "kept";
+      if (
+        display?.mergeability === "CONFLICTING" &&
+        mergeabilityDisplayCurrent(display, Date.now()) &&
+        (read.baseSha === undefined || display.base_sha === read.baseSha.toLowerCase())
+      ) {
+        const kept = this.database.sqlite
+          .query(`UPDATE pull_request_mergeability_display_v1 SET
+            display_cursor = lower(hex(randomblob(16))),
+            no_checks = CASE WHEN ? THEN 0 ELSE no_checks END,
+            commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
+            WHERE repository_id = ? AND pull_request_number = ? AND display_cursor IS ?`)
+          .run(
+            read.checksFound === true ? 1 : 0,
+            authority.repositoryId,
+            authority.pullRequestNumber,
+            authority.expectedDisplayCursor,
+          );
+        return kept.changes === 1 ? "kept" : "stale";
+      }
       return this.writeWaitingMergeabilityDisplay(authority, null, false, now(), lifetimeMs, false, false);
     });
   }

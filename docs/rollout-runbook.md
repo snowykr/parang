@@ -1935,9 +1935,10 @@ and `no_checks`, 1 when the committed observation is a conflict whose read also 
 the head's checks and found none. Only the merge-conflict PR notice reads them (see
 "PR notices" in `docs/architecture.md`); the card and the polling order do not, and
 no step of this procedure changes. Head/base/request/policy changes clear the
-indication. `UNKNOWN`, computing, errors, missing timestamps and stale evidence never
-prove or extend a conflict: they leave a current conflict to its committed lifetime
-and clear anything else. Effective request-only visibility changes also invalidate it, including
+indication. `UNKNOWN`, computing, errors, missing timestamps, stale evidence and a
+description change during the read never prove or extend a conflict: they leave a
+current conflict against the base they saw to its committed lifetime and clear
+anything else. Effective request-only visibility changes also invalidate it, including
 ABA transitions that return to the previous visible value.
 
 Capture original display authority read-only before network I/O and commit only
