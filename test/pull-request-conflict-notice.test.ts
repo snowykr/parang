@@ -2623,3 +2623,26 @@ for (const [seen, check] of [
       w.database.close();
     }
   });
+
+test("a display read that answers UNKNOWN keeps the no-checks mark, since it never asked for the head's checks", async () => {
+  const w = await runtimeWorld();
+  try {
+    const passStartedAt = new Date(Date.now() - 1_000).toISOString();
+    // The pass's CI read: the conflict, and no check at all on the head.
+    await w.reads["a CI read"]();
+    expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1 });
+    // Later in the same pass, the display read of the pull request alone: GitHub still computing.
+    w.github.mergeable = "UNKNOWN";
+    setSystemTime(new Date(Date.parse(START) + 20_000));
+    await w.reads["the display pass"]();
+    expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1, observed_at: START });
+    // The CI read's finding stands, so the pass still posts the comment.
+    await w.runtime.processPullRequestNotices!(new AbortController().signal, passStartedAt, {
+      repositories: new Set(),
+      pullRequests: new Set(),
+    });
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["post"]);
+  } finally {
+    w.database.close();
+  }
+});

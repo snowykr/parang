@@ -833,3 +833,28 @@ test("a read that says nothing still counts as a read: the kept conflict gets a 
     await stop();
   }
 });
+
+test("a late CI read that saw another base removes a conflict found against the old base", async () => {
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  await fixture.readCi();
+  // Only the pass's CI read reads the head, as in the silent-read tests above.
+  const stop = startDaemonLifecycle(fixture.repositories, {
+    reconciliationIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+    refreshCi: fixture.runtime.refreshCi,
+    refreshCiBatch: fixture.runtime.refreshCiBatch!,
+  });
+  try {
+    await stop.startupReady;
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    // Too late to show a conflict, but newer than the one on the card, and against another base.
+    fixture.retarget("d".repeat(40));
+    fixture.readsTake(WAITING_MERGEABILITY_MAX_AGE_MS);
+    setSystemTime(new Date(start + DEFAULT_POLL_INTERVAL_MS));
+    await stop.refresh();
+    expect(fixture.cardKind()).toBe("REQUESTED_AWAITING_CI");
+  } finally {
+    await stop();
+  }
+});

@@ -4200,19 +4200,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         mergeabilityDisplayCurrent(display, Date.now()) &&
         (read.baseSha === undefined || display.base_sha === read.baseSha.toLowerCase())
       ) {
-        const kept = this.database.sqlite
+        this.database.sqlite
           .query(`UPDATE pull_request_mergeability_display_v1 SET
             display_cursor = lower(hex(randomblob(16))),
             no_checks = CASE WHEN ? THEN 0 ELSE no_checks END,
             commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
-            WHERE repository_id = ? AND pull_request_number = ? AND display_cursor IS ?`)
-          .run(
-            read.checksFound === true ? 1 : 0,
-            authority.repositoryId,
-            authority.pullRequestNumber,
-            authority.expectedDisplayCursor,
-          );
-        return kept.changes === 1 ? "kept" : "stale";
+            WHERE repository_id = ? AND pull_request_number = ?`)
+          .run(read.checksFound === true ? 1 : 0, authority.repositoryId, authority.pullRequestNumber);
+        return "kept";
       }
       return this.writeWaitingMergeabilityDisplay(authority, null, false, now(), lifetimeMs, false, false);
     });
