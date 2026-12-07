@@ -64,12 +64,15 @@ const coherentPullRequestObservationMessages: Readonly<Record<CoherentPullReques
 export class CoherentPullRequestObservationError extends Error {
   readonly kind: CoherentPullRequestObservationFailure;
   readonly diagnosticCode: CoherentPullRequestObservationFailure;
+  /** For `description_drift`: the base both reads of the pull request reported. */
+  readonly baseSha: string | undefined;
 
-  constructor(kind: CoherentPullRequestObservationFailure) {
+  constructor(kind: CoherentPullRequestObservationFailure, baseSha?: string) {
     super(coherentPullRequestObservationMessages[kind]);
     this.name = "CoherentPullRequestObservationError";
     this.kind = kind;
     this.diagnosticCode = kind;
+    this.baseSha = baseSha;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }

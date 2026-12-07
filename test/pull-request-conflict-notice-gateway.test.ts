@@ -617,8 +617,11 @@ test("after a restart, a conflict the earlier process read is written about only
     w.outage(true);
     await w.restart("05:47:30");
     expect(w.checksReads(numbers)).toEqual(numbers.map(() => 1));
-    // Its failed reads took the conflict off ten heads. The rows of the other two are as the
-    // earlier process left them, still current and marked, and nothing is written from them.
+    // Its failed reads say nothing about the conflicts: every conflict the earlier process read
+    // stays on the card. The ten those reads settled no longer say their heads have no checks,
+    // as when the reads cleared them. The rows of the other two are as the earlier process left
+    // them, still marked. Nothing is written from any of them.
+    expect(numbers.filter((number) => w.display(number)?.mergeability === "CONFLICTING")).toEqual(numbers);
     expect(numbers.filter((number) => w.display(number)?.no_checks === 1)).toEqual([11, 12]);
     expect(w.display(12)).toEqual({ mergeability: "CONFLICTING", no_checks: 1 });
     expect(posted()).toEqual([1, 2, 3]);
