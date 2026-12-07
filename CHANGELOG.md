@@ -21,7 +21,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
   The tag still ends at once on a read that reports the pull request mergeable, a new head or base (also one that appears during the read), a closed or draft pull request, and every change of the request or the review policy. A conflict found against another base than the one the read sees ends too.
 
-  PR notices do not change. A conflict comment still needs a read in the same pass that found the conflict with no check on the head, and a later read that says nothing about the conflict still withdraws that, as when it cleared the tag (#231).
+  The rules for PR notices do not change. A conflict comment still needs a read in the same pass that found the conflict with no check on the head, and a later read that says nothing about the conflict still withdraws that, as when it cleared the tag. A kept conflict whose lifetime ends is read again ahead of heads read more recently, where a cleared one waited behind them. With more waiting heads than a pass reads, a conflict comment's Fixed edit can therefore land in another pass, or not at all if the pull request is mergeable only between reads, and the writes that follow can differ (#231).
 
 ## [0.4.0] - 2026-12-07
 
