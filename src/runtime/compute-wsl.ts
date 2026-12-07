@@ -1,0 +1,309 @@
+import { constants } from "node:fs";
+import { open, readFile, realpath } from "node:fs/promises";
+import { posix } from "node:path";
+
+export type ComputeExecutionMode = "auto" | "native-linux" | "wsl";
+export type WindowsSshShell = "cmd" | "powershell";
+export interface ComputeLinuxFacts {
+  readonly os: string;
+  readonly architecture: string;
+  readonly libc: string;
+  readonly kernelRelease: string;
+  /** Obtained inside Linux, not inferred from a localized Windows listing. */
+  readonly wslVersion?: 1 | 2;
+}
+export interface ComputeWslDistribution {
+  readonly name: string;
+  readonly facts: ComputeLinuxFacts;
+}
+export type ComputeLanding =
+  | { readonly kind: "linux"; readonly facts: ComputeLinuxFacts }
+  | {
+      readonly kind: "windows";
+      readonly shell: WindowsSshShell;
+      readonly distributions: readonly ComputeWslDistribution[];
+    };
+export type ComputeExecution =
+  | { readonly mode: "native-linux" }
+  | { readonly mode: "wsl"; readonly distribution: string; readonly shell: WindowsSshShell };
+
+export function assertComputeData(value: string, name: string): void {
+  if (typeof value !== "string" || value.length === 0 || value.length > 4096 || /[\x00-\x1f\x7f]/u.test(value))
+    throw new TypeError(`Invalid ${name}`);
+}
+
+export function assertComputeLinuxPath(value: string): void {
+  assertComputeData(value, "Linux path");
+  if (!value.startsWith("/") || value === "/" || value.split("/").some((part) => part === ".." || part === "."))
+    throw new TypeError("Linux path must be absolute, non-root, and have no traversal components");
+  if (["/proc", "/sys", "/dev"].some((root) => value === root || value.startsWith(`${root}/`)))
+    throw new TypeError("Linux path uses a reserved filesystem");
+}
+
+export function assertComputeWslDistribution(value: string): void {
+  assertComputeData(value, "WSL distribution");
+  if (value.startsWith("-") || value.trim() !== value || value.length > 256)
+    throw new TypeError("Invalid WSL distribution");
+}
+
+/** Listing is discovery only: the Linux-side facts must still prove WSL2. */
+export function decodeWslDistributionNames(bytes: Uint8Array): readonly string[] {
+  if (bytes.byteLength > 65_536) throw new RangeError("WSL listing exceeded its byte limit");
+  const utf16 = (bytes[0] === 0xff && bytes[1] === 0xfe) || bytes.some((byte, index) => index % 2 === 1 && byte === 0);
+  if (utf16 && bytes.byteLength % 2 !== 0) throw new TypeError("Truncated UTF-16 WSL listing");
+  const text = new TextDecoder(utf16 ? "utf-16le" : "utf-8", { fatal: true }).decode(bytes).replace(/^\uFEFF/u, "");
+  const names = text.split(/\r?\n/u).filter((name) => name.length > 0);
+  for (const name of names) assertComputeWslDistribution(name);
+  if (new Set(names).size !== names.length) throw new TypeError("Duplicate WSL distributions");
+  return names;
+}
+
+export function assertSupportedComputeLinux(facts: ComputeLinuxFacts): void {
+  assertComputeData(facts.kernelRelease, "Linux kernel release");
+  if (
+    facts.os !== "linux" ||
+    !["x86_64", "aarch64", "x64", "arm64"].includes(facts.architecture) ||
+    facts.libc !== "glibc"
+  )
+    throw new Error("Compute requires Linux x86-64/ARM64 with glibc");
+  const microsoft = /microsoft|wsl/iu.test(facts.kernelRelease);
+  if (
+    facts.wslVersion === 1 ||
+    (microsoft && facts.wslVersion !== 2 && !/microsoft-standard.*wsl2/iu.test(facts.kernelRelease))
+  )
+    throw new Error("WSL1 or unverified WSL version is unsupported; verify WSL2 inside Linux");
+}
+
+export function selectComputeExecution(
+  landing: ComputeLanding,
+  requested: { readonly mode: ComputeExecutionMode; readonly distribution?: string } = { mode: "auto" },
+): ComputeExecution {
+  if (!["auto", "native-linux", "wsl"].includes(requested.mode)) throw new TypeError("Unknown compute execution mode");
+  if (landing.kind === "linux") {
+    assertSupportedComputeLinux(landing.facts);
+    if (requested.distribution !== undefined || requested.mode === "wsl")
+      throw new Error("SSH already lands in Linux; do not add a WSL hop or distribution override");
+    return { mode: "native-linux" };
+  }
+  if (landing.kind !== "windows" || !["cmd", "powershell"].includes(landing.shell))
+    throw new Error("Unsupported SSH landing environment");
+  if (requested.mode === "native-linux") throw new Error("Windows SSH requires WSL2 execution");
+  if (requested.distribution !== undefined) assertComputeWslDistribution(requested.distribution);
+  const seen = new Set<string>();
+  const usable = landing.distributions.filter((distribution) => {
+    assertComputeWslDistribution(distribution.name);
+    if (seen.has(distribution.name)) throw new Error("Ambiguous duplicate WSL distribution");
+    seen.add(distribution.name);
+    try {
+      assertSupportedComputeLinux(distribution.facts);
+      return distribution.facts.wslVersion === 2 || /microsoft-standard.*wsl2/iu.test(distribution.facts.kernelRelease);
+    } catch {
+      return false;
+    }
+  });
+  const selected =
+    requested.distribution === undefined ? usable : usable.filter((item) => item.name === requested.distribution);
+  if (selected.length !== 1)
+    throw new Error(
+      selected.length > 1
+        ? "Multiple usable WSL2 distributions; select one explicitly"
+        : "No selected, verified WSL2 distribution is available",
+    );
+  return { mode: "wsl", distribution: selected[0]!.name, shell: landing.shell };
+}
+
+function windowsArgument(value: string): string {
+  // CommandLineToArgvW/CRT quoting, independent of the remote DefaultShell.
+  return `"${value.replace(/(\\*)"/gu, '$1$1\\"').replace(/(\\+)$/u, "$1$1")}"`;
+}
+
+function powershellLiteral(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+/** Only this fixed bootstrap is shell text; all variable data is encoded. */
+export function buildWslAgentCommand(
+  execution: Extract<ComputeExecution, { mode: "wsl" }>,
+  entrypoint: string,
+): string {
+  assertComputeWslDistribution(execution.distribution);
+  assertComputeLinuxPath(entrypoint);
+  if (!["cmd", "powershell"].includes(execution.shell)) throw new TypeError("Unsupported Windows SSH shell");
+  return wslProcessCommand(["--distribution", execution.distribution, "--exec", entrypoint, "review-agent", "attach"]);
+}
+
+function encodedPowershell(script: string): string {
+  return `powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`;
+}
+
+function wslProcessCommand(args: readonly string[]): string {
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$s=New-Object System.Diagnostics.ProcessStartInfo",
+    "$s.FileName=[System.IO.Path]::Combine($env:SystemRoot,'System32','wsl.exe')",
+    "$s.UseShellExecute=$false",
+    `$s.Arguments=${powershellLiteral(args.map(windowsArgument).join(" "))}`,
+    "$p=[System.Diagnostics.Process]::Start($s)",
+    "$p.WaitForExit()",
+    "exit $p.ExitCode",
+  ].join(";");
+  return encodedPowershell(script);
+}
+
+export const COMPUTE_LINUX_PROBE_MARKER = "PARANG_COMPUTE_LINUX_V1";
+/** Fixed, read-only and stdin-independent; never includes operator shell text. */
+export const COMPUTE_LINUX_PROBE_COMMAND = `printf '%s\\n' '${COMPUTE_LINUX_PROBE_MARKER}'; uname -s; uname -m; uname -r; getconf GNU_LIBC_VERSION`;
+export const COMPUTE_WINDOWS_PROBE_MARKER = "PARANG_COMPUTE_WINDOWS_V1";
+export const COMPUTE_ENTRYPOINT_PROBE_MARKER = "PARANG_COMPUTE_ENTRYPOINT_V1";
+/** No operator data or installation side effects: discover an existing executable. */
+export const COMPUTE_ENTRYPOINT_PROBE_COMMAND = `p=$(command -v parang) || exit 78; case "$p" in /*) ;; *) exit 78 ;; esac; [ -f "$p" ] && [ -x "$p" ] || exit 78; p=$(realpath -e -- "$p") || exit 78; printf '%s\\n%s\\n' '${COMPUTE_ENTRYPOINT_PROBE_MARKER}' "$p"`;
+
+export function parseComputeEntrypointProbe(output: string): string {
+  const lines = output.replaceAll("\r\n", "\n").replace(/\n$/u, "").split("\n");
+  const markers = lines.flatMap((line, index) => (line === COMPUTE_ENTRYPOINT_PROBE_MARKER ? [index] : []));
+  if (markers.length !== 1 || lines.length !== markers[0]! + 2)
+    throw new Error("Executable discovery did not return one unambiguous existing Parang entrypoint");
+  const entrypoint = lines[markers[0]! + 1]!;
+  assertComputeLinuxPath(entrypoint);
+  return entrypoint;
+}
+
+export function buildComputeWslEntrypointProbeCommand(distribution: string): string {
+  assertComputeWslDistribution(distribution);
+  return wslProcessCommand([
+    "--distribution",
+    distribution,
+    "--exec",
+    "/bin/sh",
+    "-c",
+    COMPUTE_ENTRYPOINT_PROBE_COMMAND,
+  ]);
+}
+
+export function parseComputeLinuxProbe(output: string): ComputeLinuxFacts {
+  const lines = output.replaceAll("\r", "").trimEnd().split("\n");
+  const markers = lines.flatMap((line, index) => (line === COMPUTE_LINUX_PROBE_MARKER ? [index] : []));
+  if (markers.length !== 1) throw new Error("Linux probe has no unambiguous response marker");
+  const facts = lines.slice(markers[0]! + 1);
+  if (facts.length < 3 || facts.length > 4) throw new Error("Malformed Linux runtime probe response");
+  const kernelRelease = facts[2]!;
+  const wslVersion = /microsoft-standard.*wsl2/iu.test(kernelRelease)
+    ? 2
+    : /microsoft|wsl/iu.test(kernelRelease)
+      ? 1
+      : undefined;
+  return {
+    os: facts[0]!.toLowerCase(),
+    architecture: facts[1]!,
+    kernelRelease,
+    libc: /^glibc [0-9]+\.[0-9]+(?:\.[0-9]+)?$/u.test(facts[3] ?? "") ? "glibc" : "unsupported",
+    ...(wslVersion === undefined ? {} : { wslVersion }),
+  };
+}
+
+export function buildComputeWslProbeCommand(distribution: string): string {
+  assertComputeWslDistribution(distribution);
+  return wslProcessCommand(["--distribution", distribution, "--exec", "/bin/sh", "-c", COMPUTE_LINUX_PROBE_COMMAND]);
+}
+
+/** Captures bytes rather than asking PowerShell to decode localized/UTF-16 WSL
+ * output. Names are decoded by the controller, then verified inside Linux. */
+export function buildComputeWindowsDiscoveryCommand(): string {
+  return encodedPowershell(
+    [
+      "$ErrorActionPreference='Stop'",
+      "if($env:OS -ne 'Windows_NT'){exit 78}",
+      "$default=(Get-ItemProperty 'HKLM:\\SOFTWARE\\OpenSSH' -ErrorAction SilentlyContinue).DefaultShell",
+      "$shell='unsupported'",
+      "if(!$default -or $default -match '(^|[\\\\/])cmd(\\.exe)?$'){$shell='cmd'}",
+      "if($default -match '(^|[\\\\/])(powershell|pwsh)(\\.exe)?$'){$shell='powershell'}",
+      "$s=New-Object System.Diagnostics.ProcessStartInfo",
+      "$s.FileName=[System.IO.Path]::Combine($env:SystemRoot,'System32','wsl.exe')",
+      "$s.UseShellExecute=$false",
+      "$s.Arguments='--list --quiet'",
+      "$s.EnvironmentVariables['WSL_UTF8']='1'",
+      "$s.RedirectStandardOutput=$true",
+      "$p=[System.Diagnostics.Process]::Start($s)",
+      "$m=New-Object System.IO.MemoryStream",
+      "$b=New-Object byte[] 4096",
+      "while(($n=$p.StandardOutput.BaseStream.Read($b,0,$b.Length)) -gt 0){if($m.Length+$n -gt 65536){$p.Kill();throw 'WSL listing exceeded byte limit'};$m.Write($b,0,$n)}",
+      "$p.WaitForExit()",
+      `Write-Output '${COMPUTE_WINDOWS_PROBE_MARKER}'`,
+      "@{shell=$shell;listing=[Convert]::ToBase64String($m.ToArray());exitCode=$p.ExitCode}|ConvertTo-Json -Compress",
+    ].join(";"),
+  );
+}
+
+export interface ComputeMountIdentity {
+  readonly mountId: number;
+  readonly device: string;
+  readonly mountPoint: string;
+  readonly filesystem: string;
+}
+
+function mountPath(value: string): string {
+  return value.replace(/\\(040|011|012|134)/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
+/** Resolve by the opened directory's kernel mnt_id, not a /mnt/c path heuristic. */
+export function verifyResolvedComputeMount(input: {
+  readonly resolvedPath: string;
+  readonly mountId: number;
+  readonly mountInfo: string;
+}): ComputeMountIdentity {
+  assertComputeLinuxPath(input.resolvedPath);
+  if (!Number.isSafeInteger(input.mountId) || input.mountId <= 0) throw new TypeError("Invalid resolved mount ID");
+  const entries = input.mountInfo
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const [left, right, ...extra] = line.split(" - ");
+      const fields = left?.split(" ") ?? [];
+      const fs = right?.split(" ")[0];
+      if (
+        extra.length !== 0 ||
+        fields.length < 6 ||
+        fs === undefined ||
+        !/^\d+$/u.test(fields[0]!) ||
+        !/^\d+:\d+$/u.test(fields[2]!)
+      )
+        throw new Error("Malformed Linux mount identity");
+      return { mountId: Number(fields[0]), device: fields[2]!, mountPoint: mountPath(fields[4]!), filesystem: fs };
+    });
+  const matching = entries.filter((entry) => entry.mountId === input.mountId);
+  if (matching.length !== 1) throw new Error("Resolved mount identity is missing or ambiguous");
+  const mount = matching[0]!;
+  const relative = posix.relative(mount.mountPoint, input.resolvedPath);
+  if (relative === ".." || relative.startsWith("../") || posix.isAbsolute(relative))
+    throw new Error("Resolved path does not belong to mount");
+  // Fail closed on network/Windows filesystems and overlay aliases with unproven backing storage.
+  if (!["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs"].includes(mount.filesystem))
+    throw new Error(`Compute roots require Linux-backed durable storage, not ${mount.filesystem}`);
+  return mount;
+}
+
+export async function validateComputeLinuxRoot(
+  path: string,
+): Promise<{ readonly resolvedPath: string; readonly mount: ComputeMountIdentity }> {
+  if (process.platform !== "linux")
+    throw new Error("Filesystem verification must run inside the Linux execution environment");
+  assertComputeLinuxPath(path);
+  const resolvedPath = await realpath(path);
+  assertComputeLinuxPath(resolvedPath);
+  const directory = await open(resolvedPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const openedPath = await realpath(`/proc/self/fd/${directory.fd}`);
+    const [fdInfo, mountInfo] = await Promise.all([
+      readFile(`/proc/self/fdinfo/${directory.fd}`, "utf8"),
+      readFile("/proc/self/mountinfo", "utf8"),
+    ]);
+    const match = /^mnt_id:\s+(\d+)$/mu.exec(fdInfo);
+    if (match === null) throw new Error("Kernel did not provide the resolved filesystem mount identity");
+    return {
+      resolvedPath: openedPath,
+      mount: verifyResolvedComputeMount({ resolvedPath: openedPath, mountId: Number(match[1]), mountInfo }),
+    };
+  } finally {
+    await directory.close();
+  }
+}
