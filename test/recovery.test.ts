@@ -59,9 +59,11 @@ test("expired-lease recovery terminalizes interrupted reviews while preserving h
     repositories.upsertRepository(repository);
     repositories.recordCiAndEnqueue(repository.id, 8, head, "PASSED", undefined, reviewIdentity);
     markLocalReady(repositories);
-    const activeJob = repositories.claimNextReviewJob(1)!;
+    // Recovery is driven by the explicit past/future instants below, not by
+    // racing a one-millisecond lease against the claim transaction itself.
+    const activeJob = repositories.claimNextReviewJob()!;
     const outbox = repositories.enqueueOutbox("review.completed", { id: 1 });
-    repositories.claimNextOutboxMessage(1)!;
+    repositories.claimNextOutboxMessage()!;
     expect(reconcileExpiredLeases({ repositories, at })).toEqual({
       recoveredReviewJobs: 0,
       recoveredOutboxMessages: 0,
