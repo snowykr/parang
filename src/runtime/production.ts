@@ -50,7 +50,11 @@ import {
 } from "../workers/checkout-policy-notice.js";
 import { type CiObservation, captureWaitingMergeability, processCiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
-import { conflictNoticesAwaitingRead, processPullRequestNotices } from "../workers/pull-request-notice.js";
+import {
+  conflictNoticesAwaitingRead,
+  type PullRequestNoticeUndecided,
+  processPullRequestNotices,
+} from "../workers/pull-request-notice.js";
 import { REVIEW_WORKER_SHUTDOWN } from "../workers/scheduler.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import {
@@ -2738,7 +2742,11 @@ async function createProductionRoleRuntime(
       // No comment is written while the notice gate holds, so no head is read for one.
       return pullRequestNoticeGate.isBlocked() ? [] : conflictNoticesAwaitingRead(options.repositories, passStartedAt);
     },
-    async processPullRequestNotices(signal: AbortSignal, passStartedAt: string): Promise<void> {
+    async processPullRequestNotices(
+      signal: AbortSignal,
+      passStartedAt: string,
+      undecided: PullRequestNoticeUndecided,
+    ): Promise<void> {
       if (signal.aborted || startupGate.isBlocked()) return;
       const gateway =
         options.seams?.gateway ??
@@ -2772,6 +2780,7 @@ async function createProductionRoleRuntime(
         },
         signal,
         conflictReadSince: passStartedAt,
+        undecided,
       });
     },
     async processCheckoutPolicyNotices(signal: AbortSignal): Promise<void> {
@@ -3116,11 +3125,18 @@ async function createProductionRoleRuntime(
               number: pr.number,
             }));
           options.repositories.recordPullRequestAuthor(repository.id, pr.number, current.authorLogin);
+          const open = current.state.toUpperCase() === "OPEN" && !current.isDraft;
           const exactOpen =
-            current.state.toUpperCase() === "OPEN" &&
-            !current.isDraft &&
+            open &&
             current.headRefOid.toLowerCase() === pr.headSha.toLowerCase() &&
             current.baseRefOid.toLowerCase() === pr.baseSha.toLowerCase();
+          // A push to the pull request, or a change of its base, landed between the listing
+          // and this read. Unless the read itself shows the request gone (closed, a draft,
+          // the reviewer no longer asked), it is not decided from two states: the pass
+          // leaves it as stored and the next one reads again.
+          const asked =
+            autoCandidate || current.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === viewerLogin);
+          if (open && asked && !exactOpen) pass?.moved.add(pr.number);
           const description =
             typeof current.title === "string" && typeof current.body === "string"
               ? createDescriptionObservationV1({ title: current.title, body: current.body })
@@ -3144,7 +3160,8 @@ async function createProductionRoleRuntime(
         for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
         throw error;
       }
-      for (const pr of pullRequests) pass?.listing.set(pr.number, listingKey(pr));
+      for (const pr of pullRequests)
+        if (pass?.moved.has(pr.number) !== true) pass?.listing.set(pr.number, listingKey(pr));
       return requested.flatMap(({ pr, authority, description }) => {
         if (!authority.requested || authority.requestAuthority === undefined) return [];
         return [

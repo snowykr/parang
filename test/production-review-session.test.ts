@@ -727,6 +727,7 @@ test("auto-self light discovery invalidates flags and author without reading unr
         ...(previous === undefined ? {} : { previous }),
         listing,
         unchanged,
+        moved: new Set(),
       });
       previous = listing;
       return { result, unchanged };
