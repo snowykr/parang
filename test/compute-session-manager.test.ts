@@ -15,7 +15,7 @@ import {
   ComputeAgentChannel,
 } from "../src/runtime/compute-agent-channel.js";
 import { ComputeSessionManager, type ComputeSessionManagerOptions } from "../src/runtime/compute-session-manager.js";
-import type { ComputeSshSession } from "../src/runtime/compute-ssh.js";
+import { ComputeSshPrerequisiteError, type ComputeSshSession } from "../src/runtime/compute-ssh.js";
 import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
 import type { RemoteReviewComputeInput, RemoteReviewDelivery } from "../src/runtime/remote-review-compute.js";
 import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
@@ -517,6 +517,188 @@ for (const defect of [
   });
 }
 
+test.skipIf(process.platform !== "linux")(
+  "cancel-unknown recovers original pre-send reservation after lost proof and controller restart",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const root = await mkdtemp(join(tmpdir(), "parang-pre-send-recovery-"));
+    roots.push(root);
+    const path = join(root, "controller.sqlite");
+    let database = new ParangDatabase(path);
+    seedControllerAttempt(database, descriptorDigest, false);
+    database.close(); // The controller died after persisting DISPATCHING, before any frame.
+    database = new ParangDatabase(path);
+    let repositories = new Repositories(database);
+    const resident = new ResidentReviewAgent({
+      runtimeRoot: join(root, "agent"),
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      runtimeVersion: hello.runtimeVersion,
+      sdkVersion: hello.sdkVersion,
+      policyDigest,
+      runtimeDigest: "e".repeat(64),
+      presets: ["review-luna"],
+      capabilities: [...COMPUTE_REQUIRED_CAPABILITIES],
+      laneLimit: 3,
+      execute: async () => {
+        throw new Error("Must never execute");
+      },
+    });
+    await resident.listen();
+    const lock = await acquireNativeFileLock(join(root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: resident.options.runtimeRoot,
+      agentId: "agent",
+      agentDir: join(root, "provider"),
+      lockFd: lock.fd,
+    });
+    Object.assign(resident.options, backend);
+    const socket = connect(resident.socketPath);
+    const decoder = new ReviewAgentFrameDecoder();
+    let transport: TransportFixture | undefined;
+    let loseProof = true;
+    let lost = false;
+    let greeting = false;
+    socket.on("error", () => {});
+    socket.on("data", (bytes) => {
+      for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+        if (message.type === "hello") {
+          greeting = true;
+          continue;
+        }
+        if (message.type === "cancel_unknown_ack" && loseProof) {
+          lost = true;
+          void transport?.close();
+          continue;
+        }
+        if (transport && !transport.ended) transport.emit(message);
+      }
+    });
+    const create = () =>
+      fixture({
+        options: controllerCallbacks(repositories),
+        onMessage: (message, connection) => {
+          transport = connection;
+          socket.write(encodeReviewAgentFrame(message));
+        },
+      });
+    let controller: ReturnType<typeof create> | undefined;
+    try {
+      await until(() => greeting);
+      controller = create();
+      await controller.manager.poll();
+      await until(() => lost);
+      expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
+      await controller.manager.stop();
+      database.close();
+      database = new ParangDatabase(path);
+      repositories = new Repositories(database);
+      loseProof = false;
+      controller = create();
+      await controller.manager.poll();
+      await until(() => repositories.computeEnvironments.listReservations()[0]?.state === "RELEASED");
+      await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+      const drains = database.sqlite.query("SELECT * FROM compute_reservation_drains").all();
+      expect(drains).toMatchObject([
+        {
+          claim_token: "attempt",
+          environment_id: "remote",
+          agent_id: "agent",
+          agent_incarnation: "incarnation",
+          descriptor_digest: descriptorDigest,
+          evidence: "not_started",
+        },
+      ]);
+      expect(database.sqlite.query("SELECT started_at FROM compute_environment_reservations").get()).toEqual({
+        started_at: null,
+      });
+      expect(repositories.readAcceptedComputeResult("attempt")).toBeNull();
+      expect(repositories.readNegativeComputeResult("attempt")).toBeNull();
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+      expect(
+        controller.transports[0]!.messages.some((message) =>
+          ["start", "authorize", "result_ack"].includes(message.type),
+        ),
+      ).toBeFalse();
+      await controller.manager.stop();
+      database.close();
+      database = new ParangDatabase(path);
+      expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual(drains);
+    } finally {
+      await controller?.manager.stop();
+      socket.destroy();
+      await resident.close();
+      backend.close();
+      lock();
+      database.close();
+    }
+  },
+);
+
+test.each([
+  "proof",
+  "absent-proof",
+  "agent",
+  "incarnation",
+  "environment",
+  "descriptor",
+  "attempt",
+])("cancel-unknown requires authenticated exact positive evidence: %s", async (defect) => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false);
+  const controller = fixture({
+    options: controllerCallbacks(repositories),
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((attempt) => ({ ...attempt, state: "unknown", resultDigest: null })),
+        });
+      if (message.type === "cancel_unknown") {
+        const { version, type, ...identity } = message;
+        const changed = {
+          ...identity,
+          ...(defect === "agent" ? { agentId: "replacement" } : {}),
+          ...(defect === "incarnation" ? { agentIncarnation: "replacement" } : {}),
+          ...(defect === "environment" ? { environmentId: "replacement" } : {}),
+          ...(defect === "descriptor" ? { descriptorDigest: "f".repeat(64) } : {}),
+          ...(defect === "attempt" ? { attemptId: "replacement" } : {}),
+        };
+        transport.emit({
+          version,
+          type: "cancel_unknown_ack",
+          ...changed,
+          drainReceipt: defect === "absent-proof" ? null : { ...changed, evidence: "not_started" },
+        });
+      }
+    },
+  });
+  try {
+    await controller.manager.poll();
+    await until(() => controller.transports[0]?.messages.some((message) => message.type === "cancel_unknown") === true);
+    if (defect === "proof") {
+      await until(() => repositories.computeEnvironments.listReservations()[0]?.state === "RELEASED");
+      expect(database.sqlite.query("SELECT evidence FROM compute_reservation_drains").get()).toEqual({
+        evidence: "not_started",
+      });
+    } else {
+      await Bun.sleep(20);
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
+      expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    }
+    expect(database.sqlite.query("SELECT started_at FROM compute_environment_reservations").get()).toEqual({
+      started_at: null,
+    });
+  } finally {
+    await controller.manager.stop();
+    database.close();
+  }
+});
+
 test("restart cancels taskless persisted attempt without renewal or freeing occupancy", async () => {
   const registry = new RegistryFixture();
   registry.reserve("attempt", "RUNNING", descriptorDigest);
@@ -897,7 +1079,8 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
           await until(() => emitted.some((message) => message.type === "start_ack" && message.state === "drained"));
         }
         const drain = emitted.find((message) => message.type === ackType && message.state === "drained");
-        if (!drain || !("drainReceipt" in drain) || !drain.drainReceipt) throw new Error("Missing live receipt");
+        if (!drain || (drain.type !== "cancel_ack" && drain.type !== "start_ack") || !drain.drainReceipt)
+          throw new Error("Missing live receipt");
         const terminal = emitted.find((message) => message.type === "result")!;
         expect(drain).toMatchObject({
           drainReceipt: {
@@ -1128,6 +1311,75 @@ function fixture(
   managers.push(manager);
   return { manager, registry, transports, connections, heartbeats };
 }
+
+test("SSH prerequisites remain actionable in observations without exposing other connection errors", async () => {
+  for (const stage of [
+    "resolveEndpoint",
+    "discoverHostKeys",
+    "probeLanding",
+    "discoverEntrypoint",
+    "connect",
+  ] as const) {
+    const registry = new RegistryFixture();
+    if (stage === "discoverHostKeys") registry.environment.pinnedHostKey = null;
+    const command = stage === "discoverHostKeys" ? "/usr/bin/ssh-keyscan" : "/usr/bin/ssh";
+    const failure = new ComputeSshPrerequisiteError(command, new Error("private details"));
+    const f = fixture({
+      registry,
+      options: {
+        [stage]: async () => {
+          throw failure;
+        },
+      },
+    });
+    await f.manager.poll();
+    await until(() => registry.environment.status === "blocked");
+    expect(registry.observations.at(-1)?.diagnostic).toBe(failure.message);
+    expect(registry.environment.onlineLanes).toBe(0);
+    expect(f.transports).toHaveLength(0);
+    await f.manager.stop();
+  }
+  for (const reason of ["REMOTE HOST IDENTIFICATION HAS CHANGED", "Connection refused", "Permission denied"]) {
+    const f = fixture({
+      options: {
+        connect: async () => {
+          throw new Error(`private ${reason}`);
+        },
+      },
+    });
+    await f.manager.poll();
+    await until(() => f.registry.environment.status === "offline");
+    expect(f.registry.observations.at(-1)?.diagnostic).toBe(
+      "Compute connection, compatibility, or reconciliation failed",
+    );
+    expect(f.registry.observations.at(-1)?.diagnostic).not.toContain("openssh-client");
+    await f.manager.stop();
+  }
+});
+
+test("SSH prerequisites never run for the Local environment", async () => {
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, id: "local", kind: "local", connection: null, pinnedHostKey: null };
+  let calls = 0;
+  const fail = async (): Promise<never> => {
+    calls++;
+    throw new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("must not run"));
+  };
+  const f = fixture({
+    registry,
+    options: {
+      resolveEndpoint: fail,
+      discoverHostKeys: fail,
+      probeLanding: fail,
+      discoverEntrypoint: fail,
+      connect: fail,
+    },
+  });
+  await f.manager.poll();
+  expect(calls).toBe(0);
+  expect(registry.observations).toHaveLength(0);
+  expect(f.transports).toHaveLength(0);
+});
 
 for (const [label, landing, mode, distribution] of [
   ["native Linux", native, "native", null],

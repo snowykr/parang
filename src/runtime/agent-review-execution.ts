@@ -15,6 +15,8 @@ import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSess
 import { CommandExecutionError, CommandNotStartedError, createSupervisedCommandRunner } from "./production-command.js";
 import type { ReviewAgentAttempt, ReviewAgentDrainProof } from "./review-agent-journal.js";
 import {
+  parseReviewAgentMessage,
+  type ReviewAgentCancelUnknownIdentity,
   type ReviewAgentDrainReceipt,
   type ReviewAgentResult,
   type ReviewAttemptDescriptor,
@@ -51,6 +53,7 @@ export function createAgentReviewExecutor(options: {
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
   recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
+  cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
   close(): void;
 } {
   const ledgerPath = join(options.runtimeRoot, "supervisors.sqlite");
@@ -86,6 +89,9 @@ export function createAgentReviewExecutor(options: {
   ) STRICT;`);
   ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_no_start_fences (
     attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id)
+  ) STRICT;`);
+  ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_unknown_fences (
+    attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id), receipt_json TEXT NOT NULL
   ) STRICT;`);
   // Only the executor that first admitted this owner can positively close
   // launch admission. Reopening SQLite after a crash cannot recreate this capability.
@@ -305,6 +311,50 @@ export function createAgentReviewExecutor(options: {
         } else prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
       } finally {
         live.delete(descriptor.attemptId);
+      }
+    },
+    cancelUnknown: (identity) => {
+      parseReviewAgentMessage({ version: 1, type: "cancel_unknown", ...identity });
+      if (identity.agentId !== options.agentId || live.has(identity.attemptId)) return null;
+      const receipt = { ...identity, evidence: "not_started" as const };
+      const json = canonicalizeJson(receipt);
+      ledger.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = ledger
+          .query<{ receipt_json: string }, [string]>(
+            "SELECT receipt_json FROM agent_execution_unknown_fences WHERE attempt_id=?",
+          )
+          .get(identity.attemptId);
+        if (existing) {
+          ledger.exec("COMMIT");
+          return existing.receipt_json === json ? receipt : null;
+        }
+        // Known native custody, even drained work, is not a never-admitted attempt.
+        if (
+          ledger.query("SELECT 1 FROM agent_execution_owners WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger
+            .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? LIMIT 1")
+            .get(identity.attemptId)
+        ) {
+          ledger.exec("COMMIT");
+          return null;
+        }
+        ledger
+          .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+          .run(
+            identity.attemptId,
+            identity.environmentId,
+            identity.agentId,
+            identity.agentIncarnation,
+            identity.descriptorDigest,
+          );
+        ledger.query("INSERT INTO agent_execution_no_start_fences VALUES (?)").run(identity.attemptId);
+        ledger.query("INSERT INTO agent_execution_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
+        ledger.exec("COMMIT");
+        return receipt;
+      } catch (error) {
+        ledger.exec("ROLLBACK");
+        throw error;
       }
     },
     fenceNoStart: (attempt) => {

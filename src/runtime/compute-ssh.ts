@@ -266,6 +266,35 @@ export function buildComputeSshInvocation(config: ComputeSshConfig, knownHostsPa
   return { command: "/usr/bin/ssh", args, env: sshEnvironment() };
 }
 
+export class ComputeSshPrerequisiteError extends Error {
+  constructor(command: "/usr/bin/ssh" | "/usr/bin/ssh-keyscan", cause: unknown) {
+    super(
+      `SSH compute requires ${command} on the Linux controller; install the OpenSSH client (Debian/Ubuntu: sudo apt-get install openssh-client), then retry the SSH environment. Local reviews do not require it.`,
+      { cause },
+    );
+    this.name = "ComputeSshPrerequisiteError";
+  }
+}
+
+function sshCommandError(error: unknown, command: string): unknown {
+  if (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === "ENOENT" &&
+    (command === "/usr/bin/ssh" || command === "/usr/bin/ssh-keyscan")
+  )
+    return new ComputeSshPrerequisiteError(command, error);
+  return error;
+}
+
+async function runComputeSshEnrollment(runner: CommandRunner, request: CommandRequest): Promise<CommandResult> {
+  try {
+    return await runner(request);
+  } catch (error) {
+    throw sshCommandError(error, request.command);
+  }
+}
+
 /** The only production subprocess runner used for bounded, noninteractive enrollment. */
 async function runEnrollment(request: CommandRequest): Promise<CommandResult> {
   request.signal?.throwIfAborted();
@@ -341,7 +370,7 @@ export async function discoverComputeSshHostKeys(
     maxStderrBytes: 16_384,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   };
-  const result = await (options.runner ?? runEnrollment)(request);
+  const result = await runComputeSshEnrollment(options.runner ?? runEnrollment, request);
   if (result.exitCode !== 0) throw new Error("SSH host-key discovery failed; no authentication was attempted");
   const keys = new Map<string, ComputeSshHostKey>();
   for (const line of result.stdout.split(/\r?\n/u)) {
@@ -385,7 +414,7 @@ export async function resolveComputeSshEndpoint(
     if (target.port !== undefined) args.push("-p", String(target.port));
     if (target.identityFile !== undefined) args.push("-i", target.identityFile);
     args.push("--", target.host);
-    const result = await (options.runner ?? runEnrollment)({
+    const result = await runComputeSshEnrollment(options.runner ?? runEnrollment, {
       command: "/usr/bin/ssh",
       args,
       env: sshEnvironment(),
@@ -463,7 +492,7 @@ export async function probeComputeSshLanding(
     const invocation = buildComputeSshInvocation({ ...probeConfig, execution: { mode: "native-linux" } }, pin);
     const run = async (command: string): Promise<CommandResult> => {
       controller.signal.throwIfAborted();
-      const result = await (options.runner ?? runEnrollment)({
+      const result = await runComputeSshEnrollment(options.runner ?? runEnrollment, {
         command: invocation.command,
         args: [...invocation.args.slice(0, -1), command],
         env: invocation.env,
@@ -553,7 +582,7 @@ export async function discoverComputeSshEntrypoint(
     const pin = join(directory, "known_hosts");
     await writeFile(pin, computeSshKnownHosts(prepared), { mode: 0o600, flag: "wx" });
     const invocation = buildComputeSshInvocation(prepared, pin);
-    const result = await (options.runner ?? runEnrollment)({
+    const result = await runComputeSshEnrollment(options.runner ?? runEnrollment, {
       command: invocation.command,
       args: [...invocation.args.slice(0, -1), command],
       env: invocation.env,
@@ -597,12 +626,16 @@ export async function openComputeSshSession(
     await writeFile(knownHostsPath, computeSshKnownHosts(config), { mode: 0o600, flag: "wx" });
     options.signal?.throwIfAborted();
     const invocation = buildComputeSshInvocation(config, knownHostsPath);
-    child = Bun.spawn([invocation.command, ...invocation.args], {
-      env: invocation.env,
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    try {
+      child = Bun.spawn([invocation.command, ...invocation.args], {
+        env: invocation.env,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+    } catch (error) {
+      throw sshCommandError(error, invocation.command);
+    }
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;

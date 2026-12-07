@@ -1,11 +1,14 @@
-import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
-import type { CheckoutPolicyBlock } from "../storage/repository-types.js";
+import { canonicalizeJson } from "../contracts/canonical.js";
+import { assertHeadSha, type CommandRunner, type GitHubUserCredential } from "../github-user/types.js";
+import { assertCheckoutPolicyBlock, type CheckoutPolicyBlock } from "../storage/repository-types.js";
+import { assertGjcCheckoutPolicy, CheckoutPolicyBlockedError } from "./gjc-review-session.js";
 import {
   populateFromRepositoryCache,
   type RetainedRepositoryEvidence,
   retainRepositoryEvidence,
 } from "./repository-object-cache.js";
 import type { ReviewAgentResult } from "./review-agent-protocol.js";
+import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
 
 /** Controller-only compute request. No process environment or publication credential crosses this boundary. */
 export interface RemoteReviewComputeInput {
@@ -66,6 +69,142 @@ export class RemoteReviewSourceFetchError extends Error {
 export class RemoteReviewOutcomeError extends Error {
   constructor(readonly outcome: Exclude<RemoteReviewOutcome, { readonly kind: "analysis_completed" }>) {
     super("reason" in outcome ? outcome.reason : outcome.kind);
+  }
+}
+
+interface VerifiedCheckoutPolicyIdentity {
+  readonly attemptId: string;
+  readonly headSha: string;
+  readonly baseSha: string;
+}
+
+// Transport receipts authorize ACK only. Only the controller's independent
+// immutable-object validation can mint the block capability used at settlement.
+const verifiedCheckoutPolicyBlocks = new WeakMap<CheckoutPolicyBlock, VerifiedCheckoutPolicyIdentity>();
+
+export function isVerifiedRemoteCheckoutPolicyBlock(
+  block: CheckoutPolicyBlock,
+  identity: VerifiedCheckoutPolicyIdentity,
+): boolean {
+  const verified = verifiedCheckoutPolicyBlocks.get(block);
+  return (
+    verified !== undefined &&
+    verified.attemptId === identity.attemptId &&
+    verified.headSha === identity.headSha &&
+    verified.baseSha === identity.baseSha
+  );
+}
+
+/** Confirm the actual checkout guard against retained controller-owned exact-head objects, not executor paths. */
+export async function verifyRemoteCheckoutPolicyBlock(
+  input: VerifiedCheckoutPolicyIdentity & {
+    readonly source: RetainedRepositoryEvidence;
+    readonly block: CheckoutPolicyBlock;
+    readonly runner: CommandRunner;
+    readonly signal: AbortSignal;
+  },
+): Promise<CheckoutPolicyBlock> {
+  try {
+    assertHeadSha(input.headSha);
+    assertHeadSha(input.baseSha);
+    assertCheckoutPolicyBlock(input.block);
+    if (
+      input.source.attemptId !== input.attemptId ||
+      input.source.graph.headSha !== input.headSha ||
+      input.source.graph.baseSha !== input.baseSha
+    )
+      throw new Error("Checkout policy evidence does not match its assignment");
+    type Entry = { readonly name: string; readonly directory: boolean };
+    const trees = new Map<string, readonly Entry[]>();
+    const tree = async (path: string): Promise<readonly Entry[]> => {
+      const cached = trees.get(path);
+      if (cached !== undefined) return cached;
+      input.signal.throwIfAborted();
+      const result = await input.runner({
+        command: "git",
+        args: [
+          "--no-replace-objects",
+          "-c",
+          "protocol.allow=never",
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "core.fsmonitor=false",
+          "ls-tree",
+          "-z",
+          `${input.headSha}${path === "" ? "" : `:${path}`}`,
+        ],
+        cwd: "/",
+        env: {
+          PATH: process.env.PATH,
+          HOME: "/dev/null",
+          LC_ALL: "C",
+          GIT_DIR: input.source.gitDir,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_OPTIONAL_LOCKS: "0",
+        },
+        signal: input.signal,
+      });
+      input.signal.throwIfAborted();
+      if (result.exitCode !== 0) throw new Error("Checkout policy evidence tree is unavailable");
+      const entries: Entry[] = [];
+      if (result.stdout !== "") {
+        if (!result.stdout.endsWith("\0")) throw new Error("Checkout policy evidence tree is incomplete");
+        for (const record of result.stdout.slice(0, -1).split("\0")) {
+          const match =
+            /^(040000 tree|100644 blob|100755 blob|120000 blob|160000 commit) [a-f0-9]{40}(?:[a-f0-9]{24})?\t([^/\0]+)$/.exec(
+              record,
+            );
+          if (!match || entries.some((entry) => entry.name === match[2]))
+            throw new Error("Checkout policy evidence tree is invalid");
+          entries.push({ name: match[2]!, directory: match[1] === "040000 tree" });
+        }
+      }
+      trees.set(path, entries);
+      return entries;
+    };
+    const kind = async (path: string): Promise<"directory" | "missing" | "other"> => {
+      const components = path.split("/");
+      let parent = "";
+      for (let i = 0; i < components.length; i += 1) {
+        const entry = (await tree(parent)).find((entry) => entry.name === components[i]);
+        if (entry === undefined) return "missing";
+        if (i === components.length - 1) return entry.directory ? "directory" : "other";
+        // Symlinks and gitlinks may depend on host-only state. They cannot
+        // establish a deterministic source-policy block on the controller.
+        if (!entry.directory) throw new Error("Checkout policy input requires environmental checks");
+        parent = parent === "" ? components[i]! : `${parent}/${components[i]}`;
+      }
+      throw new Error("Invalid checkout policy input");
+    };
+    let confirmed: CheckoutPolicyBlock | undefined;
+    try {
+      await assertGjcCheckoutPolicy({
+        kind,
+        entries: async (path) =>
+          (await kind(path)) === "missing" ? [] : (await tree(path)).map((entry) => entry.name),
+      });
+    } catch (error) {
+      if (!(error instanceof CheckoutPolicyBlockedError)) throw error;
+      confirmed = error.checkoutPolicyBlock;
+    }
+    if (confirmed === undefined || canonicalizeJson({ ...confirmed }) !== canonicalizeJson({ ...input.block }))
+      throw new Error("Remote checkout policy block is not confirmed by exact-head evidence");
+    input.signal.throwIfAborted();
+    verifiedCheckoutPolicyBlocks.set(confirmed, {
+      attemptId: input.attemptId,
+      headSha: input.headSha,
+      baseSha: input.baseSha,
+    });
+    return confirmed;
+  } catch (error) {
+    if (input.signal.aborted || isReviewObjectDrainUnresolved(error)) throw error;
+    throw new RemoteReviewEnvironmentError("Remote checkout policy block could not be independently verified", {
+      cause: error,
+    });
   }
 }
 

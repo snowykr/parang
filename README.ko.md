@@ -232,6 +232,8 @@ parang review-worker
 
 ### Compute environment 명령
 
+**SSH 전용 제어 호스트 요구 사항:** review worker를 실행하는 Linux 제어 호스트에 OpenSSH 클라이언트를 설치하세요(Debian/Ubuntu: `sudo apt-get install openssh-client`). SSH 환경에는 `/usr/bin/ssh`와 `/usr/bin/ssh-keyscan`이 필요하지만 Local 리뷰에는 필요하지 않습니다. 실행 파일 누락 진단에 표시된 경로를 확인해 제어 호스트의 클라이언트를 설치·복구한 뒤 현재 revision으로 `env test` 또는 `env retry`를 요청하세요. 호스트 키 검증·인증·네트워크 오류는 별개이며, 클라이언트 설치가 호스트 키 승인이나 고정 키 검증 완화를 대신하지 않습니다.
+
 ```text
 parang env list
 parang env show <id>

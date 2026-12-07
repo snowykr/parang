@@ -101,6 +101,23 @@ function messages(): ReviewAgentMessage[] {
     { version: 1, type: "cancel_ack", ...attempt, state: "cancelling" },
     {
       version: 1,
+      type: "cancel_unknown",
+      ...attempt,
+      environmentId: "ssh-1",
+      agentId: "agent-1",
+      agentIncarnation: "boot-1",
+    },
+    {
+      version: 1,
+      type: "cancel_unknown_ack",
+      ...attempt,
+      environmentId: "ssh-1",
+      agentId: "agent-1",
+      agentIncarnation: "boot-1",
+      drainReceipt: null,
+    },
+    {
+      version: 1,
       type: "result",
       ...attempt,
       agentIncarnation: "boot-1",
@@ -112,6 +129,36 @@ function messages(): ReviewAgentMessage[] {
     { version: 1, type: "reconcile_ack", attempts: [{ ...attempt, state: "unresolved", resultDigest: null }] },
   ];
 }
+
+test("cancel-unknown accepts only typed exact not-started evidence", () => {
+  const identity = {
+    attemptId: "claim",
+    descriptorDigest: "a".repeat(64),
+    environmentId: "ssh-1",
+    agentId: "agent-1",
+    agentIncarnation: "boot-1",
+  };
+  const receipt = { ...identity, evidence: "not_started" as const };
+  const ack = { version: 1 as const, type: "cancel_unknown_ack" as const, ...identity, drainReceipt: receipt };
+  expect(new ReviewAgentFrameDecoder().push(encodeReviewAgentFrame(ack))).toEqual([ack]);
+  for (const mutation of [
+    { attemptId: "other" },
+    { descriptorDigest: "b".repeat(64) },
+    { environmentId: "other" },
+    { agentId: "other" },
+    { agentIncarnation: "other" },
+    { evidence: "supervisor_drained" },
+  ]) {
+    expect(() => parseReviewAgentMessage({ ...ack, drainReceipt: { ...receipt, ...mutation } })).toThrow(
+      "Cancel-unknown receipt conflicts",
+    );
+  }
+  const { agentId, ...missing } = ack;
+  expect(() => parseReviewAgentMessage(missing)).toThrow("Missing or unknown protocol field");
+  expect(() => parseReviewAgentMessage({ ...ack, drainReceipt: { ...receipt, fake: true } })).toThrow(
+    "Missing or unknown protocol field",
+  );
+});
 
 test("all compute-only messages round-trip through coalesced frames and every split boundary", () => {
   const inputs = messages();

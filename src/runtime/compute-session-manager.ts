@@ -23,6 +23,7 @@ import {
 import { createComputeSourceBundle } from "./compute-source-cache.js";
 import {
   type ComputeSshConfig,
+  ComputeSshPrerequisiteError,
   type ComputeSshSession,
   discoverComputeSshEntrypoint,
   discoverComputeSshHostKeys,
@@ -334,7 +335,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         ) {
           session.connecting = true;
           session.operation = this.attach(session)
-            .catch(async () => {
+            .catch(async (error: unknown) => {
+              if (error instanceof ComputeSshPrerequisiteError) {
+                await this.detach(session!, error.message, "blocked");
+                return;
+              }
               await this.detach(session!, "Compute connection, compatibility, or reconciliation failed");
             })
             .finally(() => {
@@ -854,6 +859,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             descriptorDigest: remote.descriptorDigest,
             resultDigest: remote.resultDigest,
           });
+      } else if (
+        remote.state === "unknown" &&
+        (reservation.state === "CANCELLING" || !this.hasValidationContext(reservation))
+      ) {
+        await this.cancelUnrestored(reservation);
+        // Absence is not evidence. Only the original authenticated owner may
+        // durably close admission for the exact immutable reservation identity.
+        if (!(await this.cancelUnknown(session, reservation))) reconciled = false;
       } else if (!receipt && !this.hasValidationContext(reservation)) {
         reconciled = false;
         await this.cancelUnrestored(reservation);
@@ -941,6 +954,46 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       reconciled ? undefined : "Waiting for unresolved executions to drain",
     );
     await this.sendReleases(session);
+  }
+  private async cancelUnknown(session: Session, reservation: ComputeReservation): Promise<boolean> {
+    const channel = session.channel;
+    const hello = session.hello;
+    if (
+      !channel ||
+      !hello ||
+      reservation.agentId !== hello.agentId ||
+      reservation.agentIncarnation !== hello.agentIncarnation ||
+      !reservation.descriptorDigest
+    )
+      return false;
+    const identity = {
+      attemptId: reservation.claimToken,
+      descriptorDigest: reservation.descriptorDigest,
+      environmentId: reservation.environmentId,
+      agentId: reservation.agentId,
+      agentIncarnation: reservation.agentIncarnation,
+    };
+    const response = channel.waitFor(
+      (message) =>
+        message.type === "cancel_unknown_ack" &&
+        message.attemptId === identity.attemptId &&
+        message.descriptorDigest === identity.descriptorDigest &&
+        message.environmentId === identity.environmentId &&
+        message.agentId === identity.agentId &&
+        message.agentIncarnation === identity.agentIncarnation,
+      this.responseTimeoutMs,
+    );
+    const [, message] = await Promise.all([
+      channel.send({ version: 1, type: "cancel_unknown", ...identity }),
+      response,
+    ]);
+    return (
+      session.channel === channel &&
+      message.type === "cancel_unknown_ack" &&
+      message.drainReceipt !== null &&
+      message.drainReceipt.evidence === "not_started" &&
+      this.recordDrain(session, reservation, message.drainReceipt)
+    );
   }
   private recordDrain(session: Session, reservation: ComputeReservation, receipt?: ReviewAgentDrainReceipt): boolean {
     const hello = session.hello;

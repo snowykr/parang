@@ -3,13 +3,14 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { CommandRequest } from "../src/github-user/types.js";
+import type { CommandRequest, CommandRunner } from "../src/github-user/types.js";
 import {
   approveComputeSshHostKey,
   buildComputeSshInvocation,
   COMPUTE_SSH_MAX_PENDING_WRITES,
   COMPUTE_SSH_MAX_WRITE_BYTES,
   type ComputeSshConfig,
+  ComputeSshPrerequisiteError,
   computeSshHostKey,
   computeSshKnownHosts,
   discoverComputeSshEntrypoint,
@@ -205,6 +206,91 @@ test("host-key discovery fails closed on empty, failed or malformed output", asy
     { exitCode: 0, stdout: "malformed", stderr: "" },
   ]) {
     await expect(discoverComputeSshHostKeys({ host: "test" }, { runner: async () => result })).rejects.toThrow();
+  }
+});
+
+test("SSH prerequisites diagnose only missing command ENOENT across enrollment paths", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-ssh-prerequisites-"));
+  try {
+    const configFile = join(directory, "config");
+    await writeFile(configFile, "");
+    const config = configuration();
+    const { entrypoint: _entrypoint, ...hostOnly } = config;
+    const operations: [string, (runner: CommandRunner) => Promise<unknown>][] = [
+      ["/usr/bin/ssh-keyscan", (runner) => discoverComputeSshHostKeys(config, { runner })],
+      ["/usr/bin/ssh", (runner) => resolveComputeSshEndpoint(config, { configFile, runner })],
+      ["/usr/bin/ssh", (runner) => probeComputeSshLanding(config, { runner })],
+      ["/usr/bin/ssh", (runner) => discoverComputeSshEntrypoint(hostOnly, { runner })],
+    ];
+    for (const [command, operation] of operations) {
+      const missing = Object.assign(new Error("private details"), { code: "ENOENT" });
+      let calls = 0;
+      const error = await operation(async (request) => {
+        calls++;
+        expect(request.command).toBe(command);
+        throw missing;
+      }).catch((error: unknown) => error);
+      expect(calls).toBe(1);
+      expect(error).toBeInstanceOf(ComputeSshPrerequisiteError);
+      expect((error as Error).cause).toBe(missing);
+      expect((error as Error).message).toContain(command);
+      expect((error as Error).message).toContain("sudo apt-get install openssh-client");
+      expect((error as Error).message).toContain("Local reviews do not require it");
+      expect((error as Error).message).not.toContain("private details");
+      for (const failure of [
+        Object.assign(new Error("permission denied"), { code: "EACCES" }),
+        Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" }),
+        new Error("ENOENT in remote output"),
+      ]) {
+        await expect(
+          operation(async () => {
+            throw failure;
+          }),
+        ).rejects.toBe(failure);
+      }
+    }
+    // A missing operator config file is not a missing SSH executable.
+    const missingConfig = await resolveComputeSshEndpoint(config, {
+      configFile: join(directory, "absent-config"),
+      runner: async () => {
+        throw new Error("must not invoke SSH");
+      },
+    }).catch((error: unknown) => error);
+    expect(missingConfig).not.toBeInstanceOf(ComputeSshPrerequisiteError);
+    expect(missingConfig).toMatchObject({ code: "ENOENT" });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("SSH prerequisites diagnose real spawn failures and clean private attachment pins", async () => {
+  let knownHostsPath = "";
+  const missing = Object.assign(new Error("spawn failed"), { code: "ENOENT" });
+  const spawn = spyOn(Bun, "spawn").mockImplementation((() => {
+    throw missing;
+  }) as typeof Bun.spawn);
+  try {
+    await expect(discoverComputeSshHostKeys({ host: "test" })).rejects.toThrow("requires /usr/bin/ssh-keyscan");
+    await expect(openComputeSshSession(configuration())).rejects.toThrow("requires /usr/bin/ssh");
+    const [argv] = spawn.mock.calls[1]!;
+    const pinOption = (argv as readonly string[]).find((value) => value.startsWith("UserKnownHostsFile="))!;
+    knownHostsPath = pinOption.slice('UserKnownHostsFile="'.length, -1);
+    expect(spawn).toHaveBeenCalledTimes(2);
+  } finally {
+    spawn.mockRestore();
+  }
+  expect(knownHostsPath).not.toBe("");
+  expect(await stat(dirname(knownHostsPath)).catch(() => null)).toBeNull();
+  for (const code of ["EACCES", "ECONNREFUSED"]) {
+    const failure = Object.assign(new Error("not missing"), { code });
+    const denied = spyOn(Bun, "spawn").mockImplementation((() => {
+      throw failure;
+    }) as typeof Bun.spawn);
+    try {
+      await expect(openComputeSshSession(configuration())).rejects.toBe(failure);
+    } finally {
+      denied.mockRestore();
+    }
   }
 });
 
@@ -504,16 +590,19 @@ test("unknown Windows DefaultShell blocks until an explicit safe override and un
 });
 
 test("probe never retries changed-key/transport failures with an alternate insecure command", async () => {
-  let calls = 0;
-  await expect(
-    probeComputeSshLanding(configuration(), {
+  for (const stderr of ["REMOTE HOST IDENTIFICATION HAS CHANGED", "Connection refused", "Permission denied"]) {
+    let calls = 0;
+    const error = await probeComputeSshLanding(configuration(), {
       runner: async () => {
         calls++;
-        return { exitCode: 255, stdout: "", stderr: "REMOTE HOST IDENTIFICATION HAS CHANGED" };
+        return { exitCode: 255, stdout: "", stderr };
       },
-    }),
-  ).rejects.toThrow("Pinned SSH transport");
-  expect(calls).toBe(1);
+    }).catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("Pinned SSH transport failed during environment detection");
+    expect(error).not.toBeInstanceOf(ComputeSshPrerequisiteError);
+    expect(calls).toBe(1);
+  }
   await expect(
     probeComputeSshLanding(configuration(), {
       runner: async () => ({ exitCode: 0, stdout: linuxProbe("Darwin", "24.0"), stderr: "" }),

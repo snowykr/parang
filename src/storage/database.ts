@@ -83,16 +83,25 @@ export class ParangDatabase {
   }
 
   private migrate(): void {
-    // An absent settings row does not prove a fresh installation. Only a
-    // database with no application schema at all receives fresh defaults.
-    const fresh =
-      this.sqlite
-        .query<{ count: number }, []>("SELECT count(*) AS count FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-        .get()!.count === 0 &&
-      this.sqlite.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version === 0;
-    this.sqlite.exec(
-      "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
-    );
+    this.transaction(() => {
+      // Inspect and record emptiness under the same write lock, before any
+      // incremental migration can commit. An absent settings row or existing
+      // migration history alone never proves a fresh installation.
+      const fresh =
+        this.sqlite
+          .query<{ count: number }, []>("SELECT count(*) AS count FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+          .get()!.count === 0 &&
+        this.sqlite.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version === 0;
+      this.sqlite.exec(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+      );
+      if (fresh) {
+        this.sqlite.exec(
+          `CREATE TABLE fresh_install_provenance (version INTEGER PRIMARY KEY CHECK (version = ${COMPUTE_ENVIRONMENT_SCHEMA_VERSION}));
+           INSERT INTO fresh_install_provenance VALUES (${COMPUTE_ENVIRONMENT_SCHEMA_VERSION});`,
+        );
+      }
+    });
     const applied = this.sqlite
       .query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version")
       .all();
@@ -117,11 +126,23 @@ export class ParangDatabase {
           if (migration.version === 108 && this.sqlite.query("PRAGMA foreign_key_check").all().length !== 0)
             throw new Error("Remote checkout block migration violated foreign key integrity");
           if (migration.version === 49) this.sealLegacyPublicationForensics();
-          if (migration.version === COMPUTE_ENVIRONMENT_SCHEMA_VERSION && fresh) {
-            this.sqlite.exec(
-              "UPDATE compute_environments SET lane_limit = 3 WHERE id = 'local'; " +
-                "UPDATE compute_admission_holds SET held = 0 WHERE reason = 'local_confirmation';",
-            );
+          if (
+            migration.version === COMPUTE_ENVIRONMENT_SCHEMA_VERSION &&
+            this.sqlite
+              .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fresh_install_provenance'")
+              .get() !== null
+          ) {
+            const fresh = this.sqlite
+              .query("SELECT version FROM fresh_install_provenance WHERE version = ?")
+              .get(COMPUTE_ENVIRONMENT_SCHEMA_VERSION);
+            if (fresh !== null) {
+              this.sqlite.exec(
+                "UPDATE compute_environments SET lane_limit = 3 WHERE id = 'local'; " +
+                  "UPDATE compute_admission_holds SET held = 0 WHERE reason = 'local_confirmation';",
+              );
+            }
+            // Defaults, provenance consumption and version 106 commit together.
+            this.sqlite.exec("DROP TABLE fresh_install_provenance;");
           }
           this.sqlite
             .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")

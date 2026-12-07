@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +9,8 @@ import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { DashboardControl } from "../src/http/dashboard.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../src/runtime/gjc-controller-worktree.js";
+import { bunCommandRunner } from "../src/runtime/production-command.js";
+import { verifyRemoteCheckoutPolicyBlock } from "../src/runtime/remote-review-compute.js";
 import { agentWorktreeMarker } from "../src/runtime/review-agent-protocol.js";
 import { createControlReviewReader, isSafeControlCompletionCode } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -62,6 +64,7 @@ function blockedAttempt(
   remote = false,
   database = new ParangDatabase(":memory:"),
   repositoryId = "checkout-block-repo",
+  revisions = { headSha: "a".repeat(40), baseSha: "b".repeat(40) },
 ) {
   const repositories = new Repositories(database, { notifyReviewFailures: true });
   seedRepositories(repositories, [
@@ -76,8 +79,7 @@ function blockedAttempt(
     },
   ]);
   const repository = repositories.getRepository(repositoryId)!;
-  const headSha = "a".repeat(40);
-  const baseSha = "b".repeat(40);
+  const { headSha, baseSha } = revisions;
   const requestEpoch = "2026-12-03T00:00:00.000Z";
   const description = createDescriptionObservationV1({ title: "Blocked checkout", body: "Fixture description" });
   repositories.upsertReviewRequest({
@@ -161,8 +163,56 @@ function blockedAttempt(
   return { database, repositories, repository, job, custody, completion, identity, environment };
 }
 
-function remoteBlockedAttempt(receipt = true, custody = true, database?: ParangDatabase, repositoryId?: string) {
-  const f = blockedAttempt(false, true, database, repositoryId);
+const evidenceDirectories: string[] = [];
+afterEach(() => {
+  for (const directory of evidenceDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
+async function remoteBlockedAttempt(receipt = true, custody = true, database?: ParangDatabase, repositoryId?: string) {
+  // Real immutable objects, with a deterministic tracked direct policy input.
+  const gitDir = mkdtempSync(join(tmpdir(), "parang-block-evidence-"));
+  evidenceDirectories.push(gitDir);
+  const git = (args: string[], stdin?: string): string => {
+    const result = Bun.spawnSync(["git", ...args], {
+      cwd: gitDir,
+      env: {
+        PATH: process.env.PATH,
+        HOME: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTHOR_NAME: "Policy fixture",
+        GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+        GIT_COMMITTER_NAME: "Policy fixture",
+        GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+      },
+      ...(stdin === undefined ? {} : { stdin: Buffer.from(stdin) }),
+    });
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+    return result.stdout.toString().trim();
+  };
+  git(["init", "--bare", "--quiet"]);
+  const emptyTree = git(["mktree"], "");
+  const baseSha = git(["commit-tree", emptyTree], "base\n");
+  const blob = git(["hash-object", "-w", "--stdin"], "policy fixture\n");
+  const configTree = git(["mktree"], `100644 blob ${blob}\tevidence\n`);
+  const headTree = git(["mktree"], `040000 tree ${configTree}\t.gjc\n`);
+  const headSha = git(["commit-tree", headTree, "-p", baseSha], "head\n");
+  const f = blockedAttempt(false, true, database, repositoryId, { headSha, baseSha });
+  const checkoutPolicyBlock = await verifyRemoteCheckoutPolicyBlock({
+    attemptId: f.job.claimToken!,
+    headSha,
+    baseSha,
+    source: {
+      attemptId: f.job.claimToken!,
+      generationId: "storage-fixture",
+      gitDir,
+      graph: { headSha, baseSha, mergeBaseSha: baseSha },
+    },
+    block: f.completion.checkoutPolicyBlock!,
+    runner: bunCommandRunner,
+    signal: new AbortController().signal,
+  });
+  const completion = { ...f.completion, checkoutPolicyBlock };
   const claimToken = f.job.claimToken!;
   const environmentId = f.environment!.id;
   const descriptorDigest = "d".repeat(64);
@@ -182,7 +232,7 @@ function remoteBlockedAttempt(receipt = true, custody = true, database?: ParangD
     agentIncarnation,
     descriptorDigest,
     resultDigest: "e".repeat(64),
-    outcome: { kind: "checkout_policy_blocked" as const, checkoutPolicyBlock: f.completion.checkoutPolicyBlock! },
+    outcome: { kind: "checkout_policy_blocked" as const, checkoutPolicyBlock },
   };
   if (receipt) expect(f.repositories.recordNegativeComputeResult(negative)).toBeTrue();
   const message = {
@@ -201,7 +251,7 @@ function remoteBlockedAttempt(receipt = true, custody = true, database?: ParangD
   };
   const remoteCustody = new RemoteWorktreeCustody(f.database);
   if (custody) expect(remoteCustody.recordHeld(message, claimToken, agentIncarnation)).toBeTrue();
-  return { ...f, negative, message, remoteCustody };
+  return { ...f, completion, negative, message, remoteCustody };
 }
 
 /** Supported manual admission with no request projection or supplied optional epoch. */
@@ -1173,7 +1223,7 @@ test.each(["stop", "completion", "manual_retry"] as const)("blocked card retains
   }
 });
 
-test("migration 107 to 108 retains local notice custody and admits separately bound remote notice custody", () => {
+test("migration 107 to 108 retains local notice custody and admits separately bound remote notice custody", async () => {
   const directory = mkdtempSync(join(tmpdir(), "parang-block-upgrade-"));
   const path = join(directory, "upgrade.sqlite");
   const legacy = new Database(path, { create: true, strict: true });
@@ -1283,7 +1333,7 @@ test("migration 107 to 108 retains local notice custody and admits separately bo
     const localNoticeClaim = repositories.claimCheckoutPolicyNotice("legacy-notice")!;
     expect(localNoticeClaim).not.toBeNull();
     expect(repositories.fenceCheckoutPolicyNotice(localNoticeClaim)).toBeTrue();
-    const remote = remoteBlockedAttempt(true, true, upgraded, "remote-upgraded-repo");
+    const remote = await remoteBlockedAttempt(true, true, upgraded, "remote-upgraded-repo");
     repositories.blockReviewJob(remote.job.id, remote.negative.claimToken, remote.completion, {
       publisherUserId: "42",
       publisherHost: "github.com",
@@ -1309,8 +1359,8 @@ test("migration 107 to 108 retains local notice custody and admits separately bo
 test.each([
   "RUNNING",
   "RELEASED",
-] as const)("remote checkout block settles from exact retained custody after %s without local rows", (state) => {
-  const f = remoteBlockedAttempt();
+] as const)("remote checkout block settles from exact retained custody after %s without local rows", async (state) => {
+  const f = await remoteBlockedAttempt();
   try {
     if (state === "RELEASED")
       expect(f.repositories.computeEnvironments.releaseReservation(f.negative.claimToken, "drained")).toBeTrue();
@@ -1393,8 +1443,11 @@ test.each([
   "block_omitted",
   "expired",
   "accepted",
-] as const)("remote checkout block rejects %s without settling or manufacturing local custody", (failure) => {
-  const f = remoteBlockedAttempt(failure !== "missing_receipt" && failure !== "agent", failure !== "missing_custody");
+] as const)("remote checkout block rejects %s without settling or manufacturing local custody", async (failure) => {
+  const f = await remoteBlockedAttempt(
+    failure !== "missing_receipt" && failure !== "agent",
+    failure !== "missing_custody",
+  );
   try {
     let completion = f.completion;
     if (failure === "agent")
@@ -1444,6 +1497,32 @@ test.each([
   }
 });
 
+test("remote checkout policy transport ACK is not controller block or notice authority", async () => {
+  const f = await remoteBlockedAttempt();
+  try {
+    const completion = {
+      ...f.completion,
+      checkoutPolicyBlock: JSON.parse(JSON.stringify(f.completion.checkoutPolicyBlock)),
+    };
+    // The authenticated negative receipt remains independently useful for ACK.
+    expect(f.repositories.readNegativeComputeResult(f.negative.claimToken)?.outcome).toEqual(f.negative.outcome);
+    expect(() =>
+      f.repositories.blockReviewJob(f.job.id, f.negative.claimToken, completion, {
+        publisherUserId: "42",
+        publisherHost: "github.com",
+        publisherLogin: "reviewer",
+      }),
+    ).toThrow("independent controller policy verification");
+    expect(rows(f.database, "review_jobs")[0]).toMatchObject({ state: "RUNNING", claim_token: f.negative.claimToken });
+    expect(rows(f.database, "review_checkout_policy_blocks_v1")).toEqual([]);
+    expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
+    expect(createControlReviewReader(f.database).list({ state: "BLOCKED" })).toEqual([]);
+    expect(f.repositories.readAcceptedComputeResult(f.negative.claimToken)).toBeNull();
+  } finally {
+    f.database.close();
+  }
+});
+
 test("remote custody marker preserves previously persisted canonical bytes and digest", () => {
   const persistedMarker =
     '{"attemptId":"claim-one","descriptorDigest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","environmentId":"ssh-one","schemaVersion":1}';
@@ -1451,8 +1530,8 @@ test("remote custody marker preserves previously persisted canonical bytes and d
   expect(sha256Hex(persistedMarker)).toBe("1200fb5dcb774cf85bd312036514e5d9cdf46c2a6cd9a5a14c660eb8adf437ad");
 });
 
-test("remote checkout block result may precede custody but cannot settle until custody is retained", () => {
-  const f = remoteBlockedAttempt(true, false);
+test("remote checkout block result may precede custody but cannot settle until custody is retained", async () => {
+  const f = await remoteBlockedAttempt(true, false);
   try {
     expect(() => f.repositories.blockReviewJob(f.job.id, f.negative.claimToken, f.completion)).toThrow(
       "remote custody",
@@ -1466,8 +1545,8 @@ test("remote checkout block result may precede custody but cannot settle until c
   }
 });
 
-test("remote checkout notice loses authority on a conflicting authenticated custody replay", () => {
-  const f = remoteBlockedAttempt();
+test("remote checkout notice loses authority on a conflicting authenticated custody replay", async () => {
+  const f = await remoteBlockedAttempt();
   try {
     f.repositories.blockReviewJob(f.job.id, f.negative.claimToken, f.completion, {
       publisherUserId: "42",

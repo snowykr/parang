@@ -148,6 +148,41 @@ function processEnvironment(source: Readonly<Record<string, string | undefined>>
   );
 }
 
+/** Shared pre-session policy, usable with checkout metadata or immutable Git trees. */
+export async function assertGjcCheckoutPolicy(source: {
+  readonly kind: (path: string) => Promise<"directory" | "missing" | "other">;
+  readonly entries: (path: string) => Promise<readonly string[]>;
+}): Promise<void> {
+  for (const directory of [".gjc", ".gjc/agents"]) {
+    const kind = await source.kind(directory);
+    if (kind !== "directory" && kind !== "missing")
+      throw new Error("GJC review agent directory must be a real directory, not a symlink");
+  }
+  for (const path of [".agent/SYSTEM.md", ".agents/SYSTEM.md", ".gemini/system.md"]) {
+    if ((await source.kind(path)) !== "missing")
+      throw new Error("Review checkout contains untrusted GJC runtime customization");
+  }
+  const blockedEntries = [...(await source.entries(".gjc"))].filter((entry) => entry !== "agents").sort();
+  if (blockedEntries.length === 0) return;
+  const paths: string[] = [];
+  for (const entry of blockedEntries) {
+    const path = `.gjc/${entry}`;
+    if (
+      paths.length < 8 &&
+      isCheckoutPolicyDisplayPath(path) &&
+      Buffer.byteLength(JSON.stringify([...paths, path]), "utf8") <= 2_048
+    )
+      paths.push(path);
+  }
+  throw new CheckoutPolicyBlockedError({
+    schemaVersion: 1,
+    checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+    blockedInputsDigest: sha256Hex(canonicalizeJson(blockedEntries)),
+    paths,
+    omittedPathCount: blockedEntries.length - paths.length,
+  });
+}
+
 export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise<GjcReviewSessionResult> {
   assertHeadSha(input.headSha);
   assertHeadSha(input.baseSha);
@@ -165,35 +200,17 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
   }
   // Child SDK sessions discover project hooks/settings independently. Reject
   // checkout-owned customization rather than execute it or silently delete it.
-  for (const path of [".agent/SYSTEM.md", ".agents/SYSTEM.md", ".gemini/system.md"]) {
-    try {
-      await lstat(join(input.cwd, path));
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") continue;
-      throw error;
-    }
-    throw new Error("Review checkout contains untrusted GJC runtime customization");
-  }
-  const blockedEntries = (await readdir(configDir)).filter((entry) => entry !== "agents").sort();
-  if (blockedEntries.length > 0) {
-    const paths: string[] = [];
-    for (const entry of blockedEntries) {
-      const path = `.gjc/${entry}`;
-      if (
-        paths.length < 8 &&
-        isCheckoutPolicyDisplayPath(path) &&
-        Buffer.byteLength(JSON.stringify([...paths, path]), "utf8") <= 2_048
-      )
-        paths.push(path);
-    }
-    throw new CheckoutPolicyBlockedError({
-      schemaVersion: 1,
-      checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
-      blockedInputsDigest: sha256Hex(canonicalizeJson(blockedEntries)),
-      paths,
-      omittedPathCount: blockedEntries.length - paths.length,
-    });
-  }
+  await assertGjcCheckoutPolicy({
+    kind: async (path) => {
+      try {
+        return (await lstat(join(input.cwd, path))).isDirectory() ? "directory" : "other";
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") return "missing";
+        throw error;
+      }
+    },
+    entries: (path) => readdir(join(input.cwd, path)),
+  });
   for (const entry of await readdir(agentsDir, { withFileTypes: true })) {
     if (!entry.name.endsWith(".md")) continue;
     if (entry.isSymbolicLink()) throw new Error("GJC review agent files must not be symlinks");

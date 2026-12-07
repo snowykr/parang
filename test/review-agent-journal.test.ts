@@ -104,6 +104,73 @@ test("identical start is durable and never launches a second execution, includin
   }
 });
 
+test("cancel-unknown never replaces known journal work or admits a fenced identity", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    const identity = {
+      attemptId: d.attemptId,
+      descriptorDigest: reviewAttemptDescriptorDigest(d),
+      environmentId: d.environmentId,
+      agentId: "agent",
+      agentIncarnation: d.agentIncarnation,
+    };
+    const receipt = { ...identity, evidence: "not_started" as const };
+    let calls = 0;
+    expect(
+      f.journal.cancelUnknown(identity, () => {
+        calls++;
+        return null;
+      }),
+    ).toBeNull();
+    expect(
+      f.journal.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }]).attempts[0]
+        ?.state,
+    ).toBe("unknown");
+    expect(
+      f.journal.cancelUnknown(identity, () => {
+        calls++;
+        return receipt;
+      }),
+    ).toEqual(receipt);
+    expect(
+      f.journal.cancelUnknown(identity, () => {
+        throw new Error("Must replay durable fence");
+      }),
+    ).toEqual(receipt);
+    expect(calls).toBe(2);
+    expect(() => f.journal.prepare(d, 1)).toThrow("permanently closed");
+    expect(() => f.journal.start(d, 1)).toThrow("permanently closed");
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(
+        reopened.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }])
+          .attempts[0],
+      ).toMatchObject({ state: "drained", drainReceipt: receipt });
+      expect(() => reopened.start(d, 1)).toThrow("permanently closed");
+    } finally {
+      reopened.close();
+    }
+    for (const state of ["preparing", "running", "drained"] as const) {
+      const known = descriptor(`known-${state}`);
+      const admitted = state === "preparing" ? f.journal.prepare(known, 3) : f.journal.start(known, 3);
+      if (state === "drained") f.journal.markDrained(known.attemptId, admitted.attempt.descriptorDigest, drain);
+      const before = f.journal.get(known.attemptId);
+      expect(
+        f.journal.cancelUnknown(
+          { ...identity, attemptId: known.attemptId, descriptorDigest: admitted.attempt.descriptorDigest },
+          () => {
+            throw new Error("Cannot fence known work");
+          },
+        ),
+      ).toBeNull();
+      expect(f.journal.get(known.attemptId)).toEqual(before);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("opaque repository identity, exact enterprise PR URL and SHA-256 tips survive journal reopen", () => {
   const f = fixture();
   try {

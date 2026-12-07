@@ -9,6 +9,7 @@ import {
   parseReviewAttemptDescriptor,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
   type ReviewAgentAttemptState,
+  type ReviewAgentCancelUnknownIdentity,
   type ReviewAgentDrainReceipt,
   type ReviewAgentMessage,
   type ReviewAgentResult,
@@ -168,6 +169,10 @@ export class ReviewAgentJournal {
         attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
         receipt_json TEXT NOT NULL
       ) STRICT;`);
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_unknown_fences (
+        attempt_id TEXT PRIMARY KEY,
+        receipt_json TEXT NOT NULL
+      ) STRICT;`);
       this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
       this.sqlite.close();
@@ -235,6 +240,8 @@ export class ReviewAgentJournal {
     laneLimit(limit);
     timestamp(now);
     return this.transaction(() => {
+      if (this.unknownFence(descriptor.attemptId))
+        throw new ReviewAgentJournalError("state", "Attempt launch admission is permanently closed");
       const existing = this.row(descriptor.attemptId);
       if (existing) {
         this.require(descriptor.attemptId, descriptorDigest);
@@ -292,6 +299,39 @@ export class ReviewAgentJournal {
     });
   }
 
+  private unknownFence(attemptId: string): ReviewAgentDrainReceipt | null {
+    const row = this.sqlite
+      .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_unknown_fences WHERE attempt_id=?")
+      .get(attemptId);
+    return row ? parseReviewAgentDrainReceipt(JSON.parse(row.receipt_json)) : null;
+  }
+  /** Persist a no-admission tombstone, never replacing a known journal attempt. */
+  cancelUnknown(
+    identity: ReviewAgentCancelUnknownIdentity,
+    fenceNative: () => ReviewAgentDrainReceipt | null,
+  ): ReviewAgentDrainReceipt | null {
+    parseReviewAgentMessage({ version: 1, type: "cancel_unknown", ...identity });
+    return this.transaction(() => {
+      if (this.row(identity.attemptId)) return null;
+      const existing = this.unknownFence(identity.attemptId);
+      const expected = { ...identity, evidence: "not_started" as const };
+      if (existing) {
+        if (canonicalizeJson(existing as unknown as JsonValue) !== canonicalizeJson(expected as unknown as JsonValue))
+          throw new ReviewAgentJournalError("identity_conflict", "Unknown fence conflicts with original identity");
+        return existing;
+      }
+      const receipt = fenceNative();
+      if (!receipt) return null;
+      parseReviewAgentDrainReceipt(receipt);
+      if (canonicalizeJson(receipt as unknown as JsonValue) !== canonicalizeJson(expected as unknown as JsonValue))
+        throw new ReviewAgentJournalError("identity_conflict", "Native fence conflicts with original identity");
+      this.sqlite
+        .query("INSERT INTO agent_unknown_fences VALUES (?,?)")
+        .run(identity.attemptId, canonicalizeJson(receipt as unknown as JsonValue));
+      return receipt;
+    });
+  }
+
   get(attemptId: string): ReviewAgentAttempt | null {
     const row = this.row(attemptId);
     return row === null ? null : this.snapshot(row);
@@ -323,7 +363,14 @@ export class ReviewAgentJournal {
       type: "reconcile_ack",
       attempts: attempts.map(({ attemptId, descriptorDigest }) => {
         const row = this.row(attemptId);
-        if (!row) return { attemptId, descriptorDigest, state: "unknown" as const, resultDigest: null };
+        if (!row) {
+          const receipt = this.unknownFence(attemptId);
+          if (receipt && receipt.descriptorDigest !== descriptorDigest)
+            throw new ReviewAgentJournalError("identity_conflict", "Unknown fence descriptor conflicts");
+          return receipt
+            ? { attemptId, descriptorDigest, state: "drained" as const, resultDigest: null, drainReceipt: receipt }
+            : { attemptId, descriptorDigest, state: "unknown" as const, resultDigest: null };
+        }
         this.require(attemptId, descriptorDigest);
         const receipt = this.sqlite
           .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")

@@ -8469,6 +8469,148 @@ test("local lane configuration accepts zero and rejects invalid limits without c
   }
 });
 
+test.each([
+  { version: 0, beforeCommit: true },
+  { version: 0, beforeCommit: false },
+  { version: 1, beforeCommit: false },
+  { version: 105, beforeCommit: false },
+  { version: 106, beforeCommit: true },
+  { version: 106, beforeCommit: false },
+])("fresh-install provenance survives a crash at schema $version beforeCommit=$beforeCommit", async ({
+  version,
+  beforeCommit,
+}) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-fresh-migration-crash-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
+         const transaction = ParangDatabase.prototype.transaction;
+         const currentVersion = (database) => database.sqlite.query("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get().version;
+         ParangDatabase.prototype.transaction = function (operation) {
+           const result = transaction.call(this, () => {
+             const result = operation();
+             if (${beforeCommit} && currentVersion(this) === ${version}) process.exit(73);
+             return result;
+           });
+           if (!${beforeCommit} && currentVersion(this) === ${version}) process.exit(73);
+           return result;
+         };
+         new ParangDatabase(process.env.PARANG_TEST_DATABASE_PATH);`,
+      ],
+      { env: { ...process.env, PARANG_TEST_DATABASE_PATH: path }, stdout: "pipe", stderr: "pipe" },
+    );
+    expect({ exitCode: child.exitCode, stderr: child.stderr.toString() }).toEqual({ exitCode: 73, stderr: "" });
+    const interrupted = new Database(path, { strict: true });
+    try {
+      if (version === 0 && beforeCommit) {
+        // The emptiness proof and migration history must either both commit or neither do.
+        expect(interrupted.query("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all()).toEqual([]);
+      } else {
+        expect(interrupted.query("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get()).toEqual({
+          version: beforeCommit ? version - 1 : version,
+        });
+      }
+      const provenance = interrupted
+        .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fresh_install_provenance'")
+        .get();
+      if (version === 0 && beforeCommit) {
+        expect(provenance).toBeNull();
+      } else if (version < 106 || beforeCommit) {
+        expect(provenance).not.toBeNull();
+        expect(interrupted.query("SELECT version FROM fresh_install_provenance").all()).toEqual([{ version: 106 }]);
+        expect(
+          interrupted.query("SELECT name FROM sqlite_master WHERE name = 'compute_environments'").get(),
+        ).toBeNull();
+      } else {
+        expect(provenance).toBeNull();
+        expect(interrupted.query("SELECT lane_limit FROM compute_environments WHERE id = 'local'").get()).toEqual({
+          lane_limit: 3,
+        });
+        expect(
+          interrupted.query("SELECT held FROM compute_admission_holds WHERE reason = 'local_confirmation'").get(),
+        ).toEqual({ held: 0 });
+        // A crash after 106 cannot replay the fresh default over an operator's decision.
+        interrupted.exec(
+          "UPDATE compute_environments SET lane_limit = 0 WHERE id = 'local'; " +
+            "UPDATE compute_admission_holds SET held = 1 WHERE reason = 'local_confirmation';",
+        );
+      }
+    } finally {
+      interrupted.close();
+    }
+    const restarted = new ParangDatabase(path);
+    try {
+      const consumed = version === 106 && !beforeCommit;
+      expect(restarted.sqlite.query("SELECT lane_limit FROM compute_environments WHERE id = 'local'").get()).toEqual({
+        lane_limit: consumed ? 0 : 3,
+      });
+      expect(
+        restarted.sqlite.query("SELECT held FROM compute_admission_holds WHERE reason = 'local_confirmation'").get(),
+      ).toEqual({ held: consumed ? 1 : 0 });
+      expect(
+        restarted.sqlite.query("SELECT name FROM sqlite_master WHERE name = 'fresh_install_provenance'").get(),
+      ).toBeNull();
+      expect(restarted.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  undefined,
+  0,
+])("schema105 without fresh-install provenance preserves zero local capacity and holds (saved=%s)", async (saved) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-existing-migration-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const legacy = new Database(path, { strict: true });
+    try {
+      legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+      for (const migration of migrations.filter((candidate) => candidate.version <= 105)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, "2000-01-01T00:00:00.000Z");
+      }
+      if (saved !== undefined)
+        legacy.query("INSERT INTO dashboard_settings VALUES (1, ?, ?)").run(saved, "2000-01-01T00:00:00.000Z");
+    } finally {
+      legacy.close();
+    }
+    for (let restart = 0; restart < 2; restart++) {
+      const database = new ParangDatabase(path);
+      try {
+        expect(database.sqlite.query("SELECT lane_limit FROM compute_environments WHERE id = 'local'").get()).toEqual({
+          lane_limit: 0,
+        });
+        expect(
+          database.sqlite.query("SELECT reason FROM compute_admission_holds WHERE held = 1 ORDER BY reason").all(),
+        ).toEqual(
+          saved === 0
+            ? [{ reason: "local_confirmation" }, { reason: "operator_pause" }]
+            : [{ reason: "local_confirmation" }],
+        );
+        expect(
+          database.sqlite.query("SELECT name FROM sqlite_master WHERE name = 'fresh_install_provenance'").get(),
+        ).toBeNull();
+      } finally {
+        database.close();
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a fresh database retains a durable zero local lane limit, revision and timestamp after reopen", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-zero-local-lanes-"));
   const path = join(root, "parang.sqlite");

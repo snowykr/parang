@@ -32,7 +32,6 @@ import {
 } from "../review/analysis.js";
 import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
 import {
-  assertCheckoutPolicyBlock,
   type CheckoutPolicyNoticeClaim,
   type CheckoutPolicyNoticePublisher,
   makeAutoSelfReviewEpoch,
@@ -92,6 +91,7 @@ import {
   RemoteReviewEnvironmentError,
   RemoteReviewOutcomeError,
   RemoteReviewSourceFetchError,
+  verifyRemoteCheckoutPolicyBlock,
 } from "./remote-review-compute.js";
 import { type RetainedRepositoryEvidence, releaseRepositoryEvidence } from "./repository-object-cache.js";
 import { type ReviewAgentResult, reviewAgentResultDigest } from "./review-agent-protocol.js";
@@ -1971,6 +1971,7 @@ async function createProductionRoleRuntime(
       const attemptId = job.claimToken;
       const remote = job.environmentId !== undefined && job.environmentId !== "local";
       let remoteEvidence: RetainedRepositoryEvidence | undefined;
+      let remotePolicyEvidenceDrained = true;
       let remoteDelivery: RemoteReviewDelivery | undefined;
       let remoteResult: ReviewAgentResult | undefined;
       const worktreeName = controllerWorktreeName({
@@ -2285,6 +2286,24 @@ async function createProductionRoleRuntime(
                 if (error instanceof RemoteReviewEnvironmentError) throw error;
                 throw new RemoteReviewEnvironmentError("Remote compute transport failed", { cause: error });
               });
+              if (result.kind === "checkout_policy_blocked") {
+                let checkoutPolicyBlock: Awaited<ReturnType<typeof verifyRemoteCheckoutPolicyBlock>>;
+                try {
+                  checkoutPolicyBlock = await verifyRemoteCheckoutPolicyBlock({
+                    attemptId,
+                    headSha: job.headSha,
+                    baseSha: job.baseSha,
+                    source: remoteEvidence!,
+                    block: result.checkoutPolicyBlock,
+                    runner,
+                    signal: reviewAborter.signal,
+                  });
+                } catch (error) {
+                  if (isReviewObjectDrainUnresolved(error)) remotePolicyEvidenceDrained = false;
+                  throw error;
+                }
+                throw new RemoteReviewOutcomeError({ kind: "checkout_policy_blocked", checkoutPolicyBlock });
+              }
               if (result.kind !== "analysis_completed") throw new RemoteReviewOutcomeError(result);
               const delivery = result.delivery;
               if (
@@ -2413,7 +2432,6 @@ async function createProductionRoleRuntime(
                   return deferredAnalysis(error);
                 if (outcome.kind === "pr_checkout_rejected")
                   return detailFailure("pr_checkout_rejected", outcome.reason, "runtime_failure");
-                assertCheckoutPolicyBlock(outcome.checkoutPolicyBlock);
                 const detail = { phase: "controller", code: "checkout_policy_blocked" } as const;
                 return {
                   detail,
@@ -2954,7 +2972,7 @@ async function createProductionRoleRuntime(
           });
         } finally {
           try {
-            if (remoteEvidence !== undefined) {
+            if (remoteEvidence !== undefined && remotePolicyEvidenceDrained) {
               // An aborted transport promise is not controller Git drain proof.
               // Leave the durable generation pin intact when preparation cannot
               // prove native descendant/output drain.

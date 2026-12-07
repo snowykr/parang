@@ -11,6 +11,7 @@ import {
 } from "../github-user/types.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
+import { isVerifiedRemoteCheckoutPolicyBlock } from "../runtime/remote-review-compute.js";
 import { agentWorktreeMarker } from "../runtime/review-agent-protocol.js";
 import { ComputeEnvironmentStore } from "./compute-environments.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
@@ -8268,9 +8269,17 @@ export class RepositoryWork extends RepositoryLifecycle {
         remote_custody_id: string | null;
       };
       if (assignment && assignment.environment_id !== "local") {
-        // Select only durable authenticated custody, never a path supplied by the
-        // result. The negative receipt supplies the exact bounded block bytes;
-        // its claim, original agent identity and descriptor bind the host marker.
+        if (
+          !isVerifiedRemoteCheckoutPolicyBlock(block, {
+            attemptId: claimToken,
+            headSha: job.head_sha,
+            baseSha: job.base_sha!,
+          })
+        )
+          throw new Error("checkout block requires independent controller policy verification");
+        // ACK custody alone is not policy authority. The controller-verified
+        // block must also match the durable authenticated negative receipt and
+        // the original assignment's host marker.
         const remoteRows = this.database.sqlite
           .query<
             { custody_id: string; marker_digest: string; environment_id: string; descriptor_digest: string },

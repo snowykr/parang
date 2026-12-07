@@ -80,6 +80,7 @@ export function parseReviewAgentDrainReceipt(value: unknown): ReviewAgentDrainRe
   member(receipt.evidence, ["supervisor_drained", "not_started"]);
   return value as ReviewAgentDrainReceipt;
 }
+export type ReviewAgentCancelUnknownIdentity = Omit<ReviewAgentDrainReceipt, "evidence">;
 type Versioned<T> = Readonly<T & { version: 1 }>;
 export interface ReviewWorktreeIdentity extends AttemptIdentity {
   readonly environmentId: string;
@@ -150,6 +151,13 @@ export type ReviewAgentMessage =
       AttemptIdentity & { type: "cancel_ack"; state: ReviewAgentAttemptState; drainReceipt?: ReviewAgentDrainReceipt }
     >
   | Versioned<AttemptIdentity & { type: "cancel"; reason: "stop" | "deadline" | "claim_revoked" | "reconcile" }>
+  | Versioned<ReviewAgentCancelUnknownIdentity & { type: "cancel_unknown" }>
+  | Versioned<
+      ReviewAgentCancelUnknownIdentity & {
+        type: "cancel_unknown_ack";
+        drainReceipt: ReviewAgentDrainReceipt | null;
+      }
+    >
   | Versioned<
       AttemptIdentity & {
         type: "heartbeat";
@@ -471,6 +479,27 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
           receipt.descriptorDigest !== record.descriptorDigest
         )
           fail("Drain receipt does not match drained attempt");
+      }
+      break;
+    }
+    case "cancel_unknown":
+    case "cancel_unknown_ack": {
+      scoped([
+        "environmentId",
+        "agentId",
+        "agentIncarnation",
+        ...(record.type === "cancel_unknown_ack" ? ["drainReceipt"] : []),
+      ]);
+      for (const key of ["environmentId", "agentId", "agentIncarnation"]) identity(record[key]);
+      if (record.type === "cancel_unknown_ack" && record.drainReceipt !== null) {
+        const receipt = parseReviewAgentDrainReceipt(record.drainReceipt);
+        if (
+          receipt.evidence !== "not_started" ||
+          ["attemptId", "descriptorDigest", "environmentId", "agentId", "agentIncarnation"].some(
+            (key) => receipt[key as keyof ReviewAgentDrainReceipt] !== record[key],
+          )
+        )
+          fail("Cancel-unknown receipt conflicts with original identity");
       }
       break;
     }

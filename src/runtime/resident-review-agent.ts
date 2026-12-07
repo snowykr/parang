@@ -11,6 +11,7 @@ import {
   parseReviewAgentMessage,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_SOURCE_BYTES,
+  type ReviewAgentCancelUnknownIdentity,
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
@@ -115,6 +116,7 @@ export interface ResidentReviewAgentOptions {
   recoverDrainProof?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   /** Original live executor only: durably and irrevocably close native launch admission. */
   fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
+  cancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
   /** Monotonic test clock; never derived from peer wall clocks. */
   now?: () => number;
 }
@@ -243,6 +245,7 @@ export class ResidentReviewAgent {
           if (
             message.type === "authorize" ||
             message.type === "cancel" ||
+            message.type === "cancel_unknown" ||
             message.type === "reconcile" ||
             message.type === "result_ack" ||
             message.type === "worktree_release"
@@ -637,7 +640,31 @@ export class ResidentReviewAgent {
         run.authorizedUntil = this.now() + message.authorizationMs;
         return;
       }
+      case "cancel_unknown": {
+        if (
+          message.environmentId !== this.options.environmentId ||
+          message.agentId !== this.options.agentId ||
+          message.agentIncarnation !== this.options.agentIncarnation
+        )
+          throw new Error("Cancel-unknown is not addressed to the original resident incarnation");
+        const { attemptId, descriptorDigest, environmentId, agentId, agentIncarnation } = message;
+        const identity = { attemptId, descriptorDigest, environmentId, agentId, agentIncarnation };
+        const drainReceipt = this.journal.cancelUnknown(identity, () => this.options.cancelUnknown?.(identity) ?? null);
+        this.send(socket, { version: 1, type: "cancel_unknown_ack", ...identity, drainReceipt });
+        return;
+      }
       case "cancel": {
+        if (!this.journal.get(message.attemptId)) {
+          // A generic cancel cannot prove that an unknown attempt never started.
+          this.send(socket, {
+            version: 1,
+            type: "cancel_ack",
+            attemptId: message.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            state: "unresolved",
+          });
+          return;
+        }
         this.exact(message.attemptId, message.descriptorDigest);
         const attempt = this.journal.cancel(message.attemptId, message.descriptorDigest);
         this.running.get(message.attemptId)?.abort.abort(new Error("Execution authorization cancelled"));

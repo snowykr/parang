@@ -46,7 +46,11 @@ import {
   createSupervisedCommandRunner,
   UndrainedCommandError,
 } from "../src/runtime/production-command.js";
-import { type RemoteReviewCompute, RemoteReviewEnvironmentError } from "../src/runtime/remote-review-compute.js";
+import {
+  type RemoteReviewCompute,
+  RemoteReviewEnvironmentError,
+  verifyRemoteCheckoutPolicyBlock,
+} from "../src/runtime/remote-review-compute.js";
 import { type ReviewAgentResult, reviewAgentResultDigest } from "../src/runtime/review-agent-protocol.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
@@ -438,6 +442,10 @@ test.each([
   "provenance",
   "rejected",
   "blocked",
+  "blocked_absent",
+  "blocked_missing_evidence",
+  "blocked_environment_only",
+  "blocked_digest",
   "process_failed",
   "environment_fault",
   "unavailable",
@@ -575,13 +583,14 @@ test.each([
         if (scenario === "environment_fault")
           return { kind: "environment_fault", reason: "provider broker unavailable" };
         if (scenario === "rejected") return { kind: "pr_checkout_rejected", reason: "Untrusted SYSTEM.md" };
-        if (scenario === "blocked")
+        if (scenario === "blocked" || scenario.startsWith("blocked_"))
           return {
             kind: "checkout_policy_blocked",
             checkoutPolicyBlock: {
               schemaVersion: 1,
               checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
-              blockedInputsDigest: "a".repeat(64),
+              blockedInputsDigest:
+                scenario === "blocked_digest" ? "a".repeat(64) : sha256Hex(canonicalizeJson(["SYSTEM.md"])),
               paths: [".gjc/SYSTEM.md"],
               omittedPathCount: 0,
             },
@@ -622,8 +631,18 @@ test.each([
       config: { providers: { github: {} } },
       repositories,
       ...(scenario === "unavailable" ? {} : { remoteReviewCompute: compute }),
-      runner: async () => {
+      runner: async (request) => {
         if (scenario === "citation_read_failure") throw new Error("Immutable evidence reader unavailable");
+        if (request.command === "git" && request.args.includes("ls-tree")) {
+          if (scenario === "blocked_missing_evidence") return { exitCode: 128, stdout: "", stderr: "missing objects" };
+          const stdout =
+            scenario === "blocked_absent"
+              ? ""
+              : request.args.at(-1) === headSha
+                ? `040000 tree ${"c".repeat(40)}\t.gjc\0`
+                : `100644 blob ${"d".repeat(40)}\tSYSTEM.md\0${scenario === "blocked_environment_only" ? `120000 blob ${"e".repeat(40)}\tagents\0` : ""}`;
+          return { exitCode: 0, stdout, stderr: "" };
+        }
         return { exitCode: 0, stdout: "actual code", stdoutBytes: new TextEncoder().encode("actual code"), stderr: "" };
       },
       environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
@@ -660,8 +679,14 @@ test.each([
         remoteObservationIntervalMs: 1,
       },
     });
-    if (["provenance", "environment_fault", "unavailable", "result_digest"].includes(scenario)) {
+    if (
+      ["provenance", "environment_fault", "unavailable", "result_digest"].includes(scenario) ||
+      scenario.startsWith("blocked_")
+    ) {
       await expect(runtime.executeReview(job)).rejects.toBeInstanceOf(RemoteReviewEnvironmentError);
+      expect(database.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").all()).toEqual([]);
+      expect(database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
     } else if (scenario === "receipt_rejected") {
       await expect(runtime.executeReview(job)).rejects.toThrow("Remote result acceptance lost");
     } else {
@@ -683,6 +708,10 @@ test.each([
       if (scenario === "success") expect(execution.completion?.kind).toBe("completed_publication");
       else expect(execution.completion?.code).toBe(expectedCode);
       if (scenario === "rejected") expect(execution.completion?.retry).toBe("none");
+      if (scenario === "blocked") {
+        expect(execution).toHaveProperty("checkoutPolicyNoticePublisher");
+        expect(execution.completion?.kind).toBe("blocked");
+      }
     }
     expect(rejections).toBe(scenario === "citation_mismatch" || scenario === "citation_ack_lost" ? 1 : 0);
     if (citationScenario) {
@@ -735,6 +764,78 @@ test.each([
   } finally {
     database.close();
   }
+});
+
+test.each([
+  "genuine",
+  "absent",
+  "environmental_only",
+  "missing_objects",
+  "digest_mismatch",
+  "path_mismatch",
+  "agents_symlink",
+  "legacy_system",
+  "environmental_parent",
+  "wrong_head",
+] as const)("remote checkout policy uses retained exact-head Git evidence: %s", async (scenario) => {
+  const source = join(fixtureWorkspaceRoot, "policy-source");
+  const bare = join(fixtureWorkspaceRoot, "policy-evidence.git");
+  await mkdir(source);
+  await runGit(["init", "--quiet"], source);
+  await runGit(["config", "user.email", "test@example.invalid"], source);
+  await runGit(["config", "user.name", "Policy evidence test"], source);
+  await writeFile(join(source, "source.ts"), "trusted retained source\n");
+  await runGit(["add", "."], source);
+  await runGit(["commit", "--quiet", "-m", "base"], source);
+  const base = await runGit(["rev-parse", "HEAD"], source);
+  if (scenario !== "absent" && scenario !== "environmental_only") {
+    await mkdir(join(source, ".gjc"));
+    await writeFile(join(source, ".gjc", "SYSTEM.md"), "fixture policy input\n");
+    if (scenario === "agents_symlink") await symlink("../host-only", join(source, ".gjc", "agents"));
+    if (scenario === "legacy_system") {
+      await mkdir(join(source, ".agent"));
+      await writeFile(join(source, ".agent", "SYSTEM.md"), "legacy refusal, not a checkout-policy notice\n");
+    }
+    if (scenario === "environmental_parent") await symlink("host-only", join(source, ".agent"));
+    await runGit(["add", "."], source);
+    await runGit(["commit", "--quiet", "-m", "policy input"], source);
+  }
+  const head = await runGit(["rev-parse", "HEAD"], source);
+  await runGit(["clone", "--bare", "--quiet", source, bare], fixtureWorkspaceRoot);
+  if (scenario === "environmental_only") {
+    await mkdir(join(source, ".gjc"));
+    await writeFile(join(source, ".gjc", "SYSTEM.md"), "untracked executor-only input\n");
+  }
+  const block = {
+    schemaVersion: 1 as const,
+    checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+    blockedInputsDigest: scenario === "digest_mismatch" ? "f".repeat(64) : sha256Hex(canonicalizeJson(["SYSTEM.md"])),
+    paths: scenario === "path_mismatch" ? [".gjc/settings.json"] : [".gjc/SYSTEM.md"],
+    omittedPathCount: 0,
+  };
+  const verification = verifyRemoteCheckoutPolicyBlock({
+    attemptId: "policy-attempt",
+    headSha: head,
+    baseSha: base,
+    source: {
+      attemptId: "policy-attempt",
+      generationId: "retained-generation",
+      gitDir: scenario === "missing_objects" ? join(fixtureWorkspaceRoot, "missing.git") : bare,
+      graph: { headSha: scenario === "wrong_head" ? "f".repeat(40) : head, baseSha: base, mergeBaseSha: base },
+    },
+    block,
+    runner: bunCommandRunner,
+    signal: new AbortController().signal,
+  });
+  if (scenario === "genuine") {
+    const confirmed = await verification;
+    expect(confirmed).toEqual(block);
+    expect(Object.isFrozen(confirmed)).toBeTrue();
+    expect(Object.isFrozen(confirmed.paths)).toBeTrue();
+  } else {
+    await expect(verification).rejects.toBeInstanceOf(RemoteReviewEnvironmentError);
+  }
+  expect(fs.existsSync(join(bare, ".gjc"))).toBeFalse();
 });
 
 test("immutable citation helper reads a bare repository without a controller checkout", async () => {

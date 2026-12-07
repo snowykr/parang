@@ -232,6 +232,8 @@ On the deployment host the CLI needs no setup: `parang status`, `parang review .
 
 ### Compute environment commands
 
+**SSH-only controller prerequisite:** install the OpenSSH client on the Linux controller host running the review worker (Debian/Ubuntu: `sudo apt-get install openssh-client`). SSH environments require `/usr/bin/ssh` and `/usr/bin/ssh-keyscan`; Local reviews do not. A missing-binary diagnostic names the required path: install or repair the client on the controller, then use `env test` or `env retry` with the current revision. Host-key verification, authentication and network failures are separate problems; installing the client does not approve a host key or relax pinned verification.
+
 ```text
 parang env list
 parang env show <id>
