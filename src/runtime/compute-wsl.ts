@@ -133,7 +133,10 @@ export function selectComputeExecution(
 }
 
 function windowsArgument(value: string): string {
-  // CommandLineToArgvW/CRT quoting, independent of the remote DefaultShell.
+  // wsl.exe examines the raw command line: quoting a simple --distribution
+  // makes it a Linux command, and quoting Ubuntu can make the quotes part of its name.
+  if (value.length > 0 && !/[\s"]/u.test(value)) return value;
+  // This command line goes to ProcessStartInfo, not to a Windows shell.
   return `"${value.replace(/(\\*)"/gu, '$1$1\\"').replace(/(\\+)$/u, "$1$1")}"`;
 }
 

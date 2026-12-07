@@ -214,6 +214,9 @@ test("both Windows DefaultShell variants encode fixed bootstrap tokens while pre
 });
 
 test("read-only WSL probe has fixed commands and the same tested Windows argument encoding", () => {
+  expect(bootstrapArguments(buildComputeWslProbeCommand("Ubuntu")).script).toContain(
+    "$s.Arguments='--distribution Ubuntu --exec /bin/sh -c ",
+  );
   const distribution = "Ubuntu 中文 ' & literal";
   const probe = bootstrapArguments(buildComputeWslProbeCommand(distribution));
   expect(probe.arguments).toEqual([
