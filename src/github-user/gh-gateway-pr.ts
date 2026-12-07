@@ -576,14 +576,14 @@ export async function getCoherentPullRequestObservation(
   if (after.isDraft !== before.isDraft) {
     throw new CoherentPullRequestObservationError("draft_drift");
   }
-  let afterDescription: DescriptionObservationV1;
+  let afterDigest: string | undefined;
   try {
-    afterDescription = descriptionObservation(after);
+    afterDigest = descriptionObservation(after).observedDescriptionDigest;
   } catch {
-    throw new CoherentPullRequestObservationError("description_drift");
+    // A description that no longer projects has changed too.
   }
-  if (afterDescription.observedDescriptionDigest !== description.observedDescriptionDigest) {
-    throw new CoherentPullRequestObservationError("description_drift");
+  if (afterDigest !== description.observedDescriptionDigest) {
+    throw new CoherentPullRequestObservationError("description_drift", after.baseRefOid);
   }
 
   return Object.freeze({

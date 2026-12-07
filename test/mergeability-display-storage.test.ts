@@ -1192,6 +1192,13 @@ describe("a read that says nothing about the conflict", () => {
       for (const pr of [2, 3, 4])
         expect(row(pr)).toMatchObject({ mergeability: null, observed_at: now, expires_at: stamp, mergeable: 0 });
 
+      // A value that is not a commit id says nothing about the base, as no value does.
+      expect(
+        f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(1), lifetimeMs, {
+          baseSha: "not-a-commit",
+        }),
+      ).toBe("kept");
+      expect(observation(1)).toEqual(observed);
       // A read that saw another base clears a conflict found against the old one.
       const other = fixture();
       other.request();

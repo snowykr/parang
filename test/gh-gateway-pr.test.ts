@@ -8,6 +8,7 @@ import {
   getPullRequestRestChecks,
   listOpenPullRequests,
 } from "../src/github-user/gh-gateway-pr.js";
+import { MAX_PR_BODY_BYTES } from "../src/github-user/pr-intent.js";
 import type { CommandResult } from "../src/github-user/types.js";
 import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../src/runtime/production-command.js";
 
@@ -108,14 +109,18 @@ test.each([
   }
 });
 
+// A description change carries the base both reads reported, so a display row can still
+// be checked against it; the other kinds carry none.
 test.each([
-  ["headRefOid", "c".repeat(40), "head_drift"],
-  ["baseRefOid", "c".repeat(40), "base_drift"],
-  ["title", "Changed PR title", "description_drift"],
-  ["body", "Changed PR body", "description_drift"],
-  ["state", "CLOSED", "state_drift"],
-  ["isDraft", true, "draft_drift"],
-] as const)("mergeability transitions do not bypass coherent %s guard", async (field, value, code) => {
+  ["headRefOid", "c".repeat(40), "head_drift", undefined],
+  ["baseRefOid", "c".repeat(40), "base_drift", undefined],
+  ["title", "Changed PR title", "description_drift", BASE_SHA],
+  ["body", "Changed PR body", "description_drift", BASE_SHA],
+  // A body edited past the observation limit no longer projects: a change all the same.
+  ["body", "x".repeat(MAX_PR_BODY_BYTES + 1), "description_drift", BASE_SHA],
+  ["state", "CLOSED", "state_drift", undefined],
+  ["isDraft", true, "draft_drift", undefined],
+] as const)("mergeability transitions do not bypass coherent %s guard", async (field, value, code, baseSha) => {
   let reads = 0;
   let checkReads = 0;
   await expect(
@@ -139,7 +144,7 @@ test.each([
         return [];
       },
     ),
-  ).rejects.toMatchObject({ kind: code, diagnosticCode: code });
+  ).rejects.toMatchObject({ kind: code, diagnosticCode: code, baseSha });
   expect(reads).toBe(2);
   expect(checkReads).toBe(1);
 });

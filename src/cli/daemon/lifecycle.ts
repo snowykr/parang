@@ -875,11 +875,16 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     return [...heads.values()];
   };
   // After a read that stored nothing about the head: the runtime has already cleared what
-  // its read said no longer holds, so a conflict still on the card is left to its stamp.
-  const clearCapturedDisplay = (authority: WaitingMergeabilityAuthority | undefined): void => {
+  // its read said no longer holds, so a conflict still on the card is left to its stamp, unless
+  // it was found against another base than `baseSha`, the one a discarded read saw.
+  const clearCapturedDisplay = (authority: WaitingMergeabilityAuthority | undefined, baseSha?: string): void => {
     if (!authority) return;
     try {
-      repositories.clearWaitingMergeabilityUnlessConflictCurrent(authority, displayLifetimeMs);
+      repositories.clearWaitingMergeabilityUnlessConflictCurrent(
+        authority,
+        displayLifetimeMs,
+        baseSha === undefined ? {} : { baseSha },
+      );
     } catch (error) {
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
@@ -934,6 +939,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               entry.pending.headSha,
             ),
           );
+          // The base each sibling's read saw, for the reads a failed group discards.
+          const seenBases: (string | undefined)[] = [];
           try {
             for (const entry of eligible)
               refreshedExactHeads.add(
@@ -943,7 +950,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             const refreshed = manualPending
               ? new Map(
                   await Promise.all(
-                    eligible.map(async (entry) => {
+                    eligible.map(async (entry, index) => {
                       const observation = await runtime.refreshCi(
                         entry.repository,
                         entry.pending.pullRequestNumber,
@@ -951,6 +958,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                         entry.pending.requestAuthority === "manual",
                         read,
                       );
+                      seenBases[index] = observation?.baseSha;
                       return [
                         `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
                         observation,
@@ -967,6 +975,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                   read,
                 );
             if (stopped) break;
+            for (const [index, entry] of eligible.entries())
+              seenBases[index] = refreshed.get(
+                `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
+              )?.baseSha;
             for (const [index, entry] of eligible.entries()) {
               const observation = refreshed.get(
                 `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
@@ -979,7 +991,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             // Promise.all can discard successful siblings, so none of their reads
             // counts: settle only the original independent captures, as after a read
             // that said nothing, and never recapture buffered results.
-            for (const authority of displayAuthorities) clearCapturedDisplay(authority);
+            for (const [index, authority] of displayAuthorities.entries())
+              clearCapturedDisplay(authority, seenBases[index]);
             repositoryFailed(eligible[0]!.pending.repositoryId, "ci", error);
             failed.add(eligible[0]!.pending.repositoryId);
           }
@@ -1000,6 +1013,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           pending.pullRequestNumber,
           pending.headSha,
         );
+        // The base the read saw, for an observation that is not stored.
+        let observedBase: string | undefined;
         try {
           const observation = await runtime.refreshCi(
             policyRepository(repository),
@@ -1008,6 +1023,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             pending.requestAuthority === "manual",
             read,
           );
+          observedBase = observation?.baseSha;
           if (stopped) break;
           if (!observation) {
             clearCapturedDisplay(displayAuthority);
@@ -1022,7 +1038,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           }
           await applyCiObservation(policyRepository(repository), pending, observation);
         } catch (error) {
-          clearCapturedDisplay(displayAuthority);
+          clearCapturedDisplay(displayAuthority, observedBase);
           repositoryFailed(pending.repositoryId, "ci", error);
           failed.add(pending.repositoryId);
         }

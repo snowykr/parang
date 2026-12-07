@@ -4185,7 +4185,8 @@ export class RepositoryWork extends RepositoryLifecycle {
    * conflict against another base included, is cleared as `clearWaitingMergeabilityIfCurrent`
    * clears it.
    *
-   * `read.baseSha` is the base the read saw, when it saw one.
+   * `read.baseSha` is the base the read saw, when it saw one; a value that is not a commit id
+   * says nothing.
    */
   clearWaitingMergeabilityUnlessConflictCurrent(
     authority: WaitingMergeabilityAuthority,
@@ -4195,10 +4196,14 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
       const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
+      const seenBase =
+        read.baseSha !== undefined && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(read.baseSha)
+          ? read.baseSha.toLowerCase()
+          : undefined;
       if (
         display?.mergeability === "CONFLICTING" &&
         mergeabilityDisplayCurrent(display, Date.now()) &&
-        (read.baseSha === undefined || display.base_sha === read.baseSha.toLowerCase())
+        (seenBase === undefined || display.base_sha === seenBase)
       ) {
         this.database.sqlite
           .query(`UPDATE pull_request_mergeability_display_v1 SET

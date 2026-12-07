@@ -90,6 +90,7 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
   let duringRead = () => {};
   let mergeable = pullRequest.mergeable;
   let failure: Error | undefined;
+  let checksFailure: Error | undefined;
   let readTakesMs = 0;
   let base = baseSha;
   const gateway = {
@@ -103,6 +104,7 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
     getCoherentPullRequestObservation: async () => {
       duringRead();
       if (failure) throw failure;
+      if (checksFailure) throw checksFailure;
       return {
         pullRequest: { ...pullRequest, baseRefOid: base, mergeable },
         checks: [{ name: "CI", state: "PENDING", bucket: "pending", running: false, link: null }],
@@ -148,6 +150,10 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
     /** Every later read of the pull request throws `error`; undefined lets them succeed again. */
     failReads: (error: Error | undefined) => {
       failure = error;
+    },
+    /** Every later read of the head's checks throws `error`; a read of the pull request alone still succeeds. */
+    failChecksReads: (error: Error | undefined) => {
+      checksFailure = error;
     },
     /** The pull request is retargeted: every later read reports `sha` as its base. */
     retarget: (sha: string) => {
@@ -668,7 +674,8 @@ const silentReads: readonly {
   ...(["description_drift"] as const).map((kind: CoherentPullRequestObservationFailure) => ({
     name: `the pull request changes during the read (${kind})`,
     silence: (fixture: Awaited<ReturnType<typeof conflictingRequestFixture>>) =>
-      fixture.failReads(new CoherentPullRequestObservationError(kind)),
+      // As GitHub's reads report it: both reads of the pull request saw the same base.
+      fixture.failReads(new CoherentPullRequestObservationError(kind, baseSha)),
     restore: (fixture: Awaited<ReturnType<typeof conflictingRequestFixture>>) => fixture.failReads(undefined),
   })),
 ];
@@ -858,3 +865,114 @@ test("a late CI read that saw another base removes a conflict found against the 
     await stop();
   }
 });
+
+// A read that says nothing about the conflict can still have seen the pull request's base.
+// A request card has no review job to pin the base, so the read's base is what tells a
+// conflict found against an earlier base from the current one.
+const retargetedBase = "d".repeat(40);
+test("a description change during the read removes a conflict found against the base the pull request had before it was retargeted", async () => {
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  await fixture.readCi();
+  // Only the pass's CI read reads the head: a display read would find the new conflict.
+  const stop = startDaemonLifecycle(fixture.repositories, {
+    reconciliationIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+    refreshCi: fixture.runtime.refreshCi,
+    refreshCiBatch: fixture.runtime.refreshCiBatch!,
+  });
+  try {
+    await stop.startupReady;
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    fixture.retarget(retargetedBase);
+    fixture.failReads(new CoherentPullRequestObservationError("description_drift", retargetedBase));
+    setSystemTime(new Date(start + DEFAULT_POLL_INTERVAL_MS));
+    await stop.refresh();
+    expect(fixture.cardKind()).toBe("REQUESTED_AWAITING_CI");
+  } finally {
+    await stop();
+  }
+});
+
+for (const [name, readBase, kept] of [
+  ["the base the conflict was found against", baseSha, true],
+  ["another base", retargetedBase, false],
+] as const)
+  test(`a single CI read that reads the pull request against ${name} and then fails to read the checks ${kept ? "keeps" : "removes"} the conflict found before`, async () => {
+    setSystemTime(new Date("2026-12-05T00:00:00.000Z"));
+    const fixture = await conflictingRequestFixture();
+    await fixture.readCi();
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    // As a manual review's head is read: the pull request first, then its checks.
+    fixture.retarget(readBase);
+    fixture.failChecksReads(new Error("fixture GitHub checks read failed: HTTP 502"));
+    await expect(
+      fixture.runtime.refreshCi(repository, 7, headSha, false, { waitingMergeabilityLifetimeMs: DEFAULT_LIFETIME_MS }),
+    ).rejects.toThrow("HTTP 502");
+    expect(fixture.cardKind()).toBe(kept ? "CONFLICTING" : "REQUESTED_AWAITING_CI");
+  });
+
+for (const [name, readBase, kept] of [
+  ["the base the conflict was found against", baseSha, true],
+  ["another base", retargetedBase, false],
+] as const)
+  test(`a batch that fails after it read a pull request against ${name} ${kept ? "keeps" : "removes"} the conflict found before`, async () => {
+    const database = new ParangDatabase(":memory:");
+    databases.push(database);
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    for (const number of [7, 8])
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha,
+        source: "poll",
+        requestedAt: requestEpoch,
+        requestEpoch,
+        requestAuthority: "assignment",
+      });
+    let base = baseSha;
+    const read = (number: number) => ({ ...pullRequest, number, baseRefOid: base });
+    const gateway = {
+      verifyUser: async () => ({ id: "101", login: "reviewer" }),
+      getPullRequest: async (input: { number: number }) => read(input.number),
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestEpoch }],
+      getPullRequestReviews: async () => [],
+      getCoherentPullRequestObservation: async (input: { number: number }) => {
+        // The batch reads #7, then fails on #8 and discards what it read of #7.
+        if (input.number === 8) throw new Error("fixture GitHub read failed: HTTP 502");
+        return {
+          pullRequest: read(input.number),
+          checks: [{ name: "CI", state: "PENDING", bucket: "pending", running: false, link: null }],
+          description: createDescriptionObservationV1(pullRequest),
+          mergeabilityObservedAt: new Date().toISOString(),
+        };
+      },
+    } as unknown as GhGateway;
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const card = () =>
+      repositories
+        .dashboardStatus()
+        .cards.find((candidate) => candidate.repositoryId === repository.id && candidate.pullRequestNumber === 7)?.kind;
+    const observation = await runtime.refreshCi(repository, 7, headSha);
+    if (!observation) throw new Error("expected a CI observation of the requested head");
+    processCiObservation(repositories, observation);
+    expect(card()).toBe("CONFLICTING");
+    base = readBase;
+    await expect(
+      runtime.refreshCiBatch!(
+        repository,
+        [
+          { pullRequestNumber: 7, headSha },
+          { pullRequestNumber: 8, headSha },
+        ],
+        { waitingMergeabilityLifetimeMs: DEFAULT_LIFETIME_MS },
+      ),
+    ).rejects.toThrow("HTTP 502");
+    expect(card()).toBe(kept ? "CONFLICTING" : "REQUESTED_AWAITING_CI");
+  });
