@@ -567,8 +567,10 @@ export class ResidentReviewAgent {
           if (attempt.state !== "drained" && !known.has(attempt.descriptor.attemptId))
             identities.push({ attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest });
         if (identities.length > 256) throw new Error("Reconciliation snapshot exceeds bound");
-        this.send(socket, this.journal.reconcile(identities));
+        // A durable negative receipt can settle directly from reconcile_ack,
+        // before result replay. Send custody first so the controller can persist it.
         this.publishCustody(socket);
+        this.send(socket, this.journal.reconcile(identities));
         for (const result of this.journal.pendingResults(this.options.environmentId)) this.send(socket, result);
         return;
       }

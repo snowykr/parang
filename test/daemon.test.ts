@@ -1808,7 +1808,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
 
         database = new ParangDatabase(path);
         repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(107);
+        expect(SCHEMA_VERSION).toBe(108);
         expect(repositories.computeEnvironments.admissionHold().reasons).toContain("local_confirmation");
         const local = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3 });

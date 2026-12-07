@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import type { AgentReviewExecutor } from "../src/runtime/agent-review-execution.js";
-import { agentWorktreeMarker, agentWorktreeMarkerName } from "../src/runtime/agent-worktree-custody.js";
+import { agentWorktreeMarkerName } from "../src/runtime/agent-worktree-custody.js";
 import {
   ensurePrivateAgentRoot,
   ResidentReviewAgent,
@@ -15,12 +15,14 @@ import {
 } from "../src/runtime/resident-review-agent.js";
 import { ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
+  agentWorktreeMarker,
   encodeReviewAgentFrame,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
   reviewAttemptDescriptorDigest,
 } from "../src/runtime/review-agent-protocol.js";
+import { CHECKOUT_POLICY_DIGEST } from "../src/storage/repository-types.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -56,13 +58,16 @@ const failedResult = {
 class Peer {
   socket: Socket;
   messages: ReviewAgentMessage[] = [];
+  received: ReviewAgentMessage[] = [];
   private waiters: (() => void)[] = [];
   constructor(path: string) {
     this.socket = connect(path);
     const decoder = new ReviewAgentFrameDecoder();
     this.socket.on("error", () => {});
     this.socket.on("data", (bytes) => {
-      this.messages.push(...decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes));
+      const messages = decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes);
+      this.messages.push(...messages);
+      this.received.push(...messages);
       for (const fn of this.waiters.splice(0)) fn();
     });
     cleanups.push(async () => {
@@ -289,6 +294,99 @@ test("SSH detach retains execution, exact start replays once, reconnect replays 
   reconnected.send({ version: 1, type: "reconcile", attempts: [id] });
   await reconnected.next("reconcile_ack");
   expect(reconnected.messages.filter((item) => item.type === "result")).toHaveLength(0);
+});
+
+test("fast checkout policy block publishes actual custody before result and reconciliation, including after ACK", async () => {
+  let executions = 0;
+  const block = {
+    schemaVersion: 1,
+    checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+    blockedInputsDigest: "f".repeat(64),
+    paths: [".gjc/unsafe"],
+    omittedPathCount: 0,
+  };
+  const f = await fixture(async ({ descriptor: d }) => {
+    executions++;
+    const checkout = join(f.runtimeRoot, "workspaces", d.attemptId);
+    await mkdir(join(checkout, ".git"), { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(checkout, ".git", agentWorktreeMarkerName),
+      agentWorktreeMarker(d.environmentId, d.attemptId, reviewAttemptDescriptorDigest(d)),
+      { mode: 0o600 },
+    );
+    return {
+      result: { ...failedResult, category: "checkout_policy_blocked", diagnostic: JSON.stringify(block) },
+      drainProof: { waitpidEchild: true, outputEof: true },
+    };
+  });
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const start = { version: 1 as const, type: "start" as const, descriptor: d, descriptorDigest: id.descriptorDigest };
+  f.peer.send(start);
+  await f.peer.next("start_ack");
+  const result = await f.peer.next("result");
+  const custody = await f.peer.next("worktree_custody");
+  expect(result.result).toMatchObject({ category: "checkout_policy_blocked", diagnostic: JSON.stringify(block) });
+  expect(f.peer.received.indexOf(custody)).toBeLessThan(f.peer.received.indexOf(result));
+  const marker = await readFile(
+    join(custody.workspaceRoot, custody.checkoutName, ".git", agentWorktreeMarkerName),
+    "utf8",
+  );
+  expect(custody.markerDigest).toBe(sha256Hex(marker));
+  const custodyDb = new Database(join(f.runtimeRoot, "worktree-custody.sqlite"), { readonly: true });
+  expect(custodyDb.query("SELECT marker_digest FROM worktrees WHERE attempt_id=?").get(d.attemptId)).toEqual({
+    marker_digest: sha256Hex(marker),
+  });
+  custodyDb.close();
+  f.peer.socket.destroy();
+
+  const replay = new Peer(f.resident.socketPath);
+  await replay.next("hello");
+  replay.send(start);
+  await replay.next("start_ack");
+  const replayResult = await replay.next("result");
+  const replayCustody = await replay.next("worktree_custody");
+  expect(replayCustody).toEqual(custody);
+  expect(replay.received.indexOf(replayCustody)).toBeLessThan(replay.received.indexOf(replayResult));
+  expect(executions).toBe(1);
+  replay.socket.destroy();
+
+  const reconnected = new Peer(f.resident.socketPath);
+  await reconnected.next("hello");
+  reconnected.send({ version: 1, type: "reconcile", attempts: [id] });
+  const ack = await reconnected.next("reconcile_ack");
+  const retained = await reconnected.next("result");
+  const reconciledCustody = await reconnected.next("worktree_custody");
+  expect(reconciledCustody).toEqual(custody);
+  expect(reconnected.received.indexOf(reconciledCustody)).toBeLessThan(reconnected.received.indexOf(ack));
+  expect(reconnected.received.indexOf(reconciledCustody)).toBeLessThan(reconnected.received.indexOf(retained));
+  reconnected.send({ version: 1, type: "result_ack", ...id, resultDigest: result.resultDigest });
+  reconnected.send({ version: 1, type: "reconcile", attempts: [id] });
+  const afterAck = await reconnected.next("reconcile_ack");
+  const afterAckCustody = await reconnected.next("worktree_custody");
+  expect(afterAckCustody).toEqual(custody);
+  expect(reconnected.received.indexOf(afterAckCustody)).toBeLessThan(reconnected.received.indexOf(afterAck));
+  expect(reconnected.messages.some((message) => message.type === "result")).toBeFalse();
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  expect(journal.get(d.attemptId)).toMatchObject({ result: null, resultAcknowledged: true });
+  journal.close();
+  reconnected.socket.destroy();
+
+  await f.close();
+  const restarted = new ResidentReviewAgent({ ...f.resident.options, agentIncarnation: "boot-2" });
+  await restarted.listen();
+  cleanups.push(() => restarted.close());
+  const restartedPeer = new Peer(restarted.socketPath);
+  await restartedPeer.next("hello");
+  restartedPeer.send({ version: 1, type: "reconcile", attempts: [id] });
+  const restartedAck = await restartedPeer.next("reconcile_ack");
+  const restartedCustody = await restartedPeer.next("worktree_custody");
+  expect(restartedCustody).toEqual({ ...custody, agentIncarnation: "boot-2" });
+  expect(restartedPeer.received.indexOf(restartedCustody)).toBeLessThan(restartedPeer.received.indexOf(restartedAck));
+  expect(restartedPeer.messages.some((message) => message.type === "result")).toBeFalse();
+  expect(
+    await readFile(join(custody.workspaceRoot, custody.checkoutName, ".git", agentWorktreeMarkerName), "utf8"),
+  ).toBe(marker);
 });
 
 test("running custody keeps conditional success policy through result ACK, reconnect and resident restart", async () => {

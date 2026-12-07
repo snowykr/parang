@@ -109,11 +109,13 @@ export class ParangDatabase {
     }
     for (const migration of migrations) {
       if (appliedVersions.has(migration.version)) continue;
-      const rewritesSchema = migration.version === 72;
+      const rewritesSchema = migration.version === 72 || migration.version === 108;
       if (rewritesSchema) this.sqlite.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON");
       try {
         this.transaction(() => {
           this.sqlite.exec(migration.sql);
+          if (migration.version === 108 && this.sqlite.query("PRAGMA foreign_key_check").all().length !== 0)
+            throw new Error("Remote checkout block migration violated foreign key integrity");
           if (migration.version === 49) this.sealLegacyPublicationForensics();
           if (migration.version === COMPUTE_ENVIRONMENT_SCHEMA_VERSION && fresh) {
             this.sqlite.exec(

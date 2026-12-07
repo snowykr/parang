@@ -38,6 +38,7 @@ import {
   type StartupReconciliation,
 } from "./repository-types.js";
 import { confirmedReviewAnswersProjectedRequestSql, RepositoryWork } from "./repository-work.js";
+import { checkoutPolicyBlockCustodySql } from "./schema.js";
 
 /**
  * Projected request epoch visible to a job-owned fence: the single
@@ -300,7 +301,6 @@ export class Repositories extends RepositoryWork {
       JOIN review_jobs j ON j.id = b.job_id
       JOIN review_runs r ON r.id = b.run_id AND r.job_id = j.id
       JOIN repositories repo ON repo.id = b.repository_id
-      JOIN controller_worktree_custody_v1 c ON c.workspace_root = b.workspace_root AND c.checkout_name = b.checkout_name
       JOIN review_description_snapshots d ON d.repository_id = b.repository_id AND d.pull_request_number = b.pull_request_number
         AND d.head_sha = b.head_sha AND d.base_sha = b.base_sha AND d.observed_description_digest = b.observed_description_digest
       WHERE n.id = ? AND b.repository_id = n.repository_id AND b.pull_request_number = n.pull_request_number
@@ -327,10 +327,7 @@ export class Repositories extends RepositoryWork {
         AND b.rowid = (SELECT max(latest.rowid) FROM review_checkout_policy_blocks_v1 latest
           WHERE latest.repository_id = b.repository_id AND latest.pull_request_number = b.pull_request_number)
         AND d.projection_digest = b.projection_digest
-        AND c.job_id = b.job_id AND c.claim_token = b.run_id AND c.repository_id = b.repository_id
-        AND c.pull_request_number = b.pull_request_number AND c.head_sha = b.head_sha AND c.base_sha = b.base_sha
-        AND c.evidence_epoch = b.evidence_epoch AND c.marker_digest = b.marker_digest AND c.execution_protocol = 1
-        AND c.state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')
+        AND ${checkoutPolicyBlockCustodySql("b")}
         AND NOT EXISTS (SELECT 1 FROM review_jobs live WHERE live.repository_id = b.repository_id
           AND live.pull_request_number = b.pull_request_number AND live.state IN ('QUEUED','RUNNING'))
         AND NOT EXISTS (SELECT 1 FROM completed_review_snapshots terminal

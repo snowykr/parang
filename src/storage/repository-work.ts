@@ -11,6 +11,7 @@ import {
 } from "../github-user/types.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
+import { agentWorktreeMarker } from "../runtime/review-agent-protocol.js";
 import { ComputeEnvironmentStore } from "./compute-environments.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
@@ -82,6 +83,7 @@ import {
   UnresolvedPostSettleError,
   WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "./repository-types.js";
+import { checkoutPolicyBlockCustodySql } from "./schema.js";
 
 export type NegativeComputeOutcome =
   | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
@@ -8047,44 +8049,96 @@ export class RepositoryWork extends RepositoryLifecycle {
         (completion.ciFingerprint ?? null) !== (job.ci_fingerprint ?? null)
       )
         throw new Error("checkout block requires exact live admitted authority");
-      const checkoutName = controllerWorktreeName({
-        repository: { owner: job.owner, name: job.name },
-        pullRequestNumber: job.pull_request_number,
-        attemptId: claimToken,
-      });
-      const custodyRows = this.database.sqlite
-        .query<
-          { workspace_root: string; checkout_name: string; marker_digest: string },
-          [string, string, string, number, string, string, string, string]
-        >(
-          `SELECT workspace_root, checkout_name, marker_digest FROM controller_worktree_custody_v1
+      const assignment = this.database.sqlite
+        .query<{ environment_id: string }, [string]>(
+          "SELECT environment_id FROM compute_environment_reservations WHERE claim_token = ?",
+        )
+        .get(claimToken);
+      let custody: {
+        workspace_root: string | null;
+        checkout_name: string | null;
+        marker_digest: string;
+        remote_custody_id: string | null;
+      };
+      if (assignment && assignment.environment_id !== "local") {
+        // Select only durable authenticated custody, never a path supplied by the
+        // result. The negative receipt supplies the exact bounded block bytes;
+        // its claim, original agent identity and descriptor bind the host marker.
+        const remoteRows = this.database.sqlite
+          .query<
+            { custody_id: string; marker_digest: string; environment_id: string; descriptor_digest: string },
+            (string | number)[]
+          >(`SELECT c.custody_id, c.marker_digest, c.environment_id, c.descriptor_digest
+          FROM remote_worktree_custody c JOIN (
+            SELECT ? AS run_id, ? AS job_id, ? AS checkout_policy_digest, ? AS blocked_inputs_digest,
+              ? AS paths_json, ? AS omitted_path_count, NULL AS workspace_root, NULL AS checkout_name,
+              c.custody_id AS remote_custody_id, c.marker_digest AS marker_digest,
+              j.repository_id, j.pull_request_number, j.head_sha, j.base_sha, j.evidence_epoch
+            FROM remote_worktree_custody c JOIN review_jobs j ON j.claim_token = c.claim_token WHERE c.claim_token = ?
+          ) b ON b.remote_custody_id = c.custody_id
+          WHERE ${checkoutPolicyBlockCustodySql("b")}`)
+          .all(
+            claimToken,
+            jobId,
+            block.checkoutPolicyDigest,
+            block.blockedInputsDigest,
+            canonicalizeJson([...block.paths]),
+            block.omittedPathCount,
+            claimToken,
+          );
+        const remote = remoteRows[0];
+        if (
+          remoteRows.length !== 1 ||
+          !remote ||
+          remote.marker_digest !==
+            sha256Hex(agentWorktreeMarker(remote.environment_id, claimToken, remote.descriptor_digest))
+        )
+          throw new Error("checkout block requires exact live admitted remote custody");
+        custody = {
+          workspace_root: null,
+          checkout_name: null,
+          marker_digest: remote.marker_digest,
+          remote_custody_id: remote.custody_id,
+        };
+      } else {
+        const checkoutName = controllerWorktreeName({
+          repository: { owner: job.owner, name: job.name },
+          pullRequestNumber: job.pull_request_number,
+          attemptId: claimToken,
+        });
+        const custodyRows = this.database.sqlite
+          .query<
+            { workspace_root: string; checkout_name: string; marker_digest: string },
+            [string, string, string, number, string, string, string, string]
+          >(`SELECT workspace_root, checkout_name, marker_digest FROM controller_worktree_custody_v1
           WHERE job_id = ? AND claim_token = ? AND repository_id = ? AND pull_request_number = ?
             AND head_sha = ? AND base_sha = ? AND evidence_epoch = ? AND checkout_name = ?
-            AND execution_protocol = 1 AND state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')`,
+            AND execution_protocol = 1 AND state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')`)
+          .all(
+            jobId,
+            claimToken,
+            job.repository_id,
+            job.pull_request_number,
+            job.head_sha,
+            job.base_sha,
+            job.evidence_epoch,
+            checkoutName,
+          );
+        const local = custodyRows[0];
+        if (
+          custodyRows.length !== 1 ||
+          !local ||
+          local.marker_digest !==
+            controllerWorktreeMarker({
+              workspaceRoot: local.workspace_root,
+              checkoutName: local.checkout_name,
+              headSha: job.head_sha,
+              baseSha: job.base_sha,
+            }).digest
         )
-        .all(
-          jobId,
-          claimToken,
-          job.repository_id,
-          job.pull_request_number,
-          job.head_sha,
-          job.base_sha,
-          job.evidence_epoch,
-          checkoutName,
-        );
-      const custody = custodyRows[0];
-      if (
-        custodyRows.length !== 1 ||
-        custody === undefined ||
-        custody.marker_digest !==
-          controllerWorktreeMarker({
-            workspaceRoot: custody.workspace_root,
-            checkoutName: custody.checkout_name,
-            headSha: job.head_sha,
-            baseSha: job.base_sha,
-          }).digest
-      )
-        throw new Error("checkout block requires exact live admitted custody");
+          throw new Error("checkout block requires exact live admitted custody");
+        custody = { ...local, remote_custody_id: null };
+      }
       const receiptId = randomUUID();
       this.database.sqlite
         .query(`INSERT INTO review_checkout_policy_blocks_v1 (
@@ -8092,8 +8146,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest,
         observed_description_digest, projection_digest, request_authority, reason_code,
         checkout_policy_digest, blocked_inputs_digest, paths_json, omitted_path_count,
-        workspace_root, checkout_name, marker_digest, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'checkout_policy_blocked', ?, ?, ?, ?, ?, ?, ?, ?)`)
+        workspace_root, checkout_name, marker_digest, created_at, remote_custody_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'checkout_policy_blocked', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(
           receiptId,
           claimToken,
@@ -8119,6 +8173,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           custody.checkout_name,
           custody.marker_digest,
           timestamp,
+          custody.remote_custody_id,
         );
       // Attachment requires the receipt's still-live run. The deferred outcome
       // FK then requires this same transaction to finish that run as blocked.

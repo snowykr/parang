@@ -24,6 +24,8 @@ import type {
   ComputeProbeRequest,
   ComputeReservation,
 } from "../src/storage/compute-environments.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js";
 import { CHECKOUT_POLICY_DIGEST } from "../src/storage/repository-types.js";
 
 const policyDigest = "a".repeat(64);
@@ -836,6 +838,81 @@ async function runningAttempt(options: Partial<ComputeSessionManagerOptions> = {
     },
   };
 }
+
+test("custody frame is durably indexed before fast checkout block resolution and negative ACK", async () => {
+  const database = new ParangDatabase(":memory:");
+  const custody = new RemoteWorktreeCustody(database);
+  let f: Awaited<ReturnType<typeof runningAttempt>> | undefined;
+  try {
+    f = await runningAttempt({
+      custody,
+      recordNegativeResult: (receipt) => {
+        expect(custody.listHeld("remote")).toMatchObject([
+          { attemptId: "attempt", claimToken: "attempt", descriptorDigest: receipt.descriptorDigest },
+        ]);
+        return f!.registry.recordNegative(receipt);
+      },
+    });
+    const reservation = f.registry.reservations[0]!;
+    const now = new Date().toISOString();
+    database.sqlite
+      .query(`INSERT INTO repositories
+        (id,provider,external_id,owner,name,default_branch,created_at,updated_at)
+        VALUES ('repo','github','owner/repo','owner','repo','main',?,?)`)
+      .run(now, now);
+    database.sqlite
+      .query(`INSERT INTO compute_environments
+        (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+        VALUES ('remote','Remote','ssh',1,3,0,2,?,?,?)`)
+      .run(JSON.stringify(reservation.configuration.connection), now, now);
+    database.sqlite
+      .query(`INSERT INTO review_jobs
+        (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,requested_at)
+        VALUES ('job','repo',1,?,?,?,'CANCELLED',?)`)
+      .run("a".repeat(40), "b".repeat(40), policyDigest, now);
+    database.sqlite
+      .query(`INSERT INTO compute_environment_reservations
+        (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,
+        descriptor_digest,reserved_at,updated_at)
+        VALUES ('attempt','job','remote',2,?,'RUNNING','agent','incarnation',?,?,?)`)
+      .run(JSON.stringify(reservation.configuration), reservation.descriptorDigest!, now, now);
+    const message: Extract<ReviewAgentMessage, { type: "worktree_custody" }> = {
+      version: 1,
+      type: "worktree_custody",
+      environmentId: "remote",
+      agentIncarnation: "incarnation",
+      attemptId: "attempt",
+      descriptorDigest: reservation.descriptorDigest!,
+      markerDigest: "c".repeat(64),
+      workspaceRoot: "/authenticated-host/workspaces",
+      checkoutName: "attempt",
+      custodyDisposition: "normal_success",
+      drained: false,
+    };
+    // Wrong-incarnation custody cannot stand in for the actual host frame.
+    f.transports[0]!.emit({ ...message, agentIncarnation: "stale-incarnation" });
+    await Bun.sleep(5);
+    expect(custody.listHeld()).toEqual([]);
+    f.transports[0]!.emit(message);
+    f.emit({
+      category: "checkout_policy_blocked",
+      analysis: null,
+      diagnostic: JSON.stringify(checkoutBlock),
+      sourceDigest: null,
+      synthesisDigest: null,
+    });
+    expect(await f.completion).toEqual({ kind: "checkout_policy_blocked", checkoutPolicyBlock: checkoutBlock });
+    expect(custody.listHeld("remote")).toMatchObject([
+      { workspaceRoot: message.workspaceRoot, checkoutName: message.checkoutName, markerDigest: message.markerDigest },
+    ]);
+    await until(() => f!.transports[0]!.messages.some((frame) => frame.type === "result_ack"));
+    expect(custody.listHeld("remote")).toMatchObject([{ state: "HELD" }]);
+    expect(f.transports[0]!.messages.some((frame) => frame.type === "worktree_release")).toBeFalse();
+  } finally {
+    await f?.manager.stop();
+    database.close();
+  }
+});
 
 for (const category of [
   "checkout_policy_blocked",

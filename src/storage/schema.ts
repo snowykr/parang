@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 107;
+export const SCHEMA_VERSION = 108;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
@@ -43,6 +43,52 @@ const checkoutNoticeLiveReceiptSql = `EXISTS (
       AND i.pull_request_number = b.pull_request_number AND lower(i.head_sha) = lower(b.head_sha)
       AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))
 )`;
+/** Exact retained custody, shared by settlement and post-settlement notice authority.
+ * Remote paths are metadata, never controller paths or local custody keys. */
+export const checkoutPolicyBlockCustodySql = (block: string): string => `(
+  (${block}.remote_custody_id IS NULL AND EXISTS (
+    SELECT 1 FROM controller_worktree_custody_v1 c
+    WHERE c.workspace_root = ${block}.workspace_root AND c.checkout_name = ${block}.checkout_name
+      AND c.job_id = ${block}.job_id AND c.claim_token = ${block}.run_id AND c.repository_id = ${block}.repository_id
+      AND c.pull_request_number = ${block}.pull_request_number AND c.head_sha = ${block}.head_sha AND c.base_sha = ${block}.base_sha
+      AND c.evidence_epoch = ${block}.evidence_epoch AND c.marker_digest = ${block}.marker_digest AND c.execution_protocol = 1
+      AND c.state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')
+      AND NOT EXISTS (SELECT 1 FROM compute_environment_reservations remote
+        WHERE remote.claim_token = ${block}.run_id AND remote.environment_id <> 'local')
+  )) OR (${block}.remote_custody_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM remote_worktree_custody c
+    JOIN compute_environment_reservations reservation ON reservation.claim_token = c.claim_token
+    JOIN compute_negative_result_receipts negative ON negative.claim_token = reservation.claim_token
+    WHERE c.custody_id = ${block}.remote_custody_id AND c.claim_token = ${block}.run_id AND c.attempt_id = ${block}.run_id
+      AND c.checkout_name = c.attempt_id AND c.environment_id <> 'local'
+      AND c.marker_digest = ${block}.marker_digest AND c.disposition_ambiguous = 0
+      AND reservation.job_id = ${block}.job_id AND reservation.environment_id = c.environment_id
+      AND reservation.agent_incarnation = c.agent_incarnation AND reservation.descriptor_digest = c.descriptor_digest
+      AND reservation.configuration_revision = c.configuration_revision AND reservation.configuration_json = c.configuration_json
+      AND reservation.started_at IS NOT NULL AND reservation.accepted_at IS NULL
+      AND negative.job_id = ${block}.job_id AND negative.environment_id = c.environment_id
+      AND negative.agent_id = reservation.agent_id AND negative.agent_incarnation = c.agent_incarnation
+      AND negative.descriptor_digest = c.descriptor_digest
+      AND json_extract(negative.outcome_json, '$.kind') = 'checkout_policy_blocked'
+      AND json_extract(negative.outcome_json, '$.checkoutPolicyBlock.schemaVersion') = 1
+      AND json_extract(negative.outcome_json, '$.checkoutPolicyBlock.checkoutPolicyDigest') = ${block}.checkout_policy_digest
+      AND json_extract(negative.outcome_json, '$.checkoutPolicyBlock.blockedInputsDigest') = ${block}.blocked_inputs_digest
+      AND json_extract(negative.outcome_json, '$.checkoutPolicyBlock.paths') = ${block}.paths_json
+      AND json_extract(negative.outcome_json, '$.checkoutPolicyBlock.omittedPathCount') = ${block}.omitted_path_count
+  ))
+)`;
+
+// Preserve migration 99's exact SQL while extending only the 108 authorizers.
+const checkoutNoticeLiveRemoteReceiptSql = checkoutNoticeLiveReceiptSql
+  .replace(
+    "  JOIN controller_worktree_custody_v1 c ON c.workspace_root = b.workspace_root AND c.checkout_name = b.checkout_name\n",
+    "",
+  )
+  .replace(
+    / {4}AND c\.job_id = j\.id[\s\S]*? {4}AND c\.state IN \('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED'\)/,
+    `    AND ${checkoutPolicyBlockCustodySql("b")}`,
+  );
+
 // Effective identity changes invalidate the committed display cursor even if
 // another writer later restores identical bytes. Reads never rotate a cursor.
 const mergeabilityDisplayInvalidationSql = (
@@ -3988,6 +4034,124 @@ CREATE TRIGGER compute_negative_result_receipts_immutable BEFORE UPDATE ON compu
 BEGIN SELECT RAISE(ABORT, 'negative result receipts are immutable'); END;
 CREATE TRIGGER compute_negative_result_receipts_retained BEFORE DELETE ON compute_negative_result_receipts
 BEGIN SELECT RAISE(ABORT, 'negative result receipts must be retained'); END;
+`,
+  },
+  {
+    version: 108,
+    sql: `
+-- REPLACE must not bypass the negative receipt's UPDATE/DELETE guards.
+CREATE TRIGGER compute_negative_result_receipts_no_replace BEFORE INSERT ON compute_negative_result_receipts
+WHEN EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token = NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'negative result receipts are immutable'); END;
+-- Keep the original receipt identity, row order, deferred outcome FK and local
+-- custody FK. A remote receipt instead references exactly one real remote row.
+CREATE TABLE review_checkout_policy_blocks_v108 (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL UNIQUE REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  github_host TEXT NOT NULL CHECK (length(github_host) > 0 AND github_host = lower(github_host)),
+  head_sha TEXT NOT NULL COLLATE NOCASE,
+  base_sha TEXT NOT NULL COLLATE NOCASE,
+  evidence_epoch TEXT NOT NULL CHECK (length(evidence_epoch) = 64 AND evidence_epoch NOT GLOB '*[^0-9a-f]*'),
+  request_epoch TEXT,
+  ci_fingerprint TEXT,
+  review_config_id TEXT NOT NULL,
+  policy_digest TEXT NOT NULL,
+  observed_description_digest TEXT NOT NULL,
+  projection_digest TEXT NOT NULL,
+  request_authority TEXT NOT NULL CHECK (request_authority IN ('assignment','auto_self','manual')),
+  outcome_kind TEXT NOT NULL DEFAULT 'blocked' CHECK (outcome_kind = 'blocked'),
+  reason_code TEXT NOT NULL CHECK (reason_code = 'checkout_policy_blocked'),
+  checkout_policy_digest TEXT NOT NULL CHECK (length(checkout_policy_digest) = 64 AND checkout_policy_digest NOT GLOB '*[^0-9a-f]*'),
+  blocked_inputs_digest TEXT NOT NULL CHECK (length(blocked_inputs_digest) = 64 AND blocked_inputs_digest NOT GLOB '*[^0-9a-f]*'),
+  paths_json TEXT NOT NULL CHECK (json_valid(paths_json) AND json_type(paths_json) = 'array'
+    AND json_array_length(paths_json) <= 8 AND length(CAST(paths_json AS BLOB)) <= 2048),
+  omitted_path_count INTEGER NOT NULL CHECK (typeof(omitted_path_count) = 'integer' AND omitted_path_count >= 0
+    AND omitted_path_count + json_array_length(paths_json) BETWEEN 1 AND 9007199254740991),
+  workspace_root TEXT,
+  checkout_name TEXT,
+  marker_digest TEXT NOT NULL CHECK (length(marker_digest) = 64 AND marker_digest NOT GLOB '*[^0-9a-f]*'),
+  created_at TEXT NOT NULL CHECK (julianday(created_at) IS NOT NULL),
+  remote_custody_id TEXT REFERENCES remote_worktree_custody(custody_id) ON DELETE RESTRICT,
+  CHECK ((remote_custody_id IS NULL AND workspace_root IS NOT NULL AND checkout_name IS NOT NULL)
+    OR (remote_custody_id IS NOT NULL AND workspace_root IS NULL AND checkout_name IS NULL)),
+  FOREIGN KEY (run_id, outcome_kind) REFERENCES review_runs(id, outcome_kind) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (workspace_root, checkout_name) REFERENCES controller_worktree_custody_v1(workspace_root, checkout_name) ON DELETE RESTRICT,
+  FOREIGN KEY (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest)
+    REFERENCES review_description_snapshots(repository_id, pull_request_number, head_sha, base_sha, observed_description_digest) ON DELETE RESTRICT
+);
+INSERT INTO review_checkout_policy_blocks_v108 (
+  rowid,id,run_id,job_id,repository_id,pull_request_number,github_host,head_sha,base_sha,evidence_epoch,request_epoch,ci_fingerprint,
+  review_config_id,policy_digest,observed_description_digest,projection_digest,request_authority,outcome_kind,reason_code,
+  checkout_policy_digest,blocked_inputs_digest,paths_json,omitted_path_count,workspace_root,checkout_name,marker_digest,created_at,remote_custody_id
+) SELECT b.rowid, b.*, NULL FROM review_checkout_policy_blocks_v1 b ORDER BY b.rowid;
+DROP TABLE review_checkout_policy_blocks_v1;
+ALTER TABLE review_checkout_policy_blocks_v108 RENAME TO review_checkout_policy_blocks_v1;
+CREATE INDEX review_checkout_policy_blocks_v1_head
+  ON review_checkout_policy_blocks_v1(repository_id, pull_request_number, head_sha, created_at);
+CREATE TRIGGER review_checkout_policy_blocks_v1_live_authority BEFORE INSERT ON review_checkout_policy_blocks_v1
+WHEN NOT EXISTS (
+  SELECT 1 FROM review_jobs j JOIN review_runs r ON r.id = NEW.run_id AND r.job_id = j.id
+  JOIN repositories repo ON repo.id = j.repository_id
+  JOIN review_description_snapshots d ON d.repository_id = j.repository_id AND d.pull_request_number = j.pull_request_number
+    AND d.head_sha = j.head_sha AND d.base_sha = j.base_sha AND d.observed_description_digest = j.observed_description_digest
+  WHERE j.id = NEW.job_id AND j.state = 'RUNNING' AND r.state = 'RUNNING' AND j.claim_token = r.id
+    AND julianday(j.lease_expires_at) > julianday('now')
+    AND j.repository_id = NEW.repository_id AND j.pull_request_number = NEW.pull_request_number
+    AND repo.provider = 'github' AND repo.github_host = NEW.github_host
+    AND j.head_sha = NEW.head_sha AND j.base_sha = NEW.base_sha
+    AND j.evidence_epoch = NEW.evidence_epoch AND r.evidence_epoch = NEW.evidence_epoch
+    AND j.request_epoch IS NEW.request_epoch AND r.request_epoch IS NEW.request_epoch
+    AND j.ci_fingerprint IS NEW.ci_fingerprint AND r.ci_fingerprint IS NEW.ci_fingerprint
+    AND j.review_config_id = NEW.review_config_id AND j.policy_digest = NEW.policy_digest
+    AND (repo.review_config_id IS NULL OR repo.review_config_id = j.review_config_id)
+    AND (repo.policy_digest IS NULL OR repo.policy_digest = j.policy_digest)
+    AND j.observed_description_digest = NEW.observed_description_digest AND j.projection_digest = NEW.projection_digest
+    AND d.projection_digest = NEW.projection_digest AND j.request_authority = NEW.request_authority
+    AND ${checkoutPolicyBlockCustodySql("NEW")}
+    AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.owner_job_id = j.id AND a.owner_job_epoch = j.evidence_epoch
+      AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))
+) OR EXISTS (
+  SELECT 1 FROM json_each(NEW.paths_json) p WHERE p.type <> 'text' OR substr(p.value, 1, 5) <> '.gjc/'
+    OR length(p.value) <= 5 OR length(CAST(p.value AS BLOB)) > 160
+    OR substr(p.value, 6) GLOB '*[^A-Za-z0-9._-]*' OR substr(p.value, 6) IN ('.','..','agents')
+) OR (SELECT count(DISTINCT value) FROM json_each(NEW.paths_json)) <> json_array_length(NEW.paths_json)
+BEGIN SELECT RAISE(ABORT, 'checkout block requires exact live admitted custody'); END;
+CREATE TRIGGER review_checkout_policy_blocks_v1_no_update BEFORE UPDATE ON review_checkout_policy_blocks_v1
+BEGIN SELECT RAISE(ABORT, 'checkout block receipt is immutable'); END;
+CREATE TRIGGER review_checkout_policy_blocks_v1_no_delete BEFORE DELETE ON review_checkout_policy_blocks_v1
+BEGIN SELECT RAISE(ABORT, 'checkout block receipt is immutable'); END;
+CREATE TRIGGER review_checkout_policy_blocks_v1_no_replace BEFORE INSERT ON review_checkout_policy_blocks_v1
+WHEN EXISTS (SELECT 1 FROM review_checkout_policy_blocks_v1 b WHERE b.id = NEW.id OR b.run_id = NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'checkout block receipt is immutable'); END;
+CREATE TRIGGER review_checkout_policy_blocks_v108_remote_binding BEFORE UPDATE ON remote_worktree_custody
+WHEN EXISTS (SELECT 1 FROM review_checkout_policy_blocks_v1 b WHERE b.remote_custody_id = OLD.custody_id)
+  AND (NEW.custody_id IS NOT OLD.custody_id OR NEW.environment_id IS NOT OLD.environment_id
+    OR NEW.configuration_revision IS NOT OLD.configuration_revision OR NEW.configuration_json IS NOT OLD.configuration_json
+    OR NEW.workspace_root IS NOT OLD.workspace_root OR NEW.checkout_name IS NOT OLD.checkout_name
+    OR NEW.attempt_id IS NOT OLD.attempt_id OR NEW.claim_token IS NOT OLD.claim_token
+    OR NEW.descriptor_digest IS NOT OLD.descriptor_digest OR NEW.marker_digest IS NOT OLD.marker_digest
+    OR NEW.agent_incarnation IS NOT OLD.agent_incarnation OR NEW.result_digest IS NOT OLD.result_digest
+    OR NEW.custody_disposition IS NOT OLD.custody_disposition)
+BEGIN SELECT RAISE(ABORT, 'checkout block remote custody identity is immutable'); END;
+-- Do not change the historical notice migration: replace only the two live
+-- authorizer triggers, preserving publisher, POST and delivery fencing.
+DROP TRIGGER review_checkout_policy_notices_v1_insert;
+DROP TRIGGER review_checkout_policy_notices_v1_authorizer;
+CREATE TRIGGER review_checkout_policy_notices_v1_insert BEFORE INSERT ON review_checkout_policy_notices_v1
+WHEN NEW.state <> 'PENDING' OR NEW.origin_block_receipt_id <> NEW.authorizing_block_receipt_id
+  OR NEW.claim_token IS NOT NULL OR NEW.post_fenced_at IS NOT NULL OR NEW.retry_count <> 0
+  OR NEW.retry_limit <> 3 OR NEW.retry_not_before IS NOT NULL OR NEW.first_absence_token IS NOT NULL
+  OR NEW.last_code IS NOT NULL OR NOT ${checkoutNoticeLiveRemoteReceiptSql}
+  OR EXISTS (SELECT 1 FROM review_checkout_policy_notices_v1 n WHERE n.id = NEW.id OR n.condition_digest = NEW.condition_digest)
+BEGIN SELECT RAISE(ABORT, 'checkout notice requires a new exact live block receipt'); END;
+CREATE TRIGGER review_checkout_policy_notices_v1_authorizer BEFORE UPDATE OF authorizing_block_receipt_id ON review_checkout_policy_notices_v1
+WHEN NEW.authorizing_block_receipt_id IS NOT OLD.authorizing_block_receipt_id AND (
+  OLD.state NOT IN ('PENDING','DEFERRED','RESERVED') OR OLD.post_fenced_at IS NOT NULL OR NEW.state <> 'PENDING'
+  OR NEW.claim_token IS NOT NULL OR NEW.retry_not_before IS NOT NULL OR NOT ${checkoutNoticeLiveRemoteReceiptSql})
+BEGIN SELECT RAISE(ABORT, 'checkout notice reauthorization requires a new exact live block transaction'); END;
 `,
   },
 ];

@@ -13,9 +13,10 @@ import {
 } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
+import { sha256Hex } from "../contracts/canonical.js";
 import type { ReviewAgentAttempt } from "./review-agent-journal.js";
 import {
+  agentWorktreeMarker,
   parseReviewAgentMessage,
   type ReviewWorktreeCustodyMessage,
   type ReviewWorktreeReleaseAck,
@@ -26,9 +27,6 @@ import {
 import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
 
 export const agentWorktreeMarkerName = ".parang-agent-custody-v1";
-export function agentWorktreeMarker(environmentId: string, attemptId: string, descriptorDigest: string): string {
-  return canonicalizeJson({ schemaVersion: 1, environmentId, attemptId, descriptorDigest });
-}
 interface Row {
   attempt_id: string;
   descriptor_digest: string;

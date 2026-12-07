@@ -11,6 +11,11 @@ export const REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS = 256;
 export const REVIEW_AGENT_MAX_SOURCE_BYTES = 512 * 1_048_576;
 export const REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES = 65_536;
 
+/** Immutable host marker bytes; shared with controller validation without host filesystem imports. */
+export function agentWorktreeMarker(environmentId: string, attemptId: string, descriptorDigest: string): string {
+  return canonicalizeJson({ schemaVersion: 1, environmentId, attemptId, descriptorDigest });
+}
+
 /** Data only: no command, environment variables, credentials, or executable download URL. */
 export interface ReviewAttemptDescriptor {
   readonly attemptId: string;

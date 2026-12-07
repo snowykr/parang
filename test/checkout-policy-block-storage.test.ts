@@ -1,32 +1,81 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { DashboardControl } from "../src/http/dashboard.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../src/runtime/gjc-controller-worktree.js";
+import { agentWorktreeMarker } from "../src/runtime/review-agent-protocol.js";
 import { createControlReviewReader, isSafeControlCompletionCode } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
+import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { CHECKOUT_POLICY_DIGEST, type ReviewCompletion } from "../src/storage/repository-types.js";
+import {
+  CHECKOUT_POLICY_DIGEST,
+  CHECKOUT_POLICY_NOTICE_TEMPLATE_VERSION,
+  type CheckoutPolicyNoticeIdentity,
+  checkoutPolicyNoticeActionKey,
+  checkoutPolicyNoticeConditionDigest,
+  checkoutPolicyNoticeMarker,
+  type ReviewCompletion,
+  renderCheckoutPolicyNotice,
+} from "../src/storage/repository-types.js";
+import { migrations } from "../src/storage/schema.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
-function blockedAttempt(materialized = true) {
-  const database = new ParangDatabase(":memory:");
+function readyRemote(repositories: Repositories) {
+  const store = repositories.computeEnvironments;
+  let remote = store.add({ label: "Remote block", priority: 10, laneLimit: 1, connection: { host: "test-worker" } });
+  const bytes = Buffer.concat([
+    Buffer.from([0, 0, 0, 11]),
+    Buffer.from("ssh-ed25519"),
+    Buffer.from([0, 0, 0, 32]),
+    Buffer.alloc(32, 7),
+  ]);
+  const fingerprint = `SHA256:${createHash("sha256").update(bytes).digest("base64").replace(/=+$/, "")}`;
+  store.recordHostKeyCandidate(remote.id, remote.revision, {
+    publicKey: `ssh-ed25519 ${bytes.toString("base64")}`,
+    fingerprint,
+  });
+  remote = store.approveHostKey(remote.id, remote.revision, fingerprint);
+  store.recordObservation(remote.id, {
+    configurationRevision: remote.revision,
+    agentIncarnation: "original-remote-incarnation",
+    status: "ready",
+    ready: true,
+    compatible: true,
+    reconciled: true,
+    heartbeatAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  return remote;
+}
+
+function blockedAttempt(
+  materialized = true,
+  remote = false,
+  database = new ParangDatabase(":memory:"),
+  repositoryId = "checkout-block-repo",
+) {
   const repositories = new Repositories(database, { notifyReviewFailures: true });
   seedRepositories(repositories, [
     {
-      id: "checkout-block-repo",
+      id: repositoryId,
       provider: "github",
-      externalId: "123",
+      externalId: repositoryId === "checkout-block-repo" ? "123" : repositoryId,
       owner: "acme",
-      name: "widget",
+      name: repositoryId === "checkout-block-repo" ? "widget" : repositoryId,
       defaultBranch: "main",
       enabled: true,
     },
   ]);
-  const repository = repositories.getRepository("checkout-block-repo")!;
+  const repository = repositories.getRepository(repositoryId)!;
   const headSha = "a".repeat(40);
   const baseSha = "b".repeat(40);
   const requestEpoch = "2026-12-03T00:00:00.000Z";
@@ -60,6 +109,7 @@ function blockedAttempt(materialized = true) {
   const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, identity);
   if (!queued) throw new Error("blocked receipt fixture was not admitted");
   markLocalReady(repositories);
+  const environment = remote ? readyRemote(repositories) : undefined;
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint || !job.policyDigest)
     throw new Error("blocked receipt fixture has no complete live claim");
@@ -108,7 +158,50 @@ function blockedAttempt(materialized = true) {
       omittedPathCount: 0,
     },
   };
-  return { database, repositories, repository, job, custody, completion, identity };
+  return { database, repositories, repository, job, custody, completion, identity, environment };
+}
+
+function remoteBlockedAttempt(receipt = true, custody = true, database?: ParangDatabase, repositoryId?: string) {
+  const f = blockedAttempt(false, true, database, repositoryId);
+  const claimToken = f.job.claimToken!;
+  const environmentId = f.environment!.id;
+  const descriptorDigest = "d".repeat(64);
+  const agentIncarnation = "original-remote-incarnation";
+  expect(
+    f.repositories.computeEnvironments.transitionReservation(claimToken, "RESERVED", "DISPATCHING", {
+      descriptorDigest,
+      agentId: "stable-remote-agent",
+    }),
+  ).toBeTrue();
+  expect(f.repositories.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+  const negative = {
+    claimToken,
+    jobId: f.job.id,
+    environmentId,
+    agentId: "stable-remote-agent",
+    agentIncarnation,
+    descriptorDigest,
+    resultDigest: "e".repeat(64),
+    outcome: { kind: "checkout_policy_blocked" as const, checkoutPolicyBlock: f.completion.checkoutPolicyBlock! },
+  };
+  if (receipt) expect(f.repositories.recordNegativeComputeResult(negative)).toBeTrue();
+  const message = {
+    version: 1 as const,
+    type: "worktree_custody" as const,
+    environmentId,
+    agentIncarnation,
+    attemptId: claimToken,
+    descriptorDigest,
+    markerDigest: sha256Hex(agentWorktreeMarker(environmentId, claimToken, descriptorDigest)),
+    // Host-local opaque metadata, deliberately not a controller checkout name.
+    workspaceRoot: "/remote/host-only/workspaces",
+    checkoutName: claimToken,
+    drained: true,
+    custodyDisposition: "normal_success" as const,
+  };
+  const remoteCustody = new RemoteWorktreeCustody(f.database);
+  if (custody) expect(remoteCustody.recordHeld(message, claimToken, agentIncarnation)).toBeTrue();
+  return { ...f, negative, message, remoteCustody };
 }
 
 /** Supported manual admission with no request projection or supplied optional epoch. */
@@ -1077,6 +1170,328 @@ test.each(["stop", "completion", "manual_retry"] as const)("blocked card retains
     }
   } finally {
     database.close();
+  }
+});
+
+test("migration 107 to 108 retains local notice custody and admits separately bound remote notice custody", () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-block-upgrade-"));
+  const path = join(directory, "upgrade.sqlite");
+  const legacy = new Database(path, { create: true, strict: true });
+  let oldDb: ParangDatabase | undefined;
+  let upgraded: ParangDatabase | undefined;
+  try {
+    legacy.exec(
+      "PRAGMA foreign_keys=ON; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+    );
+    for (const migration of migrations.filter((entry) => entry.version <= 107)) {
+      if (migration.version === 72) legacy.exec("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON");
+      legacy.transaction(() => {
+        legacy.exec(migration.sql);
+        legacy.query("INSERT INTO schema_migrations VALUES (?,?)").run(migration.version, new Date().toISOString());
+      })();
+      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON");
+    }
+    oldDb = new ParangDatabase(path, legacy);
+    const environments = new Repositories(oldDb).computeEnvironments;
+    environments.confirmLocal(environments.get("local")!.revision, { laneLimit: 1, resumeAdmission: true });
+    const f = blockedAttempt(true, false, oldDb);
+    const block = f.completion.checkoutPolicyBlock!;
+    const identity: CheckoutPolicyNoticeIdentity = {
+      version: 1,
+      purpose: "checkout_policy_notice",
+      githubHost: "github.com",
+      repositoryId: f.repository.id,
+      pullRequestNumber: 7,
+      headSha: f.job.headSha,
+      baseSha: f.job.baseSha,
+      reasonCode: "checkout_policy_blocked",
+      checkoutPolicyDigest: block.checkoutPolicyDigest,
+      blockedInputsDigest: block.blockedInputsDigest,
+    };
+    const body = renderCheckoutPolicyNotice(identity, block);
+    // Exercise the published 107 triggers with a genuine local claim/custody.
+    // Current blockReviewJob writes the 108-only remote FK, so retain the old
+    // transaction's exact persisted shape here rather than rewriting history.
+    oldDb.transaction(() => {
+      legacy
+        .query(`INSERT INTO review_checkout_policy_blocks_v1 (
+        id,run_id,job_id,repository_id,pull_request_number,github_host,head_sha,base_sha,evidence_epoch,request_epoch,ci_fingerprint,
+        review_config_id,policy_digest,observed_description_digest,projection_digest,request_authority,reason_code,
+        checkout_policy_digest,blocked_inputs_digest,paths_json,omitted_path_count,workspace_root,checkout_name,marker_digest,created_at
+      ) SELECT 'legacy-block',j.claim_token,j.id,j.repository_id,j.pull_request_number,repo.github_host,j.head_sha,j.base_sha,j.evidence_epoch,
+        j.request_epoch,j.ci_fingerprint,j.review_config_id,j.policy_digest,j.observed_description_digest,j.projection_digest,j.request_authority,
+        'checkout_policy_blocked',?,?,?,?,c.workspace_root,c.checkout_name,c.marker_digest,?
+        FROM review_jobs j JOIN repositories repo ON repo.id=j.repository_id JOIN controller_worktree_custody_v1 c ON c.claim_token=j.claim_token
+        WHERE j.id=?`)
+        .run(
+          block.checkoutPolicyDigest,
+          block.blockedInputsDigest,
+          canonicalizeJson([...block.paths]),
+          block.omittedPathCount,
+          new Date().toISOString(),
+          f.job.id,
+        );
+      legacy
+        .query(`INSERT INTO review_checkout_policy_notices_v1 (
+        id,condition_digest,identity_version,purpose,github_host,repository_id,pull_request_number,head_sha,base_sha,checkout_policy_digest,reason_code,
+        blocked_inputs_digest,action_key,marker,body,body_digest,template_version,publication_target,publisher_user_id,publisher_host,publisher_login,
+        origin_block_receipt_id,authorizing_block_receipt_id,state,created_at,updated_at
+      ) VALUES ('legacy-notice',?,1,'checkout_policy_notice','github.com',?,7,?,?,?,'checkout_policy_blocked',?,?,?,?,?,?,'pr_comment','42','github.com','reviewer',
+        'legacy-block','legacy-block','PENDING',?,?)`)
+        .run(
+          checkoutPolicyNoticeConditionDigest(identity),
+          f.repository.id,
+          f.job.headSha,
+          f.job.baseSha,
+          block.checkoutPolicyDigest,
+          block.blockedInputsDigest,
+          checkoutPolicyNoticeActionKey(identity),
+          checkoutPolicyNoticeMarker(identity),
+          body,
+          sha256Hex(body),
+          CHECKOUT_POLICY_NOTICE_TEMPLATE_VERSION,
+          new Date().toISOString(),
+          new Date().toISOString(),
+        );
+      legacy
+        .query(
+          `UPDATE review_runs SET state='CANCELLED',outcome_kind='blocked',outcome_code='checkout_policy_blocked',phase='controller',finished_at=? WHERE id=?`,
+        )
+        .run(new Date().toISOString(), f.job.claimToken!);
+      legacy
+        .query(
+          `UPDATE review_jobs SET state='CANCELLED',completion_code='checkout_policy_blocked',claim_token=NULL,lease_expires_at=NULL,heartbeat_at=NULL,finished_at=? WHERE id=?`,
+        )
+        .run(new Date().toISOString(), f.job.id);
+    });
+    const receiptBefore = legacy
+      .query<Record<string, unknown>, []>("SELECT * FROM review_checkout_policy_blocks_v1")
+      .get();
+    if (!receiptBefore) throw new Error("Expected historical local policy receipt");
+    const noticeBefore = legacy.query("SELECT * FROM review_checkout_policy_notices_v1").get();
+    oldDb.close();
+    oldDb = undefined;
+    upgraded = new ParangDatabase(path);
+    expect(upgraded.sqlite.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+    expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(upgraded.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").get()).toEqual({
+      ...receiptBefore,
+      remote_custody_id: null,
+    });
+    expect(upgraded.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").get()).toEqual(noticeBefore);
+    const repositories = new Repositories(upgraded);
+    const localNoticeClaim = repositories.claimCheckoutPolicyNotice("legacy-notice")!;
+    expect(localNoticeClaim).not.toBeNull();
+    expect(repositories.fenceCheckoutPolicyNotice(localNoticeClaim)).toBeTrue();
+    const remote = remoteBlockedAttempt(true, true, upgraded, "remote-upgraded-repo");
+    repositories.blockReviewJob(remote.job.id, remote.negative.claimToken, remote.completion, {
+      publisherUserId: "42",
+      publisherHost: "github.com",
+      publisherLogin: "reviewer",
+    });
+    const remoteNotice = upgraded.sqlite
+      .query<{ id: string }, [string]>("SELECT id FROM review_checkout_policy_notices_v1 WHERE repository_id=?")
+      .get(remote.repository.id)!;
+    const remoteNoticeClaim = repositories.claimCheckoutPolicyNotice(remoteNotice.id)!;
+    expect(remoteNoticeClaim).not.toBeNull();
+    expect(repositories.fenceCheckoutPolicyNotice(remoteNoticeClaim)).toBeTrue();
+    expect(upgraded.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toHaveLength(1);
+    expect(upgraded.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").all()).toHaveLength(2);
+    expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    oldDb?.close();
+    upgraded?.close();
+    if (!oldDb && !upgraded) legacy.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "RUNNING",
+  "RELEASED",
+] as const)("remote checkout block settles from exact retained custody after %s without local rows", (state) => {
+  const f = remoteBlockedAttempt();
+  try {
+    if (state === "RELEASED")
+      expect(f.repositories.computeEnvironments.releaseReservation(f.negative.claimToken, "drained")).toBeTrue();
+    const receiptId = f.repositories.blockReviewJob(f.job.id, f.negative.claimToken, f.completion, {
+      publisherUserId: "42",
+      publisherHost: "github.com",
+      publisherLogin: "reviewer",
+    });
+    expect(rows(f.database, "review_checkout_policy_blocks_v1")).toEqual([
+      expect.objectContaining({
+        id: receiptId,
+        run_id: f.negative.claimToken,
+        workspace_root: null,
+        checkout_name: null,
+        remote_custody_id: f.remoteCustody.listHeld()[0]!.custodyId,
+        marker_digest: f.message.markerDigest,
+      }),
+    ]);
+    expect(rows(f.database, "review_jobs")[0]).toMatchObject({
+      state: "CANCELLED",
+      completion_code: "checkout_policy_blocked",
+      claim_token: null,
+      error: null,
+    });
+    expect(rows(f.database, "review_runs")[0]).toMatchObject({
+      state: "CANCELLED",
+      outcome_kind: "blocked",
+      outcome_code: "checkout_policy_blocked",
+      verdict: null,
+      error: null,
+    });
+    expect(f.database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+    expect(f.repositories.readAcceptedComputeResult(f.negative.claimToken)).toBeNull();
+    expect(() =>
+      f.database.sqlite.exec(
+        "INSERT OR REPLACE INTO compute_negative_result_receipts SELECT * FROM compute_negative_result_receipts",
+      ),
+    ).toThrow("immutable");
+    expect(f.remoteCustody.listHeld()[0]).toMatchObject({ state: "HELD", custodyDisposition: "normal_success" });
+    expect(f.database.sqlite.query("SELECT result_digest FROM remote_worktree_custody").get()).toEqual({
+      result_digest: null,
+    });
+    for (const table of ["review_publication_intents", "action_reservations", "outbox"])
+      expect(f.database.sqlite.query(`SELECT * FROM ${table}`).all()).toEqual([]);
+    expect(f.repositories.dashboardStatus().cards).toEqual([expect.objectContaining({ tag: "BLOCKED" })]);
+    // Notice publication uses the same exact remote receipt, not a local-path JOIN.
+    const notice = f.database.sqlite
+      .query<{ id: string }, []>("SELECT id FROM review_checkout_policy_notices_v1")
+      .get()!;
+    const claim = f.repositories.claimCheckoutPolicyNotice(notice.id);
+    expect(claim).not.toBeNull();
+    expect(claim!.id).toBe(notice.id);
+    expect(f.repositories.fenceCheckoutPolicyNotice(claim!)).toBeTrue();
+    expect(f.database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(() =>
+      f.database.sqlite.query("UPDATE remote_worktree_custody SET descriptor_digest=?").run("f".repeat(64)),
+    ).toThrow("immutable");
+    expect(() =>
+      f.database.sqlite.query("UPDATE remote_worktree_custody SET claim_token=?").run("other-attempt"),
+    ).toThrow("immutable");
+    expect(() => f.database.sqlite.exec("DELETE FROM remote_worktree_custody")).toThrow();
+  } finally {
+    f.database.close();
+  }
+});
+
+test.each([
+  "missing_receipt",
+  "missing_custody",
+  "agent",
+  "incarnation",
+  "descriptor",
+  "configuration",
+  "marker",
+  "checkout_name",
+  "ambiguous",
+  "different_attempt",
+  "block_digest",
+  "block_paths",
+  "block_omitted",
+  "expired",
+  "accepted",
+] as const)("remote checkout block rejects %s without settling or manufacturing local custody", (failure) => {
+  const f = remoteBlockedAttempt(failure !== "missing_receipt" && failure !== "agent", failure !== "missing_custody");
+  try {
+    let completion = f.completion;
+    if (failure === "agent")
+      expect(f.repositories.recordNegativeComputeResult({ ...f.negative, agentId: "other-agent" })).toBeFalse();
+    if (failure === "incarnation")
+      f.database.sqlite.exec("UPDATE remote_worktree_custody SET agent_incarnation='other-incarnation'");
+    if (failure === "descriptor")
+      f.database.sqlite.query("UPDATE remote_worktree_custody SET descriptor_digest=?").run("f".repeat(64));
+    if (failure === "configuration")
+      f.database.sqlite.exec("UPDATE remote_worktree_custody SET configuration_revision=configuration_revision+1");
+    if (failure === "marker")
+      f.database.sqlite.query("UPDATE remote_worktree_custody SET marker_digest=?").run("f".repeat(64));
+    if (failure === "checkout_name")
+      f.database.sqlite.exec("UPDATE remote_worktree_custody SET checkout_name='reported-path-is-not-authority'");
+    if (failure === "ambiguous") f.database.sqlite.exec("UPDATE remote_worktree_custody SET disposition_ambiguous=1");
+    if (failure === "different_attempt")
+      f.database.sqlite.exec("UPDATE remote_worktree_custody SET attempt_id='other-attempt'");
+    if (failure === "block_digest")
+      completion = {
+        ...completion,
+        checkoutPolicyBlock: { ...completion.checkoutPolicyBlock!, blockedInputsDigest: "f".repeat(64) },
+      };
+    if (failure === "block_paths")
+      completion = {
+        ...completion,
+        checkoutPolicyBlock: { ...completion.checkoutPolicyBlock!, paths: [".gjc/fixture.txt"] },
+      };
+    if (failure === "block_omitted")
+      completion = { ...completion, checkoutPolicyBlock: { ...completion.checkoutPolicyBlock!, omittedPathCount: 1 } };
+    if (failure === "expired")
+      f.database.sqlite.exec("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z'");
+    if (failure === "accepted")
+      f.database.sqlite.exec("UPDATE compute_environment_reservations SET accepted_at='2026-12-07T00:00:00.000Z'");
+    expect(() =>
+      f.repositories.blockReviewJob(f.job.id, f.negative.claimToken, completion, {
+        publisherUserId: "42",
+        publisherHost: "github.com",
+        publisherLogin: "reviewer",
+      }),
+    ).toThrow();
+    expect(rows(f.database, "review_jobs")[0]).toMatchObject({ state: "RUNNING", claim_token: f.negative.claimToken });
+    expect(rows(f.database, "review_checkout_policy_blocks_v1")).toEqual([]);
+    expect(f.database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+    expect(f.database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
+  } finally {
+    f.database.close();
+  }
+});
+
+test("remote custody marker preserves previously persisted canonical bytes and digest", () => {
+  const persistedMarker =
+    '{"attemptId":"claim-one","descriptorDigest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","environmentId":"ssh-one","schemaVersion":1}';
+  expect(agentWorktreeMarker("ssh-one", "claim-one", "d".repeat(64))).toBe(persistedMarker);
+  expect(sha256Hex(persistedMarker)).toBe("1200fb5dcb774cf85bd312036514e5d9cdf46c2a6cd9a5a14c660eb8adf437ad");
+});
+
+test("remote checkout block result may precede custody but cannot settle until custody is retained", () => {
+  const f = remoteBlockedAttempt(true, false);
+  try {
+    expect(() => f.repositories.blockReviewJob(f.job.id, f.negative.claimToken, f.completion)).toThrow(
+      "remote custody",
+    );
+    expect(rows(f.database, "review_jobs")[0]).toMatchObject({ state: "RUNNING" });
+    expect(f.remoteCustody.recordHeld(f.message, f.negative.claimToken, f.negative.agentIncarnation)).toBeTrue();
+    expect(f.repositories.blockReviewJob(f.job.id, f.negative.claimToken, f.completion)).toBeString();
+    expect(rows(f.database, "review_runs")[0]).toMatchObject({ outcome_kind: "blocked" });
+  } finally {
+    f.database.close();
+  }
+});
+
+test("remote checkout notice loses authority on a conflicting authenticated custody replay", () => {
+  const f = remoteBlockedAttempt();
+  try {
+    f.repositories.blockReviewJob(f.job.id, f.negative.claimToken, f.completion, {
+      publisherUserId: "42",
+      publisherHost: "github.com",
+      publisherLogin: "reviewer",
+    });
+    const notice = f.database.sqlite
+      .query<{ id: string }, []>("SELECT id FROM review_checkout_policy_notices_v1")
+      .get()!;
+    const claim = f.repositories.claimCheckoutPolicyNotice(notice.id)!;
+    expect(claim).not.toBeNull();
+    expect(
+      f.remoteCustody.recordHeld(
+        { ...f.message, workspaceRoot: "/other-host-path" },
+        f.negative.claimToken,
+        f.negative.agentIncarnation,
+      ),
+    ).toBeFalse();
+    expect(f.repositories.fenceCheckoutPolicyNotice(claim)).toBeFalse();
+    expect(f.database.sqlite.query("SELECT post_fenced_at FROM review_checkout_policy_notices_v1").get()).toEqual({
+      post_fenced_at: null,
+    });
+  } finally {
+    f.database.close();
   }
 });
 

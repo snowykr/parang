@@ -16,13 +16,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex } from "../src/contracts/canonical.js";
-import {
-  AgentWorktreeCustody,
-  agentWorktreeMarker,
-  agentWorktreeMarkerName,
-} from "../src/runtime/agent-worktree-custody.js";
+import { AgentWorktreeCustody, agentWorktreeMarkerName } from "../src/runtime/agent-worktree-custody.js";
 import type { ReviewAgentAttempt } from "../src/runtime/review-agent-journal.js";
 import {
+  agentWorktreeMarker,
   type ReviewAttemptDescriptor,
   type ReviewWorktreeReleaseMessage,
   reviewAgentResultDigest,

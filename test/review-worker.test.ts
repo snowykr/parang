@@ -20,6 +20,7 @@ import { type DaemonLifecycleStop, startDaemonLifecycle } from "../src/cli/daemo
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
@@ -27,8 +28,10 @@ import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/r
 import { validateConfiguredGjcPreset } from "../src/runtime/gjc-profiles.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import { agentWorktreeMarker } from "../src/runtime/review-agent-protocol.js";
 import { createReviewDiagnosticStore, REVIEW_DIAGNOSTIC_MAX_AGE_MS } from "../src/runtime/review-diagnostic-store.js";
 import { ParangDatabase } from "../src/storage/database.js";
+import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js";
 import { makeDescriptionSnapshotKey, Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import {
   CHECKOUT_POLICY_DIGEST,
@@ -2943,6 +2946,145 @@ test.each([
     expect(f.worker.recordNegativeComputeResult(input)).toBeFalse();
     expect(f.worker.readNegativeComputeResult(receipt.claimToken)).toBeNull();
   } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("remote checkout policy block settles through worker and restart with exact custody and an independently fenced notice", async () => {
+  const f = fixture();
+  let restartedDb: ParangDatabase | undefined;
+  try {
+    const remote = readyRemote(f.control);
+    const requestEpoch = "2026-12-07T00:00:00.000Z";
+    f.control.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: "a".repeat(40),
+      source: "poll",
+      requestEpoch,
+      requestAuthority: "assignment",
+    });
+    f.control.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: "a".repeat(40),
+      baseSha: identity.baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const queued = f.control.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, {
+      ...identity,
+      requestEpoch,
+    })!;
+    let claimToken = "";
+    expect(
+      await runOneReview(f.worker, async (job) => {
+        if (!job.claimToken || !job.evidenceEpoch || !job.policyDigest)
+          throw new Error("Remote block integration requires a complete admitted claim");
+        claimToken = job.claimToken;
+        const descriptorDigest = "d".repeat(64);
+        expect(
+          f.worker.computeEnvironments.transitionReservation(claimToken, "RESERVED", "DISPATCHING", {
+            descriptorDigest,
+            agentId: "stable-test-agent",
+          }),
+        ).toBeTrue();
+        expect(f.worker.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+        const checkoutPolicyBlock = {
+          schemaVersion: 1 as const,
+          checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+          blockedInputsDigest: "c".repeat(64),
+          paths: [".gjc/fixture.txt"],
+          omittedPathCount: 0,
+        };
+        expect(
+          f.worker.recordNegativeComputeResult({
+            claimToken,
+            jobId: job.id,
+            environmentId: remote.id,
+            agentId: "stable-test-agent",
+            agentIncarnation: "test-remote-worker",
+            descriptorDigest,
+            resultDigest: "e".repeat(64),
+            outcome: { kind: "checkout_policy_blocked", checkoutPolicyBlock },
+          }),
+        ).toBeTrue();
+        // Result may be retained first, but scheduler settlement follows real
+        // authenticated host custody. Neither receipt alone invents a local row.
+        expect(
+          new RemoteWorktreeCustody(f.workerDb).recordHeld(
+            {
+              version: 1,
+              type: "worktree_custody",
+              environmentId: remote.id,
+              agentIncarnation: "test-remote-worker",
+              attemptId: claimToken,
+              descriptorDigest,
+              markerDigest: sha256Hex(agentWorktreeMarker(remote.id, claimToken, descriptorDigest)),
+              workspaceRoot: "/remote/test/workspaces",
+              checkoutName: claimToken,
+              drained: true,
+              custodyDisposition: "normal_success",
+            },
+            claimToken,
+            "test-remote-worker",
+          ),
+        ).toBeTrue();
+        expect(f.worker.computeEnvironments.releaseReservation(claimToken, "drained")).toBeTrue();
+        return {
+          detail: { phase: "controller", code: "checkout_policy_blocked" },
+          completion: {
+            kind: "blocked",
+            code: "checkout_policy_blocked",
+            retry: "none",
+            phase: "controller",
+            detail: { phase: "controller", code: "checkout_policy_blocked" },
+            checkoutPolicyBlock,
+            evidenceEpoch: job.evidenceEpoch,
+            ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+            ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+            policyDigest: job.policyDigest,
+          },
+          checkoutPolicyNoticePublisher: {
+            publisherUserId: "101",
+            publisherHost: "github.com",
+            publisherLogin: "reviewer",
+          },
+        };
+      }),
+    ).toBeTrue();
+    restartedDb = new ParangDatabase(f.path);
+    const restarted = new Repositories(restartedDb);
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT state,completion_code,error,claim_token FROM review_jobs WHERE id=?")
+        .get(queued.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "checkout_policy_blocked", error: null, claim_token: null });
+    expect(restarted.readNegativeComputeResult(claimToken)?.outcome.kind).toBe("checkout_policy_blocked");
+    expect(restarted.readAcceptedComputeResult(claimToken)).toBeNull();
+    expect(occupiedLanes(restarted)).toBe(0);
+    expect(restarted.dashboardStatus().cards).toEqual([expect.objectContaining({ tag: "BLOCKED" })]);
+    for (const table of [
+      "controller_worktree_custody_v1",
+      "review_publication_intents",
+      "action_reservations",
+      "outbox",
+    ])
+      expect(f.controlDb.sqlite.query(`SELECT * FROM ${table}`).all()).toEqual([]);
+    expect(new RemoteWorktreeCustody(restartedDb).listHeld()).toEqual([
+      expect.objectContaining({ state: "HELD", custodyDisposition: "normal_success" }),
+    ]);
+    const notices = restarted.listPendingCheckoutPolicyNotices();
+    expect(notices).toHaveLength(1);
+    const noticeClaim = restarted.claimCheckoutPolicyNotice(notices[0]!.id)!;
+    expect(noticeClaim).not.toBeNull();
+    expect(restarted.fenceCheckoutPolicyNotice(noticeClaim)).toBeTrue();
+    expect(restartedDb.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    restartedDb?.close();
     f.workerDb.close();
     f.controlDb.close();
     rmSync(f.directory, { recursive: true, force: true });
