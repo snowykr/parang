@@ -60,11 +60,16 @@ export interface ReviewWorktreeIdentity extends AttemptIdentity {
   readonly agentIncarnation: string;
   readonly markerDigest: string;
 }
+export type ReviewWorktreeCustodyDisposition = "normal_success" | "operator_hold";
 export type ReviewWorktreeCustodyMessage = Versioned<
   ReviewWorktreeIdentity & {
     type: "worktree_custody";
     workspaceRoot: string;
     checkoutName: string;
+    /** Conditional cleanup policy, fixed at first registration; absence means manual custody. */
+    custodyDisposition?: ReviewWorktreeCustodyDisposition;
+    /** Retained successful result identity, even after result bytes are acknowledged. */
+    resultDigest?: string;
     drained: boolean;
   }
 >;
@@ -329,7 +334,13 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       scoped([
         ...common,
         ...(record.type === "worktree_custody"
-          ? ["workspaceRoot", "checkoutName", "drained"]
+          ? [
+              "workspaceRoot",
+              "checkoutName",
+              "drained",
+              ...(Object.hasOwn(record, "custodyDisposition") ? ["custodyDisposition"] : []),
+              ...(Object.hasOwn(record, "resultDigest") ? ["resultDigest"] : []),
+            ]
           : record.type === "worktree_release"
             ? ["requestId"]
             : ["requestId", "outcome", "drained"]),
@@ -338,6 +349,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       identity(record.agentIncarnation);
       digest(record.markerDigest);
       if (record.type === "worktree_custody") {
+        if (Object.hasOwn(record, "custodyDisposition"))
+          member(record.custodyDisposition, ["normal_success", "operator_hold"]);
+        if (Object.hasOwn(record, "resultDigest")) digest(record.resultDigest);
         text(record.workspaceRoot, 4096);
         text(record.checkoutName, 255);
         if (

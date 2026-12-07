@@ -1,13 +1,16 @@
 import { lstat, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { resolveGjcPreset } from "../config/gjc-preset.js";
 import { loadConfigFile } from "../config/load.js";
 import { startWebhookServer } from "../http/server.js";
 import { notificationTargetsConfigured } from "../notifications/outbox.js";
 import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
+import { ComputeSessionManager } from "../runtime/compute-session-manager.js";
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
-import { validateConfiguredGjcPreset } from "../runtime/gjc-profiles.js";
 import { sweepStaleReviewProviderViews } from "../runtime/gjc-review-provider-view.js";
+import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
+import { createLocalReviewReadinessProbe } from "../runtime/local-review-readiness.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
 import { disableProcessDumpable } from "../runtime/process-hardening.js";
 import {
@@ -17,6 +20,7 @@ import {
 } from "../runtime/production.js";
 import { createSupervisedCommandRunner } from "../runtime/production-command.js";
 import { ParangDatabase } from "../storage/database.js";
+import { RemoteWorktreeCustody } from "../storage/remote-worktree-custody.js";
 import { Repositories } from "../storage/repositories.js";
 import { cleanupLiveControllerWorktrees, cleanupStaleArtifacts, cleanupStaleWorkspaces } from "../workers/cleanup.js";
 import {
@@ -71,12 +75,14 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
   // host-visible to the sandbox. PR_SET_DUMPABLE=0 denies same-uid
   // /proc/<pid>/{mem,root,fd,environ} regardless of kernel.yama.ptrace_scope;
   // stat and cmdline stay readable for supervision.
-  if (!disableProcessDumpable())
+  const hardened = disableProcessDumpable();
+  if (!hardened)
     new StructuredLogger().error("review worker /proc hardening failed", { code: "dumpable-hardening-failed" });
   const shutdown = registerProcessShutdown();
   let releaseLock: Awaited<ReturnType<typeof acquireNativeFileLock>> | undefined;
   let database: ParangDatabase | undefined;
   let createdRuntime: ReviewWorkerRuntime | undefined;
+  let computeSessions: ComputeSessionManager | undefined;
   let stopLifecycle: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
   let stopping: Promise<void> | undefined;
   let stopCleanup: (() => Promise<void>) | undefined;
@@ -100,9 +106,9 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       DEFAULT_REVIEW_DEADLINE_MINUTES,
       MAX_REVIEW_DEADLINE_MINUTES,
     );
-    // Refuse a preset the review session could not activate before taking any work.
-    if (runtime === undefined)
-      await validateConfiguredGjcPreset(config.gjc?.preset, requiredEnvironment("PARANG_GJC_AGENT_DIR"));
+    // Preset syntax is controller configuration; availability in the local
+    // provider registry is executor readiness and must not stop remote work.
+    const preset = resolveGjcPreset(config.gjc?.preset);
     if (shutdown.signal.aborted) return;
     releaseLock = await acquireNativeFileLock(databasePath, 0);
     if (shutdown.signal.aborted) return;
@@ -235,6 +241,53 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           release: "parang worktree release <checkout-name>",
         });
     }
+    const supervisedRunner = createSupervisedCommandRunner(releaseLock.fd);
+    if (runtime === undefined) {
+      computeSessions = new ComputeSessionManager({
+        store: repositories.computeEnvironments,
+        custody: new RemoteWorktreeCustody(database),
+        policyDigest: gjcReviewPolicyDigest(),
+        preset,
+        hasLiveClaim: (jobId, claimToken) => repositories.hasLiveReviewClaim(jobId, claimToken),
+        heartbeat: (jobId, claimToken, evidence) => repositories.heartbeatRemoteReviewJob(jobId, claimToken, evidence),
+        readAcceptedResult: (claimToken) => repositories.readAcceptedComputeResult(claimToken),
+        sourceGit: async (gitDir, args, signal) => {
+          const result = await supervisedRunner({
+            command: "git",
+            args: [
+              "--no-replace-objects",
+              "-c",
+              "protocol.allow=never",
+              "-c",
+              "core.hooksPath=/dev/null",
+              "-c",
+              "core.fsmonitor=false",
+              ...args,
+            ],
+            cwd: "/",
+            env: {
+              PATH: process.env.PATH,
+              HOME: "/dev/null",
+              LC_ALL: "C",
+              GIT_DIR: gitDir,
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_CONFIG_SYSTEM: "/dev/null",
+              GIT_CONFIG_GLOBAL: "/dev/null",
+              GIT_NO_LAZY_FETCH: "1",
+              GIT_TERMINAL_PROMPT: "0",
+              GIT_OPTIONAL_LOCKS: "0",
+            },
+            timeoutMs: 60_000,
+            maxStdoutBytes: 1_048_576,
+            maxStderrBytes: 1_048_576,
+            signal,
+          });
+          if (result.exitCode !== 0) throw new Error("Controller immutable source preparation failed");
+          return result.stdout.trim();
+        },
+      });
+      computeSessions.start();
+    }
     createdRuntime =
       runtime ??
       (await createProductionReviewWorkerRuntime({
@@ -242,12 +295,27 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         configPath,
         repositories,
         metrics,
-        runner: createSupervisedCommandRunner(releaseLock.fd),
+        runner: supervisedRunner,
         executionDatabasePath: databasePath,
         reviewDeadlineMinutes,
+        ...(computeSessions === undefined ? {} : { remoteReviewCompute: computeSessions }),
       }));
     if (shutdown.signal.aborted) return;
-    const workerRuntime = { ...createdRuntime, metrics };
+    const workerRuntime = {
+      ...createdRuntime,
+      metrics,
+      ...(runtime === undefined
+        ? {
+            probeLocalReadiness: createLocalReviewReadinessProbe({
+              agentDir: process.env.PARANG_GJC_AGENT_DIR,
+              configPath,
+              workspaceRoot,
+              runner: createSupervisedCommandRunner(releaseLock.fd),
+              hardened,
+            }),
+          }
+        : {}),
+    };
     server = startWebhookServer({ hostname: "127.0.0.1", port, metrics: prometheus });
     stopLifecycle = startReviewWorkerLifecycle(repositories, workerRuntime);
     const diagnose = (component: "cleanup", error: unknown): void => {
@@ -382,6 +450,9 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       server?.stop(true);
       // Drain both owners even when one fails, retaining singleton custody throughout.
       const results = await Promise.allSettled([stopping ?? createdRuntime?.stopReviewRuntime?.(), stopCleanup?.()]);
+      // Runtime drain/cancellation owns claims; attachment shutdown never claims
+      // remote termination. Keep the registry/database open until both finish.
+      await computeSessions?.stop();
       const failure = results.find((result) => result.status === "rejected");
       if (failure?.status === "rejected")
         createdRuntime?.diagnose?.({ component: "review-worker", error: failure.reason });

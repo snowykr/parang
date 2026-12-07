@@ -1,15 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { link, lstat, mkdir, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { acquireNativeFileLock } from "./native-child-process.js";
 import {
   ensureReviewObjectRoot,
   linkReviewObjectFiles,
+  type ReviewObjectGraph,
   runReviewObjectGit,
   validateReviewTransferId,
   verifyReviewObjectGraph,
-  type ReviewObjectGraph,
 } from "./review-object-transfer.js";
-import { acquireNativeFileLock } from "./native-child-process.js";
 
 /** The workspace-root child that holds one bare object cache per repository. */
 export const repositoryCacheDirectoryName = ".repository-cache";
@@ -100,8 +100,13 @@ async function lockCache(lock: string, timeoutMs: number, signal?: AbortSignal, 
     if (isMissing(error)) return undefined;
     throw error;
   });
-  if (metadata !== undefined && (!metadata.isFile() || metadata.isSymbolicLink() || metadata.nlink !== 1 ||
-      (process.getuid !== undefined && metadata.uid !== process.getuid())))
+  if (
+    metadata !== undefined &&
+    (!metadata.isFile() ||
+      metadata.isSymbolicLink() ||
+      metadata.nlink !== 1 ||
+      (process.getuid !== undefined && metadata.uid !== process.getuid()))
+  )
     throw new Error("Repository cache lock is unsafe");
   return acquireNativeFileLock(lock, timeoutMs, {
     closeOnExec: true,
@@ -211,10 +216,12 @@ interface RepositoryEvidenceLocation {
  * and the independent hard-linked repository survive gc; the snapshot also
  * survives loss of the entire cache. Fetch first, then retain before dispatch.
  */
-export async function retainRepositoryEvidence(input: RepositoryEvidenceLocation & {
-  readonly headSha: string;
-  readonly baseSha: string;
-}): Promise<RetainedRepositoryEvidence> {
+export async function retainRepositoryEvidence(
+  input: RepositoryEvidenceLocation & {
+    readonly headSha: string;
+    readonly baseSha: string;
+  },
+): Promise<RetainedRepositoryEvidence> {
   validateReviewTransferId(input.attemptId);
   const { cache, lock } = await cachePaths(input);
   const release = await lockCache(lock, lockTimeoutMs, input.signal);
@@ -225,14 +232,17 @@ export async function retainRepositoryEvidence(input: RepositoryEvidenceLocation
     const graph = await verifyReviewObjectGraph({ ...input, gitDir: cache });
     const generationPath = join(cache, cacheGenerationName);
     let generationId: string;
-    try { generationId = (await readFile(generationPath, "utf8")).trim(); }
-    catch (error) {
+    try {
+      generationId = (await readFile(generationPath, "utf8")).trim();
+    } catch (error) {
       if (!isMissing(error)) throw error;
       generationId = randomUUID();
       await writeFile(generationPath, `${generationId}\n`, { flag: "wx", mode: 0o600 });
     }
     validateReviewTransferId(generationId);
-    const evidenceRoot = await ensureReviewObjectRoot(join(await ensureReviewObjectRoot(input.workspaceRoot), repositoryEvidenceDirectoryName));
+    const evidenceRoot = await ensureReviewObjectRoot(
+      join(await ensureReviewObjectRoot(input.workspaceRoot), repositoryEvidenceDirectoryName),
+    );
     const gitDir = join(evidenceRoot, input.attemptId);
     // Reserve a stable identity. An existing attempt must never be overwritten.
     await mkdir(gitDir, { mode: 0o700 });
@@ -243,15 +253,28 @@ export async function retainRepositoryEvidence(input: RepositoryEvidenceLocation
     pinned = true;
     await runReviewObjectGit(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, graph.headSha);
     await runReviewObjectGit(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, graph.baseSha);
-    await runReviewObjectGit(gitDir, "init", "--bare", "--quiet", `--object-format=${graph.headSha.length === 64 ? "sha256" : "sha1"}`, gitDir);
+    await runReviewObjectGit(
+      gitDir,
+      "init",
+      "--bare",
+      "--quiet",
+      `--object-format=${graph.headSha.length === 64 ? "sha256" : "sha1"}`,
+      gitDir,
+    );
     await linkReviewObjectFiles(cache, gitDir);
     await runReviewObjectGit(gitDir, "update-ref", "refs/parang/head", graph.headSha);
     await runReviewObjectGit(gitDir, "update-ref", "refs/parang/base", graph.baseSha);
     await verifyReviewObjectGraph({ ...input, gitDir });
     const evidence = { attemptId: input.attemptId, generationId, gitDir, graph };
-    await writeFile(join(gitDir, "parang-evidence.json"), JSON.stringify({
-      ...evidence, host: input.host, repository: input.repository,
-    }), { flag: "wx", mode: 0o600 });
+    await writeFile(
+      join(gitDir, "parang-evidence.json"),
+      JSON.stringify({
+        ...evidence,
+        host: input.host,
+        repository: input.repository,
+      }),
+      { flag: "wx", mode: 0o600 },
+    );
     staging = undefined;
     return evidence;
   } catch (error) {
@@ -262,19 +285,25 @@ export async function retainRepositoryEvidence(input: RepositoryEvidenceLocation
       await rm(join(cache, evidencePinsDirectoryName, input.attemptId));
     }
     throw error;
-  } finally { release(); }
+  } finally {
+    release();
+  }
 }
 
 /** Release only after validation/sealing or terminal attempt settlement. */
-export async function releaseRepositoryEvidence(input: RepositoryEvidenceLocation & {
-  readonly generationId: string;
-}): Promise<void> {
+export async function releaseRepositoryEvidence(
+  input: RepositoryEvidenceLocation & {
+    readonly generationId: string;
+  },
+): Promise<void> {
   validateReviewTransferId(input.attemptId);
   validateReviewTransferId(input.generationId);
   const { cache, lock } = await cachePaths(input);
   const release = await lockCache(lock, lockTimeoutMs, input.signal);
   try {
-    const root = await ensureReviewObjectRoot(join(await ensureReviewObjectRoot(input.workspaceRoot), repositoryEvidenceDirectoryName));
+    const root = await ensureReviewObjectRoot(
+      join(await ensureReviewObjectRoot(input.workspaceRoot), repositoryEvidenceDirectoryName),
+    );
     const gitDir = join(root, input.attemptId);
     const metadata = await lstat(gitDir).catch((error: unknown) => {
       if (isMissing(error)) return undefined;
@@ -282,13 +311,19 @@ export async function releaseRepositoryEvidence(input: RepositoryEvidenceLocatio
     });
     if (metadata !== undefined) {
       if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error("Unsafe retained evidence path");
-      const evidence = JSON.parse(await readFile(join(gitDir, "parang-evidence.json"), "utf8")) as RetainedRepositoryEvidence & {
+      const evidence = JSON.parse(
+        await readFile(join(gitDir, "parang-evidence.json"), "utf8"),
+      ) as RetainedRepositoryEvidence & {
         readonly host: string;
         readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
       };
-      if (evidence.generationId !== input.generationId || evidence.attemptId !== input.attemptId ||
-          evidence.host !== input.host || evidence.repository.owner !== input.repository.owner ||
-          evidence.repository.name !== input.repository.name)
+      if (
+        evidence.generationId !== input.generationId ||
+        evidence.attemptId !== input.attemptId ||
+        evidence.host !== input.host ||
+        evidence.repository.owner !== input.repository.owner ||
+        evidence.repository.name !== input.repository.name
+      )
         throw new Error("Retained evidence generation mismatch");
     }
     const generation = await readFile(join(cache, cacheGenerationName), "utf8").catch((error: unknown) => {
@@ -301,7 +336,9 @@ export async function releaseRepositoryEvidence(input: RepositoryEvidenceLocatio
       await rm(join(cache, evidencePinsDirectoryName, input.attemptId), { force: true });
     }
     await rm(gitDir, { recursive: true, force: true });
-  } finally { release(); }
+  } finally {
+    release();
+  }
 }
 
 /**

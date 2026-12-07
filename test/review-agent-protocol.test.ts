@@ -421,6 +421,11 @@ test("custody release frames fence stable host identity and never accept deletio
     ack,
   ]);
   decoder.finish();
+  for (const custodyDisposition of ["normal_success", "operator_hold"] as const) {
+    const explicit = { ...custody, custodyDisposition, resultDigest: "c".repeat(64) };
+    expect(parseReviewAgentMessage(explicit)).toEqual(explicit);
+    expect(new ReviewAgentFrameDecoder().push(encodeReviewAgentFrame(explicit))).toEqual([explicit]);
+  }
   for (const invalid of [
     { ...release, workspaceRoot: "/controller" },
     { ...release, checkoutName: "victim" },
@@ -431,6 +436,13 @@ test("custody release frames fence stable host identity and never accept deletio
     { ...custody, checkoutName: "../victim" },
     { ...custody, workspaceRoot: "/host/../controller" },
     { ...custody, drained: "true" },
+    { ...custody, custodyDisposition: null },
+    { ...custody, custodyDisposition: "manual" },
+    { ...custody, custodyDisposition: "success" },
+    { ...custody, resultDigest: null },
+    { ...custody, resultDigest: "unbound-result" },
+    { ...release, custodyDisposition: "normal_success" },
+    { ...ack, resultDigest: "c".repeat(64) },
     { ...ack, drained: false },
     { ...ack, outcome: "unknown" },
   ])

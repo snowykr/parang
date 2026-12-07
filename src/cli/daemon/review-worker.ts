@@ -1,8 +1,11 @@
+import { randomUUID } from "node:crypto";
+import { canonicalizeJson, sha256Hex } from "../../contracts/canonical.js";
 import type { RateLimitGate } from "../../github-user/rate-limit.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
+import type { LocalReviewReadiness } from "../../runtime/local-review-readiness.js";
+import { RemoteReviewEnvironmentError } from "../../runtime/remote-review-compute.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
-import { DEFAULT_DASHBOARD_CONCURRENCY } from "../../storage/repository-work.js";
 import { reconcileExpiredLeases } from "../../workers/reconciler.js";
 import { type ReviewExecution, runOneReview } from "../../workers/scheduler.js";
 import type { DaemonDiagnostic, DaemonLifecycleStop } from "./lifecycle.js";
@@ -18,6 +21,9 @@ export interface ReviewWorkerRuntime {
   readonly rateLimitGate?: RateLimitGate;
   readonly reviewPollIntervalMs?: number;
   readonly reviewHeartbeatIntervalMs?: number;
+  /** Production must probe local provisioning; an injected executor is trusted explicitly. */
+  readonly probeLocalReadiness?: () => Promise<LocalReviewReadiness>;
+  readonly localReadinessProbeIntervalMs?: number;
   readonly leaseReconciliationIntervalMs?: number;
 }
 
@@ -32,9 +38,20 @@ export function startReviewWorkerLifecycle(
   const leaseReconciliationIntervalMs = runtime.leaseReconciliationIntervalMs ?? 30_000;
   if (!Number.isSafeInteger(leaseReconciliationIntervalMs) || leaseReconciliationIntervalMs < 1)
     throw new TypeError("leaseReconciliationIntervalMs must be a positive safe integer");
+  const localReadinessProbeIntervalMs = runtime.localReadinessProbeIntervalMs ?? 60_000;
+  if (!Number.isSafeInteger(localReadinessProbeIntervalMs) || localReadinessProbeIntervalMs < 1)
+    throw new TypeError("localReadinessProbeIntervalMs must be a positive safe integer");
   let stopped = false;
   let ready = false;
-  let activeReviewWorkers = 0;
+  let localReadiness: LocalReviewReadiness = runtime.probeLocalReadiness
+    ? {
+        status: "reconciling",
+        diagnostic: "Checking local executor provisioning; remote environments remain available.",
+      }
+    : { status: "ready" };
+  let localProbeRunning = false;
+  let nextLocalProbeAt = 0;
+  const localIncarnation = randomUUID();
   const diagnose = (component: DaemonDiagnostic["component"], error: unknown): void => {
     if (runtime.diagnose) runtime.diagnose({ component, error });
     else new StructuredLogger().error("review worker failed", { component, error });
@@ -47,16 +64,53 @@ export function startReviewWorkerLifecycle(
       () => inFlight.delete(work),
     );
   };
-  // Read the saved dashboard target every turn (the default when none is saved; zero
-  // pauses new starts): lowering it drains, never aborts.
-  const concurrencyTarget = (): number => {
-    if (stopped) return 0;
-    try {
-      return repositories.getDashboardConcurrencyTarget() ?? DEFAULT_DASHBOARD_CONCURRENCY;
-    } catch (error) {
-      diagnose("review-worker", error);
-      return 0;
-    }
+  // Only the singleton execution lock-holder advertises local readiness. Saved
+  // capacity is independent of freshness and is never rewritten on shutdown.
+  const observeLocal = (online: boolean): void => {
+    const local = repositories.computeEnvironments.get("local");
+    if (!local) throw new Error("Built-in local compute environment is missing");
+    const timestamp = Date.now();
+    repositories.computeEnvironments.recordObservation("local", {
+      configurationRevision: local.revision,
+      agentIncarnation: localIncarnation,
+      status: online ? localReadiness.status : "offline",
+      ready: online && localReadiness.status === "ready",
+      compatible: true,
+      reconciled: localReadiness.status !== "reconciling",
+      ...(online && localReadiness.status !== "ready" ? { diagnostic: localReadiness.diagnostic } : {}),
+      heartbeatAt: new Date(timestamp).toISOString(),
+      expiresAt: new Date(timestamp + 30_000).toISOString(),
+    });
+  };
+  const probeLocal = (): void => {
+    if (!runtime.probeLocalReadiness || stopped || localProbeRunning || Date.now() < nextLocalProbeAt) return;
+    localProbeRunning = true;
+    track(
+      (async () => {
+        try {
+          localReadiness = await runtime.probeLocalReadiness!();
+        } catch {
+          // A provisioning error may include opaque provider data. Only a safe,
+          // actionable reason belongs in the persisted environment observation.
+          localReadiness = {
+            status: "blocked",
+            diagnostic:
+              "Local executor provisioning check failed; repair local GJC and sandbox setup. Readiness is retried automatically.",
+          };
+        } finally {
+          localProbeRunning = false;
+          nextLocalProbeAt = Date.now() + localReadinessProbeIntervalMs;
+        }
+        if (!stopped) {
+          try {
+            observeLocal(true);
+          } catch (error) {
+            diagnose("review-worker", error);
+          }
+          review();
+        }
+      })(),
+    );
   };
   let pumping = false;
   const review = (): void => {
@@ -65,12 +119,11 @@ export function startReviewWorkerLifecycle(
     track(
       (async () => {
         try {
-          while (!stopped && !runtime.rateLimitGate?.isBlocked() && activeReviewWorkers < concurrencyTarget()) {
+          while (!stopped && !runtime.rateLimitGate?.isBlocked()) {
             let reportClaim!: (claimed: boolean) => void;
             const claimReady = new Promise<boolean>((resolve) => {
               reportClaim = resolve;
             });
-            activeReviewWorkers += 1;
             track(
               (async () => {
                 let worked = false;
@@ -79,13 +132,53 @@ export function startReviewWorkerLifecycle(
                     // Release the pump after admission, not after model execution.
                     reportClaim(true);
                     if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
-                    if (repositories.heartbeatReviewJob(job.id, job.claimToken) !== "renewed") {
+                    if (!job.environmentId) throw new Error(`Review job ${job.id} is missing environment placement`);
+                    const local = job.environmentId === "local";
+                    if (local && !job.publicationOnly) {
+                      const descriptorDigest = sha256Hex(
+                        canonicalizeJson({
+                          jobId: job.id,
+                          claimToken: job.claimToken,
+                          environmentId: "local",
+                          agentIncarnation: job.environmentIncarnation ?? "",
+                          evidenceEpoch: job.evidenceEpoch ?? "",
+                        }),
+                      );
+                      if (
+                        !repositories.computeEnvironments.transitionReservation(
+                          job.claimToken,
+                          "RESERVED",
+                          "DISPATCHING",
+                          { descriptorDigest },
+                        ) ||
+                        !repositories.computeEnvironments.transitionReservation(
+                          job.claimToken,
+                          "DISPATCHING",
+                          "RUNNING",
+                        )
+                      ) {
+                        // No native executor was invoked on this path.
+                        repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
+                        throw new Error(`Review job ${job.id} lost its local compute reservation`);
+                      }
+                    }
+                    const renew = (): "renewed" | "expired" | "revoked" =>
+                      local
+                        ? repositories.heartbeatReviewJob(job.id, job.claimToken!)
+                        : repositories.hasLiveReviewClaim(job.id, job.claimToken!)
+                          ? "renewed"
+                          : "expired";
+                    if (renew() !== "renewed") {
+                      if (local && !job.publicationOnly)
+                        repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
                       runtime.abortReviewJob?.(job.claimToken, "review claim revoked");
                       throw new Error(`Review job ${job.id} could not start with a live claim`);
                     }
                     const heartbeat = setInterval(() => {
                       try {
-                        const outcome = repositories.heartbeatReviewJob(job.id, job.claimToken!);
+                        // The remote session manager renews only on authenticated
+                        // per-attempt supervisor evidence. This timer never does.
+                        const outcome = renew();
                         if (outcome === "renewed") return;
                         clearInterval(heartbeat);
                         runtime.abortReviewJob?.(
@@ -102,8 +195,16 @@ export function startReviewWorkerLifecycle(
                     }, heartbeatIntervalMs);
                     try {
                       return await runtime.executeReview(job);
+                    } catch (error) {
+                      if (error instanceof RemoteReviewEnvironmentError)
+                        repositories.retryReviewEnvironmentFailure(job.id, job.claimToken);
+                      throw error;
                     } finally {
                       clearInterval(heartbeat);
+                      // Local execution resolves/rejects only after supervised
+                      // drain; remote settlement is not physical exit evidence.
+                      if (local && !job.publicationOnly)
+                        repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
                     }
                   });
                   reportClaim(worked);
@@ -111,7 +212,6 @@ export function startReviewWorkerLifecycle(
                   reportClaim(false);
                   diagnose("review-worker", error);
                 } finally {
-                  activeReviewWorkers -= 1;
                   if (worked && !stopped) {
                     await new Promise<void>((resolve) => setImmediate(resolve));
                     review();
@@ -142,7 +242,10 @@ export function startReviewWorkerLifecycle(
   const startupReady = Promise.resolve().then(() => {
     if (stopped) return;
     reconcileLeases("startup");
+    observeLocal(true);
     ready = true;
+    // Controller startup and healthy remote placement never await local setup.
+    probeLocal();
   });
   track(startupReady);
   track(
@@ -151,6 +254,15 @@ export function startReviewWorkerLifecycle(
       () => {},
     ),
   );
+  const localObservationTimer = setInterval(() => {
+    if (stopped || !ready) return;
+    try {
+      observeLocal(true);
+    } catch (error) {
+      diagnose("review-worker", error);
+    }
+    probeLocal();
+  }, heartbeatIntervalMs);
   const reviewTimer = setInterval(review, runtime.reviewPollIntervalMs ?? 1_000);
   const leaseReconciliationTimer = setInterval(() => reconcileLeases("poll"), leaseReconciliationIntervalMs);
   let stopPromise: Promise<void> | undefined;
@@ -159,6 +271,12 @@ export function startReviewWorkerLifecycle(
       stopped = true;
       clearInterval(reviewTimer);
       clearInterval(leaseReconciliationTimer);
+      clearInterval(localObservationTimer);
+      try {
+        observeLocal(false);
+      } catch (error) {
+        diagnose("review-worker", error);
+      }
       try {
         await runtime.stopReviewRuntime?.();
       } catch (error) {

@@ -14,6 +14,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { reconcileExpiredLeases } from "../src/workers/reconciler.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
 const repositorySettings = {
@@ -57,6 +58,7 @@ test("expired-lease recovery terminalizes interrupted reviews while preserving h
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.recordCiAndEnqueue(repository.id, 8, head, "PASSED", undefined, reviewIdentity);
+    markLocalReady(repositories);
     const activeJob = repositories.claimNextReviewJob(1)!;
     const outbox = repositories.enqueueOutbox("review.completed", { id: 1 });
     repositories.claimNextOutboxMessage(1)!;
@@ -75,6 +77,7 @@ test("expired-lease recovery terminalizes interrupted reviews while preserving h
     });
     expect(repositories.heartbeatReviewJob(activeJob.id, activeJob.claimToken!)).toBe("revoked");
     expect(() => repositories.completeReviewJob(activeJob.id, activeJob.claimToken!, "APPROVED", {})).toThrow();
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(
       database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(activeJob.id),
@@ -213,7 +216,8 @@ test("lifecycle keeps a recovered review claimed when its exact head becomes PEN
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
-    repositories.claimNextReviewJob();
+    markLocalReady(repositories);
+    expect(repositories.claimNextReviewJob()).not.toBeNull();
     const runtime: ControlPlaneRuntime = {
       refreshCi: async () => ({
         repositoryId: repository.id,
@@ -255,6 +259,7 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
 
     const first = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(first).not.toBeNull();
+    markLocalReady(repositories);
     const completed = repositories.claimNextReviewJob();
     if (!completed?.claimToken) throw new Error("review job was not claimed");
     repositories.completeReviewJob(completed.id, completed.claimToken, "APPROVED", {});
@@ -354,6 +359,7 @@ test("CI polling does not starve an admitted withdrawn head behind orphaned snap
         ciFingerprint: "ba66a2527866361b11e830a3b35e5f1cf8ec957a14fd8a52ccdc26309c63a17d",
       },
     ]);
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()?.id).toBe(job?.id);
     // A later failure is recorded; the claimed review keeps running.
     repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);

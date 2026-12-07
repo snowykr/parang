@@ -6,6 +6,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionReviewWorkerRuntime, resolveReviewRequestAuthority } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const head = "a".repeat(40);
 const otherHead = "b".repeat(40);
@@ -182,6 +183,7 @@ test("review admission preserves the effective-review guard despite epoch diverg
       projectionDigest: description.projection.projectionDigest,
     });
     expect(queued).not.toBeNull();
+    markLocalReady(repositories);
     const claimed = repositories.claimNextReviewJob();
     expect(claimed).not.toBeNull();
     repositories.upsertReviewRequest({

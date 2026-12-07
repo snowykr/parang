@@ -16,6 +16,7 @@ import {
 import { runCli } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { cancelJobsOfHeads, publishedHeadsSince, ROLLBACK_CANCEL_CODE } from "../src/cli/update/live-db.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
@@ -31,6 +32,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 let workspaceRoot: string;
 beforeAll(async () => {
@@ -228,6 +230,7 @@ async function makeWorld(
   };
   const database = options.database ?? new ParangDatabase(":memory:");
   const repositories = new Repositories(database, { notifyReviewFailures: options.notify === true });
+  markLocalReady(repositories);
   const live: Live = {
     headSha: HEAD_A,
     baseSha: BASE,
@@ -489,8 +492,36 @@ async function makeWorld(
     return { exit, out: parse(stdout), err: parse(stderr) };
   };
   w.work = async () => {
+    markLocalReady(repositories);
     try {
-      return { ran: await runOneReview(repositories, (job) => w.worker.executeReview(job)) };
+      const ran = await runOneReview(repositories, async (job) => {
+        if (!job.claimToken || job.environmentId !== "local") throw new Error("Expected a claimed local review");
+        if (job.publicationOnly) return w.worker.executeReview(job);
+        const descriptorDigest = sha256Hex(
+          canonicalizeJson({
+            jobId: job.id,
+            claimToken: job.claimToken,
+            environmentId: "local",
+            agentIncarnation: job.environmentIncarnation ?? "",
+            evidenceEpoch: job.evidenceEpoch ?? "",
+          }),
+        );
+        expect(
+          repositories.computeEnvironments.transitionReservation(job.claimToken, "RESERVED", "DISPATCHING", {
+            descriptorDigest,
+          }),
+        ).toBeTrue();
+        expect(
+          repositories.computeEnvironments.transitionReservation(job.claimToken, "DISPATCHING", "RUNNING"),
+        ).toBeTrue();
+        try {
+          return await w.worker.executeReview(job);
+        } finally {
+          // The simulated executor has settled, not merely been cancelled or lost its lease.
+          expect(repositories.computeEnvironments.releaseReservation(job.claimToken, "drained")).toBeTrue();
+        }
+      });
+      return { ran };
     } catch (error) {
       return { ran: true, threw: error instanceof Error ? error.message : String(error) };
     }
@@ -4065,7 +4096,11 @@ for (const sequence of ["Stop then Retry", "a setting changed and changed back"]
         expect(w.counts.launches).toBe(2);
         // The earlier run was aborted by its own heartbeat, before the worker stops.
         expect(w.sessionSignals.map((signal) => signal?.aborted)).toEqual([true, false]);
-        expect(w.repositories.dashboardStatus().concurrency.active).toBe(0);
+        expect(w.repositories.computeEnvironments.get("local")).toMatchObject({
+          running: 0,
+          reserved: 0,
+          unresolved: 0,
+        });
         expect(w.posts).toEqual(["APPROVE"]);
         expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
         expect(

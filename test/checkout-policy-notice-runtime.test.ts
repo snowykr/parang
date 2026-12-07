@@ -16,6 +16,7 @@ import {
   publicationActionKeyV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -123,6 +124,7 @@ async function noticeRuntimeFixture(authority: Authority = "assignment", assignm
     identity,
     authority,
   );
+  markLocalReady(repositories);
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint || !job.policyDigest)
     throw new Error("notice runtime fixture requires exact admitted claim authority");
@@ -574,6 +576,7 @@ for (const confirmed of [false, true]) {
             ),
           ),
         ).toBe("requeued");
+        markLocalReady(fixture.repositories);
         const successor = fixture.repositories.claimNextReviewJob();
         if (
           !successor?.claimToken ||

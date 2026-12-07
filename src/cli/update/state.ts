@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +14,7 @@ import { UpdateError } from "./system.js";
  */
 export type UpdatePhase =
   | "scheduled"
-  /** Saving the concurrency target, then writing 0. */
+  /** Persisting the update admission hold (a temporary scalar zero only during bootstrap). */
   | "holding"
   | "draining"
   /** Stopping the worker (proved by the database flock), then the control plane. */
@@ -23,7 +23,7 @@ export type UpdatePhase =
   /** Pointing PARANG_SOURCE_ROOT at the target, reinstalling the stager, daemon-reload. */
   | "switching"
   | "starting"
-  /** Both units are healthy at the target schema; only the concurrency target is left. */
+  /** Both units are healthy; release only the update hold, preserving configured lanes. */
   | "restoring_concurrency"
   /** An update returning to its backup: stop, restore, start the previous version. */
   | "rolling_back"
@@ -54,11 +54,14 @@ export interface UpdateSettings {
 
 export interface UpdateState {
   readonly format: 1;
+  /** Required before any hold or service mutation; old initiating updaters do not write this. */
+  readonly updaterProtocol: 2;
+  readonly admissionHold?: "environment" | "legacy_bootstrap";
   readonly id: string;
   readonly kind: "update" | "rollback";
   readonly phase: UpdatePhase;
   readonly outcome?: UpdateOutcome;
-  readonly error?: string;
+  readonly error?: string | undefined;
   /** What the runner did to the `parang` launcher when it finished. */
   readonly launcher?: string;
   readonly settings: UpdateSettings;
@@ -68,7 +71,7 @@ export interface UpdateState {
   readonly target: SourceInfo & { readonly tag: string | null; readonly schemaVersion: number };
   /** Set once the target has been reached through a backup: the backup this update took, or the one a rollback restores. */
   readonly backupId?: string;
-  /** Present once persisted, before 0 is written. null: no target was saved. */
+  /** Bootstrap-only recovery target, persisted before legacy zero. null: no target was saved. */
   readonly savedConcurrency?: number | null;
   readonly stoppedJobs?: readonly StoppedJob[];
   /** The stop timeout killed the worker. */
@@ -116,12 +119,19 @@ export const updateLockPath = (stateDir: string): string => join(stateDir, "upda
 export const cancelPath = (stateDir: string, id: string): string => join(stateDir, `${id}.cancel`);
 export const runnerUnit = (id: string): string => `parang-update-${id}.service`;
 /**
- * A concurrency target the operator saved during the hold (saveHeldConcurrency). Only the control
- * plane writes it, so the runner, which rewrites the state file from memory, never loses it.
+ * A scalar target written by the still-running v0.4.0 daemon during bootstrap. New releases
+ * never write this sidecar; pre-migration abort recovery alone can restore its value.
  */
 export const heldConcurrencyPath = (stateDir: string, id: string): string => join(stateDir, `${id}.concurrency`);
 
 export const isTerminal = (state: UpdateState): boolean => state.outcome !== undefined;
+
+export function assertCutoverAwareState(state: UpdateState): void {
+  if (state.updaterProtocol !== 2)
+    throw new UpdateError(
+      "Legacy updater state is unsupported. Start a fresh process from the installed cutover-aware tree: bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes. Recover any legacy update with its original release before bootstrapping",
+    );
+}
 
 export async function writeState(stateDir: string, state: UpdateState): Promise<void> {
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
@@ -152,7 +162,7 @@ export async function listStates(stateDir: string): Promise<UpdateState[]> {
   return Promise.all(ids.map((id) => readState(stateDir, id)));
 }
 
-/** What the dashboard shows while an update holds concurrency at 0. */
+/** Unfinished updater details; actual post-cutover admission authority lives in SQLite. */
 export interface UpdateHold {
   readonly id: string;
   readonly kind: "update" | "rollback";
@@ -175,12 +185,17 @@ function newestState(stateDir: string): UpdateState | undefined {
 }
 
 function holdOf(state: UpdateState | undefined): UpdateHold | undefined {
-  if (state === undefined || state.outcome !== undefined || state.savedConcurrency === undefined) return undefined;
+  if (
+    state === undefined ||
+    state.outcome !== undefined ||
+    (state.savedConcurrency === undefined && state.admissionHold === undefined)
+  )
+    return undefined;
   return {
     id: state.id,
     kind: state.kind,
     phase: state.phase,
-    savedConcurrency: state.savedConcurrency,
+    savedConcurrency: state.savedConcurrency ?? null,
     target: state.target.tag ?? state.target.version,
     since: state.history.find((entry) => entry.phase === "holding")?.at ?? state.createdAt,
   };
@@ -193,20 +208,4 @@ function holdOf(state: UpdateState | undefined): UpdateHold | undefined {
  */
 export function readUpdateHold(stateDir: string): UpdateHold | undefined {
   return holdOf(newestState(stateDir));
-}
-
-/**
- * A concurrency target written while an update holds concurrency at 0 (the dashboard or `runtime
- * concurrency set`): it replaces the target the update saved, which the runner restores when it
- * ends, and the live target stays 0. Returns the hold it changed, or undefined when no update holds
- * concurrency and the caller writes the live target.
- */
-export function saveHeldConcurrency(stateDir: string, value: number): UpdateHold | undefined {
-  const hold = holdOf(newestState(stateDir));
-  if (hold === undefined) return undefined;
-  const path = heldConcurrencyPath(stateDir, hold.id);
-  const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${value}\n`, { mode: 0o600 });
-  renameSync(temporary, path);
-  return { ...hold, savedConcurrency: value };
 }

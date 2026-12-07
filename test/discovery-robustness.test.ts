@@ -21,6 +21,7 @@ import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { deferClaimedReview } from "./fixtures/repositories.js";
 
 const HEAD = "a".repeat(40);
@@ -519,6 +520,7 @@ test(
           autoSelfReviewHost: "github.com",
         },
       ]);
+      markLocalReady(w.repositories);
       const claimed = w.repositories.claimNextReviewJob();
       expect(claimed).toMatchObject({
         id: before.id,
@@ -564,6 +566,7 @@ for (const state of ["QUEUED", "RUNNING", "RETRY"] as const) {
         await w.controlPass();
         const admitted = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
         expect(admitted).toMatchObject({ requestAuthority: "auto_self", state: "QUEUED" });
+        if (state !== "QUEUED") markLocalReady(w.repositories);
         const claimed = state === "QUEUED" ? undefined : w.repositories.claimNextReviewJob();
         if (state !== "QUEUED" && !claimed?.claimToken) throw new Error("expected admitted self claim");
         if (state === "RETRY") expect(deferClaimedReview(w.repositories, claimed!)).toBeTrue();
@@ -618,6 +621,7 @@ for (const state of ["QUEUED", "RUNNING", "RETRY"] as const) {
         if (state === "RUNNING")
           expect(w.repositories.heartbeatReviewJob(claimed!.id, claimed!.claimToken!)).toBe("revoked");
         await w.controlPass();
+        markLocalReady(w.repositories);
         const running = w.repositories.claimNextReviewJob();
         expect(running).toMatchObject({
           id: replacement.id,

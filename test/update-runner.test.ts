@@ -1,5 +1,5 @@
 // `parang update` runner: the failure matrix (a runner killed after each step, then `update --status`
-// or `update`) and the invariants of issue #106, on a schema-82 deployment with fake units.
+// or `update`) and the cutover invariants, on environment-based deployments with fake units.
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
@@ -16,35 +16,60 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli/commands.js";
-import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { listBackups, readBackup, sha256File } from "../src/cli/update/backups.js";
 import { runUpdateCommand, type UpdateDeps, type UpdateResult } from "../src/cli/update/command.js";
 import { ensureLauncher, LAUNCHER_SOURCE } from "../src/cli/update/launcher.js";
 import {
-  concurrencyTarget,
+  concurrencyTarget as bootstrapTarget,
+  outstandingCompute,
   type StoppedJob,
   schemaVersion,
-  setConcurrencyTarget,
   withDatabase,
 } from "../src/cli/update/live-db.js";
 import { renderState, renderUpdateResult } from "../src/cli/update/render.js";
-import { listStates, readState, readUpdateHold, type UpdateState, updateLockPath } from "../src/cli/update/state.js";
+import {
+  listStates,
+  readState,
+  readUpdateHold,
+  type UpdateState,
+  updateLockPath,
+  writeState,
+} from "../src/cli/update/state.js";
 import { systemdServices } from "../src/cli/update/system.js";
-import { ParangDatabase } from "../src/storage/database.js";
-import { Repositories } from "../src/storage/repositories.js";
 import { SCHEMA_VERSION } from "../src/storage/schema.js";
 import {
   CONTROL,
+  deploymentCapacity as concurrencyTarget,
   type Deployment,
   expectSettled,
   FAKE_BUN,
   insertJob,
-  makeDeployment,
-  OLD_SCHEMA,
+  makeDeployment as makeBaseDeployment,
+  setDeploymentCapacity as setConcurrencyTarget,
   WORKER,
 } from "./fixtures/update-deployment.js";
 
 const T = 60_000;
+const OLD_SCHEMA = SCHEMA_VERSION;
+const makeDeployment = (options: Parameters<typeof makeBaseDeployment>[0] = {}) =>
+  makeBaseDeployment({
+    postCutover: true,
+    versions: ["0.1.0", "0.2.0"],
+    ...options,
+  });
+const held = (d: Deployment, reason = "update"): number =>
+  withDatabase(
+    d.databasePath,
+    (database) =>
+      database
+        .query<{ held: number }, [string]>("SELECT held FROM compute_admission_holds WHERE reason = ?")
+        .get(reason)!.held,
+  );
+const setHeld = (d: Deployment, reason: string, value: boolean): void => {
+  withDatabase(d.databasePath, (database) =>
+    database.query("UPDATE compute_admission_holds SET held = ? WHERE reason = ?").run(Number(value), reason),
+  );
+};
 
 function stateOf(result: UpdateResult): UpdateState {
   if (!("state" in result) || result.state === null) throw new Error(`no state in ${result.mode}`);
@@ -123,6 +148,7 @@ const UPDATE_STEPS: readonly [string, "old" | "new"][] = [
   ["switch:reload", "old"],
   ["start:control", "old"],
   ["start:worker", "old"],
+  ["restoring:hold", "new"],
   ["concurrency", "new"],
 ];
 
@@ -203,6 +229,7 @@ const ROLLBACK_STEPS: readonly [string, number, "old" | "new"][] = [
   ["restore:reload", 1, "old"],
   ["start:control", 1, "old"],
   ["start:worker", 1, "old"],
+  ["restoring:hold", 1, "old"],
   ["concurrency", 1, "old"],
 ];
 
@@ -222,7 +249,7 @@ for (const [step, occurrence, settled] of ROLLBACK_STEPS)
         kill(d, stateOf(result).id);
         const recovered = stateOf(await runUpdateCommand({ status: true }, d.deps()));
         expect(recovered.outcome).toBe(settled === "new" ? "failed" : "completed");
-        expectSettled(d, settled, 6);
+        expectSettled(d, settled, settled === "new" ? 6 : 4);
       } finally {
         d.cleanup();
       }
@@ -283,7 +310,7 @@ test(
       expect(backup.previous.stagerSha256).toBe(
         await sha256File(join(d.oldRoot, "systemd", "user", "parang-stage-runtime")),
       );
-      expect(backup.savedConcurrency).toBe(4);
+      expect(backup.savedConcurrency).toBeNull();
       expect(backup.target).toMatchObject({ tag: "v0.2.0", sourceRoot: d.newRoot, schemaVersion: SCHEMA_VERSION });
       const copy = join(d.backupsDir, backup.id, "parang.sqlite");
       expect(withDatabase(copy, schemaVersion)).toBe(OLD_SCHEMA);
@@ -302,7 +329,7 @@ test(
         `start ${CONTROL} ${d.newRoot}`,
         `start ${WORKER} ${d.newRoot}`,
       ]);
-      expect(d.services.starts.map((start) => start.concurrency)).toEqual([0, 0]);
+      expect(d.services.starts.map((start) => start.admissionHeld)).toEqual([true, true]);
       expect(state.history.map((entry) => [entry.phase, entry.note])).toEqual([
         ["scheduled", undefined],
         ["holding", undefined],
@@ -435,22 +462,16 @@ test(
         id,
         kind: "update",
         phase: "draining",
-        savedConcurrency: 4,
+        savedConcurrency: null,
         target: "v0.2.0",
       });
-      expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(0);
-      const repositories = new Repositories(new ParangDatabase(":memory:"));
-      const controls = createDashboardControls(
-        repositories,
-        {} as Parameters<typeof createDashboardControls>[1],
-        {} as Parameters<typeof createDashboardControls>[2],
-        d.stateDir,
-      );
-      expect(controls.status().updateHold).toMatchObject({ id, savedConcurrency: 4 });
+      expect(held(d)).toBe(1);
+      expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(4);
       const cancelled = stateOf(await runUpdateCommand({ cancel: true }, d.deps()));
       expect(cancelled.outcome).toBe("cancelled");
       expect((await runner()).outcome).toBe("cancelled");
-      expect(controls.status().updateHold).toBeUndefined();
+      expect(readUpdateHold(d.stateDir)).toBeUndefined();
+      expect(held(d)).toBe(0);
       expectSettled(d, "old");
       expect(d.services.events).toEqual([]);
     } finally {
@@ -461,7 +482,7 @@ test(
 );
 
 test(
-  "a concurrency target written during the hold is saved for the update, which applies it when it ends",
+  "capacity edits during the hold survive without rewriting independent holds",
   async () => {
     const d = await makeDeployment();
     try {
@@ -475,36 +496,23 @@ test(
       const id = stateOf(result).id;
       for (let attempt = 0; readUpdateHold(d.stateDir)?.phase !== "draining" && attempt < 200; attempt += 1)
         await Bun.sleep(5);
-      // The control plane's own database; the deployment's (schema 82) must not be migrated here.
-      const repositories = new Repositories(new ParangDatabase(":memory:"));
-      const controls = createDashboardControls(
-        repositories,
-        {} as Parameters<typeof createDashboardControls>[1],
-        {} as Parameters<typeof createDashboardControls>[2],
-        d.stateDir,
-      );
-      // The dashboard and `runtime concurrency set` both call setConcurrency.
-      expect(controls.setConcurrency(6)).toEqual({
-        target: 3,
-        active: 0,
-        heldByUpdate: `Saved 6; applied when update ${id} finishes (it holds concurrency at 0 until then)`,
-      });
-      expect(repositories.getDashboardConcurrencyTarget()).toBeUndefined();
-      expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(0);
-      expect(controls.status().updateHold).toMatchObject({ id, savedConcurrency: 6 });
-      // The review's lease lapses (as if it ended); the runner stops, backs up, switches and starts, saving its state at each step.
+      // Capacity edits remain live desired-state writes while the independent admission hold drains.
+      withDatabase(d.databasePath, (database) => setConcurrencyTarget(database, 6));
+      setHeld(d, "operator_pause", true);
+      expect(held(d)).toBe(1);
+      expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(6);
+      expect(readUpdateHold(d.stateDir)).toMatchObject({ id, savedConcurrency: null });
+      // Explicit terminal evidence, not lease expiry, permits the update to continue.
       withDatabase(d.databasePath, (database) =>
-        database
-          .query("UPDATE review_jobs SET lease_expires_at = '2026-01-01T00:00:00.000Z' WHERE id = 'running-1'")
-          .run(),
+        database.query("UPDATE review_jobs SET state = 'COMPLETED' WHERE id = 'running-1'").run(),
       );
       const ended = await runner();
       expect(ended.outcome).toBe("completed");
-      expect(ended.savedConcurrency).toBe(6);
-      expect(d.services.starts.map((start) => start.concurrency)).toEqual([0, 0]);
+      expect(ended.savedConcurrency).toBeUndefined();
+      expect(held(d, "operator_pause")).toBe(1);
+      expect(d.services.starts.map((start) => start.admissionHeld)).toEqual([true, true]);
       expectSettled(d, "new", 6);
-      // With no hold, a write is live again.
-      expect(controls.setConcurrency(5)).toEqual({ target: 5, active: 0 });
+      expect(held(d)).toBe(0);
     } finally {
       d.cleanup();
     }
@@ -513,25 +521,17 @@ test(
 );
 
 test(
-  "a concurrency target written after the restore but before the update ends is applied, not dropped",
+  "capacity edits after hold release are not overwritten by updater completion",
   async () => {
     const d = await makeDeployment();
     try {
-      const controls = createDashboardControls(
-        new Repositories(new ParangDatabase(":memory:")),
-        {} as Parameters<typeof createDashboardControls>[1],
-        {} as Parameters<typeof createDashboardControls>[2],
-        d.stateDir,
-      );
-      let answer: ReturnType<typeof controls.setConcurrency> | undefined;
-      // Between restoring concurrency and the outcome, the update still holds.
+      // An operator edit after releasing the update hold is never replayed from scalar state.
       const checkpoint = async (step: string) => {
-        if (step === "concurrency") answer = controls.setConcurrency(9);
+        if (step === "concurrency") withDatabase(d.databasePath, (database) => setConcurrencyTarget(database, 9));
       };
       const state = await update(d, {}, d.deps({ checkpoint }));
-      expect(answer?.heldByUpdate).toStartWith("Saved 9; applied when update ");
       expect(state.outcome).toBe("completed");
-      expect(state.savedConcurrency).toBe(9);
+      expect(state.savedConcurrency).toBeUndefined();
       expectSettled(d, "new", 9);
       expect(existsSync(join(d.stateDir, `${state.id}.concurrency`))).toBe(false);
     } finally {
@@ -542,7 +542,7 @@ test(
 );
 
 test(
-  "a drain that times out restores concurrency; a stale RUNNING row never blocks the drain (invariants 4 and 5)",
+  "a timed out drain releases only its hold; even stale RUNNING rows require reconciliation",
   async () => {
     const d = await makeDeployment({ concurrency: null });
     try {
@@ -562,13 +562,11 @@ test(
       const failed = await update(d, { waitTimeoutMs: 50 });
       expect(failed.outcome).toBe("failed");
       expect(failed.error).toContain("live-1");
-      expect(failed.error).not.toContain("stale-1");
+      expect(failed.error).toContain("stale-1");
       // No target was saved: the hold removed its 0 again instead of saving 0 as the target.
       expectSettled(d, "old", null);
       withDatabase(d.databasePath, (database) =>
-        database
-          .query("UPDATE review_jobs SET lease_expires_at = '2026-01-01T00:00:00.000Z' WHERE id = 'live-1'")
-          .run(),
+        database.query("UPDATE review_jobs SET state = 'COMPLETED' WHERE id IN ('live-1','stale-1')").run(),
       );
       expect((await update(d)).outcome).toBe("completed");
       expectSettled(d, "new", null);
@@ -600,68 +598,23 @@ test(
 );
 
 test(
-  "--now reports what the stop did to each running review (invariant 6)",
+  "--now cannot bypass an unreserved RUNNING job even after its lease expires",
   async () => {
     const d = await makeDeployment();
     try {
-      const live = new Date(Date.now() + 600_000).toISOString();
-      for (const [id, head, pr] of [
-        ["requeue-1", "a", 7],
-        ["cancel-1", "b", 8],
-        ["killed-1", "c", 9],
-        ["failed-1", "f", 11],
-        ["fenced-1", "e", 10],
-      ] as const)
-        insertJob(d.databasePath, { id, head: head.repeat(40), pr, state: "RUNNING", leaseExpiresAt: live });
-      // fenced-1 fenced its review POST before the stop; the kill leaves it RUNNING like killed-1.
-      withDatabase(d.databasePath, (database) => {
-        const at = new Date().toISOString();
-        database.exec("PRAGMA foreign_keys = OFF");
-        database
-          .query(`INSERT INTO action_reservations (id, publication_intent_id, identity_digest, repository_id, pull_request_number,
-            head_sha, action_key, state, publication_target, post_fenced_at, owner_job_id, created_at, updated_at)
-            VALUES ('action-fenced', 'intent-fenced', ?, 'repo-1', 10, ?, 'key-fenced', 'POST_FENCED', 'formal_review', ?, 'fenced-1', ?, ?)`)
-          .run("2".repeat(64), "e".repeat(40), at, at, at);
+      insertJob(d.databasePath, {
+        id: "unreserved-running",
+        head: "a".repeat(40),
+        state: "RUNNING",
+        leaseExpiresAt: "2026-01-01T00:00:00.000Z",
       });
-      // The 0.1.0 units ignore SIGTERM: systemd kills both after 90 s.
-      d.services.workerStopResult = "timeout";
-      d.services.controlStopResult = "timeout";
-      d.services.onWorkerStop = () =>
-        withDatabase(d.databasePath, (database) => {
-          database
-            .query(
-              "UPDATE review_jobs SET state = 'QUEUED', lease_expires_at = NULL, claim_token = NULL WHERE id = 'requeue-1'",
-            )
-            .run();
-          database
-            .query(
-              "UPDATE review_jobs SET state = 'CANCELLED', completion_code = 'claim_cancelled' WHERE id = 'cancel-1'",
-            )
-            .run();
-          // The control-group SIGTERM killed the review's gh child: the 0.1.0 worker records a runtime failure.
-          database
-            .query("UPDATE review_jobs SET state = 'FAILED', completion_code = 'runtime_failure' WHERE id = 'failed-1'")
-            .run();
-        });
-      const state = await update(d, { now: true });
-      expect(state.outcome).toBe("completed");
-      expect(state.workerKilled).toBe(true);
-      expect(state.controlKilled).toBe(true);
-      expect(state.stoppedJobs?.map((job) => [job.id, job.outcome])).toEqual([
-        ["cancel-1", "cancelled_needs_retry"],
-        ["failed-1", "failed_during_stop"],
-        ["fenced-1", "fenced_post_reconciliation"],
-        ["killed-1", "killed_runtime_recovery"],
-        ["requeue-1", "requeued"],
-      ]);
-      const report = renderState(state);
-      expect(report).toContain(
-        "stopped failed-1 (repo-1#11): ended FAILED during the stop (runtime_failure); press Retry",
-      );
-      expect(report).toContain("the worker was killed by its stop timeout");
-      expect(report).toContain("the control plane was killed by its stop timeout");
-      expect(report).toContain("needs Retry: cancel-1, failed-1, killed-1");
-      expectSettled(d, "new");
+      const state = await update(d, { now: true, waitTimeoutMs: 0 });
+      expect(state.outcome).toBe("failed");
+      expect(state.error).toContain("job:unreserved-running");
+      expect(state.stoppedJobs).toBeUndefined();
+      expect(d.services.events).toEqual([]);
+      expect(held(d)).toBe(0);
+      expectSettled(d, "old");
     } finally {
       d.cleanup();
     }
@@ -856,7 +809,7 @@ test(
       d.services.onDetached = (_unit, argv) => {
         // Between the preflight and this runner, something else migrated the database.
         withDatabase(d.databasePath, (database) =>
-          database.query("INSERT INTO schema_migrations (version, applied_at) VALUES (83, 'x')").run(),
+          database.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, 'x')").run(SCHEMA_VERSION + 1),
         );
         void runUpdateCommand({ run: argv.at(-1)! }, d.deps()).catch(() => {});
       };
@@ -867,7 +820,7 @@ test(
       const state = (await listStates(d.stateDir))[0]!;
       expect(state.outcome).toBe("failed");
       expect(state.error).toContain("The deployment changed since this update was scheduled");
-      expect(state.error).toContain("schema 83), not");
+      expect(state.error).toContain(`schema ${SCHEMA_VERSION + 1}), not`);
       expect(state.savedConcurrency).toBeUndefined();
       expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(4);
       expect(d.services.events).toEqual([]);
@@ -1063,7 +1016,7 @@ test(
     try {
       d.services.onDetached = (_unit, argv) => {
         withDatabase(d.databasePath, (database) =>
-          database.query("INSERT INTO schema_migrations (version, applied_at) VALUES (83, 'x')").run(),
+          database.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, 'x')").run(SCHEMA_VERSION + 1),
         );
         void runUpdateCommand({ run: argv.at(-1)! }, d.deps()).catch(() => {});
       };
@@ -1297,6 +1250,7 @@ test("a rollback's stop report describes the database it replaced and leaves out
   });
   const report = renderState({
     format: 1,
+    updaterProtocol: 2,
     id: "r1",
     kind: "rollback",
     phase: "done",
@@ -1517,3 +1471,354 @@ test("the launcher reads the environment file as systemd does and falls back to 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const state of ["RESERVED", "DISPATCHING", "RUNNING", "RESULT_ACCEPTED", "CANCELLING", "UNRESOLVED"])
+  test(
+    `cutover drain blocks ${state} even with --now and no live job lease`,
+    async () => {
+      const d = await makeDeployment();
+      try {
+        insertJob(d.databasePath, { id: "remote-job", head: "a".repeat(40), state: "COMPLETED" });
+        withDatabase(d.databasePath, (database) => {
+          database.exec(`INSERT INTO compute_environments (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+          VALUES ('remote','Remote','ssh',1,8,0,1,'{}','x','x')`);
+          database
+            .query(`INSERT INTO compute_environment_reservations
+          (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,reserved_at,updated_at)
+          VALUES ('remote-attempt','remote-job','remote',1,'{}',?,'x','x')`)
+            .run(state);
+        });
+        const failed = await update(d, { now: true, waitTimeoutMs: 0 });
+        expect(failed.outcome).toBe("failed");
+        expect(failed.error).toContain("attempt:remote-attempt");
+        expect(d.services.events).toEqual([]);
+        expect(held(d)).toBe(0);
+        expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(4);
+        withDatabase(d.databasePath, (database) =>
+          database.exec("UPDATE compute_environment_reservations SET state = 'RELEASED'"),
+        );
+        expect(withDatabase(d.databasePath, outstandingCompute)).toEqual([]);
+        expect((await update(d)).outcome).toBe("completed");
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
+
+for (const point of [
+  "hold:saved",
+  "hold:zero",
+  "drained",
+  "stop:worker",
+  "stop:control",
+  "backup:written",
+  "backup",
+  "switch:env",
+  "switch:stager",
+  "switch:reload",
+])
+  test(
+    `v0.4.0 bootstrap interrupted before migration at ${point} restores the legacy target`,
+    async () => {
+      const d = await makeBaseDeployment();
+      try {
+        const crash = killAt(point);
+        const { result } = await schedule(d, {}, d.deps({ checkpoint: crash.checkpoint }));
+        await crash.killed;
+        kill(d, stateOf(result).id);
+        const recovered = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+        expect(recovered.outcome).toBe(point.startsWith("switch") ? "rolled_back" : "failed");
+        expectSettled(d, "old");
+        expect(withDatabase(d.databasePath, bootstrapTarget)).toBe(4);
+        expect(
+          withDatabase(d.databasePath, (database) =>
+            database.query("SELECT name FROM sqlite_master WHERE name = 'compute_update_bootstrap'").get(),
+          ),
+        ).toBeNull();
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
+
+for (const original of [null, 0, 4])
+  test(
+    `v0.4.0 bootstrap preserves original pause semantics (${original}) and requires local confirmation`,
+    async () => {
+      const d = await makeBaseDeployment({ concurrency: original });
+      try {
+        const state = await update(d);
+        expect(state.outcome).toBe("completed");
+        expect(state.savedConcurrency).toBe(original);
+        expect(held(d, "operator_pause")).toBe(original === 0 ? 1 : 0);
+        expect(held(d, "local_confirmation")).toBe(1);
+        expect(held(d)).toBe(0);
+        expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(0);
+        expect(() => withDatabase(d.databasePath, bootstrapTarget)).toThrow("Legacy concurrency SQL");
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
+
+for (const point of ["start:control", "start:worker"])
+  test(
+    `bootstrap interrupted after migration at ${point} repairs forward without cross-schema rollback`,
+    async () => {
+      const d = await makeBaseDeployment();
+      try {
+        const crash = killAt(point);
+        const { result } = await schedule(d, {}, d.deps({ checkpoint: crash.checkpoint }));
+        await crash.killed;
+        kill(d, stateOf(result).id);
+        const before = [...d.services.events];
+        const recovered = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+        expect(recovered.outcome).toBe("completed");
+        expect(recovered.error).toBeUndefined();
+        expect(d.services.events.slice(before.length)).toEqual(
+          point === "start:control" ? [`start ${WORKER} ${d.newRoot}`] : [],
+        );
+        expect(withDatabase(d.databasePath, schemaVersion)).toBe(SCHEMA_VERSION);
+        expect(held(d)).toBe(0);
+        expect(held(d, "local_confirmation")).toBe(1);
+        expectSettled(d, "new");
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
+
+test(
+  "a failed repair-forward remains retryable and a second recovery releases only the update hold",
+  async () => {
+    const d = await makeBaseDeployment();
+    try {
+      const crash = killAt("start:control");
+      const { result } = await schedule(d, {}, d.deps({ checkpoint: crash.checkpoint }));
+      await crash.killed;
+      kill(d, stateOf(result).id);
+      setHeld(d, "operator_pause", true);
+      d.services.failStart = (unit, root) => unit === WORKER && root === d.newRoot;
+      const first = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+      expect(first.phase).toBe("starting");
+      expect(first.outcome).toBeUndefined();
+      expect(first.error).toContain("repair forward failed");
+      expect(held(d)).toBe(1);
+      expect(held(d, "local_confirmation")).toBe(1);
+      expect(held(d, "operator_pause")).toBe(1);
+      d.services.failStart = () => false;
+      const second = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+      expect(second.outcome).toBe("completed");
+      expect(second.error).toBeUndefined();
+      expect(held(d)).toBe(0);
+      expect(held(d, "local_confirmation")).toBe(1);
+      expect(held(d, "operator_pause")).toBe(1);
+      expect(d.services.events.filter((event) => event.startsWith("stop "))).toEqual([
+        `stop ${WORKER}`,
+        `stop ${CONTROL}`,
+      ]);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+for (const mismatch of ["revision", "schema", "backup"])
+  test(
+    `repair forward refuses ${mismatch} mismatch without changing services or holds`,
+    async () => {
+      const d = await makeBaseDeployment();
+      try {
+        const crash = killAt("start:control");
+        const { result } = await schedule(d, {}, d.deps({ checkpoint: crash.checkpoint }));
+        await crash.killed;
+        const id = stateOf(result).id;
+        kill(d, id);
+        const state = await readState(d.stateDir, id);
+        if (mismatch === "revision")
+          await writeState(d.stateDir, { ...state, target: { ...state.target, revision: "f".repeat(40) } });
+        if (mismatch === "schema")
+          withDatabase(d.databasePath, (database) =>
+            database.query("INSERT INTO schema_migrations VALUES (?, 'x')").run(SCHEMA_VERSION + 1),
+          );
+        if (mismatch === "backup") {
+          const path = join(d.backupsDir, state.backupId!, "meta.json");
+          const backup = JSON.parse(readFileSync(path, "utf8"));
+          backup.target.revision = "f".repeat(40);
+          writeFileSync(path, JSON.stringify(backup));
+        }
+        const before = [...d.services.events];
+        const holds = withDatabase(d.databasePath, (database) =>
+          database.query("SELECT * FROM compute_admission_holds ORDER BY reason").all(),
+        );
+        const recovered = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+        expect(recovered.phase).toBe("starting");
+        expect(recovered.outcome).toBeUndefined();
+        expect(recovered.error).toContain("repair forward blocked");
+        expect(d.services.events).toEqual(before);
+        expect(
+          withDatabase(d.databasePath, (database) =>
+            database.query("SELECT * FROM compute_admission_holds ORDER BY reason").all(),
+          ),
+        ).toEqual(holds);
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
+
+test(
+  "bootstrap recovery in restoring_concurrency never writes a legacy scalar on schema106",
+  async () => {
+    const d = await makeBaseDeployment();
+    try {
+      const crash = killAt("restoring:hold");
+      const { result } = await schedule(d, {}, d.deps({ checkpoint: crash.checkpoint }));
+      await crash.killed;
+      const id = stateOf(result).id;
+      kill(d, id);
+      expect((await readState(d.stateDir, id)).phase).toBe("restoring_concurrency");
+      expect(held(d)).toBe(1);
+      // A late write by the old daemon must not reach dashboard_settings on the new schema.
+      writeFileSync(join(d.stateDir, `${id}.concurrency`), "9\n");
+      withDatabase(d.databasePath, (database) => {
+        database.exec(`CREATE TRIGGER reject_legacy_update BEFORE UPDATE ON dashboard_settings BEGIN SELECT RAISE(ABORT,'legacy scalar write'); END;
+        CREATE TRIGGER reject_legacy_insert BEFORE INSERT ON dashboard_settings BEGIN SELECT RAISE(ABORT,'legacy scalar write'); END;
+        CREATE TRIGGER reject_legacy_delete BEFORE DELETE ON dashboard_settings BEGIN SELECT RAISE(ABORT,'legacy scalar write'); END;`);
+      });
+      const recovered = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+      expect(recovered.phase).toBe("done");
+      expect(recovered.outcome).toBe("completed");
+      expect(held(d)).toBe(0);
+      expect(held(d, "local_confirmation")).toBe(1);
+      expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(0);
+      expect(existsSync(join(d.stateDir, `${id}.concurrency`))).toBe(false);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "legacy initiating updater states are rejected by run, status and cancel before any mutation",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      const completed = await update(d);
+      const legacy = {
+        ...completed,
+        id: "legacy",
+        updaterProtocol: undefined,
+        outcome: undefined,
+        phase: "holding",
+      } as unknown as UpdateState;
+      await writeState(d.stateDir, legacy);
+      const before = [...d.services.events];
+      const holds = withDatabase(d.databasePath, (database) =>
+        database.query("SELECT * FROM compute_admission_holds ORDER BY reason").all(),
+      );
+      for (const options of [{ run: legacy.id }, { status: true, id: legacy.id }, { cancel: true, id: legacy.id }]) {
+        await expect(runUpdateCommand(options, d.deps())).rejects.toThrow("Legacy updater state is unsupported");
+        expect(d.services.events).toEqual(before);
+        expect(
+          withDatabase(d.databasePath, (database) =>
+            database.query("SELECT * FROM compute_admission_holds ORDER BY reason").all(),
+          ),
+        ).toEqual(holds);
+        expect(existsSync(join(d.stateDir, `${legacy.id}.cancel`))).toBe(false);
+        expect((await readState(d.stateDir, legacy.id)).phase).toBe("holding");
+      }
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "--rollback across the cutover is rejected before service, hold or database mutation",
+  async () => {
+    const d = await makeBaseDeployment();
+    try {
+      const completed = await update(d);
+      const before = [...d.services.events];
+      const env = readFileSync(d.envFile, "utf8");
+      const holds = withDatabase(d.databasePath, (database) =>
+        database.query("SELECT * FROM compute_admission_holds ORDER BY reason").all(),
+      );
+      await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
+        "Rollback across the compute-environment schema cutover",
+      );
+      expect(d.services.events).toEqual(before);
+      expect(readFileSync(d.envFile, "utf8")).toBe(env);
+      expect(withDatabase(d.databasePath, schemaVersion)).toBe(SCHEMA_VERSION);
+      expect(
+        withDatabase(d.databasePath, (database) =>
+          database.query("SELECT * FROM compute_admission_holds ORDER BY reason").all(),
+        ),
+      ).toEqual(holds);
+      const { outcome: _completedOutcome, ...unfinished } = completed;
+      const forged: UpdateState = {
+        ...unfinished,
+        id: "cross-schema",
+        kind: "rollback",
+        phase: "scheduled",
+        current: completed.target,
+        target: { ...completed.current, tag: null },
+      };
+      await writeState(d.stateDir, forged);
+      await expect(runUpdateCommand({ run: forged.id }, d.deps())).rejects.toThrow(
+        "Rollback across the compute-environment schema cutover",
+      );
+      expect(d.services.events).toEqual(before);
+      // Metadata cannot conceal a pre-cutover database copy.
+      const metadataPath = join(d.backupsDir, completed.backupId!, "meta.json");
+      const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));
+      metadata.previous.schemaVersion = SCHEMA_VERSION;
+      writeFileSync(metadataPath, JSON.stringify(metadata));
+      await writeState(d.stateDir, {
+        ...forged,
+        id: "mislabeled-backup",
+        target: { ...forged.target, schemaVersion: SCHEMA_VERSION },
+      });
+      await expect(runUpdateCommand({ run: "mislabeled-backup" }, d.deps())).rejects.toThrow(
+        "Rollback across the compute-environment schema cutover",
+      );
+      expect(d.services.events).toEqual(before);
+      expect(
+        withDatabase(d.databasePath, (database) =>
+          database.query("SELECT * FROM compute_admission_holds ORDER BY reason").all(),
+        ),
+      ).toEqual(holds);
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+test(
+  "bootstrap rejects --now and unsupported source releases before holding or stopping",
+  async () => {
+    for (const options of [{ now: true }, {}]) {
+      const d = await makeBaseDeployment(options.now ? {} : { versions: ["0.3.0", "0.5.0"] });
+      try {
+        await expect(runUpdateCommand({ yes: true, ...options }, d.deps())).rejects.toThrow(
+          options.now ? "--now is unsupported" : "only supported pre-cutover bootstrap",
+        );
+        expect(withDatabase(d.databasePath, bootstrapTarget)).toBe(4);
+        expect(d.services.events).toEqual([]);
+      } finally {
+        d.cleanup();
+      }
+    }
+  },
+  T,
+);

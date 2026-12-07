@@ -1,0 +1,421 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdtemp, open, rename, rm, statfs, writeFile } from "node:fs/promises";
+import { connect, type Socket } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  COMPUTE_REQUIRED_CAPABILITIES,
+  COMPUTE_SDK_VERSION,
+  computeRuntimeDigest,
+} from "../runtime/compute-agent-channel.js";
+import {
+  type ComputeAgentRootOptions,
+  computeAgentRootArguments,
+  prepareComputeAgentRoots,
+  validateProvisionedComputeAgentDirectory,
+} from "../runtime/compute-wsl.js";
+import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
+import { ResidentReviewAgent } from "../runtime/resident-review-agent.js";
+import { ReviewAgentFrameDecoder, type ReviewAgentMessage } from "../runtime/review-agent-protocol.js";
+import { parangVersion } from "../version.js";
+
+export function reviewAgentFailureDiagnostic(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  if (/preset|profile/i.test(message)) return "Executor GJC preset is unavailable; check its host-local configuration.";
+  if (/provider|auth|broker|credential/i.test(message))
+    return "Executor provider configuration is not ready; repair host-local provider access.";
+  if (/bubblewrap|sandbox|bwrap/i.test(message)) return "Executor Bubblewrap or namespace confinement is unavailable.";
+  if (/Linux|glibc|library/i.test(message)) return "Executor requires supported Linux glibc and native supervision.";
+  if (/root|private|mount|directory|socket|journal/i.test(message))
+    return "Executor private roots or resident socket are unsafe, unavailable, or differ from the active configuration.";
+  if (/PARANG_REVIEW_ENVIRONMENT_ID|PARANG_GJC_AGENT_DIR/.test(message))
+    return "Provision the executor environment identity and host-local GJC provider directory.";
+  if (/fixed review-agent|unique named/.test(message))
+    return "Use only fixed review-agent attach, probe, or capabilities commands and named root arguments.";
+  if (/disk|GiB/.test(message)) return "Executor requires at least 1 GiB available on each configured filesystem.";
+  return "Review agent command failed; verify executor configuration and readiness.";
+}
+
+export function parseReviewAgentArguments(
+  args: readonly string[],
+): ComputeAgentRootOptions & { command: "attach" | "serve" | "probe" | "capabilities"; runtimeRoot: string } {
+  const [command, ...rest] = args;
+  if (command !== "attach" && command !== "serve" && command !== "probe" && command !== "capabilities")
+    throw new Error("Expected fixed review-agent attach, serve, probe, or capabilities command");
+  const roots: { runtimeRoot: string; workspaceRoot?: string; cacheRoot?: string } = {
+    runtimeRoot: join(homedir(), ".parang-review-agent"),
+  };
+  const flags = new Map([
+    ["--runtime-root", "runtimeRoot"],
+    ["--workspace-root", "workspaceRoot"],
+    ["--cache-root", "cacheRoot"],
+  ] as const);
+  const seen = new Set<string>();
+  for (let index = 0; index < rest.length; index += 2) {
+    const flag = rest[index]!;
+    const key = flags.get(flag as "--runtime-root" | "--workspace-root" | "--cache-root");
+    const value = rest[index + 1];
+    if (!key || seen.has(flag) || value === undefined)
+      throw new Error("Expected unique named --runtime-root, --workspace-root, or --cache-root values");
+    seen.add(flag);
+    roots[key] = value;
+  }
+  computeAgentRootArguments(roots);
+  return { command, ...roots };
+}
+type AgentRoots = Required<ComputeAgentRootOptions> & { readonly agentDir: string };
+function rootManifest(roots: AgentRoots): string {
+  return JSON.stringify({
+    runtimeRoot: roots.runtimeRoot,
+    workspaceRoot: roots.workspaceRoot,
+    cacheRoot: roots.cacheRoot,
+    agentDir: roots.agentDir,
+  });
+}
+export async function verifyReviewAgentRootManifest(roots: AgentRoots): Promise<void> {
+  const file = await open(join(roots.runtimeRoot, "roots.json"), constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600 || stat.size > 16_384)
+      throw new Error("Unsafe resident root manifest");
+    if ((await file.readFile("utf8")) !== rootManifest(roots))
+      throw new Error("Resident roots differ from configured roots; stop the existing resident before changing roots");
+  } finally {
+    await file.close();
+  }
+}
+export async function recordReviewAgentRootManifest(roots: AgentRoots): Promise<void> {
+  const temporary = join(roots.runtimeRoot, `roots-${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, rootManifest(roots), { flag: "wx", mode: 0o600 });
+    await rename(temporary, join(roots.runtimeRoot, "roots.json"));
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+function connectionUnavailable(error: unknown): boolean {
+  return ["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "");
+}
+async function attachSocket(path: string, roots: AgentRoots): Promise<Socket> {
+  const stat = await lstat(path);
+  if (!stat.isSocket() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)
+    throw new Error("Resident socket is not private");
+  const socket = await new Promise<Socket>((resolve, reject) => {
+    const socket = connect(path);
+    socket.once("error", reject);
+    socket.once("connect", () => {
+      socket.off("error", reject);
+      resolve(socket);
+    });
+  });
+  try {
+    await verifyReviewAgentRootManifest(roots);
+    return socket;
+  } catch (error) {
+    socket.destroy();
+    throw new Error("Resident root configuration could not be verified", { cause: error });
+  }
+}
+async function identity(root: string): Promise<string> {
+  const path = join(root, "agent-id");
+  try {
+    await writeFile(path, randomUUID(), { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600 || stat.size > 128)
+      throw new Error("Unsafe resident identity");
+    const value = await handle.readFile("utf8");
+    if (!/^[0-9a-f-]{36}$/.test(value)) throw new Error("Invalid resident identity");
+    return value;
+  } finally {
+    await handle.close();
+  }
+}
+async function prepare(roots: AgentRoots & { temporaryRoot: string }, lockFd: number) {
+  const { loadConfigFile } = await import("../config/load.js");
+  const { validateConfiguredGjcPreset } = await import("../runtime/gjc-profiles.js");
+  const { buildGjcReviewSandbox } = await import("../runtime/gjc-review-sandbox.js");
+  const { acquireReviewAuthBroker } = await import("../runtime/review-auth-broker.js");
+  const { createSupervisedCommandRunner, UndrainedCommandError } = await import("../runtime/production-command.js");
+  if (process.platform !== "linux" || !["x64", "arm64"].includes(process.arch))
+    throw new Error("Review agent requires Linux x86-64 or ARM64 glibc");
+  const environmentId = process.env.PARANG_REVIEW_ENVIRONMENT_ID;
+  if (!environmentId || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(environmentId))
+    throw new Error("Provision PARANG_REVIEW_ENVIRONMENT_ID on the executor");
+  const { agentDir } = roots;
+  const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
+  const preset = await validateConfiguredGjcPreset(config.gjc?.preset, agentDir);
+  const runner = createSupervisedCommandRunner(lockFd);
+  const git = await runner({
+    command: "git",
+    args: ["--version"],
+    env: { PATH: process.env.PATH, TMPDIR: roots.temporaryRoot },
+    timeoutMs: 10_000,
+    maxStdoutBytes: 1024,
+    maxStderrBytes: 1024,
+  });
+  if (git.exitCode !== 0) throw new Error("Executor Git is unavailable");
+  for (const root of [
+    agentDir,
+    roots.runtimeRoot,
+    roots.workspaceRoot,
+    roots.cacheRoot,
+    roots.temporaryRoot,
+    join(roots.workspaceRoot, ".review-diagnostics"),
+    ...["transfers", "evidence", "diagnostics"].map((name) => join(roots.runtimeRoot, name)),
+  ]) {
+    const disk = await statfs(root);
+    if (disk.bavail * disk.bsize < 1_073_741_824)
+      throw new Error("Executor requires at least 1 GiB free disk on every root");
+  }
+  // An actual namespace/pivot_root/provider probe, not executable discovery alone.
+  const probe = await mkdtemp(join(roots.workspaceRoot, ".readiness-"));
+  let safeToCleanup = true;
+  try {
+    const initialized = await runner({
+      command: "git",
+      args: ["-c", "init.templateDir=", "init", "--quiet", probe],
+      cwd: "/",
+      env: {
+        PATH: process.env.PATH,
+        HOME: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        TMPDIR: roots.temporaryRoot,
+      },
+      timeoutMs: 10_000,
+      maxStdoutBytes: 1024,
+      maxStderrBytes: 1024,
+    });
+    if (initialized.exitCode !== 0) throw new Error("Executor Git materialization probe failed");
+    const sandbox = await buildGjcReviewSandbox({
+      cwd: probe,
+      agentDir,
+      temporaryRoot: roots.temporaryRoot,
+      startOutsideCheckout: true,
+      acquireAuthBroker: () => acquireReviewAuthBroker(agentDir, { temporaryRoot: roots.temporaryRoot }),
+    });
+    try {
+      const result = await runner({
+        command: sandbox.command,
+        args: [...sandbox.args, "--", "/usr/bin/true"],
+        env: sandbox.environment,
+        timeoutMs: 10_000,
+        maxStdoutBytes: 1024,
+        maxStderrBytes: 1024,
+      });
+      if (result.exitCode !== 0) throw new Error("Executor Bubblewrap namespace probe failed");
+    } catch (error) {
+      if (error instanceof UndrainedCommandError) safeToCleanup = false;
+      throw error;
+    } finally {
+      if (safeToCleanup) await sandbox.provider.cleanup();
+    }
+  } catch (error) {
+    if (error instanceof UndrainedCommandError) safeToCleanup = false;
+    throw error;
+  } finally {
+    if (safeToCleanup) await rm(probe, { recursive: true, force: true });
+  }
+  return { environmentId, agentDir, preset };
+}
+export async function runReviewAgent(args: readonly string[]): Promise<number> {
+  const parsed = parseReviewAgentArguments(args);
+  const { command } = parsed;
+  const computeRoots = await prepareComputeAgentRoots(parsed);
+  const configuredAgentDir = process.env.PARANG_GJC_AGENT_DIR;
+  if (!configuredAgentDir) throw new Error("Provision PARANG_GJC_AGENT_DIR on the executor");
+  const agentDir = await validateProvisionedComputeAgentDirectory(configuredAgentDir);
+  const roots = { ...computeRoots, agentDir };
+  const { runtimeRoot, workspaceRoot, cacheRoot, temporaryRoot } = roots;
+  // SQLite spills, terminal sockets and host scratch must not escape to /tmp.
+  process.env.TMPDIR = temporaryRoot;
+  process.env.SQLITE_TMPDIR = temporaryRoot;
+  if (command === "attach") {
+    let socket: Socket | undefined;
+    try {
+      socket = await attachSocket(join(runtimeRoot, "agent.sock"), roots);
+    } catch (error) {
+      if (!connectionUnavailable(error)) throw error;
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          "--no-env-file",
+          "--no-macros",
+          fileURLToPath(new URL("./bin.ts", import.meta.url)),
+          "review-agent",
+          "serve",
+          ...computeAgentRootArguments(roots),
+        ],
+        {
+          cwd: runtimeRoot,
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+          detached: true,
+          env: {
+            PATH: process.env.PATH,
+            HOME: process.env.HOME,
+            LANG: "C.UTF-8",
+            TMPDIR: temporaryRoot,
+            SQLITE_TMPDIR: temporaryRoot,
+            PARANG_REVIEW_ENVIRONMENT_ID: process.env.PARANG_REVIEW_ENVIRONMENT_ID,
+            PARANG_GJC_AGENT_DIR: process.env.PARANG_GJC_AGENT_DIR,
+            PARANG_CONFIG_PATH: process.env.PARANG_CONFIG_PATH,
+          },
+        },
+      );
+      child.unref();
+      const deadline = performance.now() + 30_000;
+      while (!socket && performance.now() < deadline) {
+        try {
+          socket = await attachSocket(join(runtimeRoot, "agent.sock"), roots);
+        } catch (error) {
+          if (!connectionUnavailable(error)) throw error;
+          await Bun.sleep(100);
+        }
+      }
+      if (!socket) throw new Error("Resident review agent did not become ready; run fixed probe on executor");
+    }
+    await new Promise<void>((resolve) => {
+      const bridge = socket!;
+      process.stdin.pipe(bridge);
+      bridge.pipe(process.stdout);
+      bridge.on("error", () => bridge.destroy());
+      bridge.on("close", () => {
+        process.stdin.unpipe(bridge);
+        process.stdin.pause();
+        resolve();
+      });
+    });
+    return 0;
+  }
+  if (command === "probe" || command === "capabilities") {
+    let resident: Socket | undefined;
+    try {
+      resident = await attachSocket(join(runtimeRoot, "agent.sock"), roots);
+    } catch (error) {
+      if (!connectionUnavailable(error)) throw error;
+    }
+    if (resident) {
+      const hello = await new Promise<Extract<ReviewAgentMessage, { type: "hello" }>>((resolve, reject) => {
+        const socket = resident!;
+        const decoder = new ReviewAgentFrameDecoder();
+        const timer = setTimeout(() => {
+          socket.destroy();
+          reject(new Error("Resident readiness handshake timed out"));
+        }, 5_000);
+        const finish = (): void => {
+          clearTimeout(timer);
+          socket.destroy();
+        };
+        socket.on("data", (bytes) => {
+          try {
+            const message = decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)[0];
+            if (!message) return;
+            if (message.type !== "hello") throw new Error("Resident readiness handshake is invalid");
+            finish();
+            resolve(message);
+          } catch (error) {
+            finish();
+            reject(error);
+          }
+        });
+        socket.once("error", (error) => {
+          finish();
+          reject(error);
+        });
+        socket.once("close", () => {
+          clearTimeout(timer);
+          reject(new Error("Resident readiness handshake closed"));
+        });
+      });
+      process.stdout.write(`${JSON.stringify(hello)}\n`);
+      return 0;
+    }
+  }
+  const { acquireNativeFileLock } = await import("../runtime/native-child-process.js");
+  const { disableProcessDumpable } = await import("../runtime/process-hardening.js");
+  disableProcessDumpable();
+  const lockPath = join(runtimeRoot, "agent.lock");
+  const lockFile = await open(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  try {
+    const stat = await lockFile.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)
+      throw new Error("Unsafe resident singleton lock");
+  } finally {
+    await lockFile.close();
+  }
+  const release = await acquireNativeFileLock(lockPath, 0, { closeOnExec: true });
+  try {
+    const settings = await prepare(roots, release.fd);
+    const agentId = await identity(runtimeRoot);
+    const runtimeVersion = parangVersion();
+    if (command !== "serve") {
+      process.stdout.write(
+        `${JSON.stringify({
+          version: 1,
+          type: "hello",
+          environmentId: settings.environmentId,
+          agentId,
+          agentIncarnation: randomUUID(),
+          runtimeVersion,
+          sdkVersion: COMPUTE_SDK_VERSION,
+          policyDigest: gjcReviewPolicyDigest(),
+          presets: [settings.preset],
+          capabilities: COMPUTE_REQUIRED_CAPABILITIES,
+        })}\n`,
+      );
+      return 0;
+    }
+    const { createAgentReviewExecutor } = await import("../runtime/agent-review-execution.js");
+    const backend = createAgentReviewExecutor({
+      runtimeRoot,
+      workspaceRoot,
+      cacheRoot,
+      agentDir: settings.agentDir,
+      lockFd: release.fd,
+    });
+    await recordReviewAgentRootManifest(roots);
+    const resident = new ResidentReviewAgent({
+      runtimeRoot,
+      workspaceRoot,
+      cacheRoot,
+      discardPreparedSource: backend.discardPreparedSource,
+      sourceInventory: backend.sourceInventory,
+      prepareSource: backend.prepareSource,
+      environmentId: settings.environmentId,
+      agentId,
+      agentIncarnation: randomUUID(),
+      runtimeVersion,
+      sdkVersion: COMPUTE_SDK_VERSION,
+      policyDigest: gjcReviewPolicyDigest(),
+      runtimeDigest: computeRuntimeDigest(runtimeVersion, COMPUTE_SDK_VERSION),
+      presets: [settings.preset],
+      capabilities: COMPUTE_REQUIRED_CAPABILITIES,
+      laneLimit: 32,
+      execute: backend.execute,
+      supervisorAlive: backend.supervisorAlive,
+      recoverDrainProof: (attempt) => backend.recoverDrainProof(attempt.descriptor.attemptId),
+    });
+    await resident.listen();
+    try {
+      await new Promise<void>((resolve) => {
+        process.once("SIGTERM", resolve);
+        process.once("SIGINT", resolve);
+      });
+    } finally {
+      await resident.close();
+      backend.close();
+    }
+    return 0;
+  } finally {
+    release();
+  }
+}

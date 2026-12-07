@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,7 +8,9 @@ import {
   ComputeSourceColdRequiredError,
   createComputeSourceBundle,
   readComputeSourceInventory,
+  recoverComputeSourceCache,
 } from "../src/runtime/compute-source-cache.js";
+import { UndrainedCommandError } from "../src/runtime/native-child-process.js";
 import { runReviewObjectGit, verifyReviewObjectGraph } from "../src/runtime/review-object-transfer.js";
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
@@ -245,6 +247,85 @@ test("corrupt transferred packs never populate cache or evidence, and every Git 
     expect(await readComputeSourceInventory({ ...f, git: runner })).toEqual([f.headSha, f.baseSha]);
     for (const command of ["config", "cat-file", "fsck", "merge-base", "bundle", "gc", "init", "update-ref"])
       expect(calls).toContain(command);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("source cache rejects symlinked roots and locks and reclaims only abandoned staging generations", async () => {
+  const f = await fixture();
+  try {
+    const outside = join(f.root, "outside");
+    await mkdir(outside, { mode: 0o700 });
+    await symlink(outside, f.cacheRoot);
+    await expect(readComputeSourceInventory(f)).rejects.toThrow("controller-owned");
+    await rm(f.cacheRoot);
+    await mkdir(f.cacheRoot, { mode: 0o700 });
+    const outsideLock = join(outside, "lock");
+    await writeFile(outsideLock, "external lock remains untouched\n");
+    await symlink(outsideLock, join(f.cacheRoot, "cache.lock"));
+    await expect(readComputeSourceInventory(f)).rejects.toThrow("Unsafe source cache lock");
+    expect(await readFile(outsideLock, "utf8")).toBe("external lock remains untouched\n");
+    await rm(join(f.cacheRoot, "cache.lock"));
+    const abandoned = join(f.cacheRoot, ".incoming-12345678-1234-1234-1234-123456789abc");
+    const unrelated = join(f.cacheRoot, "operator-owned-directory");
+    await mkdir(abandoned);
+    await writeFile(join(abandoned, "objects"), "abandoned upload bytes");
+    await mkdir(unrelated);
+    expect(await readComputeSourceInventory(f)).toEqual([]);
+    await expect(lstat(abandoned)).rejects.toThrow();
+    await lstat(unrelated);
+    await expect(readComputeSourceInventory({ ...f, repositoryId: "invalid\nidentity" })).rejects.toThrow("identity");
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "unbundle",
+  "fsck",
+  "gc",
+] as const)("an undrained %s preserves held evidence and blocks pruning until native drain proof", async (failure) => {
+  const f = await fixture();
+  try {
+    const bundle = await createComputeSourceBundle({ ...f, transferId: "full" });
+    const undrained = new UndrainedCommandError();
+    let heldDirectory: string | undefined;
+    const runner = async (gitDir: string, ...args: string[]) => {
+      if ((failure === "unbundle" && args[0] === "bundle" && args[1] === "unbundle") || args[0] === failure) {
+        heldDirectory = gitDir;
+        throw undrained;
+      }
+      return runReviewObjectGit(gitDir, ...args);
+    };
+    await expect(
+      acceptComputeSourceBundle({ ...f, bundlePath: bundle.bundlePath, attemptId: "held", git: runner }),
+    ).rejects.toBe(undrained);
+    if (heldDirectory === undefined)
+      throw new Error("Expected the real import to reach the injected supervisor failure");
+    await lstat(heldDirectory);
+    await lstat(join(f.cacheRoot, "parang-source-cache-active"));
+    await expect(readComputeSourceInventory(f)).rejects.toThrow();
+    await lstat(heldDirectory);
+    expect(await recoverComputeSourceCache({ cacheRoot: f.cacheRoot, hasDrainProof: () => false })).toBe(false);
+    await lstat(heldDirectory);
+    await lstat(join(f.cacheRoot, "parang-source-cache-active"));
+    expect(await recoverComputeSourceCache({ cacheRoot: f.cacheRoot, hasDrainProof: () => true })).toBe(true);
+    await expect(lstat(join(f.cacheRoot, "parang-source-cache-active"))).rejects.toThrow();
+    expect(await readComputeSourceInventory(f)).toEqual([]);
+    if (failure === "gc") {
+      // Cache staging may now be reclaimed, but accepted per-attempt evidence
+      // remains under independent custody until its own terminal settlement.
+      await expect(lstat(heldDirectory)).rejects.toThrow();
+      await verifyReviewObjectGraph({
+        gitDir: join(f.evidenceRoot, "held", "repository.git"),
+        headSha: f.headSha,
+        baseSha: f.baseSha,
+      });
+    } else {
+      await lstat(heldDirectory);
+      await expect(lstat(join(f.evidenceRoot, "held"))).rejects.toThrow();
+    }
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

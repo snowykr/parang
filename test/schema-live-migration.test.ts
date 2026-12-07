@@ -28,7 +28,45 @@ const COMPLETED_REVIEW_DISPLAY_TRIGGERS = [
   "completed_review_snapshots_mergeability_display_insert",
   "completed_review_snapshots_mergeability_display_delete",
 ] as const;
-/** Undoes migration 105 on a database at today's schema: its two notice flags gone. */
+/** Build authentic old schemas without guessing how to reverse newer DDL. */
+function historicalDatabase(path: string, version: number): ParangDatabase {
+  const sqlite = new Database(path, { create: true, strict: true });
+  try {
+    sqlite.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
+    sqlite.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+    for (const migration of migrations.filter((candidate) => candidate.version <= version)) {
+      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = ON");
+      sqlite.exec(migration.sql);
+      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = OFF");
+      sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+    }
+    sqlite.exec("COMMIT; PRAGMA foreign_keys = ON;");
+    return new ParangDatabase(path, sqlite);
+  } catch (error) {
+    sqlite.close();
+    throw error;
+  }
+}
+
+/** Run today's read-only projection without mutating a historical fixture. */
+function withCurrentReaderSchema<T>(database: ParangDatabase, read: () => T): T {
+  const version = database.sqlite
+    .query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations")
+    .get()!.version;
+  if (version === SCHEMA_VERSION) return read();
+  database.sqlite.exec("SAVEPOINT current_reader_schema");
+  try {
+    for (const migration of migrations.filter((candidate) => candidate.version > version)) {
+      database.sqlite.exec(migration.sql);
+      database.sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+    }
+    return read();
+  } finally {
+    database.sqlite.exec("ROLLBACK TO current_reader_schema; RELEASE current_reader_schema");
+  }
+}
+
+/** Undoes migration 105 on a database at schema 105: its two notice flags gone. */
 const UNDO_V105_SQL = [
   "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN no_checks;",
   "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN mergeable;",
@@ -1029,7 +1067,11 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
     const migrated = new ParangDatabase(path);
     try {
       expect(tables.map((table) => migrated.sqlite.query(`SELECT * FROM ${table} ORDER BY rowid`).all())).toEqual(
-        before,
+        before.map((rows, index) =>
+          tables[index] === "review_runs"
+            ? rows.map((row) => ({ ...(row as Record<string, unknown>), environment_id: "local" }))
+            : rows,
+        ),
       );
       const after = migrated.sqlite
         .query<Record<string, unknown>, []>("SELECT * FROM review_publication_intents ORDER BY id")
@@ -1974,8 +2016,16 @@ for (const target of [undefined, 1, 32, 64]) {
         legacy.close();
       }
 
-      const migrated = new ParangDatabase(path);
+      // Isolate v77's historical guarantee from the later replacement of the
+      // scalar authority and review-run provenance introduced by v106.
+      const migrated = new ParangDatabase(path, new Database(path, { readwrite: true, strict: true }));
+      migrated.sqlite.exec("PRAGMA foreign_keys = ON");
       try {
+        migrated.transaction(() => {
+          const migration = migrations.find(({ version }) => version === 77)!;
+          migrated.sqlite.exec(migration.sql);
+          migrated.sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+        });
         expect(migrated.sqlite.query("SELECT * FROM dashboard_settings").all()).toEqual(settingsBefore);
         expect(migrated.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all()).toEqual(jobsBefore);
         expect(migrated.sqlite.query("SELECT * FROM review_runs ORDER BY id").all()).toEqual(runsBefore);
@@ -1983,7 +2033,7 @@ for (const target of [undefined, 1, 32, 64]) {
           migrated.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 76 ORDER BY version").all(),
         ).toEqual(migrationsBefore);
         expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-          version: SCHEMA_VERSION,
+          version: 77,
         });
         migrated.sqlite
           .query(
@@ -1998,6 +2048,31 @@ for (const target of [undefined, 1, 32, 64]) {
         expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
       } finally {
         migrated.close();
+      }
+      const current = new ParangDatabase(path);
+      try {
+        expect(current.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all()).toEqual(jobsBefore);
+        expect(current.sqlite.query("SELECT * FROM review_runs ORDER BY id").all()).toEqual(
+          runsBefore.map((row) => ({ ...(row as Record<string, unknown>), environment_id: "local" })),
+        );
+        expect(
+          current.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 76 ORDER BY version").all(),
+        ).toEqual(migrationsBefore);
+        expect(current.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+          version: SCHEMA_VERSION,
+        });
+        expect(current.sqlite.query("SELECT id, lane_limit FROM compute_environments").all()).toEqual([
+          { id: "local", lane_limit: 0 },
+        ]);
+        expect(current.sqlite.query("SELECT reason, held FROM compute_admission_holds ORDER BY reason").all()).toEqual([
+          { reason: "local_confirmation", held: 1 },
+          { reason: "operator_pause", held: 1 },
+          { reason: "update", held: 0 },
+        ]);
+        expect(current.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(current.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      } finally {
+        current.close();
       }
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -2074,27 +2149,28 @@ test("v101 keeps only the first and last row of each run of identical completed-
     }
   };
   const numbers = [11, 12, 13, 14, 15, 16, 17, 18, 19];
-  const readers = (database: ParangDatabase) => {
-    const repositories = new Repositories(database);
-    return {
-      dashboard: repositories.dashboardStatus(),
-      terminal: repositories.listTerminalReviewCandidates(repository.id),
-      open: repositories.listOpenCompletedReviewSnapshots(),
-      effective: [
-        repositories.hasEffectiveFormalReview(repository.id, 11, sha("1")),
-        repositories.hasEffectiveFormalReview(repository.id, 11, sha("1"), requestEpoch),
-        repositories.hasEffectiveFormalReview(repository.id, 17, sha("8")),
-      ],
-      coverage: repositories.hasAutoSelfReviewCoverage(repository.id, 13, sha("3"), {
-        host: "github.com",
-        userId: "123",
-      }),
-    };
-  };
+  const readers = (database: ParangDatabase) =>
+    withCurrentReaderSchema(database, () => {
+      const repositories = new Repositories(database);
+      return {
+        dashboard: repositories.dashboardStatus(),
+        terminal: repositories.listTerminalReviewCandidates(repository.id),
+        open: repositories.listOpenCompletedReviewSnapshots(),
+        effective: [
+          repositories.hasEffectiveFormalReview(repository.id, 11, sha("1")),
+          repositories.hasEffectiveFormalReview(repository.id, 11, sha("1"), requestEpoch),
+          repositories.hasEffectiveFormalReview(repository.id, 17, sha("8")),
+        ],
+        coverage: repositories.hasAutoSelfReviewCoverage(repository.id, 13, sha("3"), {
+          host: "github.com",
+          userId: "123",
+        }),
+      };
+    });
   try {
     let before: ReturnType<typeof readers>;
     let expected: unknown[] = [];
-    const seeded = new ParangDatabase(path);
+    const seeded = historicalDatabase(path, 105);
     try {
       const repositories = new Repositories(seeded);
       repositories.upsertRepository(repository);
@@ -2233,7 +2309,7 @@ test("v101 keeps an observation that differs in one field from its neighbours an
     github_host: [published, { ...published, github_host: "ghe.example.com" }],
   };
   try {
-    const seeded = new ParangDatabase(path);
+    const seeded = historicalDatabase(path, 105);
     try {
       new Repositories(seeded).upsertRepository(repository);
       const insert = seeded.sqlite.query(
@@ -2382,11 +2458,22 @@ test("v104 leaves existing display rows without an expiry and makes only the com
       legacy.close();
     }
 
-    const migrated = new ParangDatabase(path);
+    // Keep this trigger-diff assertion scoped to v104 and v105; unrelated
+    // registry triggers introduced later must not weaken its exact comparison.
+    const migrated = new ParangDatabase(path, new Database(path, { readwrite: true, strict: true }));
+    migrated.sqlite.exec("PRAGMA foreign_keys = ON");
     try {
       const sqlite = migrated.sqlite;
+      migrated.transaction(() => {
+        for (const migration of migrations.filter(
+          (candidate) => candidate.version === 104 || candidate.version === 105,
+        )) {
+          sqlite.exec(migration.sql);
+          sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+        }
+      });
       expect(sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: SCHEMA_VERSION,
+        version: 105,
       });
       // Migration 105 then adds its two flags, 0 on every existing row.
       expect(columns(sqlite)).toEqual([...columnsBefore, "expires_at", "mergeable", "no_checks"]);
@@ -2444,7 +2531,8 @@ test("v104 leaves existing display rows without an expiry and makes only the com
 
       // The row a v103 daemon committed has no expiry: it stays current for the commit freshness.
       const repositories = new Repositories(migrated);
-      const kind = () => repositories.dashboardStatus().cards.map((card) => card.kind);
+      const kind = () =>
+        withCurrentReaderSchema(migrated, () => repositories.dashboardStatus().cards.map((card) => card.kind));
       expect(kind()).toEqual(["CONFLICTING"]);
       setSystemTime(new Date(Date.parse(observedAt) + 120_000 - 1));
       expect(kind()).toEqual(["CONFLICTING"]);

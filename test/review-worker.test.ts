@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -19,15 +20,24 @@ import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
+import { validateConfiguredGjcPreset } from "../src/runtime/gjc-profiles.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
 import { createReviewDiagnosticStore, REVIEW_DIAGNOSTIC_MAX_AGE_MS } from "../src/runtime/review-diagnostic-store.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories, type ReviewJob } from "../src/storage/repositories.js";
+import {
+  type PublicationIntentV2Identity,
+  publicationActionKeyV2,
+  publicationBodyDigestV2,
+  publicationMarkerV2,
+} from "../src/storage/repository-types.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { type ReviewExecution, runOneReview } from "../src/workers/scheduler.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
 const repositorySettings = {
   id: "worker-repo",
@@ -60,7 +70,11 @@ function fixture() {
   const control = new Repositories(controlDb);
   const worker = new Repositories(workerDb);
   control.upsertRepository(repository);
+  markLocalReady(control);
   return { directory, path, controlDb, workerDb, control, worker };
+}
+function occupiedLanes(repositories: Repositories): number {
+  return repositories.computeEnvironments.listReservations().filter((row) => row.state !== "RELEASED").length;
 }
 function enqueue(repositories: Repositories, number = 7): ReviewJob {
   const job = repositories.recordCiAndEnqueue(repository.id, number, "a".repeat(40), "PASSED", undefined, identity);
@@ -332,9 +346,10 @@ test.each([
   ["abc", "abc", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791", undefined],
   ["35792", "35792", 2, "PARANG_REVIEW_DEADLINE_MINUTES must be an integer between 1 and 35791", undefined],
   ["a configured gjc.preset", undefined, 0, "60", "team-review"],
-  ["an unknown gjc.preset", undefined, 1, "GJC model profile is unavailable: missing-preset", "missing-preset"],
+  // A valid preset name unavailable locally must not fail controller startup.
+  ["a locally unavailable gjc.preset", undefined, 0, "60", "missing-preset"],
 ] as const)(
-  "review-worker start reads PARANG_REVIEW_DEADLINE_MINUTES and checks gjc.preset: %s",
+  "review-worker start reads PARANG_REVIEW_DEADLINE_MINUTES without requiring local provisioning: %s",
   async (_label, minutes, exitCode, expected, preset) => {
     const f = fixture();
     let child: ReturnType<typeof Bun.spawn> | undefined;
@@ -426,7 +441,7 @@ test.each([
     let child: ReturnType<typeof Bun.spawn> | undefined;
     try {
       const jobs = Array.from({ length: 7 }, (_, index) => enqueue(f.control, index + 1));
-      if (dashboardMax !== undefined) f.control.setDashboardConcurrencyTarget(dashboardMax);
+      if (dashboardMax !== undefined) setLocalLaneLimit(f.control, dashboardMax);
       const configPath = join(f.directory, "config.toml");
       await writeFile(configPath, `maxConcurrentReviews = ${fileMax}\n[providers.github]\n`);
       const fixturePath = join(f.directory, "worker.ts");
@@ -495,7 +510,7 @@ console.log(JSON.stringify(starts));
       expect(new Set(starts).size).toBe(expected);
       for (const id of starts) expect(jobs.some((job) => job.id === id)).toBeTrue();
       expect(f.control.dashboardStatus().queueDepth).toBe(jobs.length - expected);
-      expect(f.control.getDashboardConcurrencyTarget()).toBe(dashboardMax);
+      expect(f.control.computeEnvironments.get("local")!.laneLimit).toBe(dashboardMax ?? 3);
     } finally {
       if (child?.exitCode === null) child.kill("SIGKILL");
       await child?.exited;
@@ -520,6 +535,7 @@ test.each([
   try {
     const workspaceRoot = join(f.directory, "workspaces");
     mkdirSync(workspaceRoot);
+    setLocalLaneLimit(f.control, 4);
     const removed = beginReapingCustody(f.control, workspaceRoot, "acme-widget-pr7-g1", 7, "d".repeat(64));
     const preserved = beginReapingCustody(f.control, workspaceRoot, "acme-widget-pr8-g1", 8, "e".repeat(64));
     mkdirSync(join(workspaceRoot, preserved.checkoutName));
@@ -560,7 +576,7 @@ test.each([
       ]),
     );
     const configPath = join(f.directory, "config.toml");
-    f.control.setDashboardConcurrencyTarget(0);
+    setLocalLaneLimit(f.control, 0);
     await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "recovery-worker.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
@@ -718,7 +734,7 @@ test.each([
     chmodSync(inaccessibleMarker, 0);
 
     const configPath = join(f.directory, "config.toml");
-    f.control.setDashboardConcurrencyTarget(0);
+    setLocalLaneLimit(f.control, 0);
     await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "startup-cleanup-failure.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
@@ -829,7 +845,7 @@ test("worker startup preserves reaping custody when the workspace root is symlin
     symlinkSync(actualWorkspaceRoot, workspaceRoot);
     const custody = beginReapingCustody(f.control, workspaceRoot, "acme-widget-pr7-g1", 7, "d".repeat(64));
     const configPath = join(f.directory, "config.toml");
-    f.control.setDashboardConcurrencyTarget(0);
+    setLocalLaneLimit(f.control, 0);
     await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "symlink-root-worker.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
@@ -883,6 +899,7 @@ test("worker startup defers every custody state when the workspace root is absen
   let child: ReturnType<typeof Bun.spawn> | undefined;
   try {
     const workspaceRoot = join(f.directory, "missing-workspaces");
+    setLocalLaneLimit(f.control, 6);
     const reserved = beginTerminalCustody(f.control, f.controlDb, workspaceRoot, "acme-widget-pr7-g1", 7, false);
     const materialized = beginTerminalCustody(f.control, f.controlDb, workspaceRoot, "acme-widget-pr8-g1", 8, true);
     const reaping = beginReapingCustody(f.control, workspaceRoot, "acme-widget-pr9-g1", 9, "e".repeat(64));
@@ -896,7 +913,7 @@ test("worker startup defers every custody state when the workspace root is absen
       "NEVER_MATERIALIZED",
     );
     const configPath = join(f.directory, "config.toml");
-    f.control.setDashboardConcurrencyTarget(0);
+    setLocalLaneLimit(f.control, 0);
     await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "absent-root-worker.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
@@ -1017,7 +1034,7 @@ setInterval(() => {}, 1_000);
     const configPath = join(f.directory, "config.toml");
     const readyPath = join(f.directory, "ready");
     const drainedPath = join(f.directory, "drained");
-    f.control.setDashboardConcurrencyTarget(0);
+    setLocalLaneLimit(f.control, 0);
     await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "live-cleanup-worker.ts");
     const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
@@ -1163,6 +1180,8 @@ test.skipIf(process.getuid?.() === 0)(
         const timestamp = new Date(Date.now() + 24 * 60 * 60_000);
         utimesSync(checkoutPath, timestamp, timestamp);
         identities.push({ jobId: claimed.id, checkoutName, markerPath });
+        // These direct filesystem fixtures never dispatch an execution or launch a supervisor.
+        expect(f.control.computeEnvironments.releaseReservation(claimed.claimToken, "not_dispatched")).toBeTrue();
       }
       const failed = identities[0]!;
       const eligible = identities[1]!;
@@ -1173,7 +1192,7 @@ test.skipIf(process.getuid?.() === 0)(
       const drainedPath = join(f.directory, "drained");
       const secondScanPath = join(f.directory, "second-scan");
       const allowTicksPath = join(f.directory, "allow-ticks");
-      f.control.setDashboardConcurrencyTarget(0);
+      setLocalLaneLimit(f.control, 0);
       await writeFile(configPath, "[providers.github]\n");
       const fixturePath = join(f.directory, "live-cleanup-diagnostic-worker.ts");
       const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
@@ -1420,7 +1439,7 @@ await running;
 
 test.each(["empty", "deferred"] as const)("seven-slot %s worker pump performs only one claim lookup", async (state) => {
   const f = fixture();
-  f.control.setDashboardConcurrencyTarget(7);
+  setLocalLaneLimit(f.control, 7);
   if (state === "deferred") {
     const queued = enqueue(f.control);
     f.controlDb.sqlite
@@ -1455,7 +1474,7 @@ test.each(["empty", "deferred"] as const)("seven-slot %s worker pump performs on
 
 test("worker pump fills concurrent slots and refills a completion without waiting for the poll timer", async () => {
   const f = fixture();
-  f.control.setDashboardConcurrencyTarget(2);
+  setLocalLaneLimit(f.control, 2);
   for (const number of [7, 8, 9]) enqueue(f.control, number);
   const starts: string[] = [];
   const releases = new Map<string, ReturnType<typeof Promise.withResolvers<ReviewExecution>>>();
@@ -1471,12 +1490,12 @@ test("worker pump fills concurrent slots and refills a completion without waitin
   try {
     await stop.startupReady;
     await until(() => starts.length === 2);
-    expect(f.control.dashboardStatus().concurrency.active).toBe(2);
+    expect(occupiedLanes(f.control)).toBe(2);
     releases.get(starts[0]!)!.resolve({ verdict: "APPROVED", detail: {} });
     // until's subsecond bound is well below the 60s timer. The second review
     // remains unresolved throughout, so execution has not been serialized.
     await until(() => starts.length === 3);
-    expect(f.control.dashboardStatus().concurrency.active).toBe(2);
+    expect(occupiedLanes(f.control)).toBe(2);
     expect(new Set(starts).size).toBe(3);
   } finally {
     const stopping = stop();
@@ -1599,7 +1618,7 @@ test("control-plane bounce and database close preserve a live worker; worker sto
   let controlClosed = false;
   let workerClosed = false;
   const queued = enqueue(f.control);
-  f.control.setDashboardConcurrencyTarget(1);
+  setLocalLaneLimit(f.control, 1);
   const workerStop = startReviewWorkerLifecycle(f.worker, {
     executeReview: async (job) => {
       executions += 1;
@@ -1734,7 +1753,7 @@ test("failed and generic claim cancellations remain terminal across worker resta
     reviewPollIntervalMs: 2,
   });
   try {
-    await until(() => executions === 2 && f.control.dashboardStatus().concurrency.active === 0);
+    await until(() => executions === 2 && occupiedLanes(f.control) === 0);
     await stop();
     expect(diagnostics).toHaveLength(1);
     stop = startReviewWorkerLifecycle(f.worker, {
@@ -2064,7 +2083,7 @@ test.each([
   0, 1,
 ])("durable concurrency reduction to %i drains without aborting or claiming replacements early", async (target) => {
   const f = fixture();
-  f.control.setDashboardConcurrencyTarget(2);
+  setLocalLaneLimit(f.control, 2);
   enqueue(f.control, 7);
   enqueue(f.control, 8);
   enqueue(f.control, 9);
@@ -2084,23 +2103,23 @@ test.each([
   });
   try {
     await until(() => starts.length === 2);
-    f.control.setDashboardConcurrencyTarget(target);
+    setLocalLaneLimit(f.control, target);
     releases.get(starts[0]!)!.resolve({ verdict: "APPROVED", detail: {} });
-    await until(() => f.control.dashboardStatus().concurrency.active === 1);
+    await until(() => occupiedLanes(f.control) === 1);
     await Bun.sleep(20);
     expect(starts).toHaveLength(2);
     expect(aborts).toEqual([]);
     releases.get(starts[1]!)!.resolve({ verdict: "APPROVED", detail: {} });
     if (target === 0) {
-      await until(() => f.control.dashboardStatus().concurrency.active === 0);
+      await until(() => occupiedLanes(f.control) === 0);
       await Bun.sleep(20);
       expect(starts).toHaveLength(2);
       expect(f.control.dashboardStatus().queueDepth).toBe(1);
       expect(aborts).toEqual([]);
-      f.control.setDashboardConcurrencyTarget(1);
+      setLocalLaneLimit(f.control, 1);
     }
     await until(() => starts.length === 3);
-    expect(f.control.dashboardStatus().concurrency.active).toBe(1);
+    expect(occupiedLanes(f.control)).toBe(1);
     releases.get(starts[2]!)!.resolve({ verdict: "APPROVED", detail: {} });
     await stop();
   } finally {
@@ -2115,8 +2134,7 @@ test.each([
 test("a saved zero pauses eligible work across polls and resumes without restart", async () => {
   const f = fixture();
   const queued = enqueue(f.control);
-  f.control.setDashboardConcurrencyTarget(0);
-  const readTarget = spyOn(f.worker, "getDashboardConcurrencyTarget");
+  setLocalLaneLimit(f.control, 0);
   const claim = spyOn(f.worker, "claimNextReviewJob");
   const starts: string[] = [];
   const execution = Promise.withResolvers<ReviewExecution>();
@@ -2129,24 +2147,22 @@ test("a saved zero pauses eligible work across polls and resumes without restart
   });
   try {
     await stop.startupReady;
-    await until(() => readTarget.mock.calls.length >= 4);
+    await until(() => claim.mock.calls.length >= 4);
     expect(starts).toEqual([]);
-    expect(claim).not.toHaveBeenCalled();
     expect(f.control.dashboardStatus().jobs).toContainEqual(
       expect.objectContaining({ id: queued.id, state: "QUEUED" }),
     );
-    expect(f.control.getDashboardConcurrencyTarget()).toBe(0);
+    expect(f.control.computeEnvironments.get("local")?.laneLimit).toBe(0);
     expect(
       f.workerDb.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_runs").get()?.count,
     ).toBe(0);
-    f.control.setDashboardConcurrencyTarget(1);
+    setLocalLaneLimit(f.control, 1);
     await until(() => starts.length === 1);
     expect(starts).toEqual([queued.id]);
   } finally {
     execution.resolve({ verdict: "APPROVED", detail: {} });
     await stop();
     claim.mockRestore();
-    readTarget.mockRestore();
     f.controlDb.close();
     f.workerDb.close();
     rmSync(f.directory, { recursive: true, force: true });
@@ -2260,6 +2276,875 @@ test("immediate shutdown drains startup without claiming queued work", async () 
   }
 });
 
+test("blocked local registry leaves real remote admission healthy and recovers without changing saved limits", async () => {
+  const f = fixture();
+  const provider = join(f.directory, "local-provider");
+  mkdirSync(provider);
+  const preset = "locally-provisioned-review-test";
+  await writeFile(join(provider, "models.yml"), "profiles: {}\n");
+  const failedProbe = Promise.withResolvers<void>();
+  const remoteStarted = Promise.withResolvers<ReviewJob>();
+  const localStarted = Promise.withResolvers<ReviewJob>();
+  const release = Promise.withResolvers<ReviewExecution>();
+  let probes = 0;
+  let polls = 0;
+  let stop: DaemonLifecycleStop | undefined;
+  try {
+    const local = f.control.computeEnvironments.get("local")!;
+    const saved = f.control.computeEnvironments.update("local", local.revision, { laneLimit: 2, priority: 100 });
+    const remote = readyRemote(f.control, 10);
+    const first = enqueue(f.control, 201);
+    const second = enqueue(f.control, 202);
+    const gate = new RateLimitGate();
+    spyOn(gate, "isBlocked").mockImplementation(() => {
+      polls += 1;
+      return false;
+    });
+    stop = startReviewWorkerLifecycle(f.worker, {
+      reviewPollIntervalMs: 5,
+      reviewHeartbeatIntervalMs: 5,
+      localReadinessProbeIntervalMs: 1_000,
+      rateLimitGate: gate,
+      probeLocalReadiness: async () => {
+        probes += 1;
+        try {
+          // Use the real SDK registry reader, not a synthetic ready flag.
+          await validateConfiguredGjcPreset(preset, provider);
+          return { status: "ready" };
+        } catch (error) {
+          failedProbe.resolve();
+          throw new Error(`ghp_private_diagnostic: ${String(error)}`);
+        }
+      },
+      executeReview: async (job) => {
+        if (job.environmentId === "local") localStarted.resolve(job);
+        else remoteStarted.resolve(job);
+        return release.promise;
+      },
+    });
+    await stop.startupReady;
+    const admittedRemote = await barrier(remoteStarted.promise, 10_000);
+    expect(admittedRemote).toMatchObject({ id: first.id, environmentId: remote.id });
+    expect(f.control.computeEnvironments.listReservations(remote.id)).toHaveLength(1);
+    await barrier(failedProbe.promise, 10_000);
+    await until(() => f.control.computeEnvironments.get("local")!.status === "blocked");
+    const beforePolls = polls;
+    await until(() => polls >= beforePolls + 8);
+    expect(probes).toBe(1); // Heartbeats reuse the expensive probe result.
+    expect(f.control.computeEnvironments.get("local")).toMatchObject({
+      laneLimit: 2,
+      revision: saved.revision,
+      onlineLanes: 0,
+      availableLanes: 0,
+      diagnostic:
+        "Local executor provisioning check failed; repair local GJC and sandbox setup. Readiness is retried automatically.",
+    });
+    expect(JSON.stringify(f.control.computeEnvironments.get("local"))).not.toContain("ghp_private_diagnostic");
+    expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(second.id)).toEqual({
+      state: "QUEUED",
+    });
+    await writeFile(
+      join(provider, "models.yml"),
+      `profiles:\n  ${preset}:\n    required_providers: [openai-codex]\n    model_mapping:\n      default: openai-codex/gpt-6-luna:low\n`,
+    );
+    const admittedLocal = await barrier(localStarted.promise, 10_000);
+    expect(admittedLocal).toMatchObject({ id: second.id, environmentId: "local" });
+    expect(f.control.computeEnvironments.get("local")).toMatchObject({
+      laneLimit: 2,
+      revision: saved.revision,
+      status: "ready",
+      onlineLanes: 2,
+      diagnostic: null,
+    });
+    expect(probes).toBe(2);
+  } finally {
+    release.resolve({ verdict: "APPROVED", detail: {} });
+    await stop?.();
+    expect(f.control.computeEnvironments.get("local")).toMatchObject({
+      laneLimit: 2,
+      status: "offline",
+      onlineLanes: 0,
+    });
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 20_000);
+
+function readyRemote(repositories: Repositories, priority = 10, laneLimit = 1) {
+  const store = repositories.computeEnvironments;
+  let remote = store.add({ label: `Remote ${priority}`, priority, laneLimit, connection: { host: "test-worker" } });
+  const algorithm = Buffer.from("ssh-ed25519");
+  const length = (size: number) => {
+    const value = Buffer.alloc(4);
+    value.writeUInt32BE(size);
+    return value;
+  };
+  const encoded = Buffer.concat([length(algorithm.length), algorithm, length(32), Buffer.alloc(32, 7)]);
+  const key = {
+    publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+    fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+  };
+  store.recordHostKeyCandidate(remote.id, remote.revision, key);
+  remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+  store.recordObservation(remote.id, {
+    configurationRevision: remote.revision,
+    agentIncarnation: "test-remote-worker",
+    status: "ready",
+    ready: true,
+    compatible: true,
+    reconciled: true,
+    heartbeatAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  return store.get(remote.id)!;
+}
+
+function sealReview(repositories: Repositories, job: ReviewJob) {
+  if (!job.claimToken || !job.evidenceEpoch) throw new Error("Expected a live publication owner");
+  const snapshot = {
+    repositoryId: job.repositoryId,
+    pullRequestNumber: job.pullRequestNumber,
+    headSha: job.headSha,
+    baseSha: job.baseSha,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    projection: description.projection,
+  };
+  repositories.insertOrGetReviewDescriptionSnapshot(snapshot);
+  const publication: PublicationIntentV2Identity = {
+    ...identity,
+    channel: "review",
+    repositoryId: job.repositoryId,
+    pullRequestNumber: job.pullRequestNumber,
+    headSha: job.headSha,
+    evidenceEpoch: job.evidenceEpoch,
+    verdict: "APPROVED",
+    ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+    ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+    descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
+  };
+  const body = `Recovered sealed review\n${publicationMarkerV2(publication)}`;
+  const action = repositories.materializePublicationIntentV2({
+    ...publication,
+    publisherHost: "github.com",
+    publisherUserId: "101",
+    publisherLogin: "reviewer",
+    body,
+    nativeAuthority: {
+      jobId: job.id,
+      jobClaimToken: job.claimToken,
+      sourceSnapshotDigest: "2".repeat(64),
+      acceptedSynthesisDigest: "3".repeat(64),
+      bodyDigest: publicationBodyDigestV2(body),
+    },
+  });
+  return { publication, action, body };
+}
+
+test("environment placement keeps job priority and skips offline hosts and occupied physical reservations", () => {
+  const f = fixture();
+  try {
+    setLocalLaneLimit(f.control, 1);
+    const offline = readyRemote(f.control, 100);
+    f.controlDb.sqlite
+      .query("UPDATE compute_environment_observations SET heartbeat_at=?,expires_at=? WHERE environment_id=?")
+      .run("1999-12-31T23:59:00.000Z", "2000-01-01T00:00:00.000Z", offline.id);
+    const remote = readyRemote(f.control, 10);
+    const low = enqueue(f.control, 1);
+    const high = enqueue(f.control, 2);
+    f.control.setReviewPriority(high.id, 50);
+    const first = f.worker.claimNextReviewJob();
+    expect(first).toMatchObject({
+      id: high.id,
+      environmentId: remote.id,
+      environmentIncarnation: "test-remote-worker",
+    });
+    expect(
+      f.worker.computeEnvironments.transitionReservation(first!.claimToken!, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "a".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(f.worker.computeEnvironments.transitionReservation(first!.claimToken!, "DISPATCHING", "RUNNING")).toBeTrue();
+    f.worker.cancelReviewJob(first!.id, first!.claimToken!, "claim_cancelled");
+    // Cancellation revokes logical ownership, not physical occupancy.
+    expect(f.control.computeEnvironments.get(remote.id)!.availableLanes).toBe(0);
+    const second = f.worker.claimNextReviewJob();
+    expect(second).toMatchObject({ id: low.id, environmentId: "local" });
+    expect(f.worker.claimNextReviewJob()).toBeNull();
+    f.worker.completeReviewJob(second!.id, second!.claimToken!, "APPROVED", {});
+    expect(f.control.computeEnvironments.get(remote.id)!.availableLanes).toBe(0);
+    // Fresh reconciled evidence restores the saved preferred capacity, without
+    // deleting the other host's still-occupied physical attempt.
+    f.control.computeEnvironments.recordObservation(offline.id, {
+      configurationRevision: offline.revision,
+      agentIncarnation: "test-remote-worker",
+      status: "ready",
+      ready: true,
+      compatible: true,
+      reconciled: true,
+      heartbeatAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const third = enqueue(f.control, 3);
+    const rejoined = f.worker.claimNextReviewJob();
+    expect(rejoined).toMatchObject({ id: third.id, environmentId: offline.id });
+    f.worker.completeReviewJob(rejoined!.id, rejoined!.claimToken!, "APPROVED", {});
+    expect(f.control.computeEnvironments.listReservations(remote.id)[0]!.state).toBe("RUNNING");
+    expect(f.worker.computeEnvironments.releaseReservation(first!.claimToken!, "drained")).toBeTrue();
+    expect(f.control.computeEnvironments.get(remote.id)!.availableLanes).toBe(1);
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("remote lease renewal requires fresh exact supervisor evidence and never replays renewal", () => {
+  const f = fixture();
+  let restartedDb: ParangDatabase | undefined;
+  try {
+    const remote = readyRemote(f.control);
+    enqueue(f.control);
+    const job = f.worker.claimNextReviewJob(60_000)!;
+    expect(job.environmentId).toBe(remote.id);
+    const token = job.claimToken!;
+    f.worker.computeEnvironments.transitionReservation(token, "RESERVED", "DISPATCHING", {
+      descriptorDigest: "a".repeat(64),
+    });
+    f.worker.computeEnvironments.transitionReservation(token, "DISPATCHING", "RUNNING");
+    const lease = () =>
+      f.controlDb.sqlite
+        .query<{ lease_expires_at: string }, [string]>("SELECT lease_expires_at FROM review_jobs WHERE id=?")
+        .get(job.id)!.lease_expires_at;
+    const initial = lease();
+    expect(f.worker.heartbeatReviewJob(job.id, token)).toBe("revoked");
+    const evidence = {
+      environmentId: remote.id,
+      agentIncarnation: "test-remote-worker",
+      descriptorDigest: "a".repeat(64),
+      observedAt: new Date().toISOString(),
+      supervisorSequence: 1,
+    };
+    expect(
+      f.worker.heartbeatRemoteReviewJob(job.id, token, { ...evidence, agentIncarnation: "stale-incarnation" }),
+    ).toBe("revoked");
+    expect(
+      f.worker.heartbeatRemoteReviewJob(job.id, token, {
+        ...evidence,
+        observedAt: new Date(Date.now() - 11_000).toISOString(),
+      }),
+    ).toBe("revoked");
+    expect(
+      f.worker.heartbeatRemoteReviewJob(job.id, token, {
+        ...evidence,
+        observedAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    ).toBe("revoked");
+    expect(f.worker.heartbeatRemoteReviewJob(job.id, token, { ...evidence, descriptorDigest: "b".repeat(64) })).toBe(
+      "revoked",
+    );
+    for (const supervisorSequence of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1])
+      expect(f.worker.heartbeatRemoteReviewJob(job.id, token, { ...evidence, supervisorSequence })).toBe("revoked");
+    expect(lease()).toBe(initial);
+    expect(f.worker.heartbeatRemoteReviewJob(job.id, token, evidence, 120_000)).toBe("renewed");
+    const renewed = lease();
+    expect(renewed > initial).toBeTrue();
+    expect(f.worker.heartbeatRemoteReviewJob(job.id, token, evidence, 180_000)).toBe("stale");
+    expect(lease()).toBe(renewed);
+    restartedDb = new ParangDatabase(f.path);
+    const restarted = new Repositories(restartedDb);
+    const freshReplay = { ...evidence, observedAt: new Date().toISOString() };
+    expect(restarted.heartbeatRemoteReviewJob(job.id, token, freshReplay, 180_000)).toBe("stale");
+    expect(restarted.heartbeatRemoteReviewJob(job.id, token, { ...freshReplay, supervisorSequence: 0 }, 180_000)).toBe(
+      "stale",
+    );
+    expect(lease()).toBe(renewed);
+    expect(restarted.heartbeatRemoteReviewJob(job.id, token, { ...freshReplay, supervisorSequence: 2 }, 180_000)).toBe(
+      "renewed",
+    );
+    expect(lease() > renewed).toBeTrue();
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    expect(restarted.heartbeatRemoteReviewJob(job.id, token, { ...freshReplay, supervisorSequence: 3 })).toBe(
+      "expired",
+    );
+  } finally {
+    restartedDb?.close();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "RUNNING",
+  "UNRESOLVED",
+  "RELEASED",
+] as const)("started remote result accepts after %s and replays without reopening physical occupancy", (state) => {
+  const f = fixture();
+  let restartedDb: ParangDatabase | undefined;
+  try {
+    const remote = readyRemote(f.control);
+    enqueue(f.control);
+    const job = f.worker.claimNextReviewJob()!;
+    const token = job.claimToken!;
+    expect(
+      f.worker.computeEnvironments.transitionReservation(token, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "a".repeat(64),
+      }),
+    ).toBeTrue();
+    const startedAt = () =>
+      f.controlDb.sqlite
+        .query<{ started_at: string | null }, [string]>(
+          "SELECT started_at FROM compute_environment_reservations WHERE claim_token=?",
+        )
+        .get(token)!.started_at;
+    expect(startedAt()).toBeNull();
+    expect(f.worker.computeEnvironments.transitionReservation(token, "DISPATCHING", "RUNNING")).toBeTrue();
+    const originalStart = startedAt();
+    expect(originalStart).not.toBeNull();
+    const { action } = sealReview(f.worker, job);
+    const receipt = {
+      claimToken: token,
+      environmentId: remote.id,
+      agentIncarnation: "test-remote-worker",
+      descriptorDigest: "a".repeat(64),
+      resultDigest: "b".repeat(64),
+      sealIdentityDigest: action.identityDigest,
+    };
+    if (state !== "RUNNING")
+      expect(f.worker.computeEnvironments.transitionReservation(token, "RUNNING", "UNRESOLVED")).toBeTrue();
+    if (state === "RELEASED") expect(f.worker.computeEnvironments.releaseReservation(token, "drained")).toBeTrue();
+    restartedDb = new ParangDatabase(f.path);
+    const restarted = new Repositories(restartedDb);
+    for (const conflict of [
+      { claimToken: "other-attempt" },
+      { environmentId: "local" },
+      { agentIncarnation: "other-agent" },
+      { descriptorDigest: "c".repeat(64) },
+      { sealIdentityDigest: "c".repeat(64) },
+      { resultDigest: "invalid" },
+    ])
+      expect(restarted.acceptComputeResult({ ...receipt, ...conflict })).toBeFalse();
+    expect(restarted.readAcceptedComputeResult(token)).toBeNull();
+    expect(restarted.acceptComputeResult(receipt)).toBeTrue();
+    const accepted = restarted.readAcceptedComputeResult(token);
+    expect(accepted).toMatchObject(receipt);
+    expect(startedAt()).toBe(originalStart);
+    expect(restarted.computeEnvironments.listReservations(remote.id)[0]!.state).toBe(
+      state === "RELEASED" ? "RELEASED" : "RESULT_ACCEPTED",
+    );
+    expect(restarted.computeEnvironments.get(remote.id)!.availableLanes).toBe(state === "RELEASED" ? 1 : 0);
+    restarted.computeEnvironments.releaseReservation(token, "drained");
+    restarted.completeReviewJob(job.id, token, "APPROVED", {});
+    expect(restarted.acceptComputeResult(receipt)).toBeTrue();
+    expect(restarted.acceptComputeResult({ ...receipt, resultDigest: "c".repeat(64) })).toBeFalse();
+    expect(restarted.acceptComputeResult({ ...receipt, sealIdentityDigest: "c".repeat(64) })).toBeFalse();
+    expect(restarted.readAcceptedComputeResult(token)).toEqual(accepted);
+    expect(restarted.computeEnvironments.listReservations(remote.id)[0]!.state).toBe("RELEASED");
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 1,
+    });
+    expect(
+      f.controlDb.sqlite.query("SELECT count(*) AS count FROM action_reservations WHERE state='POST_FENCED'").get(),
+    ).toEqual({ count: 0 });
+  } finally {
+    restartedDb?.close();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("preparing reconciliation restores only an exact never-started reservation and retains later start proof", () => {
+  const f = fixture();
+  try {
+    readyRemote(f.control);
+    enqueue(f.control);
+    const job = f.worker.claimNextReviewJob()!;
+    const token = job.claimToken!;
+    const store = f.worker.computeEnvironments;
+    const exact = { descriptorDigest: "a".repeat(64), agentIncarnation: "test-remote-worker" };
+    store.transitionReservation(token, "RESERVED", "DISPATCHING", exact);
+    store.transitionReservation(token, "DISPATCHING", "UNRESOLVED");
+    expect(
+      store.transitionReservation(token, "UNRESOLVED", "DISPATCHING", { ...exact, agentIncarnation: "other-agent" }),
+    ).toBeFalse();
+    expect(
+      store.transitionReservation(token, "UNRESOLVED", "DISPATCHING", { ...exact, descriptorDigest: "c".repeat(64) }),
+    ).toBeFalse();
+    expect(
+      store.transitionReservation(token, "UNRESOLVED", "DISPATCHING", { descriptorDigest: exact.descriptorDigest }),
+    ).toBeFalse();
+    expect(store.transitionReservation(token, "UNRESOLVED", "DISPATCHING", exact)).toBeTrue();
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT started_at FROM compute_environment_reservations WHERE claim_token=?")
+        .get(token),
+    ).toEqual({ started_at: null });
+    expect(store.transitionReservation(token, "DISPATCHING", "RUNNING")).toBeTrue();
+    const start = f.controlDb.sqlite
+      .query("SELECT started_at FROM compute_environment_reservations WHERE claim_token=?")
+      .get(token);
+    store.transitionReservation(token, "RUNNING", "UNRESOLVED");
+    expect(store.transitionReservation(token, "UNRESOLVED", "DISPATCHING", exact)).toBeFalse();
+    expect(store.transitionReservation(token, "UNRESOLVED", "RUNNING", exact)).toBeTrue();
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT started_at FROM compute_environment_reservations WHERE claim_token=?")
+        .get(token),
+    ).toEqual(start);
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "RESERVED",
+  "DISPATCHING",
+  "UNRESOLVED",
+  "RELEASED",
+] as const)("never-started remote %s cannot turn a sealed candidate into an accepted result", (state) => {
+  const f = fixture();
+  try {
+    const remote = readyRemote(f.control);
+    enqueue(f.control);
+    const job = f.worker.claimNextReviewJob()!;
+    const token = job.claimToken!;
+    if (state !== "RESERVED")
+      f.worker.computeEnvironments.transitionReservation(token, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "a".repeat(64),
+      });
+    const { action } = sealReview(f.worker, job);
+    if (state === "UNRESOLVED") f.worker.computeEnvironments.transitionReservation(token, "DISPATCHING", "UNRESOLVED");
+    if (state === "RELEASED") f.worker.computeEnvironments.releaseReservation(token, "drained");
+    expect(
+      f.worker.acceptComputeResult({
+        claimToken: token,
+        environmentId: remote.id,
+        agentIncarnation: "test-remote-worker",
+        descriptorDigest: "a".repeat(64),
+        resultDigest: "b".repeat(64),
+        sealIdentityDigest: action.identityDigest,
+      }),
+    ).toBeFalse();
+    expect(f.worker.readAcceptedComputeResult(token)).toBeNull();
+    expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe(state);
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT started_at FROM compute_environment_reservations WHERE claim_token=?")
+        .get(token),
+    ).toEqual({ started_at: null });
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "expired",
+  "cancelled",
+  "superseded",
+] as const)("unaccepted drained result rejects its %s logical claim", (failure) => {
+  const f = fixture();
+  try {
+    const remote = readyRemote(f.control);
+    enqueue(f.control);
+    const job = f.worker.claimNextReviewJob()!;
+    const token = job.claimToken!;
+    f.worker.computeEnvironments.transitionReservation(token, "RESERVED", "DISPATCHING", {
+      descriptorDigest: "a".repeat(64),
+    });
+    f.worker.computeEnvironments.transitionReservation(token, "DISPATCHING", "RUNNING");
+    const { action } = sealReview(f.worker, job);
+    f.worker.computeEnvironments.releaseReservation(token, "drained");
+    if (failure === "expired")
+      f.controlDb.sqlite
+        .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+        .run("2000-01-01T00:00:00.000Z", job.id);
+    else if (failure === "cancelled") f.worker.cancelReviewJob(job.id, token, "claim_cancelled");
+    else f.controlDb.sqlite.query("UPDATE review_jobs SET claim_token=? WHERE id=?").run("successor-claim", job.id);
+    expect(
+      f.worker.acceptComputeResult({
+        claimToken: token,
+        environmentId: remote.id,
+        agentIncarnation: "test-remote-worker",
+        descriptorDigest: "a".repeat(64),
+        resultDigest: "b".repeat(64),
+        sealIdentityDigest: action.identityDigest,
+      }),
+    ).toBeFalse();
+    expect(f.worker.readAcceptedComputeResult(token)).toBeNull();
+    expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe("RELEASED");
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "before_receipt",
+  "after_receipt",
+  "mismatched_receipt",
+] as const)("remote sealed crash recovery %s guards the successor's actual read path", (crash) => {
+  const f = fixture();
+  let restartedDb: ParangDatabase | undefined;
+  try {
+    const remote = readyRemote(f.control);
+    enqueue(f.control);
+    const job = f.worker.claimNextReviewJob()!;
+    const token = job.claimToken!;
+    f.worker.computeEnvironments.transitionReservation(token, "RESERVED", "DISPATCHING", {
+      descriptorDigest: "a".repeat(64),
+    });
+    f.worker.computeEnvironments.transitionReservation(token, "DISPATCHING", "RUNNING");
+    const { publication, action, body } = sealReview(f.worker, job);
+    const receipt = {
+      claimToken: token,
+      environmentId: remote.id,
+      agentIncarnation: "test-remote-worker",
+      descriptorDigest: "a".repeat(64),
+      resultDigest: "b".repeat(64),
+      sealIdentityDigest: action.identityDigest,
+    };
+    // The live owner can read its own candidate for validation, but that is not
+    // an acceptance receipt and cannot authorize a successor's recovery.
+    expect(
+      f.worker.readSealedNativePublicationV2({ ...publication, jobId: job.id, jobClaimToken: token }),
+    ).toMatchObject({ body });
+    if (crash !== "before_receipt") expect(f.worker.acceptComputeResult(receipt)).toBeTrue();
+    if (crash === "mismatched_receipt")
+      f.controlDb.sqlite
+        .query("UPDATE compute_environment_reservations SET seal_identity_digest=? WHERE claim_token=?")
+        .run("c".repeat(64), token);
+    f.worker.computeEnvironments.releaseReservation(token, "drained");
+    restartedDb = new ParangDatabase(f.path);
+    const restarted = new Repositories(restartedDb);
+    if (crash === "after_receipt") {
+      expect(restarted.acceptComputeResult(receipt)).toBeTrue();
+      expect(restarted.acceptComputeResult({ ...receipt, resultDigest: "c".repeat(64) })).toBeFalse();
+    } else
+      expect(
+        restarted.acceptComputeResult(
+          crash === "before_receipt" ? { ...receipt, sealIdentityDigest: "c".repeat(64) } : receipt,
+        ),
+      ).toBeFalse();
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    restarted.reconcileExpiredLeases();
+    const recovered = restarted.claimNextReviewJob()!;
+    expect(recovered.id).toBe(job.id);
+    expect(recovered.claimToken).not.toBe(token);
+    expect(recovered.publicationOnly === true).toBe(crash === "after_receipt");
+    const read = restarted.readSealedNativePublicationV2({
+      ...publication,
+      jobId: recovered.id,
+      jobClaimToken: recovered.claimToken!,
+    });
+    if (crash === "after_receipt") expect(read).toMatchObject({ body });
+    else expect(read).toBeNull();
+    expect(restarted.acceptComputeResult(receipt)).toBe(crash === "after_receipt");
+    expect(
+      f.controlDb.sqlite.query("SELECT count(*) AS count FROM action_reservations WHERE state='POST_FENCED'").get(),
+    ).toEqual({ count: 0 });
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 1,
+    });
+  } finally {
+    restartedDb?.close();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("accepted sealed remote result survives expired claim in the same epoch without compute capacity or failure notice", () => {
+  const f = fixture();
+  try {
+    const remote = readyRemote(f.control);
+    enqueue(f.control);
+    const job = f.worker.claimNextReviewJob()!;
+    const token = job.claimToken!;
+    f.worker.computeEnvironments.transitionReservation(token, "RESERVED", "DISPATCHING", {
+      descriptorDigest: "a".repeat(64),
+    });
+    f.worker.computeEnvironments.transitionReservation(token, "DISPATCHING", "RUNNING");
+    const { publication, action, body } = sealReview(f.worker, job);
+    const receipt = {
+      claimToken: token,
+      environmentId: remote.id,
+      agentIncarnation: "test-remote-worker",
+      descriptorDigest: "a".repeat(64),
+      resultDigest: "b".repeat(64),
+      sealIdentityDigest: action.identityDigest,
+    };
+    expect(f.worker.acceptComputeResult({ ...receipt, descriptorDigest: "c".repeat(64) })).toBeFalse();
+    expect(f.worker.acceptComputeResult(receipt)).toBeTrue();
+    expect(f.worker.readAcceptedComputeResult(token)).toMatchObject(receipt);
+    expect(f.worker.acceptComputeResult({ ...receipt, resultDigest: "c".repeat(64) })).toBeFalse();
+    // Result ACK/drain frees physical capacity but does not discard its receipt.
+    f.worker.computeEnvironments.releaseReservation(token, "drained");
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    expect(f.worker.reconcileExpiredLeases().recoveredReviewJobs).toBe(1);
+    expect(
+      f.controlDb.sqlite.query("SELECT state,completion_code,evidence_epoch FROM review_jobs WHERE id=?").get(job.id),
+    ).toEqual({ state: "QUEUED", completion_code: "sealed_result_recovery", evidence_epoch: job.evidenceEpoch });
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM outbox WHERE topic='review.failed'").get()).toEqual({
+      count: 0,
+    });
+    expect(f.worker.acceptComputeResult(receipt)).toBeTrue();
+    setLocalLaneLimit(f.control, 0);
+    f.control.computeEnvironments.update(remote.id, remote.revision, { laneLimit: 0 });
+    const recovered = f.worker.claimNextReviewJob()!;
+    expect(recovered).toMatchObject({
+      id: job.id,
+      evidenceEpoch: job.evidenceEpoch,
+      publicationOnly: true,
+      environmentId: "local",
+    });
+    expect(recovered.claimToken).not.toBe(token);
+    expect(f.worker.computeEnvironments.listReservations()).toHaveLength(1);
+    expect(
+      f.worker.readSealedNativePublicationV2({
+        ...publication,
+        jobId: recovered.id,
+        jobClaimToken: recovered.claimToken!,
+      }),
+    ).toMatchObject({ body });
+    expect(f.worker.heartbeatReviewJob(recovered.id, recovered.claimToken!)).toBe("renewed");
+    const publicationReservation = f.worker.reservePublicationIntentV2(action.intentId, action.actionId, {
+      jobId: recovered.id,
+      jobEpoch: recovered.evidenceEpoch!,
+      jobClaimToken: recovered.claimToken!,
+    })!;
+    expect(
+      f.worker.fencePublicationV2({
+        ...action,
+        publisherHost: "github.com",
+        publisherUserId: "101",
+        actionKey: publicationActionKeyV2(publication),
+        bodyDigest: publicationBodyDigestV2(body),
+        claimToken: publicationReservation.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeTrue();
+    // Publication ownership is controller work, including while the POST is
+    // fenced. Its heartbeat neither needs a lane nor prevents unrelated claims.
+    expect(f.worker.heartbeatReviewJob(recovered.id, recovered.claimToken!)).toBe("renewed");
+    setLocalLaneLimit(f.control, 1);
+    const unrelated = enqueue(f.control, 8);
+    expect(f.worker.claimNextReviewJob()).toMatchObject({ id: unrelated.id, environmentId: "local" });
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "RESERVED",
+  "DISPATCHING",
+] as const)("expired remote %s retries with a new claim while preserving ambiguous physical occupancy", (state) => {
+  const f = fixture();
+  try {
+    const remote = readyRemote(f.control);
+    enqueue(f.control);
+    const old = f.worker.claimNextReviewJob()!;
+    if (state === "DISPATCHING")
+      f.worker.computeEnvironments.transitionReservation(old.claimToken!, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "a".repeat(64),
+      });
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", old.id);
+    expect(f.worker.reconcileExpiredLeases().recoveredReviewJobs).toBe(1);
+    expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe(
+      state === "RESERVED" ? "RELEASED" : "UNRESOLVED",
+    );
+    expect(f.worker.computeEnvironments.get(remote.id)!.status).toBe("offline");
+    const successor = f.worker.claimNextReviewJob()!;
+    expect(successor).toMatchObject({ id: old.id, evidenceEpoch: old.evidenceEpoch, environmentId: "local" });
+    expect(successor.claimToken).not.toBe(old.claimToken);
+    expect(
+      f.worker.heartbeatRemoteReviewJob(old.id, old.claimToken!, {
+        environmentId: remote.id,
+        agentIncarnation: "test-remote-worker",
+        descriptorDigest: "a".repeat(64),
+        observedAt: new Date().toISOString(),
+        supervisorSequence: 1,
+      }),
+    ).not.toBe("renewed");
+    expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe(
+      state === "RESERVED" ? "RELEASED" : "UNRESOLVED",
+    );
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  false,
+  true,
+])("publication fence prevents failover and sealed crash republication with accepted receipt %s", (accepted) => {
+  const f = fixture();
+  try {
+    const remote = readyRemote(f.control);
+    enqueue(f.control);
+    const job = f.worker.claimNextReviewJob()!;
+    f.worker.computeEnvironments.transitionReservation(job.claimToken!, "RESERVED", "DISPATCHING", {
+      descriptorDigest: "a".repeat(64),
+    });
+    f.worker.computeEnvironments.transitionReservation(job.claimToken!, "DISPATCHING", "RUNNING");
+    const { publication, action, body } = sealReview(f.worker, job);
+    const receipt = {
+      claimToken: job.claimToken!,
+      environmentId: remote.id,
+      agentIncarnation: "test-remote-worker",
+      descriptorDigest: "a".repeat(64),
+      resultDigest: "b".repeat(64),
+      sealIdentityDigest: action.identityDigest,
+    };
+    if (accepted) expect(f.worker.acceptComputeResult(receipt)).toBeTrue();
+    const reservation = f.worker.reservePublicationIntentV2(action.intentId, action.actionId, {
+      jobId: job.id,
+      jobEpoch: job.evidenceEpoch!,
+      jobClaimToken: job.claimToken!,
+    })!;
+    expect(
+      f.worker.fencePublicationV2({
+        ...action,
+        publisherHost: "github.com",
+        publisherUserId: "101",
+        actionKey: publicationActionKeyV2(publication),
+        bodyDigest: publicationBodyDigestV2(body),
+        claimToken: reservation.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeTrue();
+    f.worker.computeEnvironments.releaseReservation(job.claimToken!, "drained");
+    expect(f.worker.acceptComputeResult(receipt)).toBe(accepted);
+    expect(f.worker.acceptComputeResult({ ...receipt, resultDigest: "c".repeat(64) })).toBeFalse();
+    expect(f.worker.retryReviewEnvironmentFailure(job.id, job.claimToken!)).toBeFalse();
+    expect(f.worker.computeEnvironments.get(remote.id)!.status).toBe("ready");
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    f.worker.reconcileExpiredLeases();
+    expect(f.controlDb.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+      state: "FAILED",
+      completion_code: "publication_reconciliation",
+    });
+    expect(f.worker.claimNextReviewJob()).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT state FROM action_reservations WHERE id=?").get(action.actionId)).toEqual({
+      state: "POST_FENCED",
+    });
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("equal-priority equal-occupancy placement rotates durably across controller connections", () => {
+  const f = fixture();
+  let restartedDb: ParangDatabase | undefined;
+  try {
+    setLocalLaneLimit(f.control, 0);
+    const remotes = [readyRemote(f.control), readyRemote(f.control)].sort((a, b) => a.id.localeCompare(b.id));
+    const placements: string[] = [];
+    for (const number of [1, 2, 3]) {
+      enqueue(f.control, number);
+      if (number === 3) restartedDb = new ParangDatabase(f.path);
+      const owner = restartedDb ? new Repositories(restartedDb) : number % 2 === 0 ? f.control : f.worker;
+      const job = owner.claimNextReviewJob()!;
+      placements.push(job.environmentId!);
+      owner.completeReviewJob(job.id, job.claimToken!, "APPROVED", {});
+    }
+    expect(placements).toEqual([remotes[0]!.id, remotes[1]!.id, remotes[0]!.id]);
+  } finally {
+    restartedDb?.close();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("environment faults fail over at most three times in one evidence epoch", () => {
+  const f = fixture();
+  try {
+    setLocalLaneLimit(f.control, 0);
+    const remotes = [readyRemote(f.control, 30), readyRemote(f.control, 20), readyRemote(f.control, 10)];
+    const queued = enqueue(f.control);
+    let epoch: string | undefined;
+    for (const [index, remote] of remotes.entries()) {
+      const job = f.worker.claimNextReviewJob()!;
+      expect(job).toMatchObject({ id: queued.id, environmentId: remote.id });
+      epoch ??= job.evidenceEpoch;
+      expect(job.evidenceEpoch).toBe(epoch);
+      expect(f.worker.retryReviewEnvironmentFailure(job.id, job.claimToken!)).toBeTrue();
+      expect(f.worker.computeEnvironments.get(remote.id)!.status).toBe("blocked");
+      expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe("RELEASED");
+      expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(queued.id)).toEqual({
+        state: index === 2 ? "FAILED" : "QUEUED",
+      });
+    }
+    expect(f.worker.claimNextReviewJob()).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_runs WHERE job_id=?").get(queued.id)).toEqual(
+      { count: 3 },
+    );
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("worker lock-holder publishes local freshness and withdraws it before shutdown drain", async () => {
+  const f = fixture();
+  setLocalLaneLimit(f.control, 1);
+  enqueue(f.control);
+  const started = Promise.withResolvers<void>();
+  const drained = Promise.withResolvers<ReviewExecution>();
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async () => {
+      started.resolve();
+      return drained.promise;
+    },
+    reviewPollIntervalMs: 1,
+  });
+  try {
+    await started.promise;
+    expect(f.control.computeEnvironments.get("local")).toMatchObject({ status: "ready", running: 1, laneLimit: 1 });
+    const stopping = stop();
+    expect(f.control.computeEnvironments.get("local")).toMatchObject({
+      status: "offline",
+      onlineLanes: 0,
+      laneLimit: 1,
+    });
+    expect(occupiedLanes(f.control)).toBe(1);
+    drained.resolve({ verdict: "APPROVED", detail: {} });
+    await stopping;
+    expect(occupiedLanes(f.control)).toBe(0);
+  } finally {
+    drained.resolve({ verdict: "APPROVED", detail: {} });
+    await stop();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
 test("startup reconciliation failure cannot claim work, and shutdown drains startup", async () => {
   const f = fixture();
   enqueue(f.control);
@@ -2280,7 +3165,7 @@ test("startup reconciliation failure cannot claim work, and shutdown drains star
     await expect(stop.startupReady).rejects.toThrow("storage unavailable");
     await Bun.sleep(10);
     expect(executions).toBe(0);
-    expect(f.control.dashboardStatus().concurrency.active).toBe(0);
+    expect(occupiedLanes(f.control)).toBe(0);
     await stop();
   } finally {
     await stop();

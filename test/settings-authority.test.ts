@@ -10,6 +10,7 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
 const controlEntry = new URL("../src/cli/daemon/run.ts", import.meta.url).href;
 
@@ -196,7 +197,11 @@ enabled = true
 `,
   );
   const first = await startDaemon();
-  expect((await first.http("/dashboard/api/concurrency")).body).toMatchObject({ target: 3 });
+  expect((await first.http("/dashboard/api/environments")).body).toMatchObject({
+    environments: [expect.objectContaining({ id: "local", laneLimit: 3 })],
+    admissionHold: { held: false, reasons: [] },
+  });
+  expect((await first.http("/dashboard/api/concurrency")).status).toBe(404);
   const stderr = await first.stop();
   const messages = warnings(stderr);
   expect(messages).toHaveLength(1);
@@ -205,9 +210,12 @@ enabled = true
   expect(messages[0]).toContain("parang repo");
   expect(withRepositories((repositories) => repositories.listRepositories())).toEqual([]);
 
-  withRepositories((repositories) => repositories.setDashboardConcurrencyTarget(5));
+  withRepositories((repositories) => setLocalLaneLimit(repositories, 5));
   const second = await startDaemon();
-  expect((await second.http("/dashboard/api/concurrency")).body).toMatchObject({ target: 5 });
+  expect((await second.http("/dashboard/api/environments")).body).toMatchObject({
+    environments: [expect.objectContaining({ id: "local", laneLimit: 5 })],
+    admissionHold: { held: false, reasons: [] },
+  });
   await second.stop();
 
   const output: string[] = [];

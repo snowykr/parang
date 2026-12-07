@@ -19,6 +19,7 @@ import {
 } from "../src/runtime/compute-ssh.js";
 
 import {
+  buildWslAgentCommand,
   COMPUTE_ENTRYPOINT_PROBE_COMMAND,
   COMPUTE_ENTRYPOINT_PROBE_MARKER,
   COMPUTE_LINUX_PROBE_COMMAND,
@@ -102,6 +103,10 @@ test("invalid endpoint data and expansion-bearing paths fail before invoking SSH
   for (const entrypoint of ["parang", "/", "/opt/../tmp/parang", "/opt/./parang", "/opt/parang\n", "/proc/parang"]) {
     expect(() => buildComputeSshInvocation(configuration({ entrypoint }), "/tmp/pin")).toThrow();
   }
+  for (const field of ["runtimePath", "workspaceRoot", "cacheRoot"] as const) {
+    for (const value of ["relative", "/", "/data/../root", "/sys/cache", "/root\nunsafe"])
+      expect(() => buildComputeSshInvocation(configuration({ [field]: value }), "/tmp/pin")).toThrow();
+  }
   expect(() => buildComputeSshInvocation(configuration(), "/tmp/%h-pin")).toThrow("expansion");
   expect(buildComputeSshInvocation(configuration({ host: "::1" }), "/tmp/pin").args.at(-2)).toBe("::1");
 });
@@ -111,7 +116,12 @@ test("Linux entrypoint shell quoting preserves spaces, Unicode and metacharacter
   try {
     const path = join(directory, "검토 agent's $HOME; not-a-command");
     await writeFile(path, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", { mode: 0o700 });
-    const invocation = buildComputeSshInvocation(configuration({ entrypoint: path }), "/tmp/pin");
+    const roots = {
+      runtimePath: "/home/검토/runtime's $HOME; literal",
+      workspaceRoot: '/home/작업 space/"workspace"',
+      cacheRoot: "/home/cache\\literal & data",
+    };
+    const invocation = buildComputeSshInvocation(configuration({ entrypoint: path, ...roots }), "/tmp/pin");
     const child = Bun.spawn(["/bin/sh", "-c", invocation.args.at(-1)!], { stdout: "pipe", stderr: "pipe" });
     const [output, error, exitCode] = await Promise.all([
       new Response(child.stdout).text(),
@@ -120,9 +130,32 @@ test("Linux entrypoint shell quoting preserves spaces, Unicode and metacharacter
     ]);
     expect(exitCode).toBe(0);
     expect(error).toBe("");
-    expect(output).toBe("review-agent\nattach\n");
+    expect(output).toBe(
+      `review-agent\nattach\n--runtime-root\n${roots.runtimePath}\n--workspace-root\n${roots.workspaceRoot}\n--cache-root\n${roots.cacheRoot}\n`,
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("SSH maps registry roots into fixed named WSL arguments for both Windows landings", () => {
+  for (const shell of ["cmd", "powershell"] as const) {
+    const execution = { mode: "wsl", distribution: "Ubuntu 작업 공간", shell } as const;
+    const config = configuration({
+      execution,
+      runtimePath: "/home/runtime's space",
+      workspaceRoot: "/home/작업 & data",
+      cacheRoot: '/home/cache"quoted',
+    });
+    const command = buildComputeSshInvocation(config, "/tmp/pin").args.at(-1);
+    expect(command).toBe(
+      buildWslAgentCommand(execution, config.entrypoint, {
+        runtimeRoot: config.runtimePath!,
+        workspaceRoot: config.workspaceRoot!,
+        cacheRoot: config.cacheRoot!,
+      }),
+    );
+    expect(command).not.toContain(config.runtimePath!);
   }
 });
 

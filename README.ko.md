@@ -32,8 +32,8 @@ Parang은 그 운영 상태를 SQLite에 보관합니다. 모델의 “리뷰를
 | **요청부터 게시까지** | 리뷰 요청·PR head·CI를 관찰하고, 실행 가능한 작업을 큐에 넣습니다. |
 | **다각도 GJC 리뷰** | Critic들이 다섯 축을 검토하고, GJC가 구조화된 분석을 반환하면 Parang이 통합 리뷰를 렌더링하고 게시합니다. |
 | **커밋에 묶인 판단** | 요청·정책·CI·게시 결과를 head와 함께 검증합니다. 오래된 관찰로 새 작업을 승인하지 않습니다. |
-| **독립적인 두 프로세스** | 웹과 관찰은 control plane, 모델 실행은 worker가 맡습니다. 같은 빌드의 재시작은 독립적이지만, 공유 DB 스키마 업그레이드 때는 두 역할을 함께 중지하고 업그레이드해야 합니다. |
-| **운영자가 잡는 브레이크** | Stop, 명시적 Retry, 우선순위, 동시성 조정, 완료·중단 카드 숨기기를 제공합니다. |
+| **독립적인 두 프로세스** | 웹과 관찰은 control plane, Local·SSH 리뷰 실행 조정은 worker가 맡으며 원격 compute에는 상주 agent가 필요합니다. 같은 빌드의 재시작은 독립적이지만, 공유 DB 스키마 업그레이드 때는 두 역할을 함께 중지하고 업그레이드해야 합니다. |
+| **운영자가 잡는 브레이크** | Stop, 명시적 Retry, 리뷰 우선순위, 환경별 실행 용량·배정 우선순위, 완료·중단 카드 숨기기를 제공합니다. |
 | **선택적인 연결** | 기본은 polling. GitHub webhook, 서명 검증된 Slack·Discord ingress, 알림 채널을 추가할 수 있습니다. |
 
 > **Parang은 리뷰 서비스입니다.** PR을 자동 병합하는 서비스가 아니며, 모델 검토가 사람의 최종 판단을 대체하지 않습니다.
@@ -144,7 +144,7 @@ parang config validate "$HOME/.config/parang/config.toml"
 
 이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다(2분마다, `PARANG_POLL_INTERVAL_MS`, 최소 30초). 고급 설정은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 표는 실제로 사용할 때만 주석을 풉니다. 표가 있으면 그 연동이 켜진 것이고, `parang.env`에 비밀값(`PARANG_DISCORD_PUBLIC_KEY`, 또는 `PARANG_SLACK_SIGNING_SECRET`과 `PARANG_SLACK_BOT_TOKEN`)이 없으면 daemon이 시작하지 않습니다. 서명 검증 엔드포인트는 `/ingress/discord`, `/ingress/slack`입니다. 저장소의 GitHub webhook에는 `PARANG_GITHUB_WEBHOOK_URL`과 `PARANG_GITHUB_WEBHOOK_SECRET`이 필요합니다. 채팅의 `review <PR URL>`은 대시보드의 **Queue review**와 같은 수동 요청입니다(읽을 수 있는 PR이면 무엇이든, CI를 기다리지 않음). `status [job-id]`는 대기·실행 중인 리뷰 작업을 보여 주고, `cancel <job-id>`는 대시보드의 Stop처럼 그 작업을 멈춥니다(이미 GitHub에 리뷰를 게시하고 있는 작업은 멈출 수 없으며, 채팅이 그렇게 알려 줍니다).
 
-저장소와 저장소 설정, 동시 실행 수는 DB에 저장되며 대시보드나 `parang repo ...`, `parang runtime concurrency ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패로 끝나면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`. 예외는 POST 결과가 아직 확정되지 않은 리뷰(`publication_reconciliation`)입니다. 나중에 게시된 것으로 밝혀질 수 있기 때문이며, reconciliation이 POST가 없었다고 확인하면 그때의 `publication_absent` 실패를 알립니다. 취소된 리뷰는 알리지 않습니다.
+저장소와 저장소 설정, compute environment는 DB에 저장되며 대시보드나 `parang repo ...`, `parang env ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패로 끝나면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`. 예외는 POST 결과가 아직 확정되지 않은 리뷰(`publication_reconciliation`)입니다. 나중에 게시된 것으로 밝혀질 수 있기 때문이며, reconciliation이 POST가 없었다고 확인하면 그때의 `publication_absent` 실패를 알립니다. 취소된 리뷰는 알리지 않습니다.
 
 **GitHub Enterprise:** 두 CI 모드 모두 PR status-check rollup에 대한 GraphQL 접근이 필요합니다. `providers.github.apiUrl` 설정만으로 서버 호환성을 보장하지 않으며, 지원하지 않는 쿼리는 REST 대체 경로나 통과 근거 없이 CI 관측을 실패시킵니다. `config validate`는 로컬 설정만 검사하며 원격 스키마를 검증하지 않습니다.
 
@@ -178,7 +178,7 @@ Worker를 시작하기 전에 아래 명령으로 **그 전용 디렉터리의**
 GJC_CODING_AGENT_DIR="$PARANG_GJC_AGENT_DIR" ./node_modules/.bin/gjc
 ```
 
-다른 프리셋을 사용하려면 설정 파일에 다음 테이블을 추가합니다. 이름은 전용 GJC 디렉터리에 실제로 설정된 프리셋과 일치해야 합니다. 그 디렉터리에 없는 프리셋이면 worker는 시작하지 않고 찾은 프로필 목록을 알려 줍니다. `PARANG_GJC_AGENT_DIR`이 설정되어 있으면 `parang config validate <path>`도 같은 검사를 합니다.
+다른 프리셋을 사용하려면 설정 파일에 다음 테이블을 추가합니다. 이름은 실행 호스트의 전용 GJC 디렉터리에 실제로 설정된 프리셋과 일치해야 합니다. 로컬 준비가 안 됐거나 로컬에 프리셋이 없으면 Local만 차단되며, worker는 시작해 정상 원격 환경을 선택할 수 있습니다. Local 준비 상태는 HTTP 응답이 아니라 제공자 레지스트리와 실제 샌드박스로 검증합니다. 비용이 큰 검사는 최대 분당 한 번 수행하며, 설정을 고치면 저장된 lane 제한을 바꾸지 않고 온라인 용량이 복구됩니다. 누락된 `PARANG_GJC_AGENT_DIR`을 추가하려면 worker를 재시작해야 합니다. 해당 변수가 설정되어 있으면 `parang config validate <path>`로 선택한 로컬 프리셋을 검증할 수 있습니다.
 
 ```toml
 [gjc]
@@ -212,21 +212,45 @@ parang review-worker
    **Automatic reviews**는 체크해 둡니다. **Require passed CI**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
 
 2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 설정된 GitHub 계정이 읽을 수 있는 설정 호스트의 PR이면 저장소가 목록에 있든 없든, 자동 리뷰가 켜져 있든 꺼져 있든 리뷰합니다. 그 head의 리뷰가 이미 있을 때 요청이 어떻게 처리되는지는 [대시보드](docs/dashboard.ko.md#수동-리뷰-요청)에 있습니다.
-3. **Overview**에서 **Queued**, **In progress**, **Completed**, **Inactive** 카드를 확인합니다. 카드 상태에 따라 중단·재시도, 대기 작업 우선순위 조정(CLI에서는 `parang review priority`), 완료·중단 카드 숨기기를 사용할 수 있습니다. 동시 실행 목표값도 여기서 조정합니다.
+3. **Overview**에서 **Queued**, **In progress**, **Completed**, **Inactive** 카드를 확인합니다. 카드 상태에 따라 중단·재시도, 대기 작업 우선순위 조정(CLI에서는 `parang review priority`), 완료·중단 카드 숨기기를 사용할 수 있습니다. 용량 요약의 **Manage workers**를 누르면 Settings의 **Review compute environments**로 이동합니다. 기본 **Local**과 등록한 SSH 환경을 여기서 관리합니다.
 
 카드 정렬, **Review executions** 탭, 저장소 목록 설정, 중지 안전성은 [대시보드](docs/dashboard.ko.md)에 있습니다.
 
 이 흐름에서는 CLI 리뷰 명령이 필요하지 않습니다. 유효한 GitHub 리뷰 요청도 자동으로 처리하지만, 목록에 있고 **Automatic reviews**가 켜진 저장소에서 설정된 계정 자체에 리뷰를 요청한 경우에만 그렇습니다. 계정이 속한 팀에 요청한 리뷰는 처리하지 않습니다.
 
-**신규 리뷰 일시정지:** Overview의 동시 실행 목표값을 **0**으로 저장합니다. 수동 요청과 Retry를 포함한 유효한 PR은 큐에서 대기하고, 이미 실행이 승인된 리뷰는 정상적으로 완료됩니다. **1–32**로 올리면 워커 재시작 없이 기존 폴링으로 재개됩니다. PR 탐색·CI 관측·웹훅·대시보드는 계속 동작합니다.
+**환경 drain:** Settings에서 해당 환경의 configured lanes를 **0**으로 저장하거나 비활성화합니다. 다른 가용 환경이 없으면 수동 요청·Retry를 포함한 PR은 큐에서 대기하며, 이미 승인된 실행을 취소하지 않습니다. 한도를 낮춰도 실행 중인 리뷰를 선점하지 않고 drain합니다. 활성 환경의 lane을 **1–32**로 복구하면 준비 상태가 확인된 뒤 신규 작업을 받습니다. 전체 설치를 멈추려면 모든 환경을 drain해야 합니다. Local만 0으로 해도 SSH 환경은 계속 실행합니다. PR 탐색·CI 관측·웹훅·대시보드는 계속 동작합니다.
 
-대시보드에 저장한 목표값은 재시작 후에도 유지되며, 저장값이 없으면 워커는 한 번에 최대 **3**개 리뷰를 실행합니다. 설정 파일에는 동시성 설정이 없습니다.
+**Local도 독립적인 일급 환경입니다.** 원격 실패 시 대체 실행 경로나 전역 동시성 설정이 아니며, 활성 여부·lane 한도·배정 우선순위·준비 상태를 따로 가집니다. Local은 삭제하거나 SSH 연결을 설정할 수 없습니다. 새 DB는 Local **3** lane으로 시작하지만, 현재 worker의 준비 상태가 관측되어야 online 용량이 됩니다. 설정은 재시작 후에도 유지됩니다. TOML 동시성 설정, 전역 동시성 편집기, `runtime concurrency` 명령은 없습니다.
+
+**Configured / online / available**은 다릅니다. Configured는 원하는 용량이고, online은 현재 설정 revision에 대한 최신·호환·조정 완료된 executor 관측이 있어야 합니다(SSH는 검증·고정한 호스트 키도 필요). Available은 실행·예약·미해결 작업을 차감하며 admission hold가 있으면 0입니다. 오프라인·미검증 호스트는 online 용량을 늘리지 않습니다. 연결이 끊겨 실행 결과가 불명확한 작업은 heartbeat 만료만으로 예약을 반환하지 않고 조정될 때까지 유지합니다. 환경 우선순위가 높을수록 가용 환경 중 먼저 배정하지만, 대기 리뷰의 우선순위와 별개이며 용량을 늘리거나 실행 중인 리뷰를 선점하지 않습니다.
 
 > **실제 동작 주의:** 자동 리뷰가 켜진 저장소를 추가하면 실행 중인 worker가 기존의 유효한 리뷰 요청을 처리할 수 있습니다. **Queue review**는 미리보기가 아니라 실제 수동 요청이며, 대시보드 수동 접수는 CI·draft 접수 제한을 우회할 수 있습니다. head·정책 검증은 유지되며, 수동 요청은 Retry처럼 그 PR의 Stop을 풉니다.
 
 ### CLI
 
-배포 호스트에서는 CLI에 따로 설정할 것이 없습니다. `parang status`, `parang review ...`, `parang repo ...`, `parang runtime concurrency ...`는 유닛의 환경 파일(`~/.config/parang/parang.env` 또는 `PARANG_ENV_FILE`)을 읽고, daemon이 대시보드 요청을 처리하듯 배포 DB에 바로 실행되며 토큰도 TLS도 필요 없습니다. 다른 머신의 daemon을 제어하려면 daemon의 `PARANG_CONTROL_TOKEN`과 함께 `--endpoint <https-url>`을 주거나 `PARANG_CONTROL_URL`을 설정합니다. `parang --help`와 `parang help <command>`는 daemon 없이도 동작합니다. 명령, 결과, 각 변경의 반영 시점, 원격 HTTPS 설정은 [CLI](docs/cli.ko.md)에 있습니다.
+배포 호스트에서는 CLI에 따로 설정할 것이 없습니다. `parang status`, `parang review ...`, `parang repo ...`, `parang env ...`는 유닛의 환경 파일(`~/.config/parang/parang.env` 또는 `PARANG_ENV_FILE`)을 읽고, daemon이 대시보드 요청을 처리하듯 배포 DB에 바로 실행되며 토큰도 TLS도 필요 없습니다. 다른 머신의 daemon을 제어하려면 daemon의 `PARANG_CONTROL_TOKEN`과 함께 `--endpoint <https-url>`을 주거나 `PARANG_CONTROL_URL`을 설정합니다. `parang --help`와 `parang help <command>`는 daemon 없이도 동작합니다. 명령, 결과, 각 변경의 반영 시점, 원격 HTTPS 설정은 [CLI](docs/cli.ko.md)에 있습니다.
+
+### Compute environment 명령
+
+```text
+parang env list
+parang env show <id>
+parang env add <label> <host> [--lanes <n>] [--priority <n>]
+parang env update <id> <revision> [--lanes <n>] [--priority <n>]
+parang env remove <id> <revision>
+parang env test <id> <revision>
+parang env retry <id> <revision>
+parang env approve-host-key <id> <revision> <fingerprint>
+parang env confirm-local <revision> <lanes> [--resume-admission]
+```
+
+`env list`나 `env show`에서 현재 ID와 revision을 복사합니다. 변경·작업은 오래된 revision을 거부하므로 변경 뒤 다시 조회하세요. 두 조회 명령은 연결을 시도하지 않고 저장된 관측만 읽습니다. `env add`의 기본값은 1 lane, 우선순위 0입니다. Add/update는 `--enabled true|false`, `--user`, `--port`(1–65535), `--mode auto|native|wsl`, `--distro`, `--entrypoint`, `--runtime-path`, `--workspace-root`, `--cache-root`도 받습니다. Update는 `--label`, `--host`도 받으며 하나 이상의 변경이 필요하고, SSH 일부 설정을 포함해 지정한 필드만 바꿉니다. Lane은 정수 **0–32**, 우선순위는 **-100–100** 또는 `critical`, `high`, `normal`, `low`(100, 50, 0, -50)입니다. 전체 옵션은 `parang help env <verb>`로 확인합니다.
+
+예를 들어 `parang env add "Review worker" review-host --lanes 2 --priority high`는 SSH 별칭을 등록할 뿐 준비 완료를 증명하거나 런타임을 설치하지 않습니다. 원격 런타임과 모델 제공자 인증은 별도로 준비해야 합니다. `env test`는 제한된 연결 점검을, `env retry`는 재연결을 요청하며 즉시 성공을 보장하지 않습니다. 관측된 SHA256 호스트 키 지문을 별도의 신뢰 가능한 경로로 확인한 뒤 `approve-host-key`에 전달하세요. 해당 revision에 저장된 후보와 정확히 일치해야 승인하며 키가 바뀌면 실행을 거부합니다. 리뷰 실행에는 제어 측 GitHub 게시 권한이나 SSH agent forwarding을 넘기지 않습니다. Remove는 유휴 SSH 환경만 가능하며 미해결 실행·보존된 checkout custody부터 해결해야 합니다.
+
+실행 호스트의 비대화형 SSH 계정에서 `parang`을 찾을 수 있어야 합니다. 그렇지 않으면 `--entrypoint`로 Linux 절대 경로를 지정하세요. 해당 계정의 실행 환경에 `PARANG_REVIEW_ENVIRONMENT_ID`를 `env add`가 반환한 ID로, `PARANG_GJC_AGENT_DIR`를 미리 준비한 제공자 디렉터리(계정 소유, 권한 `0700`)로 설정하세요. 설정 파일이 `/etc/parang/config.toml`이 아니면 `PARANG_CONFIG_PATH`도 지정합니다. `gjc.preset`은 제어 측과 같아야 합니다. 상주 프로세스를 시작하기 전 실행 호스트에서 `parang review-agent probe`로 확인하세요. GitHub 자격 증명은 필요하지 않으므로 제어 측 환경 파일을 복사하지 마세요. SSH 별칭의 host·user·port·identity는 지원하지만 `Include`, `Match`, `ProxyJump`, `ProxyCommand`는 지원하지 않습니다. 직접 접속할 수 있는 주소를 사용하세요.
+
+**WSL2 제한:** 실행에는 Linux x86-64 또는 ARM64/glibc, Bubblewrap user/mount namespace, native subreaper가 필요하며 `setsid`만으로 충분하지 않습니다. WSL2 배포판에 SSH로 직접 연결하면 추가 WSL 호출은 없습니다. Windows OpenSSH에 연결하면 검증된 WSL2 배포판 안에서 실행해야 합니다(`--mode wsl`, 필요하면 `--distro Ubuntu`). Worktree·캐시·저널·임시 파일은 모두 배포판의 Linux 파일시스템에 두어야 하며 Windows 마운트 파일시스템은 안 됩니다. WSL1·native Windows·macOS/BSD·musl로 대체 실행하지 않습니다. Linux에서의 인자 인코딩·배포판 판별·마운트 검사만으로 실제 Windows 호스트 런타임 지원을 증명할 수 없으며, Windows/WSL2 단절·재연결·취소는 실제 호스트에서 검증하지 않았습니다.
 
 ## 운영
 
@@ -251,7 +275,7 @@ Stop은 중단한 head에만 적용되는 durable 상태입니다. 그 head는 R
 
 설정·인증을 마친 뒤, 위 환경값을 `~/.config/parang/parang.env`에 `KEY=value` 형식으로 저장합니다. 이 파일에는 `export`, 명령 치환, `~` 대신 **실제 값과 절대 경로**를 사용하고 권한을 `0600`으로 제한하세요.
 
-Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 두 역할을 조율하는 `parang update`(아래)를 권장합니다. 체크아웃을 직접 업그레이드한다면 동시 실행 수를 **0**으로 설정하고 실행 중인 리뷰가 끝난 뒤 worker와 control plane을 **모두** 중지하세요. 체크아웃 갱신이나 새 코드로 DB를 여는 작업은 그 이후에 합니다. 중지된 배포를 백업하고 두 역할을 같은 빌드로 갱신한 뒤 체크아웃에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요. Control plane을 먼저 시작해 마이그레이션과 정상 기동을 확인하고, 같은 빌드의 worker를 시작한 뒤 동시 실행 수를 복원합니다. [공유 DB 수동 업그레이드 절차](docs/rollout-runbook.md#manual-shared-database-upgrades)를 따르세요. 스키마 업그레이드에 control만 재시작하는 명령을 사용하면 안 됩니다.
+Stager의 기본 소스 경로는 `~/coding/parang`입니다. 다른 위치에 clone했다면 환경 파일에 `PARANG_SOURCE_ROOT`를 지정합니다. Bun이 `~/.bun/bin/bun` 외부에 있다면 `PARANG_BUN_SOURCE`도 지정합니다. 서비스가 시작될 때마다 그 체크아웃의 소스와 `node_modules`를 역할별 런타임으로 복사하지만 의존성을 설치하지는 않습니다. 두 역할을 조율하는 `parang update`(아래)를 권장합니다. Compute environment schema 전환은 아래의 새 프로세스 updater를 사용하세요. 그 경계를 넘지 않는 수동 업그레이드는 **모든** 환경을 0 lane으로 drain하고 실행·미해결 작업의 조정이 끝난 뒤 worker와 control plane을 **모두** 중지하세요. 체크아웃 갱신이나 새 코드로 DB를 여는 작업은 그 이후에 합니다. 중지된 배포를 백업하고 두 역할을 같은 빌드로 갱신한 뒤 체크아웃에서 `bun install --frozen-lockfile --ignore-scripts`를 실행하세요. Control plane을 먼저 시작해 마이그레이션과 정상 기동을 확인하고, 같은 빌드의 worker를 시작한 뒤 다른 admission hold를 풀지 않고 선택한 환경별 lane 한도를 복원합니다. [공유 DB 수동 업그레이드 절차](docs/rollout-runbook.md#manual-shared-database-upgrades)를 따르세요. 스키마 업그레이드에 control만 재시작하는 명령을 사용하면 안 됩니다.
 
 ```bash
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
@@ -281,7 +305,15 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 
 ### 업데이트
 
-`parang update`는 위의 user unit 배포를 최신 GitHub release로 업데이트합니다. System unit 배포는 거부합니다. `~/.config/parang/parang.env`를 직접 읽고(다른 파일은 `--env-file`), 사용자의 `gh` 로그인을 쓰며, release마다 소스 트리를 `~/.local/share/parang/sources/<tag>`에 둡니다. 처음에는 현재 소스 트리(`PARANG_SOURCE_ROOT`)에서 `bun run src/cli/bin.ts update`로 실행합니다. 0.1.0에서 설치한 `parang`에는 `update`가 없습니다. 0.2.5 이후의 CLI로 시작한 업데이트와 롤백은 매번(새 버전이 없다고 끝나는 `update`도) 런처 `~/.local/bin/parang`을 씁니다. 이 런처는 실행할 때마다 `PARANG_ENV_FILE`이 선택한 파일(기본값 `~/.config/parang/parang.env`)에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하는 작은 `sh` 스크립트이며, 그 파일에 지정된 배포를 업데이트·롤백 뒤에도 따라갑니다. 이전 버전의 CLI로 시작한 0.2.5 업데이트는 런처를 쓰지 않으므로, 새 트리에서 `bun run src/cli/bin.ts update`를 한 번 더 실행합니다. 새 버전이 없다고 끝나면서 런처를 씁니다. 그 경로에 이 런처가 아닌 것(`install:local`이 만드는 것 같은 링크, 또는 `# parang-launcher-v1` 줄이 없는 파일)이 있으면 건드리지 않고 업데이트 출력에 알립니다. 지우고 `update`를 다시 실행하면 런처가 설치됩니다. 아래 명령은 `parang update`로 씁니다. Release 저장소는 실행 중인 트리나 `update`를 실행한 트리의 `origin` 중 첫 GitHub URL이고, 둘 다 아니면 그 트리 `package.json`의 `repository`입니다.
+`parang update`는 위의 user unit 배포를 GitHub release로 업데이트합니다. System unit 배포는 거부합니다. `~/.config/parang/parang.env`를 직접 읽고(다른 파일은 `--env-file`), 사용자의 `gh` 로그인을 쓰며, release 소스를 `~/.local/share/parang/sources/<tag>`에 둡니다. 런처 `~/.local/bin/parang`은 실행할 때마다 선택한 배포 파일에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽습니다. 해당 경로에 다른 실행 파일이나 `install:local` 링크가 있으면 덮어쓰지 않고 알립니다.
+
+**Compute environment 전환:** 전환 이전 **v0.4.0 / schema 105 → schema 106+** 경로만 지원합니다. 이미 로드된 구 CLI가 아니라 **새 소스 트리**의 새 프로세스에서 시작하세요.
+
+```bash
+bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes
+```
+
+기존 작업을 drain하고 두 역할을 함께 중지한 뒤 공유 DB를 마이그레이션하며, 운영자가 걸어 둔 일시정지를 보존합니다. 예전 동시 실행 값을 활성 용량으로 조용히 옮기지 않습니다. 업그레이드한 DB는 Local 0 lane과 `local_confirmation` admission hold를 유지합니다. 업그레이드 뒤 `parang env show local`로 확인하고 `parang env confirm-local <revision> <lanes>`로 용량을 명시적으로 선택하세요. 이 명령은 확인 hold만 풀며 활성 `update` hold나 기존 운영자 일시정지는 풀지 않습니다. 운영자 일시정지까지 명시적으로 해제할 때만 `--resume-admission`을 추가하세요. 확인만으로 executor가 준비되는 것은 아닙니다. **전환 중 `--now`와 전환 경계를 넘는 rollback은 거부합니다.** 더 오래된 설치는 먼저 지원되는 출발 버전에 도달해야 하며, 구 updater로 경계를 넘기지 마세요.
 
 사용자 지정 배포 파일을 쓴다면 롤백을 포함해 런처를 실행할 때마다 `PARANG_ENV_FILE`을 같은 경로로 설정하세요. `update --env-file <path>`는 해당 업데이트의 파일만 선택하며 런처의 파일 선택을 설정하거나 저장하지 않습니다. 런처는 CLI 인자를 전달하기 전에 파일을 선택하므로, `--env-file`만으로는 누락되었거나 오래된 런처 설정을 바로잡을 수 없습니다.
 
@@ -292,14 +324,16 @@ parang update --check      # 실행 중인 버전과 최신 release
 parang update --dry-run    # DB 사본 마이그레이션까지 포함한 전체 사전 점검. 배포는 바꾸지 않음
                            # (릴리스 소스 트리는 sources/ 아래에 clone·설치함)
 parang update              # 확인을 묻고 업데이트를 예약한 뒤 바로 반환 (터미널이 없으면 --yes)
-parang update --to v0.3.0  # 최신 대신, 실행 중인 버전보다 새로운 특정 릴리스로
+parang update --to <tag>   # 최신 대신, 실행 중인 버전보다 새로운 특정 릴리스로
 parang update --status     # 진행 확인 (또는 journalctl --user -u parang-update-<id>)
-parang update --cancel     # 중지 단계가 시작되기 전이라면 동시 실행 수를 되돌리고 아무것도 바꾸지 않음
-parang update --rollback   # 실행 중인 배포를 만든 백업으로, 한 단계 되돌림
+parang update --cancel     # 중지 단계 이전에 update admission hold만 해제
+parang update --rollback   # schema 전환 경계를 넘지 않는 백업으로 한 단계 되돌림
                            # (다른 백업은 --backup <id>)
 ```
 
-러너는 새 소스 트리에서 transient user unit으로 실행되므로 로그아웃해도 계속됩니다(linger가 켜져 있어야 하며, `--foreground`면 터미널에 붙어 실행). 동시 실행 수를 0으로 묶고(대시보드에 표시됨. 그동안 바꾼 값은 저장해 두었다가 업데이트가 끝날 때 적용) 실행 중인 리뷰가 없을 때까지 최대 `--wait-timeout`(기본 2h) 동안 기다립니다. `--now`는 기다리지 않고, 중지가 실행 중이던 각 리뷰에 무엇을 했는지 보고합니다. 그다음 워커와 control plane을 멈추고, DB를 `~/.local/share/parang/backups/<id>`에 백업하고(3개 보관. 실행 중인 배포를 만든 백업과 그 이전 백업들, 즉 `--rollback`이 거슬러 올라가는 것을 먼저 남기고, 나머지는 최근 것으로 채움), `PARANG_SOURCE_ROOT`를 새 트리로 바꾸고, stager를 다시 설치하고, control plane(마이그레이션 수행)과 워커를 시작한 뒤 마지막으로 동시 실행 수를 되돌립니다. 중지 이후 단계가 실패하면 이전 버전을 다시 시작합니다. 백업이 실패했다면 아직 바뀐 것이 없고, 그 뒤의 실패라면 이전 트리, stager, DB를 먼저 되돌립니다. 러너가 죽으면 다음 `parang update --status`나 `parang update`가 그 작업을 마치거나 되돌립니다. 롤백은 백업 이후 기록된 모든 것을 대체하고, 그 이후 게시된 head의 대기 중이거나 실행 중인 리뷰와, 그중 워커 중지로 취소된 리뷰(`claim_cancelled`)를 `published_before_rollback`으로 취소하므로 같은 리뷰가 두 번 게시되지 않습니다. 이렇게 취소된 리뷰에는 Retry를 제공하지 않고, 요청해도 거부합니다(`blocked_published_before_rollback`). 그 head를 다시 리뷰하려면 **Queue review**를 사용하세요. `update`가 없는 0.1.0에서의 첫 업그레이드는 GitHub에서 직접 clone한 release 트리에서 실행하며(`PARANG_UPDATE_REPOSITORY`는 필요 없음), `--now` 대신 기본 drain을 씁니다(0.1.0 유닛은 SIGTERM을 무시해 각각 90초 뒤에야 멈추고, 중지 시점에 실행 중인 리뷰는 실패합니다). 운영 문서의 [Updating](docs/rollout-runbook.md#updating)을 참고하세요.
+러너는 새 소스 트리의 transient user unit에서 실행하므로 로그아웃해도 계속됩니다(linger 필요, `--foreground`면 터미널에 붙어 실행). 저장된 환경별 한도를 덮어쓰지 않고 `update` admission hold로 전체 설치를 drain합니다. `--wait-timeout`(기본 2h)까지 기다린 뒤 두 역할을 중지하고, `~/.local/share/parang/backups/<id>`에 DB를 백업하고, 소스·stager를 전환해 새 역할을 시작합니다. 성공 시 `update`만 해제하며 확인·운영자 일시정지 hold는 유지합니다.
+
+전환 마이그레이션 뒤 `starting` 단계가 중단·실패하면 구 코드를 새 schema에 실행하지 말고 **`parang update --status`로 앞으로 복구**합니다. 대상 schema, 깨끗한 소스 revision/version, stager, 백업, 저장된 작업 식별자를 확인한 뒤 변경하며, 불일치하면 변경 없이 거부합니다. 재시작·readiness 확인 중에도 update hold를 유지하며 재시도 가능한 실패는 `starting`에 남습니다. 전환 경계를 넘는 rollback은 여전히 거부합니다. 전환 경계를 넘지 않는 rollback은 백업 이후 기록을 대체하므로 이미 게시된 head를 `published_before_rollback`으로 보호하고 Retry를 거부합니다(`blocked_published_before_rollback`). 의도적으로 다시 리뷰하려면 **Queue review**를 사용하세요. 백업·복구 절차는 운영 문서의 [Updating](docs/rollout-runbook.md#updating)을 참고하세요.
 
 ## 릴리스
 

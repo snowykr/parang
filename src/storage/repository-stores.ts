@@ -1074,6 +1074,11 @@ export class Repositories extends RepositoryWork {
         AND a.owner_claim_token IS NOT NULL AND a.publication_protocol IS NULL
         AND a.publication_target IS NULL AND a.post_fenced_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL
         AND (a.owner_claim_token = j.claim_token OR NOT EXISTS (
+          SELECT 1 FROM compute_environment_reservations remote
+          WHERE remote.claim_token = a.owner_claim_token AND remote.job_id = j.id AND remote.environment_id <> 'local'
+            AND (remote.started_at IS NULL OR remote.accepted_at IS NULL OR remote.seal_identity_digest IS NOT i.identity_digest)
+        ))
+        AND (a.owner_claim_token = j.claim_token OR NOT EXISTS (
           SELECT 1 FROM review_jobs old WHERE old.id = a.owner_job_id AND old.claim_token = a.owner_claim_token
             AND old.state = 'RUNNING' AND old.lease_expires_at > ?))`)
       .all(
@@ -2825,6 +2830,109 @@ export class Repositories extends RepositoryWork {
           "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, outcome_kind = 'publication_reconciliation', outcome_code = 'publication_reconciliation', phase = 'reconciliation' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'FAILED' AND completion_code = 'publication_reconciliation')",
         )
         .run(at, "publication_reconciliation");
+      // Accepted/sealed analysis survives controller loss in the same epoch.
+      // Remote pre-publication loss may fail over, but unknown physical compute
+      // keeps its reservation until journal/native drain evidence proves exit.
+      const recoverable = this.database.sqlite
+        .query<
+          {
+            id: string;
+            claim_token: string;
+            environment_id: string | null;
+            reservation_state: string | null;
+            configuration_revision: number | null;
+            agent_incarnation: string | null;
+          },
+          [string]
+        >(`SELECT j.id,j.claim_token,r.environment_id,r.state AS reservation_state,r.configuration_revision,r.agent_incarnation
+        FROM review_jobs j LEFT JOIN compute_environment_reservations r ON r.claim_token=j.claim_token
+        WHERE j.state='RUNNING' AND (j.lease_expires_at IS NULL OR j.lease_expires_at<=?)`)
+        .all(at);
+      let resumedReviewJobs = 0;
+      for (const job of recoverable) {
+        const sealed = this.hasRecoverableSealedReview(job.id);
+        const attempts =
+          this.database.sqlite
+            .query<{ count: number }, [string, string]>(`SELECT count(*) AS count
+          FROM review_runs r JOIN review_jobs j ON j.id=r.job_id
+          WHERE j.id=? AND r.evidence_epoch IS j.evidence_epoch
+            AND (r.outcome_code='compute_environment_fault' OR r.id=?)`)
+            .get(job.id, job.claim_token)?.count ?? 0;
+        if (job.reservation_state === "RESERVED")
+          this.computeEnvironments.releaseReservation(job.claim_token, "not_dispatched");
+        else if (
+          job.reservation_state &&
+          job.reservation_state !== "RELEASED" &&
+          job.reservation_state !== "UNRESOLVED"
+        ) {
+          this.database.sqlite
+            .query(
+              "UPDATE compute_environment_reservations SET state='UNRESOLVED',updated_at=? WHERE claim_token=? AND state<>'RELEASED'",
+            )
+            .run(at, job.claim_token);
+        }
+        const remote = job.environment_id !== null && job.environment_id !== "local";
+        if (remote && !sealed) {
+          const environment = this.computeEnvironments.get(job.environment_id!);
+          if (environment && environment.revision === job.configuration_revision && job.agent_incarnation) {
+            this.computeEnvironments.recordObservation(environment.id, {
+              configurationRevision: environment.revision,
+              agentIncarnation: job.agent_incarnation,
+              status: "offline",
+              ready: false,
+              compatible: true,
+              reconciled: false,
+              heartbeatAt: at,
+              expiresAt: new Date(Date.parse(at) + 30_000).toISOString(),
+              diagnostic: "Attempt supervisor heartbeat expired; reconcile before dispatch",
+            });
+          }
+          if (attempts >= 3) {
+            this.database.sqlite
+              .query(`UPDATE review_runs SET state='FAILED',finished_at=?,error='compute_environment_fault',
+              outcome_kind='retryable_lane_runtime_failure',outcome_code='compute_environment_fault',phase='reconciliation'
+              WHERE id=? AND state='RUNNING'`)
+              .run(at, job.claim_token);
+            this.database.sqlite
+              .query(`UPDATE review_jobs SET state='FAILED',finished_at=?,error='compute_environment_fault',
+              completion_code='compute_environment_fault',retry_not_before=NULL,heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+              WHERE id=? AND state='RUNNING' AND claim_token=?`)
+              .run(at, job.id, job.claim_token);
+            this.notifyReviewFailed(job.id, "compute_environment_fault", at);
+            resumedReviewJobs += 1;
+            continue;
+          }
+        }
+        if (!sealed && !remote) continue;
+        const code = sealed ? "sealed_result_recovery" : "compute_environment_fault";
+        if (sealed) {
+          // An unfenced action lease cannot keep a dead review claim alive.
+          // Transfer only same-epoch pre-POST custody; POST fences stay intact.
+          this.database.sqlite
+            .query(`UPDATE action_reservations SET state='DEFERRED',claim_token=NULL,
+            heartbeat_at=NULL,lease_expires_at=NULL,updated_at=?
+            WHERE owner_job_id=? AND owner_claim_token=? AND owner_job_epoch=(SELECT evidence_epoch FROM review_jobs WHERE id=?)
+              AND state='RESERVED' AND publication_protocol IS NULL AND post_fenced_at IS NULL`)
+            .run(at, job.id, job.claim_token, job.id);
+          this.database.sqlite
+            .query(`UPDATE review_publication_intents SET state='DEFERRED',updated_at=?
+            WHERE state='ACTIVE' AND id IN (SELECT publication_intent_id FROM action_reservations
+              WHERE owner_job_id=? AND owner_claim_token=? AND state='DEFERRED' AND post_fenced_at IS NULL)`)
+            .run(at, job.id, job.claim_token);
+        }
+        this.database.sqlite
+          .query(`UPDATE review_runs SET state='CANCELLED',finished_at=?,error=?,
+          outcome_kind='retryable_lane_runtime_failure',outcome_code=?,phase='reconciliation'
+          WHERE id=? AND state='RUNNING'`)
+          .run(at, code, code, job.claim_token);
+        this.database.sqlite
+          .query(`UPDATE review_jobs SET state='QUEUED',started_at=NULL,finished_at=NULL,
+          error=?,completion_code=?,retry_not_before=NULL,heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+          WHERE id=? AND state='RUNNING' AND claim_token=?`)
+          .run(code, code, job.id, job.claim_token);
+        resumedReviewJobs += 1;
+      }
+      this.releaseUndispatchedComputeReservations(at);
       this.database.sqlite
         .query(
           `UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}))`,
@@ -2838,11 +2946,12 @@ export class Repositories extends RepositoryWork {
       const abandoned = this.database.sqlite
         .query<{ id: string }, string[]>(`SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition})`)
         .all(...leaseParameters);
-      const recoveredReviewJobs = this.database.sqlite
-        .query<{ id: string }, string[]>(
-          `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) RETURNING id`,
-        )
-        .all(at, ...leaseParameters).length;
+      const recoveredReviewJobs =
+        this.database.sqlite
+          .query<{ id: string }, string[]>(
+            `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) RETURNING id`,
+          )
+          .all(at, ...leaseParameters).length + resumedReviewJobs;
       for (const job of abandoned) this.notifyReviewFailed(job.id, "runtime_recovery", at);
       const outboxError = "Dispatcher lease expired during recovery";
       const recoveredOutboxMessages = this.database.sqlite

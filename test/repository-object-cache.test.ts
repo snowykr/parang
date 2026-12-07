@@ -171,23 +171,39 @@ async function packObjectCounts(cache: string): Promise<Map<string, number>> {
 test("bare-only dispatch fetches and retains verified evidence without a controller checkout", async () => {
   const f = await fixture();
   try {
-    const location = { workspaceRoot: f.workspace, host: "github.com", repository: { owner: "acme", name: "widget" }, attemptId: "remote-only" };
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "remote-only",
+    };
     await populateFromRepositoryCache({
-      ...location, url: f.remote, pullRequestNumber: 1, headSha: f.heads[0], baseSha: f.base,
+      ...location,
+      url: f.remote,
+      pullRequestNumber: 1,
+      headSha: f.heads[0],
+      baseSha: f.base,
       git: (gitDir, ...args) => command(args, undefined, { GIT_DIR: gitDir }),
     });
     const evidence = await retainRepositoryEvidence({ ...location, headSha: f.heads[0], baseSha: f.base });
     expect((await readdir(f.workspace)).sort()).toEqual([".repository-cache", ".review-evidence"]);
     expect(await runReviewObjectGit(evidence.gitDir, "merge-base", f.heads[0], f.base)).toBe(f.base);
     await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
-  } finally { await rm(f.root, { recursive: true, force: true }); }
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
 });
 
 test("active immutable evidence pins survive cache gc, discard, eviction and whole-directory loss", async () => {
   const f = await fixture();
   try {
     await checkout(f, localRunner(f), 1, "local-1");
-    const location = { workspaceRoot: f.workspace, host: "github.com", repository: { owner: "acme", name: "widget" }, attemptId: "remote-1" };
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "remote-1",
+    };
     const evidence = await retainRepositoryEvidence({ ...location, headSha: f.heads[0], baseSha: f.base });
     expect(await runReviewObjectGit(f.cache, "rev-parse", "refs/parang/attempts/remote-1/head")).toBe(f.heads[0]);
     await checkout(f, localRunner(f), 2, "local-2", { packLimit: 0 });
@@ -202,7 +218,12 @@ test("active immutable evidence pins survive cache gc, discard, eviction and who
     await verifyReviewObjectGraph({ gitDir: evidence.gitDir, headSha: f.heads[0], baseSha: f.base });
     expect(await runReviewObjectGit(evidence.gitDir, "show", `${f.heads[0]}:pr-1.txt`)).toBe("pull request 1");
     await checkout(f, localRunner(f), 2, "local-3");
-    const next = await retainRepositoryEvidence({ ...location, attemptId: "remote-2", headSha: f.heads[1], baseSha: f.base });
+    const next = await retainRepositoryEvidence({
+      ...location,
+      attemptId: "remote-2",
+      headSha: f.heads[1],
+      baseSha: f.base,
+    });
     expect(next.generationId).not.toBe(evidence.generationId);
     await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
     await expect(lstat(evidence.gitDir)).rejects.toThrow();
@@ -213,14 +234,21 @@ test("active immutable evidence pins survive cache gc, discard, eviction and who
     await releaseRepositoryEvidence({ ...location, attemptId: "remote-2", generationId: next.generationId });
     await discardRepositoryCache(location);
     await expect(lstat(f.cache)).rejects.toThrow();
-  } finally { await rm(f.root, { recursive: true, force: true }); }
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
 });
 
 test("a broken fetch cannot recursively delete a generation retained by an active attempt", async () => {
   const f = await fixture();
   try {
     await checkout(f, localRunner(f), 1, "local-1");
-    const location = { workspaceRoot: f.workspace, host: "github.com", repository: { owner: "acme", name: "widget" }, attemptId: "remote-1" };
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "remote-1",
+    };
     const evidence = await retainRepositoryEvidence({ ...location, headSha: f.heads[0], baseSha: f.base });
     const runner = localRunner(f, [], async (request) =>
       request.env.GIT_DIR === f.cache && request.args[0] === "cat-file"
@@ -233,22 +261,35 @@ test("a broken fetch cannot recursively delete a generation retained by an activ
     await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
     await discardRepositoryCache(location);
     await expect(lstat(f.cache)).rejects.toThrow();
-  } finally { await rm(f.root, { recursive: true, force: true }); }
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
 });
 
 test("evidence retention rejects path injection, duplicate identities, and foreign generation release", async () => {
   const f = await fixture();
   try {
     await checkout(f, localRunner(f), 1, "local-1");
-    const location = { workspaceRoot: f.workspace, host: "github.com", repository: { owner: "acme", name: "widget" }, attemptId: "remote-1" };
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "remote-1",
+    };
     for (const attemptId of ["../escape", "a/b", "/absolute", "--option", ".", "a:ref"])
-      await expect(retainRepositoryEvidence({ ...location, attemptId, headSha: f.heads[0], baseSha: f.base })).rejects.toThrow("identity");
+      await expect(
+        retainRepositoryEvidence({ ...location, attemptId, headSha: f.heads[0], baseSha: f.base }),
+      ).rejects.toThrow("identity");
     const evidence = await retainRepositoryEvidence({ ...location, headSha: f.heads[0], baseSha: f.base });
     await expect(retainRepositoryEvidence({ ...location, headSha: f.heads[1], baseSha: f.base })).rejects.toThrow();
-    await expect(releaseRepositoryEvidence({ ...location, generationId: "foreign-generation" })).rejects.toThrow("generation mismatch");
+    await expect(releaseRepositoryEvidence({ ...location, generationId: "foreign-generation" })).rejects.toThrow(
+      "generation mismatch",
+    );
     await verifyReviewObjectGraph({ gitDir: evidence.gitDir, headSha: f.heads[0], baseSha: f.base });
     await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
-  } finally { await rm(f.root, { recursive: true, force: true }); }
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
 });
 
 test("a second checkout of the same repository downloads only the missing objects", async () => {

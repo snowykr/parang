@@ -832,6 +832,11 @@ export interface ReviewJob {
   /** Durable admission authority, independent of poll/webhook transport. */
   readonly requestAuthority?: "assignment" | "auto_self" | "manual";
   readonly claimToken?: string;
+  /** Immutable placement for this claim; never inferred from transport availability. */
+  readonly environmentId?: string;
+  readonly environmentIncarnation?: string;
+  /** Controller-only recovery of a sealed same-epoch payload; consumes no compute lane. */
+  readonly publicationOnly?: boolean;
   /** Stable request/evidence identity used to suppress same-epoch re-entry. */
   readonly evidenceEpoch?: string;
   readonly requestEpoch?: string;
@@ -870,10 +875,6 @@ export interface DashboardJob {
   /** Failed work may be retried only when no publication crossed the commit boundary. */
   readonly retryable?: boolean;
 }
-export interface DashboardConcurrency {
-  readonly target: number;
-  readonly active: number;
-}
 export interface DashboardWaitingCi {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -887,6 +888,8 @@ export type CompletedReviewState = "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED
 /** Public per-attempt execution history; no claim or controller-session authority. */
 export interface DashboardReviewExecution {
   readonly jobId: string;
+  readonly environmentId?: string;
+  readonly environmentLabel?: string;
   readonly repositoryId: string;
   /** Display-only owner/name from repository metadata, preserving casing; absent when unavailable or invalid. */
   readonly repositoryLabel?: string;
@@ -1438,7 +1441,6 @@ export interface DashboardStatus {
   /** Current verified review requests with no higher-precedence evidence yet. */
   readonly requested: readonly DashboardRequestedReview[];
   readonly queueDepth: number;
-  readonly concurrency: DashboardConcurrency;
 }
 
 /**

@@ -1,3 +1,5 @@
+import { assertIsolatedReviewObjectRepository } from "./review-object-transfer.js";
+
 const MAX_RANGE_BYTES = 1_048_576;
 
 /**
@@ -5,6 +7,13 @@ const MAX_RANGE_BYTES = 1_048_576;
  * With a start and end line it prints that inclusive range; without them, the whole file.
  */
 async function readEvidenceRange(args: readonly string[]): Promise<string> {
+  let gitDir: string | undefined;
+  if (args[0] === "--git-dir") {
+    gitDir = args[1];
+    if (gitDir === undefined) throw new TypeError("Missing immutable evidence repository");
+    await assertIsolatedReviewObjectRepository(gitDir);
+    args = args.slice(2);
+  }
   const [revision, path, startText, endText] = args;
   const whole = args.length === 2;
   const start = whole ? 1 : Number(startText);
@@ -28,11 +37,24 @@ async function readEvidenceRange(args: readonly string[]): Promise<string> {
   )
     throw new TypeError("Invalid immutable evidence range arguments");
 
-  const child = Bun.spawn(["git", "show", `${revision}:${path}`], {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "ignore",
-  });
+  const child = Bun.spawn(
+    [
+      "git",
+      "--no-replace-objects",
+      "-c",
+      "protocol.allow=never",
+      "-c",
+      "core.hooksPath=/dev/null",
+      ...(gitDir === undefined ? [] : [`--git-dir=${gitDir}`]),
+      "show",
+      `${revision}:${path}`,
+    ],
+    {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    },
+  );
   const reader = child.stdout.getReader();
   let aborted = false;
   const abort = () => {

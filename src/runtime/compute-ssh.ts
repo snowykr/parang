@@ -17,6 +17,7 @@ import {
   type ComputeExecution,
   type ComputeLanding,
   type ComputeWslDistribution,
+  computeAgentRootArguments,
   decodeWslDistributionNames,
   parseComputeEntrypointProbe,
   parseComputeLinuxProbe,
@@ -40,6 +41,9 @@ export interface ComputeSshConfig extends ComputeSshEndpoint {
   /** Absolute Linux executable, including when reached through WSL. */
   readonly entrypoint: string;
   readonly execution?: ComputeExecution;
+  readonly runtimePath?: string;
+  readonly workspaceRoot?: string;
+  readonly cacheRoot?: string;
 }
 export type ComputeSshProbeConfig = Omit<ComputeSshConfig, "entrypoint"> & { readonly entrypoint?: string };
 
@@ -239,10 +243,16 @@ export function buildComputeSshInvocation(config: ComputeSshConfig, knownHostsPa
   if (config.identityFile !== undefined) args.push("-i", config.identityFile, "-o", "IdentitiesOnly=yes");
   const execution = config.execution ?? { mode: "native-linux" };
   if (!["native-linux", "wsl"].includes(execution.mode)) throw new TypeError("Unknown compute execution mode");
+  const roots = {
+    ...(config.runtimePath === undefined ? {} : { runtimeRoot: config.runtimePath }),
+    ...(config.workspaceRoot === undefined ? {} : { workspaceRoot: config.workspaceRoot }),
+    ...(config.cacheRoot === undefined ? {} : { cacheRoot: config.cacheRoot }),
+  };
+  const rootArgs = computeAgentRootArguments(roots);
   const remote =
     execution.mode === "wsl"
-      ? buildWslAgentCommand(execution, config.entrypoint)
-      : `exec ${posixArgument(config.entrypoint)} review-agent attach`;
+      ? buildWslAgentCommand(execution, config.entrypoint, roots)
+      : `exec ${posixArgument(config.entrypoint)} review-agent attach${rootArgs.map((value) => ` ${posixArgument(value)}`).join("")}`;
   args.push("--", config.host, remote);
   return { command: "/usr/bin/ssh", args, env: sshEnvironment() };
 }

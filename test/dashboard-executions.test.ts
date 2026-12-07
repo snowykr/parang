@@ -6,6 +6,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { DashboardReviewExecution } from "../src/storage/repository-types.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
 const execution: DashboardReviewExecution = {
@@ -22,12 +23,10 @@ const execution: DashboardReviewExecution = {
   summary: "Review execution is in progress.",
 };
 const controls: DashboardControl = {
-  status: () => ({ cards: [], jobs: [], waitingForCi: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+  status: () => ({ cards: [], jobs: [], waitingForCi: [], queueDepth: 0 }),
   setPriority: () => "updated",
   cancel: async () => "cancelled",
   dismissMerged: () => "dismissed",
-  concurrency: () => ({ target: 3, active: 0 }),
-  setConcurrency: (target) => ({ target, active: 0 }),
 };
 async function script(): Promise<string> {
   const page = await (await createDashboardHandler({ controls })(new Request("http://localhost/dashboard"))).text();
@@ -511,6 +510,7 @@ test("execution rows name the repository by owner/name, never by the internal re
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     // A manual any-repository review: hash id, never listed.
     const manual = {
       id: githubRepositoryId("snowykr/kadai-calendar"),

@@ -4,6 +4,11 @@ import { isAbsolute, join, resolve } from "node:path";
 
 export type ReviewObjectGit = (gitDir: string, ...args: string[]) => Promise<string>;
 
+/** An injected native supervisor can fail without proving descendant termination. */
+export function isReviewObjectDrainUnresolved(error: unknown): boolean {
+  return error instanceof Error && error.name === "UndrainedCommandError";
+}
+
 export interface ReviewObjectGraph {
   readonly headSha: string;
   readonly baseSha: string;
@@ -189,6 +194,7 @@ export async function createReviewObjectBundle(input: {
   const root = await ensureReviewObjectRoot(input.transferRoot);
   const directory = join(root, input.transferId);
   await mkdir(directory, { mode: 0o700 });
+  let unresolvedDrain = false;
   try {
     for (const sha of input.prerequisiteShas ?? []) {
       validateReviewObjectId(sha);
@@ -210,13 +216,18 @@ export async function createReviewObjectBundle(input: {
         `${prefix}/base`,
         ...(input.prerequisiteShas ?? []).map((sha) => `^${sha}`),
       );
+    } catch (error) {
+      unresolvedDrain = isReviewObjectDrainUnresolved(error);
+      throw error;
     } finally {
-      await git(input.gitDir, "update-ref", "-d", `${prefix}/head`);
-      await git(input.gitDir, "update-ref", "-d", `${prefix}/base`);
+      if (!unresolvedDrain) {
+        await git(input.gitDir, "update-ref", "-d", `${prefix}/head`);
+        await git(input.gitDir, "update-ref", "-d", `${prefix}/base`);
+      }
     }
     return { bundlePath, graph };
   } catch (error) {
-    await rm(directory, { recursive: true, force: true });
+    if (!isReviewObjectDrainUnresolved(error)) await rm(directory, { recursive: true, force: true });
     throw error;
   }
 }
@@ -241,6 +252,7 @@ export async function acceptReviewObjectBundle(input: {
   const staging = join(root, `.incoming-${randomUUID()}`);
   await mkdir(staging, { mode: 0o700 });
   const gitDir = join(staging, "repository.git");
+  let unresolvedDrain = false;
   try {
     const bundle = await lstat(input.bundlePath);
     if (!bundle.isFile() || bundle.isSymbolicLink()) throw new Error("Bundle must be a regular file");
@@ -270,7 +282,10 @@ export async function acceptReviewObjectBundle(input: {
       throw error;
     }
     return { gitDir: join(target, "repository.git"), graph };
+  } catch (error) {
+    unresolvedDrain = isReviewObjectDrainUnresolved(error);
+    throw error;
   } finally {
-    await rm(staging, { recursive: true, force: true });
+    if (!unresolvedDrain) await rm(staging, { recursive: true, force: true });
   }
 }

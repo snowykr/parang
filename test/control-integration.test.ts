@@ -15,6 +15,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { testTls } from "./fixtures/tls.js";
 
 test("invalid control token fails before opening daemon config, database or workers", async () => {
@@ -255,6 +256,7 @@ test("authenticated status redacts credential-bearing worker errors", async () =
       projectionDigest: description.projection.projectionDigest,
     });
     if (!job) throw new Error("Expected queued review");
+    markLocalReady(repositories);
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("Expected claimed review");
     const diagnostic = "Authorization: Bearer provider-secret-456";
@@ -354,6 +356,7 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
     expect(shown.ok).toBe(true);
     expect(shown.data.cancellation).toMatchObject({ kind: "queued", afterAttempt: 0 });
     const queued = shown.data.cancellation;
+    markLocalReady(repositories);
     const first = repositories.claimNextReviewJob();
     if (!first?.claimToken) throw new Error("Expected claimed review");
     expect(
@@ -365,11 +368,17 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
     expect(repositories.hasLiveReviewClaim(first.id, first.claimToken)).toBe(true);
     expect((await call("review.cancel", { jobId: job.id, attempt: 1 })).status).toBe(200);
     expect(repositories.hasLiveReviewClaim(first.id, first.claimToken)).toBe(false);
-    expect((await call("runtime.concurrency.set", { value: 0 })).status).toBe(200);
-    expect(new Repositories(database).getDashboardConcurrencyTarget()).toBe(0);
-    expect((await call("runtime.concurrency.set", { value: 33 })).status).toBe(400);
-    expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
-    expect((await call("runtime.concurrency.set", { value: 1 })).status).toBe(200);
+    const revision = repositories.computeEnvironments.get("local")!.revision;
+    const changeLimit = (expectedRevision: number, laneLimit: number) =>
+      call("env.update", { id: "local", expectedRevision, patch: { laneLimit } });
+    expect((await changeLimit(revision, 0)).status).toBe(200);
+    const paused = new Repositories(database).computeEnvironments.get("local")!;
+    expect(paused.laneLimit).toBe(0);
+    expect((await changeLimit(revision, 1)).status).toBe(409);
+    expect((await changeLimit(paused.revision, 33)).status).toBe(400);
+    expect(repositories.computeEnvironments.get("local")!.revision).toBe(paused.revision);
+    expect((await changeLimit(paused.revision, 1)).status).toBe(200);
+    markLocalReady(repositories);
 
     repositories.upsertRepository({ ...repository, policyDigest: "d".repeat(64) });
     const staleJobs: { id: string; code: "review_config_changed" | "controller_policy_changed" }[] = [];

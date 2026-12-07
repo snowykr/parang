@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { migrations, SCHEMA_VERSION } from "./schema.js";
+import { COMPUTE_ENVIRONMENT_SCHEMA_VERSION, migrations, SCHEMA_VERSION } from "./schema.js";
 
 const publicationMarkerPattern = /<!-- parang:[A-Za-z0-9._:-]+ -->/g;
 const transactionRetryWait = new Int32Array(new SharedArrayBuffer(4));
@@ -83,6 +83,13 @@ export class ParangDatabase {
   }
 
   private migrate(): void {
+    // An absent settings row does not prove a fresh installation. Only a
+    // database with no application schema at all receives fresh defaults.
+    const fresh =
+      this.sqlite
+        .query<{ count: number }, []>("SELECT count(*) AS count FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+        .get()!.count === 0 &&
+      this.sqlite.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version === 0;
     this.sqlite.exec(
       "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
     );
@@ -108,6 +115,12 @@ export class ParangDatabase {
         this.transaction(() => {
           this.sqlite.exec(migration.sql);
           if (migration.version === 49) this.sealLegacyPublicationForensics();
+          if (migration.version === COMPUTE_ENVIRONMENT_SCHEMA_VERSION && fresh) {
+            this.sqlite.exec(
+              "UPDATE compute_environments SET lane_limit = 3 WHERE id = 'local'; " +
+                "UPDATE compute_admission_holds SET held = 0 WHERE reason = 'local_confirmation';",
+            );
+          }
           this.sqlite
             .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
             .run(migration.version, new Date().toISOString());

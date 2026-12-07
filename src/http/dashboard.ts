@@ -14,8 +14,17 @@ import {
   type RetryReviewOutcome,
   UnresolvedPostSettleError,
 } from "../storage/repository-types.js";
-import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 import { type ParangBuild, versionLine } from "../version.js";
+import {
+  type ComputeEnvironmentMutation,
+  type DashboardComputeEnvironment,
+  type DashboardComputeEnvironmentList,
+  dashboardEnvironmentsHtml,
+  dashboardEnvironmentsScript,
+  parseComputeEnvironmentMutation,
+  projectComputeEnvironment,
+  projectComputeEnvironmentList,
+} from "./dashboard-environments.js";
 
 export type { DashboardCard } from "../storage/repository-types.js";
 
@@ -39,13 +48,6 @@ export interface DashboardJob {
   readonly publicationState?: string;
   readonly cancellable: boolean;
   readonly retryable?: boolean;
-}
-
-export interface DashboardConcurrency {
-  readonly target: number;
-  readonly active: number;
-  /** The answer to a write while `parang update` holds the target at 0: the value was saved for the update to restore. */
-  readonly heldByUpdate?: string;
 }
 
 export interface DashboardStatus {
@@ -81,8 +83,7 @@ export interface DashboardStatus {
     readonly ciStatus?: "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
   }[];
   readonly queueDepth: number;
-  readonly concurrency: DashboardConcurrency;
-  /** An unfinished `parang update` holds the concurrency target at 0 and restores it when it ends. */
+  /** An unfinished update prevents new starts without rewriting environment limits. */
   readonly updateHold?: {
     readonly id: string;
     readonly kind: "update" | "rollback";
@@ -158,8 +159,8 @@ export interface DashboardControl {
     headSha: string,
   ) => "dismissed" | "not_found" | "conflict";
   readonly dismissStopped?: (jobId: string, stopToken: string) => "dismissed" | "not_found" | "conflict";
-  readonly concurrency: () => DashboardConcurrency;
-  readonly setConcurrency: (value: number) => DashboardConcurrency;
+  readonly listComputeEnvironments?: () => DashboardComputeEnvironmentList | Promise<DashboardComputeEnvironmentList>;
+  readonly mutateComputeEnvironment?: (mutation: ComputeEnvironmentMutation) => unknown | Promise<unknown>;
   readonly submitReview?: (pullRequestUrl: string) => Promise<DashboardReviewResult> | DashboardReviewResult;
   readonly repositories?: DashboardRepositories;
   readonly sessions?: DashboardSessions;
@@ -472,6 +473,8 @@ function routeId(path: string, prefix: string): string | undefined {
 function projectDashboardExecution(session: DashboardReviewExecution): DashboardReviewExecution {
   return {
     jobId: session.jobId,
+    ...(session.environmentId === undefined ? {} : { environmentId: session.environmentId }),
+    ...(session.environmentLabel === undefined ? {} : { environmentLabel: session.environmentLabel }),
     repositoryId: session.repositoryId,
     ...(session.repositoryLabel === undefined ? {} : { repositoryLabel: session.repositoryLabel }),
     pullRequestNumber: session.pullRequestNumber,
@@ -520,12 +523,13 @@ function renderDashboard(): string {
 @media (forced-colors: active){.card-actions select.select{appearance:auto;background-image:none}}
 .toggle-switch{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none}.toggle-switch input{appearance:none;width:38px;height:22px;margin:0;padding:2px;border:1px solid #3b3e46;border-radius:999px;background:#24262c;display:inline-flex;align-items:center;transition:background-color .16s ease,border-color .16s ease,box-shadow .16s ease}.toggle-switch input::after{content:"";width:16px;height:16px;border-radius:50%;background:#a0a0a8;box-shadow:0 1px 3px #0009;transform:translateX(0);transition:transform .16s ease,background-color .16s ease}.toggle-switch input:checked{border-color:#828fff;background:#5e6ad2;box-shadow:0 0 0 1px #828fff33}.toggle-switch input:checked::after{background:#fff;transform:translateX(16px)}.toggle-switch input:disabled{cursor:not-allowed;opacity:.55}.toggle-switch:has(input:disabled){cursor:not-allowed;color:var(--muted)}
 .table-wrap table{font-size:13px}.table-wrap th,.table-wrap td,.table-wrap td *{font-size:inherit}.execution-table{min-width:850px}.execution-table th{white-space:nowrap}.execution-table td{vertical-align:top}.execution-table td:first-child{min-width:180px}.execution-table .execution-status{min-width:260px;max-width:440px}.execution-table a{color:var(--ink);text-decoration:none}.execution-table a:hover{text-decoration:underline}.execution-meta{color:var(--muted);margin-top:6px;overflow-wrap:anywhere}.execution-summary{margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere}.execution-time{white-space:nowrap;font-variant-numeric:tabular-nums}.execution-time time{display:block}.chip.execution-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}
+#review-compute-environments{scroll-margin-top:24px}#review-compute-environments:focus-visible{outline:2px solid var(--purple);outline-offset:6px}#review-compute-environments .panel{margin-bottom:16px;overflow-wrap:anywhere}#review-compute-environments .form-label{min-width:0}#review-compute-environments .field{max-width:100%;min-width:0}#environment-summary{overflow-wrap:anywhere}#manage-workers{white-space:nowrap;text-decoration:none}.section-head:has(#environment-summary){flex-wrap:wrap}.toolbar:has(#environment-summary){flex-wrap:wrap}@media(max-width:640px){#review-compute-environments .form-grid{grid-template-columns:minmax(0,1fr)}.toolbar:has(#environment-summary){align-items:flex-start;flex-direction:column}}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:0.01ms!important}}
 </style></head><body><main>
 <nav class="tabs" aria-label="Dashboard sections"><button class="tab" type="button" data-tab="overview" aria-selected="true">Overview</button><button class="tab" type="button" data-tab="reviews" aria-selected="false">Reviews</button><button class="tab" type="button" data-tab="repositories" aria-selected="false">Settings</button></nav>
-<section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div></div><div class="metric"><div class="metric-label">Completed</div><div class="metric-value" id="metric-completed">—</div></div><div class="metric"><div class="metric-label">Inactive</div><div class="metric-value" id="metric-inactive">—</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><label class="sr-only" for="concurrency">Concurrency target</label><input class="field number" id="concurrency" type="number" min="0" max="32" step="1" required inputmode="numeric" placeholder="Concurrency"><button class="secondary small-button" id="save-concurrency" type="button">Save</button></div></div><p class="inline-message error" id="update-hold" role="status" hidden></p><div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><div class="board-controls"><button class="secondary small-button card-fold" id="fold-cards" type="button" aria-label="Top 5; show all PR cards" aria-pressed="false" title="Top 5 cards per lane. Switch to all cards."><svg viewBox="0 0 20 20" aria-hidden="true"><path class="fold-in" d="M6 4l4 4 4-4M6 16l4-4 4 4"/><path class="fold-out" d="M6 8l4-4 4 4M6 12l4 4 4-4"/></svg><span id="fold-cards-label">Top 5</span></button><button class="secondary small-button card-sort" id="sort-cards" type="button" aria-label="Newest first; sort PR cards oldest first" aria-pressed="false" title="Newest changes first. Switch to oldest changes first."><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v14m-3-3 3 3 3-3M10 5h8M10 10h6M10 15h3"/></svg><span id="sort-cards-label">Newest first</span></button></div></div><div id="board" class="board" aria-live="polite"></div></section>
+<section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div></div><div class="metric"><div class="metric-label">Completed</div><div class="metric-value" id="metric-completed">—</div></div><div class="metric"><div class="metric-label">Inactive</div><div class="metric-value" id="metric-inactive">—</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><span id="environment-summary" role="status">Review capacity loading…</span><a class="secondary" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div></div><p class="inline-message error" id="update-hold" role="status" hidden></p><div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><div class="board-controls"><button class="secondary small-button card-fold" id="fold-cards" type="button" aria-label="Top 5; show all PR cards" aria-pressed="false" title="Top 5 cards per lane. Switch to all cards."><svg viewBox="0 0 20 20" aria-hidden="true"><path class="fold-in" d="M6 4l4 4 4-4M6 16l4-4 4 4"/><path class="fold-out" d="M6 8l4-4 4 4M6 12l4 4 4-4"/></svg><span id="fold-cards-label">Top 5</span></button><button class="secondary small-button card-sort" id="sort-cards" type="button" aria-label="Newest first; sort PR cards oldest first" aria-pressed="false" title="Newest changes first. Switch to oldest changes first."><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v14m-3-3 3 3 3-3M10 5h8M10 10h6M10 15h3"/></svg><span id="sort-cards-label">Newest first</span></button></div></div><div id="board" class="board" aria-live="polite"></div></section>
 <section class="tab-panel" data-panel="reviews"><div class="section-head"><h2>Manual review request</h2></div><p class="inline-message" id="review-message" role="status" aria-live="polite"></p><form id="review-form" class="panel"><label class="form-label" for="review-url">Pull request URL<input class="field" id="review-url" name="pullRequestUrl" type="url" required placeholder="https://github.com/org/repository/pull/123"></label><div class="card-actions"><button class="primary" type="submit">Queue review</button></div></form><div class="section-head"><h2>Review executions</h2><button class="secondary" id="refresh-sessions" type="button">Refresh</button></div><p class="inline-message">Latest 200 execution attempts. Queued requests appear in Overview. Times use your browser's local time zone.</p><p class="inline-message" id="sessions-message" role="status" aria-live="polite"></p><div id="sessions" class="table-wrap"><div class="empty">Loading review executions…</div></div></section>
-<section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label wide">Repository URL<input class="field" name="repositoryUrl" type="url" required placeholder="https://github.com/owner/repository"></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Automatic reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="autoSelfReview" type="checkbox" checked> Auto self-review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
+<section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label wide">Repository URL<input class="field" name="repositoryUrl" type="url" required placeholder="https://github.com/owner/repository"></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Automatic reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="autoSelfReview" type="checkbox" checked> Auto self-review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form>${dashboardEnvironmentsHtml}</section>
 <footer class="version-footer" id="parang-version"></footer>
 </main><dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title"><div class="dialog-inner"><h2 id="stop-title">Stop this review?</h2><p id="stop-copy">This cancels the durable review and stops active runtime work.</p><div class="dialog-actions"><button class="secondary" id="stop-close" type="button">Keep running</button><button class="danger" id="stop-confirm" type="button">Stop review</button></div></div></dialog><dialog id="dismiss-dialog" aria-modal="true" aria-labelledby="dismiss-title"><div class="dialog-inner"><h2 id="dismiss-title">Dismiss this merged review?</h2><p id="dismiss-copy">This durably hides the merged PR evidence from every dashboard lane. It reappears only if the pull request genuinely reopens on GitHub.</p><div class="dialog-actions"><button class="secondary" id="dismiss-close" type="button">Keep visible</button><button class="danger" id="dismiss-confirm" type="button">Dismiss</button></div></div></dialog>
 <script>
@@ -788,7 +792,7 @@ function renderTypedCard(item){
   }
   return el;
 }
-function drawCards(status){state.lastStatus=status;const cards=status.cards;renderCardBoard(cards);const concurrency=status.concurrency||{};const active=Number(concurrency.active??cards.filter(item=>item.kind==='RUNNING').length);const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;const hold=status.updateHold,holdNote=$('update-hold');holdNote.hidden=!hold;holdNote.textContent=hold?(hold.kind==='rollback'?'Rollback ':'Update ')+hold.id+' to '+hold.target+' holds concurrency at 0 ('+hold.phase+'). It restores '+(hold.savedConcurrency??'the default')+' when it ends; see parang update --status.':'';$('parang-version').textContent=status.version??'';say(message,'Updated '+new Date().toLocaleTimeString())}
+function drawCards(status){state.lastStatus=status;const cards=status.cards;renderCardBoard(cards);const active=cards.filter(item=>item.kind==='RUNNING').length;const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);const hold=status.updateHold,holdNote=$('update-hold');holdNote.hidden=!hold;holdNote.textContent=hold?(hold.kind==='rollback'?'Rollback ':'Update ')+hold.id+' to '+hold.target+' holds new starts on all workers ('+hold.phase+'). Saved worker limits are unchanged; see parang update --status.':'';$('parang-version').textContent=status.version??'';say(message,'Updated '+new Date().toLocaleTimeString())}
 function sortedCards(cards,direction){
   return [...cards].sort((left,right)=>{
     const a=typeof left.updatedAt==='string'?Date.parse(left.updatedAt):NaN,b=typeof right.updatedAt==='string'?Date.parse(right.updatedAt):NaN;
@@ -858,7 +862,6 @@ function closeStop(){state.dialogJob=null;const dialog=$('stop-dialog');if(typeo
 $('stop-close').onclick=closeStop;$('stop-dialog').addEventListener('cancel',event=>{event.preventDefault();closeStop()});$('stop-dialog').addEventListener('keydown',event=>{if(event.key!=='Tab')return;const focusables=Array.from($('stop-dialog').querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter(node=>!node.disabled);if(!focusables.length)return;const first=focusables[0],last=focusables[focusables.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}});$('stop-confirm').onclick=confirmStop;function openDismiss(job){state.dismissJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('dismiss-copy').textContent='Dismiss merged review '+(job.repositoryLabel??'Repository unavailable')+' #'+String(job.pullRequestNumber)+'? This hides this exact merged evidence epoch until GitHub records new evidence.';const dialog=$('dismiss-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('dismiss-close').focus(),0)}
 function closeDismiss(){state.dismissJob=null;const dialog=$('dismiss-dialog');if(typeof dialog.close==='function')dialog.close();else dialog.removeAttribute('open');const focusReturn=state.focusReturn;state.focusReturn=null;if(focusReturn&&focusReturn.isConnected)focusReturn.focus();else document.querySelector('.tab[aria-selected="true"]')?.focus();if(state.refreshPending&&state.busy===0){state.refreshPending=false;void refresh()}}
 $('dismiss-close').onclick=closeDismiss;$('dismiss-dialog').addEventListener('cancel',event=>{event.preventDefault();closeDismiss()});$('dismiss-dialog').addEventListener('keydown',event=>{if(event.key!=='Tab')return;const focusables=Array.from($('dismiss-dialog').querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter(node=>!node.disabled);if(!focusables.length)return;const first=focusables[0],last=focusables[focusables.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}});$('dismiss-confirm').onclick=async()=>{const job=state.dismissJob;if(!job)return;try{await call('/dashboard/api/dismiss',jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha}));closeDismiss();say(message,'Merged review dismissed');await refresh(true)}catch(error){closeDismiss();say(message,error.message,true);await refresh(true)}};
-$('save-concurrency').onclick=async()=>{const input=$('concurrency'),value=input.valueAsNumber;if(input.value.trim()===''||!Number.isSafeInteger(value)||value<0||value>32){say(message,'Concurrency target must be an integer between 0 and 32.',true);return}try{const result=await call('/dashboard/api/concurrency',jsonOptions({value}));say(message,result.heldByUpdate??(result.active>result.target?'Target saved; active reviews will drain.':'Concurrency updated'));await refresh(true)}catch(error){say(message,error.message,true)}};
 function selectTab(name,persist=true){if(!['overview','reviews','repositories'].includes(name))name='overview';document.querySelectorAll('.tab').forEach(tab=>tab.setAttribute('aria-selected',tab.dataset.tab===name?'true':'false'));document.querySelectorAll('.tab-panel').forEach(panel=>panel.classList.toggle('active',panel.dataset.panel===name));if(persist)history.replaceState(null,'','#'+name);if(name==='repositories')refreshRepositories();if(name==='reviews')refreshSessions()}
 document.querySelectorAll('.tab').forEach(tab=>tab.onclick=()=>selectTab(tab.dataset.tab));
 $('review-form').onsubmit=async event=>{event.preventDefault();const url=$('review-url').value.trim();try{const result=await call('/dashboard/api/reviews',jsonOptions({pullRequestUrl:url}));say($('review-message'),typeof result.message==='string'?result.message:'Review queued.');$('review-url').value='';await refresh(true)}catch(error){say($('review-message'),error.message,true)}};
@@ -886,7 +889,7 @@ function renderExecutionTable(sessions){
   sessions.forEach(session=>{
     const row=document.createElement('tr'),pr=document.createElement('td'),repositoryLabel=session.repositoryLabel??'Repository unavailable';
     pr.append(executionLink(repositoryLabel+' #'+String(session.pullRequestNumber),session.pullRequestUrl,JSON.stringify([session.jobId,session.attempt,'pr'])));
-    const meta=document.createElement('div');meta.className='execution-meta';meta.textContent='Attempt '+String(session.attempt)+' · '+String(session.headSha).slice(0,8);pr.append(meta);
+    const meta=document.createElement('div');meta.className='execution-meta';meta.textContent='Attempt '+String(session.attempt)+' · '+String(session.headSha).slice(0,8);pr.append(meta);if(session.environmentId){const environment=document.createElement('div');environment.className='execution-meta';environment.textContent='Environment: '+(session.environmentLabel??session.environmentId);pr.append(environment)}
     const status=document.createElement('td');status.className='execution-status';const chip=document.createElement('span');chip.className='chip';
     const result=session.state==='COMPLETED'?session.result:undefined;
     const labels={RUNNING:'In progress',COMPLETED:'Completed',FAILED:'Failed',CANCELLED:'Cancelled',BLOCKED:'Blocked',APPROVED:'Approved',CHANGES_REQUESTED:'Changes requested',COMMENTED:'Comment review'};
@@ -932,7 +935,8 @@ $('fold-cards').onclick=toggleCardFold;
 $('sort-cards').onclick=toggleCardSort;$('refresh-sessions').onclick=()=>refreshSessions(true);refresh();setInterval(refresh,5000);setInterval(pollSessions,5000);
 async function syncRepositoryPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos;try{repos=rows(await call('/dashboard/api/repositories',{method:'GET'}))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-policy-heading]')){const heading=document.createElement('th');heading.dataset.policyHeading='true';heading.textContent='Require passed CI';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-policy-cell]');if(!cell||cell.querySelector('[data-require-passed-ci]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.requirePassedCi!==false;input.dataset.requirePassedCi='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Require passed CI for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);let policyBusy=false;input.onchange=async()=>{if(policyBusy){input.checked=!input.checked;return}policyBusy=true;const value=input.checked;input.disabled=true;try{const saved=await call('/dashboard/api/repositories/settings',jsonOptions({repositoryId:String(repo.id),requirePassedCi:value}));say($('repository-message'),saved.reviewsRequeued?'Saved. Reviews queued or running under the previous settings were queued again under the new settings.':'Saved.');await refresh(true)}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{policyBusy=false;input.disabled=false}}})}
 async function syncWebhookPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos,statuses;try{const result=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);repos=rows(result[0]);statuses=new Map(rows(result[1]).map(item=>[item.id,item]))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-webhook-heading]')){const heading=document.createElement('th');heading.dataset.webhookHeading='true';heading.textContent='Webhook';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-webhook-cell]');if(!cell||cell.querySelector('[data-use-webhook]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.useWebhook===true;input.dataset.useWebhook='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Use webhook acceleration for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);const webhookError=statuses.get(repo.id)?.webhookLastError;if(webhookError){const note=document.createElement('div');note.className='metric-note';note.dataset.webhookError='true';note.textContent=String(webhookError);cell.append(note)}let busy=false;input.onchange=async()=>{if(busy){input.checked=!input.checked;return}busy=true;const value=input.checked;input.disabled=true;try{const result=await call('/dashboard/api/repositories/use-webhook',jsonOptions({repositoryId:String(repo.id),useWebhook:value}));say($('repository-message'),result.status==='pending'?'Webhook change is converging; polling remains active.':value?'Webhook acceleration enabled.':'Polling-only mode enabled.');await refreshRepositories()}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{busy=false;input.disabled=false}}})}
-const baseRefreshRepositories=refreshRepositories;refreshRepositories=async()=>{await baseRefreshRepositories();await syncRepositoryPolicies();await syncWebhookPolicies();await refresh(true)};selectTab(location.hash.slice(1)||'overview',false);
+${dashboardEnvironmentsScript}
+const baseRefreshRepositories=refreshRepositories;refreshRepositories=async()=>{await baseRefreshRepositories();await syncRepositoryPolicies();await syncWebhookPolicies();await refresh(true)};selectTab(location.hash.slice(1).split('/')[0]||'overview',false);if(location.hash==='#repositories/review-compute-environments')manageWorkers();window.addEventListener('hashchange',()=>{if(location.hash==='#repositories/review-compute-environments')manageWorkers();else selectTab(location.hash.slice(1)||'overview',false)});
 </script></body></html>`;
   return page;
 }
@@ -967,7 +971,65 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       const status = options.controls.status();
       return json(version === undefined ? status : { ...status, version });
     }
-    if (path === "/dashboard/api/concurrency" && request.method === "GET") return json(options.controls.concurrency());
+    if (path === "/dashboard/api/environments") {
+      if (request.method !== "GET" && request.method !== "POST") return apiMethodNotAllowed("GET, POST");
+      if (!sameOrigin(request)) return json({ error: "Origin is not allowed" }, 403);
+      if (request.method === "GET") {
+        if (options.controls.listComputeEnvironments === undefined)
+          return json({ error: "environment_adapter_unavailable" }, 503);
+        try {
+          return json(projectComputeEnvironmentList(await options.controls.listComputeEnvironments()));
+        } catch {
+          return json({ error: "Unable to read compute environments" }, 503);
+        }
+      }
+      const body = await readJson(request, maximum);
+      let mutation: ComputeEnvironmentMutation;
+      try {
+        mutation = parseComputeEnvironmentMutation(body);
+      } catch {
+        return json({ error: "Invalid compute environment mutation" }, 400);
+      }
+      if (options.controls.mutateComputeEnvironment === undefined)
+        return json({ error: "environment_adapter_unavailable" }, 503);
+      try {
+        const raw = await options.controls.mutateComputeEnvironment(mutation);
+        const result = raw as { status?: unknown; environment?: DashboardComputeEnvironment } | null;
+        return json({
+          status: typeof result?.status === "string" ? result.status : "saved",
+          ...(result?.environment === undefined ? {} : { environment: projectComputeEnvironment(result.environment) }),
+        });
+      } catch (error) {
+        const name = error instanceof Error ? error.name : "";
+        if (
+          name === "ComputeEnvironmentRevisionConflictError" ||
+          (error instanceof ControlError && error.code === "CONFLICT")
+        )
+          return json(
+            {
+              error:
+                "Worker settings changed or still has protected work. Reload saved settings and reconcile active or held work before editing.",
+              code: "environment_conflict",
+            },
+            409,
+          );
+        if (error instanceof ControlError && error.code === "NOT_FOUND")
+          return json({ error: "Compute environment not found", code: "not_found" }, 404);
+        if (name === "ComputeEnvironmentBusyError")
+          return json(
+            {
+              error:
+                "Worker has active, unresolved, or held worktree custody. Drain and reconcile it before removal or connection changes.",
+              code: "environment_busy",
+            },
+            409,
+          );
+        if (name === "ComputeEnvironmentValidationError" || (error instanceof ControlError && error.code === "USAGE"))
+          return json({ error: "Invalid compute environment settings" }, 400);
+        return json({ error: "Unable to change compute environment" }, 503);
+      }
+    }
+    if (path === "/dashboard/api/concurrency") return json({ error: "not_found" }, 404);
     if ((path === "/dashboard/api/cancel" || path === "/dashboard/api/cancel-queued") && request.method !== "POST")
       return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/retry" && request.method !== "POST") return apiMethodNotAllowed("POST");
@@ -1140,17 +1202,6 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       return result === "dismissed"
         ? json({ status: result, jobId: body.jobId, stopToken: body.stopToken })
         : json({ error: result }, result === "not_found" ? 404 : 409);
-    }
-    if (path === "/dashboard/api/concurrency") {
-      if (
-        !exactKeys(body, ["value"]) ||
-        typeof body.value !== "number" ||
-        !Number.isSafeInteger(body.value) ||
-        body.value < 0 ||
-        body.value > MAX_DASHBOARD_CONCURRENCY
-      )
-        return json({ error: `value must be an integer between 0 and ${MAX_DASHBOARD_CONCURRENCY}` }, 400);
-      return json(options.controls.setConcurrency(body.value));
     }
     if (path === "/dashboard/api/reviews") {
       if (options.controls.submitReview === undefined) return json({ error: "review_adapter_unavailable" }, 503);

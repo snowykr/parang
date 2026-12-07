@@ -17,6 +17,7 @@ import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gj
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const baseRepository: RepositoryConfig = {
   id: "widget",
@@ -187,6 +188,7 @@ test("auto-self toggles preserve admitted queued and running work without identi
         ),
       ).not.toBeNull();
     }
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).not.toBeNull();
     const jobs = () => database.sqlite.query<{ state: string }, []>("SELECT * FROM review_jobs ORDER BY rowid").all();
     const before = jobs();

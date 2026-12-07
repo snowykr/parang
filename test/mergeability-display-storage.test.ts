@@ -21,6 +21,7 @@ import {
   waitingMergeabilityLifetimeMs,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const databases: ParangDatabase[] = [];
 const clock = Date.now();
@@ -189,6 +190,7 @@ function fixture(options: { requirePassedCi?: boolean; githubHost?: string | nul
 }
 
 function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
+  markLocalReady(f.repositories);
   const live = f.repositories.claimNextReviewJob();
   if (
     !live?.claimToken ||
@@ -261,10 +263,10 @@ function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
 }
 
 describe("waiting mergeability immutable migration and read-only capture", () => {
-  test("adds only migration 100 and retains immutable migrations 98 and 99", () => {
-    expect(SCHEMA_VERSION).toBe(105);
+  test("retains immutable migrations 98 through 100 alongside later migrations", () => {
+    expect(SCHEMA_VERSION).toBe(106);
     expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([
-      100, 101, 102, 103, 104, 105,
+      100, 101, 102, 103, 104, 105, 106,
     ]);
     expect(sha256Hex(migrations.find(({ version }) => version === 98)!.sql)).toBe(
       "8230a429915e52c34c48c5255c233e1fed94c0e5dfb90d0a7ef815b7927b715a",
@@ -366,6 +368,7 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
     expect(f.domain()).toEqual(before);
     expect(f.repositories.setReviewPriority(job.id, 42)).toBe("updated");
     expect(f.conflicting().priority).toBe(42);
+    markLocalReady(f.repositories);
     expect(f.repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING", priority: 42 });
     expect(f.card()?.kind).toBe("RUNNING");
     expect(f.repositories.captureWaitingMergeabilityAuthority(f.repositoryId, 7, headSha)).toBeUndefined();
@@ -374,6 +377,7 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
   test("a retained unrelated old description never supplies request-only base", () => {
     const f = fixture();
     const old = f.queue();
+    markLocalReady(f.repositories);
     const live = f.repositories.claimNextReviewJob();
     if (!live?.claimToken) throw new Error("expected real old attempt");
     f.repositories.failReviewJob(old.id, live.claimToken, "old_analysis_failed");
@@ -664,6 +668,7 @@ describe("waiting authority invalidation and ABA", () => {
     expect(f.card(8)?.kind).toBe("REQUESTED_AWAITING_CI");
     expect(f.observe(f.capture(8))).toBe("applied");
     expect(f.conflicting(8).pullRequestNumber).toBe(8);
+    markLocalReady(f.repositories);
     const live = f.repositories.claimNextReviewJob();
     if (!live?.claimToken) throw new Error("mixed visibility update must preserve the real admitted claim");
     expect(live.id).toBe(job.id);
@@ -692,6 +697,7 @@ describe("waiting authority invalidation and ABA", () => {
       const { repositories: _beforeRepository, ...originalAuthority } = before;
       const { repositories: _afterRepository, ...retainedAuthority } = after;
       expect(retainedAuthority).toEqual(originalAuthority);
+      markLocalReady(f.repositories);
       const live = f.repositories.claimNextReviewJob();
       if (!live?.claimToken || !live.evidenceEpoch)
         throw new Error("retained admitted authority must acquire a genuine live claim");
@@ -796,6 +802,7 @@ describe("waiting authority invalidation and ABA", () => {
     const f = fixture();
     const job = f.queue();
     const old = f.capture();
+    markLocalReady(f.repositories);
     const live = f.repositories.claimNextReviewJob();
     if (!live?.claimToken) throw new Error("expected genuine running claim");
     expect(live.id).toBe(job.id);
@@ -836,6 +843,7 @@ describe("canonical waiting selection and stronger states", () => {
       f.repositories.dashboardStatus().cards.filter(({ pullRequestNumber }) => pullRequestNumber === 7),
     ).toHaveLength(1);
     expect(f.domain()).toEqual(before);
+    markLocalReady(f.repositories);
     expect(f.repositories.claimNextReviewJob()).toBeNull();
   });
 
@@ -865,6 +873,7 @@ describe("canonical waiting selection and stronger states", () => {
     expect(f.observe(authority)).toBe("applied");
     expect(f.conflicting()).toMatchObject({ jobId: job.id, ciBypass: true, priority: 17 });
     expect(f.domain()).toEqual(before);
+    markLocalReady(f.repositories);
     expect(f.repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
   });
 
@@ -882,6 +891,7 @@ describe("canonical waiting selection and stronger states", () => {
       expect(f.conflicting().jobId).toBe(job.id);
       if (manual) expect(f.conflicting().ciBypass).toBe(true);
       expect(f.domain()).toEqual(before);
+      markLocalReady(f.repositories);
       expect(f.repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
       expect(f.card()?.kind).toBe("RUNNING");
     }
@@ -922,6 +932,7 @@ describe("canonical waiting selection and stronger states", () => {
     f.queue();
     expect(f.observe(f.capture())).toBe("applied");
     const old = f.capture();
+    markLocalReady(f.repositories);
     const live = f.repositories.claimNextReviewJob();
     if (!live?.claimToken || !live.evidenceEpoch || !live.policyDigest || !live.requestEpoch || !live.ciFingerprint)
       throw new Error("expected exact live claim");

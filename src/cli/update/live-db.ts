@@ -1,7 +1,5 @@
-// Raw SQLite access to a deployment's database. `ParangDatabase` migrates on open, so nothing here
-// uses it: these statements read and write only tables and columns that exist from schema 77 on
-// (the first schema that accepts concurrency 0), so they work on the database of the version being
-// replaced and of the version replacing it.
+// Raw SQLite access only: opening the deployment must never migrate it before the drain.
+// Scalar concurrency SQL is restricted to the v0.4.0/schema-105 bootstrap.
 import { Database } from "bun:sqlite";
 import { rm } from "node:fs/promises";
 import { UpdateError } from "./system.js";
@@ -35,8 +33,24 @@ export function schemaVersion(database: Database): number {
   );
 }
 
-/** The saved dashboard concurrency target; null when none is saved (the code's default applies). */
+export const COMPUTE_CUTOVER_SCHEMA = 106;
+export const BOOTSTRAP_SCHEMA = 105;
+
+export function assertSameCutoverSchema(from: number, to: number): void {
+  if (from < COMPUTE_CUTOVER_SCHEMA !== to < COMPUTE_CUTOVER_SCHEMA)
+    throw new UpdateError(
+      "Rollback across the compute-environment schema cutover (106) is unsupported; no services or databases were changed",
+    );
+}
+
+function assertBootstrapDatabase(database: Database): void {
+  if (schemaVersion(database) !== BOOTSTRAP_SCHEMA)
+    throw new UpdateError("Legacy concurrency SQL is supported only for the v0.4.0/schema-105 bootstrap");
+}
+
+/** The legacy bootstrap target; never read on the environment-based schema. */
 export function concurrencyTarget(database: Database): number | null {
+  assertBootstrapDatabase(database);
   return (
     database
       .query<{ max_concurrent_reviews: number }, []>(
@@ -48,6 +62,7 @@ export function concurrencyTarget(database: Database): number | null {
 
 /** Writes the target the worker reads on every turn; null removes the saved row again. */
 export function setConcurrencyTarget(database: Database, target: number | null): void {
+  assertBootstrapDatabase(database);
   if (target === null) {
     database.query("DELETE FROM dashboard_settings WHERE id = 1").run();
     return;
@@ -58,6 +73,54 @@ export function setConcurrencyTarget(database: Database, target: number | null):
        ON CONFLICT(id) DO UPDATE SET max_concurrent_reviews = excluded.max_concurrent_reviews, updated_at = excluded.updated_at`,
     )
     .run(target, new Date().toISOString());
+}
+
+/** The migration must not mistake a temporary updater zero for an operator pause. */
+export function holdBootstrapConcurrency(database: Database, saved: number | null): void {
+  assertBootstrapDatabase(database);
+  database.transaction(() => {
+    database.exec("CREATE TABLE IF NOT EXISTS compute_update_bootstrap(saved_concurrency INTEGER)");
+    database
+      .query("INSERT INTO compute_update_bootstrap SELECT ? WHERE NOT EXISTS (SELECT 1 FROM compute_update_bootstrap)")
+      .run(saved);
+    setConcurrencyTarget(database, 0);
+  })();
+}
+
+export function restoreBootstrapConcurrency(database: Database, saved: number | null): void {
+  assertBootstrapDatabase(database);
+  database.transaction(() => {
+    setConcurrencyTarget(database, saved);
+    database.exec("DROP TABLE IF EXISTS compute_update_bootstrap");
+  })();
+}
+
+/** Changes only the updater's hold; configured lanes and other holds are untouched. */
+export function setUpdateAdmissionHold(database: Database, held: boolean): void {
+  if (schemaVersion(database) < COMPUTE_CUTOVER_SCHEMA)
+    throw new UpdateError("The environment admission hold requires schema 106 or newer");
+  const result = database
+    .query(
+      "UPDATE compute_admission_holds SET held = ?, revision = revision + 1, updated_at = ? WHERE reason = 'update' AND held <> ?",
+    )
+    .run(Number(held), new Date().toISOString(), Number(held));
+  if (result.changes === 0 && !database.query("SELECT 1 FROM compute_admission_holds WHERE reason = 'update'").get())
+    throw new UpdateError("The durable update admission hold is missing");
+}
+
+/** Remote ambiguity and expired leases are not termination evidence. */
+export function outstandingCompute(database: Database): string[] {
+  return database
+    .query<{ id: string }, []>(
+      `SELECT 'attempt:' || claim_token AS id FROM compute_environment_reservations WHERE state <> 'RELEASED'
+     UNION ALL
+     SELECT 'job:' || jobs.id AS id FROM review_jobs AS jobs WHERE jobs.state = 'RUNNING'
+       AND NOT EXISTS (SELECT 1 FROM compute_environment_reservations AS reservations
+         WHERE reservations.job_id = jobs.id AND reservations.state <> 'RELEASED')
+     ORDER BY id`,
+    )
+    .all()
+    .map((row) => row.id);
 }
 
 export interface RunningJob {

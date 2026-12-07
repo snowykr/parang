@@ -36,6 +36,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
 let workspaceRoot: string;
@@ -117,6 +118,7 @@ async function makeWorld(options: { readonly onDisk?: true } = {}) {
   const databasePath = directory === undefined ? ":memory:" : join(directory, "parang.sqlite");
   const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   seedRepositories(repositories, [listedBase]);
   /** GitHub's pull requests, keyed by lowercase `owner/name#number`; only these repositories exist. */
   const pulls = new Map<string, Live>();
@@ -1450,7 +1452,7 @@ async function until(condition: () => boolean, timeoutMs = 4_000): Promise<void>
   }
 }
 
-test("on the host the CLI requests reviews of any repository, lists and reprioritizes them and sets concurrency in the database; the worker picks each change up", async () => {
+test("on the host the CLI requests reviews of any repository, lists and reprioritizes them and changes local lanes in the database; the worker picks each change up", async () => {
   const w = await makeWorld({ onDisk: true });
   const failures: unknown[] = [];
   let stop: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
@@ -1465,11 +1467,13 @@ test("on the host the CLI requests reviews of any repository, lists and repriori
     });
     await stop.startupReady;
     // Zero pauses new starts while the requests and the priority change land.
-    expect(await w.local(["runtime", "concurrency", "set", "0"])).toMatchObject({
+    const initialLocal = w.repositories.computeEnvironments.get("local")!;
+    expect(await w.local(["env", "update", "local", String(initialLocal.revision), "--lanes", "0"])).toMatchObject({
       exit: 0,
-      out: { data: { target: 0, active: 0 } },
+      out: { data: { status: "updated", environment: { id: "local", laneLimit: 0 } } },
     });
-    expect(w.repositories.getDashboardConcurrencyTarget()).toBe(0);
+    markLocalReady(w.repositories);
+    expect(w.repositories.computeEnvironments.get("local")).toMatchObject({ laneLimit: 0, availableLanes: 0 });
 
     // A manual review of a repository that is not listed records it once, unlisted.
     const oneOff = await w.local(["review", "request", url(ONE_OFF, 7)]);
@@ -1506,19 +1510,33 @@ test("on the host the CLI requests reviews of any repository, lists and repriori
     expect(w.jobs().map((job) => job.state)).toEqual(["QUEUED", "QUEUED"]);
     expect(w.posts).toEqual([]);
 
-    // Raising the target starts the queued reviews at the worker's next poll, the higher priority first.
-    expect(await w.local(["runtime", "concurrency", "set", "1"])).toMatchObject({
+    // Raising local capacity and reconciling its new revision starts the higher-priority review first.
+    const pausedLocal = w.repositories.computeEnvironments.get("local")!;
+    expect(await w.local(["env", "update", "local", String(pausedLocal.revision), "--lanes", "1"])).toMatchObject({
       exit: 0,
-      out: { data: { target: 1 } },
+      out: { data: { status: "updated", environment: { id: "local", laneLimit: 1 } } },
     });
+    markLocalReady(w.repositories);
     await until(() => w.posts.length === 2);
     expect(w.posts).toEqual([
       { slug: "acme/widget", number: 9, event: "COMMENT" },
       { slug: ONE_OFF, number: 7, event: "COMMENT" },
     ]);
     await until(() => w.jobs().every((job) => job.state === "COMPLETED"));
-    const status = (await w.local(["status"])).out?.data as { concurrency: unknown };
-    expect(status.concurrency).toEqual({ target: 1, active: 0 });
+    expect(await w.local(["env", "show", "local"])).toMatchObject({
+      exit: 0,
+      out: {
+        data: {
+          id: "local",
+          configuredLanes: 1,
+          onlineLanes: 1,
+          availableLanes: 1,
+          running: 0,
+          reserved: 0,
+          unresolved: 0,
+        },
+      },
+    });
     expect(failures).toEqual([]);
   } finally {
     await stop?.();

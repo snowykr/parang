@@ -2,12 +2,10 @@ import { expect, test } from "bun:test";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
 
 const controls: DashboardControl = {
-  status: () => ({ cards: [], jobs: [], waitingForCi: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+  status: () => ({ cards: [], jobs: [], waitingForCi: [], queueDepth: 0 }),
   setPriority: () => "updated",
   cancel: async () => "cancelled",
   dismissMerged: () => "dismissed",
-  concurrency: () => ({ target: 3, active: 0 }),
-  setConcurrency: (target) => ({ target, active: 0 }),
 };
 
 class Element {
@@ -133,7 +131,7 @@ const mixed: Card[] = queued.flatMap((number, index) => [
 
 test("a folded lane shows its first five cards in the current order and counts every card", async () => {
   const page = await board();
-  const status = { cards: mixed, concurrency: { target: 3, active: 6 } };
+  const status = { cards: mixed };
   page.drawCards(status);
   expect(page.lanes()).toEqual({
     "In progress": { count: "6", rows: [...cards(16, 15, 14, 13, 12), "lane-more:+1 more"] },
@@ -156,8 +154,8 @@ test("a folded lane shows its first five cards in the current order and counts e
 });
 
 test("the fold toggle redraws from the last status without a request and its mode survives a refresh", async () => {
-  const first = { cards: mixed, concurrency: { target: 3, active: 6 } };
-  const second = { cards: [card(8), ...mixed], concurrency: { target: 3, active: 6 } };
+  const first = { cards: mixed };
+  const second = { cards: [card(8), ...mixed] };
   const page = await board([first, second]);
   await page.refresh();
   expect(page.requests).toEqual(["/dashboard/api/status"]);
@@ -165,7 +163,7 @@ test("the fold toggle redraws from the last status without a request and its mod
 
   const incoming = [...first.cards];
   page.$("message").textContent = "Updated 11:30:10 AM";
-  page.$("concurrency").value = "7";
+  page.$("review-url").value = "7";
   page.toggleCardFold();
   expect(page.requests).toEqual(["/dashboard/api/status"]);
   expect(page.lanes()).toEqual({
@@ -180,7 +178,7 @@ test("the fold toggle redraws from the last status without a request and its mod
   expect(page.$("fold-cards").attributes.get("aria-label")).toBe("All cards; show the top 5 PR cards per lane");
   expect(page.$("fold-cards").title).toBe("All cards. Switch to the top 5 per lane.");
   expect(page.$("message").textContent).toBe("Updated 11:30:10 AM");
-  expect(page.$("concurrency").value).toBe("7");
+  expect(page.$("review-url").value).toBe("7");
   expect(page.state.lastStatus).toBe(first);
   expect(first.cards).toEqual(incoming);
 

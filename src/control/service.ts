@@ -9,6 +9,7 @@ import {
 } from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
 import { type JobState, type PublicReviewState, UnresolvedPostSettleError } from "../storage/repository-types.js";
+import { executeEnvironmentOperation, isEnvironmentOperation } from "./environments.js";
 import {
   ControlError,
   type ControlOperation,
@@ -141,6 +142,7 @@ async function executeOperation(
   rawInput: Readonly<Record<string, unknown>>,
 ): Promise<unknown> {
   const input = inputRecord(rawInput);
+  if (isEnvironmentOperation(operation)) return await executeEnvironmentOperation(controls, operation, input);
   switch (operation) {
     case "status": {
       if (!exactKeys(input, [])) usage("status does not accept arguments");
@@ -472,21 +474,6 @@ async function executeOperation(
       if (!exactKeys(input, ["id"]) || !validRepositoryId(input.id)) usage("id is invalid");
       if (!(await lifecycle.remove(input.id))) notFound(`Repository ${input.id} was not found`);
       return { status: "removed", id: input.id };
-    }
-    case "runtime.concurrency.get": {
-      if (!exactKeys(input, [])) usage("runtime.concurrency.get does not accept arguments");
-      return controls.concurrency();
-    }
-    case "runtime.concurrency.set": {
-      if (
-        !exactKeys(input, ["value"]) ||
-        typeof input.value !== "number" ||
-        !Number.isSafeInteger(input.value) ||
-        input.value < 0 ||
-        input.value > 32
-      )
-        usage("value must be an integer between 0 and 32");
-      return controls.setConcurrency(input.value);
     }
     default:
       usage("Unknown control operation");

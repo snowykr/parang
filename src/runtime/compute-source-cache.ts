@@ -6,6 +6,7 @@ import {
   acceptReviewObjectBundle,
   createReviewObjectBundle,
   ensureReviewObjectRoot,
+  isReviewObjectDrainUnresolved,
   linkReviewObjectFiles,
   type ReviewObjectGit,
   type ReviewObjectGraph,
@@ -53,7 +54,7 @@ function limits(input: CacheLocation) {
     if (!Number.isSafeInteger(value) || value < 0) throw new TypeError("Invalid source cache bound");
   return resolved;
 }
-async function missing(error: unknown): Promise<boolean> {
+function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 async function metadata(directory: string): Promise<CacheMetadata> {
@@ -79,13 +80,10 @@ async function directoryBytes(directory: string): Promise<number> {
   }
   return bytes;
 }
-async function withCache<T>(input: CacheLocation, action: (root: string, directory: string) => Promise<T>): Promise<T> {
-  const key = cacheKey(input.repositoryId);
-  limits(input);
-  const root = await ensureReviewObjectRoot(input.cacheRoot);
+async function lockSourceCache(root: string, signal?: AbortSignal) {
   const lockPath = join(root, "cache.lock");
   const lock = await lstat(lockPath).catch(async (error: unknown) => {
-    if (await missing(error)) return undefined;
+    if (missing(error)) return undefined;
     throw error;
   });
   if (
@@ -96,16 +94,63 @@ async function withCache<T>(input: CacheLocation, action: (root: string, directo
       (process.getuid !== undefined && lock.uid !== process.getuid()))
   )
     throw new Error("Unsafe source cache lock");
-  const release = await acquireNativeFileLock(lockPath, 60_000, {
+  return acquireNativeFileLock(lockPath, 60_000, {
     closeOnExec: true,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...(signal === undefined ? {} : { signal }),
   });
+}
+
+/** Only the host's durable native supervisor ledger can release unresolved cache custody. */
+export async function recoverComputeSourceCache(input: {
+  readonly cacheRoot: string;
+  readonly hasDrainProof: () => boolean;
+  readonly signal?: AbortSignal;
+}): Promise<boolean> {
+  const root = await ensureReviewObjectRoot(input.cacheRoot);
+  const release = await lockSourceCache(root, input.signal);
   try {
     input.signal?.throwIfAborted();
-    await prune(root, input);
-    return await action(root, join(root, `${key}.git`));
+    const custody = join(root, "parang-source-cache-active");
+    const guard = await lstat(custody).catch((error: unknown) => {
+      if (missing(error)) return undefined;
+      throw error;
+    });
+    if (guard === undefined) return true;
+    if (!guard.isFile() || guard.isSymbolicLink()) throw new Error("Unsafe source cache custody guard");
+    if (!input.hasDrainProof()) return false;
+    await rm(custody);
+    return true;
   } finally {
     release();
+  }
+}
+
+async function withCache<T>(input: CacheLocation, action: (root: string, directory: string) => Promise<T>): Promise<T> {
+  const key = cacheKey(input.repositoryId);
+  limits(input);
+  const root = await ensureReviewObjectRoot(input.cacheRoot);
+  const release = await lockSourceCache(root, input.signal);
+  const custody = join(root, "parang-source-cache-active");
+  let ownsCustody = false;
+  let unresolvedDrain = false;
+  try {
+    input.signal?.throwIfAborted();
+    // Persist before any Git child can acquire cache objects. A crash or an
+    // undrained native command leaves this guard until explicit host recovery
+    // proves all corresponding supervisor-ledger executions drained.
+    await writeFile(custody, `${input.repositoryId}\n`, { flag: "wx", mode: 0o600 });
+    ownsCustody = true;
+    await prune(root, input);
+    return await action(root, join(root, `${key}.git`));
+  } catch (error) {
+    unresolvedDrain = isReviewObjectDrainUnresolved(error);
+    throw error;
+  } finally {
+    try {
+      if (ownsCustody && !unresolvedDrain) await rm(custody);
+    } finally {
+      release();
+    }
   }
 }
 /** Bounded LRU eviction removes only controller-created cache generations, never evidence. */
@@ -113,6 +158,12 @@ async function prune(root: string, input: CacheLocation): Promise<void> {
   const bound = limits(input);
   const entries: { directory: string; usedAt: number; bytes: number }[] = [];
   for (const entry of await readdir(root, { withFileTypes: true })) {
+    // A crashed writer cannot leave unbounded staging generations behind.
+    // The root lock excludes every live writer while this cleanup runs.
+    if (/^\.incoming-[a-f0-9-]{36}$/.test(entry.name)) {
+      await rm(join(root, entry.name), { recursive: true, force: true });
+      continue;
+    }
     if (!entry.isDirectory() || !/^[a-f0-9]{64}\.git$/.test(entry.name)) continue;
     const directory = join(root, entry.name);
     try {
@@ -152,8 +203,9 @@ export async function readComputeSourceInventory(input: CacheLocation): Promise<
       await writeFile(join(directory, metadataName), JSON.stringify({ ...value, usedAt: Date.now() }), { mode: 0o600 });
       return [...new Set([graph.headSha, graph.baseSha])];
     } catch (error) {
+      if (isReviewObjectDrainUnresolved(error)) throw error;
       input.signal?.throwIfAborted();
-      if (!(await missing(error))) await rm(directory, { recursive: true, force: true });
+      if (!missing(error)) await rm(directory, { recursive: true, force: true });
       return [];
     }
   });
@@ -181,8 +233,9 @@ export async function acceptComputeSourceBundle(
       await verifyReviewObjectGraph({ gitDir: directory, headSha: value.headSha, baseSha: value.baseSha, git });
       prerequisiteGitDir = directory;
     } catch (error) {
+      if (isReviewObjectDrainUnresolved(error)) throw error;
       input.signal?.throwIfAborted();
-      if (!(await missing(error))) await rm(directory, { recursive: true, force: true });
+      if (!missing(error)) await rm(directory, { recursive: true, force: true });
     }
     let accepted: Awaited<ReturnType<typeof acceptReviewObjectBundle>>;
     try {
@@ -195,13 +248,15 @@ export async function acceptComputeSourceBundle(
         git,
         ...(prerequisiteGitDir === undefined ? {} : { prerequisiteGitDir }),
       });
-    } catch {
+    } catch (error) {
+      if (isReviewObjectDrainUnresolved(error)) throw error;
       input.signal?.throwIfAborted();
       // The transport retries once with no exclusions. It must not start or
       // acknowledge an incremental payload whose prerequisites have disappeared.
       throw new ComputeSourceColdRequiredError();
     }
     const staging = join(root, `.incoming-${randomUUID()}`);
+    let unresolvedDrain = false;
     try {
       await mkdir(staging, { mode: 0o700 });
       await git(
@@ -227,8 +282,11 @@ export async function acceptComputeSourceBundle(
       await rm(directory, { recursive: true, force: true });
       await rename(staging, directory);
       await prune(root, input);
+    } catch (error) {
+      unresolvedDrain = isReviewObjectDrainUnresolved(error);
+      throw error;
     } finally {
-      await rm(staging, { recursive: true, force: true });
+      if (!unresolvedDrain) await rm(staging, { recursive: true, force: true });
     }
     return accepted;
   });
@@ -253,7 +311,8 @@ export async function createComputeSourceBundle(input: Parameters<typeof createR
       if (sha === graph.headSha) continue;
       await git(input.gitDir, "merge-base", "--is-ancestor", sha, graph.headSha);
       prerequisiteShas.push(sha);
-    } catch {
+    } catch (error) {
+      if (isReviewObjectDrainUnresolved(error)) throw error;
       /* A remote tip absent from the controller is not a prerequisite. */
     }
   }

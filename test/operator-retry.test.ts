@@ -11,6 +11,7 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { activeReviewJobs, seedRepositories } from "./fixtures/repositories.js";
 
 /** The operator stop that a retry of the job would release, if there is one. */
@@ -79,6 +80,7 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
     0,
     "manual",
   );
+  if (!options.queued) markLocalReady(repositories);
   const claimed = options.queued
     ? activeReviewJobs(database, repositories, repository.id)[0]
     : repositories.claimNextReviewJob();
@@ -225,6 +227,7 @@ test("hiding a stopped card persists without releasing Stop or changing review h
       const repositories = new Repositories(reopened);
       expect(repositories.dashboardStatus().cards).toEqual([]);
       expect(stopTokenOf(repositories, f.claimed.id)).toBe(stopToken);
+      markLocalReady(repositories);
       expect(repositories.claimNextReviewJob()).toBeNull();
     } finally {
       reopened.close();

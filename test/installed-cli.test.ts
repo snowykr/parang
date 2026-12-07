@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,6 +14,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { testTls } from "./fixtures/tls.js";
 
 const controlToken = "fixture-control-token-0123456789abcdef";
@@ -162,8 +164,7 @@ test("isolated user-prefix executable supports every command outside the checkou
       [],
       ["review"],
       ["repo"],
-      ["runtime"],
-      ["runtime", "concurrency"],
+      ["env"],
       ["status"],
       ["review", "status"],
       ["review", "request"],
@@ -177,8 +178,15 @@ test("isolated user-prefix executable supports every command outside the checkou
       ["repo", "add"],
       ["repo", "update"],
       ["repo", "remove"],
-      ["runtime", "concurrency", "get"],
-      ["runtime", "concurrency", "set"],
+      ["env", "list"],
+      ["env", "show"],
+      ["env", "add"],
+      ["env", "update"],
+      ["env", "remove"],
+      ["env", "test"],
+      ["env", "retry"],
+      ["env", "approve-host-key"],
+      ["env", "confirm-local"],
       ["config", "validate"],
       ["daemon"],
       ["review-worker"],
@@ -209,8 +217,90 @@ test("isolated user-prefix executable supports every command outside the checkou
     );
     expect((await json(["repo", "update", "widget", "--use-webhook", "true"])).outcome).toBe("pending");
     expect((await json(["repo", "update", "widget", "--use-webhook", "false"])).repository.useWebhook).toBe(false);
-    expect(await json(["runtime", "concurrency", "set", "2"])).toBeDefined();
-    await json(["runtime", "concurrency", "get"]);
+    const local = await json(["env", "show", "local"]);
+    expect(local).toMatchObject({ id: "local", kind: "local", laneLimit: 3, onlineLanes: 0, availableLanes: 0 });
+    const updatedLocal = await json(["env", "update", "local", String(local.revision), "--lanes", "2"]);
+    expect(updatedLocal.environment.laneLimit).toBe(2);
+    const staleLocal = await run(["env", "update", "local", String(local.revision), "--lanes", "4", "--json"]);
+    expect(staleLocal.code).toBe(4);
+    expect(JSON.parse(staleLocal.stderr).error.code).toBe("CONFLICT");
+    repositories.computeEnvironments.setAdmissionHold("local_confirmation", true);
+    repositories.computeEnvironments.setAdmissionHold("operator_pause", true);
+    repositories.computeEnvironments.setAdmissionHold("update", true);
+    const confirmed = await json(["env", "confirm-local", String(updatedLocal.environment.revision), "2"]);
+    expect(confirmed.environment.laneLimit).toBe(2);
+    expect(repositories.computeEnvironments.admissionHold().reasons).toEqual(["operator_pause", "update"]);
+    const resumed = await json([
+      "env",
+      "confirm-local",
+      String(confirmed.environment.revision),
+      "2",
+      "--resume-admission",
+    ]);
+    expect(resumed.environment.availableLanes).toBe(0);
+    expect(repositories.computeEnvironments.admissionHold().reasons).toEqual(["update"]);
+    repositories.computeEnvironments.setAdmissionHold("update", false);
+    markLocalReady(repositories);
+    expect((await json(["env", "show", "local"])).availableLanes).toBe(2);
+    const remote = (
+      await json([
+        "env",
+        "add",
+        "Review worker",
+        "review-host",
+        "--user",
+        "reviewer",
+        "--lanes",
+        "4",
+        "--priority",
+        "high",
+      ])
+    ).environment;
+    expect(remote).toMatchObject({ kind: "ssh", laneLimit: 4, priority: 50, onlineLanes: 0, availableLanes: 0 });
+    const editedRemote = (await json(["env", "update", remote.id, String(remote.revision), "--port", "2222"]))
+      .environment;
+    expect(editedRemote.connection).toMatchObject({ host: "review-host", user: "reviewer", port: 2222 });
+    expect(await json(["env", "test", remote.id, String(editedRemote.revision)])).toEqual({ status: "requested" });
+    expect(await json(["env", "retry", remote.id, String(editedRemote.revision)])).toEqual({ status: "requested" });
+    // A fixture candidate is not a real SSH test: approval must match observed key material exactly.
+    const keyType = Buffer.from("ssh-ed25519");
+    const keyLength = Buffer.alloc(4);
+    keyLength.writeUInt32BE(keyType.length);
+    const keyBytes = Buffer.concat([keyLength, keyType, Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, 7)]);
+    const publicKey = `ssh-ed25519 ${keyBytes.toString("base64")}`;
+    const fingerprint = `SHA256:${createHash("sha256").update(keyBytes).digest("base64").replace(/=+$/, "")}`;
+    expect(
+      repositories.computeEnvironments.recordHostKeyCandidate(remote.id, editedRemote.revision, {
+        publicKey,
+        fingerprint,
+      }),
+    ).toBe(true);
+    const candidate = await json(["env", "show", remote.id]);
+    expect(candidate.hostKeyCandidate).toEqual({ fingerprint });
+    expect(JSON.stringify(candidate)).not.toContain(publicKey);
+    const wrongKey = await run([
+      "env",
+      "approve-host-key",
+      remote.id,
+      String(editedRemote.revision),
+      `SHA256:${"A".repeat(43)}`,
+      "--json",
+    ]);
+    expect(wrongKey.code).toBe(2);
+    expect((await json(["env", "show", remote.id])).pinnedHostKey).toBeNull();
+    const approved = (await json(["env", "approve-host-key", remote.id, String(editedRemote.revision), fingerprint]))
+      .environment;
+    expect(approved.pinnedHostKey).toEqual({ fingerprint });
+    expect(approved.onlineLanes).toBe(0);
+    expect((await json(["env", "list"])).environments).toHaveLength(2);
+    expect(await json(["env", "remove", remote.id, String(approved.revision)])).toEqual({ status: "removed" });
+    const removeLocal = await run(["env", "remove", "local", String(resumed.environment.revision), "--json"]);
+    expect(removeLocal.code).toBe(2);
+    expect((await json(["env", "list"])).environments.map((environment: { id: string }) => environment.id)).toEqual([
+      "local",
+    ]);
+    const removedConcurrency = await run(["runtime", "concurrency", "get", "--json"]);
+    expect(removedConcurrency.code).toBe(2);
     await json(["status"]);
     const accepted = await json(["review", "request", url]);
     expect(accepted.outcome).toBe("accepted");
@@ -222,6 +312,7 @@ test("isolated user-prefix executable supports every command outside the checkou
     ).toBe(jobId);
     const shown = await json(["review", "show", jobId]);
     expect(shown.cancellation.kind).toBe("queued");
+    markLocalReady(repositories);
     const claim = repositories.claimNextReviewJob();
     expect(claim?.id).toBe(jobId);
     expect((await json(["review", "status", url])).currentJob.latestAttempt).toMatchObject({
@@ -265,7 +356,7 @@ test("isolated user-prefix executable supports every command outside the checkou
       requirePassedCi: false,
       useWebhook: false,
     });
-    expect(repositories.getDashboardConcurrencyTarget()).toBe(2);
+    expect((await json(["env", "show", "local"])).laneLimit).toBe(2);
     await json(["repo", "update", "widget", "--enabled", "true"]);
     await json(["repo", "remove", "widget"]);
     expect((await json(["repo", "list"])).map((repository: { id: string }) => repository.id)).not.toContain("widget");

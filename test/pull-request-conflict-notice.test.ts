@@ -2359,8 +2359,7 @@ test("only a commit of a conflict whose read found no checks carries the mark", 
 });
 
 test("migration 105 adds the two notice flags, 0 on existing rows, and leaves migrations 100 to 104 as they were", async () => {
-  expect(SCHEMA_VERSION).toBe(105);
-  expect(migrations.filter(({ version }) => version >= 100).map(({ version }) => version)).toEqual([
+  expect(migrations.filter(({ version }) => version >= 100 && version <= 105).map(({ version }) => version)).toEqual([
     100, 101, 102, 103, 104, 105,
   ]);
   expect(
@@ -2462,6 +2461,11 @@ test("migration 105 adds the two notice flags, 0 on existing rows, and leaves mi
       objectsBefore = schemaObjects(legacy);
       expect(columnsBefore).not.toContain("mergeable");
       expect(columnsBefore).not.toContain("no_checks");
+      legacy.exec(migrations.find(({ version }) => version === 105)!.sql);
+      legacy.query("INSERT INTO schema_migrations(version, applied_at) VALUES (105, ?)").run(timestamp);
+      expect(columns(legacy)).toEqual([...columnsBefore, "mergeable", "no_checks"]);
+      expect(rows(legacy)).toEqual(before.map((row) => ({ ...row, mergeable: 0, no_checks: 0 })));
+      expect(schemaObjects(legacy)).toEqual(objectsBefore);
       legacy.exec("COMMIT");
     } finally {
       legacy.close();
@@ -2470,11 +2474,12 @@ test("migration 105 adds the two notice flags, 0 on existing rows, and leaves mi
     const migrated = new ParangDatabase(path);
     try {
       const sqlite = migrated.sqlite;
-      expect(sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 105 });
-      // Two columns more, at the end; every other row value and every other schema object is as it was.
+      expect(sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+      // Later migrations preserve the migrated display rows and constraints.
       expect(columns(sqlite)).toEqual([...columnsBefore, "mergeable", "no_checks"]);
       expect(rows(sqlite)).toEqual(before.map((row) => ({ ...row, mergeable: 0, no_checks: 0 })));
-      expect(schemaObjects(sqlite)).toEqual(objectsBefore);
       expect(
         sqlite
           .query<{ name: string; notnull: number; dflt_value: string | null; type: string }, []>(

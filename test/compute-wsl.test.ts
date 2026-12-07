@@ -1,7 +1,20 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, symlink } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { parseReviewAgentArguments, verifyReviewAgentRootManifest } from "../src/cli/review-agent.js";
 import {
   assertComputeLinuxPath,
   buildComputeWindowsDiscoveryCommand,
@@ -12,11 +25,15 @@ import {
   type ComputeLanding,
   type ComputeLinuxFacts,
   decodeWslDistributionNames,
+  ensurePrivateComputeDirectory,
   parseComputeLinuxProbe,
+  prepareComputeAgentRoots,
   selectComputeExecution,
   validateComputeLinuxRoot,
+  validateProvisionedComputeAgentDirectory,
   verifyResolvedComputeMount,
 } from "../src/runtime/compute-wsl.js";
+import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 
 const linux: ComputeLinuxFacts = { os: "linux", architecture: "x86_64", libc: "glibc", kernelRelease: "6.8.0" };
 const wsl2: ComputeLinuxFacts = { ...linux, kernelRelease: "6.6.87.2-microsoft-standard-WSL2", wslVersion: 2 };
@@ -166,7 +183,12 @@ test("both Windows DefaultShell variants encode fixed bootstrap tokens while pre
       ["distro's $(Write-Host evil)", "/home/operator/quote\" and apostrophe' agent"],
       ['literal "quoted" \\ name', "/home/backslash\\agent"],
     ] as const) {
-      const command = buildWslAgentCommand({ mode: "wsl", shell, distribution }, entrypoint);
+      const roots = {
+        runtimeRoot: "/home/런타임's $HOME; & literal",
+        workspaceRoot: '/home/작업/"space name"',
+        cacheRoot: "/home/cache\\literal",
+      };
+      const command = buildWslAgentCommand({ mode: "wsl", shell, distribution }, entrypoint, roots);
       const bootstrap = bootstrapArguments(command);
       expect(bootstrap.arguments).toEqual([
         "--distribution",
@@ -175,6 +197,12 @@ test("both Windows DefaultShell variants encode fixed bootstrap tokens while pre
         entrypoint,
         "review-agent",
         "attach",
+        "--runtime-root",
+        roots.runtimeRoot,
+        "--workspace-root",
+        roots.workspaceRoot,
+        "--cache-root",
+        roots.cacheRoot,
       ]);
       expect(bootstrap.script).toContain("$s.UseShellExecute=$false");
       expect(bootstrap.script).toContain("System.Diagnostics.ProcessStartInfo");
@@ -286,6 +314,10 @@ test("NTFS and unrecognized mount identity cannot authorize a compute root", () 
   expect(() =>
     verifyResolvedComputeMount({ resolvedPath: "/home/cache", mountId: 10, mountInfo: "malformed" }),
   ).toThrow("Malformed");
+  for (const info of ["10 1 8:1 / / ro - ext4 /dev/sda rw", "10 1 8:1 / / rw - ext4 /dev/sda ro"])
+    expect(() => verifyResolvedComputeMount({ resolvedPath: "/home/cache", mountId: 10, mountInfo: info })).toThrow(
+      "writable",
+    );
 });
 
 test.skipIf(process.platform !== "linux")(
@@ -303,7 +335,218 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test("filesystem verification must execute inside Linux, and refuses special roots before opening them", async () => {
-  if (process.platform !== "linux")
+  if (process.platform !== "linux") {
     await expect(validateComputeLinuxRoot("/home/operator")).rejects.toThrow("inside the Linux");
-  else await expect(validateComputeLinuxRoot("/proc/self")).rejects.toThrow("reserved");
+    await expect(prepareComputeAgentRoots({ runtimeRoot: "/home/operator" })).rejects.toThrow("inside the Linux");
+  } else await expect(validateComputeLinuxRoot("/proc/self")).rejects.toThrow("reserved");
 });
+
+test("agent accepts only unique fixed root flags and preserves path data", () => {
+  const roots = {
+    runtimeRoot: "/home/런타임 space",
+    workspaceRoot: "/home/작업's $HOME",
+    cacheRoot: '/home/cache"literal',
+  };
+  expect(
+    parseReviewAgentArguments([
+      "attach",
+      "--workspace-root",
+      roots.workspaceRoot,
+      "--runtime-root",
+      roots.runtimeRoot,
+      "--cache-root",
+      roots.cacheRoot,
+    ]),
+  ).toEqual({ command: "attach", ...roots });
+  for (const args of [
+    ["attach", "--command", "/bin/sh"],
+    ["attach", "--runtime-root"],
+    ["attach", "--cache-root", "/cache", "--cache-root", "/other"],
+    ["attach", "--workspace-root", "/proc/data"],
+    ["attach", "--workspace-root", "--cache-root"],
+    ["exec", "/bin/sh"],
+  ])
+    expect(() => parseReviewAgentArguments(args)).toThrow();
+});
+
+test("all private allocation directories reject symlinks, public modes and unsafe ancestors", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "parang-private-roots-")));
+  try {
+    const nested = join(root, "검토 space", "private root");
+    expect(await ensurePrivateComputeDirectory(nested)).toBe(nested);
+    expect((await stat(nested)).mode & 0o777).toBe(0o700);
+    await chmod(nested, 0o755);
+    await expect(ensurePrivateComputeDirectory(nested)).rejects.toThrow("private");
+    const alias = join(root, "alias");
+    await symlink(join(root, "검토 space"), alias);
+    await expect(ensurePrivateComputeDirectory(join(alias, "nested"))).rejects.toThrow("symlinks");
+    const publicParent = join(root, "public");
+    await mkdir(publicParent, { mode: 0o777 });
+    await chmod(publicParent, 0o777);
+    await expect(ensurePrivateComputeDirectory(join(publicParent, "private"))).rejects.toThrow("unsafe ancestor");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("terminal handoff allocates only inside explicit private agent scratch and cleans up", async () => {
+  const temporaryRoot = await realpath(await mkdtemp("/tmp/pr-handoff-"));
+  try {
+    const handoff = await startReviewTerminalHandoff(
+      () => {},
+      () => {},
+      temporaryRoot,
+    );
+    expect(dirname(handoff.directory)).toBe(temporaryRoot);
+    expect((await stat(handoff.path)).isSocket()).toBe(true);
+    await handoff.close();
+    await expect(stat(handoff.directory)).rejects.toThrow();
+    await chmod(temporaryRoot, 0o755);
+    await expect(
+      startReviewTerminalHandoff(
+        () => {},
+        () => {},
+        temporaryRoot,
+      ),
+    ).rejects.toThrow("private");
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
+});
+
+test("an attached resident cannot silently retain different workspace/cache roots", async () => {
+  const runtimeRoot = await realpath(await mkdtemp(join(tmpdir(), "parang-root-manifest-")));
+  try {
+    const roots = {
+      runtimeRoot,
+      workspaceRoot: "/home/work space",
+      cacheRoot: "/home/캐시",
+      agentDir: "/home/provisioned provider",
+    };
+    const path = join(runtimeRoot, "roots.json");
+    await writeFile(path, JSON.stringify(roots), { mode: 0o600 });
+    await verifyReviewAgentRootManifest(roots);
+    for (const field of ["workspaceRoot", "cacheRoot", "agentDir"] as const)
+      await expect(verifyReviewAgentRootManifest({ ...roots, [field]: "/home/changed" })).rejects.toThrow("differ");
+    await chmod(path, 0o644);
+    await expect(verifyReviewAgentRootManifest(roots)).rejects.toThrow("Unsafe");
+    await rm(path);
+    await writeFile(join(runtimeRoot, "target"), JSON.stringify(roots), { mode: 0o600 });
+    await symlink(join(runtimeRoot, "target"), path);
+    await expect(verifyReviewAgentRootManifest(roots)).rejects.toThrow();
+  } finally {
+    await rm(runtimeRoot, { recursive: true, force: true });
+  }
+});
+
+test("Windows-backed provider mount policy rejects journal allocation without touching provisioned state", async () => {
+  const provider = await realpath(await mkdtemp(join(tmpdir(), "parang-provider-policy-")));
+  try {
+    const before = await stat(provider);
+    for (const filesystem of ["9p", "drvfs", "ntfs3", "fuseblk"])
+      expect(() =>
+        verifyResolvedComputeMount({
+          resolvedPath: provider,
+          mountId: 42,
+          mountInfo: `42 1 0:99 / / rw - ${filesystem} source rw`,
+        }),
+      ).toThrow(filesystem);
+    expect(await readdir(provider)).toEqual([]);
+    expect((await stat(provider)).mode).toBe(before.mode);
+  } finally {
+    await rm(provider, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")(
+  "provisioned provider validation is read-only and rejects unsafe permissions and symlinks before journals open",
+  async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "parang-provisioned-root-")));
+    try {
+      const provider = join(root, "provider 작업");
+      await mkdir(provider, { mode: 0o700 });
+      await chmod(provider, 0o755);
+      await expect(validateProvisionedComputeAgentDirectory(provider)).rejects.toThrow("private");
+      expect((await stat(provider)).mode & 0o777).toBe(0o755);
+      expect(await readdir(provider)).toEqual([]);
+      await chmod(provider, 0o700);
+      const alias = join(root, "alias");
+      await symlink(provider, alias);
+      await expect(validateProvisionedComputeAgentDirectory(alias)).rejects.toThrow("symlinks");
+      expect((await lstat(alias)).isSymbolicLink()).toBe(true);
+      expect(await readdir(provider)).toEqual([]);
+      const absent = join(root, "absent");
+      await expect(validateProvisionedComputeAgentDirectory(absent)).rejects.toThrow();
+      await expect(lstat(absent)).rejects.toThrow();
+      try {
+        expect(await validateProvisionedComputeAgentDirectory(provider)).toBe(provider);
+      } catch (error) {
+        // A local container mount may itself be intentionally unsupported.
+        expect(String(error)).toContain("Linux-backed durable storage");
+      }
+      expect((await stat(provider)).mode & 0o777).toBe(0o700);
+      expect(await readdir(provider)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "actual kernel mount validation covers defaults, overrides, and nested temporary roots",
+  async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "parang-actual-mount-")));
+    try {
+      // Container overlay/tmpfs storage is intentionally unsupported too.
+      try {
+        await validateComputeLinuxRoot(root);
+      } catch (error) {
+        expect(String(error)).toContain("Linux-backed durable storage");
+        await expect(prepareComputeAgentRoots({ runtimeRoot: root })).rejects.toThrow("Linux-backed durable storage");
+        return;
+      }
+      for (const fields of [
+        { workspaceRoot: root },
+        { cacheRoot: join(root, "tmp") },
+        { workspaceRoot: join(root, "shared"), cacheRoot: join(root, "shared", "nested") },
+      ])
+        await expect(prepareComputeAgentRoots({ runtimeRoot: root, ...fields })).rejects.toThrow("overlap");
+      const defaults = await prepareComputeAgentRoots({ runtimeRoot: root });
+      for (const path of [
+        defaults.workspaceRoot,
+        defaults.cacheRoot,
+        defaults.temporaryRoot,
+        join(defaults.workspaceRoot, ".review-diagnostics"),
+        join(root, "transfers"),
+        join(root, "evidence"),
+        join(root, "diagnostics"),
+      ]) {
+        expect((await validateComputeLinuxRoot(path)).resolvedPath).toBe(path);
+        expect((await stat(path)).mode & 0o777).toBe(0o700);
+      }
+      const overrides = {
+        runtimeRoot: root,
+        workspaceRoot: join(root, "workspace 작업"),
+        cacheRoot: join(root, "cache space"),
+      };
+      expect(await prepareComputeAgentRoots(overrides)).toEqual({ ...overrides, temporaryRoot: join(root, "tmp") });
+      for (const path of [
+        overrides.workspaceRoot,
+        overrides.cacheRoot,
+        defaults.temporaryRoot,
+        join(overrides.workspaceRoot, ".review-diagnostics"),
+        join(root, "transfers"),
+      ]) {
+        await chmod(path, 0o755);
+        await expect(prepareComputeAgentRoots(overrides)).rejects.toThrow("private");
+        await chmod(path, 0o700);
+      }
+      await rm(defaults.temporaryRoot, { recursive: true });
+      await symlink("/dev/shm", defaults.temporaryRoot);
+      await expect(prepareComputeAgentRoots(overrides)).rejects.toThrow("symlinks");
+      expect(await readFile("/proc/self/mountinfo", "utf8")).toContain(" - ");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

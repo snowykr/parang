@@ -1,4 +1,5 @@
-export const SCHEMA_VERSION = 105;
+export const SCHEMA_VERSION = 106;
+export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
 // exact execution claim is still live; the receipt's deferred FK forces the
@@ -3834,6 +3835,136 @@ END;
     sql: `
 ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN mergeable INTEGER NOT NULL DEFAULT 0 CHECK (mergeable IN (0, 1));
 ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN no_checks INTEGER NOT NULL DEFAULT 0 CHECK (no_checks IN (0, 1));
+`,
+  },
+  {
+    version: 106,
+    sql: `
+CREATE TABLE compute_environments (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 200),
+  kind TEXT NOT NULL CHECK (kind IN ('local','ssh')),
+  enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+  lane_limit INTEGER NOT NULL CHECK (typeof(lane_limit) = 'integer' AND lane_limit BETWEEN 0 AND 32),
+  priority INTEGER NOT NULL CHECK (typeof(priority) = 'integer' AND priority BETWEEN -100 AND 100),
+  revision INTEGER NOT NULL CHECK (revision > 0),
+  connection_json TEXT CHECK (connection_json IS NULL OR (json_valid(connection_json) AND json_type(connection_json) = 'object')),
+  pinned_host_key_json TEXT CHECK (pinned_host_key_json IS NULL OR json_valid(pinned_host_key_json)),
+  removed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK ((kind = 'local' AND id = 'local' AND connection_json IS NULL AND pinned_host_key_json IS NULL AND removed_at IS NULL)
+    OR (kind = 'ssh' AND id <> 'local' AND connection_json IS NOT NULL))
+);
+CREATE TRIGGER compute_environments_local_delete BEFORE DELETE ON compute_environments
+WHEN OLD.kind = 'local' BEGIN SELECT RAISE(ABORT, 'the local compute environment cannot be deleted'); END;
+CREATE TRIGGER compute_environments_identity BEFORE UPDATE OF id, kind ON compute_environments
+WHEN NEW.id <> OLD.id OR NEW.kind <> OLD.kind BEGIN SELECT RAISE(ABORT, 'compute environment identity is immutable'); END;
+CREATE TABLE compute_admission_holds (
+  reason TEXT PRIMARY KEY CHECK (reason IN ('local_confirmation','operator_pause','update')),
+  held INTEGER NOT NULL CHECK (held IN (0,1)),
+  revision INTEGER NOT NULL CHECK (revision > 0),
+  updated_at TEXT NOT NULL
+);
+-- Fail closed by default. Only a database known to have been empty before its
+-- first migration is activated by ParangDatabase in this migration transaction.
+INSERT INTO compute_environments VALUES ('local','Local','local',1,0,0,1,NULL,NULL,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT INTO compute_admission_holds VALUES ('local_confirmation',1,1,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+CREATE TABLE IF NOT EXISTS compute_update_bootstrap (saved_concurrency INTEGER);
+INSERT INTO compute_admission_holds SELECT 'operator_pause',CASE
+  WHEN EXISTS (SELECT 1 FROM compute_update_bootstrap) THEN
+    CASE WHEN (SELECT saved_concurrency FROM compute_update_bootstrap LIMIT 1) = 0 THEN 1 ELSE 0 END
+  WHEN EXISTS (SELECT 1 FROM dashboard_settings WHERE max_concurrent_reviews = 0) THEN 1 ELSE 0 END,
+  1,strftime('%Y-%m-%dT%H:%M:%fZ','now');
+INSERT INTO compute_admission_holds SELECT 'update',CASE WHEN EXISTS (SELECT 1 FROM compute_update_bootstrap) THEN 1 ELSE 0 END,
+  1,strftime('%Y-%m-%dT%H:%M:%fZ','now');
+DROP TABLE compute_update_bootstrap;
+CREATE TABLE compute_environment_observations (
+  environment_id TEXT PRIMARY KEY REFERENCES compute_environments(id) ON DELETE RESTRICT,
+  configuration_revision INTEGER NOT NULL,
+  agent_id TEXT CHECK (agent_id IS NULL OR length(agent_id) BETWEEN 1 AND 255),
+  agent_incarnation TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('ready','offline','blocked','reconciling')),
+  ready INTEGER NOT NULL CHECK (ready IN (0,1)),
+  compatible INTEGER NOT NULL CHECK (compatible IN (0,1)),
+  reconciled INTEGER NOT NULL CHECK (reconciled IN (0,1)),
+  heartbeat_at TEXT NOT NULL CHECK (julianday(heartbeat_at) IS NOT NULL),
+  expires_at TEXT NOT NULL CHECK (julianday(expires_at) > julianday(heartbeat_at)),
+  diagnostic TEXT,
+  effective_execution_mode TEXT CHECK (effective_execution_mode IN ('native','wsl')),
+  effective_wsl_distribution TEXT
+);
+CREATE TABLE compute_environment_host_key_candidates (
+  environment_id TEXT PRIMARY KEY REFERENCES compute_environments(id) ON DELETE RESTRICT,
+  configuration_revision INTEGER NOT NULL,
+  public_key TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  observed_at TEXT NOT NULL
+);
+CREATE TABLE compute_environment_probe_requests (
+  environment_id TEXT PRIMARY KEY REFERENCES compute_environments(id) ON DELETE RESTRICT,
+  configuration_revision INTEGER NOT NULL,
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  completed_generation INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL CHECK (kind IN ('test','retry')),
+  requested_at TEXT NOT NULL
+);
+CREATE TABLE compute_environment_reservations (
+  claim_token TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id) ON DELETE RESTRICT,
+  configuration_revision INTEGER NOT NULL,
+  configuration_json TEXT NOT NULL CHECK (json_valid(configuration_json)),
+  state TEXT NOT NULL CHECK (state IN ('RESERVED','DISPATCHING','RUNNING','RESULT_ACCEPTED','CANCELLING','UNRESOLVED','RELEASED')),
+  agent_id TEXT CHECK (agent_id IS NULL OR length(agent_id) BETWEEN 1 AND 255),
+  agent_incarnation TEXT,
+  descriptor_digest TEXT,
+  result_digest TEXT,
+  seal_identity_digest TEXT,
+  started_at TEXT CHECK (started_at IS NULL OR julianday(started_at) IS NOT NULL),
+  accepted_at TEXT,
+  attempt_heartbeat_at TEXT,
+  attempt_supervisor_sequence INTEGER CHECK (attempt_supervisor_sequence IS NULL OR
+    (typeof(attempt_supervisor_sequence) = 'integer' AND attempt_supervisor_sequence BETWEEN 0 AND 9007199254740991)),
+  reserved_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TRIGGER compute_environment_reservations_agent_identity BEFORE UPDATE OF agent_id ON compute_environment_reservations
+WHEN NEW.agent_id IS NOT OLD.agent_id AND
+  (OLD.agent_id IS NOT NULL OR OLD.started_at IS NOT NULL OR OLD.accepted_at IS NOT NULL)
+BEGIN SELECT RAISE(ABORT, 'reservation agent identity is immutable after capture or execution'); END;
+CREATE INDEX compute_environment_reservations_live_job ON compute_environment_reservations(job_id) WHERE state <> 'RELEASED';
+CREATE INDEX compute_environment_reservations_capacity ON compute_environment_reservations(environment_id,state);
+CREATE TABLE remote_worktree_custody (
+  custody_id TEXT PRIMARY KEY,
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id),
+  configuration_revision INTEGER NOT NULL,
+  configuration_json TEXT NOT NULL CHECK (json_valid(configuration_json)),
+  workspace_root TEXT NOT NULL,
+  checkout_name TEXT NOT NULL,
+  attempt_id TEXT NOT NULL,
+  claim_token TEXT NOT NULL,
+  descriptor_digest TEXT NOT NULL,
+  marker_digest TEXT NOT NULL,
+  agent_incarnation TEXT,
+  custody_disposition TEXT NOT NULL DEFAULT 'manual' CHECK (custody_disposition IN ('manual','normal_success','operator_hold')),
+  disposition_ambiguous INTEGER NOT NULL DEFAULT 0 CHECK (disposition_ambiguous IN (0,1)),
+  result_digest TEXT,
+  release_origin TEXT CHECK (release_origin IN ('operator','automatic')),
+  release_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (release_dispatched IN (0,1)),
+  state TEXT NOT NULL CHECK (state IN ('HELD','RELEASE_REQUESTED','RECLAIMED')),
+  drain_receipt_json TEXT,
+  release_request_id TEXT,
+  release_result_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(environment_id,attempt_id,descriptor_digest)
+);
+CREATE INDEX remote_worktree_custody_environment_state ON remote_worktree_custody(environment_id,state);
+CREATE UNIQUE INDEX remote_worktree_custody_release ON remote_worktree_custody(release_request_id) WHERE release_request_id IS NOT NULL;
+CREATE INDEX remote_worktree_custody_pending_release ON remote_worktree_custody(state,release_request_id);
+ALTER TABLE review_runs ADD COLUMN environment_id TEXT REFERENCES compute_environments(id);
+UPDATE review_runs SET environment_id = 'local';
 `,
   },
 ];

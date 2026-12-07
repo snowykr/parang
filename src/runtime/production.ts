@@ -32,6 +32,7 @@ import {
 } from "../review/analysis.js";
 import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
 import {
+  assertCheckoutPolicyBlock,
   type CheckoutPolicyNoticeClaim,
   type CheckoutPolicyNoticePublisher,
   makeAutoSelfReviewEpoch,
@@ -84,6 +85,15 @@ import {
   required,
   storedReviewConfigId,
 } from "./production-command.js";
+import {
+  prepareRemoteReviewEvidence,
+  type RemoteReviewCompute,
+  type RemoteReviewDelivery,
+  RemoteReviewEnvironmentError,
+  RemoteReviewOutcomeError,
+} from "./remote-review-compute.js";
+import { type RetainedRepositoryEvidence, releaseRepositoryEvidence } from "./repository-object-cache.js";
+import { type ReviewAgentResult, reviewAgentResultDigest } from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore, type ReviewDiagnosticOutcome } from "./review-diagnostic-store.js";
 
 export { makeAutoSelfReviewEpoch } from "../storage/repository-types.js";
@@ -226,6 +236,8 @@ export interface ProductionRuntimeOptions {
   readonly runner?: CommandRunner;
   /** Canonical singleton-locked database; worker commands use the supervised runner. */
   readonly executionDatabasePath?: string;
+  /** Persistent controller-owned agent sessions; never a local fallback for a remote assignment. */
+  readonly remoteReviewCompute?: RemoteReviewCompute;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly metrics?: ControlPlaneMetrics;
   /** Review worker only: wall-clock deadline of each review session, in minutes. */
@@ -236,6 +248,7 @@ export interface ProductionRuntimeOptions {
     /** Runs one non-isolated GJC turn in the prepared review worktree. */
     readonly runReviewSession?: typeof runGjcReviewSession;
     readonly createWorktree?: typeof createControllerWorktree;
+    readonly prepareRemoteEvidence?: typeof prepareRemoteReviewEvidence;
     readonly reviewSessionTimeoutMs?: number;
     readonly remoteObservationIntervalMs?: number;
   }>;
@@ -1889,7 +1902,13 @@ async function createProductionRoleRuntime(
         jobId: job.id,
         jobClaimToken: job.claimToken,
       });
+      if (job.publicationOnly === true && sealed === null)
+        throw new Error("Publication-only recovery is missing its durable sealed payload");
       const attemptId = job.claimToken;
+      const remote = job.environmentId !== undefined && job.environmentId !== "local";
+      let remoteEvidence: RetainedRepositoryEvidence | undefined;
+      let remoteDelivery: RemoteReviewDelivery | undefined;
+      let remoteResult: ReviewAgentResult | undefined;
       const worktreeName = controllerWorktreeName({
         repository: { owner: repository.owner, name: repository.name },
         pullRequestNumber: job.pullRequestNumber,
@@ -1913,14 +1932,24 @@ async function createProductionRoleRuntime(
         claimToken: attemptId,
         ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
       };
-      if (sealed === null && options.seams?.createWorktree === undefined && options.executionDatabasePath === undefined)
+      if (
+        !remote &&
+        sealed === null &&
+        options.seams?.createWorktree === undefined &&
+        options.executionDatabasePath === undefined
+      )
         throw new Error("controller worktree execution requires the supervised worker database");
-      if (sealed === null && options.seams?.createWorktree === undefined && !isSupervisedCommandRunner(runner))
+      if (
+        !remote &&
+        sealed === null &&
+        options.seams?.createWorktree === undefined &&
+        !isSupervisedCommandRunner(runner)
+      )
         throw new Error("controller worktree execution requires a supervisor-capable command runner");
-      if (sealed === null && options.seams?.createWorktree === undefined)
+      if (!remote && sealed === null && options.seams?.createWorktree === undefined)
         options.repositories.controllerWorktrees.reserve(custody);
       const worktreeRunner: CommandRunner =
-        options.seams?.createWorktree !== undefined
+        remote || options.seams?.createWorktree !== undefined
           ? runner
           : async (request) => {
               request.signal?.throwIfAborted();
@@ -1941,13 +1970,61 @@ async function createProductionRoleRuntime(
                 throw error;
               }
             };
-      activeWorktreeNames.add(worktreeName);
+      if (!remote) activeWorktreeNames.add(worktreeName);
       let worktree: Awaited<ReturnType<typeof createControllerWorktree>> | undefined;
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
       let diagnosticOutcome: ReviewDiagnosticOutcome = "failed";
       let diagnosticError: unknown;
+      const remoteDeadline = Date.now() + (options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000);
       try {
-        if (sealed === null) {
+        if (sealed === null && remote) {
+          if (options.remoteReviewCompute === undefined)
+            throw new RemoteReviewEnvironmentError("Remote review coordinator is unavailable");
+          if (!job.environmentIncarnation)
+            throw new RemoteReviewEnvironmentError("Remote assignment has no agent incarnation");
+          const sourceDeadline = setTimeout(
+            () => reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError")),
+            Math.max(0, remoteDeadline - Date.now()),
+          );
+          try {
+            remoteEvidence = await (options.seams?.prepareRemoteEvidence ?? prepareRemoteReviewEvidence)({
+              workspaceRoot,
+              repository,
+              pullRequestNumber: job.pullRequestNumber,
+              attemptId,
+              headSha: job.headSha,
+              baseSha: job.baseSha,
+              credential,
+              runner,
+              signal: reviewAborter.signal,
+            });
+            reviewAborter.signal.throwIfAborted();
+          } catch (error) {
+            if (jobSignal?.aborted) throw jobSignal.reason;
+            if (!reviewAborter.signal.aborted) throw error;
+            const detail = {
+              phase: "controller",
+              code: "review_session_stale",
+              reason: "Review source preparation exceeded its deadline.",
+              preset,
+            } as const;
+            return {
+              detail,
+              completion: executionCompletion(
+                job,
+                "runtime_failure",
+                detail.code,
+                detail,
+                "defer",
+                "controller",
+                new Date(Date.now() + 60_000).toISOString(),
+              ),
+            };
+          } finally {
+            clearTimeout(sourceDeadline);
+          }
+        }
+        if (sealed === null && !remote) {
           diagnostics = createReviewDiagnosticStore({
             workspaceRoot,
             checkoutName: worktreeName,
@@ -2076,7 +2153,9 @@ async function createProductionRoleRuntime(
               reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError"));
               resolveTimeout({ kind: "timeout" });
             },
-            options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000,
+            remote
+              ? Math.max(0, remoteDeadline - Date.now())
+              : (options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000),
           );
         });
         try {
@@ -2085,58 +2164,107 @@ async function createProductionRoleRuntime(
             | ({ readonly kind: "payload" } & NonNullable<typeof sealed>)
           > => {
             if (sealed !== null) return { kind: "payload" as const, ...sealed };
-            if (worktree === undefined) throw new Error("native analysis requires its controller worktree");
-            const agentDir = required(environment, "PARANG_GJC_AGENT_DIR");
+            if (!remote && worktree === undefined) throw new Error("native analysis requires its controller worktree");
             options.metrics?.preset(preset);
             diagnostics?.stage("session");
-            const session = (options.seams?.runReviewSession ?? runGjcReviewSession)({
-              runner: worktreeRunner,
-              cwd: worktree.path,
-              agentDir,
-              preset,
-              pullRequestUrl,
-              headSha: job.headSha,
-              baseSha: job.baseSha,
-              ...(diagnostics === undefined
-                ? {}
-                : {
-                    diagnostics: {
-                      executionPath: diagnostics.executionPath,
-                      retainTerminalAnalysis: diagnostics.captureResult,
-                      rejectTerminalResult: diagnostics.rejectTerminalResult,
-                    },
-                  }),
-              readonlyContext: canonicalizeJson({
-                pullRequest: {
-                  number: coherent.pullRequest.number,
-                  headRefOid: coherent.pullRequest.headRefOid,
-                  baseRefOid: coherent.pullRequest.baseRefOid,
-                  ...(coherent.pullRequest.baseRefName === undefined
-                    ? {}
-                    : { baseRefName: coherent.pullRequest.baseRefName }),
-                  authorLogin: coherent.pullRequest.authorLogin,
-                  requestedReviewers: coherent.pullRequest.requestedReviewers,
-                  state: coherent.pullRequest.state,
-                  isDraft: coherent.pullRequest.isDraft,
-                  mergeable: coherent.pullRequest.mergeable,
-                },
-                description: {
-                  schemaVersion: coherent.description.schemaVersion,
-                  observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-                  projection: coherent.description.projection as unknown as JsonValue,
-                },
-                ...boundedReviewCheckContext(coherent.checks),
-              }),
-              environment: Object.fromEntries(
-                Object.entries(environment).filter(
-                  ([key]) =>
-                    !/^(?:PARANG_GITHUB_USER_TOKEN|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN)$/.test(
-                      key,
+            const readonlyContext = canonicalizeJson({
+              pullRequest: {
+                number: coherent.pullRequest.number,
+                headRefOid: coherent.pullRequest.headRefOid,
+                baseRefOid: coherent.pullRequest.baseRefOid,
+                ...(coherent.pullRequest.baseRefName === undefined
+                  ? {}
+                  : { baseRefName: coherent.pullRequest.baseRefName }),
+                authorLogin: coherent.pullRequest.authorLogin,
+                requestedReviewers: coherent.pullRequest.requestedReviewers,
+                state: coherent.pullRequest.state,
+                isDraft: coherent.pullRequest.isDraft,
+                mergeable: coherent.pullRequest.mergeable,
+              },
+              description: {
+                schemaVersion: coherent.description.schemaVersion,
+                observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+                projection: coherent.description.projection as unknown as JsonValue,
+              },
+              ...boundedReviewCheckContext(coherent.checks),
+            });
+            const runRemote = async (): Promise<{ readonly stdout: string }> => {
+              const result = await untilAborted(reviewAborter.signal, () =>
+                options.remoteReviewCompute!.execute({
+                  jobId: job.id,
+                  attemptId,
+                  environmentId: job.environmentId!,
+                  agentIncarnation: job.environmentIncarnation!,
+                  repository: { id: repository.id, host: identityHost, owner: repository.owner, name: repository.name },
+                  pullRequestNumber: job.pullRequestNumber,
+                  pullRequestUrl,
+                  headSha: job.headSha,
+                  baseSha: job.baseSha,
+                  policyDigest: job.policyDigest!,
+                  admissionDigest: sha256Hex(canonicalizeJson(identityBase as unknown as JsonValue)),
+                  preset,
+                  readonlyContext,
+                  source: remoteEvidence!,
+                  deadline: new Date(remoteDeadline).toISOString(),
+                  signal: reviewAborter.signal,
+                }),
+              ).catch((error: unknown) => {
+                reviewAborter.signal.throwIfAborted();
+                if (error instanceof RemoteReviewEnvironmentError) throw error;
+                throw new RemoteReviewEnvironmentError("Remote compute transport failed", { cause: error });
+              });
+              if (result.kind !== "analysis_completed") throw new RemoteReviewOutcomeError(result);
+              const delivery = result.delivery;
+              if (
+                delivery.attemptId !== attemptId ||
+                delivery.environmentId !== job.environmentId ||
+                delivery.agentIncarnation !== job.environmentIncarnation ||
+                !/^[a-f0-9]{64}$/.test(delivery.descriptorDigest) ||
+                !/^[a-f0-9]{64}$/.test(delivery.resultDigest)
+              )
+                throw new RemoteReviewEnvironmentError("Remote result identity does not match its assignment");
+              if (
+                result.result.category !== "analysis_completed" ||
+                result.stdout !== result.result.analysis ||
+                reviewAgentResultDigest(result.result) !== delivery.resultDigest
+              )
+                throw new RemoteReviewEnvironmentError("Remote result payload digest does not match its delivery");
+              remoteDelivery = delivery;
+              remoteResult = result.result;
+              return { stdout: result.stdout };
+            };
+            const session = (
+              remote
+                ? runRemote()
+                : (options.seams?.runReviewSession ?? runGjcReviewSession)({
+                    runner: worktreeRunner,
+                    cwd: worktree!.path,
+                    agentDir: required(environment, "PARANG_GJC_AGENT_DIR"),
+                    preset,
+                    pullRequestUrl,
+                    headSha: job.headSha,
+                    baseSha: job.baseSha,
+                    ...(diagnostics === undefined
+                      ? {}
+                      : {
+                          diagnostics: {
+                            executionPath: diagnostics.executionPath,
+                            retainTerminalAnalysis: diagnostics.captureResult,
+                            rejectTerminalResult: diagnostics.rejectTerminalResult,
+                          },
+                        }),
+                    readonlyContext,
+                    environment: Object.fromEntries(
+                      Object.entries(environment).filter(
+                        ([key]) =>
+                          !/^(?:PARANG_GITHUB_USER_TOKEN|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN)$/.test(
+                            key,
+                          ),
+                      ),
                     ),
-                ),
-              ),
-              signal: reviewAborter.signal,
-            }).then(
+                    signal: reviewAborter.signal,
+                  })
+            ).then(
               (result) => {
                 diagnostics?.captureResult(result.stdout);
                 return { kind: "ended" as const, result };
@@ -2206,6 +2334,24 @@ async function createProductionRoleRuntime(
             // customization, sandbox or provider configuration) is not one a new
             // run can fix.
             const failedSession = (error: unknown): import("../workers/scheduler.js").ReviewExecution => {
+              if (error instanceof RemoteReviewOutcomeError && !reviewAborter.signal.aborted) {
+                const outcome = error.outcome;
+                if (outcome.kind === "environment_fault") throw new RemoteReviewEnvironmentError(outcome.reason);
+                if (outcome.kind === "analysis_process_failed") return deferredAnalysis(error);
+                if (outcome.kind === "pr_checkout_rejected")
+                  return detailFailure("pr_checkout_rejected", outcome.reason, "runtime_failure");
+                assertCheckoutPolicyBlock(outcome.checkoutPolicyBlock);
+                const detail = { phase: "controller", code: "checkout_policy_blocked" } as const;
+                return {
+                  detail,
+                  checkoutPolicyNoticePublisher,
+                  completion: {
+                    ...executionCompletion(job, "blocked", detail.code, detail, "none", "controller"),
+                    detail,
+                    checkoutPolicyBlock: outcome.checkoutPolicyBlock,
+                  },
+                };
+              }
               if (error instanceof CheckoutPolicyBlockedError && !reviewAborter.signal.aborted) {
                 const detail = { phase: "controller", code: "checkout_policy_blocked" } as const;
                 diagnosticOutcome = "blocked";
@@ -2277,9 +2423,9 @@ async function createProductionRoleRuntime(
             if (publisher.id !== viewer.id)
               return detailFailure("request_not_active", "Authenticated publishing account changed.", "stale_request");
             try {
-              return await analyzedPayload(first.result.stdout, worktree.path);
+              return await analyzedPayload(first.result.stdout, remoteEvidence?.gitDir ?? worktree!.path);
             } catch (error) {
-              if (reviewAborter.signal.aborted) throw error;
+              if (reviewAborter.signal.aborted || error instanceof RemoteReviewEnvironmentError) throw error;
               diagnosticError = error;
               return deferredAnalysis(error);
             }
@@ -2289,6 +2435,16 @@ async function createProductionRoleRuntime(
           const analyzedPayload = async (stdout: string, reviewWorktreePath: string) => {
             diagnostics?.stage("parse");
             const parsedAnalysis = parseNativeReviewAnalysis(stdout, job.headSha, job.baseSha);
+            if (remoteResult !== undefined && remoteEvidence !== undefined) {
+              const { headSha, baseSha, mergeBaseSha } = remoteEvidence.graph;
+              if (
+                remoteResult.sourceDigest !== sha256Hex(canonicalizeJson({ headSha, baseSha, mergeBaseSha })) ||
+                remoteResult.synthesisDigest !== nativeAnalysisDigest(parsedAnalysis)
+              )
+                throw new RemoteReviewEnvironmentError(
+                  "Remote analysis provenance does not match immutable source or synthesis",
+                );
+            }
             diagnostics?.stage("citations");
             const readEvidence = async (selection: readonly string[]) => {
               reviewAborter.signal.throwIfAborted();
@@ -2298,6 +2454,7 @@ async function createProductionRoleRuntime(
                   // The cwd is the reviewed checkout and this helper is not sandboxed.
                   ...BUN_UNTRUSTED_CWD_ARGS,
                   fileURLToPath(new URL("./git-evidence-process.ts", import.meta.url)),
+                  ...(remote ? ["--git-dir", remoteEvidence!.gitDir] : []),
                   ...selection,
                 ],
                 cwd: reviewWorktreePath,
@@ -2357,6 +2514,57 @@ async function createProductionRoleRuntime(
           diagnostics?.stage("publication");
           const identity: PublicationIntentV2Identity = { ...identityBase, verdict };
           const publicationMarker = publicationMarkerV2(identity);
+          if (remoteDelivery !== undefined) {
+            const seal = options.repositories.materializePublicationIntentV2({
+              ...identity,
+              body,
+              publisherUserId: viewer.id!,
+              publisherLogin: viewer.login,
+              publisherHost: identityHost,
+              sourceSnapshotDigest,
+              acceptedSynthesisDigest,
+              nativeAuthority: {
+                jobId: job.id,
+                jobClaimToken: job.claimToken,
+                sourceSnapshotDigest,
+                acceptedSynthesisDigest,
+                bodyDigest: publicationBodyDigestV2(body),
+              },
+            });
+            reviewAborter.signal.throwIfAborted();
+            if (
+              options.repositories.readSealedNativePublicationV2({
+                ...identityBase,
+                jobId: job.id,
+                jobClaimToken: job.claimToken,
+              }) === null ||
+              !options.repositories.acceptComputeResult({
+                claimToken: job.claimToken,
+                environmentId: remoteDelivery.environmentId,
+                agentIncarnation: remoteDelivery.agentIncarnation,
+                descriptorDigest: remoteDelivery.descriptorDigest,
+                resultDigest: remoteDelivery.resultDigest,
+                sealIdentityDigest: seal.identityDigest,
+              })
+            )
+              throw new Error("Remote result acceptance lost its live claim or durable publication seal");
+            // Transport failure after this point must recover the existing seal,
+            // never run compute again or overwrite the accepted result receipt.
+            try {
+              await untilAborted(reviewAborter.signal, () => options.remoteReviewCompute!.acknowledge(remoteDelivery!));
+            } catch {
+              reviewAborter.signal.throwIfAborted();
+              const detail = {
+                phase: "publication",
+                code: "publication_prepost_transient",
+                reason: "Accepted remote result acknowledgement awaits reconnection.",
+              } as const;
+              return {
+                detail,
+                completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "publication"),
+              };
+            }
+          }
           let disposition: Extract<PublicationOutcome, { kind: "stale" }>["code"] | undefined;
           let commentReason: "self_authored" | "not_requested" | undefined;
           // The preflight reads through the review's bound gateway: an in-flight
@@ -2621,7 +2829,7 @@ async function createProductionRoleRuntime(
           if (options.seams?.createWorktree !== undefined && worktree !== undefined) {
             const cleanup = (worktree as { readonly cleanup?: () => Promise<void> }).cleanup;
             if (cleanup) await cleanup();
-          } else if (sealed === null) {
+          } else if (!remote && sealed === null) {
             const reclaim = options.repositories.controllerWorktrees.claimOwnerCleanup(custody);
             if (reclaim) {
               const reclaimed = await reclaimAuthorizedControllerWorktree({
@@ -2653,6 +2861,26 @@ async function createProductionRoleRuntime(
             component: "review_worktree_cleanup",
           });
         } finally {
+          try {
+            if (remoteEvidence !== undefined) {
+              // An aborted transport promise is not controller Git drain proof.
+              // Leave the durable generation pin intact when preparation cannot
+              // prove native descendant/output drain.
+              await options.remoteReviewCompute!.waitForAttemptPreparation(attemptId);
+              await releaseRepositoryEvidence({
+                workspaceRoot,
+                host: identityHost,
+                repository,
+                attemptId,
+                generationId: remoteEvidence.generationId,
+              });
+            }
+          } catch {
+            new StructuredLogger().error("remote review evidence cleanup failed", {
+              component: "review_evidence_cleanup",
+            });
+          }
+          jobSignal?.removeEventListener("abort", abortReview);
           activeWorktreeNames.delete(worktreeName);
         }
       }

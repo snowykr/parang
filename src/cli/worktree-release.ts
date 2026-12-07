@@ -4,6 +4,7 @@ import { ConfigError } from "../config/load.js";
 import { ControlError } from "../control/protocol.js";
 import { ControllerWorktreeCustody, type HeldControllerWorktree } from "../storage/controller-worktree-custody.js";
 import { DatabaseSchemaError, ParangDatabase } from "../storage/database.js";
+import { type HeldRemoteWorktree, RemoteWorktreeCustody } from "../storage/remote-worktree-custody.js";
 import { releaseHeldControllerWorktree } from "../workers/cleanup.js";
 import { deploymentEnvironment } from "./local-control.js";
 
@@ -59,8 +60,39 @@ async function withCustody<T>(
   }
 }
 
-export function listHeldWorktrees(shell: Environment): Promise<readonly HeldControllerWorktree[]> {
-  return withCustody(shell, async (custody, workspaceRoot) => custody.listHeldForOperator(workspaceRoot));
+async function withRemoteCustody<T>(shell: Environment, operation: (custody: RemoteWorktreeCustody) => T): Promise<T> {
+  const databasePath = deploymentEnvironment(shell).PARANG_DATABASE_PATH;
+  if (!databasePath || !isAbsolute(databasePath))
+    throw new ConfigError(
+      "PARANG_DATABASE_PATH must be an absolute path on the deployment host to manage environment custody",
+    );
+  let database: ParangDatabase;
+  try {
+    const path = await realpath(databasePath);
+    const owner = (await lstat(path)).uid;
+    if (process.getuid?.() !== undefined && process.getuid!() !== owner)
+      throw new ConfigError("worktree commands must run as the account that owns the deployment database");
+    database = ParangDatabase.openExisting(path);
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
+    throw new ControlError("UNAVAILABLE", error instanceof Error ? error.message : String(error));
+  }
+  try {
+    return operation(new RemoteWorktreeCustody(database));
+  } finally {
+    database.close();
+  }
+}
+
+export function listHeldWorktrees(
+  shell: Environment,
+  environmentId?: string,
+): Promise<readonly (HeldControllerWorktree | HeldRemoteWorktree)[]> {
+  if (environmentId !== undefined) return withRemoteCustody(shell, (custody) => custody.listHeld(environmentId));
+  return withCustody(shell, async (custody, workspaceRoot) => [
+    ...custody.listHeldForOperator(workspaceRoot).map((held) => ({ ...held, environmentId: "local" })),
+    ...(await withRemoteCustody(shell, (remote) => remote.listHeld())),
+  ]);
 }
 
 const refusals = {
@@ -78,7 +110,23 @@ const refusals = {
 export function releaseHeldWorktree(
   shell: Environment,
   checkoutName: string,
-): Promise<{ readonly checkoutName: string; readonly outcome: "reclaimed" | "gone" }> {
+  environmentId?: string,
+): Promise<
+  | { readonly checkoutName: string; readonly outcome: "reclaimed" | "gone" }
+  | {
+      readonly custodyId: string;
+      readonly environmentId: string;
+      readonly requestId: string;
+      readonly outcome: "requested";
+    }
+> {
+  if (environmentId !== undefined)
+    return withRemoteCustody(shell, (custody) => {
+      const requested = custody.requestRelease(environmentId, checkoutName);
+      if (!requested)
+        throw new ControlError("NOT_FOUND", "No held custody record in this environment has this custody ID");
+      return requested;
+    });
   return withCustody(shell, async (custody, workspaceRoot) => {
     const outcome = await releaseHeldControllerWorktree({ workspaceRoot, custody, checkoutName });
     if (outcome === "reclaimed" || outcome === "gone") return { checkoutName, outcome };

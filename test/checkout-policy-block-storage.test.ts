@@ -9,6 +9,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { CHECKOUT_POLICY_DIGEST, type ReviewCompletion } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
 function blockedAttempt(materialized = true) {
@@ -58,6 +59,7 @@ function blockedAttempt(materialized = true) {
   };
   const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, identity);
   if (!queued) throw new Error("blocked receipt fixture was not admitted");
+  markLocalReady(repositories);
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint || !job.policyDigest)
     throw new Error("blocked receipt fixture has no complete live claim");
@@ -163,6 +165,7 @@ function manualBlockWithoutRequest() {
     "manual",
   );
   if (!queued) throw new Error("manual nullable fixture requires actual admission");
+  markLocalReady(repositories);
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken || !job.evidenceEpoch || !job.ciFingerprint || !job.policyDigest)
     throw new Error("manual nullable fixture requires actual independent execution authority");
@@ -351,6 +354,7 @@ test("a real manual block with NULL request epoch remains receipt-backed BLOCKED
     expect(reader.get(job.id)).toMatchObject({ state: "QUEUED" });
     expect(reader.list({ state: "BLOCKED" })).toEqual([]);
     expect(repositories.dashboardReviewExecutions()).toEqual([expect.objectContaining({ state: "BLOCKED" })]);
+    markLocalReady(repositories);
     const retry = repositories.claimNextReviewJob();
     if (!retry?.claimToken) throw new Error("nullable blocked history requires a genuine Retry claim");
     expect(retry.id).toBe(job.id);
@@ -400,6 +404,7 @@ test.each([
       descriptions: database.sqlite.query("SELECT * FROM review_description_snapshots ORDER BY rowid").all(),
       requests: database.sqlite.query("SELECT * FROM review_requests ORDER BY rowid").all(),
     }).toEqual(before);
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(createControlReviewReader(database).get(job.id)).toMatchObject({ state: "BLOCKED" });
   } finally {
@@ -637,6 +642,7 @@ test.each([
       true,
     );
     expect(admitted).toBeNull();
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(rows(database, "review_jobs")).toEqual(originalJobs);
     expect(rows(database, "review_checkout_policy_blocks_v1")).toEqual(originalReceipts);
@@ -671,6 +677,7 @@ test("automatic description reconciliation cannot bypass a genuine checkout bloc
       }),
     ).toEqual({ outcome: "not_admitted" });
     expect(rows(database, "review_jobs")).toEqual(before);
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -718,6 +725,7 @@ test("explicit Retry remains CI-exempt and preserves the original blocked execut
       ),
     ).toBe("requeued");
     expect(repositories.dashboardReviewExecutions()).toEqual([expect.objectContaining({ state: "BLOCKED" })]);
+    markLocalReady(repositories);
     const retried = repositories.claimNextReviewJob();
     expect(retried).toMatchObject({ state: "RUNNING", requestAuthority: "manual" });
     expect(retried!.claimToken).not.toBe(job.claimToken);
@@ -744,6 +752,7 @@ test("a new head follows ordinary admission without erasing the old blocked rece
     });
     const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, identity);
     expect(queued).toMatchObject({ state: "QUEUED", headSha });
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).toMatchObject({ state: "RUNNING", headSha });
     expect(rows(database, "review_checkout_policy_blocks_v1")).toHaveLength(1);
   } finally {
@@ -758,6 +767,7 @@ test.each([
   const { database, repositories, job, custody, completion } = blockedAttempt(false);
   try {
     expect(repositories.requeueInterruptedReviewJob(job.id, job.claimToken!, { code: "claim_cancelled" })).toBe(true);
+    markLocalReady(repositories);
     const running = runOneReview(repositories, async (claimed) => {
       if (!claimed.claimToken) throw new Error("fixture claim is absent");
       const checkoutName = controllerWorktreeName({
@@ -991,6 +1001,7 @@ test.each(["stop", "completion", "manual_retry"] as const)("blocked card retains
       expect(repositories.dashboardStatus().cards).toEqual([
         expect.objectContaining({ kind: "QUEUED", tag: "QUEUED" }),
       ]);
+      markLocalReady(repositories);
       const retry = repositories.claimNextReviewJob()!;
       if (
         !retry.claimToken ||

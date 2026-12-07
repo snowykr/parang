@@ -37,7 +37,6 @@ function emptyStatus(): DashboardStatus {
     waitingForCi: [],
     completedReviews: [],
     queueDepth: 0,
-    concurrency: { target: 1, active: 0 },
   };
 }
 
@@ -48,8 +47,6 @@ async function dashboardScript(): Promise<string> {
     cancel: async (): Promise<"cancelled"> => "cancelled",
     dismissMerged: () => "dismissed",
     dismissCompleted: () => "dismissed",
-    concurrency: () => ({ target: 1, active: 0 }),
-    setConcurrency: (target) => ({ target, active: 0 }),
   };
   const page = await (await createDashboardHandler({ controls })(new Request("http://localhost/dashboard"))).text();
   const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
@@ -116,6 +113,185 @@ async function makeHarness(): Promise<DashboardScriptHarness> {
     refresh: makeRefresh(source, state, stopDialog, dismissDialog, (status) => drawn.push(status), call, say),
   };
 }
+
+test("environment saves preserve edits typed during requests and conflict responses", async () => {
+  const script = await dashboardScript();
+  const start = script.indexOf("async function environmentMutation("),
+    end = script.indexOf("function renderEnvironment(", start);
+  const pending: Deferred<unknown>[] = [],
+    messages: string[] = [];
+  const harness = new Function(
+    "call",
+    "jsonOptions",
+    "say",
+    "$",
+    "refreshEnvironments",
+    `let environmentSequence=0,environmentEditSequence=1,environmentEditing=true;const environmentDirty=new Set(['local']);${script.slice(start, end)};return {mutate:environmentMutation,type:()=>environmentEditSequence++,dirty:()=>environmentDirty.has('local')};`,
+  )(
+    () => {
+      const request = deferred<unknown>();
+      pending.push(request);
+      return request.promise;
+    },
+    (value: unknown) => value,
+    (_: unknown, text: string) => messages.push(text),
+    () => ({}),
+    async () => {},
+  );
+  const save = harness.mutate({ action: "update", id: "local", expectedRevision: 2, patch: { laneLimit: 4 } }, "local");
+  harness.type();
+  pending[0]!.resolve({ status: "updated" });
+  expect(await save).toBeTrue();
+  expect(harness.dirty()).toBeTrue();
+  const stale = harness.mutate(
+    { action: "update", id: "local", expectedRevision: 2, patch: { laneLimit: 5 } },
+    "local",
+  );
+  pending[1]!.reject(new Error("Worker settings changed. Reload saved settings."));
+  expect(await stale).toBeFalse();
+  expect(harness.dirty()).toBeTrue();
+  expect(messages.at(-1)).toContain("Reload saved settings");
+});
+
+test("environment polling rejects stale replies and preserves dirty form nodes while updating truthful totals", async () => {
+  const script = await dashboardScript();
+  const start = script.indexOf("async function refreshEnvironments("),
+    end = script.indexOf("function manageWorkers()", start);
+  const pending: Deferred<unknown>[] = [],
+    rendered: unknown[] = [],
+    errors: string[] = [];
+  const nodes = new Map(
+    ["environment-summary", "environment-hold", "environment-message", "environment-draft", "environments"].map(
+      (id) => [id, { textContent: "", replaceChildren: (...rows: unknown[]) => rendered.push(rows) }],
+    ),
+  );
+  const harness = new Function(
+    "call",
+    "$",
+    "say",
+    "renderEnvironment",
+    "environmentSummary",
+    "state",
+    `let environmentSequence=0,environmentInFlight=0,environmentEditing=false,environmentSnapshot=null;${script.slice(start, end)};return {refreshEnvironments,dirty:()=>{environmentEditing=true}};`,
+  )(
+    () => {
+      const request = deferred<unknown>();
+      pending.push(request);
+      return request.promise;
+    },
+    (id: string) => nodes.get(id),
+    (_: unknown, text: string) => errors.push(text),
+    (row: unknown) => row,
+    (value: { total: string }) => value.total,
+    { busy: 0 },
+  );
+  const old = harness.refreshEnvironments();
+  await harness.refreshEnvironments();
+  expect(pending).toHaveLength(1);
+  const newer = harness.refreshEnvironments(true);
+  pending[1]!.resolve({
+    environments: [{ id: "new" }],
+    total: "0 online / 8 configured",
+    admissionHold: { held: true, reasons: ["update"] },
+  });
+  await newer;
+  pending[0]!.resolve({
+    environments: [{ id: "old" }],
+    total: "8 online",
+    admissionHold: { held: false, reasons: [] },
+  });
+  await old;
+  expect(rendered).toEqual([[{ id: "new" }]]);
+  expect(nodes.get("environment-summary")!.textContent).toBe("0 online / 8 configured");
+  expect(nodes.get("environment-hold")!.textContent).toContain("update");
+  harness.dirty();
+  const edited = harness.refreshEnvironments(true);
+  pending[2]!.resolve({
+    environments: [{ id: "would-replace-draft" }],
+    total: "3 online / 8 configured",
+    admissionHold: { held: false, reasons: [] },
+  });
+  await edited;
+  expect(rendered).toHaveLength(1);
+  expect(nodes.get("environment-summary")!.textContent).toBe("3 online / 8 configured");
+  expect(errors).toEqual([]);
+});
+
+test("environment cards distinguish disabled/offline capacity and restrict Local actions", async () => {
+  const script = await dashboardScript();
+  const start = script.indexOf("function environmentSummary("),
+    end = script.indexOf("async function refreshEnvironments(", start);
+  class Element {
+    children: Element[] = [];
+    textContent = "";
+    value = "";
+    checked = false;
+    disabled = false;
+    className = "";
+    name = "";
+    type = "";
+    append(...nodes: Element[]) {
+      this.children.push(...nodes);
+    }
+  }
+  const make = new Function("document", `${script.slice(start, end)};return {renderEnvironment,environmentSummary};`)({
+    createElement: () => new Element(),
+  });
+  const local = {
+    id: "local",
+    label: "Local",
+    kind: "local",
+    enabled: false,
+    laneLimit: 3,
+    priority: 0,
+    revision: 2,
+    configuredLanes: 3,
+    onlineLanes: 0,
+    availableLanes: 0,
+    running: 2,
+    reserved: 1,
+    unresolved: 0,
+    status: "offline",
+    connection: null,
+    lastContact: null,
+    diagnostic: "Start parang-review-worker",
+    pinnedHostKey: null,
+    hostKeyCandidate: null,
+  };
+  const all = (node: Element): Element[] => [node, ...node.children.flatMap(all)];
+  const localNodes = all(make.renderEnvironment(local, { held: true, reasons: ["local_confirmation"] }));
+  const localButtons = localNodes.filter((node) => node.type === "button").map((node) => node.textContent);
+  expect(localButtons).toContain("Confirm local capacity");
+  for (const forbidden of ["Test connection", "Retry", "Remove", "Approve host key"])
+    expect(localButtons).not.toContain(forbidden);
+  expect(localNodes.find((node) => node.textContent.startsWith("Disabled"))!.textContent).toContain(
+    "0 ready / 0 available",
+  );
+  expect(localNodes.find((node) => node.textContent.startsWith("Disabled"))!.textContent).toContain(
+    "offline · draining",
+  );
+  const remote = {
+    ...local,
+    id: "remote",
+    label: "<img onerror=alert(1)>",
+    kind: "ssh",
+    enabled: true,
+    configuredLanes: 5,
+    laneLimit: 5,
+    running: 1,
+    reserved: 0,
+    unresolved: 2,
+    connection: { host: "worker", executionMode: "auto" },
+    hostKeyCandidate: { fingerprint: "SHA256:pending" },
+  };
+  const remoteNodes = all(make.renderEnvironment(remote, { held: false, reasons: [] }));
+  expect(remoteNodes.find((node) => node.textContent === "Remove")!.disabled).toBeTrue();
+  expect(remoteNodes.some((node) => node.textContent === "Approve host key")).toBeTrue();
+  expect(remoteNodes.some((node) => node.textContent === "<img onerror=alert(1)> · SSH")).toBeTrue();
+  expect(make.environmentSummary({ environments: [local, remote] })).toBe(
+    "Review lanes: 0 online / 8 configured · 3 running · 0 available · 1 reserved · 2 unresolved",
+  );
+});
 
 test("dashboard refresh keeps the newest status when requests resolve in reverse order", async () => {
   const harness = await makeHarness();
