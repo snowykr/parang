@@ -48,11 +48,14 @@ interface Remote {
   listedDraft?: boolean;
   /** What PR reads return; defaults to the listing. */
   remoteBase?: string;
+  remoteRequested?: boolean;
   remoteDraft?: boolean;
   remoteState?: string;
   body?: string;
   /** Runs once, when this PR is first read. */
   onFirstRead?: () => void;
+  /** The listing's `updated_at`, which any comment bumps. */
+  updatedAt?: string;
 }
 
 type Kind = "list" | "user" | "pr_view" | "graphql" | "check_run" | "reviews" | "timeline";
@@ -87,6 +90,7 @@ async function world(pulls: Record<number, Remote>) {
           base: { sha: pull.listedBase ?? BASE },
           requested_reviewers: pull.requested ? [{ login: "reviewer" }] : [],
           draft: pull.listedDraft === true,
+          updated_at: pull.updatedAt ?? "2026-12-01T00:00:00Z",
         })),
       );
     }
@@ -110,7 +114,7 @@ async function world(pulls: Record<number, Remote>) {
       return ok({
         number,
         author: { login: pull.author },
-        reviewRequests: pull.requested ? [{ __typename: "User", login: "reviewer" }] : [],
+        reviewRequests: (pull.remoteRequested ?? pull.requested) ? [{ __typename: "User", login: "reviewer" }] : [],
         headRefOid: sha,
         baseRefOid: pull.remoteBase ?? pull.listedBase ?? BASE,
         baseRefName: "main",
@@ -634,6 +638,166 @@ test("a newer-head request cleared after its PR was skipped is restored and admi
     w.repositories.setDashboardConcurrencyTarget(2);
     const claimed = [w.repositories.claimNextReviewJob(), w.repositories.claimNextReviewJob()];
     expect(claimed.map((job) => job?.headSha)).toContain(head(90));
+  } finally {
+    w.database.close();
+  }
+});
+
+/** One discovery pass as the lifecycle makes it, with the listing it last applied. */
+const discoveryPass = async (
+  w: Awaited<ReturnType<typeof world>>,
+  full: boolean,
+  previous?: ReadonlyMap<number, string>,
+) => {
+  const pass = {
+    full,
+    ...(previous === undefined ? {} : { previous }),
+    unchanged: new Set<string>(),
+    listing: new Map<number, string>(),
+    moved: new Set<number>(),
+  };
+  w.reset();
+  const discovered = outcome(await w.runtime.discoverOpenPullRequests!(configured, pass));
+  return { discovered, unchanged: [...pass.unchanged], listing: pass.listing, moved: [...pass.moved] };
+};
+
+// A push, or a changed base, between the listing and the read says nothing about the request.
+test.each([
+  ["a requested pull request whose head moved", "contributor", { remoteHead: head(40) }],
+  ["a requested pull request whose base moved", "contributor", { remoteBase: "c".repeat(40) }],
+  ["the account's own pull request whose base moved", "reviewer", { remoteBase: "c".repeat(40) }],
+] as const)("%s after the listing is neither requested nor gone, and the next pass reads it again", async (_, author, change) => {
+  const requested = author !== "reviewer";
+  const requestAuthority = requested ? "assignment" : "auto_self";
+  const pulls: Record<number, Remote> = {
+    4: { author, requested, listedHead: head(4), failing: false },
+    5: { author, requested, listedHead: head(5), failing: false },
+  };
+  const w = await world(pulls);
+  try {
+    const first = await discoveryPass(w, true);
+    expect(first.discovered).toEqual([
+      { pullRequestNumber: 4, headSha: head(4), requestAuthority },
+      { pullRequestNumber: 5, headSha: head(5), requestAuthority },
+    ]);
+    expect(first.moved).toEqual([]);
+    Object.assign(pulls[4]!, change);
+    const raced = await discoveryPass(w, true, first.listing);
+    expect(raced.discovered).toEqual([{ pullRequestNumber: 5, headSha: head(5), requestAuthority }]);
+    expect(raced.moved).toEqual([4]);
+    expect([...raced.listing.keys()]).toEqual([5]);
+    // The listing still lags. Nothing listed has changed, and the pull request is read all the same.
+    const lagging = await discoveryPass(w, false, raced.listing);
+    expect(w.readNumbers()).toEqual([4]);
+    expect(lagging).toMatchObject({ discovered: [], moved: [4], unchanged: [`5:${head(5)}`] });
+    expect([...lagging.listing.keys()]).toEqual([5]);
+    // The listing has caught up.
+    if ("remoteHead" in change) pulls[4]!.listedHead = change.remoteHead;
+    else pulls[4]!.listedBase = change.remoteBase;
+    const settled = await discoveryPass(w, false, lagging.listing);
+    expect(settled.discovered).toEqual([{ pullRequestNumber: 4, headSha: pulls[4]!.listedHead, requestAuthority }]);
+    expect(settled.moved).toEqual([]);
+    expect([...settled.listing.keys()]).toEqual([4, 5]);
+    // And a pass after that has nothing to read.
+    expect(await discoveryPass(w, false, settled.listing)).toMatchObject({ discovered: [], moved: [] });
+    expect(w.readNumbers()).toEqual([]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test.each([
+  ["closed", { remoteState: "CLOSED" }],
+  ["closed after a push", { remoteState: "CLOSED", remoteHead: head(40) }],
+  ["a draft", { remoteDraft: true }],
+  ["a draft against a base that moved", { remoteDraft: true, remoteBase: "c".repeat(40) }],
+  ["no longer asking the reviewer", { remoteRequested: false }],
+  ["no longer asking the reviewer, after a push", { remoteRequested: false, remoteHead: head(40) }],
+  ["no longer asking the reviewer, against a base that moved", { remoteRequested: false, remoteBase: "c".repeat(40) }],
+] as const)("a requested pull request the read finds %s is gone, not moved", async (_, change) => {
+  const pulls: Record<number, Remote> = {
+    4: { author: "contributor", requested: true, listedHead: head(4), failing: false },
+  };
+  const w = await world(pulls);
+  try {
+    const first = await discoveryPass(w, true);
+    expect(first.discovered).toHaveLength(1);
+    Object.assign(pulls[4]!, change);
+    const next = await discoveryPass(w, true, first.listing);
+    expect(next).toMatchObject({ discovered: [], moved: [] });
+    expect([...next.listing.keys()]).toEqual([4]);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a comment that bumps a PR's updated_at costs a light pass no read and never loops", async () => {
+  const pull: Remote = { author: "contributor", requested: true, listedHead: head(4), failing: true };
+  const w = await world({ 4: pull });
+  try {
+    const light = async (previous?: ReadonlyMap<number, string>) => {
+      const listing = new Map<number, string>();
+      const unchanged = new Set<string>();
+      const discovered = await w.runtime.discoverOpenPullRequests!(configured, {
+        full: false,
+        ...(previous === undefined ? {} : { previous }),
+        unchanged,
+        listing,
+        moved: new Set(),
+      });
+      return { discovered, listing, unchanged };
+    };
+    const first = await light();
+    expect(outcome(first.discovered)).toEqual([
+      { pullRequestNumber: 4, headSha: head(4), requestAuthority: "assignment" },
+    ]);
+    expect(w.tally()).toEqual({ list: 1, pr_view: 1, reviews: 1, timeline: 1 });
+    let previous: ReadonlyMap<number, string> = first.listing;
+    // Each pass posts or edits a PR notice, which bumps updated_at; the next pass lists only.
+    for (const updatedAt of ["2026-12-06T05:46:00Z", "2026-12-06T05:47:00Z", "2026-12-06T05:48:00Z"]) {
+      w.reset();
+      pull.updatedAt = updatedAt;
+      const next = await light(previous);
+      expect(w.tally()).toEqual({ list: 1 });
+      expect(next.discovered).toEqual([]);
+      expect([...next.unchanged]).toEqual([`4:${head(4)}`]);
+      expect(next.listing).toEqual(first.listing);
+      previous = next.listing;
+    }
+  } finally {
+    w.database.close();
+  }
+});
+
+test.each([
+  "refreshCi",
+  "refreshCiBatch",
+] as const)("a real %s read stores the failing check names a CI-failed notice reports", async (read) => {
+  const w = await world({ 4: { author: "contributor", requested: true, listedHead: head(4), failing: true } });
+  try {
+    const [request] = await w.runtime.discoverOpenPullRequests!(configured);
+    w.repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 4,
+      headSha: head(4),
+      source: "poll",
+      requestAuthority: "assignment",
+      requestEpoch: request!.requestEpoch!,
+    });
+    const observation =
+      read === "refreshCi"
+        ? await w.runtime.refreshCi(configured, 4, head(4))
+        : (await w.runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 4, headSha: head(4) }])).get(
+            `4:${head(4)}`,
+          );
+    expect(observation).toMatchObject({ status: "FAILED", failedChecks: [{ name: "CI" }] });
+    processCiObservation(w.repositories, observation!);
+    expect(
+      w.database.sqlite.query("SELECT failed_checks_json FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+    ).toEqual({ failed_checks_json: JSON.stringify({ names: ["CI"], total: 1 }) });
+    expect(w.repositories.pullRequestNoticeSubjects()).toMatchObject([
+      { pullRequestNumber: 4, failing: { headSha: head(4), checks: { names: ["CI"], total: 1 } } },
+    ]);
   } finally {
     w.database.close();
   }

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +23,27 @@ const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
+
+const COMPLETED_REVIEW_DISPLAY_TRIGGERS = [
+  "completed_review_snapshots_mergeability_display_insert",
+  "completed_review_snapshots_mergeability_display_delete",
+] as const;
+/** Undoes migration 105 on a database at today's schema: its two notice flags gone. */
+const UNDO_V105_SQL = [
+  "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN no_checks;",
+  "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN mergeable;",
+].join("\n");
+/** Undoes migration 104 on a database at schema 104: migration 100's two triggers back, the expiry column gone. */
+const UNDO_V104_SQL = [
+  ...COMPLETED_REVIEW_DISPLAY_TRIGGERS.map((name) => {
+    const original = migrations
+      .find(({ version }) => version === 100)!
+      .sql.match(new RegExp(`CREATE TRIGGER ${name} [\\s\\S]*?\\bEND;`));
+    if (!original) throw new Error(`migration 100 creates ${name}`);
+    return `DROP TRIGGER ${name}; ${original[0]}`;
+  }),
+  "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN expires_at;",
+].join("\n");
 
 test("latest schema has no independent self-review comment permission", () => {
   const database = new ParangDatabase(":memory:");
@@ -221,20 +242,27 @@ for (const failUpgrade of [false, true]) {
           repositoriesBefore.map(({ comment_on_self_review: _removed, ...row }) => row),
         );
         expect(() => database!.sqlite.query("SELECT comment_on_self_review FROM repositories").all()).toThrow();
-        expect(new Repositories(database).getRepository(repositoryId)).toMatchObject({
-          autoSelfReview: false,
-          enabled: false,
-          listed: false,
-          defaultBranch: "trunk",
-          reviewConfigId,
-          policyDigest: identity.policyDigest,
-          githubHost: "github.com",
-          requirePassedCi: true,
-          requiredCiChecks: ["Build"],
-          useWebhook: true,
-          ciSource: "graphql_status_check_rollup",
-          webhookId: 42,
-          webhookUrl: "https://parang.example/hook",
+        // Read the v97 row directly: today's repository code also reads v103's switch.
+        expect(
+          database.sqlite
+            .query(
+              "SELECT auto_self_review, enabled, listed, default_branch, review_config_id, policy_digest, github_host, require_passed_ci, required_ci_checks, use_webhook, ci_source, webhook_id, webhook_url FROM repositories WHERE id = ?",
+            )
+            .get(repositoryId),
+        ).toEqual({
+          auto_self_review: 0,
+          enabled: 0,
+          listed: 0,
+          default_branch: "trunk",
+          review_config_id: reviewConfigId,
+          policy_digest: identity.policyDigest,
+          github_host: "github.com",
+          require_passed_ci: 1,
+          required_ci_checks: JSON.stringify(["Build"]),
+          use_webhook: 1,
+          ci_source: "graphql_status_check_rollup",
+          webhook_id: 42,
+          webhook_url: "https://parang.example/hook",
         });
         expect(
           database.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 96 ORDER BY version").all(),
@@ -364,6 +392,8 @@ test("v94-v96 enable existing rows without admission and preserve native jobs an
         migrated.sqlite.exec("UPDATE review_jobs SET request_authority='invalid' WHERE id='manual'"),
       ).toThrow();
       expect(() => migrated.sqlite.exec("UPDATE repositories SET auto_self_review=2 WHERE id='listed'")).toThrow();
+      // Today's repository code also reads v103's switch; it is dropped again before the upgrade below.
+      migrated.sqlite.exec("ALTER TABLE repositories ADD COLUMN pr_notices INTEGER NOT NULL DEFAULT 1");
       const repositories = new Repositories(migrated);
       const listed = repositories.getRepository("listed")!;
       repositories.upsertRepository({ ...listed, autoSelfReview: false });
@@ -382,6 +412,7 @@ test("v94-v96 enable existing rows without admission and preserve native jobs an
         }),
       ).toBe(true);
       expect(repositories.getRepository("new")?.autoSelfReview).toBe(true);
+      migrated.sqlite.exec("ALTER TABLE repositories DROP COLUMN pr_notices");
       jobsBeforeLatest = migrated.sqlite.query("SELECT rowid, * FROM review_jobs ORDER BY id").all();
     } finally {
       migrated.close();
@@ -1618,6 +1649,7 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         review_config_id: null,
         policy_digest: null,
         ci_approval_waiting: 0,
+        failed_checks_json: null,
       });
       const repositories = new Repositories(migrated);
       repositories.upsertReviewRequest({
@@ -1697,10 +1729,14 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
     const migrated = new ParangDatabase(path);
     try {
       expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 102,
+        version: SCHEMA_VERSION,
       });
       expect(migrated.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(
-        snapshotsBefore.map((row) => ({ ...(row as Record<string, unknown>), ci_approval_waiting: 0 })),
+        snapshotsBefore.map((row) => ({
+          ...(row as Record<string, unknown>),
+          ci_approval_waiting: 0,
+          failed_checks_json: null,
+        })),
       );
       const repositories = new Repositories(migrated);
       repositories.upsertReviewRequest({
@@ -2108,9 +2144,13 @@ test("v101 keeps only the first and last row of each run of identical completed-
         );
       before = readers(seeded);
       expect(readers(seeded)).toEqual(before);
-      // The seeded history is a v100 database: v101 has no DDL; undo v102's column.
+      // The seeded history is a v100 database: v101 has no DDL; undo the objects of v102 to v105.
       seeded.sqlite.exec(
-        "ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting; DELETE FROM schema_migrations WHERE version >= 101",
+        `${UNDO_V105_SQL}
+        ${UNDO_V104_SQL}
+        DROP TABLE pull_request_notices_v1; ALTER TABLE repositories DROP COLUMN pr_notices;
+        ALTER TABLE ci_snapshots DROP COLUMN failed_checks_json; ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting;
+        DELETE FROM schema_migrations WHERE version >= 101`,
       );
     } finally {
       seeded.close();
@@ -2222,7 +2262,11 @@ test("v101 keeps an observation that differs in one field from its neighbours an
       row("rowid-1", 200, "2026-11-01T00:02:00.000Z", approved);
       row("rowid-2", 200, "2026-11-01T00:01:00.000Z", approved);
       seeded.sqlite.exec(
-        "ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting; DELETE FROM schema_migrations WHERE version >= 101",
+        `${UNDO_V105_SQL}
+        ${UNDO_V104_SQL}
+        DROP TABLE pull_request_notices_v1; ALTER TABLE repositories DROP COLUMN pr_notices;
+        ALTER TABLE ci_snapshots DROP COLUMN failed_checks_json; ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting;
+        DELETE FROM schema_migrations WHERE version >= 101`,
       );
     } finally {
       seeded.close();
@@ -2243,6 +2287,228 @@ test("v101 keeps an observation that differs in one field from its neighbours an
       migrated.close();
     }
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v104 leaves existing display rows without an expiry and makes only the completed-review insert and delete triggers conditional", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v104-display-lifetime-migration-"));
+  const path = join(root, "parang.sqlite");
+  const policyDigest = "f".repeat(64);
+  const observedAt = "2026-12-05T00:00:00.000Z";
+  // A requested pull request that the reviewer has not reviewed, as SQL every schema since v100 accepts.
+  const seed = (sqlite: Database): void => {
+    sqlite
+      .query(
+        "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, policy_digest, github_host, created_at, updated_at) VALUES (?, 'github', 'acme/v104', 'acme', 'v104', 'main', 1, 1, ?, ?, 'github.com', ?, ?)",
+      )
+      .run(repositoryId, reviewConfigId, policyDigest, timestamp, timestamp);
+    sqlite
+      .query(
+        "INSERT INTO review_requests (repository_id, pull_request_number, head_sha, requested_at, source, observed_at, request_epoch, request_authority) VALUES (?, 7, ?, ?, 'poll', ?, ?, 'assignment')",
+      )
+      .run(repositoryId, headSha, timestamp, timestamp, timestamp);
+  };
+  const notReviewed = (sqlite: Database, id: string, staleReason = "not_resolved"): void => {
+    sqlite
+      .query(
+        "INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, stale_reason, observed_at) VALUES (?, ?, 7, ?, 'STALE', ?, ?)",
+      )
+      .run(id, repositoryId, headSha, staleReason, observedAt);
+  };
+  const triggers = (sqlite: Database) =>
+    new Map(
+      sqlite
+        .query<{ name: string; sql: string }, []>("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+        .all()
+        .map(({ name, sql }) => [name, sql]),
+    );
+  const columns = (sqlite: Database) =>
+    sqlite
+      .query<{ name: string }, []>("PRAGMA table_info(pull_request_mergeability_display_v1)")
+      .all()
+      .map(({ name }) => name);
+  const display = (sqlite: Database) =>
+    sqlite.query<Record<string, unknown>, []>("SELECT * FROM pull_request_mergeability_display_v1").all();
+  setSystemTime(new Date(observedAt));
+  try {
+    // What today's code calls the waiting authority of that request: the digest a daemon of v103 stored.
+    const twin = new ParangDatabase(":memory:");
+    let authorityDigest: string;
+    try {
+      seed(twin.sqlite);
+      notReviewed(twin.sqlite, "v103-first");
+      const authority = new Repositories(twin).captureWaitingMergeabilityAuthority(repositoryId, 7, headSha);
+      if (!authority) throw new Error("expected the request to be a waiting display candidate");
+      authorityDigest = authority.authorityDigest;
+    } finally {
+      twin.close();
+    }
+
+    const legacy = new Database(path, { create: true, strict: true });
+    let displayBefore: Record<string, unknown>[] = [];
+    let triggersBefore = new Map<string, string>();
+    let columnsBefore: string[] = [];
+    try {
+      legacy.exec("BEGIN IMMEDIATE");
+      legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+      for (const migration of migrations.filter((candidate) => candidate.version <= 103)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy
+          .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+          .run(migration.version, timestamp);
+      }
+      seed(legacy);
+      notReviewed(legacy, "v103-first");
+      // The conflict a v103 daemon committed for the request.
+      legacy
+        .query(`UPDATE pull_request_mergeability_display_v1 SET display_cursor = ?, authority_digest = ?, head_sha = ?,
+          base_sha = ?, mergeability = 'CONFLICTING', observed_at = ?, committed_at = ?, changed_at = ?, commit_order = 1
+          WHERE repository_id = ? AND pull_request_number = 7`)
+        .run("e".repeat(32), authorityDigest, headSha, baseSha, observedAt, observedAt, observedAt, repositoryId);
+      // On v103 even an identical observation invalidated the row.
+      legacy.exec("SAVEPOINT v103_trigger");
+      notReviewed(legacy, "v103-identical");
+      expect(display(legacy)).toMatchObject([{ mergeability: null, committed_at: null }]);
+      legacy.exec("ROLLBACK TO v103_trigger; RELEASE v103_trigger");
+      displayBefore = display(legacy);
+      expect(displayBefore).toMatchObject([{ mergeability: "CONFLICTING", observed_at: observedAt }]);
+      triggersBefore = triggers(legacy);
+      columnsBefore = columns(legacy);
+      legacy.exec("COMMIT");
+    } finally {
+      legacy.close();
+    }
+
+    const migrated = new ParangDatabase(path);
+    try {
+      const sqlite = migrated.sqlite;
+      expect(sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+      // Migration 105 then adds its two flags, 0 on every existing row.
+      expect(columns(sqlite)).toEqual([...columnsBefore, "expires_at", "mergeable", "no_checks"]);
+      expect(display(sqlite)).toEqual(
+        displayBefore.map((row) => ({ ...row, expires_at: null, mergeable: 0, no_checks: 0 })),
+      );
+
+      // Only the two triggers changed, and only by their condition.
+      const triggersAfter = triggers(sqlite);
+      expect([...triggersAfter.keys()].sort()).toEqual([...triggersBefore.keys()].sort());
+      for (const [name, sql] of triggersBefore)
+        if (!COMPLETED_REVIEW_DISPLAY_TRIGGERS.includes(name as (typeof COMPLETED_REVIEW_DISPLAY_TRIGGERS)[number]))
+          expect({ name, sql: triggersAfter.get(name) }).toEqual({ name, sql });
+      const observation = (row: string) =>
+        `json_array(${[
+          "head_sha",
+          "status",
+          "review_state",
+          "stale_reason",
+          "submitted_at",
+          "verified_comment_review",
+          "request_epoch",
+          "publisher_user_id",
+          "github_host",
+        ]
+          .map((column) => `${row}.${column}`)
+          .join(", ")})`;
+      const neighbour = (row: string, side: "older" | "newer") =>
+        `(SELECT ${side === "older" ? "MAX" : "MIN"}(${side}.rowid) FROM completed_review_snapshots AS ${side} ` +
+        `WHERE ${side}.repository_id = ${row}.repository_id AND ${side}.pull_request_number = ${row}.pull_request_number ` +
+        `AND ${side}.rowid ${side === "older" ? "<" : ">"} ${row}.rowid)`;
+      const parts = (sql: string | undefined) => {
+        const [, event, condition, body] = (sql ?? "")
+          .replace(/\s+/g, " ")
+          .match(/^(.*?) (?:(WHEN .*?) )?(BEGIN .*)$/)!;
+        return { event, condition, body };
+      };
+      const [insertTrigger, deleteTrigger] = COMPLETED_REVIEW_DISPLAY_TRIGGERS;
+      expect(parts(triggersAfter.get(insertTrigger))).toEqual({
+        ...parts(triggersBefore.get(insertTrigger)),
+        condition:
+          "WHEN NOT EXISTS (SELECT 1 FROM completed_review_snapshots AS neighbour " +
+          `WHERE neighbour.rowid = ${neighbour("NEW", "older")} ` +
+          `AND ${observation("neighbour")} = ${observation("NEW")})`,
+      });
+      expect(parts(triggersAfter.get(deleteTrigger))).toEqual({
+        ...parts(triggersBefore.get(deleteTrigger)),
+        condition:
+          "WHEN NOT EXISTS (SELECT 1 FROM completed_review_snapshots AS neighbour " +
+          `WHERE neighbour.rowid IN (${neighbour("OLD", "older")}, ${neighbour("OLD", "newer")}) ` +
+          `AND ${observation("neighbour")} = ${observation("OLD")})`,
+      });
+      expect(parts(triggersBefore.get(insertTrigger)).condition).toBeUndefined();
+      expect(parts(triggersBefore.get(deleteTrigger)).condition).toBeUndefined();
+
+      // The row a v103 daemon committed has no expiry: it stays current for the commit freshness.
+      const repositories = new Repositories(migrated);
+      const kind = () => repositories.dashboardStatus().cards.map((card) => card.kind);
+      expect(kind()).toEqual(["CONFLICTING"]);
+      setSystemTime(new Date(Date.parse(observedAt) + 120_000 - 1));
+      expect(kind()).toEqual(["CONFLICTING"]);
+      setSystemTime(new Date(Date.parse(observedAt) + 120_000));
+      expect(kind()).toEqual(["REQUESTED_AWAITING_CI"]);
+      setSystemTime(new Date(observedAt));
+
+      // An identical observation and its compaction no longer touch the row; a differing one does.
+      const committed = display(sqlite);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        status: "STALE",
+        staleReason: "not_resolved",
+      });
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        status: "STALE",
+        staleReason: "not_resolved",
+      });
+      expect(sqlite.query("SELECT COUNT(*) AS rows FROM completed_review_snapshots").get()).toEqual({ rows: 2 });
+      expect(display(sqlite)).toEqual(committed);
+      // A commit of today's daemon stamps the row.
+      const authority = repositories.captureWaitingMergeabilityAuthority(repositoryId, 7, headSha);
+      if (!authority) throw new Error("expected the migrated request to be a waiting display candidate");
+      expect(
+        repositories.commitWaitingMergeabilityIfCurrent(
+          authority,
+          { headSha, baseSha, mergeability: "CONFLICTING", observedAt },
+          480_000,
+        ),
+      ).toBe("applied");
+      expect(display(sqlite)).toMatchObject([
+        { mergeability: "CONFLICTING", expires_at: new Date(Date.parse(observedAt) + 480_000).toISOString() },
+      ]);
+      notReviewed(sqlite, "v104-differing", "dismissed");
+      expect(display(sqlite)).toMatchObject([{ mergeability: null, committed_at: null }]);
+      // The expiry is a time or nothing; every write of the row still needs a new cursor.
+      const stamp = (value: string) =>
+        sqlite
+          .query(
+            "UPDATE pull_request_mergeability_display_v1 SET display_cursor = lower(hex(randomblob(16))), expires_at = ?",
+          )
+          .run(value);
+      expect(() => stamp("soon")).toThrow(/CHECK constraint failed/);
+      stamp("2026-12-05T00:08:00.000Z");
+      expect(display(sqlite)).toMatchObject([{ expires_at: "2026-12-05T00:08:00.000Z" }]);
+      expect(sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+
+      // The undo that the fixtures of older schemas apply restores v103's triggers and columns.
+      sqlite.exec(`${UNDO_V105_SQL}\n${UNDO_V104_SQL}`);
+      expect(columns(sqlite)).toEqual(columnsBefore);
+      const normalized = (map: Map<string, string>) =>
+        [...map].map(([name, sql]) => [name, sql.replace(/\s+/g, " ")]).sort();
+      expect(normalized(triggers(sqlite))).toEqual(normalized(triggersBefore));
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    setSystemTime();
     await rm(root, { recursive: true, force: true });
   }
 });

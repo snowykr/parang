@@ -113,6 +113,7 @@ export function parseRepository(value: unknown): RepositoryConfig {
       "requirePassedCi",
       "requiredCiChecks",
       "autoSelfReview",
+      "prNotices",
     ],
     path,
   );
@@ -131,6 +132,8 @@ export function parseRepository(value: unknown): RepositoryConfig {
   const autoSelfReview = value.autoSelfReview;
   if (autoSelfReview !== undefined && typeof autoSelfReview !== "boolean")
     format(`${path}.autoSelfReview`, "must be a boolean");
+  const prNotices = value.prNotices;
+  if (prNotices !== undefined && typeof prNotices !== "boolean") format(`${path}.prNotices`, "must be a boolean");
   const requiredCiChecks = value.requiredCiChecks;
   if (
     requiredCiChecks !== undefined &&
@@ -158,6 +161,7 @@ export function parseRepository(value: unknown): RepositoryConfig {
     requirePassedCi: requirePassedCi !== false,
     requiredCiChecks: requiredCiChecks === undefined ? [] : (requiredCiChecks as readonly string[]),
     autoSelfReview: autoSelfReview !== false,
+    prNotices: prNotices !== false,
   };
 }
 

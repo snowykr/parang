@@ -689,12 +689,17 @@ test("repository operations validate before delegation and report removal as rem
     repository,
     outcome: "pending",
   });
+  expect(await service.execute("repo.update", { id: repository.id, patch: { prNotices: false } })).toEqual({
+    repository,
+    outcome: "pending",
+  });
   expect(await service.execute("repo.remove", { id: repository.id })).toEqual({
     status: "removed",
     id: repository.id,
   });
   expect(calls).toEqual([
     "add:acme/widget:custom/id:release/next",
+    `update:${repository.id}`,
     `update:${repository.id}`,
     `update:${repository.id}`,
     `remove:${repository.id}`,
@@ -716,8 +721,10 @@ test("repository operations validate before delegation and report removal as rem
     "USAGE",
     service,
   );
+  await expectControlError("repo.update", { id: repository.id, patch: { prNotices: "false" } }, "USAGE", service);
   expect(calls).toEqual([
     "add:acme/widget:custom/id:release/next",
+    `update:${repository.id}`,
     `update:${repository.id}`,
     `update:${repository.id}`,
     `remove:${repository.id}`,

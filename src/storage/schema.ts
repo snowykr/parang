@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 102;
+export const SCHEMA_VERSION = 105;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
 // exact execution claim is still live; the receipt's deferred FK forces the
@@ -149,6 +149,16 @@ END;
 `,
   )
   .join("\n");
+
+// What one completed-review row says, as the readers of the table compare it
+// (COMPLETED_REVIEW_OBSERVATION_SQL): everything but the row's id and time.
+const completedReviewObservationSql = (row: string): string =>
+  `json_array(${row}.head_sha, ${row}.status, ${row}.review_state, ${row}.stale_reason, ${row}.submitted_at, ${row}.verified_comment_review, ${row}.request_epoch, ${row}.publisher_user_id, ${row}.github_host)`;
+// The nearest row of the same pull request before or after the given one.
+const completedReviewNeighbourSql = (row: string, side: "older" | "newer"): string =>
+  `(SELECT ${side === "older" ? "MAX" : "MIN"}(${side}.rowid) FROM completed_review_snapshots AS ${side}
+      WHERE ${side}.repository_id = ${row}.repository_id AND ${side}.pull_request_number = ${row}.pull_request_number
+        AND ${side}.rowid ${side === "older" ? "<" : ">"} ${row}.rowid)`;
 
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
@@ -3744,6 +3754,87 @@ DELETE FROM completed_review_snapshots WHERE rowid IN (
     // Display-only: the head's workflows await maintainer approval. CI status,
     // fingerprints and admission never read it.
     sql: "ALTER TABLE ci_snapshots ADD COLUMN ci_approval_waiting INTEGER NOT NULL DEFAULT 0 CHECK (ci_approval_waiting IN (0, 1));",
+  },
+  {
+    version: 103,
+    sql: `
+-- Display-only: the failing check names an observation saw, written with its
+-- snapshot. CI status, fingerprints and admission never read it.
+ALTER TABLE ci_snapshots ADD COLUMN failed_checks_json TEXT
+  CHECK (failed_checks_json IS NULL OR (json_valid(failed_checks_json) AND length(failed_checks_json) <= 16384));
+-- Per-repository switch for PR notices; scheduling and review identity never read it.
+ALTER TABLE repositories ADD COLUMN pr_notices INTEGER NOT NULL DEFAULT 1 CHECK (pr_notices IN (0, 1));
+-- One editable PR comment per pull request and kind. Notices report state;
+-- they never grant or revoke review authority.
+CREATE TABLE pull_request_notices_v1 (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (typeof(pull_request_number) = 'integer' AND pull_request_number > 0),
+  -- merge_conflict is reserved for Part 2 of #216 so it needs no table rebuild.
+  kind TEXT NOT NULL CHECK (kind IN ('ci_failed', 'merge_conflict')),
+  state TEXT NOT NULL CHECK (state IN ('PENDING','POSTING','ACTIVE','RESOLVED','ABANDONED')),
+  entries_json TEXT NOT NULL CHECK (json_valid(entries_json) AND json_type(entries_json) = 'array'),
+  comment_id INTEGER CHECK (comment_id IS NULL OR (typeof(comment_id) = 'integer' AND comment_id > 0)),
+  publisher_user_id TEXT CHECK (publisher_user_id IS NULL OR (publisher_user_id GLOB '[1-9]*' AND publisher_user_id NOT GLOB '*[^0-9]*')),
+  applied_body_digest TEXT CHECK (applied_body_digest IS NULL OR (length(applied_body_digest) = 64 AND applied_body_digest NOT GLOB '*[^0-9a-f]*')),
+  closed_reason TEXT,
+  created_at TEXT NOT NULL CHECK (julianday(created_at) IS NOT NULL),
+  updated_at TEXT NOT NULL CHECK (julianday(updated_at) IS NOT NULL),
+  closed_at TEXT CHECK (closed_at IS NULL OR julianday(closed_at) IS NOT NULL),
+  CHECK ((state = 'ACTIVE' OR state = 'RESOLVED') = (comment_id IS NOT NULL) OR state = 'ABANDONED'),
+  CHECK ((state IN ('RESOLVED','ABANDONED')) = (closed_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX pull_request_notices_v1_open
+  ON pull_request_notices_v1(repository_id, pull_request_number, kind)
+  WHERE state IN ('PENDING','POSTING','ACTIVE');
+`,
+  },
+  {
+    version: 104,
+    sql: `
+-- Until when a committed display observation stays current: its read time plus
+-- one polling cycle of the cadence of the daemon that committed it. A commit
+-- without a known cadence leaves NULL and keeps the fixed ceiling. It means
+-- something only on a committed row: invalidation leaves the value in place
+-- and every commit replaces it.
+ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN expires_at TEXT
+  CHECK (expires_at IS NULL OR julianday(expires_at) IS NOT NULL);
+-- Recording again what a neighbouring row of the pull request already says is
+-- not an identity change. Completed-review discovery does that on every
+-- refresh: one insert, and one delete that keeps only the first and last row
+-- of a run of identical observations.
+DROP TRIGGER completed_review_snapshots_mergeability_display_insert;
+CREATE TRIGGER completed_review_snapshots_mergeability_display_insert AFTER INSERT ON completed_review_snapshots
+WHEN NOT EXISTS (SELECT 1 FROM completed_review_snapshots AS neighbour
+  WHERE neighbour.rowid = ${completedReviewNeighbourSql("NEW", "older")}
+    AND ${completedReviewObservationSql("neighbour")} = ${completedReviewObservationSql("NEW")})
+BEGIN ${mergeabilityDisplayInvalidationSql("NEW.repository_id", "NEW.pull_request_number")} END;
+DROP TRIGGER completed_review_snapshots_mergeability_display_delete;
+CREATE TRIGGER completed_review_snapshots_mergeability_display_delete BEFORE DELETE ON completed_review_snapshots
+WHEN NOT EXISTS (SELECT 1 FROM completed_review_snapshots AS neighbour
+  WHERE neighbour.rowid IN (${completedReviewNeighbourSql("OLD", "older")},
+    ${completedReviewNeighbourSql("OLD", "newer")})
+    AND ${completedReviewObservationSql("neighbour")} = ${completedReviewObservationSql("OLD")})
+BEGIN
+  UPDATE pull_request_mergeability_display_v1 SET display_cursor = lower(hex(randomblob(16))),
+    authority_digest = NULL, head_sha = NULL, base_sha = NULL, mergeability = NULL,
+    observed_at = NULL, committed_at = NULL, commit_order = NULL, changed_at = NULL
+    WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
+END;
+`,
+  },
+  {
+    version: 105,
+    // Two flags only the merge-conflict PR notice reads; the dashboard card and the polling
+    // order never do. `mergeable`: the committed observation was an explicit MERGEABLE read of
+    // the row's head, which the notice reports as fixed. `no_checks`: the committed observation
+    // is a conflict whose read also read the head's checks and found none at all, which is
+    // when the notice is posted. Every commit rewrites both; invalidation leaves them in place,
+    // so they mean something only on a committed row.
+    sql: `
+ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN mergeable INTEGER NOT NULL DEFAULT 0 CHECK (mergeable IN (0, 1));
+ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN no_checks INTEGER NOT NULL DEFAULT 0 CHECK (no_checks IN (0, 1));
+`,
   },
 ];
 /*

@@ -804,6 +804,8 @@ export interface RepositoryInput {
   readonly requiredCiChecks?: readonly string[];
   /** New automatic self admission defaults ON; OFF leaves admitted work intact. */
   readonly autoSelfReview?: boolean;
+  /** CI-failed and merge-conflict PR comments; display only, never review identity or scheduling. */
+  readonly prNotices?: boolean;
 
   readonly reviewConfigId?: string;
   /** Current controller policy identity; omitted only by legacy fixtures. */
@@ -953,10 +955,174 @@ export interface DashboardCardBase {
   readonly publicationState?: PublicationIntentState;
 }
 
+/** A PR notice shows at most this many failing check names, each at most this many characters. */
+export const NOTICE_CHECK_NAME_LIMIT = 20;
+export const NOTICE_CHECK_NAME_MAX_LENGTH = 100;
+
+/** Failing check names one CI observation saw, bounded for display. Never CI or admission authority. */
+export interface FailedCheckNames {
+  readonly names: readonly string[];
+  /** Distinct failing checks, including any beyond the display limit. */
+  readonly total: number;
+}
+
+/**
+ * Distinct, sorted and bounded names; undefined when there are none. The checks are counted
+ * before their names are clipped, so names that differ only past the clip stay separate checks.
+ */
+export function boundedFailedCheckNames(names: readonly string[] | undefined): FailedCheckNames | undefined {
+  if (names === undefined) return undefined;
+  const distinct = [
+    ...new Set(
+      names
+        .map((name) =>
+          name
+            .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+            .replace(/\s+/g, " ")
+            .trim(),
+        )
+        .filter((name) => name.length > 0),
+    ),
+  ].sort();
+  if (distinct.length === 0) return undefined;
+  const shown = new Set(distinct.map((name) => [...name].slice(0, NOTICE_CHECK_NAME_MAX_LENGTH).join("")));
+  return { names: [...shown].slice(0, NOTICE_CHECK_NAME_LIMIT), total: distinct.length };
+}
+
+export function parseFailedCheckNames(json: string | null): FailedCheckNames | undefined {
+  if (json === null) return undefined;
+  const value = JSON.parse(json) as { names?: unknown; total?: unknown };
+  if (
+    !Array.isArray(value.names) ||
+    value.names.length === 0 ||
+    !value.names.every((name) => typeof name === "string") ||
+    typeof value.total !== "number"
+  )
+    return undefined;
+  return { names: value.names as string[], total: value.total };
+}
+
+/** One dated statement of a PR notice; every entry was true when it was written. */
+export type PullRequestNoticeEntry =
+  | {
+      readonly kind: "ci_failed";
+      readonly headSha: string;
+      readonly snapshotId: string;
+      readonly observedAt: string;
+      readonly checks: FailedCheckNames;
+    }
+  | {
+      readonly kind: "merge_conflict";
+      readonly headSha: string;
+      readonly baseSha: string;
+      readonly observedAt: string;
+    }
+  | {
+      readonly kind: "fixed";
+      readonly headSha: string;
+      readonly snapshotId: string;
+      readonly observedAt: string;
+      /** Absent when the review of the passing head failed or was cancelled. */
+      readonly review?: "queued" | "running" | "done";
+    }
+  | {
+      /** GitHub reported no merge conflict on this head; ends a merge-conflict notice like `fixed`. */
+      readonly kind: "mergeable";
+      readonly headSha: string;
+      readonly observedAt: string;
+    };
+
+export type PullRequestNoticeState = "PENDING" | "POSTING" | "ACTIVE" | "RESOLVED" | "ABANDONED";
+
+/** What a notice reports; also the kind of the entry that starts it. */
+export type PullRequestNoticeKind = "ci_failed" | "merge_conflict";
+
+/** An open PR notice: one editable issue comment per pull request and kind. */
+export interface PullRequestNotice {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly pullRequestNumber: number;
+  readonly kind: PullRequestNoticeKind;
+  readonly state: PullRequestNoticeState;
+  readonly entries: readonly PullRequestNoticeEntry[];
+  readonly commentId?: number;
+  readonly publisherUserId?: string;
+  readonly appliedBodyDigest?: string;
+}
+
+/**
+ * What committed state says about one pull request's notice of one kind. A subject carries
+ * only the facts of its kind: `failing` for `ci_failed`, `conflicting` and `mergeable` for
+ * `merge_conflict`; `fixed` and `ending` are judged alike for both.
+ */
+export interface PullRequestNoticeSubject {
+  readonly repositoryId: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly pullRequestNumber: number;
+  readonly kind: PullRequestNoticeKind;
+  readonly notice?: PullRequestNotice;
+  /**
+   * The dashboard's CI failed card holds for a waiting request, with at least one failing name,
+   * and no review asked for by hand is queued or running for the request's head.
+   */
+  readonly failing?: Extract<PullRequestNoticeEntry, { kind: "ci_failed" }>;
+  /**
+   * The dashboard's CONFLICTING card holds for a waiting request, and the read that stored
+   * the conflict also read the head's checks and found none at all. Nothing stored since says
+   * otherwise: the pull request's latest snapshot is of that head, `PENDING` with nothing
+   * running and no workflow waiting for approval. For a daemon pass, that read was made in
+   * the pass itself. The card under
+   * the tag must be the request waiting for CI, not a review already queued, and no review
+   * asked for by hand is queued or running for the request's head.
+   */
+  readonly conflicting?: Extract<PullRequestNoticeEntry, { kind: "merge_conflict" }>;
+  /**
+   * The head last asked for passed with nothing running, and a review exists for it, both
+   * under the repository's current review policy.
+   */
+  readonly fixed?: Extract<PullRequestNoticeEntry, { kind: "fixed" }>;
+  /**
+   * The committed, still current display observation of the head last asked for is an explicit
+   * `MERGEABLE` read. A display row that is cleared, invalidated or expired says nothing.
+   */
+  readonly mergeable?: Extract<PullRequestNoticeEntry, { kind: "mergeable" }>;
+  /**
+   * Tracking stops without an edit. `repository`: removed, off, unlisted, switch off or CI no
+   * longer required; it outranks `fixed`. `pull_request`: closed, no open request, or stopped.
+   */
+  readonly ending?: "repository" | "pull_request";
+}
+
+/**
+ * The entries a notice's next GitHub write carries, judged from the subject a reservation
+ * derives inside its transaction; undefined when no write is due any more.
+ */
+export type PullRequestNoticeDecision = (
+  subject: PullRequestNoticeSubject,
+) => readonly PullRequestNoticeEntry[] | undefined;
+
 export const WAITING_MERGEABILITY_POLL_INTERVAL_MS = 30_000;
 export const WAITING_MERGEABILITY_POLL_CYCLE_SIZE = 4;
+/**
+ * How old an authenticated read may be when its result is committed. A committed
+ * row without a stamped expiry also stays current only this long.
+ */
 export const WAITING_MERGEABILITY_MAX_AGE_MS =
   WAITING_MERGEABILITY_POLL_INTERVAL_MS * WAITING_MERGEABILITY_POLL_CYCLE_SIZE;
+
+/**
+ * How long a committed display observation stays current: one polling cycle of the
+ * reconciliation cadence that revisits it. The daemon stamps the expiry on the row,
+ * so a reader needs neither this nor the cadence.
+ */
+export function waitingMergeabilityLifetimeMs(
+  reconciliationIntervalMs = WAITING_MERGEABILITY_POLL_INTERVAL_MS,
+): number {
+  return reconciliationIntervalMs * WAITING_MERGEABILITY_POLL_CYCLE_SIZE;
+}
 
 /** Display-only captured authority. Never admission or execution permission. */
 export interface WaitingMergeabilityAuthority {
@@ -975,6 +1141,11 @@ export interface WaitingMergeabilityObservation {
   readonly baseSha: string | null;
   readonly mergeability: string | null;
   readonly observedAt: string;
+  /**
+   * The same read also read the head's checks and GitHub reported none at all. Left out by a
+   * read of the pull request alone, and by a read that found any check, whatever its state.
+   */
+  readonly noChecks?: boolean;
 }
 
 export interface DashboardConflictingCard extends DashboardCardBase {

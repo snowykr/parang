@@ -928,14 +928,19 @@ review**) of a repository with no row creates one once from GitHub metadata with
 the `repo add` defaults, not listed and with automatic reviews off; a pull
 request GitHub reports as not found is a usage error (dashboard 400).
 
-Overview's **Updated** row has a right-aligned **Newest first / Oldest first**
-toggle. Each status column is sorted independently by the card's recorded
-`updatedAt` activity timestamp, not by the API response time or worker heartbeat.
-Equal timestamps retain their incoming order and absent timestamps stay last in
-both directions. The choice is local to the open page and survives polling/tab
-changes; a full reload starts newest-first. Toggling does not make a request,
-change priority, overwrite an edited concurrency target, or replace a refresh
-error with a success message. Worker scheduling remains unchanged.
+Overview's **Updated** row has two right-aligned toggles: **Top 5 / All cards**
+and, to its right, **Newest first / Oldest first**. Each status column is sorted
+independently by the card's recorded `updatedAt` activity timestamp, not by the
+API response time or worker heartbeat. Equal timestamps retain their incoming
+order and absent timestamps stay last in both directions. Under **Top 5** (the
+default) a column shows only its first five cards in that order and ends with
+`+N more` when it holds more; column counts and the metrics still count every
+card. This includes **In progress**: the **Stop** button of a sixth or later
+running review is reachable only under **All cards**. Both choices are local to
+the open page and survive polling/tab changes; a full reload starts folded and
+newest-first. Toggling either does not make a request, change priority,
+overwrite an edited concurrency target, or replace a refresh error with a
+success message. Worker scheduling remains unchanged.
 Activity uses the displayed request/job/run, CI status transition, submitted
 review, publication event, or operator stop. Repeated unchanged observations and
 heartbeat renewals do not make a card newer. A merged card uses first recorded
@@ -1196,7 +1201,10 @@ rollback requires the matched runtime and database backup, not an older binary
 against an unproven upgraded schema.
 A post-upgrade database restore needs a separate offline recovery plan with both
 roles stopped: restoring a stale backup can discard later publication evidence
-and cause duplicate reviews. Never remove migration rows or receipts to force a
+and cause duplicate reviews. It also discards the PR notices recorded since the
+backup (schema 103): their comments stay on GitHub, and a pull request that still
+waits on failed CI, or on a merge conflict with no checks, is commented on a second
+time once a build with notices runs again. Never remove migration rows or receipts to force a
 rollback. These steps do not deploy anything automatically.
 
 ### Preflight
@@ -1918,7 +1926,15 @@ fences and the schemas 98–99 blocked-notice behavior above are unchanged.
 Positive evidence has a strict **120-second (120000 ms)** freshness ceiling derived
 from four 30000 ms polling cadences, not a guarantee to revisit every PR within two
 minutes. Backlog, coalescing and rate-limit gates cannot extend that ceiling. There
-is no TTL setting. `UNKNOWN`, computing, errors, missing timestamps, stale evidence
+is no TTL setting. Since schema 104 that ceiling is the age up to which a read is
+committed; a committed observation stays for four of the daemon's poll intervals
+(see `docs/dashboard.md`), and rows committed before schema 104 keep the ceiling.
+Schema 105 adds two flags to the row, 0 on existing rows: `mergeable`, 1 when the
+committed observation was an explicit `MERGEABLE` read younger than that ceiling,
+and `no_checks`, 1 when the committed observation is a conflict whose read also read
+the head's checks and found none. Only the merge-conflict PR notice reads them (see
+"PR notices" in `docs/architecture.md`); the card and the polling order do not, and
+no step of this procedure changes. `UNKNOWN`, computing, errors, missing timestamps, stale evidence
 and head/base/request/policy changes clear the indication rather than proving a
 conflict. Effective request-only visibility changes also invalidate it, including
 ABA transitions that return to the previous visible value.

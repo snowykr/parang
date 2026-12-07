@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CliIo, runCli } from "../src/cli/main.js";
-import { parangRevision, parangRoot, parangVersion, shortRevision } from "../src/version.js";
+import { parangRevision, parangRoot, parangVersion, shortRevision, versionLine } from "../src/version.js";
 
 const scratch = mkdtempSync(join(tmpdir(), "parang-version-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
@@ -96,6 +96,12 @@ test("a tree without .git never reports an enclosing repository's HEAD", () => {
   expect(parangRevision(installed)).toBeUndefined();
   writeFileSync(join(enclosing, "lib", "REVISION"), "not a commit\n");
   expect(parangRevision(installed)).toBeUndefined();
+});
+
+test("the version line abbreviates a known revision and names an unknown one", () => {
+  const revision = "0123456789abcdef0123456789abcdef01234567";
+  expect(versionLine({ version: "1.2.3", revision })).toBe("parang 1.2.3 (0123456)");
+  expect(versionLine({ version: "1.2.3", revision: undefined })).toBe("parang 1.2.3 (unknown)");
 });
 
 test("parang --version and parang version print the version and revision", async () => {

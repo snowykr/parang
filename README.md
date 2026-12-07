@@ -65,6 +65,14 @@ Registered repositories discover the authenticated GitHub account's own OPEN, no
 
 Turning it OFF stops only new automatic self admissions; admitted queued/running reviews and their retries continue, including through review-identity reconciliation. It does not bypass genuine account/host identity, request, head/base/description or CI safety checks. Relisting preserves saved policy, including later OFF. Self-authored reviews always use native `COMMENT`; an explicit manual request for your own PR works with auto self-review OFF. Genuine GitHub review requests remain independent of this scheduling switch. A positively verified COMMENT completion covers that account/host/exact head across restarts, toggles and metadata changes; new commits are eligible. Repository settings do not belong in TOML.
 
+### PR notices
+
+When a requested review waits because the pull request's CI failed, Parang says so on the pull request, from the account it already uses: one issue comment with the head, the observation time and the failing checks. It edits that comment when a new head also fails or the failing set changes, and adds **Fixed** once CI passes and a review exists for the head. Other endings stop tracking without an edit.
+
+A pull request with a merge conflict gets no `pull_request` workflow runs from GitHub, so a requested review that requires passed CI waits on CI that cannot start. Parang says that too, in a second comment of its own: head, base and observation time, posted when the dashboard's **CONFLICTING** tag holds and a read of the same daemon pass found both the conflict and no check at all on the head. A head that carries any check, whatever its state, gets none, so a repository whose heads always carry one (from a workflow that runs on push, for example) gets no conflict comments; a failed head gets the CI-failed comment only. A new conflicting head or base edits the comment, and **Fixed** is added once GitHub reports the head mergeable or a review exists for the passing head. The tag merely disappearing never counts as fixed.
+
+**PR notices** (`prNotices`) is a per-repository switch in Settings, default ON, also changed with `parang repo update <id> --pr-notices true|false`; it never changes reviews. After the upgrade, every pull request then waiting on failed CI, or on a conflict with no check on its head, gets a comment once its checks are next read, normally in the first pass after the daemon starts (three comments per pass). See [PR notices](docs/architecture.md#pr-notices).
+
 ### Review coverage
 
 The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes. These are coverage requirements, not finding quotas: the prompt asks for **real defects supported by evidence**, not a complaint for every category.

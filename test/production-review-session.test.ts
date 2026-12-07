@@ -727,6 +727,7 @@ test("auto-self light discovery invalidates flags and author without reading unr
         ...(previous === undefined ? {} : { previous }),
         listing,
         unchanged,
+        moved: new Set(),
       });
       previous = listing;
       return { result, unchanged };
@@ -7005,6 +7006,34 @@ test("waiting mergeability production clears at exactly 120000ms without extendi
   }
 });
 
+test("waiting mergeability production clears a 120000ms old read also when the read names a longer lifetime", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    const refresh = async () => {
+      const observation = await fixture.runtime.refreshCi(fixture.configured, 7, headSha, false, {
+        waitingMergeabilityLifetimeMs: 480_000,
+      });
+      if (observation) processCiObservation(fixture.repositories, observation);
+    };
+    await refresh();
+    expect(fixture.display()?.mergeability).toBe("CONFLICTING");
+    const observedAt = new Date().toISOString();
+    fixture.setObservedAt(observedAt);
+    const clock = spyOn(Date, "now").mockReturnValue(Date.parse(observedAt) + 120_000 - 1);
+    try {
+      await refresh();
+      expect(fixture.display()).toMatchObject({ mergeability: "CONFLICTING", observed_at: observedAt });
+      clock.mockReturnValue(Date.parse(observedAt) + 120_000);
+      await refresh();
+      expect(fixture.display()?.mergeability ?? null).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  } finally {
+    fixture.database.close();
+  }
+});
+
 for (const path of ["CI", "display-only"] as const) {
   for (const drift of ["head", "base"] as const) {
     test(`waiting mergeability production ${path} clears the original conflict after ${drift} drift`, async () => {
@@ -7032,8 +7061,138 @@ for (const path of ["CI", "display-only"] as const) {
         fixture.database.close();
       }
     });
+
+    test(`waiting mergeability production ${path} clears a conflict committed with a lifetime at once after ${drift} drift`, async () => {
+      const fixture = await waitingDisplayFixture("optional");
+      try {
+        const stored = fixture.repositories.getRepository(repository.id);
+        if (!stored) throw new Error("expected durable drift fixture repository");
+        const config = policyRepository(stored);
+        const lifetimeMs = 480_000;
+        const displayRead = async (): Promise<void> => {
+          const captured = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+          if (!captured || captured.baseSha !== baseSha)
+            throw new Error("expected admitted exact-head/base display authority");
+          await fixture.runtime.refreshWaitingMergeability!(config, captured, lifetimeMs);
+        };
+        await displayRead();
+        const committed = fixture.display() as { mergeability: string; observed_at: string; expires_at: string };
+        expect(committed.mergeability).toBe("CONFLICTING");
+        expect(Date.parse(committed.expires_at) - Date.parse(committed.observed_at)).toBe(lifetimeMs);
+        if (drift === "head") fixture.setRemoteHead("e".repeat(40));
+        else fixture.setRemoteBase("f".repeat(40));
+        if (path === "display-only") await displayRead();
+        else {
+          const observation = await fixture.runtime.refreshCi(fixture.configured, 7, headSha, false, {
+            waitingMergeabilityLifetimeMs: lifetimeMs,
+          });
+          if (observation) processCiObservation(fixture.repositories, observation);
+        }
+        expect(fixture.display()?.mergeability ?? null).toBeNull();
+        expect(Date.now()).toBeLessThan(Date.parse(committed.expires_at));
+        expect(
+          fixture.repositories
+            .dashboardStatus()
+            .cards.map(({ kind }) => kind)
+            .includes("CONFLICTING"),
+        ).toBe(false);
+      } finally {
+        fixture.database.close();
+      }
+    });
   }
 }
+
+test("waiting mergeability production stamps the lifetime a read names on the conflict or the clear it commits", async () => {
+  const fixture = await waitingDisplayFixture();
+  try {
+    const stored = fixture.repositories.getRepository(repository.id);
+    if (!stored) throw new Error("expected durable fixture repository");
+    const lifetimeMs = 480_000;
+    const committed = () => {
+      const row = fixture.display() as { mergeability: string | null; observed_at: string; expires_at: string | null };
+      return {
+        mergeability: row.mergeability,
+        lifetimeMs: row.expires_at === null ? null : Date.parse(row.expires_at) - Date.parse(row.observed_at),
+      };
+    };
+    const reads = {
+      CI: async (waitingMergeabilityLifetimeMs?: number) => {
+        fixture.setObservedAt(new Date().toISOString());
+        const observation = await fixture.runtime.refreshCi(
+          fixture.configured,
+          7,
+          headSha,
+          false,
+          waitingMergeabilityLifetimeMs === undefined ? {} : { waitingMergeabilityLifetimeMs },
+        );
+        if (observation) processCiObservation(fixture.repositories, observation);
+      },
+      "display-only": async (waitingMergeabilityLifetimeMs?: number) => {
+        const captured = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+        if (!captured) throw new Error("expected request-only display authority");
+        await fixture.runtime.refreshWaitingMergeability!(
+          policyRepository(stored),
+          captured,
+          waitingMergeabilityLifetimeMs,
+        );
+      },
+    };
+    for (const [path, read] of Object.entries(reads)) {
+      fixture.setMergeable("CONFLICTING");
+      await read(lifetimeMs);
+      expect({ path, ...committed() }).toEqual({ path, mergeability: "CONFLICTING", lifetimeMs });
+      // A read that names no lifetime leaves none: the row falls back to the commit freshness.
+      await read();
+      expect({ path, ...committed() }).toEqual({ path, mergeability: "CONFLICTING", lifetimeMs: null });
+      fixture.setMergeable("MERGEABLE");
+      await read(lifetimeMs);
+      expect({ path, ...committed() }).toEqual({ path, mergeability: null, lifetimeMs });
+      await read();
+      expect({ path, ...committed() }).toEqual({ path, mergeability: null, lifetimeMs: null });
+    }
+    // A read that ends without an observation clears with the lifetime it named, however it ends.
+    const conflict = async () => {
+      fixture.setMergeable("CONFLICTING");
+      await reads.CI(lifetimeMs);
+      expect(committed()).toEqual({ mergeability: "CONFLICTING", lifetimeMs });
+    };
+    await conflict();
+    fixture.setObservedAt(undefined);
+    await fixture.runtime
+      .refreshCi(fixture.configured, 7, headSha, false, { waitingMergeabilityLifetimeMs: lifetimeMs })
+      .then((observation) => observation && processCiObservation(fixture.repositories, observation));
+    expect({ ended: "no observation time", ...committed() }).toEqual({
+      ended: "no observation time",
+      mergeability: null,
+      lifetimeMs,
+    });
+    await conflict();
+    fixture.setRemoteHead("e".repeat(40));
+    await reads.CI(lifetimeMs);
+    expect({ ended: "head moved", ...committed() }).toEqual({ ended: "head moved", mergeability: null, lifetimeMs });
+    fixture.setRemoteHead(headSha);
+    await conflict();
+    fixture.fail(new Error("fixture coherent read unavailable"));
+    await expect(reads.CI(lifetimeMs)).rejects.toThrow("fixture coherent read unavailable");
+    expect({ ended: "read failed", ...committed() }).toEqual({ ended: "read failed", mergeability: null, lifetimeMs });
+    fixture.fail(undefined);
+    await conflict();
+    fixture.fail(new Error("fixture coherent read unavailable"));
+    await expect(
+      fixture.runtime.refreshCiBatch!(fixture.configured, [{ pullRequestNumber: 7, headSha }], {
+        waitingMergeabilityLifetimeMs: lifetimeMs,
+      }),
+    ).rejects.toThrow("fixture coherent read unavailable");
+    expect({ ended: "batch failed", ...committed() }).toEqual({
+      ended: "batch failed",
+      mergeability: null,
+      lifetimeMs,
+    });
+  } finally {
+    fixture.database.close();
+  }
+});
 
 test("waiting mergeability production cannot attach buffered conflict to a replaced request or recapture its cursor", async () => {
   const fixture = await waitingDisplayFixture();

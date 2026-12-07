@@ -18,6 +18,7 @@ import {
   WAITING_MERGEABILITY_POLL_INTERVAL_MS,
   type WaitingMergeabilityAuthority,
   type WaitingMergeabilityObservation,
+  waitingMergeabilityLifetimeMs,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 
@@ -139,6 +140,7 @@ function fixture(options: { requirePassedCi?: boolean; githubHost?: string | nul
     mergeability: string | null = "CONFLICTING",
     observedAt = new Date().toISOString(),
     base: string | null = baseSha,
+    lifetimeMs?: number,
   ) {
     const observation: WaitingMergeabilityObservation = {
       headSha: authority.headSha,
@@ -146,7 +148,7 @@ function fixture(options: { requirePassedCi?: boolean; githubHost?: string | nul
       mergeability,
       observedAt,
     };
-    return repositories.commitWaitingMergeabilityIfCurrent(authority, observation);
+    return repositories.commitWaitingMergeabilityIfCurrent(authority, observation, lifetimeMs);
   }
 
   function card(pr = 7) {
@@ -260,13 +262,19 @@ function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
 
 describe("waiting mergeability immutable migration and read-only capture", () => {
   test("adds only migration 100 and retains immutable migrations 98 and 99", () => {
-    expect(SCHEMA_VERSION).toBe(102);
-    expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([100, 101, 102]);
+    expect(SCHEMA_VERSION).toBe(105);
+    expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([
+      100, 101, 102, 103, 104, 105,
+    ]);
     expect(sha256Hex(migrations.find(({ version }) => version === 98)!.sql)).toBe(
       "8230a429915e52c34c48c5255c233e1fed94c0e5dfb90d0a7ef815b7927b715a",
     );
     expect(sha256Hex(migrations.find(({ version }) => version === 99)!.sql)).toBe(
       "b40251180d8b926fdfec3159f32f0afa52a8d811f8a8eb6da25e54e815920f35",
+    );
+    // Migration 104 replaces two of migration 100's triggers; it does so in its own text.
+    expect(sha256Hex(migrations.find(({ version }) => version === 100)!.sql)).toBe(
+      "22e6f8e6cf1d45c61e82a7c9dcfd2db7b5060fd1860bd4a2a0e4b5b47724ad62",
     );
     expect(WAITING_MERGEABILITY_POLL_INTERVAL_MS).toBe(30_000);
     expect(WAITING_MERGEABILITY_POLL_CYCLE_SIZE).toBe(4);
@@ -403,6 +411,69 @@ describe("waiting mergeability freshness and committed CAS", () => {
       expect(f.card()?.kind).not.toBe("CONFLICTING");
       expect(f.observe(f.capture(), "CONFLICTING", new Date(clock + 1).toISOString())).toBe("applied");
       expect(f.card()?.kind).toBe("CONFLICTING");
+    }));
+
+  test("the lifetime is one polling cycle of the reconciliation cadence, by default the commit freshness", () => {
+    expect(waitingMergeabilityLifetimeMs()).toBe(WAITING_MERGEABILITY_MAX_AGE_MS);
+    expect(waitingMergeabilityLifetimeMs(120_000)).toBe(480_000);
+    expect(waitingMergeabilityLifetimeMs(5)).toBe(20);
+  });
+
+  for (const lifetimeMs of [480_000, 20])
+    test(`a commit stamped with a ${lifetimeMs}ms lifetime stays current until exactly observedAt plus that lifetime`, () =>
+      withClock(() => {
+        const f = fixture();
+        f.request();
+        const observedAt = new Date(clock - 10).toISOString();
+        expect(f.observe(f.capture(), "CONFLICTING", observedAt, baseSha, lifetimeMs)).toBe("applied");
+        expect(f.display()).toMatchObject([
+          { observed_at: observedAt, expires_at: new Date(clock - 10 + lifetimeMs).toISOString() },
+        ]);
+        setSystemTime(clock - 10 + lifetimeMs - 1);
+        expect(f.conflicting().mergeabilityObservedAt).toBe(observedAt);
+        setSystemTime(clock - 10 + lifetimeMs);
+        expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+        setSystemTime(clock - 10 + lifetimeMs + 1);
+        expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+        // A clock that reads earlier than the observation proves nothing about it.
+        setSystemTime(clock - 10 - 1);
+        expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+        setSystemTime(clock - 10);
+        expect(f.card()?.kind).toBe("CONFLICTING");
+      }));
+
+  test("a lifetime never makes a read committable that is older than the commit freshness", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      const captured = f.capture();
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
+      expect(f.observe(captured, "CONFLICTING", new Date(clock).toISOString(), baseSha, 480_000)).toBe("stale");
+      expect(f.card()?.kind).not.toBe("CONFLICTING");
+      expect(f.observe(f.capture(), "CONFLICTING", new Date(clock + 1).toISOString(), baseSha, 480_000)).toBe(
+        "applied",
+      );
+      expect(f.card()?.kind).toBe("CONFLICTING");
+    }));
+
+  test("a commit without a lifetime replaces the stamp that an invalidation left on the row", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      const observedAt = new Date(clock).toISOString();
+      expect(f.observe(f.capture(), "CONFLICTING", observedAt, baseSha, 480_000)).toBe("applied");
+      // A new request epoch invalidates the row. Migration 100's triggers do not know the stamp.
+      f.request(7, headSha, "2026-12-03T11:30:00.000Z");
+      expect(f.display()).toMatchObject([
+        { mergeability: null, committed_at: null, expires_at: new Date(clock + 480_000).toISOString() },
+      ]);
+      expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+      expect(f.observe(f.capture(), "CONFLICTING", observedAt)).toBe("applied");
+      expect(f.display()).toMatchObject([{ mergeability: "CONFLICTING", expires_at: null }]);
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS - 1);
+      expect(f.card()?.kind).toBe("CONFLICTING");
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
+      expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
     }));
 
   test("coalescing and repeated reads cannot refresh observedAt or change meaningful updatedAt", () =>
@@ -1040,6 +1111,235 @@ describe("canonical waiting selection and stronger states", () => {
       for (const limit of [0, -1, 1.5, Number.NaN])
         expect(() => f.repositories.listWaitingMergeabilityCandidates(limit)).toThrow();
     }));
+});
+
+describe("waiting display polling order and committed lifetimes", () => {
+  test("a stamped observation, conflict or clear, is current until its stamp and an unstamped one until the commit freshness", () =>
+    withClock(() => {
+      const f = fixture();
+      for (const pr of [1, 2, 3]) f.request(pr);
+      const lifetimeMs = 480_000;
+      expect(f.observe(f.capture(1), "CONFLICTING", new Date(clock).toISOString(), baseSha, lifetimeMs)).toBe(
+        "applied",
+      );
+      expect(f.repositories.clearWaitingMergeabilityIfCurrent(f.capture(2))).toBe("applied");
+      expect(f.repositories.clearWaitingMergeabilityIfCurrent(f.capture(3), lifetimeMs)).toBe("applied");
+      const stamp = new Date(clock + lifetimeMs).toISOString();
+      expect(f.display()).toMatchObject([
+        { pull_request_number: 1, mergeability: "CONFLICTING", expires_at: stamp },
+        { pull_request_number: 2, mergeability: null, expires_at: null },
+        { pull_request_number: 3, mergeability: null, expires_at: stamp },
+      ]);
+      const order = () =>
+        f.repositories.listWaitingMergeabilityCandidates().map(({ pullRequestNumber }) => pullRequestNumber);
+      // Observations that are still current are read again in the order they were committed.
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS - 1);
+      expect(order()).toEqual([1, 2, 3]);
+      // One that is no longer current is read before all that still are.
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
+      expect(order()).toEqual([2, 1, 3]);
+      setSystemTime(clock + lifetimeMs - 1);
+      expect(order()).toEqual([2, 1, 3]);
+      setSystemTime(clock + lifetimeMs);
+      expect(order()).toEqual([1, 2, 3]);
+    }));
+});
+
+describe("completed-review observations and the waiting display row", () => {
+  const observation = {
+    head_sha: headSha,
+    status: "STALE",
+    review_state: null,
+    stale_reason: "not_resolved",
+    submitted_at: null,
+    verified_comment_review: 0,
+    request_epoch: null,
+    publisher_user_id: null,
+    github_host: null,
+  } as const;
+  /** One completed-review row written as SQL, so that a test decides every column and every delete. */
+  function insert(
+    f: ReturnType<typeof fixture>,
+    id: string,
+    differing: Partial<Record<keyof typeof observation, string | number>> = {},
+    pr = 7,
+    repositoryId = f.repositoryId,
+  ): void {
+    const row = { ...observation, ...differing };
+    f.database.sqlite
+      .query(`INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, observed_at,
+        head_sha, status, review_state, stale_reason, submitted_at, verified_comment_review, request_epoch,
+        publisher_user_id, github_host) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        id,
+        repositoryId,
+        pr,
+        new Date().toISOString(),
+        row.head_sha,
+        row.status,
+        row.review_state,
+        row.stale_reason,
+        row.submitted_at,
+        row.verified_comment_review,
+        row.request_epoch,
+        row.publisher_user_id,
+        row.github_host,
+      );
+  }
+  const remove = (f: ReturnType<typeof fixture>, id: string): void => {
+    f.database.sqlite.query("DELETE FROM completed_review_snapshots WHERE id = ?").run(id);
+  };
+  const ids = (f: ReturnType<typeof fixture>) =>
+    f.database.sqlite
+      .query<{ id: string }, []>("SELECT id FROM completed_review_snapshots ORDER BY rowid")
+      .all()
+      .map(({ id }) => id);
+  /** The display cursor of a pull request: every invalidation of its display row replaces it. */
+  const cursor = (f: ReturnType<typeof fixture>, pr = 7, repositoryId = f.repositoryId) =>
+    f.database.sqlite
+      .query<{ display_cursor: string }, [string, number]>(
+        "SELECT display_cursor FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = ?",
+      )
+      .get(repositoryId, pr)?.display_cursor;
+  const notReviewed = (f: ReturnType<typeof fixture>) => ({
+    repositoryId: f.repositoryId,
+    pullRequestNumber: 7,
+    headSha,
+    status: "STALE" as const,
+    staleReason: "not_resolved",
+  });
+
+  test("recording an identical observation again, with or without the compaction delete, leaves the display row alone", () => {
+    const f = fixture();
+    f.request();
+    f.repositories.recordCompletedReviewSnapshot(notReviewed(f));
+    expect(f.observe(f.capture())).toBe("applied");
+    const committed = f.display();
+    const captured = f.capture();
+    const [first] = ids(f);
+    // The second row of the run.
+    const second = f.repositories.recordCompletedReviewSnapshot(notReviewed(f));
+    expect(ids(f)).toEqual([first!, second]);
+    expect(f.display()).toEqual(committed);
+    // The third: its insert is followed by the delete of the second.
+    const third = f.repositories.recordCompletedReviewSnapshot(notReviewed(f));
+    expect(ids(f)).toEqual([first!, third]);
+    expect(f.display()).toEqual(committed);
+    // A read that overlapped them still commits its result.
+    expect(f.capture()).toEqual(captured);
+    expect(f.observe(captured)).toBe("applied");
+    expect(f.card()?.kind).toBe("CONFLICTING");
+  });
+
+  test("the first observation of a pull request and an observation that differs still invalidate", () => {
+    const f = fixture();
+    f.request();
+    expect(f.observe(f.capture())).toBe("applied");
+    const beforeFirst = f.capture();
+    f.repositories.recordCompletedReviewSnapshot(notReviewed(f));
+    expect(f.display()).toMatchObject([{ mergeability: null, committed_at: null }]);
+    expect(f.observe(beforeFirst)).toBe("stale");
+    expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+
+    expect(f.observe(f.capture())).toBe("applied");
+    const beforeDiffering = f.capture();
+    f.repositories.recordCompletedReviewSnapshot({ ...notReviewed(f), requestEpoch });
+    expect(f.display()).toMatchObject([{ mergeability: null, committed_at: null }]);
+    expect(f.observe(beforeDiffering)).toBe("stale");
+  });
+
+  for (const [column, value] of Object.entries({
+    head_sha: "c".repeat(40),
+    status: "RESOLVED",
+    review_state: "COMMENTED",
+    stale_reason: "dismissed",
+    submitted_at: "2026-12-03T10:00:00.000Z",
+    verified_comment_review: 1,
+    request_epoch: requestEpoch,
+    publisher_user_id: "12345",
+    github_host: "github.com",
+  }))
+    test(`a row that differs from its neighbour only in ${column} invalidates on insert and on delete`, () => {
+      const f = fixture();
+      f.request();
+      insert(f, "first");
+      const first = cursor(f);
+      insert(f, "repeated");
+      expect(cursor(f)).toBe(first);
+      insert(f, "differing", { [column]: value });
+      const differing = cursor(f);
+      expect(differing).not.toBe(first);
+      insert(f, "differing-repeated", { [column]: value });
+      expect(cursor(f)).toBe(differing);
+      // Its older neighbour says the same: what the pull request's latest row says does not change.
+      remove(f, "differing-repeated");
+      expect(cursor(f)).toBe(differing);
+      // Now the older neighbour says something else in this one column.
+      remove(f, "differing");
+      expect(cursor(f)).not.toBe(differing);
+      expect(ids(f)).toEqual(["first", "repeated"]);
+    });
+
+  test("only the nearest row of the same pull request counts as a neighbour", () => {
+    const f = fixture();
+    f.request(7);
+    f.request(8);
+    f.repositories.upsertRepository({
+      id: "other-repo",
+      provider: "github",
+      externalId: "456",
+      owner: "acme",
+      name: "gadget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "github.com",
+      reviewConfigId: configId,
+      policyDigest,
+    });
+    f.repositories.upsertReviewRequest({
+      repositoryId: "other-repo",
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    // The same observation of another pull request and of another repository's number 7.
+    insert(f, "other-pr-before", {}, 8);
+    insert(f, "other-repo-before", {}, 7, "other-repo");
+    let previous = cursor(f);
+    const invalidated = (): boolean => {
+      const current = cursor(f);
+      const changed = current !== previous;
+      previous = current;
+      return changed;
+    };
+    insert(f, "a-1");
+    expect(invalidated()).toBe(true);
+    insert(f, "b", { stale_reason: "dismissed" });
+    expect(invalidated()).toBe(true);
+    // The same as "a-1", but the row before it is "b".
+    insert(f, "a-2");
+    expect(invalidated()).toBe(true);
+    insert(f, "other-pr-after", {}, 8);
+    insert(f, "other-repo-after", {}, 7, "other-repo");
+    expect(invalidated()).toBe(false);
+    // The latest row, whose predecessor differs: the latest observation becomes "b".
+    remove(f, "a-2");
+    expect(invalidated()).toBe(true);
+    insert(f, "a-3");
+    expect(invalidated()).toBe(true);
+    // The middle of a, b, a: neither neighbour says what it said.
+    remove(f, "b");
+    expect(invalidated()).toBe(true);
+    // The first of two identical rows, then the only row left.
+    remove(f, "a-1");
+    expect(invalidated()).toBe(false);
+    remove(f, "a-3");
+    expect(invalidated()).toBe(true);
+    expect(ids(f)).toEqual(["other-pr-before", "other-repo-before", "other-pr-after", "other-repo-after"]);
+  });
 });
 
 test("CONFLICTING keeps precedence over a CI APPROVAL WAITING request", () => {

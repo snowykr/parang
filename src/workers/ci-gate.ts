@@ -30,6 +30,8 @@ export interface CiObservation {
       readonly mergeability: string | null;
       readonly observedAt: string;
     };
+    /** How long the committed observation stays current; unset keeps the fixed ceiling. */
+    readonly lifetimeMs?: number;
   };
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -86,16 +88,32 @@ export function captureWaitingMergeability(
   }
 }
 
+/**
+ * Commits the conflict a read found. For a read that also read the head's checks, call it
+ * only once that CI state is stored: a read whose CI state was dropped as stale must not
+ * leave its conflict next to the CI state of another read, where the two together could say
+ * what neither read saw.
+ */
 export function persistWaitingMergeability(repositories: Repositories, observation: CiObservation): void {
   if (!observation.waitingMergeability) return;
   try {
     repositories.commitWaitingMergeabilityIfCurrent(
       observation.waitingMergeability.authority,
       observation.waitingMergeability.observation,
+      observation.waitingMergeability.lifetimeMs,
     );
   } catch (error) {
     new StructuredLogger().error("unable to persist waiting mergeability display", { error });
   }
+}
+
+/** Display-only names stored with the snapshot, in the same cursor-checked write. */
+export function failedCheckNames(observation: Pick<CiObservation, "failedChecks">): {
+  readonly failedCheckNames?: readonly string[];
+} {
+  return observation.failedChecks === undefined
+    ? {}
+    : { failedCheckNames: observation.failedChecks.map((check) => check.name) };
 }
 
 /** Retains captured evidence only while its PR-wide CI cursor is current. */
@@ -111,11 +129,12 @@ export function persistCiObservationSnapshot(
     ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
     running: observation.running === true,
     ciApprovalWaiting: observation.ciApprovalWaiting === true,
+    ...failedCheckNames(observation),
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
   });
-  persistWaitingMergeability(repositories, observation);
+  if (result !== undefined) persistWaitingMergeability(repositories, observation);
   return result;
 }
 
@@ -247,6 +266,7 @@ export function processCiObservation(
     ...(identity === undefined ? {} : { identity }),
     running: observation.running === true,
     ciApprovalWaiting: observation.ciApprovalWaiting === true,
+    ...failedCheckNames(observation),
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
@@ -255,6 +275,6 @@ export function processCiObservation(
       ? { endedPullRequest: observation.endedPullRequest }
       : {}),
   });
-  persistWaitingMergeability(repositories, observation);
+  if (!result.stale) persistWaitingMergeability(repositories, observation);
   return { job: result.job };
 }

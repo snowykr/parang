@@ -824,8 +824,8 @@ test(
       await called;
       expect(refreshed).toHaveLength(1);
       expect(refreshed[0]!.slice(1, 3)).toEqual([7, head(7)]);
-      // No read options: the webhook's read is fresh.
-      expect(refreshed[0]![4]).toBeUndefined();
+      // The webhook's read is fresh: it names only the display lifetime, here of the default cadence.
+      expect(refreshed[0]![4]).toEqual({ waitingMergeabilityLifetimeMs: 120_000 });
     } finally {
       setSystemTime();
       database.close();
