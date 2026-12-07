@@ -960,7 +960,7 @@ async function runningAttempt(
   };
 }
 
-test("successful completed payload remains until its exact durable ACK", async () => {
+test("successful completed payload retires on its exact durable acceptance", async () => {
   const f = await runningAttempt();
   f.emit(result);
   const outcome = await f.completion;
@@ -974,8 +974,8 @@ test("successful completed payload remains until its exact durable ACK", async (
   expect(f.registry.negatives.size).toBe(0);
 });
 
-for (const failure of ["detached", "write_failed"] as const) {
-  test(`durable accepted completion retires payload before ACK ${failure} and journal replay`, async () => {
+for (const failure of ["detached", "write_failed", "not_attempted"] as const) {
+  test(`durable accepted completion retires payload independently of ACK ${failure} and journal replay`, async () => {
     let journal: ReviewAgentJournal | undefined;
     const f = await runningAttempt({}, true, (message, transport) => {
       if (!journal) return false;
@@ -1011,15 +1011,17 @@ for (const failure of ["detached", "write_failed"] as const) {
       if (outcome.kind !== "analysis_completed") throw new Error("Expected completed analysis");
       f.registry.accepted.set("attempt", { ...outcome.delivery, claimToken: "attempt", agentId: "agent" });
       expect(retainedAttemptCount(f.manager)).toBe(1);
-      if (failure === "detached") {
+      if (failure !== "write_failed") {
         await transport.close();
         await until(() => f.registry.environment.status === "offline");
       } else transport.failWrites = true;
-      const acknowledgement = f.manager.acknowledge(outcome.delivery);
-      void acknowledgement.catch(() => {});
-      // Retirement cannot depend on any network write or reconciliation await.
-      expect(retainedAttemptCount(f.manager)).toBe(0);
-      await expect(acknowledgement).rejects.toThrow(failure === "detached" ? "reconciled" : "write failed");
+      if (failure !== "not_attempted") {
+        const acknowledgement = f.manager.acknowledge(outcome.delivery);
+        void acknowledgement.catch(() => {});
+        // Retirement cannot depend on any network write or reconciliation await.
+        expect(retainedAttemptCount(f.manager)).toBe(0);
+        await expect(acknowledgement).rejects.toThrow(failure === "detached" ? "reconciled" : "write failed");
+      } else expect(retainedAttemptCount(f.manager)).toBe(1);
       await until(() => f.registry.environment.status === "offline");
       expect(journal.pendingResults()).toHaveLength(1);
       expect(journal.occupied("remote")).toBe(1);

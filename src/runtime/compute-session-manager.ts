@@ -336,7 +336,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       for (const [attemptId, attempt] of this.attempts) {
         if (attempt.settled) {
-          // An abandoned completion retains no authority after its claim expires.
+          // Claim expiry retires only local memory, never the remote spool or occupancy.
           if (attempt.completedDelivery && !this.options.hasLiveClaim(attempt.input.jobId, attemptId))
             this.retireAttempt(attempt);
           continue;
@@ -913,6 +913,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         descriptorDigest: message.descriptorDigest,
         resultDigest: message.resultDigest,
       }) &&
+      // A receipt may race a still-running local task; preserve its result delivery.
       this.attempts.get(message.attemptId)?.settled !== false
     )
       return;
@@ -1126,6 +1127,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       (receipt.agentId !== null && receipt.agentId === hello.agentId)
     );
   }
+  /** Exact durable acceptance retires only its already delivered local completion. */
   private retireAcceptedAttempt(delivery: RemoteReviewDelivery): void {
     const task = this.attempts.get(delivery.attemptId);
     const completed = task?.completedDelivery;
