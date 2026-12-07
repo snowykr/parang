@@ -1,10 +1,16 @@
 name: CI
 
-# A feature branch commit is tested once, by its pull request run (fork PRs
-# included); only a develop -> main promotion PR tests a develop commit again.
-# Pushes run only for the integration branches, where they test the merged
-# result. Description edits never rerun CI: an `edited` run cancelled the
-# in-flight run of the same head and left a CANCELLED check on it.
+# What runs when (every run has the same jobs: Check, Test, and Test (arm64)):
+# - Pull request opened, updated or reopened, fork PRs included: tests the PR
+#   head commit, so a feature branch commit is tested once, by its PR.
+# - Push to develop or main: tests the merged result. A develop -> main
+#   promotion PR tests its develop commit a second time.
+# - Manual dispatch: any branch.
+# - Tags and releases: no run. The tagged main commit has its push run.
+# Other branch pushes do not run: the PR head would carry every check twice,
+# once from push and once from the PR. Description edits do not rerun: an
+# `edited` run cancelled the in-flight run of the same head and left a
+# CANCELLED check on it.
 on:
   push:
     branches: [develop, main]
@@ -44,7 +50,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Validate workflow syntax and shell scripts
         env:
@@ -63,8 +69,18 @@ jobs:
       - run: bun run check
 
   test:
-    name: Test
-    runs-on: ubuntu-24.04
+    # x64 keeps the name "Test", which main's ruleset requires; production
+    # runs on arm64. Each leg finishes even when the other fails.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Test
+            runner: ubuntu-24.04
+          - name: Test (arm64)
+            runner: ubuntu-24.04-arm
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     env:
       CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -86,7 +102,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Install and verify native filesystem isolation
         run: |

@@ -105,7 +105,7 @@ OFF는 새 자동 자체 리뷰 접수만 막으며 이미 접수된 대기·실
 
 ### 준비물
 
-- **Linux x86-64 또는 ARM64 / glibc** — native process 구현은 시스템 동적 로더를 통해 `libc.so.6`을 로드합니다. CI는 Ubuntu 24.04에서 실행됩니다.
+- **Linux x86-64 또는 ARM64 / glibc** — native process 구현은 시스템 동적 로더를 통해 `libc.so.6`을 로드합니다. CI는 Ubuntu 24.04의 x86-64와 ARM64에서 실행됩니다.
 - **Bun 1.4.0 이상** — 고정된 GJC SDK의 요구 버전이며 CI는 Bun 1.4.2를 사용합니다.
 - **Git + GitHub CLI (`gh`)**
 - native 자식 프로세스 관리를 위한 PATH상의 **Linux `setsid` (util-linux)** — 개발용 TLS 테스트에는 OpenSSL도 필요합니다.
@@ -325,7 +325,7 @@ bun test        # 전체 테스트
 bun run cli -- config validate config/parang.example.toml
 ```
 
-`CI` 워크플로는 모든 PR(draft·stacked·fork PR 포함)을 열거나 갱신하거나 다시 열 때, 그리고 `develop`과 `main`에 push될 때(병합 결과 검증) `Check`와 `Test`를 실행합니다. 따라서 기능 브랜치의 커밋은 PR 실행으로 한 번만 검증됩니다(`develop` → `main` promotion PR만 `develop` push가 이미 검증한 커밋을 한 번 더 검증합니다). PR 없이 브랜치만 push하면 CI가 돌지 않고, CI는 항상 PR의 head 커밋을 검증하므로 PR 설명이나 대상 브랜치를 바꿔도 다시 돌지 않습니다. fork PR은 GitHub의 fork 규칙(읽기 전용 토큰, secret 없음, 기본 설정에서는 첫 기여자 승인 필요)으로 실행됩니다. PR에 merge conflict가 있는 동안 GitHub는 PR 실행을 시작하지 않습니다. 대상 브랜치를 바꾸거나 base 쪽을 고쳐 충돌이 풀려도 실행은 시작되지 않으며, 충돌이 풀린 뒤 PR 브랜치에 새로 push해야 실행이 시작됩니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지하지만, 수동 실행의 체크는 PR의 체크로 인정되지 않습니다. 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 러너의 ShellCheck로 워크플로와 그 안의 `run:` 스크립트도 검사합니다.
+`CI` 워크플로는 모든 PR(draft·stacked·fork PR 포함)을 열거나 갱신하거나 다시 열 때, 그리고 `develop`과 `main`에 push될 때(병합 결과 검증) `Check`, `Test`(x86-64), `Test (arm64)`를 실행합니다. 따라서 기능 브랜치의 커밋은 PR 실행으로 한 번만 검증됩니다(`develop` → `main` promotion PR만 `develop` push가 이미 검증한 커밋을 한 번 더 검증합니다). PR 없이 브랜치만 push하면 CI가 돌지 않고, CI는 항상 PR의 head 커밋을 검증하므로 PR 설명이나 대상 브랜치를 바꿔도 다시 돌지 않습니다. fork PR은 GitHub의 fork 규칙(읽기 전용 토큰, secret 없음, 기본 설정에서는 첫 기여자 승인 필요)으로 실행됩니다. PR에 merge conflict가 있는 동안 GitHub는 PR 실행을 시작하지 않습니다. 대상 브랜치를 바꾸거나 base 쪽을 고쳐 충돌이 풀려도 실행은 시작되지 않으며, 충돌이 풀린 뒤 PR 브랜치에 새로 push해야 실행이 시작됩니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지하지만, 수동 실행의 체크는 PR의 체크로 인정되지 않습니다. 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 러너의 ShellCheck로 워크플로와 그 안의 `run:` 스크립트도 검사합니다.
 
 CI는 가상의 merge 결과가 아니라 PR의 실제 head 커밋(`develop`·`main`에서는 push된 커밋)을 checkout해 검증합니다. 기존 브랜치도 새 정책을 사용하려면 갱신된 워크플로를 포함해야 합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
 
