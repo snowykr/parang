@@ -1191,11 +1191,11 @@ async function createProductionRoleRuntime(
   // For a read that did not report the head free of conflicts (it failed, GitHub answered
   // UNKNOWN, it is not fresh, or the description changed while it was made): a conflict an
   // earlier read found against the base this read saw stays on the card until its own stamp
-  // ends. `read` is what the read saw, when it saw anything.
+  // ends. `read.baseSha` is the base the read saw, when it saw one.
   const releaseWaitingDisplay = (
     authority: WaitingMergeabilityAuthority | undefined,
     lifetimeMs: number | undefined,
-    read: { readonly baseSha?: string; readonly checksFound?: boolean } = {},
+    read: { readonly baseSha?: string } = {},
   ) => {
     if (!authority) return;
     try {
@@ -1218,11 +1218,8 @@ async function createProductionRoleRuntime(
     authority: WaitingMergeabilityAuthority | undefined,
     coherent: Pick<CoherentPullRequestObservation, "pullRequest"> & { readonly mergeabilityObservedAt?: string },
     lifetimeMs: number | undefined,
-    /**
-     * Whether the head had no check at all, when the same read asked GitHub for its checks;
-     * undefined when it did not ask.
-     */
-    noChecks?: boolean,
+    /** The same read asked GitHub for the head's checks, and it reported none at all. */
+    noChecks = false,
   ): Pick<CiObservation, "waitingMergeability" | "waitingMergeabilityObserved"> => {
     if (!authority) return {};
     const pr = coherent.pullRequest;
@@ -1238,7 +1235,7 @@ async function createProductionRoleRuntime(
       return {};
     }
     const validBase = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid);
-    const seen = { ...(validBase ? { baseSha: pr.baseRefOid } : {}), checksFound: noChecks === false };
+    const seen = validBase ? { baseSha: pr.baseRefOid } : {};
     if (
       observedAt === undefined ||
       !Number.isFinite(age) ||

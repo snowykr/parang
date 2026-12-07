@@ -1218,7 +1218,7 @@ describe("a read that says nothing about the conflict", () => {
       expect(f.card(1)?.kind).not.toBe("CONFLICTING");
     }));
 
-  test("drops the no-checks mark of a kept conflict when the read found checks on the head", () =>
+  test("drops the no-checks mark of a kept conflict, as clearing the row did", () =>
     withClock(() => {
       const f = fixture();
       f.request();
@@ -1236,18 +1236,10 @@ describe("a read that says nothing about the conflict", () => {
           480_000,
         ),
       ).toBe("applied");
-      const marked = () => (f.display()[0] as { mergeability: string; no_checks: number }).no_checks;
-      expect(marked()).toBe(1);
-      // A read that did not ask for the checks leaves the mark.
-      expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(), 480_000)).toBe("kept");
-      expect(marked()).toBe(1);
-      expect(
-        f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(), 480_000, { checksFound: false }),
-      ).toBe("kept");
-      expect(marked()).toBe(1);
-      expect(
-        f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(), 480_000, { checksFound: true }),
-      ).toBe("kept");
+      expect(f.display()[0]).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1 });
+      expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(), 480_000, { baseSha })).toBe(
+        "kept",
+      );
       expect(f.display()[0]).toMatchObject({ mergeability: "CONFLICTING", no_checks: 0 });
     }));
 

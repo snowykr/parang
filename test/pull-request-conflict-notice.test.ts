@@ -2593,56 +2593,64 @@ test("the dashboard card and the display polling order do not read the flags", (
   expect(plain.expired.order).toEqual([4, 2, 3, 1]);
 });
 
-for (const [seen, check] of [
-  ["a cancelled run", { state: "CANCELLED", bucket: "cancel", running: false }],
-  ["a failed check that needs a human", { state: "FAILURE", bucket: "fail", running: false, needsHuman: true }],
-] as const)
-  test(`a later read that finds ${seen} on the head withdraws the no-checks mark although it answers UNKNOWN`, async () => {
-    const w = await runtimeWorld();
-    try {
-      const passStartedAt = new Date(Date.now() - 1_000).toISOString();
-      // Read A: the conflict, with no check at all on the head.
-      await w.reads["a CI read"]();
-      expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1 });
-      // Read B, in the same pass: a check on the head, and GitHub still computing the mergeability.
+// On develop a read that said nothing about the conflict cleared the row, and with it the
+// mark that a read found no check on the head. Keeping the conflict on the card must not
+// change what that did to the notices: the comment waits for a read that finds the conflict again.
+const silentAfterNoChecks = [
+  [
+    "UNKNOWN, with no check on the head",
+    (w: Awaited<ReturnType<typeof runtimeWorld>>) => {
       w.github.mergeable = "UNKNOWN";
-      w.github.checks = [check];
-      setSystemTime(new Date(Date.parse(START) + 20_000));
-      await w.reads["a CI read"]();
-      // The conflict A found stays on the card, but no longer says the head has no checks.
-      expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 0, observed_at: START });
-      expect(
-        w.repositories.pullRequestNoticeSubjects(passStartedAt).filter(({ conflicting }) => conflicting !== undefined),
-      ).toEqual([]);
-      await w.runtime.processPullRequestNotices!(new AbortController().signal, passStartedAt, {
-        repositories: new Set(),
-        pullRequests: new Set(),
+    },
+  ],
+  [
+    "UNKNOWN, with a cancelled run on the head",
+    (w: Awaited<ReturnType<typeof runtimeWorld>>) => {
+      w.github.mergeable = "UNKNOWN";
+      w.github.checks = [{ state: "CANCELLED", bucket: "cancel", running: false }];
+    },
+  ],
+  [
+    "UNKNOWN, with a failed check that needs a human",
+    (w: Awaited<ReturnType<typeof runtimeWorld>>) => {
+      w.github.mergeable = "UNKNOWN";
+      w.github.checks = [{ state: "FAILURE", bucket: "fail", running: false, needsHuman: true }];
+    },
+  ],
+  [
+    "a failed read",
+    (w: Awaited<ReturnType<typeof runtimeWorld>>) => {
+      w.github.fail = true;
+    },
+  ],
+] as const;
+for (const first of ["a CI read", "a batched CI read"] as const)
+  for (const later of ["the display pass", "a CI read", "a batched CI read"] as const)
+    for (const [answer, silence] of silentAfterNoChecks)
+      test(`a later read that says nothing about the conflict withdraws the no-checks mark, as clearing the row did: ${first}, then ${later} answering ${answer}`, async () => {
+        const w = await runtimeWorld();
+        try {
+          const passStartedAt = new Date(Date.now() - 1_000).toISOString();
+          // The first read in the pass: the conflict, with no check at all on the head.
+          await w.reads[first]();
+          expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1 });
+          // A later read in the same pass says nothing about it.
+          silence(w);
+          setSystemTime(new Date(Date.parse(START) + 20_000));
+          await w.reads[later]().catch(() => undefined);
+          // The conflict stays on the card with its read time, but no longer says the head has no checks.
+          expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 0, observed_at: START });
+          expect(
+            w.repositories
+              .pullRequestNoticeSubjects(passStartedAt)
+              .filter(({ conflicting }) => conflicting !== undefined),
+          ).toEqual([]);
+          await w.runtime.processPullRequestNotices!(new AbortController().signal, passStartedAt, {
+            repositories: new Set(),
+            pullRequests: new Set(),
+          });
+          expect(w.calls).toEqual([]);
+        } finally {
+          w.database.close();
+        }
       });
-      expect(w.calls).toEqual([]);
-    } finally {
-      w.database.close();
-    }
-  });
-
-test("a display read that answers UNKNOWN keeps the no-checks mark, since it never asked for the head's checks", async () => {
-  const w = await runtimeWorld();
-  try {
-    const passStartedAt = new Date(Date.now() - 1_000).toISOString();
-    // The pass's CI read: the conflict, and no check at all on the head.
-    await w.reads["a CI read"]();
-    expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1 });
-    // Later in the same pass, the display read of the pull request alone: GitHub still computing.
-    w.github.mergeable = "UNKNOWN";
-    setSystemTime(new Date(Date.parse(START) + 20_000));
-    await w.reads["the display pass"]();
-    expect(w.stored()).toMatchObject({ mergeability: "CONFLICTING", no_checks: 1, observed_at: START });
-    // The CI read's finding stands, so the pass still posts the comment.
-    await w.runtime.processPullRequestNotices!(new AbortController().signal, passStartedAt, {
-      repositories: new Set(),
-      pullRequests: new Set(),
-    });
-    expect(w.calls.map(({ kind }) => kind)).toEqual(["post"]);
-  } finally {
-    w.database.close();
-  }
-});

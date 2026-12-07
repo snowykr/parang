@@ -4180,17 +4180,17 @@ export class RepositoryWork extends RepositoryLifecycle {
    * conflict an earlier read found against the base it saw, so a conflict still current on
    * the card stays, with its read time, base and stamp (`"kept"`). The read still counts as
    * one: the cursor rotates and the row moves to the end of the polling order, as a commit
-   * moves it. When the read also found checks on the head, the conflict no longer says the
-   * head has none. Anything else, a conflict against another base included, is cleared as
-   * `clearWaitingMergeabilityIfCurrent` clears it.
+   * moves it. The conflict no longer says the head has no checks, as a cleared row did not:
+   * a merge-conflict comment waits for a read that finds the conflict again. Anything else, a
+   * conflict against another base included, is cleared as `clearWaitingMergeabilityIfCurrent`
+   * clears it.
    *
-   * `read.baseSha` is the base the read saw, when it saw one; `read.checksFound` is true when
-   * it read the head's checks and found at least one.
+   * `read.baseSha` is the base the read saw, when it saw one.
    */
   clearWaitingMergeabilityUnlessConflictCurrent(
     authority: WaitingMergeabilityAuthority,
     lifetimeMs?: number,
-    read: { readonly baseSha?: string; readonly checksFound?: boolean } = {},
+    read: { readonly baseSha?: string } = {},
   ): "applied" | "stale" | "kept" {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
@@ -4203,10 +4203,10 @@ export class RepositoryWork extends RepositoryLifecycle {
         this.database.sqlite
           .query(`UPDATE pull_request_mergeability_display_v1 SET
             display_cursor = lower(hex(randomblob(16))),
-            no_checks = CASE WHEN ? THEN 0 ELSE no_checks END,
+            no_checks = 0,
             commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
             WHERE repository_id = ? AND pull_request_number = ?`)
-          .run(read.checksFound === true ? 1 : 0, authority.repositoryId, authority.pullRequestNumber);
+          .run(authority.repositoryId, authority.pullRequestNumber);
         return "kept";
       }
       return this.writeWaitingMergeabilityDisplay(authority, null, false, now(), lifetimeMs, false, false);
