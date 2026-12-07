@@ -569,120 +569,141 @@ test("waiting mergeability lifecycle fairly polls request-only candidates withou
   }
 });
 
-test("waiting mergeability lifecycle invalidates successful siblings discarded by a manual refresh group failure", async () => {
-  const database = new ParangDatabase(":memory:");
-  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
-  try {
-    const repositories = new Repositories(database);
-    seedRepositories(repositories, [{ ...repository, requirePassedCi: true }]);
-    const baseSha = "b".repeat(40);
-    const headSha = "a".repeat(40);
-    const stored = repositories.getRepository(repository.id);
-    if (!stored?.reviewConfigId) throw new Error("expected seeded review policy identity");
-    const capturedReviewConfigId = stored.reviewConfigId;
-    const description = createDescriptionObservationV1({
-      title: "Manual group",
-      body: "Authenticated fixture description",
-    });
-    for (const number of [71, 72]) {
-      repositories.insertOrGetReviewDescriptionSnapshot({
-        repositoryId: repository.id,
-        pullRequestNumber: number,
-        headSha,
-        baseSha,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-        projection: description.projection,
+for (const siblingBase of ["the same base", "another base"] as const)
+  test(`waiting mergeability lifecycle commits nothing from siblings a manual refresh group failure discarded, and leaves their current conflicts unless the sibling saw another base: ${siblingBase}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+    try {
+      const repositories = new Repositories(database);
+      seedRepositories(repositories, [{ ...repository, requirePassedCi: true }]);
+      const baseSha = "b".repeat(40);
+      const headSha = "a".repeat(40);
+      // The base the successful sibling's read saw before the group failed.
+      const observedBase = siblingBase === "the same base" ? baseSha : "c".repeat(40);
+      const stored = repositories.getRepository(repository.id);
+      if (!stored?.reviewConfigId) throw new Error("expected seeded review policy identity");
+      const capturedReviewConfigId = stored.reviewConfigId;
+      const description = createDescriptionObservationV1({
+        title: "Manual group",
+        body: "Authenticated fixture description",
       });
-      const queued = repositories.recordCiAndEnqueue(
-        repository.id,
-        number,
-        headSha,
-        "PASSED",
-        undefined,
-        {
-          baseSha,
-          reviewConfigId: stored.reviewConfigId,
-          observedDescriptionDigest: description.observedDescriptionDigest,
-          projectionDigest: description.projection.projectionDigest,
-        },
-        false,
-        false,
-        0,
-        undefined,
-        undefined,
-        "manual",
-      );
-      if (!queued || queued.state !== "QUEUED") throw new Error("expected genuine queued sibling");
-      const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, number, headSha);
-      if (!authority || authority.baseSha !== baseSha)
-        throw new Error("expected admitted manual exact-base display authority");
-      expect(
-        repositories.commitWaitingMergeabilityIfCurrent(authority, {
-          headSha,
-          baseSha,
-          mergeability: "CONFLICTING",
-          observedAt: new Date().toISOString(),
-        }),
-      ).toBe("applied");
-    }
-    const beforeCi = database.sqlite.query("SELECT * FROM ci_snapshots").all();
-    let calls = 0;
-    let buffered: CiObservation | undefined;
-    const ready = Promise.withResolvers<void>();
-    stop = startControlPlaneLifecycle(repositories, {
-      reconciliationIntervalMs: 120_000,
-      refreshCiBatch: async () => new Map(),
-      refreshCi: async (_repository, number) => {
-        calls++;
-        if (number === 72) {
-          await ready.promise;
-          throw new Error("manual sibling remote failure");
-        }
-        const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, number, headSha);
-        if (!authority) throw new Error("expected original successful-sibling display capture");
-        buffered = {
+      for (const number of [71, 72]) {
+        repositories.insertOrGetReviewDescriptionSnapshot({
           repositoryId: repository.id,
           pullRequestNumber: number,
           headSha,
-          status: "PASSED",
           baseSha,
-          reviewConfigId: capturedReviewConfigId,
-          ciSnapshotCursor: repositories.captureCiObservationCursor(repository.id, number),
-          requestAuthority: "manual",
-          waitingMergeability: {
-            authority,
-            observation: {
-              headSha,
-              baseSha,
-              mergeability: "CONFLICTING",
-              observedAt: new Date().toISOString(),
-            },
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+          projection: description.projection,
+        });
+        const queued = repositories.recordCiAndEnqueue(
+          repository.id,
+          number,
+          headSha,
+          "PASSED",
+          undefined,
+          {
+            baseSha,
+            reviewConfigId: stored.reviewConfigId,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
           },
-        };
-        ready.resolve();
-        return buffered;
-      },
-    });
-    await stop.startupReady;
-    expect(calls).toBe(2);
-    expect(buffered?.waitingMergeability?.observation.mergeability).toBe("CONFLICTING");
-    expect(buffered?.waitingMergeability?.authority.expectedDisplayCursor).toBeDefined();
-    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
-    expect(
-      database.sqlite
-        .query("SELECT mergeability FROM pull_request_mergeability_display_v1 ORDER BY pull_request_number")
-        .all(),
-    ).toEqual([{ mergeability: null }, { mergeability: null }]);
-    expect(database.sqlite.query("SELECT state FROM review_jobs ORDER BY pull_request_number").all()).toEqual([
-      { state: "QUEUED" },
-      { state: "QUEUED" },
-    ]);
-  } finally {
-    await stop?.();
-    database.close();
-  }
-});
+          false,
+          false,
+          0,
+          undefined,
+          undefined,
+          "manual",
+        );
+        if (!queued || queued.state !== "QUEUED") throw new Error("expected genuine queued sibling");
+        const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, number, headSha);
+        if (!authority || authority.baseSha !== baseSha)
+          throw new Error("expected admitted manual exact-base display authority");
+        expect(
+          repositories.commitWaitingMergeabilityIfCurrent(authority, {
+            headSha,
+            baseSha,
+            mergeability: "CONFLICTING",
+            observedAt: new Date().toISOString(),
+          }),
+        ).toBe("applied");
+      }
+      const beforeCi = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const displays = () =>
+        database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1 ORDER BY pull_request_number").all();
+      const beforeDisplays = displays();
+      let calls = 0;
+      let buffered: CiObservation | undefined;
+      const ready = Promise.withResolvers<void>();
+      stop = startControlPlaneLifecycle(repositories, {
+        reconciliationIntervalMs: 120_000,
+        refreshCiBatch: async () => new Map(),
+        refreshCi: async (_repository, number) => {
+          calls++;
+          if (number === 72) {
+            await ready.promise;
+            throw new Error("manual sibling remote failure");
+          }
+          const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, number, headSha);
+          if (!authority) throw new Error("expected original successful-sibling display capture");
+          buffered = {
+            repositoryId: repository.id,
+            pullRequestNumber: number,
+            headSha,
+            status: "PASSED",
+            baseSha: observedBase,
+            reviewConfigId: capturedReviewConfigId,
+            ciSnapshotCursor: repositories.captureCiObservationCursor(repository.id, number),
+            requestAuthority: "manual",
+            waitingMergeability: {
+              authority,
+              observation: {
+                headSha,
+                baseSha: observedBase,
+                mergeability: "CONFLICTING",
+                observedAt: new Date().toISOString(),
+              },
+            },
+          };
+          ready.resolve();
+          return buffered;
+        },
+      });
+      await stop.startupReady;
+      expect(calls).toBe(2);
+      expect(buffered?.waitingMergeability?.observation.mergeability).toBe("CONFLICTING");
+      expect(buffered?.waitingMergeability?.authority.expectedDisplayCursor).toBeDefined();
+      expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
+      // The failed group says nothing about either conflict, which are still current: both rows
+      // keep the observation committed before, and the discarded sibling's read wrote nothing.
+      // Only a sibling whose read saw another base removes the conflict found against the old one.
+      const observations = (rows: unknown[]) =>
+        rows.map((row) => {
+          const { display_cursor: _cursor, commit_order: _order, ...rest } = row as Record<string, unknown>;
+          return rest;
+        });
+      if (siblingBase === "the same base") expect(observations(displays())).toEqual(observations(beforeDisplays));
+      else {
+        expect(displays().map((row) => (row as { mergeability: string | null }).mergeability)).toEqual([
+          null,
+          "CONFLICTING",
+        ]);
+        expect(observations(displays())[1]).toEqual(observations(beforeDisplays)[1]);
+      }
+      expect(beforeDisplays.map((row) => (row as { mergeability: string | null }).mergeability)).toEqual([
+        "CONFLICTING",
+        "CONFLICTING",
+      ]);
+      expect(database.sqlite.query("SELECT state FROM review_jobs ORDER BY pull_request_number").all()).toEqual([
+        { state: "QUEUED" },
+        { state: "QUEUED" },
+      ]);
+    } finally {
+      await stop?.();
+      database.close();
+    }
+  });
 
 for (const grouped of [false, true]) {
   test(`waiting mergeability capture failure preserves lifecycle ${grouped ? "grouped" : "single"} CI refresh`, async () => {
@@ -7741,3 +7762,82 @@ test("remote reconciliation stays responsive while an exact-owner review is acti
     database.close();
   }
 });
+
+for (const grouped of [false, true])
+  for (const [seen, kept] of [
+    ["the base the conflict was found against", true],
+    ["another base", false],
+  ] as const)
+    test(`a ${grouped ? "grouped" : "single"} CI read whose observation fails to store, after it read the pull request against ${seen}, ${kept ? "keeps" : "removes"} the conflict found before`, async () => {
+      const database = new ParangDatabase(":memory:");
+      let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+      try {
+        const repositories = new Repositories(database);
+        seedRepositories(repositories, [{ ...repository, requirePassedCi: true }]);
+        const stored = repositories.getRepository(repository.id);
+        if (!stored?.reviewConfigId) throw new Error("expected current fixture policy");
+        const foundBase = "b".repeat(40);
+        const readBase = kept ? foundBase : "c".repeat(40);
+        const requestEpoch = "2026-08-25T00:00:00.000Z";
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 81,
+          headSha,
+          source: "poll",
+          requestedAt: requestEpoch,
+          requestEpoch,
+          requestAuthority: "assignment",
+        });
+        // CI has not passed yet, so every pass reads the head's checks.
+        repositories.recordCiAndEnqueue(repository.id, 81, headSha, "PENDING", undefined, {
+          baseSha: foundBase,
+          reviewConfigId: stored.reviewConfigId,
+        });
+        // A request card has no review job to pin the base: the conflict carries the one it was found against.
+        const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 81, headSha);
+        if (!authority || authority.baseSha !== null) throw new Error("expected a request card without a pinned base");
+        expect(
+          repositories.commitWaitingMergeabilityIfCurrent(authority, {
+            headSha,
+            baseSha: foundBase,
+            mergeability: "CONFLICTING",
+            observedAt: new Date().toISOString(),
+          }),
+        ).toBe("applied");
+        // The read itself succeeds; storing what it read fails.
+        const observation: CiObservation = {
+          repositoryId: repository.id,
+          pullRequestNumber: 81,
+          headSha,
+          baseSha: readBase,
+          reviewConfigId: stored.reviewConfigId,
+          requestAuthority: "assignment",
+          requestEpoch,
+          status: "PASSED",
+        };
+        let dispatched = 0;
+        stop = startControlPlaneLifecycle(
+          repositories,
+          {
+            reconciliationIntervalMs: 120_000,
+            ...(grouped ? { refreshCiBatch: async () => new Map([[`81:${headSha}`, observation]]) } : {}),
+            refreshCi: async () => observation,
+          },
+          async () => {
+            dispatched++;
+            throw new Error("fixture dispatcher failure");
+          },
+        );
+        await stop.startupReady;
+        expect(dispatched).toBe(1);
+        const row = database.sqlite
+          .query<{ mergeability: string | null; base_sha: string | null }, [number]>(
+            "SELECT mergeability, base_sha FROM pull_request_mergeability_display_v1 WHERE pull_request_number = ?",
+          )
+          .get(81);
+        expect(row?.mergeability ?? null).toBe(kept ? "CONFLICTING" : null);
+      } finally {
+        await stop?.();
+        database.close();
+      }
+    });

@@ -1934,9 +1934,11 @@ committed observation was an explicit `MERGEABLE` read younger than that ceiling
 and `no_checks`, 1 when the committed observation is a conflict whose read also read
 the head's checks and found none. Only the merge-conflict PR notice reads them (see
 "PR notices" in `docs/architecture.md`); the card and the polling order do not, and
-no step of this procedure changes. `UNKNOWN`, computing, errors, missing timestamps, stale evidence
-and head/base/request/policy changes clear the indication rather than proving a
-conflict. Effective request-only visibility changes also invalidate it, including
+no step of this procedure changes. Head/base/request/policy changes clear the
+indication. `UNKNOWN`, computing, errors, missing timestamps, stale evidence and a
+description change during the read never prove or extend a conflict: they leave a
+current conflict against the base they saw to its committed lifetime and clear
+anything else. Effective request-only visibility changes also invalidate it, including
 ABA transitions that return to the previous visible value.
 
 Capture original display authority read-only before network I/O and commit only

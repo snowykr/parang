@@ -105,6 +105,8 @@ export interface GhGateway {
     pr: PullRequestRef,
     expectedHeadSha: string,
     observeChecks: ObservePullRequestChecks,
+    /** Told the base of each read of the pull request as it returns, also when the observation then fails. */
+    onBaseRead?: (baseSha: string) => void,
   ): Promise<CoherentPullRequestObservation>;
   /**
    * With `reuseNegativeDiagnostics`, a failed check run this gateway already read
@@ -267,9 +269,10 @@ export function createGhGateway(
       pr,
       expectedHeadSha,
       observeChecks,
+      onBaseRead,
     ): Promise<CoherentPullRequestObservation> {
       try {
-        return await getCoherentPullRequestObservation(run, pr, expectedHeadSha, observeChecks);
+        return await getCoherentPullRequestObservation(run, pr, expectedHeadSha, observeChecks, onBaseRead);
       } catch (error) {
         const blocked = await tripGate(error);
         if (blocked) throw blocked;
