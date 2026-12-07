@@ -170,8 +170,16 @@ export class ResidentReviewAgent {
     for (const attempt of this.journal.list())
       if (attempt.state !== "drained") {
         const proof = this.options.recoverDrainProof?.(attempt);
-        if (proof && proof.agentId === this.options.agentId) this.recordRecoveredDrain(attempt, proof);
-        else this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
+        if (proof && proof.agentId === this.options.agentId) {
+          // Only the journal contains a classified result. The raw terminal
+          // checkpoint predates native exit/schema validation and cannot be
+          // promoted to success by a drain receipt (which has no exit status).
+          this.recordRecoveredDrain(attempt, proof);
+          if (attempt.resultDigest !== null)
+            await rm(join(this.options.runtimeRoot, "diagnostics", `${attempt.descriptor.attemptId}.analysis.json`), {
+              force: true,
+            });
+        } else this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
       }
     for (const name of await readdir(join(this.options.runtimeRoot, "transfers"))) {
       const metadata = await lstat(join(this.options.runtimeRoot, "transfers", name));
@@ -586,19 +594,27 @@ export class ResidentReviewAgent {
           descriptorDigest: message.descriptorDigest,
           state: "running",
         });
+        const retainResult = (result: import("./review-agent-protocol.js").ReviewAgentResult) => {
+          const envelope: Extract<ReviewAgentMessage, { type: "result" }> = {
+            version: 1,
+            type: "result",
+            attemptId: descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            agentIncarnation: descriptor.agentIncarnation,
+            result,
+            resultDigest: reviewAgentResultDigest(result),
+          };
+          this.journal.recordResult(envelope);
+          return envelope;
+        };
         run.promise = Promise.resolve()
-          .then(() => this.options.execute({ descriptor, bundlePath: source.path, signal: run.abort.signal }))
+          .then(() =>
+            this.options.execute({ descriptor, bundlePath: source.path, signal: run.abort.signal, retainResult }),
+          )
           .then(async ({ result, drainProof }) => {
-            const envelope: Extract<ReviewAgentMessage, { type: "result" }> = {
-              version: 1,
-              type: "result",
-              attemptId: descriptor.attemptId,
-              descriptorDigest: message.descriptorDigest,
-              agentIncarnation: descriptor.agentIncarnation,
-              result,
-              resultDigest: reviewAgentResultDigest(result),
-            };
-            this.journal.recordResult(envelope);
+            // Also covers injected executors; an early executor commit is an
+            // exact idempotent replay, never authority to overwrite its result.
+            const envelope = retainResult(result);
             this.markDrained(descriptor.attemptId, message.descriptorDigest, drainProof);
             // The durable bounded result journal now owns these bytes; the local
             // terminal checkpoint is disposable only after positive process drain.

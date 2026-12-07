@@ -29,6 +29,8 @@ export interface AgentReviewExecutionInput {
   readonly descriptor: ReviewAttemptDescriptor;
   readonly bundlePath: string;
   readonly signal: AbortSignal;
+  /** Synchronously journal the classified result before return or diagnostic cleanup. */
+  readonly retainResult?: (result: ReviewAgentResult) => void;
 }
 export interface AgentReviewExecutionOutput {
   readonly result: ReviewAgentResult;
@@ -446,7 +448,7 @@ export function createAgentReviewExecutor(options: {
         [...owner.checks].some((alive) => alive())
       );
     },
-    execute: async ({ descriptor, bundlePath, signal }) => {
+    execute: async ({ descriptor, bundlePath, signal, retainResult }) => {
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const { runner, git: evidenceGit } = context(descriptor, signal);
       let result: ReviewAgentResult;
@@ -625,9 +627,14 @@ export function createAgentReviewExecutor(options: {
           "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
         )
         .get(descriptor.attemptId)!.count;
+      if (open !== 0) throw new Error("Supervisor drain is unresolved; custody retained");
+      // A terminal handoff alone is not a result: native exit and schema checks
+      // above can still reject it. Once classified, the existing bounded journal
+      // must own the complete envelope before any post-execution crash/cleanup.
+      // Persistence failure propagates; it must not become a different result.
+      retainResult?.(result);
       live.delete(descriptor.attemptId);
       prepared.delete(descriptor.attemptId);
-      if (open !== 0) throw new Error("Supervisor drain is unresolved; custody retained");
       diagnostics?.finish(
         result.category === "analysis_completed"
           ? "completed"

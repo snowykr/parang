@@ -1056,6 +1056,359 @@ test("SSH detach retains execution, exact start replays once, reconnect replays 
   expect(reconnected.messages.filter((item) => item.type === "result")).toHaveLength(0);
 });
 
+test.skipIf(process.platform !== "linux")(
+  "validated executor result survives SIGKILL before execution return is journaled by the resident",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Recovered attempt must not execute");
+    });
+    await f.close();
+    const script = `
+      import { join } from "node:path";
+      import { acquireNativeFileLock } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/native-child-process.ts", import.meta.url)))};
+      import { createAgentReviewExecutor } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/agent-review-execution.ts", import.meta.url)))};
+      import { ResidentReviewAgent } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/resident-review-agent.ts", import.meta.url)))};
+      const options = JSON.parse(process.env.RESIDENT_OPTIONS);
+      const lock = await acquireNativeFileLock(join(options.runtimeRoot, "native.lock"), 0);
+      const backend = createAgentReviewExecutor({
+        runtimeRoot: options.runtimeRoot, agentId: options.agentId,
+        agentDir: join(options.runtimeRoot, "provider"), lockFd: lock.fd,
+      });
+      const resident = new ResidentReviewAgent({ ...options,
+        supervisorAlive: backend.supervisorAlive, recoverDrainProof: backend.recoverDrainProof,
+        execute: async (input) => {
+        const output = await backend.execute(input);
+        // Actual executor has validated/classified its result and native children
+        // are drained, but the resident's post-return continuation has not run.
+        process.kill(process.pid, "SIGKILL");
+        return output;
+      }});
+      await resident.listen();
+      console.log("ready");
+    `;
+    const child = Bun.spawn([process.execPath, "--eval", script], {
+      env: { ...process.env, RESIDENT_OPTIONS: JSON.stringify(f.resident.options) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    cleanups.push(async () => {
+      child.kill("SIGKILL");
+      await child.exited;
+    });
+    const reader = child.stdout.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+    reader.releaseLock();
+    const peer = new Peer(f.resident.socketPath);
+    await peer.next("hello");
+    const d = descriptor();
+    const identity = await transfer(peer, d);
+    peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+    await peer.next("start_ack");
+    // The malformed real bundle runs supervised Git and produces a fully
+    // classified environment_fault, not a fabricated successful analysis.
+    await child.exited;
+    expect(child.signalCode).toBe("SIGKILL");
+    const lock = await acquireNativeFileLock(join(f.runtimeRoot, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.runtimeRoot, "provider"),
+      lockFd: lock.fd,
+    });
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const original = journal.get(d.attemptId)!;
+      expect(backend.recoverDrainProof(original)).toEqual(drainReceipt(original));
+      for (const changed of [
+        { descriptorDigest: "f".repeat(64) },
+        { descriptor: { ...d, agentIncarnation: "boot-2" } },
+        { descriptor: { ...d, environmentId: "other" } },
+        { descriptor: { ...d, attemptId: "other" } },
+      ])
+        expect(backend.recoverDrainProof({ ...original, ...changed })).toBeNull();
+      expect(original.result).toMatchObject({ category: "environment_fault", analysis: null });
+      const resultDigest = original.resultDigest!;
+      const recovered = await restart(f, { ...backend });
+      recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+      expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toEqual({
+        ...identity,
+        state: "drained",
+        resultDigest,
+        drainReceipt: drainReceipt(original),
+      });
+      const result = await recovered.peer.next("result");
+      expect(result).toMatchObject({ ...identity, agentIncarnation: "boot-1", resultDigest, result: original.result });
+      recovered.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+      expect((await recovered.peer.next("start_ack")).state).toBe("drained");
+      expect(await recovered.peer.next("result")).toEqual(result);
+      recovered.peer.send({ version: 1, type: "result_ack", ...identity, resultDigest });
+      recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+      await recovered.peer.next("reconcile_ack");
+      expect(recovered.peer.messages.some((message) => message.type === "result")).toBeFalse();
+      await recovered.close();
+      const again = await restart(f, { ...backend });
+      again.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+      expect((await again.peer.next("reconcile_ack")).attempts[0]?.drainReceipt).toEqual(drainReceipt(original));
+      expect(again.peer.messages.some((message) => message.type === "result")).toBeFalse();
+      await again.close();
+    } finally {
+      journal.close();
+      backend.close();
+      lock();
+    }
+  },
+  15_000,
+);
+
+for (const failure of ["journal write", "conflicting return", "after retention"]) {
+  test(`early result retention preserves journal authority through ${failure} failure`, async () => {
+    let retained!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      retained = resolve;
+    });
+    const f = await fixture(async ({ retainResult }) => {
+      try {
+        retainResult!(failedResult);
+      } finally {
+        retained();
+      }
+      if (failure === "after retention") throw new Error("Crash after result commit, before resident drain");
+      return {
+        result: { ...failedResult, diagnostic: "conflicting result" },
+        drainProof: { waitpidEchild: true, outputEof: true },
+      };
+    });
+    const database = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      if (failure === "journal write")
+        database.exec(`CREATE TRIGGER reject_result BEFORE UPDATE OF result_json ON agent_attempts
+          BEGIN SELECT RAISE(ABORT, 'result persistence rejected'); END`);
+      const d = descriptor();
+      const identity = await transfer(f.peer, d);
+      f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+      await f.peer.next("start_ack");
+      await ready;
+      await f.close();
+      expect(journal.get(d.attemptId)).toMatchObject({
+        state: "unresolved",
+        result: failure === "journal write" ? null : failedResult,
+        resultDigest: failure === "journal write" ? null : reviewAgentResultDigest(failedResult),
+      });
+      expect(journal.reconcile([identity]).attempts[0]).not.toHaveProperty("drainReceipt");
+      const unproven = await restart(f);
+      unproven.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+      expect((await unproven.peer.next("reconcile_ack")).attempts[0]?.state).toBe("unresolved");
+      await unproven.close();
+      if (failure === "journal write") database.exec("DROP TRIGGER reject_result");
+      const proven = await restart(f, { recoverDrainProof: (attempt) => drainReceipt(attempt) });
+      proven.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+      expect((await proven.peer.next("reconcile_ack")).attempts[0]).toMatchObject({
+        state: "drained",
+        drainReceipt: { agentIncarnation: "boot-1" },
+      });
+      if (failure !== "journal write") expect((await proven.peer.next("result")).result).toEqual(failedResult);
+      else expect(proven.peer.messages.some((message) => message.type === "result")).toBeFalse();
+      await proven.close();
+    } finally {
+      journal.close();
+      database.close();
+    }
+  });
+}
+
+for (const checkpoint of [
+  "validated result",
+  "valid",
+  "nonzero exit",
+  "invalid schema",
+  "missing",
+  "corrupt",
+  "incomplete",
+]) {
+  test.skipIf(process.platform !== "linux")(
+    `terminal checkpoint and classified result have separate crash recovery authority: ${checkpoint}`,
+    async () => {
+      const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+      const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+      const { nativeAnalysisDigest, parseNativeReviewAnalysis } = await import("../src/review/analysis.js");
+      const f = await fixture(async () => {
+        throw new Error("Recovered raw candidate must not execute");
+      });
+      await f.close();
+      const d = descriptor();
+      const analysis = JSON.stringify({
+        schemaVersion: 1,
+        headSha: d.headSha,
+        baseSha: d.baseSha,
+        summary: "Controlled terminal candidate, not published",
+        findings: [],
+        verification: [],
+        limitations: [],
+        axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+      });
+      expect(parseNativeReviewAnalysis(analysis, d.headSha, d.baseSha).verdict).toBe("APPROVED");
+      const script = `
+        import { Database } from "bun:sqlite";
+        import { closeSync, constants, fsyncSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+        import { join } from "node:path";
+        import { acquireNativeFileLock } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/native-child-process.ts", import.meta.url)))};
+        import { createAgentReviewExecutor } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/agent-review-execution.ts", import.meta.url)))};
+        import { ResidentReviewAgent } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/resident-review-agent.ts", import.meta.url)))};
+        import { createSupervisedCommandRunner } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/production-command.ts", import.meta.url)))};
+        import { startReviewTerminalHandoff } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url)))};
+        import { reviewAttemptDescriptorDigest } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-agent-protocol.ts", import.meta.url)))};
+        import { nativeAnalysisDigest, parseNativeReviewAnalysis } from ${JSON.stringify(fileURLToPath(new URL("../src/review/analysis.ts", import.meta.url)))};
+        const options = JSON.parse(process.env.RESIDENT_OPTIONS);
+        const lock = await acquireNativeFileLock(join(options.runtimeRoot, "native.lock"), 0);
+        const backend = createAgentReviewExecutor({ runtimeRoot: options.runtimeRoot,
+          agentId: options.agentId, agentDir: join(options.runtimeRoot, "provider"), lockFd: lock.fd });
+        const runner = createSupervisedCommandRunner(lock.fd);
+        const ledgerPath = join(options.runtimeRoot, "supervisors.sqlite");
+        const ledger = new Database(ledgerPath, { readwrite: true });
+        const resident = new ResidentReviewAgent({ ...options, recoverDrainProof: backend.recoverDrainProof,
+          execute: async ({ descriptor, signal, retainResult }) => {
+            // Use the real original-owner admission, terminal socket producer,
+            // fsynced checkpoint bytes and native drain ledger, but deliberately
+            // crash before the executor's exit/schema classification.
+            await backend.sourceInventory(descriptor, signal);
+            const directory = join(options.runtimeRoot, "diagnostics");
+            const path = join(directory, descriptor.attemptId + ".analysis.json");
+            const handoff = await startReviewTerminalHandoff((text) => {
+              const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+              try { writeFileSync(fd, JSON.stringify({ descriptorDigest: reviewAttemptDescriptorDigest(descriptor), analysis: text })); fsyncSync(fd); }
+              finally { closeSync(fd); }
+              const directoryFd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY);
+              try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+            }, () => { throw new Error("Terminal frame rejected"); }, join(options.runtimeRoot, "tmp"));
+            ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES ('terminal',?,'OPEN')").run(descriptor.attemptId);
+            const producer = 'import { sendReviewTerminalAnalysis } from ' + JSON.stringify(${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url)))}) +
+              '; await sendReviewTerminalAnalysis(process.env.TERMINAL_SOCKET, process.env.TERMINAL_ANALYSIS); process.exit(Number(process.env.TERMINAL_EXIT));';
+            const nativeResult = await runner({ command: process.execPath, args: ["--eval", producer],
+              env: { ...process.env, TERMINAL_SOCKET: handoff.path,
+                TERMINAL_ANALYSIS: process.env.CHECKPOINT === "invalid schema" ? "{}" : process.env.ANALYSIS,
+                TERMINAL_EXIT: process.env.CHECKPOINT === "nonzero exit" ? "7" : "0" },
+              executionCustody: { databasePath: ledgerPath, executionId: "terminal" },
+              timeoutMs: 5000, maxStdoutBytes: 1024, maxStderrBytes: 1024 });
+            await handoff.close();
+            if (process.env.CHECKPOINT === "validated result") {
+              // Controlled normal executor: success is classified only after
+              // actual exit zero and the production commit/schema validator.
+              if (nativeResult.exitCode !== 0) throw new Error("Native execution failed");
+              const parsed = parseNativeReviewAnalysis(process.env.ANALYSIS, descriptor.headSha, descriptor.baseSha);
+              retainResult({ category: "analysis_completed", analysis: process.env.ANALYSIS,
+                diagnostic: "", sourceDigest: "1".repeat(64), synthesisDigest: nativeAnalysisDigest(parsed) });
+            }
+            if (process.env.CHECKPOINT === "missing") unlinkSync(path);
+            if (process.env.CHECKPOINT === "corrupt") writeFileSync(path, "{broken");
+            if (process.env.CHECKPOINT === "incomplete") writeFileSync(path, JSON.stringify({ descriptorDigest: reviewAttemptDescriptorDigest(descriptor) }));
+            process.kill(process.pid, "SIGKILL");
+            throw new Error("unreachable");
+          }});
+        await resident.listen(); console.log("ready");
+      `;
+      const child = Bun.spawn([process.execPath, "--eval", script], {
+        env: {
+          ...process.env,
+          RESIDENT_OPTIONS: JSON.stringify(f.resident.options),
+          CHECKPOINT: checkpoint,
+          ANALYSIS: analysis,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      cleanups.push(async () => {
+        child.kill("SIGKILL");
+        await child.exited;
+      });
+      const reader = child.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+      reader.releaseLock();
+      const peer = new Peer(f.resident.socketPath);
+      await peer.next("hello");
+      const identity = await transfer(peer, d);
+      peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+      await peer.next("start_ack");
+      await child.exited;
+      expect(child.signalCode).toBe("SIGKILL");
+      const lock = await acquireNativeFileLock(join(f.runtimeRoot, "native.lock"), 0);
+      const backend = createAgentReviewExecutor({
+        runtimeRoot: f.runtimeRoot,
+        agentId: "agent-1",
+        agentDir: join(f.runtimeRoot, "provider"),
+        lockFd: lock.fd,
+      });
+      const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
+      try {
+        const original = journal.get(d.attemptId)!;
+        const proof = drainReceipt(original);
+        expect(backend.recoverDrainProof(original)).toEqual(proof);
+        // Exit codes were sent only through a volatile pipe: even exit 7 has
+        // exactly the same durable DRAINED row as exit 0.
+        expect(ledger.query("SELECT * FROM controller_worktree_executions_v1").all()).toEqual([
+          { id: "terminal", attempt_id: d.attemptId, state: "DRAINED" },
+        ]);
+        const result =
+          checkpoint === "validated result"
+            ? {
+                category: "analysis_completed" as const,
+                analysis,
+                diagnostic: "",
+                sourceDigest: "1".repeat(64),
+                synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(analysis, d.headSha, d.baseSha)),
+              }
+            : null;
+        const resultDigest = result === null ? null : reviewAgentResultDigest(result);
+        const envelope =
+          result && resultDigest
+            ? ({ version: 1, type: "result", ...identity, agentIncarnation: "boot-1", result, resultDigest } as const)
+            : null;
+        const recovered = await restart(f, { ...backend });
+        recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+        expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toEqual({
+          ...identity,
+          state: "drained",
+          resultDigest,
+          drainReceipt: proof,
+        });
+        expect(journal.get(d.attemptId)?.result).toEqual(result);
+        if (envelope) {
+          expect(await recovered.peer.next("result")).toEqual(envelope);
+          expect(
+            await Bun.file(join(f.runtimeRoot, "diagnostics", `${d.attemptId}.analysis.json`)).exists(),
+          ).toBeFalse();
+        } else expect(recovered.peer.messages.some((message) => message.type === "result")).toBeFalse();
+        recovered.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+        expect((await recovered.peer.next("start_ack")).state).toBe("drained");
+        if (envelope) {
+          expect(await recovered.peer.next("result")).toEqual(envelope);
+          recovered.peer.send({ version: 1, type: "result_ack", ...identity, resultDigest: resultDigest! });
+          recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+          await recovered.peer.next("reconcile_ack");
+        }
+        expect(recovered.peer.messages.some((message) => message.type === "result")).toBeFalse();
+        await recovered.close();
+        if (result) {
+          const again = await restart(f, { ...backend });
+          again.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+          expect((await again.peer.next("reconcile_ack")).attempts[0]?.drainReceipt).toEqual(proof);
+          expect(again.peer.messages.some((message) => message.type === "result")).toBeFalse();
+          await again.close();
+        }
+      } finally {
+        journal.close();
+        ledger.close();
+        backend.close();
+        lock();
+      }
+    },
+    15_000,
+  );
+}
+
 async function waitForFile(path: string, present: boolean): Promise<void> {
   const deadline = performance.now() + 1000;
   while ((await Bun.file(path).exists()) !== present) {
