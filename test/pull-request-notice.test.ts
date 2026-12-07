@@ -3,6 +3,7 @@
 import { expect, test } from "bun:test";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { sha256Hex } from "../src/contracts/canonical.js";
 import { createGhGateway, type GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
@@ -162,10 +163,10 @@ function world() {
   return { database, repositories, comments, calls, hooks, pass, request, observe, notices, reset, logs };
 }
 
-const FOOTER = "<sub>Reported by parang. This comment is edited when the state changes.</sub>";
+const FOOTER = "<sub>Reported by parang.</sub>";
 const failedEntry = (sha: string, observed: string, checks: string) =>
   [
-    "**CI failed on this pull request.** Parang reviews only a head whose CI passes, so the requested review waits. Please push a fix.",
+    "**CI failed on this pull request.** Under this repository's Parang review settings, a pull request is reviewed only once its CI passes, so the requested review waits. Please push a fix.",
     "",
     `- Head: \`${sha.slice(0, 7)}\``,
     `- Observed: ${observed}`,
@@ -173,7 +174,7 @@ const failedEntry = (sha: string, observed: string, checks: string) =>
   ].join("\n");
 const struckFailedEntry = (sha: string, observed: string, checks: string) =>
   [
-    "<del>**CI failed on this pull request.** Parang reviews only a head whose CI passes, so the requested review waits. Please push a fix.</del>",
+    "<del>**CI failed on this pull request.** Under this repository's Parang review settings, a pull request is reviewed only once its CI passes, so the requested review waits. Please push a fix.</del>",
     "",
     `- <del>Head: \`${sha.slice(0, 7)}\`</del>`,
     `- <del>Observed: ${observed}</del>`,
@@ -219,6 +220,41 @@ test("a waiting request whose CI failed gets one comment, rendered from the stor
     await w.pass();
     expect(w.calls).toEqual([]);
     expect(w.notices()).toHaveLength(1);
+  } finally {
+    w.database.close();
+  }
+});
+
+test("a comment Parang still tracks that was written with an earlier wording is rewritten with the current text, three a pass", async () => {
+  const w = world();
+  try {
+    for (const number of [1, 2, 3, 4]) {
+      w.request(number, head(String(number)));
+      w.observe(number, head(String(number)), "FAILED", ["Test"]);
+    }
+    await w.pass();
+    await w.pass();
+    expect(w.calls.filter(({ kind }) => kind === "post")).toHaveLength(4);
+    // As after an upgrade that changes the wording: each comment and its stored digest hold an older body.
+    for (const comment of w.comments)
+      comment.body = comment.body.replace("<sub>Reported by parang.</sub>", "<sub>Older footer.</sub>");
+    for (const comment of w.comments)
+      w.database.sqlite
+        .query("UPDATE pull_request_notices_v1 SET applied_body_digest = ? WHERE comment_id = ?")
+        .run(sha256Hex(comment.body), comment.id);
+    w.reset();
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch", "patch", "patch"]);
+    await w.pass();
+    expect(w.calls.map(({ kind }) => kind)).toEqual(["patch", "patch", "patch", "patch"]);
+    for (const comment of w.comments) {
+      expect(comment.body).toContain(FOOTER);
+      expect(comment.body).not.toContain("Older footer");
+    }
+    // Rewritten once: the passes after it call nothing.
+    w.reset();
+    await w.pass();
+    expect(w.calls).toEqual([]);
   } finally {
     w.database.close();
   }
@@ -374,7 +410,7 @@ test("a new failing head or a new failing set edits the same comment and keeps t
       await w.pass();
     }
     const body = w.comments[0]!.body;
-    expect(body.match(/Parang reviews only/g)).toHaveLength(5);
+    expect(body.match(/is reviewed only once its CI passes/g)).toHaveLength(5);
     expect(body).not.toContain("05:46");
     expect(body).not.toContain("05:50");
     expect(body).toContain("- Head: `9999999`");

@@ -15,7 +15,7 @@ import type {
 export const PULL_REQUEST_NOTICE_WRITE_LIMIT = 3;
 /** Entries a notice keeps; older ones are dropped from the comment. */
 export const PULL_REQUEST_NOTICE_ENTRY_LIMIT = 5;
-const FOOTER = "<sub>Reported by parang. This comment is edited when the state changes.</sub>";
+const FOOTER = "<sub>Reported by parang.</sub>";
 
 export function pullRequestNoticeMarker(id: string): string {
   return `<!-- parang:pr-notice.v1:${id} -->`;
@@ -71,7 +71,7 @@ function renderEntry(entry: PullRequestNoticeEntry, struck: boolean): string {
     ].join("\n");
   return [
     strike(
-      "**CI failed on this pull request.** Parang reviews only a head whose CI passes, so the requested review waits. Please push a fix.",
+      "**CI failed on this pull request.** Under this repository's Parang review settings, a pull request is reviewed only once its CI passes, so the requested review waits. Please push a fix.",
     ),
     "",
     `- ${strike(`Head: \`${entry.headSha.slice(0, 7)}\``)}`,

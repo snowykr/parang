@@ -9,6 +9,11 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Changed
+
+- The CI-failed comment says that the requested review waits because of the repository's Parang review settings: "Under this repository's Parang review settings, a pull request is reviewed only once its CI passes". It used to say "Parang reviews only a head whose CI passes", which is not true of a repository that does not require passed CI. The comment is posted only for a repository that does (#232).
+- The CI-failed and merge-conflict comments end with `Reported by parang.` alone. The sentence "This comment is edited when the state changes." is gone: an edit shows itself, with the earlier entry struck through. After the upgrade, every comment Parang still tracks is rewritten with the new text and footer in the first passes, three comment writes a pass shared with new comments, because its stored body no longer matches what Parang renders. A comment it no longer tracks keeps its old text (#232).
+
 ### Fixed
 
 - The **CONFLICTING** tag no longer drops out after a read that says nothing about the conflict. Such reads are:
