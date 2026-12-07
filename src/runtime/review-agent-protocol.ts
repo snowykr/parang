@@ -143,8 +143,12 @@ export type ReviewAgentMessage =
   | Versioned<AttemptIdentity & { type: "source_end" }>
   | Versioned<AttemptIdentity & { type: "source_ack"; sha256: string }>
   | Versioned<{ type: "start"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
-  | Versioned<AttemptIdentity & { type: "start_ack"; state: ReviewAgentAttemptState }>
-  | Versioned<AttemptIdentity & { type: "cancel_ack"; state: ReviewAgentAttemptState }>
+  | Versioned<
+      AttemptIdentity & { type: "start_ack"; state: ReviewAgentAttemptState; drainReceipt?: ReviewAgentDrainReceipt }
+    >
+  | Versioned<
+      AttemptIdentity & { type: "cancel_ack"; state: ReviewAgentAttemptState; drainReceipt?: ReviewAgentDrainReceipt }
+    >
   | Versioned<AttemptIdentity & { type: "cancel"; reason: "stop" | "deadline" | "claim_revoked" | "reconcile" }>
   | Versioned<
       AttemptIdentity & {
@@ -456,10 +460,20 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         fail("Attempt descriptor digest mismatch");
       break;
     case "start_ack":
-    case "cancel_ack":
-      scoped(["state"]);
+    case "cancel_ack": {
+      scoped(["state", ...(Object.hasOwn(record, "drainReceipt") ? ["drainReceipt"] : [])]);
       member(record.state, states);
+      if (Object.hasOwn(record, "drainReceipt")) {
+        const receipt = parseReviewAgentDrainReceipt(record.drainReceipt);
+        if (
+          record.state !== "drained" ||
+          receipt.attemptId !== record.attemptId ||
+          receipt.descriptorDigest !== record.descriptorDigest
+        )
+          fail("Drain receipt does not match drained attempt");
+      }
       break;
+    }
     case "cancel":
       scoped(["reason"]);
       member(record.reason, ["stop", "deadline", "claim_revoked", "reconcile"]);

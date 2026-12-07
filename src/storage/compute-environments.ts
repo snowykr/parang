@@ -123,6 +123,7 @@ export interface ComputeReservation {
   readonly resultDigest: string | null;
   readonly sealIdentityDigest: string | null;
   readonly acceptedAt: string | null;
+  readonly startedAt: string | null;
   readonly attemptHeartbeatAt: string | null;
   readonly reservedAt: string;
   readonly updatedAt: string;
@@ -751,6 +752,7 @@ export class ComputeEnvironmentStore {
           result_digest: string | null;
           seal_identity_digest: string | null;
           accepted_at: string | null;
+          started_at: string | null;
           attempt_heartbeat_at: string | null;
           reserved_at: string;
           updated_at: string;
@@ -773,6 +775,7 @@ export class ComputeEnvironmentStore {
         resultDigest: row.result_digest,
         sealIdentityDigest: row.seal_identity_digest,
         acceptedAt: row.accepted_at,
+        startedAt: row.started_at,
         attemptHeartbeatAt: row.attempt_heartbeat_at,
         reservedAt: row.reserved_at,
         updatedAt: row.updated_at,

@@ -292,6 +292,11 @@ export class ResidentReviewAgent {
       evidence: "notStarted" in proof ? "not_started" : "supervisor_drained",
     });
   }
+  private drainEvidence(attemptId: string, descriptorDigest: string): { drainReceipt?: ReviewAgentDrainReceipt } {
+    // Reuse the immutable original receipt, including after incarnation recovery.
+    const receipt = this.journal.reconcile([{ attemptId, descriptorDigest }]).attempts[0]?.drainReceipt;
+    return receipt ? { drainReceipt: receipt } : {};
+  }
   private exact(attemptId: string, descriptorDigest: string) {
     const attempt = this.journal.get(attemptId);
     if (!attempt || attempt.descriptorDigest !== descriptorDigest) throw new Error("Unknown or conflicting attempt");
@@ -519,6 +524,7 @@ export class ResidentReviewAgent {
             attemptId: descriptor.attemptId,
             descriptorDigest: message.descriptorDigest,
             state: previous.state,
+            ...this.drainEvidence(descriptor.attemptId, message.descriptorDigest),
           });
           const retained = this.journal
             .pendingResults(this.options.environmentId)
@@ -590,6 +596,7 @@ export class ResidentReviewAgent {
               attemptId: descriptor.attemptId,
               descriptorDigest: message.descriptorDigest,
               state: "drained",
+              ...this.drainEvidence(descriptor.attemptId, message.descriptorDigest),
             });
           })
           .catch(() => {
@@ -626,6 +633,7 @@ export class ResidentReviewAgent {
           attemptId: message.attemptId,
           descriptorDigest: message.descriptorDigest,
           state: attempt.state,
+          ...this.drainEvidence(message.attemptId, message.descriptorDigest),
         });
         return;
       }
@@ -762,6 +770,7 @@ export class ResidentReviewAgent {
             attemptId,
             descriptorDigest: attempt.descriptorDigest,
             state: "drained",
+            ...this.drainEvidence(attemptId, attempt.descriptorDigest),
           });
         }
       }

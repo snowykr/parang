@@ -1,7 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { chmod, lstat, mkdtemp, readdir, rm } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sha256Hex } from "../src/contracts/canonical.js";
 import {
   nativeAnalysisDigest,
   parseNativeReviewAnalysis,
@@ -16,9 +18,11 @@ import { ComputeSessionManager, type ComputeSessionManagerOptions } from "../src
 import type { ComputeSshSession } from "../src/runtime/compute-ssh.js";
 import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
 import type { RemoteReviewComputeInput, RemoteReviewDelivery } from "../src/runtime/remote-review-compute.js";
+import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
 import { REVIEW_AGENT_RESULT_RETENTION_MS, ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
   encodeReviewAgentFrame,
+  type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
   reviewAgentResultDigest,
@@ -154,7 +158,12 @@ class RegistryFixture {
   ) {
     const index = this.reservations.findIndex((row) => row.claimToken === token && row.state === from);
     if (index < 0) return false;
-    this.reservations[index] = { ...this.reservations[index]!, ...details, state: to };
+    this.reservations[index] = {
+      ...this.reservations[index]!,
+      ...details,
+      state: to,
+      ...(to === "RUNNING" ? { startedAt: this.reservations[index]!.startedAt ?? new Date().toISOString() } : {}),
+    };
     return true;
   }
   drains = new Map<string, Parameters<ComputeEnvironmentStore["recordReservationDrain"]>[1]>();
@@ -193,6 +202,7 @@ class RegistryFixture {
       resultDigest: null,
       sealIdentityDigest: null,
       acceptedAt: null,
+      startedAt: state === "RUNNING" ? new Date().toISOString() : null,
       attemptHeartbeatAt: null,
       reservedAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -726,6 +736,239 @@ test.each([
     database.close();
   }
 });
+
+for (const ackType of ["cancel_ack", "start_ack"] as const) {
+  for (const startAcknowledged of [false, true]) {
+    test(`live drain receipt legacy ${ackType} requires durable start=${startAcknowledged}`, async () => {
+      const database = new ParangDatabase(":memory:");
+      const repositories = seedControllerAttempt(database, descriptorDigest, startAcknowledged);
+      const f = fixture({ options: controllerCallbacks(repositories) });
+      try {
+        await f.manager.poll();
+        await until(() => f.transports[0]?.messages.some((message) => message.type === "cancel") === true);
+        const receipt: ReviewAgentDrainReceipt = {
+          attemptId: "attempt",
+          descriptorDigest,
+          environmentId: "remote",
+          agentId: "agent",
+          agentIncarnation: "incarnation",
+          evidence: "supervisor_drained",
+        };
+        // Even with durable start authority, an explicitly mismatched receipt
+        // must not fall through to legacy authenticated_drain handling.
+        f.transports[0]!.emit({
+          version: 1,
+          type: ackType,
+          attemptId: "attempt",
+          descriptorDigest,
+          state: "drained",
+          drainReceipt: { ...receipt, environmentId: "wrong" },
+        });
+        await Bun.sleep(10);
+        expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+        f.transports[0]!.emit({ version: 1, type: ackType, attemptId: "attempt", descriptorDigest, state: "drained" });
+        await Bun.sleep(10);
+        expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe(
+          startAcknowledged ? "RELEASED" : "CANCELLING",
+        );
+        expect(database.sqlite.query("SELECT evidence FROM compute_reservation_drains").all()).toEqual(
+          startAcknowledged ? [{ evidence: "authenticated_drain" }] : [],
+        );
+        if (!startAcknowledged) {
+          f.transports[0]!.emit({
+            version: 1,
+            type: ackType,
+            attemptId: "attempt",
+            descriptorDigest,
+            state: "drained",
+            drainReceipt: receipt,
+          });
+          await until(() => repositories.computeEnvironments.listReservations()[0]?.state === "RELEASED");
+          expect(database.sqlite.query("SELECT started_at FROM compute_environment_reservations").get()).toEqual({
+            started_at: null,
+          });
+          expect(database.sqlite.query("SELECT evidence FROM compute_reservation_drains").get()).toEqual({
+            evidence: "supervisor_drained",
+          });
+        }
+        expect(
+          f.transports[0]!.messages.some((message) => message.type === "result_ack" || message.type === "authorize"),
+        ).toBeFalse();
+      } finally {
+        await f.manager.stop();
+        database.close();
+      }
+    });
+  }
+  for (const resultFirst of [false, true]) {
+    test(`live drain receipt preserves lost-start proof via ${ackType}, result first=${resultFirst}`, async () => {
+      const original = await runningAttempt({}, false);
+      const start = original.transports[0]!.messages.find((message) => message.type === "start");
+      if (start?.type !== "start") throw new Error("Missing actual descriptor");
+      await original.manager.stop();
+      const root = await mkdtemp(join(tmpdir(), "parang-live-drain-"));
+      roots.push(root);
+      let finish!: () => void;
+      const finished = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      let executions = 0;
+      const resident = new ResidentReviewAgent({
+        runtimeRoot: join(root, "agent"),
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        runtimeVersion: hello.runtimeVersion,
+        sdkVersion: hello.sdkVersion,
+        policyDigest,
+        runtimeDigest: start.descriptor.runtimeDigest,
+        presets: ["review-luna"],
+        capabilities: [...COMPUTE_REQUIRED_CAPABILITIES],
+        laneLimit: 3,
+        execute: async () => {
+          executions++;
+          await finished;
+          return { result, drainProof: { waitpidEchild: true, outputEof: true } };
+        },
+      });
+      await resident.listen();
+      const socket = connect(resident.socketPath);
+      const emitted: ReviewAgentMessage[] = [];
+      const decoder = new ReviewAgentFrameDecoder();
+      let transport: TransportFixture | undefined;
+      socket.on("data", (bytes) => {
+        for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+          emitted.push(message);
+          // Hold actual terminal frames to exercise both network delivery orders.
+          if (
+            transport &&
+            message.type !== "hello" &&
+            message.type !== "result" &&
+            !((message.type === "cancel_ack" || message.type === "start_ack") && message.state === "drained")
+          )
+            transport.emit(message);
+        }
+      });
+      const send = (message: ReviewAgentMessage) => socket.write(encodeReviewAgentFrame(message));
+      const database = new ParangDatabase(":memory:");
+      const repositories = seedControllerAttempt(database, start.descriptorDigest, false);
+      const controller = fixture({
+        options: controllerCallbacks(repositories),
+        onMessage: (message, connection) => {
+          transport = connection;
+          send(message);
+        },
+      });
+      const identity = { attemptId: "attempt", descriptorDigest: start.descriptorDigest };
+      try {
+        await until(() => emitted.some((message) => message.type === "hello"));
+        send({ version: 1, type: "source_begin", ...identity, bytes: 3, sha256: sha256Hex("abc") });
+        send({
+          version: 1,
+          type: "source_chunk",
+          ...identity,
+          offset: 0,
+          dataBase64: Buffer.from("abc").toString("base64"),
+        });
+        send({ version: 1, type: "source_end", ...identity });
+        await until(() => emitted.some((message) => message.type === "source_ack"));
+        send(start);
+        await until(() => executions === 1);
+        // The real start ACK is lost. Reattach while still executing, with no local task.
+        await controller.manager.poll();
+        await until(() => emitted.some((message) => message.type === "cancel_ack" && message.state === "cancelling"));
+        await until(() => repositories.computeEnvironments.get("remote")?.status === "reconciling");
+        expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
+        expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+        // An old agent's evidence-free ACK must not seal immutable weak evidence first.
+        transport!.emit({ version: 1, type: ackType, ...identity, state: "drained" });
+        await Bun.sleep(10);
+        expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+        finish();
+        await until(() => emitted.some((message) => message.type === "cancel_ack" && message.state === "drained"));
+        if (ackType === "start_ack") {
+          send(start);
+          await until(() => emitted.some((message) => message.type === "start_ack" && message.state === "drained"));
+        }
+        const drain = emitted.find((message) => message.type === ackType && message.state === "drained");
+        if (!drain || !("drainReceipt" in drain) || !drain.drainReceipt) throw new Error("Missing live receipt");
+        const terminal = emitted.find((message) => message.type === "result")!;
+        expect(drain).toMatchObject({
+          drainReceipt: {
+            ...identity,
+            environmentId: "remote",
+            agentId: "agent",
+            agentIncarnation: "incarnation",
+            evidence: "supervisor_drained",
+          },
+        });
+        if (!drain.drainReceipt) throw new Error("Expected the resident's typed drain receipt");
+        const receipt = drain.drainReceipt;
+        for (const mutation of [
+          { environmentId: "different" },
+          { agentId: "different" },
+          { agentIncarnation: "different" },
+        ]) {
+          transport!.emit({ ...drain, drainReceipt: { ...receipt, ...mutation } });
+          await Bun.sleep(5);
+          expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+        }
+        for (const mutation of [{ attemptId: "different" }, { descriptorDigest: "f".repeat(64) }])
+          expect(() => encodeReviewAgentFrame({ ...drain, drainReceipt: { ...receipt, ...mutation } })).toThrow(
+            "Drain receipt does not match",
+          );
+        expect(() => encodeReviewAgentFrame({ ...drain, state: "running" })).toThrow("Drain receipt does not match");
+        transport!.emit(resultFirst ? terminal : drain);
+        await Bun.sleep(10);
+        expect(repositories.readOrphanComputeResult("attempt")).toBeNull();
+        transport!.emit(resultFirst ? drain : terminal);
+        await until(() => repositories.readOrphanComputeResult("attempt") !== null);
+        await until(() => transport!.messages.some((message) => message.type === "result_ack"));
+        const producerJournal = new ReviewAgentJournal(join(root, "agent", "attempts.sqlite"));
+        try {
+          await until(() => producerJournal.pendingResults().length === 0);
+          expect(producerJournal.get("attempt")?.resultAcknowledged).toBeTrue();
+        } finally {
+          producerJournal.close();
+        }
+        const durableDrain = database.sqlite.query("SELECT * FROM compute_reservation_drains").all();
+        expect(durableDrain).toMatchObject([{ evidence: "supervisor_drained" }]);
+        expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RELEASED");
+        const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+        const orphan = repositories.readOrphanComputeResult("attempt");
+        const ackCount = transport!.messages.filter((message) => message.type === "result_ack").length;
+        if (terminal.type !== "result") throw new Error("Missing terminal result");
+        transport!.emit({ ...terminal, agentIncarnation: "wrong" });
+        const conflicting = { ...terminal.result, analysis: "different" };
+        transport!.emit({ ...terminal, result: conflicting, resultDigest: reviewAgentResultDigest(conflicting) });
+        await Bun.sleep(10);
+        expect(transport!.messages.filter((message) => message.type === "result_ack")).toHaveLength(ackCount);
+        transport!.emit(drain);
+        transport!.emit(terminal);
+        await until(() => transport!.messages.filter((message) => message.type === "result_ack").length > ackCount);
+        expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual(durableDrain);
+        expect(repositories.readOrphanComputeResult("attempt")).toEqual(orphan);
+        expect(database.sqlite.query("SELECT started_at FROM compute_environment_reservations").get()).toEqual({
+          started_at: null,
+        });
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+        expect(repositories.readAcceptedComputeResult("attempt")).toBeNull();
+        expect(repositories.readNegativeComputeResult("attempt")).toBeNull();
+        expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+        expect(
+          transport!.messages.some((message) => ["authorize", "worktree_release", "start"].includes(message.type)),
+        ).toBeFalse();
+        expect(executions).toBe(1);
+      } finally {
+        finish();
+        await controller.manager.stop();
+        socket.destroy();
+        await resident.close();
+        database.close();
+      }
+    });
+  }
+}
 
 for (const failure of ["rejected", "throws"] as const) {
   test(`orphan retirement sends no ACK when persistence ${failure}`, async () => {

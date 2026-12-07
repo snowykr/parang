@@ -170,6 +170,56 @@ async function transfer(peer: Peer, d: ReviewAttemptDescriptor) {
   return identity;
 }
 
+for (const notStarted of [false, true]) {
+  test(`live drain receipt survives completion and exact start/cancel ACK replay, not started=${notStarted}`, async () => {
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let executions = 0;
+    const f = await fixture(async () => {
+      executions++;
+      await finished;
+      return {
+        result: failedResult,
+        drainProof: notStarted ? { notStarted: true } : { waitpidEchild: true, outputEof: true },
+      };
+    });
+    const d = descriptor();
+    const identity = await transfer(f.peer, d);
+    const start = {
+      version: 1 as const,
+      type: "start" as const,
+      descriptor: d,
+      descriptorDigest: identity.descriptorDigest,
+    };
+    try {
+      f.peer.send(start);
+      expect(await f.peer.next("start_ack")).not.toHaveProperty("drainReceipt");
+      f.peer.send({ version: 1, type: "cancel", ...identity, reason: "reconcile" });
+      expect(await f.peer.next("cancel_ack")).toMatchObject({ state: "cancelling" });
+      finish();
+      await f.peer.next("result");
+      const drained = await f.peer.next("cancel_ack");
+      const expected = {
+        ...identity,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: notStarted ? "not_started" : "supervisor_drained",
+      };
+      expect(drained).toMatchObject({ state: "drained", drainReceipt: expected });
+      f.peer.send(start);
+      expect(await f.peer.next("start_ack")).toMatchObject({ state: "drained", drainReceipt: expected });
+      f.peer.send({ version: 1, type: "cancel", ...identity, reason: "reconcile" });
+      expect(await f.peer.next("cancel_ack")).toEqual(drained);
+      expect(executions).toBe(1);
+    } finally {
+      finish();
+    }
+  });
+}
+
 test("preparing reserves once and only its first exact start launches", async () => {
   const { runtimeRoot } = await fixture(async () => ({ result: failedResult, drainProof: { notStarted: true } }));
   const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));

@@ -126,6 +126,7 @@ interface Session {
   readonly retainedAcks: Map<string, RemoteReviewDelivery>;
   readonly retainedNegativeAcks: Map<string, RemoteReviewDelivery>;
   readonly retainedOrphanAcks: Map<string, RemoteReviewDelivery>;
+  readonly pendingOrphanResults: Map<string, RemoteReviewDelivery>;
   quarantineAfterAck?: { readonly attemptId: string; readonly channel: ComputeAgentChannel };
   operation?: Promise<void>;
 }
@@ -300,6 +301,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             retainedAcks: new Map(),
             retainedNegativeAcks: new Map(),
             retainedOrphanAcks: new Map(),
+            pendingOrphanResults: new Map(),
           };
           this.sessions.set(key, session);
         } else if (session.environment.revision !== environment.revision) {
@@ -944,18 +946,35 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const hello = session.hello;
     if (!hello || reservation.agentId !== hello.agentId || !reservation.descriptorDigest) return false;
     if (receipt) {
-      if (receipt.agentId !== hello.agentId || receipt.attemptId !== reservation.claimToken) return false;
-      return this.options.store.recordReservationDrain(reservation.claimToken, receipt);
+      if (
+        receipt.agentId !== hello.agentId ||
+        receipt.attemptId !== reservation.claimToken ||
+        receipt.environmentId !== reservation.environmentId ||
+        receipt.agentIncarnation !== reservation.agentIncarnation ||
+        receipt.descriptorDigest !== reservation.descriptorDigest
+      )
+        return false;
+    } else {
+      // A legacy ACK may drain a durably started execution, but must not seal
+      // weaker immutable evidence when its start ACK was lost. Only a typed
+      // original-owner receipt can settle that ambiguous admission.
+      if (!reservation.startedAt || reservation.agentIncarnation !== hello.agentIncarnation) return false;
     }
-    if (reservation.agentIncarnation === hello.agentIncarnation)
-      return this.options.store.recordReservationDrain(reservation.claimToken, {
+    const recorded = this.options.store.recordReservationDrain(
+      reservation.claimToken,
+      receipt ?? {
         environmentId: reservation.environmentId,
         agentId: hello.agentId,
         agentIncarnation: hello.agentIncarnation,
         descriptorDigest: reservation.descriptorDigest,
         evidence: "authenticated_drain",
-      });
-    return false;
+      },
+    );
+    if (recorded) {
+      const pending = session.pendingOrphanResults.get(reservation.claimToken);
+      if (pending) this.retireOrphanResult(session, reservation, pending);
+    }
+    return recorded;
   }
   private receive(session: Session, message: ReviewAgentMessage): void {
     if (message.type === "hello" || message.type === "reconcile_ack" || !("attemptId" in message)) return;
@@ -1022,14 +1041,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       })
     )
       return;
+    if ((message.type === "cancel_ack" || message.type === "start_ack") && message.state === "drained") {
+      this.recordDrain(session, reservation, message.drainReceipt);
+      return;
+    }
     if (
       reservation.agentIncarnation !== session.hello.agentIncarnation ||
       (reservation.agentId !== null && reservation.agentId !== session.hello.agentId)
     )
       return;
     if (message.type === "cancel_ack" || message.type === "start_ack") {
-      if (message.state === "drained") this.recordDrain(session, reservation);
-      else if (
+      if (
         message.type === "start_ack" &&
         message.state === "running" &&
         (reservation.state === "DISPATCHING" || reservation.state === "UNRESOLVED")
@@ -1211,10 +1233,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           descriptorDigest: delivery.descriptorDigest,
           resultDigest: delivery.resultDigest,
         })
-      )
+      ) {
+        // Results are emitted before the live drained ACK. Retain only bounded
+        // delivery identity, not payload or authority, and retry when drain lands.
+        if (session.pendingOrphanResults.size >= 256 && !session.pendingOrphanResults.has(delivery.attemptId))
+          throw new Error("Pending orphan result backlog exceeded");
+        session.pendingOrphanResults.set(delivery.attemptId, delivery);
         return false;
+      }
       if (!this.matchesOrphanReceipt(session, delivery)) return false;
     }
+    session.pendingOrphanResults.delete(delivery.attemptId);
     if (!session.journalReconciled) {
       if (session.retainedOrphanAcks.size >= 256 && !session.retainedOrphanAcks.has(delivery.attemptId))
         throw new Error("Retained orphan acknowledgement backlog exceeded");
@@ -1558,6 +1587,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private async detach(session: Session, diagnostic: string, status: "offline" | "blocked" = "offline"): Promise<void> {
     const channel = session.channel;
     delete session.quarantineAfterAck;
+    session.pendingOrphanResults.clear();
     delete session.channel;
     session.ready = false;
     session.journalReconciled = false;

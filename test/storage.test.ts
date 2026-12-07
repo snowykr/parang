@@ -3706,15 +3706,24 @@ test("contiguous storage migrations preserve existing repositories", async () =>
   const path = join(root, "parang.sqlite");
   try {
     const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec("PRAGMA foreign_keys = ON");
     legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
-    for (const migration of migrations.slice(0, -1)) {
-      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
-      legacy.exec(migration.sql);
-      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
-      legacy
-        .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
-        .run(migration.version, "2000-01-01T00:00:00.000Z");
+    for (const migration of migrations.filter(({ version }) => version <= 108)) {
+      const rewritesSchema = migration.version === 72 || migration.version === 108;
+      if (rewritesSchema) legacy.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON");
+      try {
+        legacy.transaction(() => {
+          legacy.exec(migration.sql);
+          if (migration.version === 108) expect(legacy.query("PRAGMA foreign_key_check").all()).toEqual([]);
+          legacy
+            .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+            .run(migration.version, "2000-01-01T00:00:00.000Z");
+        })();
+      } finally {
+        if (rewritesSchema) legacy.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON");
+      }
     }
+    expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 108 });
     legacy
       .query(
         "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)",
@@ -3733,8 +3742,20 @@ test("contiguous storage migrations preserve existing repositories", async () =>
         "INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, submitted_at, observed_at) VALUES (?, ?, ?, ?, 'RESOLVED', 'APPROVED', ?, ?)",
       )
       .run("snapshot-v26", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:02:00.000Z");
+    const repositoryBefore = legacy.query("SELECT * FROM repositories WHERE id = ?").get(repository.id);
+    const snapshotBefore = legacy.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26");
+    expect(legacy.query("PRAGMA foreign_key_check").all()).toEqual([]);
     legacy.close();
     const migrated = new ParangDatabase(path);
+    expect(migrated.sqlite.query("SELECT * FROM repositories WHERE id = ?").get(repository.id)).toEqual(
+      repositoryBefore,
+    );
+    expect(migrated.sqlite.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual(
+      snapshotBefore,
+    );
+    expect(migrated.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    expect(migrated.sqlite.query("SELECT * FROM compute_orphan_result_receipts").all()).toEqual([]);
+    expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({
       requiredCiChecks: [],
       useWebhook: false,
