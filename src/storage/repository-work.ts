@@ -88,7 +88,11 @@ import { checkoutPolicyBlockCustodySql } from "./schema.js";
 export type NegativeComputeOutcome =
   | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
   | {
-      readonly kind: "pr_checkout_rejected" | "analysis_process_failed" | "environment_fault";
+      readonly kind:
+        | "pr_checkout_rejected"
+        | "analysis_process_failed"
+        | "environment_fault"
+        | "controller_rejected_analysis";
       readonly reason: string;
     };
 
@@ -119,6 +123,7 @@ function canonicalNegativeComputeOutcome(outcome: NegativeComputeOutcome): strin
     const reasons = {
       pr_checkout_rejected: "Remote pull request checkout was rejected",
       analysis_process_failed: "Remote analysis process failed",
+      controller_rejected_analysis: "Controller rejected remote analysis against immutable evidence",
       environment_fault: "Remote executor reported an environment fault",
     };
     if (!Object.hasOwn(reasons, outcome.kind) || outcome.reason !== reasons[outcome.kind]) return null;
@@ -7401,13 +7406,17 @@ export class RepositoryWork extends RepositoryLifecycle {
         .run(timestamp);
       this.releaseUndispatchedComputeReservations(timestamp);
       if (this.computeEnvironments.admissionHold().held) return null;
+      const eligible = this.computeEnvironments.listEligible(timestamp);
       // Resolve latest CI once per queued job. Correlating MAX(rowid) to each
       // historical snapshot instead makes candidate claims quadratic in that
       // PR's history while the immediate transaction excludes other writers.
-      const job = this.database.sqlite
+      // Without compute, consider only sealed publication owners. CROSS JOIN
+      // keeps that plan rooted in the indexed seals, not a priority-ordered
+      // scan of every ordinary queued job on each empty poll.
+      const candidates = this.database.sqlite
         .query<
           ClaimJobRow,
-          [string]
+          [string, number]
         >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number,
         review_jobs.head_sha, review_jobs.base_sha, review_jobs.review_config_id,
         review_jobs.state, review_jobs.priority, review_jobs.requested_at,
@@ -7418,7 +7427,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         latest_ci.id AS authorization_id,
         latest_ci.authorization_fingerprint,
         latest_ci.rowid AS authorization_rowid
-      FROM review_jobs
+      FROM ${
+        eligible.length > 0
+          ? "review_jobs"
+          : `action_reservations AS sealed
+        JOIN review_publication_intents AS intents ON intents.id = sealed.publication_intent_id
+        CROSS JOIN review_jobs ON review_jobs.id = sealed.owner_job_id`
+      }
       JOIN repositories ON repositories.id = review_jobs.repository_id
       JOIN ci_snapshots AS latest_ci ON latest_ci.rowid = (
         SELECT MAX(current.rowid) FROM ci_snapshots AS current
@@ -7429,6 +7444,15 @@ export class RepositoryWork extends RepositoryLifecycle {
 
       )
       WHERE review_jobs.state = 'QUEUED'
+        AND ${
+          eligible.length > 0
+            ? "1"
+            : `sealed.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
+          AND sealed.publication_protocol IS NULL AND sealed.publication_target IS NULL
+          AND sealed.post_fenced_at IS NULL AND sealed.confirmed_at IS NULL AND sealed.absent_at IS NULL
+          AND intents.identity_version = 2 AND intents.channel = 'review' AND intents.source_tree_id IS NULL
+          AND intents.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')`
+        }
         AND (review_jobs.request_authority = 'manual' OR NOT ${checkoutPolicyBlockedHeadSql})
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
         AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
@@ -7505,28 +7529,40 @@ export class RepositoryWork extends RepositoryLifecycle {
           )
         ))
       ORDER BY review_jobs.priority DESC, review_jobs.requested_at,
-        review_jobs.rowid, review_jobs.id LIMIT 1`)
-        .get(now());
-      if (!job) return null;
-      const epoch = this.getReviewEvidenceEpoch(
-        job.repository_id,
-        job.pull_request_number,
-        job.head_sha,
-        {
-          baseSha: job.base_sha,
-          reviewConfigId: job.review_config_id,
-          ...(job.request_epoch !== null && job.request_epoch !== undefined ? { requestEpoch: job.request_epoch } : {}),
-          ...(job.policy_digest === null || job.policy_digest === undefined ? {} : { policyDigest: job.policy_digest }),
-          ...(job.authorization_fingerprint === null ? {} : { ciFingerprint: job.authorization_fingerprint }),
-          ...(job.observed_description_digest === null || job.observed_description_digest === undefined
-            ? {}
-            : { observedDescriptionDigest: job.observed_description_digest }),
-          ...(job.projection_digest === null || job.projection_digest === undefined
-            ? {}
-            : { projectionDigest: job.projection_digest }),
-        },
-        job.authorization_id,
-      );
+        review_jobs.rowid, review_jobs.id LIMIT ?`)
+        .all(timestamp, eligible.length > 0 ? 1 : -1);
+      let selected: { job: ClaimJobRow; epoch: ReviewEvidenceEpoch; publicationOnly: boolean } | undefined;
+      for (const job of candidates) {
+        const epoch = this.getReviewEvidenceEpoch(
+          job.repository_id,
+          job.pull_request_number,
+          job.head_sha,
+          {
+            baseSha: job.base_sha,
+            reviewConfigId: job.review_config_id,
+            ...(job.request_epoch !== null && job.request_epoch !== undefined
+              ? { requestEpoch: job.request_epoch }
+              : {}),
+            ...(job.policy_digest === null || job.policy_digest === undefined
+              ? {}
+              : { policyDigest: job.policy_digest }),
+            ...(job.authorization_fingerprint === null ? {} : { ciFingerprint: job.authorization_fingerprint }),
+            ...(job.observed_description_digest === null || job.observed_description_digest === undefined
+              ? {}
+              : { observedDescriptionDigest: job.observed_description_digest }),
+            ...(job.projection_digest === null || job.projection_digest === undefined
+              ? {}
+              : { projectionDigest: job.projection_digest }),
+          },
+          job.authorization_id,
+        );
+        const publicationOnly = job.evidence_epoch === epoch.digest && this.hasRecoverableSealedReview(job.id);
+        if (eligible.length === 0 && !publicationOnly) continue;
+        selected = { job, epoch, publicationOnly };
+        break;
+      }
+      if (!selected) return null;
+      const { job, epoch, publicationOnly } = selected;
       const claimJob: JobRow = {
         ...job,
         evidence_epoch: epoch.digest,
@@ -7535,11 +7571,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         completion_code: null,
         retry_not_before: null,
       };
-      // Select placement only after the existing job ordering and per-PR policy
-      // selected the job. Offline high-priority hosts never block ready capacity.
-      const publicationOnly = job.evidence_epoch === epoch.digest && this.hasRecoverableSealedReview(job.id);
-      const eligible = publicationOnly ? [] : this.computeEnvironments.listEligible(timestamp);
-      let environment = eligible[0] ?? null;
+      // Keep the original job ordering among runnable jobs. Sealed recovery
+      // never reserves a lane, even when compute capacity is available.
+      let environment = publicationOnly ? null : (eligible[0] ?? null);
       if (environment) {
         const preferred = environment;
         const occupied = (row: typeof preferred) => row.running + row.reserved + row.unresolved;

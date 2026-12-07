@@ -91,10 +91,12 @@ import {
   type RemoteReviewDelivery,
   RemoteReviewEnvironmentError,
   RemoteReviewOutcomeError,
+  RemoteReviewSourceFetchError,
 } from "./remote-review-compute.js";
 import { type RetainedRepositoryEvidence, releaseRepositoryEvidence } from "./repository-object-cache.js";
 import { type ReviewAgentResult, reviewAgentResultDigest } from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore, type ReviewDiagnosticOutcome } from "./review-diagnostic-store.js";
+import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
 
 export { makeAutoSelfReviewEpoch } from "../storage/repository-types.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
@@ -2062,8 +2064,16 @@ async function createProductionRoleRuntime(
             });
             reviewAborter.signal.throwIfAborted();
           } catch (error) {
+            if (isReviewObjectDrainUnresolved(error)) throw error;
             if (jobSignal?.aborted) throw jobSignal.reason;
-            if (!reviewAborter.signal.aborted) throw error;
+            if (!reviewAborter.signal.aborted) {
+              if (!(error instanceof RemoteReviewSourceFetchError)) throw error;
+              const detail = { phase: "controller", code: "github_unavailable", error: error.message, preset } as const;
+              return {
+                detail,
+                completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "controller"),
+              };
+            }
             const detail = {
               phase: "controller",
               code: "review_session_stale",
@@ -2399,7 +2409,8 @@ async function createProductionRoleRuntime(
               if (error instanceof RemoteReviewOutcomeError && !reviewAborter.signal.aborted) {
                 const outcome = error.outcome;
                 if (outcome.kind === "environment_fault") throw new RemoteReviewEnvironmentError(outcome.reason);
-                if (outcome.kind === "analysis_process_failed") return deferredAnalysis(error);
+                if (outcome.kind === "analysis_process_failed" || outcome.kind === "controller_rejected_analysis")
+                  return deferredAnalysis(error);
                 if (outcome.kind === "pr_checkout_rejected")
                   return detailFailure("pr_checkout_rejected", outcome.reason, "runtime_failure");
                 assertCheckoutPolicyBlock(outcome.checkoutPolicyBlock);
@@ -2537,12 +2548,31 @@ async function createProductionRoleRuntime(
                 throw new Error("Unable to read immutable finding evidence bytes");
               return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdoutBytes);
             };
+            let evidenceReadFailed = false;
+            const checkedEvidence = (selection: readonly string[]) =>
+              readEvidence(selection).catch((error: unknown) => {
+                evidenceReadFailed = true;
+                throw error;
+              });
             const analysis = await validateNativeReviewEvidence(
               parsedAnalysis,
               (revision, path, startLine, endLine) =>
-                readEvidence([revision, path, String(startLine), String(endLine)]),
-              (revision, path) => readEvidence([revision, path]),
-            );
+                checkedEvidence([revision, path, String(startLine), String(endLine)]),
+              (revision, path) => checkedEvidence([revision, path]),
+            ).catch(async (error: unknown) => {
+              // Only a definitive comparison against successfully read immutable
+              // evidence rejects a completed delivery. Read failures and aborts
+              // cannot grant nonpublishing retirement authority.
+              if (remoteDelivery !== undefined && !evidenceReadFailed && !reviewAborter.signal.aborted) {
+                try {
+                  await options.remoteReviewCompute!.reject(remoteDelivery);
+                } catch {
+                  // A lost ACK is replayable from the durable negative receipt.
+                  reviewAborter.signal.throwIfAborted();
+                }
+              }
+              throw error;
+            });
             const sourceSnapshotDigest = sha256Hex(
               canonicalizeJson({
                 headSha: job.headSha,

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { readFileSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -40,7 +41,11 @@ import {
   createProductionReviewWorkerRuntime,
   untilAborted,
 } from "../src/runtime/production.js";
-import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
+import {
+  bunCommandRunner,
+  createSupervisedCommandRunner,
+  UndrainedCommandError,
+} from "../src/runtime/production-command.js";
 import { type RemoteReviewCompute, RemoteReviewEnvironmentError } from "../src/runtime/remote-review-compute.js";
 import { type ReviewAgentResult, reviewAgentResultDigest } from "../src/runtime/review-agent-protocol.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -210,6 +215,223 @@ function admitNativeJob(
 }
 
 test.each([
+  "head fetch failure",
+  "base fetch failure",
+  "graph mismatch",
+  "malicious shallow graph",
+  "undrained fetch",
+  "undrained fallback fetch",
+  "undrained cache probe",
+  "undrained init staging",
+  "undrained deadline",
+] as const)("remote controller fetch: %s", async (scenario) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 0);
+    let remote = repositories.computeEnvironments.add({
+      label: "Healthy remote",
+      laneLimit: 1,
+      connection: { host: "worker.example" },
+    });
+    const encoded = Buffer.concat([
+      Buffer.from([0, 0, 0, 11]),
+      Buffer.from("ssh-ed25519"),
+      Buffer.from([0, 0, 0, 32]),
+      Buffer.alloc(32, 7),
+    ]);
+    const key = {
+      publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+      fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+    };
+    expect(repositories.computeEnvironments.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+    remote = repositories.computeEnvironments.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    expect(
+      repositories.computeEnvironments.recordObservation(remote.id, {
+        configurationRevision: remote.revision,
+        agentIncarnation: "healthy-remote-incarnation",
+        status: "ready",
+        ready: true,
+        compatible: true,
+        reconciled: true,
+        heartbeatAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    ).toBeTrue();
+    const source = join(fixtureWorkspaceRoot, "source");
+    await mkdir(source);
+    await runGit(["init", "--quiet"], source);
+    await runGit(["config", "user.email", "test@example.invalid"], source);
+    await runGit(["config", "user.name", "Test"], source);
+    await writeFile(join(source, "review.txt"), "review fixture\n");
+    await runGit(["add", "."], source);
+    await runGit(["commit", "--quiet", "-m", "review fixture"], source);
+    const exactHead = await runGit(["rev-parse", "HEAD"], source);
+    const exactBase = scenario === "graph mismatch" ? baseSha : exactHead;
+    const exactPullRequest = { ...pullRequest, headRefOid: exactHead, baseRefOid: exactBase };
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: exactHead,
+      baseSha: exactBase,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, exactHead, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      exactHead,
+      { ...reviewJob(description), baseSha: exactBase, requestEpoch: new Date().toISOString() },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    expect(queued).not.toBeNull();
+    let fetches = 0;
+    let starts = 0;
+    let localStarts = 0;
+    let localCheckouts = 0;
+    let posts = 0;
+    let captured: unknown;
+    const undrained = new UndrainedCommandError("fixture controller fetch has not drained");
+    const cache = join(fixtureWorkspaceRoot, ".repository-cache", "github.com", "acme", "widget.git");
+    const runner: CommandRunner = async (request) => {
+      if (scenario === "undrained cache probe" && request.command === "git" && request.args[0] === "rev-parse")
+        throw undrained;
+      if (request.command === "git" && request.args[0] === "fetch") {
+        fetches += 1;
+        if (scenario === "undrained fetch" || (scenario === "undrained fallback fetch" && fetches === 2))
+          throw undrained;
+        if (scenario === "undrained deadline") {
+          await new Promise<void>((resolve) => {
+            if (request.signal?.aborted) resolve();
+            else request.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          throw undrained;
+        }
+        if (
+          scenario === "head fetch failure" ||
+          scenario === "undrained fallback fetch" ||
+          scenario === "undrained cache probe" ||
+          (scenario === "base fetch failure" && fetches > 1)
+        )
+          return bunCommandRunner({ ...request, command: "/bin/sh", args: ["-c", "exit 1"] });
+      }
+      const result = await bunCommandRunner({
+        ...request,
+        args:
+          request.command === "git" && request.args[0] === "remote" && request.args[1] === "add"
+            ? [...request.args.slice(0, 3), source]
+            : request.args,
+      });
+      if (scenario === "undrained init staging" && request.args[0] === "init") throw undrained;
+      if (scenario === "malicious shallow graph" && request.args[0] === "fetch" && fetches === 2)
+        await writeFile(join(cache, "shallow"), `${exactHead}\n`);
+      return result;
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
+      remoteReviewCompute: {
+        execute: async () => {
+          starts += 1;
+          throw new Error("remote model must not start");
+        },
+        acknowledge: async () => {
+          throw new Error("no remote result to acknowledge");
+        },
+        reject: async () => {
+          throw new Error("no completed delivery to reject");
+        },
+        waitForAttemptPreparation: async () => {},
+      },
+      seams: {
+        reviewSessionTimeoutMs: scenario === "undrained deadline" ? 2_000 : 10_000,
+        gateway: nativeGateway({
+          verifyUser: async () => ({ id: "101", login: "reviewer" }),
+          getPullRequest: async () => exactPullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest: exactPullRequest, description, checks: [] }),
+          getPullRequestReviews: async () => [],
+          run: async (args: readonly string[]) => {
+            if (args.includes("POST")) posts += 1;
+            return { exitCode: 0, stdout: "{}", stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => {
+          localCheckouts += 1;
+          throw new Error("no local fallback checkout");
+        },
+        runReviewSession: async () => {
+          localStarts += 1;
+          throw new Error("no local fallback model");
+        },
+      },
+    });
+    const work = runOneReview(repositories, async (job) => {
+      expect(job.environmentId).toBe(remote.id);
+      try {
+        return await runtime.executeReview(job);
+      } catch (error) {
+        captured = error;
+        if (error instanceof RemoteReviewEnvironmentError)
+          repositories.retryReviewEnvironmentFailure(job.id, job.claimToken!);
+        throw error;
+      }
+    });
+    if (scenario === "head fetch failure" || scenario === "base fetch failure") {
+      expect(await work).toBeTrue();
+      expect(
+        database.sqlite.query("SELECT state, completion_code, error FROM review_jobs WHERE id=?").get(queued!.id),
+      ).toEqual({ state: "QUEUED", completion_code: "github_unavailable", error: "github_unavailable" });
+      expect(fetches).toBe(scenario === "head fetch failure" ? 2 : 3);
+      expect(captured).toBeUndefined();
+    } else {
+      await expect(work).rejects.toThrow(
+        scenario.startsWith("undrained")
+          ? undrained.message
+          : scenario === "graph mismatch"
+            ? "git cat-file failed"
+            : "Unsupported evidence repository: shallow",
+      );
+      expect(
+        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id=?").get(queued!.id),
+      ).toEqual({ state: "FAILED", completion_code: "runtime_failure" });
+      if (scenario.startsWith("undrained")) {
+        expect(captured).toBe(undrained);
+        expect(fetches).toBe(
+          scenario === "undrained init staging"
+            ? 0
+            : scenario === "undrained fallback fetch" || scenario === "undrained cache probe"
+              ? 2
+              : 1,
+        );
+        const preserved = scenario === "undrained init staging" ? `${cache}.new` : cache;
+        expect((await lstat(preserved)).isDirectory()).toBeTrue();
+        if (scenario !== "undrained init staging")
+          expect((await lstat(join(cache, "parang-repository-cache"))).isFile()).toBeTrue();
+      }
+    }
+    expect(repositories.computeEnvironments.get(remote.id)).toMatchObject({ status: "ready", enabled: true });
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    expect({ starts, localStarts, localCheckouts, posts }).toEqual({
+      starts: 0,
+      localStarts: 0,
+      localCheckouts: 0,
+      posts: 0,
+    });
+  } finally {
+    database.close();
+  }
+}, 30_000);
+
+test.each([
   "success",
   "ack_lost",
   "malformed",
@@ -223,6 +445,9 @@ test.each([
   "closed",
   "receipt_rejected",
   "result_digest",
+  "citation_mismatch",
+  "citation_read_failure",
+  "citation_ack_lost",
 ] as const)("remote production compute boundary: %s", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -240,6 +465,7 @@ test.each([
       .run(environment.id, job.environmentIncarnation, job.claimToken!);
     expect(
       repositories.computeEnvironments.transitionReservation(job.claimToken!, "RESERVED", "DISPATCHING", {
+        agentId: "remote-agent",
         agentIncarnation: job.environmentIncarnation,
         descriptorDigest,
       }),
@@ -248,13 +474,41 @@ test.each([
       repositories.computeEnvironments.transitionReservation(job.claimToken!, "DISPATCHING", "RUNNING"),
     ).toBeTrue();
     const graph = { headSha, baseSha, mergeBaseSha: baseSha };
-    const stdout = scenario === "malformed" ? "not a structured result" : analysisOutput();
+    const citationScenario = scenario.startsWith("citation_");
+    const stdout =
+      scenario === "malformed"
+        ? "not a structured result"
+        : analysisOutput(
+            citationScenario
+              ? {
+                  findings: [
+                    {
+                      severity: "P2",
+                      title: "Check",
+                      explanation: "The cited code is incorrect.",
+                      action: "Correct the code.",
+                      blocking: false,
+                      axes: ["A1"],
+                      evidence: {
+                        revision: "head",
+                        path: "src/index.ts",
+                        startLine: 1,
+                        endLine: 1,
+                        quote: "invented code",
+                      },
+                    },
+                  ],
+                }
+              : {},
+          );
     const result: ReviewAgentResult = {
       category: "analysis_completed",
       analysis: stdout,
       diagnostic: "remote execution drained",
       sourceDigest: scenario === "provenance" ? "0".repeat(64) : sha256Hex(canonicalizeJson(graph)),
-      synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(analysisOutput(), headSha, baseSha)),
+      synthesisDigest: nativeAnalysisDigest(
+        parseNativeReviewAnalysis(scenario === "malformed" ? analysisOutput() : stdout, headSha, baseSha),
+      ),
     };
     const delivery = {
       attemptId: job.claimToken!,
@@ -265,10 +519,33 @@ test.each([
     };
     let launches = 0;
     let acknowledgements = 0;
+    let rejections = 0;
     let posts = 0;
     let cancelled = false;
     let prepareCalls = 0;
     const compute: RemoteReviewCompute = {
+      reject: async (rejected) => {
+        rejections += 1;
+        expect(rejected).toEqual(delivery);
+        expect(
+          repositories.recordNegativeComputeResult({
+            claimToken: rejected.attemptId,
+            jobId: job.id,
+            environmentId: rejected.environmentId,
+            agentId: "remote-agent",
+            agentIncarnation: rejected.agentIncarnation,
+            descriptorDigest: rejected.descriptorDigest,
+            resultDigest: rejected.resultDigest,
+            outcome: {
+              kind: "controller_rejected_analysis",
+              reason: "Controller rejected remote analysis against immutable evidence",
+            },
+          }),
+        ).toBeTrue();
+        expect(repositories.readAcceptedComputeResult(job.claimToken!)).toBeNull();
+        expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+        if (scenario === "citation_ack_lost") throw new Error("Lost negative ACK");
+      },
       // This fixture creates no controller source subprocesses.
       waitForAttemptPreparation: async () => {},
       execute: async (input) => {
@@ -345,6 +622,10 @@ test.each([
       config: { providers: { github: {} } },
       repositories,
       ...(scenario === "unavailable" ? {} : { remoteReviewCompute: compute }),
+      runner: async () => {
+        if (scenario === "citation_read_failure") throw new Error("Immutable evidence reader unavailable");
+        return { exitCode: 0, stdout: "actual code", stdoutBytes: new TextEncoder().encode("actual code"), stderr: "" };
+      },
       environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
       seams: {
         gateway: nativeGateway({
@@ -388,7 +669,7 @@ test.each([
       const expectedCode =
         scenario === "ack_lost"
           ? "publication_prepost_transient"
-          : scenario === "malformed" || scenario === "process_failed"
+          : scenario === "malformed" || scenario === "process_failed" || citationScenario
             ? "review_analysis_failed"
             : scenario === "rejected"
               ? "pr_checkout_rejected"
@@ -402,6 +683,15 @@ test.each([
       if (scenario === "success") expect(execution.completion?.kind).toBe("completed_publication");
       else expect(execution.completion?.code).toBe(expectedCode);
       if (scenario === "rejected") expect(execution.completion?.retry).toBe("none");
+    }
+    expect(rejections).toBe(scenario === "citation_mismatch" || scenario === "citation_ack_lost" ? 1 : 0);
+    if (citationScenario) {
+      expect(repositories.readNegativeComputeResult(job.claimToken!) !== null).toBe(
+        scenario !== "citation_read_failure",
+      );
+      expect(repositories.computeEnvironments.listReservations(environment.id)[0]?.state).toBe("RUNNING");
+      expect(repositories.readAcceptedComputeResult(job.claimToken!)).toBeNull();
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
     }
     expect(acknowledgements).toBe(scenario === "success" || scenario === "ack_lost" ? 1 : 0);
     expect(posts).toBe(scenario === "success" ? 1 : 0);

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { acquireNativeFileLock } from "./native-child-process.js";
 import {
   ensureReviewObjectRoot,
+  isReviewObjectDrainUnresolved,
   linkReviewObjectFiles,
   type ReviewObjectGraph,
   runReviewObjectGit,
@@ -391,7 +392,8 @@ export async function populateFromRepositoryCache(input: {
     const fetch = async (refspec: string, fallback: string): Promise<void> => {
       try {
         await input.git(cache, "fetch", "--no-tags", "origin", refspec);
-      } catch {
+      } catch (error) {
+        if (isReviewObjectDrainUnresolved(error)) throw error;
         input.signal?.throwIfAborted();
         await input.git(cache, "fetch", "--no-tags", "origin", fallback).catch((error: unknown) => {
           fetchFailed = true;
@@ -412,6 +414,8 @@ export async function populateFromRepositoryCache(input: {
     const used = new Date();
     await utimes(lock, used, used).catch(() => undefined);
   } catch (error) {
+    // Neither a fallback fetch nor cache removal is safe while native writers may still be alive.
+    if (isReviewObjectDrainUnresolved(error)) throw error;
     // A broken cache is rebuilt by the next review instead of failing every
     // review after it. A failed fetch into a cache that is still a repository
     // (a GitHub outage, an unfetchable head) keeps the warm cache.
@@ -420,7 +424,10 @@ export async function populateFromRepositoryCache(input: {
         fetchFailed &&
         (await input.git(cache, "rev-parse", "--git-dir").then(
           () => true,
-          () => false,
+          (error: unknown) => {
+            if (isReviewObjectDrainUnresolved(error)) throw error;
+            return false;
+          },
         ));
       if (!intact && !(await hasRepositoryEvidencePins(cache)))
         await rm(cache, { recursive: true, force: true }).catch(() => undefined);

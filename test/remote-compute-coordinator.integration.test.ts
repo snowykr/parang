@@ -93,7 +93,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       store,
       custody: new RemoteWorktreeCustody(database),
       policyDigest: gjcReviewPolicyDigest(),
-      preset: "controlled-provider",
+      readPreset: async () => "controlled-provider",
       runtimeVersion: "integration-1",
       hasLiveClaim: (jobId, token) => repositories.hasLiveReviewClaim(jobId, token),
       heartbeat: (jobId, token, evidence) => repositories.heartbeatRemoteReviewJob(jobId, token, evidence),

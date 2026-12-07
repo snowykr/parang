@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, type FileHandle, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
+import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { AgentReviewExecutor } from "./agent-review-execution.js";
@@ -72,6 +72,7 @@ interface Transfer {
   bytes: number;
   sha256: string;
   offset: number;
+  verifying: boolean;
   file: FileHandle;
   hash: ReturnType<typeof createHash>;
 }
@@ -128,6 +129,10 @@ export class ResidentReviewAgent {
     string,
     { descriptorDigest: string; sha256: string; path: string; bytes: number }
   >();
+  // Includes incomplete and recovered files, not just verified in-memory sources.
+  // The filesystem is the durable ledger; remove accounting only after unlink succeeds.
+  private readonly sourceSpool = new Map<string, number>();
+  private readonly reclaimingSources = new Set<string>();
   private readonly running = new Map<string, Running>();
   private readonly preparingDescriptors = new Map<
     string,
@@ -160,6 +165,21 @@ export class ResidentReviewAgent {
         if (proof) this.journal.markDrained(attempt.descriptor.attemptId, attempt.descriptorDigest, proof);
         else this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
       }
+    for (const name of await readdir(join(this.options.runtimeRoot, "transfers"))) {
+      const metadata = await lstat(join(this.options.runtimeRoot, "transfers", name));
+      if (
+        !name.endsWith(".bundle") ||
+        !metadata.isFile() ||
+        metadata.isSymbolicLink() ||
+        metadata.nlink !== 1 ||
+        metadata.uid !== process.getuid?.() ||
+        (metadata.mode & 0o077) !== 0
+      )
+        throw new Error("Unsafe retained source spool entry");
+      this.sourceSpool.set(name.slice(0, -".bundle".length), metadata.size);
+    }
+    // Recovery receipts may prove drain, but neither restart nor ACK alone does.
+    for (const attempt of this.journal.list()) await this.reclaimSource(attempt).catch(() => {});
     // Caller owns the singleton flock; never unlink a socket before acquiring it.
     await rm(this.socketPath, { force: true });
     this.server = createServer((socket) => this.attach(socket));
@@ -317,42 +337,68 @@ export class ResidentReviewAgent {
         return;
       }
       case "source_begin": {
+        if (this.reclaimingSources.has(message.attemptId)) throw new Error("Source cleanup is in progress");
+        const run = this.running.get(message.attemptId);
+        const attempt = this.journal.get(message.attemptId);
+        const inCustody =
+          run?.started ||
+          run?.preparing ||
+          run?.abort.signal.aborted ||
+          (attempt && attempt.state !== "preparing" && attempt.state !== "drained");
         const existing = this.sources.get(message.attemptId);
         if (existing) {
           if (existing.descriptorDigest !== message.descriptorDigest) throw new Error("Conflicting source replay");
           if (existing.sha256 === message.sha256 && existing.bytes === message.bytes) return;
+          if (inCustody) throw new Error("Source remains in execution custody");
           // Git may emit different pack bytes for identical immutable evidence. The
           // prepared graph remains pinned; only the transport spool is replaced.
-          await rm(existing.path);
-          this.sources.delete(message.attemptId);
+          await this.removeSource(message.attemptId);
         }
         const current = this.transfers.get(message.attemptId);
         if (current) {
+          if (current.verifying || inCustody) throw new Error("Source remains in execution custody");
           if (
             current.descriptorDigest !== message.descriptorDigest ||
             current.sha256 !== message.sha256 ||
             current.bytes !== message.bytes
           )
             throw new Error("Conflicting source transfer");
-          await current.file.close();
-          await rm(join(this.options.runtimeRoot, "transfers", `${message.attemptId}.bundle`));
-          this.transfers.delete(message.attemptId);
+          await this.removeSource(message.attemptId);
         }
-        const bytes = [...this.transfers.values(), ...this.sources.values()].reduce((n, item) => n + item.bytes, 0);
-        if (this.transfers.size + this.sources.size >= 32 || bytes + message.bytes > REVIEW_AGENT_MAX_SOURCE_BYTES)
+        if (this.sourceSpool.has(message.attemptId)) throw new Error("Source retained pending drain and cleanup");
+        const bytes = [...this.sourceSpool.values()].reduce((n, size) => n + size, 0);
+        if (this.sourceSpool.size >= 32 || bytes + message.bytes > REVIEW_AGENT_MAX_SOURCE_BYTES)
           throw new Error("Source spool full");
-        const file = await open(
-          join(this.options.runtimeRoot, "transfers", `${message.attemptId}.bundle`),
-          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-          0o600,
-        );
-        this.transfers.set(message.attemptId, { ...message, offset: 0, file, hash: createHash("sha256") });
+        // Reserve before yielding so concurrent attachments cannot overcommit the spool.
+        this.sourceSpool.set(message.attemptId, message.bytes);
+        try {
+          const file = await open(
+            join(this.options.runtimeRoot, "transfers", `${message.attemptId}.bundle`),
+            constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+            0o600,
+          );
+          this.transfers.set(message.attemptId, {
+            ...message,
+            offset: 0,
+            verifying: false,
+            file,
+            hash: createHash("sha256"),
+          });
+        } catch (error) {
+          this.sourceSpool.delete(message.attemptId);
+          throw error;
+        }
         return;
       }
       case "source_chunk": {
         if (this.sources.get(message.attemptId)?.descriptorDigest === message.descriptorDigest) return;
         const transfer = this.transfers.get(message.attemptId);
-        if (!transfer || transfer.descriptorDigest !== message.descriptorDigest || transfer.offset !== message.offset)
+        if (
+          !transfer ||
+          transfer.verifying ||
+          transfer.descriptorDigest !== message.descriptorDigest ||
+          transfer.offset !== message.offset
+        )
           throw new Error("Source identity or offset mismatch");
         const bytes = Buffer.from(message.dataBase64, "base64");
         if (transfer.offset + bytes.length > transfer.bytes) throw new Error("Source length exceeded");
@@ -362,6 +408,7 @@ export class ResidentReviewAgent {
         return;
       }
       case "source_end": {
+        if (this.reclaimingSources.has(message.attemptId)) throw new Error("Source cleanup is in progress");
         const existing = this.sources.get(message.attemptId);
         if (existing) {
           if (existing.descriptorDigest !== message.descriptorDigest) throw new Error("Source identity mismatch");
@@ -371,11 +418,13 @@ export class ResidentReviewAgent {
         const transfer = this.transfers.get(message.attemptId);
         if (
           !transfer ||
+          transfer.verifying ||
           transfer.descriptorDigest !== message.descriptorDigest ||
           transfer.offset !== transfer.bytes ||
           transfer.hash.digest("hex") !== transfer.sha256
         )
           throw new Error("Source verification failed");
+        transfer.verifying = true;
         await transfer.file.sync();
         await transfer.file.close();
         const descriptor = this.preparingDescriptors.get(message.attemptId);
@@ -401,11 +450,11 @@ export class ResidentReviewAgent {
               error instanceof Error &&
               error.name === "ComputeSourceColdRequiredError" &&
               !this.coldRetried.has(message.attemptId) &&
-              !run.abort.signal.aborted
+              !run.abort.signal.aborted &&
+              this.options.recoverDrainProof?.(this.exact(message.attemptId, message.descriptorDigest))
             ) {
               this.coldRetried.add(message.attemptId);
-              this.transfers.delete(message.attemptId);
-              await rm(join(this.options.runtimeRoot, "transfers", `${message.attemptId}.bundle`));
+              await this.removeSource(message.attemptId);
               this.send(socket, {
                 version: 1,
                 type: "source_retry",
@@ -459,6 +508,7 @@ export class ResidentReviewAgent {
         const source = this.sources.get(descriptor.attemptId);
         if (
           !source ||
+          this.reclaimingSources.has(descriptor.attemptId) ||
           source.descriptorDigest !== message.descriptorDigest ||
           descriptor.environmentId !== this.options.environmentId ||
           descriptor.agentIncarnation !== this.options.agentIncarnation ||
@@ -596,36 +646,41 @@ export class ResidentReviewAgent {
         this.custody.getCustody(attempt);
         this.journal.acknowledgeResult(message.attemptId, message.descriptorDigest, message.resultDigest);
         // ACK is not drain proof and never authorizes checkout/evidence deletion.
-        if (attempt.state === "drained") {
-          const source = this.sources.get(message.attemptId);
-          if (source) {
-            await rm(source.path);
-            this.sources.delete(message.attemptId);
-          }
-        }
+        await this.reclaimSource(this.exact(message.attemptId, message.descriptorDigest));
         return;
       }
       default:
         throw new Error("Message is not an agent command");
     }
   }
+  private async removeSource(attemptId: string): Promise<void> {
+    if (this.reclaimingSources.has(attemptId)) throw new Error("Source cleanup is in progress");
+    this.reclaimingSources.add(attemptId);
+    try {
+      await this.transfers.get(attemptId)?.file.close();
+      await rm(join(this.options.runtimeRoot, "transfers", `${attemptId}.bundle`), { force: true });
+      this.transfers.delete(attemptId);
+      this.sources.delete(attemptId);
+      this.sourceSpool.delete(attemptId);
+    } finally {
+      this.reclaimingSources.delete(attemptId);
+    }
+  }
+  private async reclaimSource(attempt: ReviewAgentAttempt): Promise<void> {
+    const attemptId = attempt.descriptor.attemptId;
+    if (
+      attempt.state !== "drained" ||
+      (attempt.resultDigest !== null && !attempt.resultAcknowledged) ||
+      !this.sourceSpool.has(attemptId) ||
+      this.reclaimingSources.has(attemptId)
+    )
+      return;
+    await this.removeSource(attemptId);
+  }
   private async discardPreparation(attempt: ReviewAgentAttempt): Promise<void> {
     await this.options.discardPreparedSource?.(attempt.descriptor);
-    const attemptId = attempt.descriptor.attemptId;
-    const transfer = this.transfers.get(attemptId);
-    const source = this.sources.get(attemptId);
-    if (transfer?.descriptorDigest === attempt.descriptorDigest) {
-      await transfer.file.close();
-      this.transfers.delete(attemptId);
-    }
-    if (
-      source?.descriptorDigest === attempt.descriptorDigest ||
-      transfer?.descriptorDigest === attempt.descriptorDigest
-    ) {
-      await rm(join(this.options.runtimeRoot, "transfers", `${attemptId}.bundle`), { force: true });
-      this.sources.delete(attemptId);
-    }
-    this.coldRetried.delete(attemptId);
+    await this.reclaimSource(this.exact(attempt.descriptor.attemptId, attempt.descriptorDigest));
+    this.coldRetried.delete(attempt.descriptor.attemptId);
   }
   private publishCustody(socket?: Socket, activeOnly = false): void {
     const attempts = activeOnly
@@ -644,6 +699,14 @@ export class ResidentReviewAgent {
   }
   tick(): void {
     this.publishCustody(undefined, true);
+    for (const attemptId of this.sourceSpool.keys()) {
+      const attempt = this.journal.get(attemptId);
+      if (!attempt || attempt.state !== "drained" || this.reclaimingSources.has(attemptId)) continue;
+      const cleanup = this.reclaimSource(attempt)
+        .catch(() => {})
+        .finally(() => this.cleanups.delete(cleanup));
+      this.cleanups.add(cleanup);
+    }
     for (const [attemptId, run] of this.running) {
       const attempt = this.journal.get(attemptId)!;
       const remaining = Math.max(0, Math.ceil(run.authorizedUntil - this.now()));

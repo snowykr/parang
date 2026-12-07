@@ -1,6 +1,18 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,9 +29,11 @@ import { ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
   agentWorktreeMarker,
   encodeReviewAgentFrame,
+  REVIEW_AGENT_MAX_SOURCE_BYTES,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
+  reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "../src/runtime/review-agent-protocol.js";
 import { CHECKOUT_POLICY_DIGEST } from "../src/storage/repository-types.js";
@@ -294,6 +308,215 @@ test("SSH detach retains execution, exact start replays once, reconnect replays 
   reconnected.send({ version: 1, type: "reconcile", attempts: [id] });
   await reconnected.next("reconcile_ack");
   expect(reconnected.messages.filter((item) => item.type === "result")).toHaveLength(0);
+});
+
+async function waitForFile(path: string, present: boolean): Promise<void> {
+  const deadline = performance.now() + 1000;
+  while ((await Bun.file(path).exists()) !== present) {
+    if (performance.now() >= deadline) throw new Error(`Expected ${path} present=${present}`);
+    await Bun.sleep(10);
+  }
+}
+async function restart(f: Awaited<ReturnType<typeof fixture>>, extra: Partial<ResidentReviewAgentOptions> = {}) {
+  const resident = new ResidentReviewAgent({ ...f.resident.options, agentIncarnation: "boot-2", ...extra });
+  await resident.listen();
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await resident.close();
+  };
+  cleanups.push(close);
+  const peer = new Peer(resident.socketPath);
+  await peer.next("hello");
+  return { resident, peer, close };
+}
+
+test("retained bundle is reclaimed after restart before result ACK, without losing result replay", async () => {
+  const f = await fixture(async () => ({ result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } }));
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const path = join(f.runtimeRoot, "transfers", `${d.attemptId}.bundle`);
+  f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+  await f.peer.next("start_ack");
+  const result = await f.peer.next("result");
+  await f.close();
+  expect(await readFile(path, "utf8")).toBe("abc");
+  const { peer } = await restart(f);
+  expect(await readFile(path, "utf8")).toBe("abc");
+  peer.send({ version: 1, type: "reconcile", attempts: [id] });
+  await peer.next("reconcile_ack");
+  expect(await peer.next("result")).toEqual(result);
+  peer.send({ version: 1, type: "result_ack", ...id, resultDigest: result.resultDigest });
+  await waitForFile(path, false);
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  expect(journal.get(d.attemptId)).toMatchObject({ state: "drained", resultAcknowledged: true, result: null });
+  journal.close();
+});
+
+test("retained bundle bytes backpressure after restart and ACK without drain retains custody", async () => {
+  const f = await fixture(async () => {
+    throw new Error("Ambiguous supervisor exit");
+  });
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const path = join(f.runtimeRoot, "transfers", `${d.attemptId}.bundle`);
+  f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+  await f.peer.next("start_ack");
+  await f.close();
+  await truncate(path, REVIEW_AGENT_MAX_SOURCE_BYTES);
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  const resultDigest = reviewAgentResultDigest(failedResult);
+  journal.recordResult({
+    version: 1,
+    type: "result",
+    ...id,
+    agentIncarnation: d.agentIncarnation,
+    result: failedResult,
+    resultDigest,
+  });
+  journal.close();
+  const recovered = await restart(f);
+  recovered.peer.send({ version: 1, type: "result_ack", ...id, resultDigest });
+  recovered.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+  expect((await recovered.peer.next("reconcile_ack")).attempts[0]?.state).toBe("unresolved");
+  expect((await lstat(path)).size).toBe(REVIEW_AGENT_MAX_SOURCE_BYTES);
+  const rejected = new Promise<void>((resolve) => recovered.peer.socket.once("close", () => resolve()));
+  recovered.peer.send({
+    version: 1,
+    type: "source_begin",
+    attemptId: "overflow",
+    descriptorDigest: id.descriptorDigest,
+    bytes: 3,
+    sha256: sha256Hex("abc"),
+  });
+  await Promise.race([
+    rejected,
+    Bun.sleep(1000).then(() => {
+      throw new Error("Retained spool was not counted");
+    }),
+  ]);
+  expect(await Bun.file(join(f.runtimeRoot, "transfers", "overflow.bundle")).exists()).toBe(false);
+  await recovered.close();
+  const drained = await restart(f, { recoverDrainProof: () => ({ waitpidEchild: true, outputEof: true }) });
+  await waitForFile(path, false);
+  await transfer(drained.peer, { ...d, attemptId: "next" });
+});
+
+test("retained bundle failed unlink keeps the spool ledger full until successful retry", async () => {
+  const f = await fixture(async () => ({ result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } }));
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const directory = join(f.runtimeRoot, "transfers");
+  const path = join(directory, `${d.attemptId}.bundle`);
+  f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+  await f.peer.next("start_ack");
+  const result = await f.peer.next("result");
+  await f.close();
+  // Unknown crash leftovers cannot be declared drained just because no descriptor survived.
+  for (let i = 0; i < 31; i++) await writeFile(join(directory, `orphan-${i}.bundle`), "abc", { mode: 0o600 });
+  const recovered = await restart(f);
+  await rm(path);
+  await mkdir(path, { mode: 0o700 }); // Non-recursive unlink must fail, even when the test runs as root.
+  const failedCleanup = new Promise<void>((resolve) => recovered.peer.socket.once("close", () => resolve()));
+  recovered.peer.send({ version: 1, type: "result_ack", ...id, resultDigest: result.resultDigest });
+  await Promise.race([
+    failedCleanup,
+    Bun.sleep(1000).then(() => {
+      throw new Error("Expected unlink failure");
+    }),
+  ]);
+  expect((await lstat(path)).isDirectory()).toBe(true);
+  expect(await readdir(directory)).toHaveLength(32);
+  const full = new Peer(recovered.resident.socketPath);
+  await full.next("hello");
+  const rejected = new Promise<void>((resolve) => full.socket.once("close", () => resolve()));
+  full.send({
+    version: 1,
+    type: "source_begin",
+    attemptId: "overflow",
+    descriptorDigest: id.descriptorDigest,
+    bytes: 3,
+    sha256: sha256Hex("abc"),
+  });
+  await Promise.race([
+    rejected,
+    Bun.sleep(1000).then(() => {
+      throw new Error("Failed unlink freed spool accounting");
+    }),
+  ]);
+  expect(await Bun.file(join(directory, "overflow.bundle")).exists()).toBe(false);
+  await rm(path, { recursive: true });
+  await writeFile(path, "abc", { mode: 0o600 });
+  const retry = new Peer(recovered.resident.socketPath);
+  await retry.next("hello");
+  // The ACK was durable despite unlink failure; retry requires no second controller ACK.
+  recovered.resident.tick();
+  await waitForFile(path, false);
+  await transfer(retry, { ...d, attemptId: "overflow" });
+  expect(await readdir(directory)).toHaveLength(32);
+});
+
+test("retained bundle cannot be replaced while execution still owns its path", async () => {
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const f = await fixture(async ({ bundlePath, signal }) => {
+    await Promise.race([
+      pending,
+      new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
+    ]);
+    expect(await readFile(bundlePath, "utf8")).toBe("abc");
+    return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+  });
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+  await f.peer.next("start_ack");
+  const replay = new Peer(f.resident.socketPath);
+  await replay.next("hello");
+  const rejected = new Promise<void>((resolve) => replay.socket.once("close", () => resolve()));
+  replay.send({ version: 1, type: "source_begin", ...id, bytes: 3, sha256: sha256Hex("xyz") });
+  await Promise.race([
+    rejected,
+    Bun.sleep(1000).then(() => {
+      throw new Error("Running bundle was replaced");
+    }),
+  ]);
+  expect(await readFile(join(f.runtimeRoot, "transfers", `${d.attemptId}.bundle`), "utf8")).toBe("abc");
+  finish();
+  await f.peer.next("result");
+});
+
+test("retained bundle cannot be replaced after ambiguous executor failure loses its in-memory owner", async () => {
+  const f = await fixture(async () => {
+    throw new Error("Supervisor drain remains unresolved");
+  });
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+  await f.peer.next("start_ack");
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    const deadline = performance.now() + 1000;
+    while (journal.get(d.attemptId)?.state !== "unresolved") {
+      if (performance.now() >= deadline) throw new Error("Attempt did not become unresolved");
+      await Bun.sleep(10);
+    }
+    const rejected = new Promise<void>((resolve) => f.peer.socket.once("close", () => resolve()));
+    f.peer.send({ version: 1, type: "source_begin", ...id, bytes: 3, sha256: sha256Hex("xyz") });
+    await Promise.race([
+      rejected,
+      Bun.sleep(1000).then(() => {
+        throw new Error("Unresolved bundle was replaced");
+      }),
+    ]);
+    expect(await readFile(join(f.runtimeRoot, "transfers", `${d.attemptId}.bundle`), "utf8")).toBe("abc");
+    expect(journal.get(d.attemptId)?.state).toBe("unresolved");
+  } finally {
+    journal.close();
+  }
 });
 
 test("fast checkout policy block publishes actual custody before result and reconciliation, including after ACK", async () => {

@@ -314,6 +314,45 @@ test("SSH desired configuration rejects injection and unsafe roots while preserv
   });
 });
 
+test("explicit SSH entrypoints require transport-valid absolute Linux paths before any registry write", () => {
+  withStore((store, database) => {
+    const discovered = store.add({ label: "Discover", connection: { host: "worker" } });
+    expect(discovered.connection).toEqual({ host: "worker" });
+    const absolute = store.add({
+      label: "Explicit",
+      connection: { host: "worker", entrypoint: "/opt/리뷰 tool/parang" },
+    });
+    expect(absolute.connection?.entrypoint).toBe("/opt/리뷰 tool/parang");
+    const before = database.sqlite.query("SELECT * FROM compute_environments ORDER BY id").all();
+    const changes = database.sqlite.query("SELECT total_changes() AS changes").get();
+    for (const entrypoint of [
+      "parang",
+      "./parang",
+      "../parang",
+      "/",
+      "/opt/../parang",
+      "/opt/./parang",
+      "/proc/self/exe",
+      "/sys/parang",
+      "/dev/parang",
+      "",
+      "/opt/parang\n",
+    ]) {
+      expect(() => store.add({ label: "Invalid", connection: { host: "worker", entrypoint } })).toThrow(
+        ComputeEnvironmentValidationError,
+      );
+      expect(() =>
+        store.update(absolute.id, absolute.revision, {
+          label: "Must not change",
+          connection: { host: "worker", entrypoint },
+        }),
+      ).toThrow(ComputeEnvironmentValidationError);
+      expect(database.sqlite.query("SELECT * FROM compute_environments ORDER BY id").all()).toEqual(before);
+      expect(database.sqlite.query("SELECT total_changes() AS changes").get()).toEqual(changes);
+    }
+  });
+});
+
 test("host approval requires the exact persisted unauthenticated candidate for the current revision", () => {
   withStore((store) => {
     let remote = store.add({ label: "Remote", connection: { host: "worker" } });
@@ -521,6 +560,113 @@ test("released reservations do not authorize removing or replacing an environmen
     expect(store.get(remote.id)).toBeNull();
   });
 });
+
+test("controller rejection receipt is immutable nonpublishing authority after the live claim ends", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-rejected-receipt-"));
+  const path = join(root, "controller.sqlite");
+  let database = new ParangDatabase(path);
+  try {
+    const repositories = new Repositories(database);
+    const store = repositories.computeEnvironments;
+    const remote = readyRemote(store);
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    expect(
+      store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", {
+        agentId: "original-agent",
+        agentIncarnation: "worker-1",
+        descriptorDigest: "d".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+    const receipt = {
+      ...claim,
+      environmentId: remote.id,
+      agentId: "original-agent",
+      agentIncarnation: "worker-1",
+      descriptorDigest: "d".repeat(64),
+      resultDigest: "e".repeat(64),
+      outcome: {
+        kind: "controller_rejected_analysis" as const,
+        reason: "Controller rejected remote analysis against immutable evidence",
+      },
+    };
+    const reservation = store.listReservations(remote.id)[0];
+    const lease = database.sqlite.query("SELECT lease_expires_at FROM review_jobs WHERE id=?").get(claim.jobId);
+    expect(repositories.recordNegativeComputeResult(receipt)).toBeTrue();
+    expect(store.listReservations(remote.id)[0]).toEqual(reservation);
+    expect(database.sqlite.query("SELECT lease_expires_at FROM review_jobs WHERE id=?").get(claim.jobId)).toEqual(
+      lease,
+    );
+    expect(repositories.readAcceptedComputeResult(claim.claimToken)).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+      .run(claim.jobId);
+    database.close();
+    database = new ParangDatabase(path);
+    const restarted = new Repositories(database);
+    expect(restarted.readNegativeComputeResult(claim.claimToken)).toMatchObject(receipt);
+    expect(restarted.recordNegativeComputeResult(receipt)).toBeTrue();
+    for (const conflict of [
+      { agentId: "other-agent" },
+      { agentIncarnation: "other-incarnation" },
+      { descriptorDigest: "f".repeat(64) },
+      { resultDigest: "f".repeat(64) },
+      { outcome: { ...receipt.outcome, reason: "untrusted diagnostic" } },
+    ])
+      expect(restarted.recordNegativeComputeResult({ ...receipt, ...conflict })).toBeFalse();
+    expect(restarted.acceptComputeResult({ ...receipt, sealIdentityDigest: "a".repeat(64) })).toBeFalse();
+    expect(restarted.computeEnvironments.listReservations(remote.id)[0]?.state).toBe("RUNNING");
+    expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of ["stale", "never_started", "agent", "incarnation", "descriptor", "accepted"] as const) {
+  test(`controller rejection receipt fails closed: ${scenario}`, () => {
+    withStore((store, database) => {
+      const repositories = new Repositories(database);
+      const remote = readyRemote(store);
+      const claim = liveClaim(database, 1);
+      expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+      expect(
+        store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", {
+          agentId: "original-agent",
+          agentIncarnation: "worker-1",
+          descriptorDigest: "d".repeat(64),
+        }),
+      ).toBeTrue();
+      if (scenario !== "never_started")
+        expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+      if (scenario === "stale")
+        database.sqlite
+          .query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+          .run(claim.jobId);
+      if (scenario === "accepted")
+        database.sqlite
+          .query("UPDATE compute_environment_reservations SET accepted_at=? WHERE claim_token=?")
+          .run(new Date().toISOString(), claim.claimToken);
+      expect(
+        repositories.recordNegativeComputeResult({
+          ...claim,
+          environmentId: remote.id,
+          agentId: scenario === "agent" ? "other-agent" : "original-agent",
+          agentIncarnation: scenario === "incarnation" ? "other-incarnation" : "worker-1",
+          descriptorDigest: (scenario === "descriptor" ? "f" : "d").repeat(64),
+          resultDigest: "e".repeat(64),
+          outcome: {
+            kind: "controller_rejected_analysis",
+            reason: "Controller rejected remote analysis against immutable evidence",
+          },
+        }),
+      ).toBeFalse();
+      expect(repositories.readNegativeComputeResult(claim.claimToken)).toBeNull();
+    });
+  });
+}
 
 test("effective execution mode is observed rather than inferred from Auto and expires with evidence", () => {
   withStore((store) => {

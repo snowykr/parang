@@ -41,6 +41,7 @@ export type RemoteReviewNegativeOutcome =
   | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
   | { readonly kind: "pr_checkout_rejected"; readonly reason: string }
   | { readonly kind: "analysis_process_failed"; readonly reason: string }
+  | { readonly kind: "controller_rejected_analysis"; readonly reason: string }
   | { readonly kind: "environment_fault"; readonly reason: string };
 
 export type RemoteReviewOutcome =
@@ -55,6 +56,11 @@ export type RemoteReviewOutcome =
 export class RemoteReviewEnvironmentError extends Error {
   readonly code = "compute_environment_fault";
   override readonly name = "RemoteReviewEnvironmentError";
+}
+
+/** A controller fetch exited unsuccessfully; runner/drain and graph failures are not GitHub outages. */
+export class RemoteReviewSourceFetchError extends Error {
+  override readonly name = "RemoteReviewSourceFetchError";
 }
 
 export class RemoteReviewOutcomeError extends Error {
@@ -100,7 +106,11 @@ export async function prepareRemoteReviewEvidence(input: {
         },
         signal: input.signal,
       });
-      if (result.exitCode !== 0) throw new Error(`Controller repository evidence git ${args[0]} failed`);
+      if (result.exitCode !== 0) {
+        const message = `Controller repository evidence git ${args[0]} failed`;
+        if (args[0] === "fetch") throw new RemoteReviewSourceFetchError(message);
+        throw new Error(message);
+      }
       return result.stdout.trim();
     },
   });
@@ -116,6 +126,8 @@ export interface RemoteReviewCompute {
    * Does not release a lane.
    */
   acknowledge(delivery: RemoteReviewDelivery): Promise<void>;
+  /** Retire an exact completed delivery after controller validation rejects it; never grants publication or drain authority. */
+  reject(delivery: RemoteReviewDelivery): Promise<void>;
   /** Prove controller source processes drained before releasing the evidence pin. */
   waitForAttemptPreparation(attemptId: string): Promise<void>;
 }

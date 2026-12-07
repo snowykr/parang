@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalizeJson } from "../contracts/canonical.js";
+import { assertComputeLinuxPath } from "../runtime/compute-wsl.js";
 import type { ParangDatabase } from "./database.js";
 
 export type AdmissionHoldReason = "local_confirmation" | "operator_pause" | "update";
@@ -199,16 +200,17 @@ function connection(value: SSHConnection): SSHConnection {
   for (const name of ["entrypoint", "runtimePath", "workspaceRoot", "cacheRoot"] as const) {
     const part = value[name];
     if (part === undefined) continue;
+    if (name === "entrypoint") {
+      try {
+        assertComputeLinuxPath(part);
+      } catch {
+        throw new ComputeEnvironmentValidationError("Unsafe entrypoint");
+      }
+      continue;
+    }
     text(part, name);
-    if (
-      part.startsWith("-") ||
-      part.split("/").includes("..") ||
-      part === "/" ||
-      (name !== "entrypoint" && !part.startsWith("/"))
-    )
+    if (part.startsWith("-") || part.split("/").includes("..") || part === "/" || !part.startsWith("/"))
       throw new ComputeEnvironmentValidationError(`Unsafe ${name}`);
-    if (name === "entrypoint" && !part.startsWith("/") && !/^[A-Za-z0-9_.-]+$/.test(part))
-      throw new ComputeEnvironmentValidationError("Unsafe entrypoint");
   }
   return {
     host: value.host,

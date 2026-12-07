@@ -13,9 +13,10 @@
 | `parang review cancel <job-id>` / `review retry <job-id>` | 리뷰 중지, 새 시도 대기열 추가(`--unresolved-post`는 확정되지 않은 POST를 정리) |
 | `parang review priority <job-id\|url> <level>` | 대기 중인 리뷰의 우선순위 변경(`critical`, `high`, `normal`, `low` 또는 -100..100) |
 | `parang repo list` / `show` / `add` / `update` / `remove` | 저장소 목록과 저장소별 정책 |
-| `parang runtime concurrency get` / `set <0-32>` | 동시에 실행할 리뷰 수(0이면 새 시작을 멈춤) |
+| `parang env list` / `show` / `add` / `update` / `remove` | Local·SSH 실행 용량, 배정 우선순위, 저장된 연결 설정([아래](#컴퓨트-환경)) |
+| `parang env test` / `retry` / `approve-host-key` / `confirm-local` | 연결 검사·재연결 요청, 검증한 SSH 키 승인, 업그레이드 후 Local 용량 확인 |
 | `parang update ...` | 사용자 유닛 배포의 업데이트·롤백([README](../README.ko.md#업데이트)) |
-| `parang worktree list` / `worktree release <checkout-name>` | 운영자 해제를 기다리는 리뷰 체크아웃 목록과, 확인한 뒤 하나를 지우는 해제([아래](#보류된-리뷰-체크아웃)) |
+| `parang worktree list [--environment <id>]` / `worktree release <checkout-name-or-custody-id> [--environment <id>]` | 운영자 해제를 기다리는 리뷰 체크아웃 목록과, 확인한 뒤 하나를 지우는 해제([아래](#보류된-리뷰-체크아웃)) |
 | `parang config validate <path>` | 설정 파일 검사(`PARANG_GJC_AGENT_DIR`가 있으면 프리셋도) |
 | `parang version` | 버전과 소스 리비전 |
 | `parang daemon` / `parang review-worker` | 두 서비스 프로세스 |
@@ -35,7 +36,7 @@
 
 두 모드 모두 GitHub Enterprise Server를 포함해 PR status-check rollup에 대한 GraphQL 접근이 필요합니다. 클라이언트 측 대체 실행 추정을 위해 `WorkflowRun.event`, App·워크플로 ID나 시각 필드를 요청하지 않습니다. 정확한 head/base 검증과 설정된 필수 체크 정책은 유지합니다. 조회 실패나 불완전한 응답을 통과로 간주하지 않으며 커밋 전체 체크로 자동 전환하지 않습니다.
 
-배포 호스트에서는 CLI에 따로 설정할 것이 없습니다. 제어 명령(`status`, `review ...`, `repo list|show|add|update|remove`, `runtime concurrency ...`)은 `parang` 프로세스 안에서 배포 DB에 바로 실행되며, 데몬이 대시보드에 제공하는 것과 같은 동작을 씁니다. 토큰도 TLS도 데몬 연결도 없습니다. CLI는 유닛과 같은 방식으로 배포를 찾습니다. 유닛의 환경 파일(`PARANG_ENV_FILE`, 기본값은 있을 경우 `~/.config/parang/parang.env`)에서 `PARANG_DATABASE_PATH`, `PARANG_CONFIG_PATH`(기본값 `/etc/parang/config.toml`), GitHub 계정(`PARANG_GITHUB_USER_TOKEN`)을 읽고, 현재 셸에 설정한 변수가 파일 값보다 우선합니다. 시스템 유닛 호스트에서는 `PARANG_ENV_FILE=/etc/parang/parang.env`를 설정하고, 그 파일을 읽고 DB에 쓸 수 있는 계정으로 실행하세요. help는 이 중 아무것도 없어도 동작합니다.
+배포 호스트에서는 CLI에 따로 설정할 것이 없습니다. 제어 명령(`status`, `review ...`, `repo list|show|add|update|remove`, `env ...`)은 `parang` 프로세스 안에서 배포 DB에 바로 실행되며, 데몬이 대시보드에 제공하는 것과 같은 동작을 씁니다. 토큰도 TLS도 데몬 연결도 없습니다. CLI는 유닛과 같은 방식으로 배포를 찾습니다. 유닛의 환경 파일(`PARANG_ENV_FILE`, 기본값은 있을 경우 `~/.config/parang/parang.env`)에서 `PARANG_DATABASE_PATH`, `PARANG_CONFIG_PATH`(기본값 `/etc/parang/config.toml`), GitHub 계정(`PARANG_GITHUB_USER_TOKEN`)을 읽고, 현재 셸에 설정한 변수가 파일 값보다 우선합니다. 시스템 유닛 호스트에서는 `PARANG_ENV_FILE=/etc/parang/parang.env`를 설정하고, 그 파일을 읽고 DB에 쓸 수 있는 계정으로 실행하세요. help는 이 중 아무것도 없어도 동작합니다.
 
 CLI는 데몬과 워커가 DB를 함께 쓰는 방식 그대로(WAL, 5초 busy timeout, 같은 트랜잭션) DB를 열며, DB를 만들거나 마이그레이션하지 않습니다. 스키마가 이 `parang`이 읽는 버전이 아니면 명령은 `UNAVAILABLE`(종료 코드 5)로 실패합니다. user unit 호스트에서는 `parang update`가 `~/.local/bin/parang` 런처를 설치합니다. 이 런처는 실행할 때마다 `PARANG_ENV_FILE`이 선택한 파일(기본값 `~/.config/parang/parang.env`)에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽어 그 트리의 CLI를 실행하며, 그 파일에 지정된 배포를 업데이트·롤백 뒤에도 따라갑니다([README](../README.ko.md#업데이트)). 런처가 설치되기 전에는(0.2.5보다 이전 CLI로 시작한 업데이트는 런처를 설치하지 않습니다) `PARANG_SOURCE_ROOT` 소스 트리에서 `bun run src/cli/bin.ts`를 실행하세요.
 
@@ -72,12 +73,13 @@ parang review list --state BLOCKED
 parang review show '<job-id>' --json
 parang review priority '<job-id>' high --json
 parang review priority https://github.com/YOUR_ORG/YOUR_REPO/pull/123 -20 --json
-parang runtime concurrency get --json
-parang runtime concurrency set 3 --json
-parang runtime concurrency set 0 --json
+parang env list --json
+parang env show local --json
+# 방금 읽은 revision을 사용합니다. Local만 drain합니다.
+parang env update local <revision> --lanes 0 --json
 ```
 
-동시 실행 수는 **0부터 32까지**의 영속적인 동시 PR 한도이며, 리뷰 하나 안의 하위 에이전트 수가 아닙니다. 0이면 새 리뷰를 시작하지 않고, 값을 줄이면 진행 중인 리뷰는 취소되지 않고 끝까지 실행됩니다.
+용량은 전역 숫자가 아니라 컴퓨트 환경별 설정입니다. 변경 전에 [컴퓨트 환경](#컴퓨트-환경)을 확인하세요. Local을 0으로 바꿔도 SSH 리뷰는 멈추지 않습니다.
 
 `review status`는 `github.com` PR URL(또는 등록된 엔터프라이즈 호스트·저장소와 정확히 일치하는 식별자)에 대해 데몬이 가진 증거만 읽습니다. 저장소 등록, 대기열 추가, 비공개 PR 정보 조회, GitHub 접근 권한 확인은 하지 않습니다. `remoteAccess: not_checked`는 원격 PR이 없는지, 비공개인지, 접근할 수 없는지를 실시간으로 구분할 수 없다는 뜻입니다. `never_seen`과 `registration`은 알 수 없는 PR과 등록되지 않은 저장소를 구분하고, `registered_no_review`는 관찰된 PR에 작업이 없다는 뜻입니다. `stale_head`는 이전 head의 작업만 있다는 뜻입니다. 관찰된 head에 불변 영수증으로 입증된 `BLOCKED` 작업이 있으면 `disposition: blocked`를 반환하며, 이는 분석·판정이나 리뷰 완료를 뜻하지 않습니다. `observedHead`에는 출처와 관찰 시각이 함께 나오며, **GitHub의 현재 head를 보장하지 않습니다**. `currentJob`은 그 head의 가장 최근 요청으로, 이력 페이지와 무관합니다. `latestJob`은 이전 head를 가리킬 수 있습니다. `history.hasMore`로 범위를 나눠 페이지를 조회합니다. 네이티브 시도와 게시 식별자·상태·대상·판정은 기록되어 있을 때 표시됩니다. 완료된 작업만으로는 리뷰가 게시되었다는 증거가 되지 않으며, 원본 오류나 토큰은 반환하지 않습니다. PR 링크가 기준 링크이며, 이 로컬 조회에서는 리뷰별 URL을 제공하지 않습니다.
 
@@ -87,7 +89,7 @@ parang runtime concurrency set 0 --json
 
 CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. `review request`는 `{outcome, jobId, message, jobs}`를 반환합니다. `accepted`는 새 리뷰를 대기열에 넣었다는 뜻이고(이미 리뷰했거나 실패·취소·중단된 head도 마찬가지), `live`는 PR의 현재 head·base에서 이미 대기·실행 중인 리뷰 `jobId`가 요청에 답하므로 아무것도 넣지 않았다는 뜻입니다(대기 중인 자동 리뷰는 같은 job 그대로 넘겨받습니다). PR이 닫혔거나 병합된 경우(`closed`), 현재 head의 리뷰 POST 결과가 아직 확정되지 않은 경우(`publication_unresolved`), 읽는 동안 PR이 바뀐 경우(`stale`)에는 아무것도 넣지 않고 이유를 담은 메시지와 함께 `CONFLICT`(종료 코드 4)로 끝납니다. base나 설명이 바뀌어도 자동으로 다시 대기열에 넣지 않으니 리뷰를 다시 요청하세요. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
 
-취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry <job-id>`는 실패·취소·중단되었거나 체크아웃 정책으로 차단되었거나 지연 대기 중인 리뷰를 PR의 현재 head에서 새 시도로 대기열에 넣고, 워커가 곧바로 가져갑니다. 리뷰가 이미 대기·실행 중이거나 게시된 경우, 리뷰 POST 결과가 아직 확정되지 않은 경우, PR이 닫힌 경우에는 아무것도 넣지 않고 `CONFLICT`(종료 코드 4)로 끝납니다. 확정되지 않은 POST는 보통 조정 과정에서 정리됩니다. 정리되지 않는다면(예: 토큰을 다른 계정으로 바꾼 뒤) 먼저 GitHub에서 PR을 확인하고, 그 head에 Parang 리뷰가 게시되지 않았을 때만 `review retry <job-id> --unresolved-post`를 실행하세요. 이 명령은 PR의 가장 최근 시도 head의 POST를 게시되지 않은 것으로 기록하고 감사 기록을 남긴 뒤 재시도를 대기열에 넣습니다(리뷰가 이미 게시되어 있었다면 두 번째 리뷰가 게시됩니다). 그사이 PR에 새 head가 생겼다면 거절되고 아무것도 기록되지 않습니다. 새 head는 옵션 없는 `review retry <job-id>`로 리뷰합니다. `repo update <id> --enabled false|true`는 자동 리뷰를 끄고 켭니다. `repo remove`는 저장소를 목록에서 빼고 알려진 webhook 정리를 요청합니다. 대기·실행 중인 리뷰는 계속되고 수동 리뷰도 되며 이력은 남고, `repo add`로 다시 목록에 넣을 수 있습니다(자동 리뷰는 켜지고 webhook은 꺼진 채). `repo list`는 목록에 있는 저장소만 보여 줍니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
+취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry <job-id>`는 실패·취소·중단되었거나 체크아웃 정책으로 차단되었거나 지연 대기 중인 리뷰를 PR의 현재 head에서 새 시도로 대기열에 넣으며, 준비된 용량이 있고 admission hold가 없을 때 다음 claim 대상이 됩니다. 리뷰가 이미 대기·실행 중이거나 게시된 경우, 리뷰 POST 결과가 아직 확정되지 않은 경우, PR이 닫힌 경우에는 아무것도 넣지 않고 `CONFLICT`(종료 코드 4)로 끝납니다. 확정되지 않은 POST는 보통 조정 과정에서 정리됩니다. 정리되지 않는다면(예: 토큰을 다른 계정으로 바꾼 뒤) 먼저 GitHub에서 PR을 확인하고, 그 head에 Parang 리뷰가 게시되지 않았을 때만 `review retry <job-id> --unresolved-post`를 실행하세요. 이 명령은 PR의 가장 최근 시도 head의 POST를 게시되지 않은 것으로 기록하고 감사 기록을 남긴 뒤 재시도를 대기열에 넣습니다(리뷰가 이미 게시되어 있었다면 두 번째 리뷰가 게시됩니다). 그사이 PR에 새 head가 생겼다면 거절되고 아무것도 기록되지 않습니다. 새 head는 옵션 없는 `review retry <job-id>`로 리뷰합니다. `repo update <id> --enabled false|true`는 자동 리뷰를 끄고 켭니다. `repo remove`는 저장소를 목록에서 빼고 알려진 webhook 정리를 요청합니다. 대기·실행 중인 리뷰는 계속되고 수동 리뷰도 되며 이력은 남고, `repo add`로 다시 목록에 넣을 수 있습니다(자동 리뷰는 켜지고 webhook은 꺼진 채). `repo list`는 목록에 있는 저장소만 보여 줍니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
 
 `review priority <job-id|url> <level>`은 대기 중인 리뷰의 우선순위를 바꿉니다. 대시보드 Queued 카드의 우선순위 메뉴와 같으며, 우선순위가 높은 리뷰를 먼저 가져갑니다. level은 대소문자와 관계없이 `critical`(100), `high`(50), `normal`(0), `low`(-50) 중 하나이거나 -100부터 100까지의 정수입니다(음수는 옵션이 아니라 값으로 읽습니다). PR URL을 주면 그 PR의 대기 중인 리뷰를 가리키며, 저장소가 목록에 있든 임의 저장소 수동 리뷰로 기록되었든 같습니다. 성공하면 `{status: updated, jobId, priority}`를 반환합니다. 작업이 없거나 PR에 대기 중인 리뷰가 없으면 `NOT_FOUND`(종료 코드 3), 리뷰가 이미 실행 중이거나 끝났으면 `CONFLICT`(종료 코드 4)로 끝납니다. `review list`와 `review show`는 각 작업의 `priority`를 보여 줍니다.
 
@@ -101,11 +103,68 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 
 선택적인 호스트 작성 알림은 정확한 커밋에 묶인 네이티브 PR `COMMENT` 리뷰이며, 마지막으로 보이는 줄은 **Reported by parang**입니다. LLM을 사용하지 않고 이슈 댓글로 대체 게시하지 않으며, 분석·승인·판정이나 일반 리뷰 수행의 근거가 아닙니다. 보조 알림 상태인 대기(pending)·지연(deferred)·미확정(unconfirmed)·보고됨(reported)·관찰되지 않음(not observed)·중단(stopped)은 **BLOCKED**를 바꾸지 않습니다. 대시보드의 **View notice** 링크는 확인된 알림에만 나옵니다. 제한된 중복 방지·복구는 자동 재전송이나 전달 성공을 보장하지 않으며, 알림이 분석 완료를 뜻하지도 않습니다. 일반 리뷰의 **Reviewed with parang**은 그대로이며, 이미 봉인된 알림·리뷰의 과거 본문 바이트도 유지합니다.
 
+### 컴퓨트 환경
+
+호스트 로컬 환경 제어에는 배포 DB가 필요하며 GitHub 자격 증명이나 실행 중인 daemon은 필요 없습니다. 원격 호스트를 설치하지 않으며 list/show는 연결도 하지 않습니다.
+
+레인 하나는 critic 하나가 아닌 PR 리뷰 전체 하나를 실행합니다. Local(`id: local`)은 기본 제공 환경입니다. 새 DB는 **3레인**으로 설정되지만 워커가 준비 상태를 검증하기 전에는 online 용량이 없습니다. Local도 자체 enabled·레인 한도·배정 우선순위를 가지며, 제거하거나 SSH 설정을 줄 수 없습니다. 로컬 프로바이더·프리셋·샌드박스 준비 문제는 Local만 막고 정상 SSH 환경은 막지 않습니다.
+
+```text
+parang env list
+parang env show <id>
+parang env add <label> <host> [--lanes <n>] [--priority <n>]
+parang env update <id> <revision> [--lanes <n>] [--priority <n>]
+parang env remove <id> <revision>
+parang env test <id> <revision>
+parang env retry <id> <revision>
+parang env approve-host-key <id> <revision> <fingerprint>
+parang env confirm-local <revision> <lanes> [--resume-admission]
+```
+
+`env list`나 `env show`에서 고정 ID와 현재 설정 revision을 읽습니다. 변경은 오래된 revision을 `CONFLICT`로 거부하므로 매 변경 후 다시 조회하세요. Add 기본값은 **1레인**, 우선순위 **0**입니다. Add/update는 `--lanes 0..32`, `--priority -100..100`(또는 `critical`, `high`, `normal`, `low`: 100, 50, 0, -50), `--enabled true|false`, SSH 전용 `--user`, `--port 1..65535`, `--mode auto|native|wsl`, `--distro`, `--entrypoint`, `--runtime-path`, `--workspace-root`, `--cache-root`를 받습니다. Update는 `--label`, `--host`도 받으며 한 가지 이상 변경해야 합니다. 일부 SSH 필드만 수정해도 생략한 필드는 기존 값을 유지합니다. `--runtime-path`는 **Bun 실행 파일이 아닌** 실행 호스트의 비공개 런타임·상태 디렉터리입니다. 명시적인 entrypoint와 디렉터리는 WSL에서도 절대 Linux 경로여야 합니다.
+
+```bash
+parang env add "Linux reviews" review-host --lanes 2 --priority high --mode native --json
+parang env add "WSL reviews" windows-review-host --lanes 1 --mode wsl --distro Ubuntu --json
+parang env show '<id>' --json
+# 각 동작마다 최신 revision을 사용합니다.
+parang env test '<id>' <revision> --json
+parang env show '<id>' --json
+# 관측된 SHA256 지문을 별도의 신뢰 경로로 먼저 검증하세요.
+parang env approve-host-key '<id>' <revision> 'SHA256:<verified-fingerprint>' --json
+parang env show '<id>' --json
+parang env retry '<id>' <revision> --json
+parang env show '<id>' --json
+# host·user·mode 등 생략한 연결 설정은 유지합니다.
+parang env update '<id>' <revision> --port 2222 --json
+```
+
+등록은 실행 호스트를 설치하거나 준비 완료로 인증하지 않습니다. `test`는 제한된 검사, `retry`는 재연결을 요청하며 `requested`는 연결 성공이 아닙니다. 키 승인은 해당 revision에 저장된 후보와 일치해야 합니다. 키가 바뀌면 실행을 차단하며, 인증하려는 그 연결만 믿고 승인하지 마세요. 연결 변경은 pin을 무효화해 새 검증이 필요하고, 남은 체크아웃 custody가 있으면 연결 변경·제거가 거부될 수 있습니다. `remove`는 미해결 예약이나 보존 custody가 없는 유휴 SSH 환경에만 가능합니다.
+
+SSH 계정의 비대화형 실행 환경은 독립적으로 준비합니다. PATH의 설치된 `parang`(또는 `--entrypoint /absolute/path/to/parang`), 등록 ID와 같은 `PARANG_REVIEW_ENVIRONMENT_ID`, 계정 소유의 비공개 프로바이더 디렉터리를 가리키는 `PARANG_GJC_AGENT_DIR`, 기본 `/etc/parang/config.toml`이 아닐 때의 `PARANG_CONFIG_PATH`가 필요합니다. coordinator가 선택한 `gjc.preset`을 실행 호스트에서도 준비하고 그곳에서 `parang review-agent probe`로 검사하세요. 컨트롤러의 배포 환경이나 GitHub 자격 증명을 복사하지 마세요. host·user·port·identity SSH 별칭은 지원하지만 `Include`, `Match`, `ProxyJump`, `ProxyCommand`는 거부하고 agent forwarding은 끕니다. 네이티브 실행에는 Linux x86-64/ARM64 glibc, Bubblewrap namespace와 네이티브 subreaper가 필요합니다. WSL2 Linux로 직접 SSH하면 native를 사용하고, Windows OpenSSH는 검증한 WSL2 배포판(`--mode wsl`, 필요하면 `--distro`)이 필요합니다. 런타임·체크아웃·캐시는 Linux 파일시스템에 두세요. 자세한 준비 조건은 [README](../README.ko.md)를 참고하세요.
+
+**Drain과 hold:** `env update local <revision> --lanes 0`은 **Local만** drain합니다. 전체 새 실행을 멈추려면 기존 설정을 기록하고 모든 환경을 0레인으로 바꾸거나 각각 비활성화하세요. 이미 claim한 실행은 취소하지 않으며, 연결이 끊겼거나 미해결인 실행도 재조정할 때까지 예약을 유지합니다. 탐색·CI·webhook·정리·게시 복구는 계속되므로 게시 차단 스위치가 아닙니다. 재개할 때는 각 환경의 최신 revision으로 enabled와 원하는 레인 수(1–32)를 복원합니다. 현재 `runtime concurrency` 명령이나 `/dashboard/api/concurrency` 편집기는 없습니다.
+
+`env list`는 전체 `admissionHold` 사유도 반환합니다. `update` hold는 저장 한도를 바꾸지 않고 모든 새 실행을 막습니다. 업그레이드한 DB는 Local 0레인과 `local_confirmation`을 유지하며, `env confirm-local <revision> <lanes>`로 명시적으로 용량을 확인해야 합니다. 이는 confirmation hold만 해제하고 `update`나 이전 `operator_pause`는 해제하지 않습니다. 후자도 명시적으로 해제할 때만 `--resume-admission`을 추가하세요. 일반 레인 수정은 hold를 해제하지 않으며, 확인은 준비 완료의 증명도 아닙니다. 스키마 경계를 넘는 업그레이드는 [새 프로세스 updater](rollout-runbook.md#compute-environment-cutover)를 사용하세요.
+
+**대시보드와 동일한 제어:** Overview의 **Manage workers**는 Settings → **Review compute environments**로 이동합니다. 같은 enabled·레인·우선순위·SSH 수정, 검사·재연결·검증 키 승인·유휴 환경 제거·Local 확인을 제공합니다. Configured는 저장한 목표 용량이고, online은 현재 호환되고 재조정된 준비 상태(SSH는 pin도)를 요구하며, available은 실행·예약·미해결 수를 빼고 admission hold 중에는 0입니다. 합계에 offline 한도가 있다고 실행 가능한 용량은 아닙니다. 환경 우선순위는 실행 호스트를 선택하고, 리뷰 우선순위는 대기 PR 순서를 정합니다. 어느 쪽도 용량을 만들거나 실행 중 리뷰를 선점하지 않습니다.
+
 ### 보류된 리뷰 체크아웃
 
 리뷰 worker는 리뷰가 끝나고 그 리뷰가 띄운 프로세스가 모두 종료되면 체크아웃을 스스로 회수합니다. **보류된** 체크아웃은 회수하지 못합니다. 마커나 경로가 custody 기록과 맞지 않았거나 시작 시 중단된 체크아웃을 남겨 `PRESERVED`가 된 것, 체크아웃이 실패해 부분 트리가 `QUARANTINED`로 남았고 그 리뷰 claim이 더 이상 실행 중이 아닌 것(`reason: materialization_failed`), 그리고 실행 drain 영수증이 생기기 전에 기록되어(`reason: no_drain_proof`) 프로세스가 종료되었음을 어떤 자동 경로도 증명할 수 없는 것입니다. worker는 시작할 때마다 `controller worktrees await operator release`로 그 이름을 기록하고, 이후 매시간 정리는 로그 없이 지나갑니다.
 
-`parang worktree list`가 작업, 상태, 사유와 함께 보여 줍니다. `PARANG_WORKSPACE_ROOT` 아래 디렉터리를 확인한 뒤 `parang worktree release <checkout-name>`으로 지웁니다. 그 체크아웃을 소유한 리뷰 claim이 더 이상 실행 중이 아니고 확정되지 않은 게시가 없으며, custody 마커가 기록과 일치할 때만 지웁니다. 일치하지 않으면 `CONFLICT`(종료 코드 4)로 거부하고 체크아웃은 `PRESERVED`로 남습니다. 모르는 이름은 `NOT_FOUND`(종료 코드 3)입니다. 비공개 리뷰 진단 자료는 마무리해 보존하고 custody 기록은 `RECLAIMED`가 됩니다. 실패한 체크아웃(`materialization_failed`)은 재시작 없이 목록에 나오고, worker가 `controller worktree kept after a failed checkout`으로 한 번 기록합니다. 정확한 마커가 없으므로 해제는 거부되고 트리는 남습니다. 디렉터리를 직접 지운 뒤 다시 해제하면 기록이 정리됩니다. 파일시스템 오류로 중단된 해제는 다시 실행하면 됩니다. 두 명령 모두 제어 명령처럼 배포의 환경 파일에서 DB와 `PARANG_WORKSPACE_ROOT`를 읽고, DB를 만들거나 마이그레이션하지 않으며, worker를 재시작하지 않아도 적용됩니다. worker는 상대 경로인 `PARANG_DATABASE_PATH`와 `PARANG_WORKSPACE_ROOT`를 자기 작업 디렉터리 기준으로 해석하므로, 두 명령은 상대 경로를 사용 오류(종료 코드 2)로 거부합니다. 두 명령은 리뷰 worker를 실행하는 계정으로 실행하고(시스템 유닛 호스트라면 `sudo -u parang env PARANG_ENV_FILE=/etc/parang/parang.env parang worktree list`), root로는 실행하지 마세요. 체크아웃의 비공개 진단 자료는 worker가 소유하므로, `PARANG_WORKSPACE_ROOT`의 소유자가 아닌 계정은 아무것도 바꾸기 전에 사용 오류(종료 코드 2)로 거부됩니다.
+기존 컨트롤러 로컬 custody는 `parang worktree list`가 작업, 상태, 사유와 함께 보여 줍니다. `PARANG_WORKSPACE_ROOT` 아래 디렉터리를 확인한 뒤 `parang worktree release <checkout-name>`으로 지웁니다. 그 체크아웃을 소유한 리뷰 claim이 더 이상 실행 중이 아니고 확정되지 않은 게시가 없으며, custody 마커가 기록과 일치할 때만 지웁니다. 일치하지 않으면 `CONFLICT`(종료 코드 4)로 거부하고 체크아웃은 `PRESERVED`로 남습니다. 모르는 이름은 `NOT_FOUND`(종료 코드 3)입니다. 비공개 리뷰 진단 자료는 마무리해 보존하고 custody 기록은 `RECLAIMED`가 됩니다. 실패한 체크아웃(`materialization_failed`)은 재시작 없이 목록에 나오고, worker가 `controller worktree kept after a failed checkout`으로 한 번 기록합니다. 정확한 마커가 없으므로 해제는 거부되고 트리는 남습니다. 디렉터리를 직접 지운 뒤 다시 해제하면 기록이 정리됩니다. 파일시스템 오류로 중단된 해제는 다시 실행하면 됩니다. 두 명령 모두 제어 명령처럼 배포의 환경 파일에서 DB와 `PARANG_WORKSPACE_ROOT`를 읽고, DB를 만들거나 마이그레이션하지 않으며, worker를 재시작하지 않아도 적용됩니다. worker는 상대 경로인 `PARANG_DATABASE_PATH`와 `PARANG_WORKSPACE_ROOT`를 자기 작업 디렉터리 기준으로 해석하므로, 두 명령은 상대 경로를 사용 오류(종료 코드 2)로 거부합니다. 두 명령은 리뷰 worker를 실행하는 계정으로 실행하고(시스템 유닛 호스트라면 `sudo -u parang env PARANG_ENV_FILE=/etc/parang/parang.env parang worktree list`), root로는 실행하지 마세요. 체크아웃의 비공개 진단 자료는 worker가 소유하므로, `PARANG_WORKSPACE_ROOT`의 소유자가 아닌 계정은 아무것도 바꾸기 전에 사용 오류(종료 코드 2)로 거부됩니다.
+
+환경별 custody는 환경 ID가 `local`이어도 다른 해제 계약을 사용합니다.
+
+```bash
+parang worktree list --environment '<environment-id>' --json
+# 소유 실행 호스트에서 검사한 뒤, 경로가 아닌 목록의 custody ID를 사용합니다.
+parang worktree release '<custody-id>' --environment '<environment-id>' --json
+parang worktree list --environment '<environment-id>' --json
+```
+
+필터 없는 목록에는 기존 로컬 기록과 환경별 보존 기록이 함께 나옵니다. `--environment`는 기존 컨트롤러 로컬 이름이 아닌 환경 custody를 선택합니다. 해제는 `outcome: requested`와 요청 ID를 반환하는 멱등적인 영속 요청이며, **삭제 완료의 증명이 아닙니다**. 소유 실행 호스트가 drain·마커 일치를 확인하고 fencing된 확인 응답을 보내야 `RECLAIMED`가 됩니다. 호스트가 offline이거나 마커가 안전하지 않으면 pending·held로 남습니다. 컨트롤러 경로를 지우지 않으며 원격이 보고한 경로가 로컬 삭제 권한을 주지도 않습니다. 기존 로컬 기록의 수동 디렉터리 삭제 우회 절차를 환경 custody에 적용하지 마세요. 필터 명령은 절대 `PARANG_DATABASE_PATH`와 배포 DB 소유 계정을 요구하지만 원격 경로나 컨트롤러 workspace root 접근은 필요 없습니다. 모든 worktree 명령은 **배포 호스트 전용**이며 원격 HTTPS 제어 동작이 아닙니다.
 
 저장소 정책의 소유자는 DB이며 TOML로 설정하지 않습니다. 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다. `repo list`와 `repo show`는 일반 출력과 `--json` 출력 모두에서 `autoSelfReview` 스케줄링 설정을 반환합니다. `repo update`는 지정한 필드만 바꾸고, 생략한 설정은 저장된 값을 유지합니다. `repo add`는 위의 등록 옵션만 받으며 정책 플래그는 받지 않습니다. 등록 후 `repo update`로 변경하세요.
 
@@ -119,12 +178,13 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 
 | 명령 | 반영 시점 |
 | :--- | :--- |
-| `status`, `review list/show/status`, `repo list/show`, `runtime concurrency get` | DB를 바로 읽음 |
-| `runtime concurrency set` | 워커가 매 claim 전에 목표값을 읽음(1초마다 poll). 올리면 대기 리뷰가 1초 안에 시작되고, 내리면 실행 중인 리뷰는 끝날 때까지 둠 |
-| `review priority` | 다음 claim, 1초 안 |
+| `status`, `review list/show/status`, `repo list/show`, `env list/show` | DB를 바로 읽음. 환경 조회는 실행 호스트에 연결하지 않음 |
+| `env add/update/remove/confirm-local` | revision을 확인해 즉시 저장. 새 claim에는 현재 준비 상태·용량과 admission hold 해제가 필요하며, 한도 감소·비활성화는 취소 없이 drain |
+| `env test/retry/approve-host-key` | 검사·재연결 요청 또는 검증한 키 승인을 저장. 접수 성공을 준비 완료로 해석하지 말고 이후 관측을 확인 |
+| `review priority` | 준비된 용량과 admission hold 조건을 충족한 다음 claim |
 | `review cancel`(대기) | 즉시. 워커가 claim하기 전에 작업이 취소됨 |
 | `review cancel`(실행 중) | claim이 즉시 회수되고, 워커 heartbeat(10초마다)가 이를 보고 실행을 중단함. 아무것도 게시하지 않음 |
-| `review request`, `review retry` | 데몬 계정으로 GitHub를 읽고(데몬이 대시보드 요청에 하듯) 리뷰를 대기열에 넣음. 워커가 1초 안에 claim |
+| `review request`, `review retry` | 데몬 계정으로 GitHub를 읽고(데몬이 대시보드 요청에 하듯) 리뷰를 대기열에 넣음. 실행은 준비된 용량과 admission hold 해제를 기다림 |
 | `repo add`, `repo update`, `repo remove` | 행은 즉시 바뀜. 새로 추가하거나 다시 켠 저장소의 리뷰 요청·조건에 맞는 자동 자기 리뷰 탐색은 데몬의 다음 reconciliation(`PARANG_POLL_INTERVAL_MS`, 기본 2분)부터 시작됨. webhook 변경은 명령이 직접 적용하거나, `pending`이면 그 reconciliation에서 적용됨 |
 
 오프라인 복구 명령 `repo bind-host`, `repo recovery-list`, `repo attest-publication`도 로컬 DB를 열지만, 현재 셸의 `PARANG_DATABASE_PATH`가 가리키는 DB만 엽니다(환경 파일은 읽지 않음). 설정 파일은 `PARANG_CONFIG_PATH`로 지정합니다(기본값 `/etc/parang/config.toml`). 사용하기 전에 운영자 복구 절차를 따르세요. 제어 명령과 달리 이 명령들은 DB를 열 때 스키마를 생성하거나 마이그레이션할 수 있습니다. 호스트 바인딩과 게시자 증명은 감사 기록이 남는 영속 증거를 쓰므로, 문서화된 운영자 절차에 따라서만 사용하세요.

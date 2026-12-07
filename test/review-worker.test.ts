@@ -3348,7 +3348,88 @@ test.each([
   }
 });
 
-test("accepted sealed remote result survives expired claim in the same epoch without compute capacity or failure notice", () => {
+test("lane-free sealed recovery does not scan ordinary queued jobs or mutate them on empty polls", () => {
+  const f = fixture();
+  try {
+    for (let number = 1; number <= 32; number += 1) enqueue(f.control, number);
+    setLocalLaneLimit(f.control, 0);
+    const epochs = spyOn(f.worker, "getReviewEvidenceEpoch");
+    const queries = spyOn(f.workerDb.sqlite, "query");
+    const jobsBefore = f.controlDb.sqlite.query("SELECT * FROM review_jobs ORDER BY rowid").all();
+    for (let poll = 0; poll < 3; poll += 1) expect(f.worker.claimNextReviewJob()).toBeNull();
+    expect(epochs).not.toHaveBeenCalled();
+    const candidateSql = queries.mock.calls.map(([sql]) => sql).find((sql) => sql.startsWith("SELECT review_jobs.id"));
+    expect(candidateSql).toBeDefined();
+    const plan = f.workerDb.sqlite
+      .query<{ detail: string }, [string, number]>(`EXPLAIN QUERY PLAN ${candidateSql}`)
+      .all(new Date().toISOString(), -1)
+      .map((row) => row.detail);
+    expect(plan).toContain("SEARCH sealed USING INDEX action_reservations_reconciliation (state=?)");
+    expect(plan).toContain("SEARCH review_jobs USING INDEX sqlite_autoindex_review_jobs_1 (id=?)");
+    expect(plan).not.toContain("SEARCH review_jobs USING INDEX review_jobs_claimable_priority (state=?)");
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs ORDER BY rowid").all()).toEqual(jobsBefore);
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_runs").get()).toEqual({ count: 0 });
+    expect(f.worker.computeEnvironments.listReservations()).toEqual([]);
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("lane-free sealed recovery keeps priority order and skips stale epochs without mutating skipped jobs", () => {
+  const f = fixture();
+  try {
+    const remote = readyRemote(f.control);
+    const jobs: ReviewJob[] = [];
+    for (const number of [1, 2, 3]) {
+      enqueue(f.control, number);
+      const job = f.worker.claimNextReviewJob()!;
+      const token = job.claimToken!;
+      f.worker.computeEnvironments.transitionReservation(token, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "a".repeat(64),
+      });
+      f.worker.computeEnvironments.transitionReservation(token, "DISPATCHING", "RUNNING");
+      const { action } = sealReview(f.worker, job);
+      expect(
+        f.worker.acceptComputeResult({
+          claimToken: token,
+          environmentId: remote.id,
+          agentIncarnation: "test-remote-worker",
+          descriptorDigest: "a".repeat(64),
+          resultDigest: "b".repeat(64),
+          sealIdentityDigest: action.identityDigest,
+        }),
+      ).toBeTrue();
+      f.worker.computeEnvironments.releaseReservation(token, "drained");
+      jobs.push(job);
+    }
+    f.controlDb.sqlite.query("UPDATE review_jobs SET lease_expires_at=?").run("2000-01-01T00:00:00.000Z");
+    expect(f.worker.reconcileExpiredLeases().recoveredReviewJobs).toBe(3);
+    const [stale, lower, higher] = jobs as [ReviewJob, ReviewJob, ReviewJob];
+    f.control.setReviewPriority(stale.id, 100);
+    f.control.setReviewPriority(higher.id, 50);
+    // The old seal is intact, but current CI now derives a different epoch.
+    f.controlDb.sqlite
+      .query("UPDATE ci_snapshots SET authorization_fingerprint=? WHERE pull_request_number=?")
+      .run("c".repeat(64), stale.pullRequestNumber);
+    const skippedBefore = f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(stale.id);
+    setLocalLaneLimit(f.control, 0);
+    f.control.computeEnvironments.update(remote.id, remote.revision, { laneLimit: 0 });
+    const reservationsBefore = f.worker.computeEnvironments.listReservations();
+    expect(f.worker.claimNextReviewJob()).toMatchObject({ id: higher.id, publicationOnly: true });
+    expect(f.worker.claimNextReviewJob()).toMatchObject({ id: lower.id, publicationOnly: true });
+    expect(f.worker.claimNextReviewJob()).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(stale.id)).toEqual(skippedBefore);
+    expect(f.worker.computeEnvironments.listReservations()).toEqual(reservationsBefore);
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each(["zero", "saturated"] as const)("lane-free sealed recovery bypasses compute head at %s", (capacity) => {
   const f = fixture();
   try {
     const remote = readyRemote(f.control);
@@ -3374,6 +3455,19 @@ test("accepted sealed remote result survives expired claim in the same epoch wit
     expect(f.worker.acceptComputeResult({ ...receipt, resultDigest: "c".repeat(64) })).toBeFalse();
     // Result ACK/drain frees physical capacity but does not discard its receipt.
     f.worker.computeEnvironments.releaseReservation(token, "drained");
+    setLocalLaneLimit(f.control, 0);
+    if (capacity === "zero") f.control.computeEnvironments.update(remote.id, remote.revision, { laneLimit: 0 });
+    else {
+      const occupying = enqueue(f.control, 9);
+      const running = f.worker.claimNextReviewJob()!;
+      expect(running).toMatchObject({ id: occupying.id, environmentId: remote.id });
+      f.worker.computeEnvironments.transitionReservation(running.claimToken!, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "d".repeat(64),
+      });
+      f.worker.computeEnvironments.transitionReservation(running.claimToken!, "DISPATCHING", "RUNNING");
+    }
+    const unrelated = enqueue(f.control, 8);
+    f.control.setReviewPriority(unrelated.id, 50);
     f.controlDb.sqlite
       .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
       .run("2000-01-01T00:00:00.000Z", job.id);
@@ -3385,8 +3479,7 @@ test("accepted sealed remote result survives expired claim in the same epoch wit
       count: 0,
     });
     expect(f.worker.acceptComputeResult(receipt)).toBeTrue();
-    setLocalLaneLimit(f.control, 0);
-    f.control.computeEnvironments.update(remote.id, remote.revision, { laneLimit: 0 });
+    const reservationsBefore = f.worker.computeEnvironments.listReservations();
     const recovered = f.worker.claimNextReviewJob()!;
     expect(recovered).toMatchObject({
       id: job.id,
@@ -3395,7 +3488,14 @@ test("accepted sealed remote result survives expired claim in the same epoch wit
       environmentId: "local",
     });
     expect(recovered.claimToken).not.toBe(token);
-    expect(f.worker.computeEnvironments.listReservations()).toHaveLength(1);
+    expect(f.worker.computeEnvironments.listReservations()).toEqual(reservationsBefore);
+    expect(f.worker.claimNextReviewJob()).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(unrelated.id)).toEqual({
+      state: "QUEUED",
+    });
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM outbox WHERE topic='review.failed'").get()).toEqual({
+      count: 0,
+    });
     expect(
       f.worker.readSealedNativePublicationV2({
         ...publication,
@@ -3424,7 +3524,6 @@ test("accepted sealed remote result survives expired claim in the same epoch wit
     // fenced. Its heartbeat neither needs a lane nor prevents unrelated claims.
     expect(f.worker.heartbeatReviewJob(recovered.id, recovered.claimToken!)).toBe("renewed");
     setLocalLaneLimit(f.control, 1);
-    const unrelated = enqueue(f.control, 8);
     expect(f.worker.claimNextReviewJob()).toMatchObject({ id: unrelated.id, environmentId: "local" });
   } finally {
     f.workerDb.close();

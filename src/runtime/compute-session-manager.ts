@@ -69,7 +69,8 @@ export interface ComputeSessionManagerOptions {
   readonly store: ComputeEnvironmentStore;
   readonly custody?: RemoteWorktreeCustody;
   readonly policyDigest: string;
-  readonly preset: string;
+  /** Current new-job preset; running descriptors retain their admitted preset. */
+  readonly readPreset: () => Promise<string>;
   readonly runtimeVersion?: string;
   readonly sdkVersion?: string;
   readonly connect?: (config: ComputeSshConfig, options: { signal: AbortSignal }) => Promise<ComputeSshSession>;
@@ -131,6 +132,7 @@ interface Attempt {
   readonly cleanup: () => void;
   readonly abort: AbortController;
   disconnectedAt?: number;
+  completedDelivery?: RemoteReviewDelivery;
   dispatching?: ComputeAgentChannel;
   settled: boolean;
 }
@@ -141,6 +143,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private readonly attempts = new Map<string, Attempt>();
   private readonly sourceWork = new Set<Promise<void>>();
   private readonly preparation = new Map<string, Promise<void>>();
+  private preset?: string;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
   private polling = false;
@@ -212,6 +215,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (this.stopped || this.polling) return;
     this.polling = true;
     try {
+      try {
+        this.preset = await this.options.readPreset();
+      } catch {
+        // Config failures withdraw new-job capacity, never interrupt admitted attempts.
+        delete this.preset;
+      }
+      if (this.stopped) return;
       const desired = this.options.store.list().filter((environment) => environment.kind === "ssh");
       const reservations = this.options.store.listReservations().filter((row) => row.state !== "RELEASED");
       const held = this.options.custody?.listHeld() ?? [];
@@ -273,8 +283,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           this.sessions.set(key, session);
         } else if (session.environment.revision !== environment.revision) {
           session.environment = environment;
-          if (session.ready) this.observe(session, "ready");
         }
+        // Refresh scheduling readiness without consuming an explicit journal probe.
+        if (session.ready) this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
         const probe = this.options.store
           .pendingProbes()
           .find(
@@ -329,10 +340,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           Date.now() >= attempt.descriptor.deadlineMs ||
           (attempt.disconnectedAt !== undefined && performance.now() - attempt.disconnectedAt >= this.reconnectGraceMs)
         ) {
-          attempt.settled = true;
+          this.retireAttempt(attempt);
           attempt.abort.abort();
           attempt.reject(new RemoteReviewEnvironmentError("Compute reconnect grace or attempt deadline expired"));
-          attempt.cleanup();
           await this.cancel(attemptId, "deadline");
         }
       }
@@ -357,7 +367,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     )
       throw new RemoteReviewEnvironmentError("No reconciled compatible session for this remote assignment");
     if (session.hello.policyDigest !== input.policyDigest || !session.hello.presets.includes(input.preset)) {
-      await this.detach(session, "Executor lacks the admitted job policy or hot-reloaded preset", "blocked");
+      // A config change can race placement. Reject only this new assignment;
+      // detaching would strand other attempts using their original descriptors.
+      this.observe(session, "blocked", "Executor lacks the admitted job policy or hot-reloaded preset");
       throw new RemoteReviewEnvironmentError("Executor is incompatible with the admitted review configuration");
     }
     const deadlineMs = Date.parse(input.deadline);
@@ -402,14 +414,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         throw new RemoteReviewEnvironmentError("Remote attempt conflicts with its durable negative receipt");
       return negative.outcome;
     }
+    if (reservation.state === "CANCELLING" || reservation.state === "RELEASED")
+      throw new RemoteReviewEnvironmentError("Remote attempt is already cancelled or drained");
     return new Promise((resolve, reject) => {
       const abort = (): void => {
         const task = this.attempts.get(input.attemptId);
         if (task !== undefined && !task.settled) {
-          task.settled = true;
+          this.retireAttempt(task);
           task.abort.abort();
           reject(new RemoteReviewEnvironmentError("Remote compute claim cancelled"));
-          task.cleanup();
         }
         void this.cancel(input.attemptId, "claim_revoked").catch(() => {});
       };
@@ -468,6 +481,43 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     task?.cleanup();
     this.attempts.delete(delivery.attemptId);
   }
+  async reject(delivery: RemoteReviewDelivery): Promise<void> {
+    const task = this.attempts.get(delivery.attemptId);
+    const completed = task?.completedDelivery;
+    const session = this.findSession(delivery.environmentId, delivery.attemptId);
+    if (
+      !task?.settled ||
+      !completed ||
+      !session?.hello ||
+      session.hello.agentIncarnation !== delivery.agentIncarnation ||
+      task.input.signal.aborted ||
+      !this.options.hasLiveClaim(task.input.jobId, delivery.attemptId) ||
+      completed.environmentId !== delivery.environmentId ||
+      completed.agentIncarnation !== delivery.agentIncarnation ||
+      completed.descriptorDigest !== delivery.descriptorDigest ||
+      completed.resultDigest !== delivery.resultDigest ||
+      !this.options.recordNegativeResult({
+        claimToken: delivery.attemptId,
+        jobId: task.input.jobId,
+        environmentId: delivery.environmentId,
+        agentId: session.hello.agentId,
+        agentIncarnation: delivery.agentIncarnation,
+        descriptorDigest: delivery.descriptorDigest,
+        resultDigest: delivery.resultDigest,
+        outcome: {
+          kind: "controller_rejected_analysis",
+          reason: "Controller rejected remote analysis against immutable evidence",
+        },
+      })
+    )
+      throw new RemoteReviewEnvironmentError(
+        "Analysis rejection requires the exact live completed delivery and durable receipt",
+      );
+    task.cleanup();
+    this.attempts.delete(delivery.attemptId);
+    // The immutable receipt, not an in-memory decision, authorizes transport retirement.
+    await this.sendNegativeAck(session, delivery);
+  }
   async send(environmentId: string, message: ReviewAgentMessage): Promise<void> {
     const environment = this.options.store.get(environmentId);
     const session = environment && this.sessions.get(this.key(environmentId, environment));
@@ -487,6 +537,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     status: ComputeEnvironmentObservation["status"],
     diagnostic?: string,
   ): ComputeEnvironmentObservation {
+    if (status === "ready" && (this.preset === undefined || !session.hello?.presets.includes(this.preset))) {
+      status = "blocked";
+      diagnostic =
+        this.preset === undefined
+          ? "Review configuration could not be reloaded; repair it to restore new-job readiness"
+          : "Executor lacks the configured review preset; provision it to restore new-job readiness";
+    }
     const at = Date.now();
     return {
       configurationRevision: session.environment.revision,
@@ -624,14 +681,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       hello.runtimeVersion !== (this.options.runtimeVersion ?? parangVersion()) ||
       hello.sdkVersion !== (this.options.sdkVersion ?? COMPUTE_SDK_VERSION) ||
       hello.policyDigest !== this.options.policyDigest ||
-      !hello.presets.includes(this.options.preset) ||
       COMPUTE_REQUIRED_CAPABILITIES.some((capability) => !hello.capabilities.includes(capability))
     ) {
-      this.observe(
-        session,
-        "blocked",
-        "Agent runtime, SDK, policy, preset, or readiness capabilities are incompatible",
-      );
+      this.observe(session, "blocked", "Agent runtime, SDK, policy, or readiness capabilities are incompatible");
       await this.detach(session, "Agent compatibility checks failed", "blocked");
       return;
     }
@@ -736,6 +788,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         // Physical drain does not discard retained result identity or receipt
         // authority. In particular it must never manufacture start proof.
         this.options.store.releaseReservation(remote.attemptId, "drained");
+      } else if (reservation.state === "CANCELLING") {
+        reconciled = false;
+        if (remote.state !== "unknown")
+          await channel.send({
+            version: 1,
+            type: "cancel",
+            attemptId: remote.attemptId,
+            descriptorDigest: remote.descriptorDigest,
+            reason: "reconcile",
+          });
       } else if (remote.state === "unknown") {
         const task = this.attempts.get(remote.attemptId);
         if (
@@ -852,7 +914,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       return;
     if (
       message.type === "result" &&
-      message.result.category !== "analysis_completed" &&
       this.queueNegativeAck(session, {
         attemptId: message.attemptId,
         environmentId: reservation.environmentId,
@@ -881,6 +942,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         });
     }
     if (message.type === "heartbeat" && message.agentIncarnation === session.hello.agentIncarnation) {
+      if (reservation.state === "CANCELLING") {
+        void this.cancel(message.attemptId, "claim_revoked").catch(() => {});
+        return;
+      }
       const previous = session.seenSequences.get(message.attemptId) ?? -1;
       if (message.supervisorSequence <= previous) return;
       session.seenSequences.set(message.attemptId, message.supervisorSequence);
@@ -916,6 +981,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       return;
     const result = message.result;
     if (result.category === "analysis_completed" && result.analysis !== null) {
+      task.completedDelivery = {
+        attemptId: message.attemptId,
+        environmentId: reservation.environmentId,
+        agentIncarnation: message.agentIncarnation,
+        descriptorDigest: message.descriptorDigest,
+        resultDigest: message.resultDigest,
+      };
       task.settled = true;
       task.cleanup();
       task.resolve({
@@ -940,8 +1012,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         assertCheckoutPolicyBlock(checkoutPolicyBlock);
         outcome = { kind: "checkout_policy_blocked", checkoutPolicyBlock };
       } catch {
-        task.settled = true;
-        task.cleanup();
+        this.retireAttempt(task);
         task.resolve({ kind: "environment_fault", reason: "Agent returned malformed checkout policy evidence" });
         return;
       }
@@ -965,8 +1036,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       })
     )
       return;
-    task.settled = true;
-    task.cleanup();
+    this.retireAttempt(task);
     if (outcome.kind === "environment_fault" && session.channel)
       session.quarantineAfterAck = { attemptId: message.attemptId, channel: session.channel };
     this.queueNegativeAck(session, {
@@ -998,8 +1068,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const receipt = this.options.readNegativeResult(delivery.attemptId)!;
     const task = this.attempts.get(delivery.attemptId);
     if (task && !task.settled && task.digest === receipt.descriptorDigest && task.input.jobId === receipt.jobId) {
-      task.settled = true;
-      task.cleanup();
+      this.retireAttempt(task);
       task.resolve(receipt.outcome);
     }
     if (!session.journalReconciled) {
@@ -1255,24 +1324,35 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (!held) await rm(root, { recursive: true, force: true });
     }
   }
+  private retireAttempt(task: Attempt): void {
+    task.settled = true;
+    task.cleanup();
+    if (this.attempts.get(task.input.attemptId) === task) this.attempts.delete(task.input.attemptId);
+    // Source preparation owns its separate drain barrier until its native work
+    // finishes; transport replay and physical occupancy belong to durable receipts.
+  }
   private async cancel(attemptId: string, reason: "claim_revoked" | "deadline"): Promise<void> {
-    const task = this.attempts.get(attemptId);
-    if (!task) return;
-    const session = this.findSession(task.input.environmentId, attemptId);
-    const reservation = this.options.store
-      .listReservations(task.input.environmentId)
-      .find((row) => row.claimToken === attemptId);
-    if (!reservation) return;
+    const reservation = this.options.store.listReservations().find((row) => row.claimToken === attemptId);
+    if (!reservation || reservation.state === "RELEASED") return;
+    const session = this.findSession(reservation.environmentId, attemptId);
     if (reservation.state === "RESERVED") {
       this.options.store.releaseReservation(attemptId, "not_dispatched");
       return;
     }
-    if (reservation.state !== "CANCELLING" && reservation.state !== "RELEASED")
+    if (reservation.state !== "CANCELLING")
       this.options.store.transitionReservation(attemptId, reservation.state, "CANCELLING");
-    await session?.channel?.send({ version: 1, type: "cancel", attemptId, descriptorDigest: task.digest, reason });
+    if (reservation.descriptorDigest !== null)
+      await session?.channel?.send({
+        version: 1,
+        type: "cancel",
+        attemptId,
+        descriptorDigest: reservation.descriptorDigest,
+        reason,
+      });
   }
   private unresolve(reservation: ComputeReservation): void {
-    if (["DISPATCHING", "RUNNING", "RESULT_ACCEPTED", "CANCELLING"].includes(reservation.state))
+    // Cancellation intent must survive EOF without retaining the admitted task.
+    if (["DISPATCHING", "RUNNING", "RESULT_ACCEPTED"].includes(reservation.state))
       this.options.store.transitionReservation(reservation.claimToken, reservation.state, "UNRESOLVED");
   }
   private async detach(session: Session, diagnostic: string, status: "offline" | "blocked" = "offline"): Promise<void> {

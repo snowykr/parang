@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, setSystemTime, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -48,22 +49,76 @@ function historicalDatabase(path: string, version: number): ParangDatabase {
   }
 }
 
-/** Run today's read-only projection without mutating a historical fixture. */
-function withCurrentReaderSchema<T>(database: ParangDatabase, read: () => T): T {
+/** Run today's projection on a production-migrated copy, leaving the fixture untouched. */
+function withCurrentReaderSchema<T>(database: ParangDatabase, read: (current: ParangDatabase) => T): T {
   const version = database.sqlite
     .query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations")
     .get()!.version;
-  if (version === SCHEMA_VERSION) return read();
-  database.sqlite.exec("SAVEPOINT current_reader_schema");
+  if (version === SCHEMA_VERSION) return read(database);
+  const root = mkdtempSync(join(tmpdir(), "parang-current-reader-"));
+  let current: ParangDatabase | undefined;
   try {
-    for (const migration of migrations.filter((candidate) => candidate.version > version)) {
-      database.sqlite.exec(migration.sql);
-      database.sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
-    }
-    return read();
+    const path = join(root, "parang.sqlite");
+    // Serialization includes uncommitted fixture data without releasing any caller savepoint.
+    // A separate connection lets production set foreign_keys outside its migration transactions.
+    writeFileSync(path, database.sqlite.serialize());
+    current = new ParangDatabase(path);
+    return read(current);
   } finally {
-    database.sqlite.exec("ROLLBACK TO current_reader_schema; RELEASE current_reader_schema");
+    current?.close();
+    rmSync(root, { recursive: true, force: true });
   }
+}
+
+for (const failure of ["none", "migration", "reader"] as const) {
+  test(`current reader schema preserves fixture data, pragmas and caller savepoints after ${failure === "none" ? "success" : `${failure} failure`}`, () => {
+    for (const foreignKeys of [0, 1]) {
+      for (const legacyAlterTable of [0, 1]) {
+        const database = historicalDatabase(":memory:", 105);
+        try {
+          database.sqlite.exec(`PRAGMA foreign_keys = ${foreignKeys};
+            PRAGMA legacy_alter_table = ${legacyAlterTable};
+            CREATE TABLE reader_fixture (value TEXT NOT NULL);
+            INSERT INTO reader_fixture VALUES ('committed');`);
+          if (failure === "migration") {
+            database.sqlite.exec(`CREATE TRIGGER fail_reader_migration BEFORE INSERT ON schema_migrations
+              WHEN NEW.version = 108 BEGIN SELECT RAISE(ABORT, 'injected reader migration failure'); END;`);
+          }
+          // The projection must neither release nor roll back the caller's transaction.
+          database.sqlite.exec("SAVEPOINT caller; UPDATE reader_fixture SET value = 'uncommitted'");
+          const before = database.sqlite.serialize();
+          let readCalled = false;
+          const project = () =>
+            withCurrentReaderSchema(database, (current) => {
+              readCalled = true;
+              expect(current).not.toBe(database);
+              expect(current.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+                version: SCHEMA_VERSION,
+              });
+              expect(current.sqlite.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+              expect(current.sqlite.query("PRAGMA legacy_alter_table").get()).toEqual({ legacy_alter_table: 0 });
+              expect(current.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+              expect(current.sqlite.query("SELECT * FROM reader_fixture").all()).toEqual([{ value: "uncommitted" }]);
+              current.sqlite.exec("UPDATE reader_fixture SET value = 'projection-only'");
+              if (failure === "reader") throw new Error("injected reader failure");
+              return "projected";
+            });
+          if (failure === "none") expect(project()).toBe("projected");
+          else expect(project).toThrow(`injected reader ${failure === "migration" ? "migration " : ""}failure`);
+          expect(readCalled).toBe(failure !== "migration");
+          expect(database.sqlite.serialize()).toEqual(before);
+          expect(database.sqlite.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: foreignKeys });
+          expect(database.sqlite.query("PRAGMA legacy_alter_table").get()).toEqual({
+            legacy_alter_table: legacyAlterTable,
+          });
+          database.sqlite.exec("ROLLBACK TO caller; RELEASE caller");
+          expect(database.sqlite.query("SELECT * FROM reader_fixture").all()).toEqual([{ value: "committed" }]);
+        } finally {
+          database.close();
+        }
+      }
+    }
+  });
 }
 
 /** Undoes migration 105 on a database at schema 105: its two notice flags gone. */
@@ -2150,8 +2205,8 @@ test("v101 keeps only the first and last row of each run of identical completed-
   };
   const numbers = [11, 12, 13, 14, 15, 16, 17, 18, 19];
   const readers = (database: ParangDatabase) =>
-    withCurrentReaderSchema(database, () => {
-      const repositories = new Repositories(database);
+    withCurrentReaderSchema(database, (current) => {
+      const repositories = new Repositories(current);
       return {
         dashboard: repositories.dashboardStatus(),
         terminal: repositories.listTerminalReviewCandidates(repository.id),
@@ -2532,7 +2587,9 @@ test("v104 leaves existing display rows without an expiry and makes only the com
       // The row a v103 daemon committed has no expiry: it stays current for the commit freshness.
       const repositories = new Repositories(migrated);
       const kind = () =>
-        withCurrentReaderSchema(migrated, () => repositories.dashboardStatus().cards.map((card) => card.kind));
+        withCurrentReaderSchema(migrated, (current) =>
+          new Repositories(current).dashboardStatus().cards.map((card) => card.kind),
+        );
       expect(kind()).toEqual(["CONFLICTING"]);
       setSystemTime(new Date(Date.parse(observedAt) + 120_000 - 1));
       expect(kind()).toEqual(["CONFLICTING"]);

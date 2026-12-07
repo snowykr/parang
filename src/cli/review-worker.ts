@@ -108,7 +108,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     );
     // Preset syntax is controller configuration; availability in the local
     // provider registry is executor readiness and must not stop remote work.
-    const preset = resolveGjcPreset(config.gjc?.preset);
+    resolveGjcPreset(config.gjc?.preset);
     if (shutdown.signal.aborted) return;
     releaseLock = await acquireNativeFileLock(databasePath, 0);
     if (shutdown.signal.aborted) return;
@@ -247,7 +247,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         store: repositories.computeEnvironments,
         custody: new RemoteWorktreeCustody(database),
         policyDigest: gjcReviewPolicyDigest(),
-        preset,
+        readPreset: async () => resolveGjcPreset((await loadConfigFile(configPath)).gjc?.preset),
         hasLiveClaim: (jobId, claimToken) => repositories.hasLiveReviewClaim(jobId, claimToken),
         heartbeat: (jobId, claimToken, evidence) => repositories.heartbeatRemoteReviewJob(jobId, claimToken, evidence),
         readAcceptedResult: (claimToken) => repositories.readAcceptedComputeResult(claimToken),
