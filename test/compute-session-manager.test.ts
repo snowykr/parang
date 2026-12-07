@@ -202,7 +202,7 @@ class RegistryFixture {
       resultDigest: null,
       sealIdentityDigest: null,
       acceptedAt: null,
-      startedAt: state === "RUNNING" ? new Date().toISOString() : null,
+      startedAt: state === "RUNNING" || state === "RESULT_ACCEPTED" ? new Date().toISOString() : null,
       attemptHeartbeatAt: null,
       reservedAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
