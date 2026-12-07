@@ -9,6 +9,16 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- The **CONFLICTING** tag no longer drops out after a read that says nothing about the conflict. Such reads are:
+  - GitHub answering `UNKNOWN` while it computes the mergeability, as after a commit to the base branch;
+  - a failed or rate-limited read;
+  - a read that reaches the pass more than 120 s after GitHub answered it;
+  - a change to the pull request's description, base, state or draft flag during the read.
+
+  Such a read now leaves a conflict an earlier read found on the card until that conflict's lifetime ends, four poll intervals from its read. Only a read that finds the conflict again extends it. A read that reports the pull request mergeable, a new head, and every other change that ended the tag at once still end it at once. PR notices do not change: a conflict comment still needs a read in the same pass that found the conflict (#231).
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

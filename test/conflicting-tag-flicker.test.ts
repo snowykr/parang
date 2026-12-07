@@ -11,7 +11,11 @@ import {
 } from "../src/cli/daemon/lifecycle.js";
 import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import {
+  CoherentPullRequestObservationError,
+  type CoherentPullRequestObservationFailure,
+  createDescriptionObservationV1,
+} from "../src/github-user/pr-intent.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -56,7 +60,7 @@ const pullRequest = {
   state: "OPEN" as const,
   isDraft: false,
   // GitHub reports the conflict on every read of this pull request.
-  mergeable: "CONFLICTING" as "CONFLICTING" | "MERGEABLE",
+  mergeable: "CONFLICTING" as "CONFLICTING" | "MERGEABLE" | "UNKNOWN",
 };
 
 const databases: ParangDatabase[] = [];
@@ -85,18 +89,25 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
   });
   let duringRead = () => {};
   let mergeable = pullRequest.mergeable;
+  let failure: Error | undefined;
+  let readTakesMs = 0;
   const gateway = {
     verifyUser: async () => ({ id: "101", login: "reviewer" }),
-    getPullRequest: async () => ({ ...pullRequest, mergeable }),
+    getPullRequest: async () => {
+      if (failure) throw failure;
+      return { ...pullRequest, mergeable };
+    },
     getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestEpoch }],
     getPullRequestReviews: async () => [],
     getCoherentPullRequestObservation: async () => {
       duringRead();
+      if (failure) throw failure;
       return {
         pullRequest: { ...pullRequest, mergeable },
         checks: [{ name: "CI", state: "PENDING", bucket: "pending", running: false, link: null }],
         description: createDescriptionObservationV1(pullRequest),
-        mergeabilityObservedAt: new Date().toISOString(),
+        // The read's answer about the conflict, as old as the read took when it reaches the pass.
+        mergeabilityObservedAt: new Date(Date.now() - readTakesMs).toISOString(),
       };
     },
   } as unknown as GhGateway;
@@ -128,6 +139,18 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
     /** The conflict is resolved on GitHub: every later read reports the pull request as mergeable. */
     resolveConflict: () => {
       mergeable = "MERGEABLE";
+    },
+    /** What GitHub reports about the conflict on every later read. */
+    answer: (value: "CONFLICTING" | "MERGEABLE" | "UNKNOWN") => {
+      mergeable = value;
+    },
+    /** Every later read of the pull request throws `error`; undefined lets them succeed again. */
+    failReads: (error: Error | undefined) => {
+      failure = error;
+    },
+    /** Every later read reaches the pass `ms` after GitHub answered it. */
+    readsTake: (ms: number) => {
+      readTakesMs = ms;
     },
     /** The daemon as it runs by default, reading GitHub through the production runtime. */
     startDaemon: (discovery: Partial<ControlPlaneRuntime> = {}) =>
@@ -612,4 +635,128 @@ test("a review request and a webhook read name the lifetime of the daemon's own 
     { path: "check webhook", read: lifetime },
     { path: "review request", read: lifetime },
   ]);
+});
+
+// A read that does not report the pull request free of conflicts says nothing about the
+// conflict an earlier read found: that conflict stays on the card until its stamp runs out,
+// and only a read that finds it again stamps it anew.
+const silentReads: readonly {
+  readonly name: string;
+  readonly silence: (fixture: Awaited<ReturnType<typeof conflictingRequestFixture>>) => void;
+  readonly restore: (fixture: Awaited<ReturnType<typeof conflictingRequestFixture>>) => void;
+}[] = [
+  {
+    name: "GitHub has not computed the mergeability yet (UNKNOWN)",
+    silence: (fixture) => fixture.answer("UNKNOWN"),
+    restore: (fixture) => fixture.answer("CONFLICTING"),
+  },
+  {
+    name: "the read fails",
+    silence: (fixture) => fixture.failReads(new Error("fixture GitHub read failed: HTTP 502")),
+    restore: (fixture) => fixture.failReads(undefined),
+  },
+  {
+    name: "the read reaches the pass too late to be committed",
+    silence: (fixture) => fixture.readsTake(WAITING_MERGEABILITY_MAX_AGE_MS),
+    restore: (fixture) => fixture.readsTake(0),
+  },
+  ...(["description_drift", "base_drift", "state_drift", "draft_drift"] as const).map(
+    (kind: CoherentPullRequestObservationFailure) => ({
+      name: `the pull request changes during the read (${kind})`,
+      silence: (fixture: Awaited<ReturnType<typeof conflictingRequestFixture>>) =>
+        fixture.failReads(new CoherentPullRequestObservationError(kind)),
+      restore: (fixture: Awaited<ReturnType<typeof conflictingRequestFixture>>) => fixture.failReads(undefined),
+    }),
+  ),
+];
+for (const silent of silentReads)
+  test(`a CI read that says nothing about the conflict leaves the CONFLICTING tag until its stamp runs out: ${silent.name}`, async () => {
+    const start = Date.parse("2026-12-05T00:00:00.000Z");
+    setSystemTime(new Date(start));
+    const fixture = await conflictingRequestFixture();
+    await fixture.readCi();
+    // Only the pass's CI read reads the head: the display-only read is the next test's.
+    const stop = startDaemonLifecycle(fixture.repositories, {
+      reconciliationIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+      refreshCi: fixture.runtime.refreshCi,
+      refreshCiBatch: fixture.runtime.refreshCiBatch!,
+    });
+    try {
+      await stop.startupReady;
+      const found = fixture.stored();
+      expect(found).toEqual({
+        observed_at: new Date(start).toISOString(),
+        expires_at: new Date(start + DEFAULT_LIFETIME_MS).toISOString(),
+      });
+      silent.silence(fixture);
+      const seen: string[] = [];
+      for (let pass = 1; pass < WAITING_MERGEABILITY_POLL_CYCLE_SIZE; pass += 1) {
+        setSystemTime(new Date(start + pass * DEFAULT_POLL_INTERVAL_MS));
+        await stop.refresh();
+        seen.push(`pass ${pass}: ${fixture.cardKind()}`);
+      }
+      expect(seen).toEqual(["pass 1: CONFLICTING", "pass 2: CONFLICTING", "pass 3: CONFLICTING"]);
+      // The conflict keeps the time and stamp of the read that found it.
+      expect(fixture.stored()).toEqual(found);
+      // Nothing found it again: the tag ends at the stamp, as for a daemon that stopped reading.
+      setSystemTime(new Date(start + DEFAULT_LIFETIME_MS));
+      await stop.refresh();
+      expect(fixture.cardKind()).toBe("REQUESTED_AWAITING_CI");
+      silent.restore(fixture);
+      setSystemTime(new Date(start + DEFAULT_LIFETIME_MS + DEFAULT_POLL_INTERVAL_MS));
+      await stop.refresh();
+      expect(fixture.cardKind()).toBe("CONFLICTING");
+    } finally {
+      await stop();
+    }
+  });
+
+test("a head that only the display pass reads keeps its CONFLICTING tag when that read fails or finds nothing", async () => {
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  await fixture.readCi();
+  // The pass's CI read leaves this head alone, so the display pass reads it.
+  const stop = startDaemonLifecycle(fixture.repositories, {
+    reconciliationIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+    refreshCi: async () => undefined,
+    refreshWaitingMergeability: fixture.runtime.refreshWaitingMergeability!,
+  });
+  try {
+    await stop.startupReady;
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    const found = fixture.stored();
+    const seen: string[] = [];
+    for (const [pass, silence] of [
+      [1, () => fixture.answer("UNKNOWN")],
+      [2, () => fixture.failReads(new Error("fixture GitHub read failed: HTTP 502"))],
+    ] as const) {
+      silence();
+      setSystemTime(new Date(start + pass * DEFAULT_POLL_INTERVAL_MS));
+      await stop.refresh();
+      seen.push(`pass ${pass}: ${fixture.cardKind()}`);
+    }
+    expect(seen).toEqual(["pass 1: CONFLICTING", "pass 2: CONFLICTING"]);
+    expect(fixture.stored()).toEqual(found);
+  } finally {
+    await stop();
+  }
+});
+
+test("a pull request whose head changes during the read loses the tag at once", async () => {
+  const start = Date.parse("2026-12-05T00:00:00.000Z");
+  setSystemTime(new Date(start));
+  const fixture = await conflictingRequestFixture();
+  await fixture.readCi();
+  const stop = fixture.startDaemon();
+  try {
+    await stop.startupReady;
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    fixture.failReads(new CoherentPullRequestObservationError("head_drift"));
+    setSystemTime(new Date(start + DEFAULT_POLL_INTERVAL_MS));
+    await stop.refresh();
+    expect(fixture.cardKind()).toBe("REQUESTED_AWAITING_CI");
+  } finally {
+    await stop();
+  }
 });

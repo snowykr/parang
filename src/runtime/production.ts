@@ -1173,6 +1173,9 @@ async function createProductionRoleRuntime(
   // `lifetimeMs` is the display lifetime the read was given (`CiReadOptions.waitingMergeabilityLifetimeMs`).
   // Every clear of that read is stamped with it too, so the polling order treats all reads alike.
   // `mergeableObservedAt` is set only where the read itself reported the head MERGEABLE.
+  // A clear is for a read that says the conflict no longer holds for the captured request:
+  // MERGEABLE, another head, a pull request no longer open or now a draft, another base while
+  // a review is queued for the old one. A read that says nothing about it uses `releaseWaitingDisplay`.
   const clearWaitingDisplay = (
     authority: WaitingMergeabilityAuthority | undefined,
     lifetimeMs: number | undefined,
@@ -1185,6 +1188,30 @@ async function createProductionRoleRuntime(
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
   };
+  // For a read that did not report the head free of conflicts (it failed, GitHub answered
+  // UNKNOWN, it is not fresh, or the pull request changed while it was made): a conflict an
+  // earlier read found stays on the card until its own stamp ends.
+  const releaseWaitingDisplay = (
+    authority: WaitingMergeabilityAuthority | undefined,
+    lifetimeMs: number | undefined,
+  ) => {
+    if (!authority) return;
+    try {
+      options.repositories.clearWaitingMergeabilityUnlessConflictCurrent(authority, lifetimeMs);
+    } catch (error) {
+      new StructuredLogger().error("unable to clear waiting mergeability display", { error });
+    }
+  };
+  // A change during the read to another head says the captured head's conflict no longer
+  // shows; any other change says nothing about the conflict.
+  const settleChangedDuringRead = (
+    authority: WaitingMergeabilityAuthority | undefined,
+    lifetimeMs: number | undefined,
+    error: CoherentPullRequestObservationError,
+  ): void =>
+    error.kind === "expected_head_mismatch" || error.kind === "head_drift"
+      ? clearWaitingDisplay(authority, lifetimeMs)
+      : releaseWaitingDisplay(authority, lifetimeMs);
   const waitingDisplayObservation = (
     authority: WaitingMergeabilityAuthority | undefined,
     coherent: Pick<CoherentPullRequestObservation, "pullRequest"> & { readonly mergeabilityObservedAt?: string },
@@ -1197,22 +1224,31 @@ async function createProductionRoleRuntime(
     const observedAt = coherent.mergeabilityObservedAt;
     const age = observedAt === undefined ? Number.NaN : Date.now() - Date.parse(observedAt);
     if (
-      observedAt === undefined ||
-      !Number.isFinite(age) ||
-      age < 0 ||
-      age >= WAITING_MERGEABILITY_MAX_AGE_MS ||
       pr.state !== "OPEN" ||
       pr.headRefOid.toLowerCase() !== authority.headSha.toLowerCase() ||
       (authority.baseSha !== null && pr.baseRefOid.toLowerCase() !== authority.baseSha.toLowerCase()) ||
-      (pr.isDraft && authority.requestAuthority !== "manual") ||
-      !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid)
+      (pr.isDraft && authority.requestAuthority !== "manual")
     ) {
       clearWaitingDisplay(authority, lifetimeMs);
       return {};
     }
+    if (
+      observedAt === undefined ||
+      !Number.isFinite(age) ||
+      age < 0 ||
+      age >= WAITING_MERGEABILITY_MAX_AGE_MS ||
+      !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(pr.baseRefOid)
+    ) {
+      releaseWaitingDisplay(authority, lifetimeMs);
+      return {};
+    }
+    if (pr.mergeable === "MERGEABLE") {
+      clearWaitingDisplay(authority, lifetimeMs, observedAt);
+      return { waitingMergeabilityObserved: true };
+    }
     if (pr.mergeable !== "CONFLICTING") {
-      // UNKNOWN (GitHub is still computing) clears the conflict without saying there is none.
-      clearWaitingDisplay(authority, lifetimeMs, pr.mergeable === "MERGEABLE" ? observedAt : undefined);
+      // UNKNOWN: GitHub is still computing, which says nothing about the conflict.
+      releaseWaitingDisplay(authority, lifetimeMs);
       return { waitingMergeabilityObserved: true };
     }
     return {
@@ -1265,7 +1301,7 @@ async function createProductionRoleRuntime(
         }
       }
     } catch (error) {
-      clearWaitingDisplay(authority, lifetimeMs);
+      releaseWaitingDisplay(authority, lifetimeMs);
       throw error;
     }
   };
@@ -1309,7 +1345,7 @@ async function createProductionRoleRuntime(
           // this exact-head candidate. It must not prevent later candidates
           // in the same repository batch from being refreshed and admitted.
           if (error instanceof CoherentPullRequestObservationError) {
-            clearWaitingDisplay(entry.displayAuthority, lifetimeMs);
+            settleChangedDuringRead(entry.displayAuthority, lifetimeMs, error);
             output.set(key, undefined);
             continue;
           }
@@ -1387,7 +1423,7 @@ async function createProductionRoleRuntime(
       // None of the buffered observations reach storage when the batch throws,
       // including a FAILED result observed before a later rate-limited entry.
       for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
-      for (const entry of captured) clearWaitingDisplay(entry.displayAuthority, lifetimeMs);
+      for (const entry of captured) releaseWaitingDisplay(entry.displayAuthority, lifetimeMs);
       throw error;
     }
   };
@@ -1513,7 +1549,9 @@ async function createProductionRoleRuntime(
     } catch (error) {
       options.metrics?.api("refresh_ci", classifyGhError(error) ? "rate_limited" : "failure");
       fenceUnresolvedQueuedCiRefresh(authority, error);
-      clearWaitingDisplay(displayAuthority, lifetimeMs);
+      if (error instanceof CoherentPullRequestObservationError)
+        settleChangedDuringRead(displayAuthority, lifetimeMs, error);
+      else releaseWaitingDisplay(displayAuthority, lifetimeMs);
       throw error;
     }
   };

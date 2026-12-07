@@ -4173,6 +4173,26 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /**
+   * For a read that did not report the pull request free of conflicts: it failed, GitHub
+   * had not computed the mergeability yet (`UNKNOWN`), it is no longer fresh, or the pull
+   * request changed while it was made. Such a read says nothing about a conflict an earlier
+   * read found, so a conflict still current on the card stays as committed, with its read
+   * time and its stamp (`"kept"`). Anything else is cleared as
+   * `clearWaitingMergeabilityIfCurrent` clears it.
+   */
+  clearWaitingMergeabilityUnlessConflictCurrent(
+    authority: WaitingMergeabilityAuthority,
+    lifetimeMs?: number,
+  ): "applied" | "stale" | "kept" {
+    return this.database.transaction(() => {
+      if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
+      const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
+      if (display?.mergeability === "CONFLICTING" && mergeabilityDisplayCurrent(display, Date.now())) return "kept";
+      return this.writeWaitingMergeabilityDisplay(authority, null, false, now(), lifetimeMs, false, false);
+    });
+  }
+
   private writeWaitingMergeabilityDisplay(
     authority: WaitingMergeabilityAuthority,
     baseSha: string | null,

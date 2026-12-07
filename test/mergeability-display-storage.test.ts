@@ -1145,6 +1145,56 @@ describe("waiting display polling order and committed lifetimes", () => {
     }));
 });
 
+describe("a read that says nothing about the conflict", () => {
+  test("leaves a current conflict as committed, and clears every other state as a clear does", () =>
+    withClock(() => {
+      const f = fixture();
+      for (const pr of [1, 2, 3, 4]) f.request(pr);
+      const lifetimeMs = 480_000;
+      const found = new Date(clock).toISOString();
+      // 1 and 2 conflict, 3 was read mergeable, 4 has never been read.
+      expect(f.observe(f.capture(1), "CONFLICTING", found, baseSha, lifetimeMs)).toBe("applied");
+      expect(f.observe(f.capture(2), "CONFLICTING", found, baseSha)).toBe("applied");
+      expect(f.repositories.clearWaitingMergeabilityIfCurrent(f.capture(3), lifetimeMs, found)).toBe("applied");
+      const row = (pr: number) =>
+        f.display().find((candidate) => (candidate as { pull_request_number: number }).pull_request_number === pr);
+      const before = row(1);
+
+      // Within the stamp the conflict stays, row and cursor untouched.
+      setSystemTime(clock + lifetimeMs - 1);
+      expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(1), lifetimeMs)).toBe("kept");
+      expect(row(1)).toEqual(before);
+      expect(f.conflicting(1).kind).toBe("CONFLICTING");
+
+      // An unstamped conflict counts for the freshness a commit needs, here long past.
+      expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(2), lifetimeMs)).toBe("applied");
+      // A mergeable read and a row never read are cleared, stamped, as a clear stamps them.
+      expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(3), lifetimeMs)).toBe("applied");
+      expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(4), lifetimeMs)).toBe("applied");
+      const now = new Date(clock + lifetimeMs - 1).toISOString();
+      const stamp = new Date(clock + 2 * lifetimeMs - 1).toISOString();
+      for (const pr of [2, 3, 4])
+        expect(row(pr)).toMatchObject({ mergeability: null, observed_at: now, expires_at: stamp, mergeable: 0 });
+
+      // At its stamp the conflict is no longer current, and the same read clears it.
+      setSystemTime(clock + lifetimeMs);
+      expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(1), lifetimeMs)).toBe("applied");
+      expect(row(1)).toMatchObject({ mergeability: null, observed_at: new Date(clock + lifetimeMs).toISOString() });
+      expect(f.card(1)?.kind).not.toBe("CONFLICTING");
+    }));
+
+  test("is stale, and writes nothing, for an authority another write has replaced", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      const old = f.capture();
+      expect(f.observe(f.capture(), "CONFLICTING", new Date(clock).toISOString(), baseSha, 480_000)).toBe("applied");
+      const committed = f.display();
+      expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(old, 480_000)).toBe("stale");
+      expect(f.display()).toEqual(committed);
+    }));
+});
+
 describe("completed-review observations and the waiting display row", () => {
   const observation = {
     head_sha: headSha,

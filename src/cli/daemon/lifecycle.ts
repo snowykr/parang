@@ -874,10 +874,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         heads.set(key(pending), pending);
     return [...heads.values()];
   };
+  // After a read that stored nothing about the head: the runtime has already cleared what
+  // its read said no longer holds, so a conflict still on the card is left to its stamp.
   const clearCapturedDisplay = (authority: WaitingMergeabilityAuthority | undefined): void => {
     if (!authority) return;
     try {
-      repositories.clearWaitingMergeabilityIfCurrent(authority, displayLifetimeMs);
+      repositories.clearWaitingMergeabilityUnlessConflictCurrent(authority, displayLifetimeMs);
     } catch (error) {
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }

@@ -1914,12 +1914,13 @@ test("the daemon's own passes comment on a conflicting pull request and write Fi
       }
       expect(w.calls).toHaveLength(1);
 
-      // GitHub is computing after a push to the base: the notice stays as it is.
+      // GitHub is computing after a push to the base: the notice stays as it is, and so does
+      // the conflict the 05:50:30 read found, which is still current.
       setSystemTime(new Date("2026-12-06T05:52:30.000Z"));
       w.github.mergeable = "UNKNOWN";
       await lifecycle.refresh();
       expect(w.calls).toHaveLength(1);
-      expect(w.repositories.dashboardStatus().cards.map(({ kind }) => kind)).toEqual(["REQUESTED_AWAITING_CI"]);
+      expect(w.repositories.dashboardStatus().cards.map(({ kind }) => kind)).toEqual(["CONFLICTING"]);
 
       setSystemTime(new Date("2026-12-06T06:10:00.000Z"));
       w.github.mergeable = "MERGEABLE";
