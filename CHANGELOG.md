@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-07
+
 ### Changed
 
 - The CI-failed comment says that the requested review waits because of the repository's Parang review settings: "Under this repository's Parang review settings, a pull request is reviewed only once its CI passes". It used to say "Parang reviews only a head whose CI passes", which is not true of a repository that does not require passed CI. The comment is posted only for a repository that does (#232).
