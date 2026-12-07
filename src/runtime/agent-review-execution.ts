@@ -50,6 +50,7 @@ export function createAgentReviewExecutor(options: {
   prepareSource(descriptor: ReviewAttemptDescriptor, bundlePath: string, signal: AbortSignal): Promise<void>;
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
   recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
+  fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   close(): void;
 } {
   const ledgerPath = join(options.runtimeRoot, "supervisors.sqlite");
@@ -83,6 +84,12 @@ export function createAgentReviewExecutor(options: {
     attempt_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL, agent_id TEXT NOT NULL,
     agent_incarnation TEXT NOT NULL, descriptor_digest TEXT NOT NULL
   ) STRICT;`);
+  ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_no_start_fences (
+    attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id)
+  ) STRICT;`);
+  // Only the executor that first admitted this owner can positively close an
+  // empty launch ledger. Reopening SQLite after a crash cannot recreate this capability.
+  const originalOwners = new Set<string>();
   const live = new Map<string, { descriptorDigest: string; agentIncarnation: string; checks: Set<() => boolean> }>();
   const commandOwners = new Map<string, string>();
   const supervised = createSupervisedCommandRunner(options.lockFd, undefined, (request, alive) => {
@@ -124,8 +131,12 @@ export function createAgentReviewExecutor(options: {
   >();
   const context = (descriptor: ReviewAttemptDescriptor, signal: AbortSignal) => {
     const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+    if (live.has(descriptor.attemptId)) throw new Error("Execution operation is still active");
+    let originalOwner = false;
     ledger.exec("BEGIN IMMEDIATE");
     try {
+      if (ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(descriptor.attemptId))
+        throw new Error("Execution launch admission is closed");
       const owner = ledger
         .query<
           { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
@@ -156,18 +167,22 @@ export function createAgentReviewExecutor(options: {
             descriptor.agentIncarnation,
             descriptorDigest,
           );
+        originalOwner = true;
       }
       ledger.exec("COMMIT");
     } catch (error) {
       ledger.exec("ROLLBACK");
       throw error;
     }
+    if (originalOwner) originalOwners.add(descriptor.attemptId);
     live.set(descriptor.attemptId, {
       descriptorDigest,
       agentIncarnation: descriptor.agentIncarnation,
       checks: new Set(),
     });
     const runner: CommandRunner = async (request) => {
+      if (ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(descriptor.attemptId))
+        throw new Error("Execution launch admission is closed");
       const id = `${descriptor.attemptId}:${randomUUID()}`;
       ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES (?,?,'OPEN')").run(id, descriptor.attemptId);
       commandOwners.set(id, descriptor.attemptId);
@@ -241,9 +256,9 @@ export function createAgentReviewExecutor(options: {
       prepared.delete(descriptor.attemptId);
     },
     sourceInventory: async (descriptor, signal) => {
-      await recoverSourceCache(signal);
       const { git } = context(descriptor, signal);
       try {
+        await recoverSourceCache(signal);
         return await readComputeSourceInventory({
           cacheRoot: options.cacheRoot ?? join(options.runtimeRoot, "source-cache"),
           repositoryId: descriptor.repositoryId,
@@ -255,13 +270,13 @@ export function createAgentReviewExecutor(options: {
       }
     },
     prepareSource: async (descriptor, bundlePath, signal) => {
-      await recoverSourceCache(signal);
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const existing = prepared.get(descriptor.attemptId);
       if (existing && existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
       const { git } = context(descriptor, signal);
       const evidenceAttemptId = existing ? randomUUID() : descriptor.attemptId;
       try {
+        await recoverSourceCache(signal);
         const evidence = await acceptComputeSourceBundle({
           cacheRoot: options.cacheRoot ?? join(options.runtimeRoot, "source-cache"),
           repositoryId: descriptor.repositoryId,
@@ -292,6 +307,50 @@ export function createAgentReviewExecutor(options: {
         live.delete(descriptor.attemptId);
       }
     },
+    fenceNoStart: (attempt) => {
+      const { descriptor, descriptorDigest } = attempt;
+      if (
+        attempt.state !== "cancelling" ||
+        !originalOwners.has(descriptor.attemptId) ||
+        live.has(descriptor.attemptId) ||
+        descriptorDigest !== reviewAttemptDescriptorDigest(descriptor)
+      )
+        return null;
+      ledger.exec("BEGIN IMMEDIATE");
+      try {
+        const owner = ledger
+          .query<
+            { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+            [string]
+          >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
+          .get(descriptor.attemptId);
+        const unresolved = ledger
+          .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state<>'NOT_STARTED' LIMIT 1")
+          .get(descriptor.attemptId);
+        const eligible =
+          owner &&
+          owner.environment_id === descriptor.environmentId &&
+          owner.agent_id === options.agentId &&
+          owner.agent_incarnation === descriptor.agentIncarnation &&
+          owner.descriptor_digest === descriptorDigest &&
+          !unresolved;
+        if (eligible)
+          ledger.query("INSERT OR IGNORE INTO agent_execution_no_start_fences VALUES (?)").run(descriptor.attemptId);
+        ledger.exec("COMMIT");
+        if (!eligible || !owner) return null;
+        return {
+          attemptId: descriptor.attemptId,
+          descriptorDigest,
+          environmentId: owner.environment_id,
+          agentId: owner.agent_id,
+          agentIncarnation: owner.agent_incarnation,
+          evidence: "not_started",
+        };
+      } catch (error) {
+        ledger.exec("ROLLBACK");
+        throw error;
+      }
+    },
     recoverDrainProof: (attempt) => {
       const { descriptor, descriptorDigest } = attempt;
       const owner = ledger
@@ -313,7 +372,11 @@ export function createAgentReviewExecutor(options: {
         .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
         .all(descriptor.attemptId);
       // Neither missing native custody nor absence of a PID is positive drain proof.
-      if (!rows.length || rows.some((row) => row.state !== "DRAINED" && row.state !== "NOT_STARTED")) return null;
+      const fenced = ledger
+        .query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?")
+        .get(descriptor.attemptId);
+      if ((!rows.length && !fenced) || rows.some((row) => row.state !== "DRAINED" && row.state !== "NOT_STARTED"))
+        return null;
       return {
         attemptId: descriptor.attemptId,
         descriptorDigest,

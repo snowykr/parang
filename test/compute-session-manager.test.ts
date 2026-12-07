@@ -235,7 +235,7 @@ class TransportFixture implements ComputeSshSession {
     this.exit({ exitCode: 255, stderr });
   }
 }
-function seedControllerAttempt(database: ParangDatabase, digest = descriptorDigest) {
+function seedControllerAttempt(database: ParangDatabase, digest = descriptorDigest, startAcknowledged = true) {
   const repositories = new Repositories(database);
   const at = new Date().toISOString();
   repositories.upsertRepository({
@@ -263,11 +263,12 @@ function seedControllerAttempt(database: ParangDatabase, digest = descriptorDige
   database.sqlite
     .query(`INSERT INTO compute_environment_reservations
     (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,descriptor_digest,started_at,reserved_at,updated_at)
-    VALUES ('attempt','job','remote',2,?,'RUNNING','agent','incarnation',?,?,?,?)`)
+    VALUES ('attempt','job','remote',2,?,?,'agent','incarnation',?,?,?,?)`)
     .run(
       JSON.stringify({ connection: environments.connection, pinnedHostKey: environments.pinnedHostKey }),
+      startAcknowledged ? "RUNNING" : "DISPATCHING",
       digest,
-      at,
+      startAcknowledged ? at : null,
       at,
       at,
     );
@@ -432,9 +433,12 @@ for (const defect of [
   "accepted",
   "negative",
 ] as const) {
-  test(`orphan storage refuses insufficient independent authority: ${defect}`, () => {
+  test.each([
+    true,
+    false,
+  ])(`orphan storage refuses insufficient independent authority: ${defect} (start_ack received=%s)`, (startAcknowledged) => {
     const database = new ParangDatabase(":memory:");
-    const repositories = seedControllerAttempt(database);
+    const repositories = seedControllerAttempt(database, descriptorDigest, startAcknowledged);
     try {
       if (defect === "expired-only")
         database.sqlite.query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z'").run();
@@ -446,7 +450,12 @@ for (const defect of [
           agentId: "agent",
           agentIncarnation: "incarnation",
           descriptorDigest,
-          evidence: defect === "not-started-proof" ? "not_started" : "authenticated_drain",
+          evidence:
+            defect === "not-started-proof"
+              ? "not_started"
+              : defect === "no-start-proof" || startAcknowledged
+                ? "authenticated_drain"
+                : "supervisor_drained",
         });
       if (defect === "no-start-proof")
         database.sqlite.query("UPDATE compute_environment_reservations SET started_at=NULL").run();
@@ -459,17 +468,32 @@ for (const defect of [
           .query(`INSERT INTO compute_negative_result_receipts
         VALUES ('attempt','job','remote','agent','incarnation',?,?,'{}',?)`)
           .run(descriptorDigest, "e".repeat(64), new Date().toISOString());
-      expect(
-        repositories.recordOrphanComputeResult({
-          claimToken: "attempt",
-          jobId: "job",
-          environmentId: "remote",
-          agentId: defect === "agent" ? "replacement" : "agent",
-          agentIncarnation: defect === "incarnation" ? "new" : "incarnation",
-          descriptorDigest: defect === "descriptor" ? "f".repeat(64) : descriptorDigest,
-          resultDigest: "e".repeat(64),
-        }),
-      ).toBeFalse();
+      const receipt = {
+        claimToken: "attempt",
+        jobId: "job",
+        environmentId: "remote",
+        agentId: defect === "agent" ? "replacement" : "agent",
+        agentIncarnation: defect === "incarnation" ? "new" : "incarnation",
+        descriptorDigest: defect === "descriptor" ? "f".repeat(64) : descriptorDigest,
+        resultDigest: "e".repeat(64),
+      };
+      expect(repositories.recordOrphanComputeResult(receipt)).toBeFalse();
+      expect(() =>
+        database.sqlite
+          .query(`INSERT INTO compute_orphan_result_receipts
+        (claim_token,job_id,environment_id,agent_id,agent_incarnation,descriptor_digest,result_digest,received_at)
+        VALUES (?,?,?,?,?,?,?,?)`)
+          .run(
+            receipt.claimToken,
+            receipt.jobId,
+            receipt.environmentId,
+            receipt.agentId,
+            receipt.agentIncarnation,
+            receipt.descriptorDigest,
+            receipt.resultDigest,
+            new Date().toISOString(),
+          ),
+      ).toThrow("orphan result requires exact terminated and physically drained attempt");
       expect(repositories.readOrphanComputeResult("attempt")).toBeNull();
     } finally {
       database.close();
@@ -508,27 +532,31 @@ test("restart cancels taskless persisted attempt without renewal or freeing occu
   expect(f.transports[0]!.messages.some((message) => message.type === "cancel")).toBeTrue();
 });
 
-test("orphan retirement survives controller restart and lost ACK to unblock expired retained spool only", async () => {
-  const original = await runningAttempt();
-  const start = original.transports[0]!.messages.find((message) => message.type === "start");
-  if (start?.type !== "start") throw new Error("Missing actual descriptor");
-  await original.manager.stop();
+test.each([
+  true,
+  false,
+])("orphan retirement survives controller restart and lost ACK to unblock expired retained spool only (start_ack received=%s)", async (startAcknowledged) => {
   const root = await mkdtemp(join(tmpdir(), "parang-orphan-spool-"));
   roots.push(root);
   await chmod(root, 0o700);
+  const journalPath = join(root, "journal.sqlite");
+  let journal = new ReviewAgentJournal(journalPath);
+  const now = Date.now();
+  const original = await runningAttempt({}, startAcknowledged, (message) => {
+    // Native admission is durable even when its start ACK never reaches the controller.
+    if (message.type === "start") journal.start(message.descriptor, 3, now);
+    return false;
+  });
+  const start = original.transports[0]!.messages.find((message) => message.type === "start");
+  if (start?.type !== "start") throw new Error("Missing actual descriptor");
+  await original.manager.stop();
   const path = join(root, "controller.sqlite");
   let database = new ParangDatabase(path);
-  let repositories = seedControllerAttempt(database, start.descriptorDigest);
+  seedControllerAttempt(database, start.descriptorDigest, startAcknowledged);
+  database.close();
+  database = new ParangDatabase(path);
+  let repositories = new Repositories(database);
   expect(repositories.cancelUnrestoredComputeAttempt("job", "attempt")).toBeTrue();
-  expect(
-    repositories.computeEnvironments.recordReservationDrain("attempt", {
-      environmentId: "remote",
-      agentId: "agent",
-      agentIncarnation: "incarnation",
-      descriptorDigest: start.descriptorDigest,
-      evidence: "authenticated_drain",
-    }),
-  ).toBeTrue();
   const custody = new RemoteWorktreeCustody(database);
   const digest = reviewAgentResultDigest(result);
   expect(
@@ -552,12 +580,7 @@ test("orphan retirement survives controller restart and lost ACK to unblock expi
     ),
   ).toBeTrue();
   const held = custody.listHeld();
-  const reservation = repositories.computeEnvironments.listReservations();
   const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
-  const journalPath = join(root, "journal.sqlite");
-  let journal = new ReviewAgentJournal(journalPath);
-  const now = Date.now();
-  journal.start(start.descriptor, 3, now);
   const message: Extract<ReviewAgentMessage, { type: "result" }> = {
     version: 1,
     type: "result",
@@ -568,12 +591,28 @@ test("orphan retirement survives controller restart and lost ACK to unblock expi
     resultDigest: digest,
   };
   journal.recordResult(message, now);
-  journal.markDrained("attempt", start.descriptorDigest, { waitpidEchild: true, outputEof: true });
+  const drainReceipt = {
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    attemptId: "attempt",
+    descriptorDigest: start.descriptorDigest,
+    evidence: "supervisor_drained" as const,
+  };
+  journal.markDrained("attempt", start.descriptorDigest, { waitpidEchild: true, outputEof: true }, drainReceipt);
+  const verifiedDrain = journal.reconcile([{ attemptId: "attempt", descriptorDigest: start.descriptorDigest }])
+    .attempts[0]!.drainReceipt;
+  expect(verifiedDrain).toEqual(drainReceipt);
+  expect(repositories.computeEnvironments.recordReservationDrain("attempt", verifiedDrain!)).toBeTrue();
+  const reservation = repositories.computeEnvironments.listReservations();
+  const startProof = database.sqlite.query("SELECT started_at FROM compute_environment_reservations").get();
+  if (!startAcknowledged) expect(startProof).toEqual({ started_at: null });
   const later = now + REVIEW_AGENT_RESULT_RETENTION_MS + 1;
   const next = { ...start.descriptor, attemptId: "next", deadlineMs: later + 30_000 };
   expect(() => journal.prepare(next, 3, later)).toThrow("Retained results require controller reconciliation");
-  const create = (loseAck: boolean, defect = "") =>
-    fixture({
+  const controllers: ComputeSessionManager[] = [];
+  const create = (loseAck: boolean, defect = "") => {
+    const controller = fixture({
       hello: { ...hello, agentIncarnation: "restarted", ...(defect === "agent" ? { agentId: "replacement" } : {}) },
       options: { ...controllerCallbacks(repositories), custody: new RemoteWorktreeCustody(database) },
       onMessage: (item, transport) => {
@@ -605,10 +644,16 @@ test("orphan retirement survives controller restart and lost ACK to unblock expi
           journal.acknowledgeResult(item.attemptId, item.descriptorDigest, item.resultDigest);
       },
     });
+    controllers.push(controller.manager);
+    return controller;
+  };
   try {
     const first = create(true);
     await first.manager.poll();
-    await until(() => repositories.readOrphanComputeResult("attempt") !== null);
+    await until(
+      () => repositories.computeEnvironments.get("remote")?.status === "ready" || first.transports[0]?.ended === true,
+    );
+    expect(repositories.readOrphanComputeResult("attempt")?.resultDigest).toBe(digest);
     await until(() => first.transports[0]?.ended === true);
     expect(journal.pendingResults()).toHaveLength(1);
     await first.manager.stop();
@@ -636,6 +681,26 @@ test("orphan retirement survives controller restart and lost ACK to unblock expi
     replay.transports[0]!.emit(message);
     await until(() => replay.transports[0]!.messages.filter((frame) => frame.type === "result_ack").length === 2);
     expect(repositories.readAcceptedComputeResult("attempt")).toBeNull();
+    expect(
+      repositories.acceptComputeResult({
+        claimToken: "attempt",
+        environmentId: "remote",
+        agentIncarnation: "incarnation",
+        descriptorDigest: start.descriptorDigest,
+        resultDigest: digest,
+        sealIdentityDigest: "e".repeat(64),
+      }),
+    ).toBeFalse();
+    expect(
+      repositories.heartbeatRemoteReviewJob("job", "attempt", {
+        environmentId: "remote",
+        agentIncarnation: "incarnation",
+        descriptorDigest: start.descriptorDigest,
+        observedAt: new Date().toISOString(),
+        supervisorSequence: 1,
+      }),
+    ).toBe("revoked");
+    expect(database.sqlite.query("SELECT started_at FROM compute_environment_reservations").get()).toEqual(startProof);
     expect(repositories.readNegativeComputeResult("attempt")).toBeNull();
     expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
     expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
@@ -656,6 +721,7 @@ test("orphan retirement survives controller restart and lost ACK to unblock expi
     ).toBeFalse();
     await replay.manager.stop();
   } finally {
+    for (const controller of controllers) await controller.stop();
     journal.close();
     database.close();
   }

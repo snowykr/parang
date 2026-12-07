@@ -4194,7 +4194,8 @@ WHEN NOT EXISTS (
     AND r.agent_id=NEW.agent_id AND r.agent_incarnation=NEW.agent_incarnation AND r.descriptor_digest=NEW.descriptor_digest
     AND d.environment_id=r.environment_id AND d.agent_id=r.agent_id AND d.agent_incarnation=r.agent_incarnation
     AND d.descriptor_digest=r.descriptor_digest AND d.evidence IN ('authenticated_drain','supervisor_drained')
-    AND r.state='RELEASED' AND r.started_at IS NOT NULL AND r.accepted_at IS NULL
+    AND r.state='RELEASED' AND r.accepted_at IS NULL
+    AND (r.started_at IS NOT NULL OR d.evidence='supervisor_drained')
     AND run.state IN ('CANCELLED','FAILED','COMPLETED') AND run.finished_at IS NOT NULL
     AND NOT (j.state='RUNNING' AND j.claim_token IS r.claim_token)
     AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)

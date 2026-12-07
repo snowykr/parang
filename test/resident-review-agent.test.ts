@@ -223,6 +223,197 @@ test("cancellation bypasses blocked source inventory and never authorizes comput
   expect(calls).toBe(0);
 });
 
+test.skipIf(process.platform !== "linux")(
+  "cold inventory cancellation durably fences original launch admission",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Must use real executor");
+    });
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+    };
+    let backend = createAgentReviewExecutor(options);
+    Object.assign(f.resident.options, backend);
+    try {
+      const d = descriptor();
+      const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+      f.peer.send({ version: 1, type: "source_inventory", descriptor: d, descriptorDigest: identity.descriptorDigest });
+      expect((await f.peer.next("source_inventory_ack")).prerequisiteShas).toEqual([]);
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+      const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      try {
+        const original = journal.get(d.attemptId)!;
+        expect(ledger.query("SELECT * FROM controller_worktree_executions_v1").all()).toEqual([]);
+        expect(backend.recoverDrainProof(original)).toBeNull();
+        ledger.exec(`CREATE TRIGGER reject_fence BEFORE INSERT ON agent_execution_no_start_fences
+        BEGIN SELECT RAISE(ABORT, 'durable fence rejected'); END`);
+        f.peer.send({ version: 1, type: "cancel", ...identity, reason: "stop" });
+        expect((await f.peer.next("cancel_ack")).state).toBe("cancelling");
+        f.resident.tick();
+        expect(journal.get(d.attemptId)?.state).toBe("cancelling");
+        expect(backend.recoverDrainProof(original)).toBeNull();
+        ledger.exec("DROP TRIGGER reject_fence");
+        f.resident.tick();
+        expect(journal.get(d.attemptId)?.state).toBe("drained");
+        expect(backend.recoverDrainProof(original)).toEqual(drainReceipt(original, "not_started"));
+        const launch = () =>
+          backend.execute({
+            descriptor: d,
+            bundlePath: join(f.root, "absent.bundle"),
+            signal: new AbortController().signal,
+          });
+        await expect(launch()).rejects.toThrow("launch admission is closed");
+        await expect(backend.sourceInventory(d, new AbortController().signal)).rejects.toThrow(
+          "launch admission is closed",
+        );
+        await expect(
+          backend.prepareSource(d, join(f.root, "absent.bundle"), new AbortController().signal),
+        ).rejects.toThrow("launch admission is closed");
+        await f.close();
+        backend.close();
+        backend = createAgentReviewExecutor(options);
+        expect(backend.recoverDrainProof(original)).toEqual(drainReceipt(original, "not_started"));
+        await expect(launch()).rejects.toThrow("launch admission is closed");
+        const recovered = await restart(f, { ...backend });
+        recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+        expect((await recovered.peer.next("reconcile_ack")).attempts[0]?.drainReceipt).toEqual(
+          drainReceipt(original, "not_started"),
+        );
+        recovered.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+        expect((await recovered.peer.next("start_ack")).state).toBe("drained");
+        await recovered.close();
+        expect(ledger.query("SELECT * FROM controller_worktree_executions_v1").all()).toEqual([]);
+      } finally {
+        journal.close();
+        ledger.close();
+      }
+    } finally {
+      await f.close();
+      backend.close();
+      lock();
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "cold inventory cancellation preserves disconnect and restart ambiguity",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Must use real executor");
+    });
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+    };
+    let backend = createAgentReviewExecutor(options);
+    Object.assign(f.resident.options, backend);
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const d = descriptor();
+      const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+      f.peer.send({ version: 1, type: "source_inventory", descriptor: d, descriptorDigest: identity.descriptorDigest });
+      expect((await f.peer.next("source_inventory_ack")).prerequisiteShas).toEqual([]);
+      f.peer.socket.destroy();
+      f.resident.tick();
+      const original = journal.get(d.attemptId)!;
+      expect(original.state).toBe("preparing");
+      expect(backend.fenceNoStart(original)).toBeNull();
+      expect(backend.recoverDrainProof(original)).toBeNull();
+      const reconnected = new Peer(f.resident.socketPath);
+      await reconnected.next("hello");
+      reconnected.send({ version: 1, type: "reconcile", attempts: [identity] });
+      expect((await reconnected.next("reconcile_ack")).attempts[0]?.state).toBe("preparing");
+      await f.close();
+      backend.close();
+      backend = createAgentReviewExecutor(options);
+      const cancelled = journal.cancel(d.attemptId, identity.descriptorDigest);
+      expect(backend.fenceNoStart(cancelled)).toBeNull();
+      // Even reopening the old owner's descriptor cannot recreate its lost capability.
+      expect(await backend.sourceInventory(d, new AbortController().signal)).toEqual([]);
+      expect(backend.fenceNoStart(cancelled)).toBeNull();
+      expect(backend.recoverDrainProof(cancelled)).toBeNull();
+      const recovered = await restart(f, { ...backend });
+      recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+      expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toEqual({
+        ...identity,
+        state: "unresolved",
+        resultDigest: null,
+      });
+      await recovered.close();
+    } finally {
+      await f.close();
+      journal.close();
+      backend.close();
+      lock();
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "cold inventory cancellation refuses active scopes and unresolved native custody",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Must use real executor");
+    });
+    await f.close();
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+    });
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+    try {
+      const d = descriptor();
+      const digest = reviewAttemptDescriptorDigest(d);
+      journal.prepare(d, 1);
+      const cancelled = journal.cancel(d.attemptId, digest);
+      const pending = backend.sourceInventory(d, new AbortController().signal);
+      expect(backend.fenceNoStart(cancelled)).toBeNull();
+      expect(backend.recoverDrainProof(cancelled)).toBeNull();
+      expect(await pending).toEqual([]);
+      for (const changed of [
+        { descriptorDigest: "f".repeat(64) },
+        { descriptor: { ...d, agentIncarnation: "boot-2" } },
+        { descriptor: { ...d, environmentId: "other" } },
+      ])
+        expect(backend.fenceNoStart({ ...cancelled, ...changed })).toBeNull();
+      ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES ('unresolved',?,'OPEN')").run(d.attemptId);
+      expect(backend.fenceNoStart(cancelled)).toBeNull();
+      expect(backend.recoverDrainProof(cancelled)).toBeNull();
+      expect(ledger.query("SELECT * FROM agent_execution_no_start_fences").all()).toEqual([]);
+      ledger.query("UPDATE controller_worktree_executions_v1 SET state='NOT_STARTED' WHERE id='unresolved'").run();
+      ledger.exec(`CREATE TRIGGER reject_fence BEFORE INSERT ON agent_execution_no_start_fences
+      BEGIN SELECT RAISE(ABORT, 'durable fence rejected'); END`);
+      expect(() => backend.fenceNoStart(cancelled)).toThrow("durable fence rejected");
+      expect(ledger.query("SELECT * FROM agent_execution_no_start_fences").all()).toEqual([]);
+      expect(journal.get(d.attemptId)?.state).toBe("cancelling");
+      ledger.exec("DROP TRIGGER reject_fence");
+      expect(backend.fenceNoStart(cancelled)).toEqual(drainReceipt(cancelled, "not_started"));
+    } finally {
+      journal.close();
+      ledger.close();
+      backend.close();
+      lock();
+    }
+  },
+);
+
 test("verified source ACK waits for graph acceptance and prepared receipts reconnect before start", async () => {
   let accept!: () => void;
   const accepted = new Promise<void>((resolve) => {

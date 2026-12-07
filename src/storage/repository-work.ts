@@ -7735,6 +7735,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         );
       if (this.hasFencedReviewPost(input.jobId)) return false;
       // Expired leases, RELEASED alone, not_started, and replacement agents supply no authority.
+      // A lost start ACK needs original native supervisor drain, never synthetic start proof.
       const proof = this.database.sqlite
         .query(`SELECT 1 FROM compute_environment_reservations r
         JOIN compute_reservation_drains d ON d.claim_token=r.claim_token
@@ -7742,7 +7743,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         JOIN review_jobs j ON j.id=r.job_id
         WHERE r.claim_token=? AND r.job_id=? AND r.environment_id=? AND r.agent_id=?
           AND r.agent_incarnation=? AND r.descriptor_digest=? AND r.state='RELEASED'
-          AND r.started_at IS NOT NULL AND r.accepted_at IS NULL
+          AND r.accepted_at IS NULL AND (r.started_at IS NOT NULL OR d.evidence='supervisor_drained')
           AND d.environment_id=r.environment_id AND d.agent_id=r.agent_id
           AND d.agent_incarnation=r.agent_incarnation AND d.descriptor_digest=r.descriptor_digest
           AND d.evidence IN ('authenticated_drain','supervisor_drained')

@@ -113,6 +113,8 @@ export interface ResidentReviewAgentOptions {
   ) => Promise<void>;
   supervisorAlive?: (attemptId: string, descriptorDigest: string, agentIncarnation: string) => boolean;
   recoverDrainProof?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
+  /** Original live executor only: durably and irrevocably close native launch admission. */
+  fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   /** Monotonic test clock; never derived from peer wall clocks. */
   now?: () => number;
 }
@@ -737,7 +739,14 @@ export class ResidentReviewAgent {
         run.abort.abort(new Error("Execution authorization expired"));
       }
       if (run.abort.signal.aborted && !run.started && !run.preparing) {
-        const proof = this.options.recoverDrainProof?.(attempt);
+        let proof: ReviewAgentDrainReceipt | null | undefined;
+        try {
+          const cancelled = this.exact(attemptId, attempt.descriptorDigest);
+          proof = this.options.fenceNoStart?.(cancelled) ?? this.options.recoverDrainProof?.(cancelled);
+        } catch {
+          // Failure to persist the fence leaves the reservation in custody.
+          continue;
+        }
         if (proof) {
           if (proof.agentId !== this.options.agentId) continue;
           this.recordRecoveredDrain(attempt, proof);
