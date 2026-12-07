@@ -193,6 +193,7 @@ class TransportFixture implements ComputeSshSession {
   readonly messages: ReviewAgentMessage[] = [];
   readonly decoder = new ReviewAgentFrameDecoder();
   ended = false;
+  failWrites = false;
   constructor(private readonly handle: (message: ReviewAgentMessage, transport: TransportFixture) => void = () => {}) {
     this.stdout = new ReadableStream({
       start: (controller) => {
@@ -207,7 +208,7 @@ class TransportFixture implements ComputeSshSession {
     if (!this.ended) this.controller.enqueue(encodeReviewAgentFrame(message));
   }
   async write(bytes: Uint8Array) {
-    if (this.ended) throw new Error("Disconnected fixture");
+    if (this.ended || this.failWrites) throw new Error("Disconnected fixture");
     for (const message of this.decoder.push(bytes)) {
       this.messages.push(message);
       this.handle(message, this);
@@ -886,13 +887,18 @@ const checkoutBlock = {
   omittedPathCount: 0,
 };
 
-async function runningAttempt(options: Partial<ComputeSessionManagerOptions> = {}, startAcknowledged = true) {
+async function runningAttempt(
+  options: Partial<ComputeSessionManagerOptions> = {},
+  startAcknowledged = true,
+  onMessage?: (message: ReviewAgentMessage, transport: TransportFixture) => boolean,
+) {
   let digest = "";
   const agentHello = { ...hello, presets: [...hello.presets] };
   const f = fixture({
     options,
     hello: agentHello,
     onMessage: (message, transport) => {
+      if (onMessage?.(message, transport)) return;
       if (message.type === "reconcile")
         transport.emit({
           version: 1,
@@ -966,6 +972,139 @@ test("successful completed payload remains until its exact durable ACK", async (
   expect(retainedAttemptCount(f.manager)).toBe(0);
   expect(f.registry.reservations[0]!.state).toBe("RUNNING");
   expect(f.registry.negatives.size).toBe(0);
+});
+
+for (const failure of ["detached", "write_failed"] as const) {
+  test(`durable accepted completion retires payload before ACK ${failure} and journal replay`, async () => {
+    let journal: ReviewAgentJournal | undefined;
+    const f = await runningAttempt({}, true, (message, transport) => {
+      if (!journal) return false;
+      if (message.type === "reconcile") {
+        transport.emit(journal.reconcile(message.attempts));
+        for (const pending of journal.pendingResults()) transport.emit(pending);
+        return true;
+      }
+      if (message.type === "result_ack")
+        journal.acknowledgeResult(message.attemptId, message.descriptorDigest, message.resultDigest);
+      return false;
+    });
+    const root = await mkdtemp(join(tmpdir(), "parang-success-ack-"));
+    roots.push(root);
+    await chmod(root, 0o700);
+    journal = new ReviewAgentJournal(join(root, "journal.sqlite"));
+    try {
+      const transport = f.transports[0]!;
+      const start = transport.messages.find((message) => message.type === "start");
+      if (start?.type !== "start") throw new Error("missing started descriptor");
+      journal.start(start.descriptor, 3);
+      journal.recordResult({
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest: start.descriptorDigest,
+        agentIncarnation: "incarnation",
+        result,
+        resultDigest: reviewAgentResultDigest(result),
+      });
+      transport.emit(journal.pendingResults()[0]!);
+      const outcome = await f.completion;
+      if (outcome.kind !== "analysis_completed") throw new Error("Expected completed analysis");
+      f.registry.accepted.set("attempt", { ...outcome.delivery, claimToken: "attempt", agentId: "agent" });
+      expect(retainedAttemptCount(f.manager)).toBe(1);
+      if (failure === "detached") {
+        await transport.close();
+        await until(() => f.registry.environment.status === "offline");
+      } else transport.failWrites = true;
+      const acknowledgement = f.manager.acknowledge(outcome.delivery);
+      void acknowledgement.catch(() => {});
+      // Retirement cannot depend on any network write or reconciliation await.
+      expect(retainedAttemptCount(f.manager)).toBe(0);
+      await expect(acknowledgement).rejects.toThrow(failure === "detached" ? "reconciled" : "write failed");
+      await until(() => f.registry.environment.status === "offline");
+      expect(journal.pendingResults()).toHaveLength(1);
+      expect(journal.occupied("remote")).toBe(1);
+      journal.markUnresolved("attempt", start.descriptorDigest);
+      const reservation = { ...f.registry.reservations[0]! };
+      await Bun.sleep(3);
+      await f.manager.poll();
+      await until(() => journal!.pendingResults().length === 0);
+      expect(retainedAttemptCount(f.manager)).toBe(0);
+      expect(journal.get("attempt")?.resultAcknowledged).toBeTrue();
+      expect(journal.occupied("remote")).toBe(1);
+      expect(f.registry.reservations[0]).toEqual(reservation);
+      expect(f.registry.negatives.size).toBe(0);
+      expect(f.heartbeats).toEqual([]);
+      expect(
+        f.transports[1]!.messages.filter((message) => message.type !== "result_ack").map((message) => message.type),
+      ).toEqual(["reconcile"]);
+    } finally {
+      await f.manager.stop();
+      journal.close();
+    }
+  });
+}
+
+for (const conflict of ["descriptorDigest", "resultDigest"] as const) {
+  test(`accepted completion does not retire for a conflicting ${conflict}`, async () => {
+    const f = await runningAttempt();
+    f.emit(result);
+    const outcome = await f.completion;
+    if (outcome.kind !== "analysis_completed") throw new Error("Expected completed analysis");
+    const delivery = { ...outcome.delivery, [conflict]: "f".repeat(64) };
+    f.registry.accepted.set("attempt", { ...outcome.delivery, claimToken: "attempt", agentId: "agent" });
+    await expect(f.manager.acknowledge(delivery)).rejects.toThrow("exact durable accepted receipt");
+    expect(retainedAttemptCount(f.manager)).toBe(1);
+    // Even an exact receipt for a different payload cannot retire this completed task.
+    f.registry.accepted.set("attempt", { ...delivery, claimToken: "attempt", agentId: "agent" });
+    await f.manager.acknowledge(delivery);
+    expect(retainedAttemptCount(f.manager)).toBe(1);
+    expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+  });
+}
+
+test("durable acceptance racing a running task preserves successful result delivery", async () => {
+  const f = await runningAttempt();
+  const delivery = {
+    attemptId: "attempt",
+    environmentId: "remote",
+    agentIncarnation: "incarnation",
+    descriptorDigest: f.registry.reservations[0]!.descriptorDigest!,
+    resultDigest: reviewAgentResultDigest(result),
+  };
+  f.registry.accepted.set("attempt", { ...delivery, claimToken: "attempt", agentId: "agent" });
+  await f.manager.acknowledge(delivery);
+  expect(retainedAttemptCount(f.manager)).toBe(1);
+  f.emit(result);
+  const outcome = await Promise.race([f.completion, Bun.sleep(200).then(() => null)]);
+  expect(outcome?.kind).toBe("analysis_completed");
+  await f.manager.acknowledge(delivery);
+  expect(retainedAttemptCount(f.manager)).toBe(0);
+  expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+  expect(f.heartbeats).toEqual([]);
+});
+
+test("unaccepted completion remains for a live claim and retires only memory after claim expiry", async () => {
+  let live = true;
+  const f = await runningAttempt({ hasLiveClaim: () => live });
+  f.emit(result);
+  expect((await f.completion).kind).toBe("analysis_completed");
+  const reservation = { ...f.registry.reservations[0]! };
+  await f.manager.poll();
+  expect(retainedAttemptCount(f.manager)).toBe(1);
+  live = false;
+  await f.manager.poll();
+  expect(retainedAttemptCount(f.manager)).toBe(0);
+  f.emit(result);
+  await Bun.sleep(10);
+  expect(f.registry.accepted.size).toBe(0);
+  expect(f.registry.negatives.size).toBe(0);
+  expect(f.registry.reservations[0]).toEqual(reservation);
+  expect(f.heartbeats).toEqual([]);
+  expect(
+    f.transports[0]!.messages.some(
+      (message) => message.type === "result_ack" || message.type === "worktree_release" || message.type === "cancel",
+    ),
+  ).toBeFalse();
 });
 
 test("cancellation before dispatch retires payload and releases only an undispatched reservation", async () => {

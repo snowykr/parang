@@ -335,7 +335,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
       }
       for (const [attemptId, attempt] of this.attempts) {
-        if (attempt.settled) continue;
+        if (attempt.settled) {
+          // An abandoned completion retains no authority after its claim expires.
+          if (attempt.completedDelivery && !this.options.hasLiveClaim(attempt.input.jobId, attemptId))
+            this.retireAttempt(attempt);
+          continue;
+        }
         if (
           Date.now() >= attempt.descriptor.deadlineMs ||
           (attempt.disconnectedAt !== undefined && performance.now() - attempt.disconnectedAt >= this.reconnectGraceMs)
@@ -473,13 +478,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       receipt.resultDigest !== delivery.resultDigest
     )
       throw new RemoteReviewEnvironmentError("Result acknowledgement requires an exact durable accepted receipt");
+    this.retireAcceptedAttempt(delivery);
     const session = this.findSession(delivery.environmentId, delivery.attemptId);
     if (!session || !this.matchesAcceptedReceipt(session, delivery) || !session.journalReconciled)
       throw new RemoteReviewEnvironmentError("Result acknowledgement waits for a reconciled matching agent identity");
     await this.sendAcceptedAck(session, delivery);
-    const task = this.attempts.get(delivery.attemptId);
-    task?.cleanup();
-    this.attempts.delete(delivery.attemptId);
   }
   async reject(delivery: RemoteReviewDelivery): Promise<void> {
     const task = this.attempts.get(delivery.attemptId);
@@ -909,7 +912,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         agentIncarnation: message.agentIncarnation,
         descriptorDigest: message.descriptorDigest,
         resultDigest: message.resultDigest,
-      })
+      }) &&
+      this.attempts.get(message.attemptId)?.settled !== false
     )
       return;
     if (
@@ -1122,8 +1126,22 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       (receipt.agentId !== null && receipt.agentId === hello.agentId)
     );
   }
+  private retireAcceptedAttempt(delivery: RemoteReviewDelivery): void {
+    const task = this.attempts.get(delivery.attemptId);
+    const completed = task?.completedDelivery;
+    if (
+      task?.settled &&
+      completed?.attemptId === delivery.attemptId &&
+      completed.environmentId === delivery.environmentId &&
+      completed.agentIncarnation === delivery.agentIncarnation &&
+      completed.descriptorDigest === delivery.descriptorDigest &&
+      completed.resultDigest === delivery.resultDigest
+    )
+      this.retireAttempt(task);
+  }
   private queueAcceptedAck(session: Session, delivery: RemoteReviewDelivery): boolean {
     if (!this.matchesAcceptedReceipt(session, delivery)) return false;
+    this.retireAcceptedAttempt(delivery);
     if (!session.journalReconciled) {
       if (session.retainedAcks.size >= 256 && !session.retainedAcks.has(delivery.attemptId))
         throw new Error("Retained result acknowledgement backlog exceeded");
