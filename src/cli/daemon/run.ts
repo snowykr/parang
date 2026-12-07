@@ -46,7 +46,12 @@ import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
 import { waitingMergeabilityLifetimeMs } from "../../storage/repository-types.js";
 import { parangRevision, parangVersion } from "../../version.js";
-import { type CiObservation, persistCiObservationSnapshot, processCiObservation } from "../../workers/ci-gate.js";
+import {
+  type CiObservation,
+  persistCiObservationSnapshot,
+  persistWaitingMergeability,
+  processCiObservation,
+} from "../../workers/ci-gate.js";
 import {
   createProductionRepositoryCliApiFromEnvironment,
   policyRepository,
@@ -391,7 +396,7 @@ export function createProductionPassedReviewDispatcher(
       persistCiObservationSnapshot(repositories, observation);
       return;
     }
-    repositories.recordCiObservationWithAuthority({
+    const recorded = repositories.recordCiObservationWithAuthority({
       repositoryId: observation.repositoryId,
       pullRequestNumber: observation.pullRequestNumber,
       headSha: observation.headSha,
@@ -430,6 +435,10 @@ export function createProductionPassedReviewDispatcher(
             },
           }),
     });
+    // The other ways a pass stores an observation commit the conflict its read found; so
+    // does this one, or a queued review whose CI passed would never show it. As there, a
+    // read whose CI state was dropped as stale does not keep its conflict.
+    if (!recorded.stale) persistWaitingMergeability(repositories, observation);
   };
 }
 
