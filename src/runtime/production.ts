@@ -409,6 +409,8 @@ async function createProductionRoleRuntime(
     expectedHeadSha: string,
     /** `reuse_negative` may reuse remembered non-`needs-human` diagnostics; `skip` reads no CI. */
     checks: "fresh" | "reuse_negative" | "skip" = "fresh",
+    /** Told the base of each read of the pull request as it returns, also when the observation then fails. */
+    onBaseRead?: (baseSha: string) => void,
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
@@ -418,12 +420,13 @@ async function createProductionRoleRuntime(
         : observeChecks(readGateway, repository, target, expected, checks === "reuse_negative");
     try {
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
-        return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, observe);
+        return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, observe, onBaseRead);
       }
       // Hermetic gateway seams may not expose the concrete helper. Preserve its
       // authenticated read contract locally rather than falling back to a
       // head/base-only observation.
       const before = await readGateway.getPullRequest(pr);
+      onBaseRead?.(before.baseRefOid);
       if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
         throw new Error("Pull request head does not match the expected exact SHA");
       if (typeof before.title !== "string" || typeof before.body !== "string")
@@ -431,6 +434,7 @@ async function createProductionRoleRuntime(
       const description = createDescriptionObservationV1({ title: before.title, body: before.body });
       const checks = await observe(pr, expectedHeadSha);
       const after = await readGateway.getPullRequest(pr);
+      onBaseRead?.(after.baseRefOid);
       const mergeabilityObservedAt = new Date().toISOString();
       if (
         after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
@@ -1349,6 +1353,7 @@ async function createProductionRoleRuntime(
             entry.pullRequestNumber,
             entry.headSha,
             read.reuseNegativeCheckDiagnostics === true ? "reuse_negative" : "fresh",
+            (baseSha) => seenBases.set(entry, baseSha),
           );
         } catch (error) {
           // A force-push or another concurrent PR mutation invalidates only
@@ -1495,6 +1500,9 @@ async function createProductionRoleRuntime(
         pullRequestNumber,
         headSha,
         reuseNegativeCheckDiagnostics ? "reuse_negative" : "fresh",
+        (baseSha) => {
+          readBase = baseSha;
+        },
       );
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;

@@ -549,12 +549,15 @@ export async function getCoherentPullRequestObservation(
   pr: PullRequestRef,
   expectedHeadSha: string,
   observeChecks: ObservePullRequestChecks,
+  /** Told the base of each read of the pull request as it returns, also when the observation then fails. */
+  onBaseRead?: (baseSha: string) => void,
 ): Promise<CoherentPullRequestObservation> {
   assertPullRequestRef(pr);
   assertHeadSha(expectedHeadSha);
   if (typeof observeChecks !== "function") throw new TypeError("A pull request check observer is required");
 
   const before = await getPullRequest(run, pr);
+  onBaseRead?.(before.baseRefOid);
   const expectedHead = expectedHeadSha.toLowerCase();
   if (before.headRefOid.toLowerCase() !== expectedHead) {
     throw new CoherentPullRequestObservationError("expected_head_mismatch");
@@ -562,6 +565,7 @@ export async function getCoherentPullRequestObservation(
   const description = descriptionObservation(before);
   const checks = await observeChecks(pr, expectedHeadSha);
   const after = await getPullRequest(run, pr);
+  onBaseRead?.(after.baseRefOid);
   const mergeabilityObservedAt = new Date(Date.now()).toISOString();
 
   if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase()) {

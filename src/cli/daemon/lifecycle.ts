@@ -909,6 +909,33 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         if (!failed.has(repository.id) && !discoveryCiFailures.has(repository.id))
           repositories.recordDiscoveryHealth(repository.id, "ci", "success");
     };
+    // Reads a group with a manual review head by head. A failure discards the whole group only
+    // once every read has ended, so each one that returned has said which base it saw.
+    const refreshGroupedHeads = async (
+      eligible: readonly { readonly repository: RepositoryConfig; readonly pending: PendingCiObservation }[],
+      seenBases: (string | undefined)[],
+    ): Promise<ReadonlyMap<string, CiObservation | undefined>> => {
+      const settled = await Promise.allSettled(
+        eligible.map((entry) =>
+          runtime.refreshCi(
+            entry.repository,
+            entry.pending.pullRequestNumber,
+            entry.pending.headSha,
+            entry.pending.requestAuthority === "manual",
+            read,
+          ),
+        ),
+      );
+      const refreshed = new Map<string, CiObservation | undefined>();
+      for (const [index, result] of settled.entries()) {
+        if (result.status === "rejected") continue;
+        seenBases[index] = result.value?.baseSha;
+        const { pending } = eligible[index]!;
+        refreshed.set(`${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`, result.value);
+      }
+      for (const result of settled) if (result.status === "rejected") throw result.reason;
+      return refreshed;
+    };
     try {
       if (runtime.refreshCiBatch) {
         const groups = new Map<
@@ -948,24 +975,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               );
             const manualPending = eligible.some((entry) => entry.pending.requestAuthority === "manual");
             const refreshed = manualPending
-              ? new Map(
-                  await Promise.all(
-                    eligible.map(async (entry, index) => {
-                      const observation = await runtime.refreshCi(
-                        entry.repository,
-                        entry.pending.pullRequestNumber,
-                        entry.pending.headSha,
-                        entry.pending.requestAuthority === "manual",
-                        read,
-                      );
-                      seenBases[index] = observation?.baseSha;
-                      return [
-                        `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
-                        observation,
-                      ] as const;
-                    }),
-                  ),
-                )
+              ? await refreshGroupedHeads(eligible, seenBases)
               : await runtime.refreshCiBatch(
                   eligible[0]!.repository,
                   eligible.map((entry) => ({
@@ -988,7 +998,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             }
             repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
           } catch (error) {
-            // Promise.all can discard successful siblings, so none of their reads
+            // A failed sibling discards the successful ones, so none of their reads
             // counts: settle only the original independent captures, as after a read
             // that said nothing, and never recapture buffered results.
             for (const [index, authority] of displayAuthorities.entries())
