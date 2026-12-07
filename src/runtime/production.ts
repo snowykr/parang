@@ -50,7 +50,7 @@ import {
 } from "../workers/checkout-policy-notice.js";
 import { type CiObservation, captureWaitingMergeability, processCiObservation } from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
-import { processPullRequestNotices } from "../workers/pull-request-notice.js";
+import { conflictNoticesAwaitingRead, processPullRequestNotices } from "../workers/pull-request-notice.js";
 import { REVIEW_WORKER_SHUTDOWN } from "../workers/scheduler.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import {
@@ -1168,13 +1168,15 @@ async function createProductionRoleRuntime(
   };
   // `lifetimeMs` is the display lifetime the read was given (`CiReadOptions.waitingMergeabilityLifetimeMs`).
   // Every clear of that read is stamped with it too, so the polling order treats all reads alike.
+  // `mergeableObservedAt` is set only where the read itself reported the head MERGEABLE.
   const clearWaitingDisplay = (
     authority: WaitingMergeabilityAuthority | undefined,
     lifetimeMs: number | undefined,
+    mergeableObservedAt?: string,
   ): void => {
     if (!authority) return;
     try {
-      options.repositories.clearWaitingMergeabilityIfCurrent(authority, lifetimeMs);
+      options.repositories.clearWaitingMergeabilityIfCurrent(authority, lifetimeMs, mergeableObservedAt);
     } catch (error) {
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
@@ -1183,6 +1185,8 @@ async function createProductionRoleRuntime(
     authority: WaitingMergeabilityAuthority | undefined,
     coherent: Pick<CoherentPullRequestObservation, "pullRequest"> & { readonly mergeabilityObservedAt?: string },
     lifetimeMs: number | undefined,
+    /** The same read asked GitHub for the head's checks, and it reported none at all. */
+    noChecks = false,
   ): Pick<CiObservation, "waitingMergeability" | "waitingMergeabilityObserved"> => {
     if (!authority) return {};
     const pr = coherent.pullRequest;
@@ -1203,7 +1207,8 @@ async function createProductionRoleRuntime(
       return {};
     }
     if (pr.mergeable !== "CONFLICTING") {
-      clearWaitingDisplay(authority, lifetimeMs);
+      // UNKNOWN (GitHub is still computing) clears the conflict without saying there is none.
+      clearWaitingDisplay(authority, lifetimeMs, pr.mergeable === "MERGEABLE" ? observedAt : undefined);
       return { waitingMergeabilityObserved: true };
     }
     return {
@@ -1214,6 +1219,7 @@ async function createProductionRoleRuntime(
           baseSha: pr.baseRefOid,
           mergeability: pr.mergeable,
           observedAt,
+          ...(noChecks ? { noChecks: true } : {}),
         },
         ...(lifetimeMs === undefined ? {} : { lifetimeMs }),
       },
@@ -1306,7 +1312,13 @@ async function createProductionRoleRuntime(
           throw error;
         }
         const observed = coherent.pullRequest;
-        const display = waitingDisplayObservation(entry.displayAuthority, coherent, lifetimeMs);
+        // Counted before any check is left out of the CI state.
+        const display = waitingDisplayObservation(
+          entry.displayAuthority,
+          coherent,
+          lifetimeMs,
+          coherent.checks.length === 0,
+        );
         if (observed.state === "CLOSED" || observed.state === "MERGED") {
           output.set(key, {
             repositoryId: repository.id,
@@ -1431,7 +1443,8 @@ async function createProductionRoleRuntime(
       );
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
-      const display = waitingDisplayObservation(displayAuthority, coherent, lifetimeMs);
+      // Counted before any check is left out of the CI state.
+      const display = waitingDisplayObservation(displayAuthority, coherent, lifetimeMs, coherent.checks.length === 0);
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (observed.state === "CLOSED" || observed.state === "MERGED")
@@ -2721,7 +2734,11 @@ async function createProductionRoleRuntime(
   return {
     githubLogin: viewer.login,
     rateLimitGate: startupGate,
-    async processPullRequestNotices(signal: AbortSignal): Promise<void> {
+    conflictNoticesAwaitingRead(passStartedAt: string) {
+      // No comment is written while the notice gate holds, so no head is read for one.
+      return pullRequestNoticeGate.isBlocked() ? [] : conflictNoticesAwaitingRead(options.repositories, passStartedAt);
+    },
+    async processPullRequestNotices(signal: AbortSignal, passStartedAt: string): Promise<void> {
       if (signal.aborted || startupGate.isBlocked()) return;
       const gateway =
         options.seams?.gateway ??
@@ -2754,6 +2771,7 @@ async function createProductionRoleRuntime(
           return viewer.id;
         },
         signal,
+        conflictReadSince: passStartedAt,
       });
     },
     async processCheckoutPolicyNotices(signal: AbortSignal): Promise<void> {

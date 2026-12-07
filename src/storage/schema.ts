@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 104;
+export const SCHEMA_VERSION = 105;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
 // exact execution claim is still live; the receipt's deferred FK forces the
@@ -3821,6 +3821,19 @@ BEGIN
     observed_at = NULL, committed_at = NULL, commit_order = NULL, changed_at = NULL
     WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
 END;
+`,
+  },
+  {
+    version: 105,
+    // Two flags only the merge-conflict PR notice reads; the dashboard card and the polling
+    // order never do. `mergeable`: the committed observation was an explicit MERGEABLE read of
+    // the row's head, which the notice reports as fixed. `no_checks`: the committed observation
+    // is a conflict whose read also read the head's checks and found none at all, which is
+    // when the notice is posted. Every commit rewrites both; invalidation leaves them in place,
+    // so they mean something only on a committed row.
+    sql: `
+ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN mergeable INTEGER NOT NULL DEFAULT 0 CHECK (mergeable IN (0, 1));
+ALTER TABLE pull_request_mergeability_display_v1 ADD COLUMN no_checks INTEGER NOT NULL DEFAULT 0 CHECK (no_checks IN (0, 1));
 `,
   },
 ];

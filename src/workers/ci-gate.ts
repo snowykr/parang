@@ -88,6 +88,12 @@ export function captureWaitingMergeability(
   }
 }
 
+/**
+ * Commits the conflict a read found. For a read that also read the head's checks, call it
+ * only once that CI state is stored: a read whose CI state was dropped as stale must not
+ * leave its conflict next to the CI state of another read, where the two together could say
+ * what neither read saw.
+ */
 export function persistWaitingMergeability(repositories: Repositories, observation: CiObservation): void {
   if (!observation.waitingMergeability) return;
   try {
@@ -128,7 +134,7 @@ export function persistCiObservationSnapshot(
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
   });
-  persistWaitingMergeability(repositories, observation);
+  if (result !== undefined) persistWaitingMergeability(repositories, observation);
   return result;
 }
 
@@ -269,6 +275,6 @@ export function processCiObservation(
       ? { endedPullRequest: observation.endedPullRequest }
       : {}),
   });
-  persistWaitingMergeability(repositories, observation);
+  if (!result.stale) persistWaitingMergeability(repositories, observation);
   return { job: result.job };
 }

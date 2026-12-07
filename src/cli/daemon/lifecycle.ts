@@ -197,8 +197,20 @@ export interface ControlPlaneRuntime {
   readonly reconcilePublications?: () => Promise<void>;
   /** One bounded notice pass, tracked and cancelled with control reconciliation. */
   readonly processCheckoutPolicyNotices?: (signal: AbortSignal) => Promise<void>;
-  /** One bounded pass of CI-failed PR comments over committed state; idle passes call no GitHub API. */
-  readonly processPullRequestNotices?: (signal: AbortSignal) => Promise<void>;
+  /**
+   * One bounded pass of CI-failed and merge-conflict PR comments over committed state; idle
+   * passes call no GitHub API. `passStartedAt` is when the pass that calls it began: a merge
+   * conflict is written about only from a read made in that pass.
+   */
+  readonly processPullRequestNotices?: (signal: AbortSignal, passStartedAt: string) => Promise<void>;
+  /**
+   * The pull requests whose merge-conflict comment, or a new entry of it, waits for a read of
+   * the head's checks made in the pass that began at `passStartedAt`; at most as many as a
+   * pass writes. Empty while no comment can be written.
+   */
+  readonly conflictNoticesAwaitingRead?: (
+    passStartedAt: string,
+  ) => readonly Pick<PendingCiObservation, "repositoryId" | "pullRequestNumber">[];
   /** Fresh authenticated assignment or self-authority for this exact head. */
   readonly automaticReviewEligibility?: (
     repository: RepositoryConfig,
@@ -516,6 +528,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // until the passes of one polling cycle have had their turn to read it again.
   const displayLifetimeMs = waitingMergeabilityLifetimeMs(reconciliationCadenceMs);
   const displayedThisPass = new Set<string>();
+  /**
+   * Starts a pass. Nothing is carried over from the pass before: a head is shown, and a
+   * merge conflict written about, only from what this pass reads from here on.
+   */
+  const beginPass = (): string => {
+    displayedThisPass.clear();
+    return new Date().toISOString();
+  };
 
   const isSqliteBusy = (error: unknown): boolean =>
     error instanceof Error &&
@@ -790,7 +810,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // left out of the window for UNCHANGED_FAILED_CI_BACKOFF_CADENCES cadences:
   // a re-run is then seen within that many cadences plus one, and at once
   // through a check webhook or an operator's Refresh.
-  const pendingCiHeads = (fresh: boolean): readonly PendingCiObservation[] => {
+  //
+  // A merge-conflict comment is written only from a read made in the pass that
+  // writes it, and the window alone would leave a head beyond its reach to the
+  // full passes. So the heads that an earlier pass read as conflicting with
+  // no checks, and has not written about, are read too, on top of the window:
+  // at most as many as a pass writes, and none once nothing waits. They share
+  // the repository's batch, and its fate when a read of it fails.
+  const pendingCiHeads = (fresh: boolean, passStartedAt: string): readonly PendingCiObservation[] => {
     const heads = new Map<string, PendingCiObservation>();
     const key = (pending: PendingCiObservation) =>
       `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
@@ -800,6 +827,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       : new Date(Date.now() - UNCHANGED_FAILED_CI_BACKOFF_CADENCES * reconciliationCadenceMs).toISOString();
     for (const pending of repositories.listPendingCiObservations(4, true, backoffCutoff))
       heads.set(key(pending), pending);
+    const awaited = runtime.conflictNoticesAwaitingRead?.(passStartedAt) ?? [];
+    if (awaited.length > 0)
+      for (const pending of repositories.listPendingCiObservations(awaited.length, true, undefined, awaited))
+        heads.set(key(pending), pending);
     return [...heads.values()];
   };
   const clearCapturedDisplay = (authority: WaitingMergeabilityAuthority | undefined): void => {
@@ -810,7 +841,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       new StructuredLogger().error("unable to clear waiting mergeability display", { error });
     }
   };
-  const refreshPendingCi = async (refreshedExactHeads = new Set<string>(), fresh = false): Promise<void> => {
+  const refreshPendingCi = async (
+    passStartedAt: string,
+    refreshedExactHeads = new Set<string>(),
+    fresh = false,
+  ): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
     const read: CiReadOptions = {
       reuseNegativeCheckDiagnostics: !fresh,
@@ -832,7 +867,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           string,
           { readonly repository: RepositoryConfig; readonly pending: PendingCiObservation }[]
         >();
-        for (const pending of pendingCiHeads(fresh)) {
+        for (const pending of pendingCiHeads(fresh, passStartedAt)) {
           const repository = pendingCiRepository(pending);
           if (!repository) continue;
           if (
@@ -908,7 +943,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         recordCiSuccess();
         return;
       }
-      for (const pending of pendingCiHeads(fresh)) {
+      for (const pending of pendingCiHeads(fresh, passStartedAt)) {
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
         const repository = pendingCiRepository(pending);
         if (!repository) continue;
@@ -1085,7 +1120,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     if (stopped || periodicReconciliation) return;
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
-    displayedThisPass.clear();
+    const passStartedAt = beginPass();
     try {
       if (runtime.rateLimitGate?.isBlocked()) {
         runtime.metrics?.githubBlockedSeconds(
@@ -1098,10 +1133,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       // A newer request/head must become a queued card before completed-review
       // discovery can retire the prior exact-head completion.
       await observeIndependently(() => refreshCompletedReviews(force));
-      await observeIndependently(() => refreshPendingCi(refreshedExactHeads, force));
+      await observeIndependently(() => refreshPendingCi(passStartedAt, refreshedExactHeads, force));
       await observeIndependently(refreshWaitingDisplays);
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
-        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal));
+        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt));
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } catch (error) {
@@ -1116,15 +1151,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     periodicReconciliation = true;
     try {
       const refreshedExactHeads = new Set<string>();
-      displayedThisPass.clear();
+      const passStartedAt = beginPass();
       if (!runtime.rateLimitGate?.isBlocked() && runtime.reconcilePublications)
         await observeIndependently(runtime.reconcilePublications);
       await observeIndependently(refreshCompletedReviews);
       await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads));
-      await observeIndependently(() => refreshPendingCi(refreshedExactHeads));
+      await observeIndependently(() => refreshPendingCi(passStartedAt, refreshedExactHeads));
       await observeIndependently(refreshWaitingDisplays);
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processPullRequestNotices)
-        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal));
+        await observeIndependently(() => runtime.processPullRequestNotices!(noticeAborter.signal, passStartedAt));
       if (!stopped && !runtime.rateLimitGate?.isBlocked() && runtime.processCheckoutPolicyNotices)
         await observeIndependently(() => runtime.processCheckoutPolicyNotices!(noticeAborter.signal));
     } finally {
@@ -1387,6 +1422,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   );
                 } else {
                   const authority = withReviewAdmissionAuthority(repositories, refreshed, revalidated);
+                  const ciCursorBefore = repositories.captureCiObservationCursor(
+                    refreshed.repositoryId,
+                    refreshed.pullRequestNumber,
+                  );
                   const outcome = repositories.reconcileAutomaticDescriptionEdit({
                     repositoryId: refreshed.repositoryId,
                     pullRequestNumber: refreshed.pullRequestNumber,
@@ -1418,8 +1457,13 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
                   });
                   // Keep the pre-read payload: a changed description/job makes
-                  // this CAS stale rather than transferring old evidence.
-                  persistWaitingMergeability(repositories, refreshed);
+                  // this CAS stale rather than transferring old evidence. A read
+                  // whose CI state was not stored does not keep its conflict.
+                  if (
+                    repositories.captureCiObservationCursor(refreshed.repositoryId, refreshed.pullRequestNumber) !==
+                    ciCursorBefore
+                  )
+                    persistWaitingMergeability(repositories, refreshed);
                   repositories.appendAudit(
                     refreshed.repositoryId,
                     "review.description_edit_admission",

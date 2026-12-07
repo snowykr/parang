@@ -55,6 +55,20 @@ function renderEntry(entry: PullRequestNoticeEntry, struck: boolean): string {
         entry.review === undefined ? "" : ` The review is ${entry.review}.`
       }`,
     );
+  if (entry.kind === "mergeable")
+    return strike(
+      `**Fixed.** GitHub reports no merge conflict on \`${entry.headSha.slice(0, 7)}\` (observed ${observed(entry.observedAt)}).`,
+    );
+  if (entry.kind === "merge_conflict")
+    return [
+      strike(
+        "**This pull request has a merge conflict with its base branch.** GitHub runs no pull request workflows while it does, so CI and the requested review wait. Please resolve the conflict.",
+      ),
+      "",
+      `- ${strike(`Head: \`${entry.headSha.slice(0, 7)}\``)}`,
+      `- ${strike(`Base: \`${entry.baseSha.slice(0, 7)}\``)}`,
+      `- ${strike(`Observed: ${observed(entry.observedAt)}`)}`,
+    ].join("\n");
   return [
     strike(
       "**CI failed on this pull request.** Parang reviews only a head whose CI passes, so the requested review waits. Please push a fix.",
@@ -99,13 +113,26 @@ function sameChecks(left: FailedCheckNames, right: FailedCheckNames): boolean {
   );
 }
 
+type NoticeFacts = Pick<PullRequestNoticeSubject, "failing" | "conflicting" | "fixed" | "mergeable">;
+
+/** The fact that starts a notice of the subject's kind, and adds an entry to it when it changes. */
+function dueEntry(subject: Pick<NoticeFacts, "failing" | "conflicting">) {
+  return subject.failing ?? subject.conflicting;
+}
+
+/** The fact that ends a notice as Fixed. When both hold, the review of the passing head is the one written. */
+function fixedEntry(subject: Pick<NoticeFacts, "fixed" | "mergeable">) {
+  return subject.fixed ?? subject.mergeable;
+}
+
 /**
  * The first entry of a notice that is not on GitHub yet; undefined when it is not due.
  */
 function firstNoticeEntries(
-  subject: Pick<PullRequestNoticeSubject, "failing" | "ending">,
+  subject: Pick<PullRequestNoticeSubject, "failing" | "conflicting" | "ending">,
 ): readonly PullRequestNoticeEntry[] | undefined {
-  return subject.failing && !subject.ending ? [subject.failing] : undefined;
+  const first = dueEntry(subject);
+  return first && !subject.ending ? [first] : undefined;
 }
 
 /**
@@ -114,9 +141,9 @@ function firstNoticeEntries(
  */
 function postedNoticeEntries(
   notice: Pick<PullRequestNotice, "entries">,
-  subject: Pick<PullRequestNoticeSubject, "failing" | "fixed" | "ending">,
+  subject: NoticeFacts & Pick<PullRequestNoticeSubject, "ending">,
 ): readonly PullRequestNoticeEntry[] | undefined {
-  if (subject.ending === "repository" || (!subject.fixed && subject.ending)) return undefined;
+  if (subject.ending === "repository" || (!fixedEntry(subject) && subject.ending)) return undefined;
   return nextNoticeEntries(notice, subject);
 }
 
@@ -131,17 +158,44 @@ function unchanged(
 /** The entries the notice should show now; the stored ones when nothing new is true. */
 export function nextNoticeEntries(
   notice: Pick<PullRequestNotice, "entries">,
-  subject: Pick<PullRequestNoticeSubject, "failing" | "fixed">,
+  subject: NoticeFacts,
 ): readonly PullRequestNoticeEntry[] {
   const last = notice.entries.at(-1);
-  const next = subject.fixed ?? subject.failing;
+  const next = fixedEntry(subject) ?? dueEntry(subject);
   if (next === undefined) return notice.entries;
   if (last !== undefined && last.kind === next.kind && last.headSha === next.headSha) {
-    if (last.kind === "fixed") return notice.entries;
+    if (last.kind === "fixed" || last.kind === "mergeable") return notice.entries;
     if (next.kind === "ci_failed" && last.kind === "ci_failed" && sameChecks(last.checks, next.checks))
+      return notice.entries;
+    if (next.kind === "merge_conflict" && last.kind === "merge_conflict" && last.baseSha === next.baseSha)
       return notice.entries;
   }
   return [...notice.entries, next].slice(-PULL_REQUEST_NOTICE_ENTRY_LIMIT);
+}
+
+/**
+ * The pull requests whose merge-conflict comment, or a new entry of it, waits for a read of
+ * the head's checks: committed state asks for that write, and the read it rests on was made
+ * before `passStartedAt`, so the pass will not write it. At most `limit`, in the order a pass
+ * writes. The daemon reads these heads before its notice pass.
+ */
+export function conflictNoticesAwaitingRead(
+  repositories: Repositories,
+  passStartedAt: string,
+  limit = PULL_REQUEST_NOTICE_WRITE_LIMIT,
+): readonly Pick<PullRequestNoticeSubject, "repositoryId" | "pullRequestNumber">[] {
+  const awaiting: Pick<PullRequestNoticeSubject, "repositoryId" | "pullRequestNumber">[] = [];
+  for (const subject of repositories.pullRequestNoticeSubjects()) {
+    if (awaiting.length >= limit) break;
+    const conflict = subject.conflicting;
+    if (!conflict || conflict.observedAt >= passStartedAt) continue;
+    const notice = subject.notice;
+    const entries = notice?.state === "ACTIVE" ? postedNoticeEntries(notice, subject) : firstNoticeEntries(subject);
+    // The pass would write this conflict: a first comment, or an entry the comment does not have.
+    if (entries?.at(-1) === conflict)
+      awaiting.push({ repositoryId: subject.repositoryId, pullRequestNumber: subject.pullRequestNumber });
+  }
+  return awaiting;
 }
 
 export interface PullRequestNoticeOptions {
@@ -152,16 +206,22 @@ export interface PullRequestNoticeOptions {
   /** The authenticated account's stable user id, read only when a notice needs a write. */
   readonly publisherUserId: () => Promise<string>;
   readonly signal: AbortSignal;
+  /**
+   * When the daemon's pass began. A merge conflict counts only when its read was made since:
+   * a conflict an earlier pass read is not written about until a pass reads it again.
+   */
+  readonly conflictReadSince?: string;
   readonly writeLimit?: number;
   readonly logger?: StructuredLogger;
 }
 
 /**
- * One CI-failed notice pass over committed state. Nothing due means no GitHub call. Each
- * notice gets at most one write per pass, and a failed write waits for the next pass.
+ * One pass over committed state for both kinds of notice, CI failed and merge conflict.
+ * Nothing due means no GitHub call. Each notice gets at most one write per pass, the pass
+ * makes at most `writeLimit` of them, and a failed write waits for the next pass.
  */
 export async function processPullRequestNotices(options: PullRequestNoticeOptions): Promise<void> {
-  const { repositories, gateway, signal } = options;
+  const { repositories, gateway, signal, conflictReadSince } = options;
   const writeLimit = options.writeLimit ?? PULL_REQUEST_NOTICE_WRITE_LIMIT;
   const logger = options.logger ?? new StructuredLogger();
   let writes = 0;
@@ -193,8 +253,9 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
       return;
     }
     if (!notice) {
-      if (!subject.failing || subject.ending) return;
-      notice = repositories.createPullRequestNotice(subject.repositoryId, subject.pullRequestNumber, subject.failing);
+      const first = dueEntry(subject);
+      if (!first || subject.ending) return;
+      notice = repositories.createPullRequestNotice(subject.repositoryId, subject.pullRequestNumber, first);
       if (!notice) return;
     }
     if (notice.state === "POSTING") {
@@ -218,8 +279,11 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
       }
       if (!canCall()) return;
       const user = await publisherUserId();
-      const begun = repositories.beginPullRequestNoticePost(notice.id, user, (current) =>
-        unchanged(first, firstNoticeEntries(current)),
+      const begun = repositories.beginPullRequestNoticePost(
+        notice.id,
+        user,
+        (current) => unchanged(first, firstNoticeEntries(current)),
+        conflictReadSince,
       );
       if (!begun) return;
       const body = renderPullRequestNotice(begun);
@@ -249,8 +313,10 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
       return;
     if (!canCall()) return;
     const posted = notice;
-    const begun = repositories.beginPullRequestNoticePatch(notice.id, (current) =>
-      unchanged(entries, postedNoticeEntries(current.notice ?? posted, current)),
+    const begun = repositories.beginPullRequestNoticePatch(
+      notice.id,
+      (current) => unchanged(entries, postedNoticeEntries(current.notice ?? posted, current)),
+      conflictReadSince,
     );
     if (!begun || begun.commentId === undefined) return;
     const body = renderPullRequestNotice(begun);
@@ -266,7 +332,7 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
     repositories.completePullRequestNoticePatch(begun.id, sha256Hex(body));
   };
 
-  for (const subject of repositories.pullRequestNoticeSubjects()) {
+  for (const subject of repositories.pullRequestNoticeSubjects(conflictReadSince)) {
     if (signal.aborted) return;
     try {
       await handle(subject);

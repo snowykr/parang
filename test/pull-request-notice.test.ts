@@ -258,6 +258,52 @@ test.each([
   }
 });
 
+test("a head a review asked for by hand is queued for gets no CI-failed comment", async () => {
+  const w = world();
+  try {
+    w.request(7, head("a"));
+    w.repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      head("a"),
+      "FAILED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      undefined,
+      "manual",
+      false,
+      ["Test"],
+    );
+    expect(
+      w.database.sqlite
+        .query<{ state: string; request_authority: string }, []>("SELECT state, request_authority FROM review_jobs")
+        .all(),
+    ).toEqual([{ state: "QUEUED", request_authority: "manual" }]);
+    expect(w.repositories.dashboardStatus().cards.map((card) => card.kind)).toEqual(["QUEUED"]);
+    // Asked again later, the request is newer than the queued review, and the dashboard shows
+    // the request waiting on failed CI. The queued review still runs whatever CI says.
+    w.repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head("a"),
+      source: "poll",
+      requestedAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(w.repositories.dashboardStatus().cards).toMatchObject([{ kind: "CI_BLOCKED", ciStatus: "FAILED" }]);
+    expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
+    await w.pass();
+    expect(w.calls).toEqual([]);
+    expect(w.notices()).toEqual([]);
+  } finally {
+    w.database.close();
+  }
+});
+
 test("check names render inert inside <code>", async () => {
   const hostile = [
     "lint `rm -rf` **bold** [link](https://example.com)",
@@ -1189,11 +1235,11 @@ test("a rate-limited notice write waits for its own gate and never blocks discov
       ["Test"],
     );
     const signal = new AbortController().signal;
-    await runtime.processPullRequestNotices!(signal);
+    await runtime.processPullRequestNotices!(signal, new Date().toISOString());
     expect(calls).toEqual(["post"]);
     expect(runtime.rateLimitGate?.isBlocked()).toBeFalse();
     // The notice gate holds the next notice pass; discovery still lists.
-    await runtime.processPullRequestNotices!(signal);
+    await runtime.processPullRequestNotices!(signal, new Date().toISOString());
     await runtime.discoverOpenPullRequests!(repository);
     expect(calls).toEqual(["post", "list"]);
     expect(database.sqlite.query("SELECT state FROM pull_request_notices_v1").all()).toEqual([{ state: "POSTING" }]);
@@ -1268,7 +1314,7 @@ test("a PR already failing at the upgrade is commented on once a poll pass reads
       { status: "FAILED", failed_checks_json: null },
     ]);
     // Without names there is nothing true to say yet.
-    await runtime.processPullRequestNotices!(new AbortController().signal);
+    await runtime.processPullRequestNotices!(new AbortController().signal, new Date().toISOString());
     expect(posts).toEqual([]);
     expect(database.sqlite.query("SELECT id FROM pull_request_notices_v1").all()).toEqual([]);
 

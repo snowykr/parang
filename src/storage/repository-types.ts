@@ -804,7 +804,7 @@ export interface RepositoryInput {
   readonly requiredCiChecks?: readonly string[];
   /** New automatic self admission defaults ON; OFF leaves admitted work intact. */
   readonly autoSelfReview?: boolean;
-  /** CI-failed PR comments; display only, never review identity or scheduling. */
+  /** CI-failed and merge-conflict PR comments; display only, never review identity or scheduling. */
   readonly prNotices?: boolean;
 
   readonly reviewConfigId?: string;
@@ -1012,15 +1012,30 @@ export type PullRequestNoticeEntry =
       readonly checks: FailedCheckNames;
     }
   | {
+      readonly kind: "merge_conflict";
+      readonly headSha: string;
+      readonly baseSha: string;
+      readonly observedAt: string;
+    }
+  | {
       readonly kind: "fixed";
       readonly headSha: string;
       readonly snapshotId: string;
       readonly observedAt: string;
       /** Absent when the review of the passing head failed or was cancelled. */
       readonly review?: "queued" | "running" | "done";
+    }
+  | {
+      /** GitHub reported no merge conflict on this head; ends a merge-conflict notice like `fixed`. */
+      readonly kind: "mergeable";
+      readonly headSha: string;
+      readonly observedAt: string;
     };
 
 export type PullRequestNoticeState = "PENDING" | "POSTING" | "ACTIVE" | "RESOLVED" | "ABANDONED";
+
+/** What a notice reports; also the kind of the entry that starts it. */
+export type PullRequestNoticeKind = "ci_failed" | "merge_conflict";
 
 /** An open PR notice: one editable issue comment per pull request and kind. */
 export interface PullRequestNotice {
@@ -1029,7 +1044,7 @@ export interface PullRequestNotice {
   readonly owner: string;
   readonly name: string;
   readonly pullRequestNumber: number;
-  readonly kind: "ci_failed";
+  readonly kind: PullRequestNoticeKind;
   readonly state: PullRequestNoticeState;
   readonly entries: readonly PullRequestNoticeEntry[];
   readonly commentId?: number;
@@ -1037,20 +1052,43 @@ export interface PullRequestNotice {
   readonly appliedBodyDigest?: string;
 }
 
-/** What committed state says about one pull request's CI-failed notice. */
+/**
+ * What committed state says about one pull request's notice of one kind. A subject carries
+ * only the facts of its kind: `failing` for `ci_failed`, `conflicting` and `mergeable` for
+ * `merge_conflict`; `fixed` and `ending` are judged alike for both.
+ */
 export interface PullRequestNoticeSubject {
   readonly repositoryId: string;
   readonly owner: string;
   readonly name: string;
   readonly pullRequestNumber: number;
+  readonly kind: PullRequestNoticeKind;
   readonly notice?: PullRequestNotice;
-  /** The dashboard's CI failed card holds for a waiting request, with at least one failing name. */
+  /**
+   * The dashboard's CI failed card holds for a waiting request, with at least one failing name,
+   * and no review asked for by hand is queued or running for the request's head.
+   */
   readonly failing?: Extract<PullRequestNoticeEntry, { kind: "ci_failed" }>;
+  /**
+   * The dashboard's CONFLICTING card holds for a waiting request, and the read that stored
+   * the conflict also read the head's checks and found none at all. Nothing stored since says
+   * otherwise: the pull request's latest snapshot is of that head, `PENDING` with nothing
+   * running and no workflow waiting for approval. For a daemon pass, that read was made in
+   * the pass itself. The card under
+   * the tag must be the request waiting for CI, not a review already queued, and no review
+   * asked for by hand is queued or running for the request's head.
+   */
+  readonly conflicting?: Extract<PullRequestNoticeEntry, { kind: "merge_conflict" }>;
   /**
    * The head last asked for passed with nothing running, and a review exists for it, both
    * under the repository's current review policy.
    */
   readonly fixed?: Extract<PullRequestNoticeEntry, { kind: "fixed" }>;
+  /**
+   * The committed, still current display observation of the head last asked for is an explicit
+   * `MERGEABLE` read. A display row that is cleared, invalidated or expired says nothing.
+   */
+  readonly mergeable?: Extract<PullRequestNoticeEntry, { kind: "mergeable" }>;
   /**
    * Tracking stops without an edit. `repository`: removed, off, unlisted, switch off or CI no
    * longer required; it outranks `fixed`. `pull_request`: closed, no open request, or stopped.
@@ -1103,6 +1141,11 @@ export interface WaitingMergeabilityObservation {
   readonly baseSha: string | null;
   readonly mergeability: string | null;
   readonly observedAt: string;
+  /**
+   * The same read also read the head's checks and GitHub reported none at all. Left out by a
+   * read of the pull request alone, and by a read that found any check, whatever its state.
+   */
+  readonly noChecks?: boolean;
 }
 
 export interface DashboardConflictingCard extends DashboardCardBase {

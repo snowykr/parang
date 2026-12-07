@@ -40,6 +40,7 @@ import type {
   PullRequestNotice,
   PullRequestNoticeDecision,
   PullRequestNoticeEntry,
+  PullRequestNoticeKind,
   PullRequestNoticeState,
   PullRequestNoticeSubject,
   RetryReviewOutcome,
@@ -130,6 +131,13 @@ type MergeabilityDisplayRow = {
   commit_order: number | null;
   changed_at: string | null;
   expires_at: string | null;
+  /** 1 when the committed observation was an explicit MERGEABLE read; an invalidation leaves it behind. */
+  mergeable: number;
+  /**
+   * 1 when the committed observation is a conflict whose read also read the head's checks and
+   * found none at all; an invalidation leaves it behind.
+   */
+  no_checks: number;
 };
 
 /** A closed display slot allowlist: never replace execution, owner decisions,
@@ -186,6 +194,7 @@ type PullRequestNoticeRow = {
   owner: string;
   name: string;
   pull_request_number: number;
+  kind: PullRequestNoticeKind;
   state: PullRequestNoticeState;
   entries_json: string;
   comment_id: number | null;
@@ -200,7 +209,7 @@ function mapPullRequestNotice(row: PullRequestNoticeRow): PullRequestNotice {
     owner: row.owner,
     name: row.name,
     pullRequestNumber: row.pull_request_number,
-    kind: "ci_failed",
+    kind: row.kind,
     state: row.state,
     entries: JSON.parse(row.entries_json) as PullRequestNoticeEntry[],
     ...(row.comment_id === null ? {} : { commentId: row.comment_id }),
@@ -210,7 +219,7 @@ function mapPullRequestNotice(row: PullRequestNoticeRow): PullRequestNotice {
 }
 
 const PULL_REQUEST_NOTICE_SELECT = `SELECT notices.id, notices.repository_id, repositories.owner, repositories.name,
-  notices.pull_request_number, notices.state, notices.entries_json, notices.comment_id, notices.publisher_user_id,
+  notices.pull_request_number, notices.kind, notices.state, notices.entries_json, notices.comment_id, notices.publisher_user_id,
   notices.applied_body_digest
   FROM pull_request_notices_v1 AS notices JOIN repositories ON repositories.id = notices.repository_id`;
 
@@ -563,6 +572,8 @@ export interface CiObservationAdmissionInput {
 
 export interface CiObservationAdmissionOutcome {
   readonly job: ReviewJob | null;
+  /** The observation's CI cursor was no longer current, so nothing of it was stored. */
+  readonly stale?: true;
 }
 
 /** The least wait before a review deferred by a failure before its publication intent runs again. */
@@ -4041,7 +4052,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     pullRequestNumber: number,
     headSha: string,
   ): WaitingMergeabilityAuthority | undefined {
-    const card = this.readDashboardStatus(false).cards.find(
+    // Every open request, as the notice pass reads them: a conflict notice needs the display
+    // of a waiting head whether or not the dashboard's page shows its request.
+    const card = this.readDashboardStatus(false, true).cards.find(
       (candidate) =>
         candidate.repositoryId === repositoryId &&
         candidate.pullRequestNumber === pullRequestNumber &&
@@ -4053,7 +4066,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   listWaitingMergeabilityCandidates(limit = 25): readonly WaitingMergeabilityAuthority[] {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("mergeability candidate limit must be positive");
     const at = Date.now();
-    const candidates = this.readDashboardStatus(false).cards.flatMap((card) => {
+    const candidates = this.readDashboardStatus(false, true).cards.flatMap((card) => {
       const authority = this.waitingMergeabilityAuthorityForCard(card);
       if (!authority) return [];
       const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber)!;
@@ -4095,7 +4108,8 @@ export class RepositoryWork extends RepositoryLifecycle {
   /**
    * `lifetimeMs` is how long the committed observation stays current, counted from its
    * read (`waitingMergeabilityLifetimeMs` of the caller's reconciliation cadence). The
-   * read itself must still be fresh now, whatever the lifetime.
+   * read itself must still be fresh now, whatever the lifetime: a conflict that is not
+   * is not committed, and a `MERGEABLE` read that is not is committed as a plain clear.
    */
   commitWaitingMergeabilityIfCurrent(
     authority: WaitingMergeabilityAuthority,
@@ -4120,21 +4134,42 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (baseSha === undefined || (baseSha !== null && authority.baseSha !== null && baseSha !== authority.baseSha))
         return "stale";
       const conflicting = observation.mergeability === "CONFLICTING" && baseSha !== null;
-      if (conflicting && !mergeabilityDisplayFresh(observation.observedAt, Date.now())) return "stale";
+      const fresh = mergeabilityDisplayFresh(observation.observedAt, Date.now());
+      if (conflicting && !fresh) return "stale";
       return this.writeWaitingMergeabilityDisplay(
         authority,
         conflicting ? baseSha : null,
         conflicting,
         new Date(observation.observedAt).toISOString(),
         lifetimeMs,
+        observation.mergeability === "MERGEABLE" && fresh,
+        conflicting && observation.noChecks === true,
       );
     });
   }
 
-  clearWaitingMergeabilityIfCurrent(authority: WaitingMergeabilityAuthority, lifetimeMs?: number): "applied" | "stale" {
+  /**
+   * `mergeableObservedAt` is the time of the read when GitHub explicitly reported the head
+   * `MERGEABLE`: the clear then records that read. Left out, or no longer fresh, the clear
+   * says nothing about why the conflict is not shown.
+   */
+  clearWaitingMergeabilityIfCurrent(
+    authority: WaitingMergeabilityAuthority,
+    lifetimeMs?: number,
+    mergeableObservedAt?: string,
+  ): "applied" | "stale" {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
-      return this.writeWaitingMergeabilityDisplay(authority, null, false, now(), lifetimeMs);
+      const mergeable = mergeableObservedAt !== undefined && mergeabilityDisplayFresh(mergeableObservedAt, Date.now());
+      return this.writeWaitingMergeabilityDisplay(
+        authority,
+        null,
+        false,
+        mergeable ? new Date(mergeableObservedAt).toISOString() : now(),
+        lifetimeMs,
+        mergeable,
+        false,
+      );
     });
   }
 
@@ -4144,6 +4179,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     conflicting: boolean,
     observedAt: string,
     lifetimeMs: number | undefined,
+    mergeable: boolean,
+    noChecks: boolean,
   ): "applied" | "stale" {
     const previous = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
     if (!previous) return "stale";
@@ -4158,7 +4195,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.sqlite
       .query(`UPDATE pull_request_mergeability_display_v1 SET
       display_cursor = lower(hex(randomblob(16))), authority_digest = ?, head_sha = ?, base_sha = ?,
-      mergeability = ?, observed_at = ?, committed_at = ?, changed_at = ?, expires_at = ?,
+      mergeability = ?, observed_at = ?, committed_at = ?, changed_at = ?, expires_at = ?, mergeable = ?, no_checks = ?,
       commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
       WHERE repository_id = ? AND pull_request_number = ? AND display_cursor IS ?`)
       .run(
@@ -4169,8 +4206,10 @@ export class RepositoryWork extends RepositoryLifecycle {
         observedAt,
         timestamp,
         changedAt,
-        // Written on every commit, so a value an invalidation left behind never outlives it.
+        // All written on every commit, so a value an invalidation left behind never outlives it.
         lifetimeMs === undefined ? null : new Date(Date.parse(observedAt) + lifetimeMs).toISOString(),
+        mergeable ? 1 : 0,
+        noChecks ? 1 : 0,
         authority.repositoryId,
         authority.pullRequestNumber,
         authority.expectedDisplayCursor,
@@ -4217,48 +4256,75 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
-   * Every pull request whose CI-failed notice is open or due, judged from committed state
-   * only. Notices report state; nothing here grants or revokes review authority.
+   * Every pull request and notice kind whose notice is open or due, judged from committed
+   * state only. Notices report state; nothing here grants or revokes review authority.
+   * `conflictReadSince` is when the daemon's pass began: a conflict read before it is not due.
    */
-  pullRequestNoticeSubjects(): readonly PullRequestNoticeSubject[] {
-    return this.derivePullRequestNoticeSubjects();
+  pullRequestNoticeSubjects(conflictReadSince?: string): readonly PullRequestNoticeSubject[] {
+    return this.derivePullRequestNoticeSubjects(undefined, conflictReadSince);
   }
 
-  /** `only` narrows the result to one pull request; the committed state read is the same. */
-  private derivePullRequestNoticeSubjects(only?: {
-    readonly repositoryId: string;
-    readonly pullRequestNumber: number;
-  }): readonly PullRequestNoticeSubject[] {
+  /** `only` narrows the result to one pull request and kind; the committed state read is the same. */
+  private derivePullRequestNoticeSubjects(
+    only?: {
+      readonly repositoryId: string;
+      readonly pullRequestNumber: number;
+      readonly kind: PullRequestNoticeKind;
+    },
+    conflictReadSince?: string,
+  ): readonly PullRequestNoticeSubject[] {
     const notices = this.database.sqlite
       .query<PullRequestNoticeRow, []>(
         `${PULL_REQUEST_NOTICE_SELECT} WHERE notices.state IN ('PENDING','POSTING','ACTIVE') ORDER BY notices.rowid`,
       )
       .all()
       .map(mapPullRequestNotice);
-    const keyOf = (repositoryId: string, pullRequestNumber: number) => `${repositoryId}:${pullRequestNumber}`;
+    const keyOf = (repositoryId: string, pullRequestNumber: number, kind: PullRequestNoticeKind) =>
+      `${repositoryId}:${pullRequestNumber}:${kind}`;
     const subjects = new Map<
       string,
-      { repositoryId: string; pullRequestNumber: number; notice?: PullRequestNotice; failingCardHead?: string }
+      {
+        repositoryId: string;
+        pullRequestNumber: number;
+        kind: PullRequestNoticeKind;
+        notice?: PullRequestNotice;
+        failingCardHead?: string;
+        conflictingCard?: DashboardConflictingCard;
+      }
     >();
     for (const notice of notices)
-      subjects.set(keyOf(notice.repositoryId, notice.pullRequestNumber), {
+      subjects.set(keyOf(notice.repositoryId, notice.pullRequestNumber, notice.kind), {
         repositoryId: notice.repositoryId,
         pullRequestNumber: notice.pullRequestNumber,
+        kind: notice.kind,
         notice,
       });
+    const cardSubject = (card: DashboardCard, kind: PullRequestNoticeKind) => {
+      const key = keyOf(card.repositoryId, card.pullRequestNumber, kind);
+      const subject = subjects.get(key) ?? {
+        repositoryId: card.repositoryId,
+        pullRequestNumber: card.pullRequestNumber,
+        kind,
+      };
+      subjects.set(key, subject);
+      return subject;
+    };
     for (const card of this.readDashboardStatus(false, true).cards) {
-      if (!ciFailedNoticeCard(card)) continue;
-      const key = keyOf(card.repositoryId, card.pullRequestNumber);
-      subjects.set(key, {
-        ...(subjects.get(key) ?? { repositoryId: card.repositoryId, pullRequestNumber: card.pullRequestNumber }),
-        failingCardHead: card.headSha,
-      });
+      if (ciFailedNoticeCard(card)) cardSubject(card, "ci_failed").failingCardHead = card.headSha;
+      // The dashboard's own predicate, applied to the card it would replace, and only where
+      // that card is a request waiting for CI: a review already queued (one asked for by hand
+      // runs whatever CI says) is not kept waiting by the conflict.
+      const shown = this.mergeabilityDisplayCard(card);
+      if (shown.kind === "CONFLICTING" && card.kind === "REQUESTED_AWAITING_CI")
+        cardSubject(card, "merge_conflict").conflictingCard = shown;
     }
     const results: PullRequestNoticeSubject[] = [];
     for (const subject of subjects.values()) {
       if (
         only !== undefined &&
-        (subject.repositoryId !== only.repositoryId || subject.pullRequestNumber !== only.pullRequestNumber)
+        (subject.repositoryId !== only.repositoryId ||
+          subject.pullRequestNumber !== only.pullRequestNumber ||
+          subject.kind !== only.kind)
       )
         continue;
       const repository = this.database.sqlite
@@ -4290,6 +4356,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                   head_sha: string;
                   status: CiStatus;
                   running: number;
+                  ci_approval_waiting: number;
                   observed_at: string;
                   failed_checks_json: string | null;
                   review_config_id: string | null;
@@ -4297,7 +4364,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                 },
                 [string]
               >(
-                "SELECT id, head_sha, status, running, observed_at, failed_checks_json, review_config_id, policy_digest FROM ci_snapshots WHERE id = ?",
+                "SELECT id, head_sha, status, running, ci_approval_waiting, observed_at, failed_checks_json, review_config_id, policy_digest FROM ci_snapshots WHERE id = ?",
               )
               .get(cursor);
       // The row keeps its head when the request is cleared, so it still names the head last asked for.
@@ -4313,10 +4380,20 @@ export class RepositoryWork extends RepositoryLifecycle {
         repository.pr_notices === 1 &&
         repository.require_passed_ci === 1;
       const checks = latest ? parseFailedCheckNames(latest.failed_checks_json) : undefined;
+      // A review asked for by hand runs whatever CI says. While one is queued or running for
+      // the request's head, "the requested review waits" is not said, whichever card shows.
+      const handReview =
+        request !== null &&
+        this.database.sqlite
+          .query<{ id: string }, [string, number, string]>(
+            "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND request_authority = 'manual' AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
+          )
+          .get(subject.repositoryId, subject.pullRequestNumber, request.head_sha) !== null;
       const failing =
         switchedOn &&
         latest &&
         request &&
+        !handReview &&
         checks !== undefined &&
         subject.failingCardHead !== undefined &&
         subject.failingCardHead.toLowerCase() === request.head_sha.toLowerCase() &&
@@ -4331,11 +4408,45 @@ export class RepositoryWork extends RepositoryLifecycle {
               checks,
             }
           : undefined;
-      if (!subject.notice && !failing) continue;
+      const conflict = subject.conflictingCard;
+      const display =
+        subject.kind === "merge_conflict"
+          ? this.readMergeabilityDisplay(subject.repositoryId, subject.pullRequestNumber)
+          : null;
+      // GitHub runs no pull request workflows while the conflict lasts, so the comment is due
+      // only when one read saw both: the conflict, and no check at all on the head. The display
+      // row says so. A row a read of the pull request alone committed does not, and neither
+      // does one whose read found any check, whatever its state. The latest snapshot must
+      // still agree: a later read that found checks, or workflows waiting for a maintainer's
+      // approval, says otherwise. And the read belongs to the pass that writes: a row can
+      // outlive the pass that committed it, and no pass has to read a waiting head again.
+      const conflicting =
+        switchedOn &&
+        request &&
+        !handReview &&
+        conflict !== undefined &&
+        conflict.headSha.toLowerCase() === request.head_sha.toLowerCase() &&
+        display?.no_checks === 1 &&
+        (conflictReadSince === undefined || conflict.mergeabilityObservedAt >= conflictReadSince) &&
+        latest &&
+        latest.head_sha.toLowerCase() === request.head_sha.toLowerCase() &&
+        latest.status === "PENDING" &&
+        latest.running === 0 &&
+        latest.ci_approval_waiting === 0
+          ? {
+              kind: "merge_conflict" as const,
+              headSha: request.head_sha.toLowerCase(),
+              baseSha: conflict.baseSha,
+              observedAt: conflict.mergeabilityObservedAt,
+            }
+          : undefined;
+      // The card that starts a subject is of its kind, so at most one of the two is set.
+      const due = failing ?? conflicting;
+      if (!subject.notice && !due) continue;
       if (
         !subject.notice &&
-        failing &&
-        this.pullRequestNoticeReported(subject.repositoryId, subject.pullRequestNumber, failing.headSha)
+        due &&
+        this.pullRequestNoticeReported(subject.repositoryId, subject.pullRequestNumber, due)
       )
         continue;
       // The gates `failing` gets from its card: the head last asked for, under the current review policy.
@@ -4381,6 +4492,18 @@ export class RepositoryWork extends RepositoryLifecycle {
               ...(review === undefined ? {} : { review }),
             }
           : undefined;
+      // Only an explicit MERGEABLE read of the head last asked for counts, and only for as long
+      // as the dashboard would count a conflict read at the same time. An invalidation clears
+      // the row's head and time and leaves the flag, so the head is what proves a commit.
+      const mergeable =
+        display &&
+        requested &&
+        display.mergeable === 1 &&
+        display.observed_at !== null &&
+        mergeabilityDisplayCurrent(display, Date.now()) &&
+        display.head_sha === requested.head_sha.toLowerCase()
+          ? { kind: "mergeable" as const, headSha: display.head_sha, observedAt: display.observed_at }
+          : undefined;
       const ending = !switchedOn
         ? ("repository" as const)
         : !request ||
@@ -4394,9 +4517,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         owner: repository.owner,
         name: repository.name,
         pullRequestNumber: subject.pullRequestNumber,
+        kind: subject.kind,
         ...(subject.notice === undefined ? {} : { notice: subject.notice }),
         ...(failing === undefined ? {} : { failing }),
+        ...(conflicting === undefined ? {} : { conflicting }),
         ...(fixed === undefined ? {} : { fixed }),
+        ...(mergeable === undefined ? {} : { mergeable }),
         ...(ending === undefined ? {} : { ending }),
       });
     }
@@ -4404,35 +4530,42 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
-   * A closed notice whose last entry already reports this head's failure keeps it from being
-   * posted again (a deleted or refused comment stays deleted). A notice that never got to
-   * GitHub does not count: one that stopped being due, or one closed before its first POST
-   * was reserved (no publisher recorded).
+   * A closed notice whose last entry already reports this failure of the head, or this
+   * conflict of the head with the base, keeps it from being posted again (a deleted or refused
+   * comment stays deleted). A notice that never got to GitHub does not count: one that stopped
+   * being due, or one closed before its first POST was reserved (no publisher recorded).
    */
-  private pullRequestNoticeReported(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
+  private pullRequestNoticeReported(
+    repositoryId: string,
+    pullRequestNumber: number,
+    entry: Extract<PullRequestNoticeEntry, { kind: PullRequestNoticeKind }>,
+  ): boolean {
     const newest = this.database.sqlite
       .query<
         { entries_json: string; closed_reason: string | null; publisher_user_id: string | null },
-        [string, number]
+        [string, number, string]
       >(
-        "SELECT entries_json, closed_reason, publisher_user_id FROM pull_request_notices_v1 WHERE repository_id = ? AND pull_request_number = ? AND kind = 'ci_failed' ORDER BY rowid DESC LIMIT 1",
+        "SELECT entries_json, closed_reason, publisher_user_id FROM pull_request_notices_v1 WHERE repository_id = ? AND pull_request_number = ? AND kind = ? ORDER BY rowid DESC LIMIT 1",
       )
-      .get(repositoryId, pullRequestNumber);
+      .get(repositoryId, pullRequestNumber, entry.kind);
     if (!newest || newest.closed_reason === "not_due" || newest.publisher_user_id === null) return false;
     const last = (JSON.parse(newest.entries_json) as PullRequestNoticeEntry[]).at(-1);
-    return last?.kind === "ci_failed" && last.headSha === headSha.toLowerCase();
+    const baseOf = (reported: PullRequestNoticeEntry) =>
+      reported.kind === "merge_conflict" ? reported.baseSha : undefined;
+    return last?.kind === entry.kind && last.headSha === entry.headSha && baseOf(last) === baseOf(entry);
   }
 
   /**
-   * What `decide` makes of the notice's pull request as committed state is now. A reservation
-   * calls it inside its own transaction, so no write is reserved for a reason that a change
-   * since the pass read its subjects has already taken away.
+   * What `decide` makes of the notice's pull request as committed state is now, judged as a
+   * notice of its own kind. A reservation calls it inside its own transaction, so no write is
+   * reserved for a reason that a change since the pass read its subjects has already taken away.
    */
   private decidePullRequestNoticeEntries(
     notice: PullRequestNotice,
     decide: PullRequestNoticeDecision,
+    conflictReadSince: string | undefined,
   ): readonly PullRequestNoticeEntry[] | undefined {
-    const [subject] = this.derivePullRequestNoticeSubjects(notice);
+    const [subject] = this.derivePullRequestNoticeSubjects(notice, conflictReadSince);
     return subject === undefined ? undefined : decide(subject);
   }
 
@@ -4444,13 +4577,14 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /**
-   * Records a notice that is due but not yet sent; undefined when the pull request already
-   * has an open one. Nothing reaches GitHub from here: the POST is reserved separately.
+   * Records a notice that is due but not yet sent, of the kind of its first entry; undefined
+   * when the pull request already has an open one of that kind. Nothing reaches GitHub from
+   * here: the POST is reserved separately.
    */
   createPullRequestNotice(
     repositoryId: string,
     pullRequestNumber: number,
-    entry: Extract<PullRequestNoticeEntry, { kind: "ci_failed" }>,
+    entry: Extract<PullRequestNoticeEntry, { kind: PullRequestNoticeKind }>,
   ): PullRequestNotice | undefined {
     return this.database.transaction(() => {
       const id = randomUUID();
@@ -4458,9 +4592,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       const inserted = this.database.sqlite
         .query(
           `INSERT INTO pull_request_notices_v1 (id, repository_id, pull_request_number, kind, state, entries_json, created_at, updated_at)
-          VALUES (?, ?, ?, 'ci_failed', 'PENDING', ?, ?, ?) ON CONFLICT DO NOTHING`,
+          VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?) ON CONFLICT DO NOTHING`,
         )
-        .run(id, repositoryId, pullRequestNumber, JSON.stringify([entry]), timestamp, timestamp);
+        .run(id, repositoryId, pullRequestNumber, entry.kind, JSON.stringify([entry]), timestamp, timestamp);
       return inserted.changes === 1 ? this.pullRequestNotice(id) : undefined;
     });
   }
@@ -4474,11 +4608,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     id: string,
     publisherUserId: string,
     decide: PullRequestNoticeDecision,
+    conflictReadSince?: string,
   ): PullRequestNotice | undefined {
     return this.database.transaction(() => {
       const notice = this.pullRequestNotice(id);
       if (!notice || (notice.state !== "PENDING" && notice.state !== "POSTING")) return undefined;
-      const entries = this.decidePullRequestNoticeEntries(notice, decide);
+      const entries = this.decidePullRequestNoticeEntries(notice, decide, conflictReadSince);
       if (entries === undefined) return undefined;
       this.database.sqlite
         .query(
@@ -4501,11 +4636,15 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Stores the entries a PATCH is about to apply, chosen as `beginPullRequestNoticePost` chooses them. */
-  beginPullRequestNoticePatch(id: string, decide: PullRequestNoticeDecision): PullRequestNotice | undefined {
+  beginPullRequestNoticePatch(
+    id: string,
+    decide: PullRequestNoticeDecision,
+    conflictReadSince?: string,
+  ): PullRequestNotice | undefined {
     return this.database.transaction(() => {
       const notice = this.pullRequestNotice(id);
       if (!notice || notice.state !== "ACTIVE") return undefined;
-      const entries = this.decidePullRequestNoticeEntries(notice, decide);
+      const entries = this.decidePullRequestNoticeEntries(notice, decide, conflictReadSince);
       if (entries === undefined) return undefined;
       this.database.sqlite
         .query("UPDATE pull_request_notices_v1 SET entries_json = ?, updated_at = ? WHERE id = ?")
@@ -4519,7 +4658,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => {
       const notice = this.pullRequestNotice(id);
       if (!notice || notice.state !== "ACTIVE") return false;
-      const resolved = notice.entries.at(-1)?.kind === "fixed";
+      const last = notice.entries.at(-1)?.kind;
+      const resolved = last === "fixed" || last === "mergeable";
       const timestamp = now();
       this.database.sqlite
         .query(
@@ -6015,7 +6155,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.ciSnapshotCursor !== undefined &&
         this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
       )
-        return { job: null };
+        return { job: null, stale: true };
       const repository =
         this.getEnabledRepository(input.repositoryId) ??
         (this.hasLiveAutoSelfReview(input.repositoryId, input.pullRequestNumber, input.headSha)
@@ -6262,14 +6402,20 @@ export class RepositoryWork extends RepositoryLifecycle {
    * With `unchangedFailedObservedAfter`, a head whose latest observation is a failure
    * with nothing running, unchanged from the observation before it and made after
    * that time, is left out, so it yields its place in the window until then.
+   * With `only`, the observations of those pull requests and no others.
    */
   listPendingCiObservations(
     limit = REVIEW_REQUEST_RECONCILIATION_LIMIT,
     pollableOnly = false,
     unchangedFailedObservedAfter?: string,
+    only?: readonly Pick<PendingCiObservation, "repositoryId" | "pullRequestNumber">[],
   ): readonly PendingCiObservation[] {
     if (!Number.isSafeInteger(limit) || limit < 1)
       throw new TypeError("pending CI observation limit must be a positive safe integer");
+    const wanted =
+      only === undefined
+        ? null
+        : JSON.stringify(only.map(({ repositoryId, pullRequestNumber }) => `${repositoryId}:${pullRequestNumber}`));
     const rows = this.database.sqlite
       .query<
         {
@@ -6283,7 +6429,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           auto_self_review_user_id: string | null;
           auto_self_review_host: string | null;
         },
-        [number, string | null, string | null, number]
+        [number, string | null, string | null, string | null, string | null, number]
       >(`WITH latest_ci_by_pr AS (
       SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
       FROM ci_snapshots GROUP BY repository_id, pull_request_number
@@ -6345,11 +6491,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           WHERE previous.repository_id = current.repository_id AND previous.pull_request_number = current.pull_request_number
             AND previous.head_sha = current.head_sha AND previous.rowid < current.rowid
           ORDER BY previous.rowid DESC LIMIT 1))
+      AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(?) AS wanted
+        WHERE wanted.value = current.repository_id || ':' || current.pull_request_number))
     ORDER BY authorities.review_request_at IS NULL, current.rowid LIMIT ?`)
       .all(
         pollableOnly ? 1 : 0,
         unchangedFailedObservedAfter ?? null,
         unchangedFailedObservedAfter ?? null,
+        wanted,
+        wanted,
         Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT),
       );
     return rows

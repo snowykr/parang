@@ -28,7 +28,12 @@ const COMPLETED_REVIEW_DISPLAY_TRIGGERS = [
   "completed_review_snapshots_mergeability_display_insert",
   "completed_review_snapshots_mergeability_display_delete",
 ] as const;
-/** Undoes migration 104 on a database at today's schema: migration 100's two triggers back, the expiry column gone. */
+/** Undoes migration 105 on a database at today's schema: its two notice flags gone. */
+const UNDO_V105_SQL = [
+  "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN no_checks;",
+  "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN mergeable;",
+].join("\n");
+/** Undoes migration 104 on a database at schema 104: migration 100's two triggers back, the expiry column gone. */
 const UNDO_V104_SQL = [
   ...COMPLETED_REVIEW_DISPLAY_TRIGGERS.map((name) => {
     const original = migrations
@@ -2139,9 +2144,10 @@ test("v101 keeps only the first and last row of each run of identical completed-
         );
       before = readers(seeded);
       expect(readers(seeded)).toEqual(before);
-      // The seeded history is a v100 database: v101 has no DDL; undo v102's, v103's and v104's objects.
+      // The seeded history is a v100 database: v101 has no DDL; undo the objects of v102 to v105.
       seeded.sqlite.exec(
-        `${UNDO_V104_SQL}
+        `${UNDO_V105_SQL}
+        ${UNDO_V104_SQL}
         DROP TABLE pull_request_notices_v1; ALTER TABLE repositories DROP COLUMN pr_notices;
         ALTER TABLE ci_snapshots DROP COLUMN failed_checks_json; ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting;
         DELETE FROM schema_migrations WHERE version >= 101`,
@@ -2256,7 +2262,8 @@ test("v101 keeps an observation that differs in one field from its neighbours an
       row("rowid-1", 200, "2026-11-01T00:02:00.000Z", approved);
       row("rowid-2", 200, "2026-11-01T00:01:00.000Z", approved);
       seeded.sqlite.exec(
-        `${UNDO_V104_SQL}
+        `${UNDO_V105_SQL}
+        ${UNDO_V104_SQL}
         DROP TABLE pull_request_notices_v1; ALTER TABLE repositories DROP COLUMN pr_notices;
         ALTER TABLE ci_snapshots DROP COLUMN failed_checks_json; ALTER TABLE ci_snapshots DROP COLUMN ci_approval_waiting;
         DELETE FROM schema_migrations WHERE version >= 101`,
@@ -2381,8 +2388,11 @@ test("v104 leaves existing display rows without an expiry and makes only the com
       expect(sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
         version: SCHEMA_VERSION,
       });
-      expect(columns(sqlite)).toEqual([...columnsBefore, "expires_at"]);
-      expect(display(sqlite)).toEqual(displayBefore.map((row) => ({ ...row, expires_at: null })));
+      // Migration 105 then adds its two flags, 0 on every existing row.
+      expect(columns(sqlite)).toEqual([...columnsBefore, "expires_at", "mergeable", "no_checks"]);
+      expect(display(sqlite)).toEqual(
+        displayBefore.map((row) => ({ ...row, expires_at: null, mergeable: 0, no_checks: 0 })),
+      );
 
       // Only the two triggers changed, and only by their condition.
       const triggersAfter = triggers(sqlite);
@@ -2489,7 +2499,7 @@ test("v104 leaves existing display rows without an expiry and makes only the com
       expect(sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
 
       // The undo that the fixtures of older schemas apply restores v103's triggers and columns.
-      sqlite.exec(UNDO_V104_SQL);
+      sqlite.exec(`${UNDO_V105_SQL}\n${UNDO_V104_SQL}`);
       expect(columns(sqlite)).toEqual(columnsBefore);
       const normalized = (map: Map<string, string>) =>
         [...map].map(([name, sql]) => [name, sql.replace(/\s+/g, " ")]).sort();
