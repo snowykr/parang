@@ -37,6 +37,12 @@ export interface RemoteReviewDelivery {
   readonly resultDigest: string;
 }
 
+export type RemoteReviewNegativeOutcome =
+  | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
+  | { readonly kind: "pr_checkout_rejected"; readonly reason: string }
+  | { readonly kind: "analysis_process_failed"; readonly reason: string }
+  | { readonly kind: "environment_fault"; readonly reason: string };
+
 export type RemoteReviewOutcome =
   | {
       readonly kind: "analysis_completed";
@@ -44,10 +50,7 @@ export type RemoteReviewOutcome =
       readonly result: ReviewAgentResult;
       readonly delivery: RemoteReviewDelivery;
     }
-  | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
-  | { readonly kind: "pr_checkout_rejected"; readonly reason: string }
-  | { readonly kind: "analysis_process_failed"; readonly reason: string }
-  | { readonly kind: "environment_fault"; readonly reason: string };
+  | RemoteReviewNegativeOutcome;
 
 export class RemoteReviewEnvironmentError extends Error {
   readonly code = "compute_environment_fault";
@@ -107,7 +110,11 @@ export async function prepareRemoteReviewEvidence(input: {
 /** The persistent coordinator owns cancellation, journal reconciliation and reservation custody. */
 export interface RemoteReviewCompute {
   execute(input: RemoteReviewComputeInput): Promise<RemoteReviewOutcome>;
-  /** Called only after canonical publication seal AND exact result receipt are durable. Does not release a lane. */
+  /**
+   * Success only: requires canonical publication seal AND exact result receipt.
+   * Negative delivery is retired internally after its separate durable receipt.
+   * Does not release a lane.
+   */
   acknowledge(delivery: RemoteReviewDelivery): Promise<void>;
   /** Prove controller source processes drained before releasing the evidence pin. */
   waitForAttemptPreparation(attemptId: string): Promise<void>;

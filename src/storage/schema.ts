@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 106;
+export const SCHEMA_VERSION = 107;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
@@ -3965,6 +3965,29 @@ CREATE UNIQUE INDEX remote_worktree_custody_release ON remote_worktree_custody(r
 CREATE INDEX remote_worktree_custody_pending_release ON remote_worktree_custody(state,release_request_id);
 ALTER TABLE review_runs ADD COLUMN environment_id TEXT REFERENCES compute_environments(id);
 UPDATE review_runs SET environment_id = 'local';
+`,
+  },
+  {
+    version: 107,
+    sql: `
+-- A negative receipt is ACK/recovery evidence only, never success acceptance or physical drain proof.
+-- Historical failures cannot supply authenticated result identity; deliberately do not backfill them.
+CREATE TABLE compute_negative_result_receipts (
+  claim_token TEXT PRIMARY KEY REFERENCES compute_environment_reservations(claim_token) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id) ON DELETE RESTRICT CHECK (environment_id <> 'local'),
+  agent_id TEXT NOT NULL CHECK (length(agent_id) BETWEEN 1 AND 255),
+  agent_incarnation TEXT NOT NULL CHECK (length(agent_incarnation) BETWEEN 1 AND 255),
+  descriptor_digest TEXT NOT NULL CHECK (length(descriptor_digest) = 64 AND descriptor_digest NOT GLOB '*[^0-9a-f]*'),
+  result_digest TEXT NOT NULL CHECK (length(result_digest) = 64 AND result_digest NOT GLOB '*[^0-9a-f]*'),
+  outcome_json TEXT NOT NULL CHECK (json_valid(outcome_json) AND json_type(outcome_json) = 'object'
+    AND length(CAST(outcome_json AS BLOB)) <= 4096),
+  received_at TEXT NOT NULL CHECK (julianday(received_at) IS NOT NULL)
+);
+CREATE TRIGGER compute_negative_result_receipts_immutable BEFORE UPDATE ON compute_negative_result_receipts
+BEGIN SELECT RAISE(ABORT, 'negative result receipts are immutable'); END;
+CREATE TRIGGER compute_negative_result_receipts_retained BEFORE DELETE ON compute_negative_result_receipts
+BEGIN SELECT RAISE(ABORT, 'negative result receipts must be retained'); END;
 `,
   },
 ];

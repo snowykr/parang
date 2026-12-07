@@ -251,6 +251,8 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         hasLiveClaim: (jobId, claimToken) => repositories.hasLiveReviewClaim(jobId, claimToken),
         heartbeat: (jobId, claimToken, evidence) => repositories.heartbeatRemoteReviewJob(jobId, claimToken, evidence),
         readAcceptedResult: (claimToken) => repositories.readAcceptedComputeResult(claimToken),
+        readNegativeResult: (claimToken) => repositories.readNegativeComputeResult(claimToken),
+        recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
         sourceGit: async (gitDir, args, signal) => {
           const result = await supervisedRunner({
             command: "git",

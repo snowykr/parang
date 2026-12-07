@@ -98,6 +98,8 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       hasLiveClaim: (jobId, token) => repositories.hasLiveReviewClaim(jobId, token),
       heartbeat: (jobId, token, evidence) => repositories.heartbeatRemoteReviewJob(jobId, token, evidence),
       readAcceptedResult: (token) => repositories.readAcceptedComputeResult(token),
+      readNegativeResult: (token) => repositories.readNegativeComputeResult(token),
+      recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
       pollIntervalMs: 25,
       responseTimeoutMs: 30_000,
       reconnectBaseMs: 100,

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
@@ -30,11 +31,13 @@ import { createReviewDiagnosticStore, REVIEW_DIAGNOSTIC_MAX_AGE_MS } from "../sr
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import {
+  CHECKOUT_POLICY_DIGEST,
   type PublicationIntentV2Identity,
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { type ReviewExecution, runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
@@ -2652,6 +2655,344 @@ test.each([
     ).toEqual({ count: 0 });
   } finally {
     restartedDb?.close();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("negative receipt migration upgrades a true v106 database without guessing historical ACKs", () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-negative-receipt-upgrade-"));
+  const path = join(directory, "v106.sqlite");
+  const legacy = new Database(path, { create: true, strict: true });
+  let upgraded: ParangDatabase | undefined;
+  try {
+    legacy.exec(
+      "BEGIN IMMEDIATE; CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL)",
+    );
+    for (const migration of migrations.filter(({ version }) => version <= 106)) {
+      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table=ON");
+      legacy.exec(migration.sql);
+      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table=OFF");
+      legacy.query("INSERT INTO schema_migrations VALUES (?,?)").run(migration.version, "2026-01-01T00:00:00.000Z");
+    }
+    expect(
+      createHash("sha256")
+        .update(migrations.find(({ version }) => version === 106)!.sql)
+        .digest("hex"),
+    ).toBe("c6ccd932c37ea1c1e904cbf21d9178bed5d80ef66e1417f335486c6c42d9c65e");
+    const at = "2026-01-01T00:00:00.000Z";
+    legacy
+      .query(`INSERT INTO repositories
+      (id,provider,external_id,owner,name,default_branch,created_at,updated_at)
+      VALUES ('legacy-repo','github','acme/widget','acme','widget','main',?,?)`)
+      .run(at, at);
+    legacy
+      .query(`INSERT INTO compute_environments
+      (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+      VALUES ('legacy-remote','Remote','ssh',1,1,0,1,'{"host":"test-worker"}',?,?)`)
+      .run(at, at);
+    for (const [index, kind] of ["orphan", "normal"].entries()) {
+      legacy
+        .query(`INSERT INTO review_jobs
+        (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,requested_at,completion_code)
+        VALUES (?,'legacy-repo',?,?,?,?,?,?,?)`)
+        .run(
+          `job-${kind}`,
+          index + 1,
+          "a".repeat(40),
+          "b".repeat(40),
+          "c".repeat(64),
+          kind === "orphan" ? "QUEUED" : "COMPLETED",
+          at,
+          kind === "orphan" ? "review_analysis_failed" : "review_submitted",
+        );
+      legacy
+        .query(`INSERT INTO review_runs
+        (id,job_id,attempt,state,started_at,finished_at,outcome_kind,outcome_code)
+        VALUES (?,?,1,?,?,?,?,?)`)
+        .run(
+          `claim-${kind}`,
+          `job-${kind}`,
+          kind === "orphan" ? "FAILED" : "COMPLETED",
+          at,
+          at,
+          kind === "orphan" ? "runtime_failure" : "review_submitted",
+          kind === "orphan" ? "review_analysis_failed" : "review_submitted",
+        );
+      legacy
+        .query(`INSERT INTO compute_environment_reservations
+        (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,
+          agent_incarnation,descriptor_digest,result_digest,seal_identity_digest,started_at,accepted_at,reserved_at,updated_at)
+        VALUES (?,?,'legacy-remote',1,'{}','RELEASED','stable-legacy-agent','original-incarnation',?,?,?,?,?,?,?)`)
+        .run(
+          `claim-${kind}`,
+          `job-${kind}`,
+          "d".repeat(64),
+          kind === "normal" ? "e".repeat(64) : null,
+          kind === "normal" ? "f".repeat(64) : null,
+          at,
+          kind === "normal" ? at : null,
+          at,
+          at,
+        );
+    }
+    legacy.exec("COMMIT; PRAGMA foreign_keys=ON");
+    expect(legacy.query("SELECT max(version) AS version FROM schema_migrations").get()).toEqual({ version: 106 });
+    expect(
+      legacy.query("SELECT name FROM sqlite_master WHERE name='compute_negative_result_receipts'").get(),
+    ).toBeNull();
+    const tables = ["review_jobs", "review_runs", "compute_environment_reservations", "compute_environments"];
+    const before = tables.map((table) => legacy.query(`SELECT * FROM ${table} ORDER BY rowid`).all());
+    legacy.close();
+    upgraded = new ParangDatabase(path);
+    expect(upgraded.sqlite.query("SELECT max(version) AS version FROM schema_migrations").get()).toEqual({
+      version: SCHEMA_VERSION,
+    });
+    expect(tables.map((table) => upgraded!.sqlite.query(`SELECT * FROM ${table} ORDER BY rowid`).all())).toEqual(
+      before,
+    );
+    expect(upgraded.sqlite.query("SELECT count(*) AS count FROM compute_negative_result_receipts").get()).toEqual({
+      count: 0,
+    });
+    expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    const repositories = new Repositories(upgraded);
+    expect(repositories.readAcceptedComputeResult("claim-normal")).toMatchObject({
+      resultDigest: "e".repeat(64),
+      acceptedAt: at,
+    });
+    expect(repositories.readNegativeComputeResult("claim-orphan")).toBeNull();
+    expect(
+      repositories.recordNegativeComputeResult({
+        claimToken: "claim-orphan",
+        jobId: "job-orphan",
+        environmentId: "legacy-remote",
+        agentId: "stable-legacy-agent",
+        agentIncarnation: "original-incarnation",
+        descriptorDigest: "d".repeat(64),
+        resultDigest: "9".repeat(64),
+        outcome: { kind: "analysis_process_failed", reason: "Remote analysis process failed" },
+      }),
+    ).toBeFalse();
+  } finally {
+    legacy.close();
+    upgraded?.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function negativeComputeAttempt(f: ReturnType<typeof fixture>, started = true, captureAgentId = true) {
+  const remote = readyRemote(f.control);
+  enqueue(f.control);
+  const job = f.worker.claimNextReviewJob()!;
+  const receipt = {
+    claimToken: job.claimToken!,
+    jobId: job.id,
+    environmentId: remote.id,
+    agentId: "stable-test-agent",
+    agentIncarnation: "test-remote-worker",
+    descriptorDigest: "a".repeat(64),
+    resultDigest: "b".repeat(64),
+    outcome: { kind: "analysis_process_failed" as const, reason: "Remote analysis process failed" },
+  };
+  expect(
+    f.worker.computeEnvironments.transitionReservation(receipt.claimToken, "RESERVED", "DISPATCHING", {
+      descriptorDigest: receipt.descriptorDigest,
+      ...(captureAgentId ? { agentId: receipt.agentId } : {}),
+    }),
+  ).toBeTrue();
+  if (started)
+    expect(f.worker.computeEnvironments.transitionReservation(receipt.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+  return { remote, job, receipt };
+}
+
+test.each([
+  "RUNNING",
+  "UNRESOLVED",
+  "RELEASED",
+] as const)("negative remote receipt survives restart and %s without acceptance, publication, occupancy, or lease authority", (state) => {
+  const f = fixture();
+  let restartedDb: ParangDatabase | undefined;
+  try {
+    const { remote, job, receipt } = negativeComputeAttempt(f);
+    const token = receipt.claimToken;
+    if (state !== "RUNNING")
+      expect(f.worker.computeEnvironments.transitionReservation(token, "RUNNING", "UNRESOLVED")).toBeTrue();
+    if (state === "RELEASED") expect(f.worker.computeEnvironments.releaseReservation(token, "drained")).toBeTrue();
+    const before = f.controlDb.sqlite
+      .query("SELECT * FROM compute_environment_reservations WHERE claim_token=?")
+      .get(token);
+    const lease = f.controlDb.sqlite.query("SELECT lease_expires_at FROM review_jobs WHERE id=?").get(job.id);
+    expect(f.worker.recordNegativeComputeResult(receipt)).toBeTrue();
+    expect(f.worker.readNegativeComputeResult(token)).toMatchObject(receipt);
+    expect(
+      f.controlDb.sqlite.query("SELECT * FROM compute_environment_reservations WHERE claim_token=?").get(token),
+    ).toEqual(before);
+    expect(f.controlDb.sqlite.query("SELECT lease_expires_at FROM review_jobs WHERE id=?").get(job.id)).toEqual(lease);
+    expect(f.worker.readAcceptedComputeResult(token)).toBeNull();
+    expect(f.worker.computeEnvironments.get(remote.id)!.availableLanes).toBe(state === "RELEASED" ? 1 : 0);
+    for (const table of ["review_publication_intents", "action_reservations", "outbox"])
+      expect(f.controlDb.sqlite.query(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({ count: 0 });
+    restartedDb = new ParangDatabase(f.path);
+    const restarted = new Repositories(restartedDb);
+    const persisted = restarted.readNegativeComputeResult(token)!;
+    expect(persisted).toMatchObject(receipt);
+    // A successor can recover the typed failure after the agent has discarded its result bytes.
+    expect(persisted.outcome.kind).toBe("analysis_process_failed");
+    expect(
+      restarted.deferReviewJob(job.id, token, {
+        kind: "runtime_failure",
+        code: "review_analysis_failed",
+        retry: "defer",
+        phase: "controller",
+        detail: { code: "review_analysis_failed" },
+      }),
+    ).toBeTrue();
+    expect(f.controlDb.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+      state: "QUEUED",
+      completion_code: "review_analysis_failed",
+    });
+    expect(restarted.recordNegativeComputeResult(receipt)).toBeTrue();
+    for (const conflict of [
+      { jobId: "other-job" },
+      { environmentId: "local" },
+      { agentId: "other-agent" },
+      { agentIncarnation: "new-incarnation" },
+      { descriptorDigest: "c".repeat(64) },
+      { resultDigest: "c".repeat(64) },
+      { outcome: { kind: "environment_fault" as const, reason: "Remote executor reported an environment fault" } },
+    ])
+      expect(restarted.recordNegativeComputeResult({ ...receipt, ...conflict })).toBeFalse();
+    expect(restarted.readNegativeComputeResult(token)).toEqual(persisted);
+    expect(() =>
+      f.controlDb.sqlite
+        .query("UPDATE compute_negative_result_receipts SET result_digest=? WHERE claim_token=?")
+        .run("c".repeat(64), token),
+    ).toThrow("immutable");
+  } finally {
+    restartedDb?.close();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "identity",
+  "missing_identity",
+  "incarnation",
+  "descriptor",
+  "job",
+  "unstarted",
+  "unstarted_unresolved",
+  "unstarted_released",
+  "invalid_digest",
+  "expired",
+  "cancelled",
+  "superseded",
+  "accepted",
+  "post_fenced",
+])("first negative receipt rejects %s proof without creating ACK authority", (failure) => {
+  const f = fixture();
+  try {
+    const { job, receipt } = negativeComputeAttempt(
+      f,
+      !failure.startsWith("unstarted"),
+      failure !== "missing_identity",
+    );
+    let input = receipt;
+    if (failure === "unstarted_unresolved")
+      f.worker.computeEnvironments.transitionReservation(receipt.claimToken, "DISPATCHING", "UNRESOLVED");
+    if (failure === "unstarted_released")
+      f.worker.computeEnvironments.releaseReservation(receipt.claimToken, "drained");
+    if (failure === "invalid_digest") input = { ...receipt, resultDigest: "invalid" };
+    if (failure === "identity") input = { ...receipt, agentId: "different-stable-agent" };
+    if (failure === "incarnation") input = { ...receipt, agentIncarnation: "new-incarnation" };
+    if (failure === "descriptor") input = { ...receipt, descriptorDigest: "c".repeat(64) };
+    if (failure === "job") input = { ...receipt, jobId: "different-job" };
+    if (failure === "expired")
+      f.controlDb.sqlite
+        .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+        .run("2000-01-01T00:00:00.000Z", job.id);
+    if (failure === "cancelled") f.worker.cancelReviewJob(job.id, receipt.claimToken, "claim_cancelled");
+    if (failure === "superseded")
+      f.controlDb.sqlite.query("UPDATE review_jobs SET claim_token=? WHERE id=?").run("successor", job.id);
+    if (failure === "accepted" || failure === "post_fenced") {
+      const { action, publication, body } = sealReview(f.worker, job);
+      if (failure === "accepted")
+        expect(f.worker.acceptComputeResult({ ...receipt, sealIdentityDigest: action.identityDigest })).toBeTrue();
+      else {
+        const reservation = f.worker.reservePublicationIntentV2(action.intentId, action.actionId, {
+          jobId: job.id,
+          jobEpoch: job.evidenceEpoch!,
+          jobClaimToken: receipt.claimToken,
+        })!;
+        expect(
+          f.worker.fencePublicationV2({
+            ...action,
+            publisherHost: "github.com",
+            publisherUserId: "101",
+            actionKey: publicationActionKeyV2(publication),
+            bodyDigest: publicationBodyDigestV2(body),
+            claimToken: reservation.claimToken,
+            target: "formal_review",
+          }),
+        ).toBeTrue();
+      }
+    }
+    expect(f.worker.recordNegativeComputeResult(input)).toBeFalse();
+    expect(f.worker.readNegativeComputeResult(receipt.claimToken)).toBeNull();
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("negative receipt rejects unnormalized data and preserves a validated bounded checkout block", () => {
+  const f = fixture();
+  try {
+    const { receipt, job } = negativeComputeAttempt(f);
+    for (const outcome of [
+      { kind: "analysis_completed", reason: "success" },
+      { kind: "analysis_process_failed", reason: "ghp_private_remote_diagnostic" },
+      { kind: "environment_fault", reason: "x".repeat(50_000) },
+      { kind: "checkout_policy_blocked", checkoutPolicyBlock: { schemaVersion: 1 } },
+      { ...receipt.outcome, analysis: "untrusted payload" },
+    ])
+      expect(
+        f.worker.recordNegativeComputeResult({ ...receipt, outcome: outcome as typeof receipt.outcome }),
+      ).toBeFalse();
+    const checkoutPolicyBlock = {
+      schemaVersion: 1 as const,
+      checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+      blockedInputsDigest: "c".repeat(64),
+      paths: [".gjc/config.json"],
+      omittedPathCount: 3,
+    };
+    const negative = { ...receipt, outcome: { kind: "checkout_policy_blocked" as const, checkoutPolicyBlock } };
+    expect(f.worker.recordNegativeComputeResult(negative)).toBeTrue();
+    expect(f.worker.readNegativeComputeResult(receipt.claimToken)).toMatchObject(negative);
+    const { action } = sealReview(f.worker, job);
+    expect(f.worker.acceptComputeResult({ ...receipt, sealIdentityDigest: action.identityDigest })).toBeFalse();
+    expect(f.worker.readAcceptedComputeResult(receipt.claimToken)).toBeNull();
+    expect(
+      f.controlDb.sqlite
+        .query(
+          "SELECT accepted_at,seal_identity_digest,result_digest FROM compute_environment_reservations WHERE claim_token=?",
+        )
+        .get(receipt.claimToken),
+    ).toEqual({ accepted_at: null, seal_identity_digest: null, result_digest: null });
+    // Even a later seal cannot transform a negative ACK into positive recovery authority.
+    f.worker.computeEnvironments.releaseReservation(receipt.claimToken, "drained");
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    expect(f.worker.recordNegativeComputeResult(negative)).toBeTrue();
+    expect(
+      JSON.stringify(f.controlDb.sqlite.query("SELECT * FROM compute_negative_result_receipts").all()),
+    ).not.toContain("ghp_private");
+  } finally {
     f.workerDb.close();
     f.controlDb.close();
     rmSync(f.directory, { recursive: true, force: true });

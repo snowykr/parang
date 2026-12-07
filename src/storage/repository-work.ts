@@ -59,6 +59,7 @@ import type {
   WaitingMergeabilityObservation,
 } from "./repository-types.js";
 import {
+  assertCheckoutPolicyBlock,
   assertCheckoutPolicyNoticePayload,
   assertReviewCompletion,
   boundedFailedCheckNames,
@@ -81,6 +82,48 @@ import {
   UnresolvedPostSettleError,
   WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "./repository-types.js";
+
+export type NegativeComputeOutcome =
+  | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
+  | {
+      readonly kind: "pr_checkout_rejected" | "analysis_process_failed" | "environment_fault";
+      readonly reason: string;
+    };
+
+export interface NegativeComputeResultReceipt {
+  readonly claimToken: string;
+  readonly jobId: string;
+  readonly environmentId: string;
+  readonly agentId: string;
+  readonly agentIncarnation: string;
+  readonly descriptorDigest: string;
+  readonly resultDigest: string;
+  readonly outcome: NegativeComputeOutcome;
+  readonly receivedAt: string;
+}
+
+/** Only controller-authored summaries, never untrusted process diagnostics, enter durable receipts. */
+function canonicalNegativeComputeOutcome(outcome: NegativeComputeOutcome): string | null {
+  if (outcome === null || typeof outcome !== "object" || Array.isArray(outcome)) return null;
+  if (outcome.kind === "checkout_policy_blocked") {
+    if (Object.keys(outcome).some((key) => key !== "kind" && key !== "checkoutPolicyBlock")) return null;
+    try {
+      assertCheckoutPolicyBlock(outcome.checkoutPolicyBlock);
+    } catch {
+      return null;
+    }
+  } else {
+    if (Object.keys(outcome).some((key) => key !== "kind" && key !== "reason")) return null;
+    const reasons = {
+      pr_checkout_rejected: "Remote pull request checkout was rejected",
+      analysis_process_failed: "Remote analysis process failed",
+      environment_fault: "Remote executor reported an environment fault",
+    };
+    if (!Object.hasOwn(reasons, outcome.kind) || outcome.reason !== reasons[outcome.kind]) return null;
+  }
+  const canonical = canonicalizeJson(outcome as unknown as JsonValue);
+  return Buffer.byteLength(canonical, "utf8") <= 4096 ? canonical : null;
+}
 
 export type QueuedCiRefreshAuthority = {
   readonly repositoryId: string;
@@ -7560,6 +7603,114 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  /** Retain an authenticated failure before ACK, without granting acceptance, lease, or drain authority. */
+  recordNegativeComputeResult(input: Omit<NegativeComputeResultReceipt, "receivedAt">): boolean {
+    const outcome = canonicalNegativeComputeOutcome(input.outcome);
+    if (
+      outcome === null ||
+      input.environmentId === "local" ||
+      typeof input.agentId !== "string" ||
+      input.agentId.length < 1 ||
+      input.agentId.length > 255 ||
+      typeof input.agentIncarnation !== "string" ||
+      input.agentIncarnation.length < 1 ||
+      input.agentIncarnation.length > 255 ||
+      ![input.descriptorDigest, input.resultDigest].every((value) => /^[a-f0-9]{64}$/.test(value))
+    )
+      return false;
+    return this.database.transaction(() => {
+      const existing = this.readNegativeComputeResult(input.claimToken);
+      if (existing)
+        return (
+          existing.jobId === input.jobId &&
+          existing.environmentId === input.environmentId &&
+          existing.agentId === input.agentId &&
+          existing.agentIncarnation === input.agentIncarnation &&
+          existing.descriptorDigest === input.descriptorDigest &&
+          existing.resultDigest === input.resultDigest &&
+          canonicalNegativeComputeOutcome(existing.outcome) === outcome
+        );
+      const reservation = this.database.sqlite
+        .query<
+          {
+            job_id: string;
+            environment_id: string;
+            agent_id: string | null;
+            agent_incarnation: string | null;
+            descriptor_digest: string | null;
+            started_at: string | null;
+            accepted_at: string | null;
+            state: string;
+          },
+          [string]
+        >("SELECT * FROM compute_environment_reservations WHERE claim_token=?")
+        .get(input.claimToken);
+      if (
+        !reservation ||
+        reservation.job_id !== input.jobId ||
+        reservation.environment_id !== input.environmentId ||
+        reservation.agent_id !== input.agentId ||
+        reservation.agent_incarnation !== input.agentIncarnation ||
+        reservation.descriptor_digest !== input.descriptorDigest ||
+        reservation.started_at === null ||
+        reservation.accepted_at !== null ||
+        !["RUNNING", "UNRESOLVED", "RELEASED"].includes(reservation.state) ||
+        !this.hasLiveReviewClaim(input.jobId, input.claimToken) ||
+        this.hasFencedReviewPost(input.jobId)
+      )
+        return false;
+      return (
+        this.database.sqlite
+          .query(`INSERT INTO compute_negative_result_receipts
+          (claim_token,job_id,environment_id,agent_id,agent_incarnation,descriptor_digest,result_digest,outcome_json,received_at)
+          VALUES (?,?,?,?,?,?,?,?,?)`)
+          .run(
+            input.claimToken,
+            input.jobId,
+            input.environmentId,
+            input.agentId,
+            input.agentIncarnation,
+            input.descriptorDigest,
+            input.resultDigest,
+            outcome,
+            now(),
+          ).changes === 1
+      );
+    });
+  }
+
+  /** Immutable negative ACK/recovery authority, independent of the current claim and occupancy. */
+  readNegativeComputeResult(claimToken: string): NegativeComputeResultReceipt | null {
+    const row = this.database.sqlite
+      .query<
+        {
+          job_id: string;
+          environment_id: string;
+          agent_id: string;
+          agent_incarnation: string;
+          descriptor_digest: string;
+          result_digest: string;
+          outcome_json: string;
+          received_at: string;
+        },
+        [string]
+      >("SELECT * FROM compute_negative_result_receipts WHERE claim_token=?")
+      .get(claimToken);
+    return row === null
+      ? null
+      : {
+          claimToken,
+          jobId: row.job_id,
+          environmentId: row.environment_id,
+          agentId: row.agent_id,
+          agentIncarnation: row.agent_incarnation,
+          descriptorDigest: row.descriptor_digest,
+          resultDigest: row.result_digest,
+          outcome: JSON.parse(row.outcome_json) as NegativeComputeOutcome,
+          receivedAt: row.received_at,
+        };
+  }
+
   /** Accept a durably sealed result only from the exact, durably started attempt. */
   acceptComputeResult(input: {
     readonly claimToken: string;
@@ -7602,6 +7753,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         return false;
       // Replay after claim completion is safe only for this exact receipt. Never
       // permit a second result to overwrite the accepted payload identity.
+      if (this.readNegativeComputeResult(input.claimToken) !== null) return false;
       if (reservation.accepted_at !== null)
         return (
           reservation.result_digest === input.resultDigest &&

@@ -250,7 +250,7 @@ parang env confirm-local <revision> <lanes> [--resume-admission]
 
 실행 호스트의 비대화형 SSH 계정에서 `parang`을 찾을 수 있어야 합니다. 그렇지 않으면 `--entrypoint`로 Linux 절대 경로를 지정하세요. 해당 계정의 실행 환경에 `PARANG_REVIEW_ENVIRONMENT_ID`를 `env add`가 반환한 ID로, `PARANG_GJC_AGENT_DIR`를 미리 준비한 제공자 디렉터리(계정 소유, 권한 `0700`)로 설정하세요. 설정 파일이 `/etc/parang/config.toml`이 아니면 `PARANG_CONFIG_PATH`도 지정합니다. `gjc.preset`은 제어 측과 같아야 합니다. 상주 프로세스를 시작하기 전 실행 호스트에서 `parang review-agent probe`로 확인하세요. GitHub 자격 증명은 필요하지 않으므로 제어 측 환경 파일을 복사하지 마세요. SSH 별칭의 host·user·port·identity는 지원하지만 `Include`, `Match`, `ProxyJump`, `ProxyCommand`는 지원하지 않습니다. 직접 접속할 수 있는 주소를 사용하세요.
 
-**WSL2 제한:** 실행에는 Linux x86-64 또는 ARM64/glibc, Bubblewrap user/mount namespace, native subreaper가 필요하며 `setsid`만으로 충분하지 않습니다. WSL2 배포판에 SSH로 직접 연결하면 추가 WSL 호출은 없습니다. Windows OpenSSH에 연결하면 검증된 WSL2 배포판 안에서 실행해야 합니다(`--mode wsl`, 필요하면 `--distro Ubuntu`). Worktree·캐시·저널·임시 파일은 모두 배포판의 Linux 파일시스템에 두어야 하며 Windows 마운트 파일시스템은 안 됩니다. WSL1·native Windows·macOS/BSD·musl로 대체 실행하지 않습니다. Linux에서의 인자 인코딩·배포판 판별·마운트 검사만으로 실제 Windows 호스트 런타임 지원을 증명할 수 없으며, Windows/WSL2 단절·재연결·취소는 실제 호스트에서 검증하지 않았습니다.
+**WSL2 제한:** 실행에는 Linux x86-64 또는 ARM64/glibc, Bubblewrap user/mount namespace, native subreaper가 필요하며 `setsid`만으로 충분하지 않습니다. WSL2 배포판에 SSH로 직접 연결하면 추가 WSL 호출은 없습니다. Windows OpenSSH에 연결하면 검증된 WSL2 배포판 안에서 실행해야 합니다(`--mode wsl`, 필요하면 `--distro Ubuntu`). Worktree·캐시·저널·임시 파일은 모두 배포판의 Linux 파일시스템에 두어야 하며 Windows 마운트 파일시스템은 안 됩니다. WSL1·native Windows·macOS/BSD·musl로 대체 실행하지 않습니다. Windows OpenSSH(`cmd`)와 x86-64 Ubuntu WSL2에서 실제 모델 리뷰를 검증했습니다. 실행 도중 재연결해도 같은 분석을 두 번 시작하지 않았고, 분석 프로세스가 강제 종료되면 새 시도로 재실행해 리뷰를 한 번만 게시했습니다. 상주 워커 재시작 뒤에도 설정한 lane 한도는 유지됐습니다. 이 결과가 모든 Windows 셸·배포판이나 Windows에서의 운영자 취소 동작을 보증하지는 않습니다.
 
 ## 운영
 

@@ -12,6 +12,7 @@ import {
   computeEnvironmentConfigurationIdentity,
 } from "../storage/compute-environments.js";
 import type { RemoteWorktreeCustody } from "../storage/remote-worktree-custody.js";
+import { assertCheckoutPolicyBlock } from "../storage/repository-types.js";
 import { parangVersion } from "../version.js";
 import {
   COMPUTE_REQUIRED_CAPABILITIES,
@@ -35,6 +36,7 @@ import {
   type RemoteReviewComputeInput,
   type RemoteReviewDelivery,
   RemoteReviewEnvironmentError,
+  type RemoteReviewNegativeOutcome,
   type RemoteReviewOutcome,
 } from "./remote-review-compute.js";
 import {
@@ -53,6 +55,16 @@ type AcceptedReceipt = Pick<
   RemoteReviewDelivery,
   "environmentId" | "agentIncarnation" | "descriptorDigest" | "resultDigest"
 > & { readonly claimToken: string; readonly agentId: string | null };
+interface NegativeReceipt {
+  readonly claimToken: string;
+  readonly jobId: string;
+  readonly environmentId: string;
+  readonly agentId: string;
+  readonly agentIncarnation: string;
+  readonly descriptorDigest: string;
+  readonly resultDigest: string;
+  readonly outcome: RemoteReviewNegativeOutcome;
+}
 export interface ComputeSessionManagerOptions {
   readonly store: ComputeEnvironmentStore;
   readonly custody?: RemoteWorktreeCustody;
@@ -79,6 +91,8 @@ export interface ComputeSessionManagerOptions {
     },
   ) => "renewed" | "expired" | "revoked" | "stale";
   readonly readAcceptedResult: (claimToken: string) => AcceptedReceipt | null;
+  readonly readNegativeResult: (claimToken: string) => NegativeReceipt | null;
+  readonly recordNegativeResult: (receipt: NegativeReceipt) => boolean;
   readonly pollIntervalMs?: number;
   readonly responseTimeoutMs?: number;
   readonly livenessTimeoutMs?: number;
@@ -104,6 +118,8 @@ interface Session {
   heldSourceRoot?: string;
   journalReconciled?: boolean;
   readonly retainedAcks: Map<string, RemoteReviewDelivery>;
+  readonly retainedNegativeAcks: Map<string, RemoteReviewDelivery>;
+  quarantineAfterAck?: { readonly attemptId: string; readonly channel: ComputeAgentChannel };
   operation?: Promise<void>;
 }
 interface Attempt {
@@ -252,6 +268,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             lastReconcile: 0,
             seenSequences: new Map(),
             retainedAcks: new Map(),
+            retainedNegativeAcks: new Map(),
           };
           this.sessions.set(key, session);
         } else if (session.environment.revision !== environment.revision) {
@@ -370,6 +387,21 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       },
     };
     const digest = reviewAttemptDescriptorDigest(descriptor);
+    const negative = this.options.readNegativeResult(input.attemptId);
+    if (negative) {
+      if (
+        negative.jobId !== input.jobId ||
+        !this.matchesNegativeReceipt(session, {
+          attemptId: input.attemptId,
+          environmentId: input.environmentId,
+          agentIncarnation: input.agentIncarnation,
+          descriptorDigest: digest,
+          resultDigest: negative.resultDigest,
+        })
+      )
+        throw new RemoteReviewEnvironmentError("Remote attempt conflicts with its durable negative receipt");
+      return negative.outcome;
+    }
     return new Promise((resolve, reject) => {
       const abort = (): void => {
         const task = this.attempts.get(input.attemptId);
@@ -637,6 +669,36 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     for (const remote of message.attempts) {
       if (seen.has(remote.attemptId)) throw new Error("Duplicate reconciled attempt");
       seen.add(remote.attemptId);
+      const reservation = reservations.find(
+        (row) =>
+          row.claimToken === remote.attemptId &&
+          row.descriptorDigest === remote.descriptorDigest &&
+          row.agentIncarnation === session.hello!.agentIncarnation &&
+          (row.agentId === null || row.agentId === session.hello!.agentId),
+      );
+      const negative = this.options.readNegativeResult(remote.attemptId);
+      if (negative) {
+        const delivery = {
+          attemptId: remote.attemptId,
+          environmentId: negative.environmentId,
+          agentIncarnation: negative.agentIncarnation,
+          descriptorDigest: remote.descriptorDigest,
+          resultDigest: negative.resultDigest,
+        };
+        if (
+          !this.matchesNegativeReceipt(session, delivery) ||
+          (remote.resultDigest !== null && remote.resultDigest !== negative.resultDigest)
+        ) {
+          reconciled = false;
+          continue;
+        }
+        if (remote.resultDigest === negative.resultDigest) this.queueNegativeAck(session, delivery);
+        // Only independently authenticated physical drain on the original
+        // incarnation can release occupancy; the receipt and ACK cannot.
+        if (remote.state === "drained" && reservation !== undefined)
+          this.options.store.releaseReservation(remote.attemptId, "drained");
+        continue;
+      }
       const receipt = this.options.readAcceptedResult(remote.attemptId);
       if (receipt && remote.resultDigest === receipt.resultDigest) {
         this.queueAcceptedAck(session, {
@@ -647,13 +709,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           resultDigest: receipt.resultDigest,
         });
       }
-      const reservation = reservations.find(
-        (row) =>
-          row.claimToken === remote.attemptId &&
-          row.descriptorDigest === remote.descriptorDigest &&
-          row.agentIncarnation === session.hello!.agentIncarnation &&
-          (row.agentId === null || row.agentId === session.hello!.agentId),
-      );
       if (reservation === undefined) {
         const belongsToOtherRevision = inventory.some(
           (row) =>
@@ -742,6 +797,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     session.journalReconciled = true;
     for (const delivery of session.retainedAcks.values()) await this.sendAcceptedAck(session, delivery);
     session.retainedAcks.clear();
+    for (const delivery of session.retainedNegativeAcks.values()) await this.sendNegativeAck(session, delivery);
+    session.retainedNegativeAcks.clear();
+    if (session.channel !== channel) return;
     session.ready = reconciled;
     session.lastReconcile = performance.now();
     this.observe(
@@ -784,6 +842,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (
       message.type === "result" &&
       this.queueAcceptedAck(session, {
+        attemptId: message.attemptId,
+        environmentId: reservation.environmentId,
+        agentIncarnation: message.agentIncarnation,
+        descriptorDigest: message.descriptorDigest,
+        resultDigest: message.resultDigest,
+      })
+    )
+      return;
+    if (
+      message.type === "result" &&
+      message.result.category !== "analysis_completed" &&
+      this.queueNegativeAck(session, {
         attemptId: message.attemptId,
         environmentId: reservation.environmentId,
         agentIncarnation: message.agentIncarnation,
@@ -844,10 +914,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       !this.options.hasLiveClaim(reservation.jobId, reservation.claimToken)
     )
       return;
-    task.settled = true;
-    task.cleanup();
     const result = message.result;
-    if (result.category === "analysis_completed" && result.analysis !== null)
+    if (result.category === "analysis_completed" && result.analysis !== null) {
+      task.settled = true;
+      task.cleanup();
       task.resolve({
         kind: "analysis_completed",
         stdout: result.analysis,
@@ -860,21 +930,104 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           resultDigest: message.resultDigest,
         },
       });
-    else if (result.category === "checkout_policy_blocked") {
-      // The block is structured untrusted output and is validated by the production adapter.
+      return;
+    }
+    // Executor diagnostics may contain secrets; retain only a closed, validated outcome.
+    let outcome: RemoteReviewNegativeOutcome;
+    if (result.category === "checkout_policy_blocked") {
       try {
-        task.resolve({ kind: "checkout_policy_blocked", checkoutPolicyBlock: JSON.parse(result.diagnostic) });
+        const checkoutPolicyBlock: unknown = JSON.parse(result.diagnostic);
+        assertCheckoutPolicyBlock(checkoutPolicyBlock);
+        outcome = { kind: "checkout_policy_blocked", checkoutPolicyBlock };
       } catch {
+        task.settled = true;
+        task.cleanup();
         task.resolve({ kind: "environment_fault", reason: "Agent returned malformed checkout policy evidence" });
+        return;
       }
-    } else {
-      if (result.category === "environment_fault") {
-        void this.detach(session, "Executor reported an environment fault", "blocked");
-      }
-      task.resolve({
-        kind: result.category === "analysis_completed" ? "environment_fault" : result.category,
-        reason: result.diagnostic,
-      });
+    } else if (result.category === "pr_checkout_rejected")
+      outcome = { kind: result.category, reason: "Remote pull request checkout was rejected" };
+    else if (result.category === "analysis_process_failed")
+      outcome = { kind: result.category, reason: "Remote analysis process failed" };
+    else if (result.category === "environment_fault")
+      outcome = { kind: result.category, reason: "Remote executor reported an environment fault" };
+    else return;
+    if (
+      !this.options.recordNegativeResult({
+        claimToken: message.attemptId,
+        jobId: reservation.jobId,
+        environmentId: reservation.environmentId,
+        agentId: session.hello.agentId,
+        agentIncarnation: message.agentIncarnation,
+        descriptorDigest: message.descriptorDigest,
+        resultDigest: message.resultDigest,
+        outcome,
+      })
+    )
+      return;
+    task.settled = true;
+    task.cleanup();
+    if (outcome.kind === "environment_fault" && session.channel)
+      session.quarantineAfterAck = { attemptId: message.attemptId, channel: session.channel };
+    this.queueNegativeAck(session, {
+      attemptId: message.attemptId,
+      environmentId: reservation.environmentId,
+      agentIncarnation: message.agentIncarnation,
+      descriptorDigest: message.descriptorDigest,
+      resultDigest: message.resultDigest,
+    });
+    task.resolve(outcome);
+  }
+  private matchesNegativeReceipt(session: Session, delivery: RemoteReviewDelivery): boolean {
+    const receipt = this.options.readNegativeResult(delivery.attemptId);
+    return !!(
+      session.channel &&
+      session.hello &&
+      receipt &&
+      receipt.claimToken === delivery.attemptId &&
+      delivery.environmentId === session.environment.id &&
+      receipt.environmentId === delivery.environmentId &&
+      receipt.agentId === session.hello.agentId &&
+      receipt.agentIncarnation === delivery.agentIncarnation &&
+      receipt.descriptorDigest === delivery.descriptorDigest &&
+      receipt.resultDigest === delivery.resultDigest
+    );
+  }
+  private queueNegativeAck(session: Session, delivery: RemoteReviewDelivery): boolean {
+    if (!this.matchesNegativeReceipt(session, delivery)) return false;
+    const receipt = this.options.readNegativeResult(delivery.attemptId)!;
+    const task = this.attempts.get(delivery.attemptId);
+    if (task && !task.settled && task.digest === receipt.descriptorDigest && task.input.jobId === receipt.jobId) {
+      task.settled = true;
+      task.cleanup();
+      task.resolve(receipt.outcome);
+    }
+    if (!session.journalReconciled) {
+      if (session.retainedNegativeAcks.size >= 256 && !session.retainedNegativeAcks.has(delivery.attemptId))
+        throw new Error("Retained negative acknowledgement backlog exceeded");
+      session.retainedNegativeAcks.set(delivery.attemptId, delivery);
+    } else void this.sendNegativeAck(session, delivery).catch(() => {});
+    return true;
+  }
+  private async sendNegativeAck(session: Session, delivery: RemoteReviewDelivery): Promise<void> {
+    if (!session.journalReconciled || !this.matchesNegativeReceipt(session, delivery) || !session.channel)
+      throw new RemoteReviewEnvironmentError("Negative result identity is not authorized for acknowledgement");
+    const channel = session.channel;
+    // Transport retirement only: unlike accepted success this cannot authorize custody release.
+    await channel.send({
+      version: 1,
+      type: "result_ack",
+      attemptId: delivery.attemptId,
+      descriptorDigest: delivery.descriptorDigest,
+      resultDigest: delivery.resultDigest,
+    });
+    if (
+      session.quarantineAfterAck?.attemptId === delivery.attemptId &&
+      session.quarantineAfterAck.channel === channel &&
+      session.channel === channel
+    ) {
+      delete session.quarantineAfterAck;
+      await this.detach(session, "Executor reported an environment fault", "blocked");
     }
   }
   private matchesAcceptedReceipt(session: Session, delivery: RemoteReviewDelivery): boolean {
@@ -1124,6 +1277,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   }
   private async detach(session: Session, diagnostic: string, status: "offline" | "blocked" = "offline"): Promise<void> {
     const channel = session.channel;
+    delete session.quarantineAfterAck;
     delete session.channel;
     session.ready = false;
     session.journalReconciled = false;

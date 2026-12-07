@@ -24,6 +24,7 @@ import type {
   ComputeProbeRequest,
   ComputeReservation,
 } from "../src/storage/compute-environments.js";
+import { CHECKOUT_POLICY_DIGEST } from "../src/storage/repository-types.js";
 
 const policyDigest = "a".repeat(64);
 const descriptorDigest = "b".repeat(64);
@@ -79,6 +80,23 @@ class RegistryFixture {
   reservations: ComputeReservation[] = [];
   probes: ComputeProbeRequest[] = [];
   accepted = new Map<string, RemoteReviewDelivery & { claimToken: string; agentId: string | null }>();
+  negatives = new Map<string, Parameters<ComputeSessionManagerOptions["recordNegativeResult"]>[0]>();
+  recordNegative(receipt: Parameters<ComputeSessionManagerOptions["recordNegativeResult"]>[0]) {
+    const existing = this.negatives.get(receipt.claimToken);
+    if (existing) return JSON.stringify(existing) === JSON.stringify(receipt);
+    const reservation = this.reservations.find((row) => row.claimToken === receipt.claimToken);
+    if (
+      !reservation ||
+      !["RUNNING", "UNRESOLVED", "RELEASED"].includes(reservation.state) ||
+      reservation.agentId !== receipt.agentId ||
+      reservation.agentIncarnation !== receipt.agentIncarnation ||
+      reservation.descriptorDigest !== receipt.descriptorDigest ||
+      this.accepted.has(receipt.claimToken)
+    )
+      return false;
+    this.negatives.set(receipt.claimToken, receipt);
+    return true;
+  }
   list() {
     return [this.environment];
   }
@@ -226,6 +244,8 @@ function fixture(
     runtimeVersion: "test-runtime",
     hasLiveClaim: () => true,
     readAcceptedResult: (token) => registry.accepted.get(token) ?? null,
+    readNegativeResult: (token) => registry.negatives.get(token) ?? null,
+    recordNegativeResult: (receipt) => registry.recordNegative(receipt),
     heartbeat: (_job, token) => {
       heartbeats.push(token);
       return "renewed";
@@ -498,6 +518,183 @@ for (const scenario of ["exact", "missing_identity", "changed_digest", "unaccept
   });
 }
 
+for (const scenario of [
+  "same_incarnation",
+  "resident_restart",
+  "fault_replay",
+  "changed_digest",
+  "changed_descriptor",
+  "replacement_agent",
+  "clean_spool",
+] as const) {
+  test(`durable negative ACK-only replay: ${scenario}`, async () => {
+    const registry = new RegistryFixture();
+    registry.reserve("attempt", "RUNNING", descriptorDigest);
+    const category = scenario === "fault_replay" ? "environment_fault" : "analysis_process_failed";
+    const negative: Extract<ReviewAgentMessage, { type: "result" }>["result"] = {
+      category,
+      analysis: null,
+      diagnostic: "unretained secret",
+      sourceDigest: null,
+      synthesisDigest: null,
+    };
+    const digest = reviewAgentResultDigest(negative);
+    registry.negatives.set("attempt", {
+      claimToken: "attempt",
+      jobId: "job",
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      descriptorDigest,
+      resultDigest: digest,
+      outcome:
+        category === "environment_fault"
+          ? { kind: category, reason: "Remote executor reported an environment fault" }
+          : { kind: category, reason: "Remote analysis process failed" },
+    });
+    const remoteDigest = scenario === "changed_digest" ? "f".repeat(64) : digest;
+    const remoteDescriptor = scenario === "changed_descriptor" ? "f".repeat(64) : descriptorDigest;
+    let remoteState: "running" | "drained" = scenario === "same_incarnation" ? "running" : "drained";
+    const f = fixture({
+      registry,
+      hello: {
+        ...hello,
+        agentIncarnation: scenario === "same_incarnation" ? "incarnation" : "new-incarnation",
+        agentId: scenario === "replacement_agent" ? "replacement" : "agent",
+      },
+      options: { hasLiveClaim: () => false },
+      onMessage: (message, transport) => {
+        if (message.type !== "reconcile") return;
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: [
+            {
+              attemptId: "attempt",
+              descriptorDigest: remoteDescriptor,
+              state: remoteState,
+              resultDigest: scenario === "clean_spool" ? null : remoteDigest,
+            },
+          ],
+        });
+        if (scenario !== "clean_spool" && scenario !== "changed_digest")
+          transport.emit({
+            version: 1,
+            type: "result",
+            attemptId: "attempt",
+            descriptorDigest: remoteDescriptor,
+            agentIncarnation: "incarnation",
+            result: negative,
+            resultDigest: digest,
+          });
+      },
+    });
+    await f.manager.poll();
+    await until(() => registry.observations.length >= 2);
+    const messages = f.transports[0]!.messages;
+    const shouldAck = scenario === "same_incarnation" || scenario === "resident_restart" || scenario === "fault_replay";
+    expect(messages.some((message) => message.type === "result_ack")).toBe(shouldAck);
+    expect(messages.filter((message) => message.type !== "result_ack").map((message) => message.type)).toEqual([
+      "reconcile",
+    ]);
+    for (const message of messages.filter((message) => message.type === "result_ack"))
+      expect(message).toEqual({
+        version: 1,
+        type: "result_ack",
+        attemptId: "attempt",
+        descriptorDigest,
+        resultDigest: digest,
+      });
+    expect(registry.reservations[0]!.state).toBe("RUNNING");
+    expect(registry.accepted.size).toBe(0);
+    expect(registry.negatives.size).toBe(1);
+    expect(f.heartbeats).toEqual([]);
+    if (scenario === "fault_replay") expect(registry.environment.status).toBe("ready");
+    if (scenario === "same_incarnation") {
+      // ACK alone kept occupancy; only a later authenticated drain can release.
+      remoteState = "drained";
+      registry.probes.push({
+        environmentId: "remote",
+        configurationRevision: 2,
+        generation: 1,
+        kind: "test",
+        requestedAt: new Date().toISOString(),
+      });
+      await f.manager.poll();
+      await until(() => registry.reservations[0]!.state === "RELEASED");
+      expect(registry.accepted.size).toBe(0);
+      expect(f.heartbeats).toEqual([]);
+    }
+  });
+}
+
+test("lost negative ACK survives controller restart and retires only exact remote spool", async () => {
+  const registry = new RegistryFixture();
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  const negative = {
+    category: "analysis_process_failed" as const,
+    analysis: null,
+    diagnostic: "private diagnostic",
+    sourceDigest: null,
+    synthesisDigest: null,
+  };
+  const digest = reviewAgentResultDigest(negative);
+  registry.negatives.set("attempt", {
+    claimToken: "attempt",
+    jobId: "job",
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    descriptorDigest,
+    resultDigest: digest,
+    outcome: { kind: "analysis_process_failed", reason: "Remote analysis process failed" },
+  });
+  let pending = true;
+  let dropAck = true;
+  const create = () =>
+    fixture({
+      registry,
+      hello: { ...hello, agentIncarnation: "new-incarnation" },
+      options: { hasLiveClaim: () => false },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: [
+              { attemptId: "attempt", descriptorDigest, state: "drained", resultDigest: pending ? digest : null },
+            ],
+          });
+        if (message.type === "result_ack") {
+          expect(message.resultDigest).toBe(digest);
+          if (dropAck) {
+            dropAck = false;
+            void transport.close();
+          } else pending = false;
+        }
+      },
+    });
+  const first = create();
+  await first.manager.poll();
+  await until(() => first.transports[0]?.ended === true);
+  expect(pending).toBe(true);
+  await first.manager.stop();
+  const disconnectedReservation = { ...registry.reservations[0]! };
+  expect(disconnectedReservation.state).toBe("UNRESOLVED");
+  const restarted = create();
+  await restarted.manager.poll();
+  await until(() => !pending);
+  await restarted.manager.stop();
+  const clean = create();
+  await clean.manager.poll();
+  await until(() => registry.environment.status === "ready");
+  expect(clean.transports[0]!.messages.map((message) => message.type)).toEqual(["reconcile"]);
+  expect(registry.reservations[0]).toEqual(disconnectedReservation);
+  expect([...first.heartbeats, ...restarted.heartbeats, ...clean.heartbeats]).toEqual([]);
+  expect(registry.accepted.size).toBe(0);
+  expect(registry.negatives.size).toBe(1);
+});
+
 test("result ACK requires exact durable acceptance and never authorizes drain", async () => {
   const registry = new RegistryFixture();
   registry.reserve("attempt", "RUNNING", descriptorDigest);
@@ -574,6 +771,188 @@ function computeInput(
   };
 }
 
+const checkoutBlock = {
+  schemaVersion: 1 as const,
+  checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+  blockedInputsDigest: "f".repeat(64),
+  paths: [".gjc/unsafe"],
+  omittedPathCount: 0,
+};
+
+async function runningAttempt(options: Partial<ComputeSessionManagerOptions> = {}, startAcknowledged = true) {
+  let digest = "";
+  const f = fixture({
+    options,
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (message.type === "source_inventory")
+        transport.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          prerequisiteShas: [],
+          preparedSha256: "f".repeat(64),
+        });
+      if (message.type === "start") {
+        digest = message.descriptorDigest;
+        if (startAcknowledged)
+          transport.emit({
+            version: 1,
+            type: "start_ack",
+            attemptId: "attempt",
+            descriptorDigest: digest,
+            state: "running",
+          });
+      }
+      if (message.type === "result_ack") {
+        // Persistence must precede the very first wire write.
+        expect(f.registry.negatives.get("attempt")?.resultDigest).toBe(message.resultDigest);
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const abort = new AbortController();
+  const completion = f.manager.execute(computeInput(await evidence(), abort.signal));
+  void completion.catch(() => {});
+  await until(() => digest !== "");
+  if (startAcknowledged) await until(() => f.registry.reservations[0]!.state === "RUNNING");
+  return {
+    ...f,
+    completion,
+    abort,
+    emit: (negative: Extract<ReviewAgentMessage, { type: "result" }>["result"]) => {
+      f.transports[0]!.emit({
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest: digest,
+        agentIncarnation: "incarnation",
+        result: negative,
+        resultDigest: reviewAgentResultDigest(negative),
+      });
+    },
+  };
+}
+
+for (const category of [
+  "checkout_policy_blocked",
+  "pr_checkout_rejected",
+  "analysis_process_failed",
+  "environment_fault",
+] as const) {
+  test(`negative ${category} persists before exact ACK without accepting or draining`, async () => {
+    const f = await runningAttempt();
+    const negative = {
+      category,
+      analysis: null,
+      diagnostic: category === "checkout_policy_blocked" ? JSON.stringify(checkoutBlock) : "secret=do-not-retain",
+      sourceDigest: null,
+      synthesisDigest: null,
+    };
+    f.emit(negative);
+    const outcome = await f.completion;
+    if (outcome.kind === "analysis_completed") throw new Error("Negative result was returned as success");
+    expect(outcome.kind).toBe(category);
+    expect(f.registry.negatives.get("attempt")?.outcome).toEqual(outcome);
+    expect(JSON.stringify(f.registry.negatives.get("attempt"))).not.toContain("secret=do-not-retain");
+    if (category === "checkout_policy_blocked")
+      expect(outcome).toEqual({ kind: category, checkoutPolicyBlock: checkoutBlock });
+    await until(() => f.transports[0]!.messages.some((message) => message.type === "result_ack"));
+    expect(f.transports[0]!.messages.filter((message) => message.type === "result_ack")).toEqual([
+      {
+        version: 1,
+        type: "result_ack",
+        attemptId: "attempt",
+        descriptorDigest: f.registry.reservations[0]!.descriptorDigest!,
+        resultDigest: reviewAgentResultDigest(negative),
+      },
+    ]);
+    expect(f.registry.accepted.size).toBe(0);
+    if (category === "environment_fault") {
+      await until(() => f.registry.environment.status === "blocked");
+      expect(f.registry.environment.onlineLanes).toBe(0);
+      expect(f.registry.reservations[0]!.state).toBe("UNRESOLVED");
+      await f.manager.poll();
+      expect(f.transports).toHaveLength(1);
+    } else {
+      expect(f.registry.environment.status).toBe("ready");
+      expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+    }
+    expect(f.heartbeats).toEqual([]);
+    expect(f.transports[0]!.messages.some((message) => message.type === "worktree_release")).toBe(false);
+    await expect(
+      f.manager.acknowledge({
+        attemptId: "attempt",
+        environmentId: "remote",
+        agentIncarnation: "incarnation",
+        descriptorDigest: f.registry.reservations[0]!.descriptorDigest!,
+        resultDigest: reviewAgentResultDigest(negative),
+      }),
+    ).rejects.toThrow("durable accepted receipt");
+  });
+}
+
+for (const diagnostic of [
+  "not JSON",
+  JSON.stringify({}),
+  JSON.stringify({ ...checkoutBlock, unexpected: "secret" }),
+  JSON.stringify({ ...checkoutBlock, paths: [".gjc/../../secret"] }),
+  JSON.stringify({ ...checkoutBlock, checkoutPolicyDigest: "0".repeat(64) }),
+]) {
+  test(`invalid checkout evidence is neither persisted nor ACKed: ${diagnostic.slice(0, 30)}`, async () => {
+    const f = await runningAttempt();
+    f.emit({
+      category: "checkout_policy_blocked",
+      analysis: null,
+      diagnostic,
+      sourceDigest: null,
+      synthesisDigest: null,
+    });
+    expect(await f.completion).toEqual({
+      kind: "environment_fault",
+      reason: "Agent returned malformed checkout policy evidence",
+    });
+    expect(f.registry.negatives.size).toBe(0);
+    expect(f.transports[0]!.messages.some((message) => message.type === "result_ack")).toBe(false);
+  });
+}
+
+for (const scenario of ["never_started", "stale", "persistence_rejected", "persistence_throws"] as const) {
+  test(`negative delivery fails closed: ${scenario}`, async () => {
+    let live = true;
+    const f = await runningAttempt(
+      {
+        hasLiveClaim: () => live,
+        ...(scenario === "persistence_rejected" ? { recordNegativeResult: () => false } : {}),
+        ...(scenario === "persistence_throws"
+          ? {
+              recordNegativeResult: () => {
+                throw new Error("storage unavailable");
+              },
+            }
+          : {}),
+      },
+      scenario !== "never_started",
+    );
+    if (scenario === "stale") live = false;
+    f.emit({
+      category: "analysis_process_failed",
+      analysis: null,
+      diagnostic: "secret",
+      sourceDigest: null,
+      synthesisDigest: null,
+    });
+    await Bun.sleep(10);
+    expect(f.registry.negatives.size).toBe(0);
+    expect(f.transports[0]!.messages.some((message) => message.type === "result_ack")).toBe(false);
+    f.abort.abort();
+    await expect(f.completion).rejects.toThrow();
+  });
+}
+
 test("lost start ACK reconciles existing execution without duplicate start or source transfer", async () => {
   const registry = new RegistryFixture();
   let digest = "";
@@ -634,6 +1013,7 @@ test("lost start ACK reconciles existing execution without duplicate start or so
     resultDigest: reviewAgentResultDigest(result),
   });
   expect((await completion).kind).toBe("analysis_completed");
+  expect(f.transports[1]!.messages.some((message) => message.type === "result_ack")).toBe(false);
 });
 
 test("lost source ACK reuses verified prepared receipt and starts exactly once", async () => {
