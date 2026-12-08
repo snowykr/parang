@@ -9,6 +9,16 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- Dashboard worker settings save only edited fields and distinguish configured limits from immediately available lanes. Worker cards retain unsaved edits and show current status, with SSH examples and consistent Settings controls (#244).
+- Remote review source preparation no longer serializes every lane on a shared attachment. Reconnection reconciles exact attempt evidence; an authenticated supervisor heartbeat does not prove review start, and another lane's fault no longer cuts off healthy supervision (#246).
+- Controller preparation has its own deadline and retry budget. A review that expires before dispatch no longer spends a remote supervisor failure or marks the executor offline. Jobs waiting on a repository cache held by another attempt defer without spending either budget (#248).
+
+### Upgrade notes
+
+- Drain admitted work before upgrading. Use matching controller and SSH resident versions, keep the resident's existing private state and custody, and verify reconciliation before resuming its lanes. See the [rollout runbook](docs/rollout-runbook.md).
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
