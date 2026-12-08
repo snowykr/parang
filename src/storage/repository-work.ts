@@ -7440,11 +7440,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       // Without compute, consider only sealed publication owners. CROSS JOIN
       // keeps that plan rooted in the indexed seals, not a priority-ordered
       // scan of every ordinary queued job on each empty poll.
-      const candidates = this.database.sqlite
-        .query<
-          ClaimJobRow,
-          [string, string, number]
-        >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number,
+      const candidateQuery = this.database.sqlite.query<
+        ClaimJobRow,
+        [string, string, number, number]
+      >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number,
         review_jobs.head_sha, review_jobs.base_sha, review_jobs.review_config_id,
         review_jobs.state, review_jobs.priority, review_jobs.requested_at,
         review_jobs.evidence_epoch, review_jobs.request_epoch,
@@ -7564,16 +7563,22 @@ export class RepositoryWork extends RepositoryLifecycle {
           )
         ))
       ORDER BY review_jobs.priority DESC, review_jobs.requested_at,
-        review_jobs.rowid, review_jobs.id LIMIT ?`)
-        .all(
-          JSON.stringify(blockedRepositories),
-          timestamp,
-          eligible.length > 0 && blockedRepositories.length === 0 ? 1 : -1,
-        );
+        review_jobs.rowid, review_jobs.id LIMIT ? OFFSET ?`);
+      // Materialize a bounded page before checking seals. An open SQLite
+      // cursor here can retain a stale snapshot across later claim writers.
+      const excluded = JSON.stringify(blockedRepositories);
+      const pageSize = eligible.length > 0 && blockedRepositories.length === 0 ? 1 : 16;
+      function* candidates() {
+        for (let offset = 0; ; offset += pageSize) {
+          const page = candidateQuery.all(excluded, timestamp, pageSize, offset);
+          yield* page;
+          if (page.length < pageSize) return;
+        }
+      }
       let selected:
         | { job: ClaimJobRow; epoch: ReviewEvidenceEpoch; publicationOnly: boolean; environments: typeof eligible }
         | undefined;
-      for (const job of candidates) {
+      for (const job of candidates()) {
         const epoch = this.getReviewEvidenceEpoch(
           job.repository_id,
           job.pull_request_number,

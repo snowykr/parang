@@ -497,13 +497,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const executionTimeoutMs = dispatched ? undefined : input.executionTimeoutMs;
     const now = Date.now();
     const deadlineMs = executionTimeoutMs === undefined ? Date.parse(input.deadline) : now + executionTimeoutMs;
-    const timeoutMs = executionTimeoutMs ?? Math.min(86_400_000, deadlineMs - now);
-    if (
-      !Number.isSafeInteger(deadlineMs) ||
-      !Number.isSafeInteger(timeoutMs) ||
-      timeoutMs <= 0 ||
-      timeoutMs > 86_400_000
-    )
+    const timeoutMs = Math.min(86_400_000, deadlineMs - now);
+    if (!Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
       throw failure("descriptor_failed", "Compute deadline expired");
     const descriptor: ReviewAttemptDescriptor = {
       attemptId: input.attemptId,

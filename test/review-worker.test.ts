@@ -3405,8 +3405,8 @@ test("lane-free sealed recovery does not scan ordinary queued jobs or mutate the
     const candidateSql = queries.mock.calls.map(([sql]) => sql).find((sql) => sql.startsWith("SELECT review_jobs.id"));
     expect(candidateSql).toBeDefined();
     const plan = f.workerDb.sqlite
-      .query<{ detail: string }, [string, string, number]>(`EXPLAIN QUERY PLAN ${candidateSql}`)
-      .all("[]", new Date().toISOString(), -1)
+      .query<{ detail: string }, [string, string, number, number]>(`EXPLAIN QUERY PLAN ${candidateSql}`)
+      .all("[]", new Date().toISOString(), 16, 0)
       .map((row) => row.detail);
     expect(plan).toContain("SEARCH sealed USING INDEX action_reservations_reconciliation (state=?)");
     expect(plan).toContain("SEARCH review_jobs USING INDEX sqlite_autoindex_review_jobs_1 (id=?)");

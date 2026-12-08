@@ -2583,7 +2583,10 @@ test("cancellation at the descriptor fence leaves the undispatched reservation f
   expect(transport.ended).toBe(false);
 });
 
-test("the descriptor fence starts the execution budget after admission and only execution can cancel it", async () => {
+test.each([
+  60_000,
+  1_441 * 60_000,
+])("the descriptor fence starts the %d ms execution budget after admission and only execution can cancel it", async (executionTimeoutMs) => {
   const f = fixture();
   await f.manager.poll();
   await until(() => f.registry.environment.status === "ready");
@@ -2591,7 +2594,6 @@ test("the descriptor fence starts the execution budget after admission and only 
   const preparation = new AbortController();
   const execution = new AbortController();
   const input = computeInput(await evidence(), execution.signal);
-  const executionTimeoutMs = 60_000;
   const fenceTime = Date.now() + 2 * executionTimeoutMs;
   let deadline: number | undefined;
   let restoreClock: (() => void) | undefined;
@@ -2623,7 +2625,7 @@ test("the descriptor fence starts the execution budget after admission and only 
   const inventory = transport.messages.find((frame) => frame.type === "source_inventory");
   expect(deadline).toBe(fenceTime + executionTimeoutMs);
   expect(inventory?.descriptor.deadlineMs).toBe(deadline);
-  expect(inventory?.descriptor.limits.timeoutMs).toBe(executionTimeoutMs);
+  expect(inventory?.descriptor.limits.timeoutMs).toBe(Math.min(executionTimeoutMs, 86_400_000));
   expect(preparation.signal.aborted).toBe(true);
   expect(f.registry.reservations[0]).toMatchObject({
     state: "DISPATCHING",
