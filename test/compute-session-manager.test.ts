@@ -1909,9 +1909,12 @@ for (const probeState of ["deferred", "connecting", "started", "superseded"] as 
       );
       if (probeState === "connecting") {
         finishConnect.resolve();
-        await until(() => f.transports[1]?.ended === true || f.registry.probes.length === 0);
+        await until(() => f.registry.drains.has("attempt"));
         expect(f.registry.observations.slice(observationsBeforeDrain).some(({ ready }) => ready)).toBe(false);
-        expect(f.transports[1]!.messages).toEqual([]);
+        expect(f.transports[1]!.messages).toMatchObject([
+          { type: "reconcile", attempts: [{ attemptId: "attempt", descriptorDigest: dispatched.descriptorDigest }] },
+        ]);
+        expect(f.transports[1]!.ended).toBe(false);
         expect(f.registry.probes.map(({ generation }) => generation)).toEqual([1]);
       }
       const transportCount = f.transports.length;
@@ -1925,11 +1928,11 @@ for (const probeState of ["deferred", "connecting", "started", "superseded"] as 
         reason: "assignment_unavailable",
       });
       expect(f.registry.reservations[0]).toMatchObject({
-        state: "UNRESOLVED",
+        state: probeState === "connecting" ? "RELEASED" : "UNRESOLVED",
         agentIncarnation: dispatched.agentIncarnation,
         descriptorDigest: dispatched.descriptorDigest,
       });
-      expect(f.registry.drains.size).toBe(0);
+      expect(f.registry.drains.size).toBe(probeState === "connecting" ? 1 : 0);
       expect(f.transports.flatMap(({ messages }) => messages.map(({ type }) => type))).not.toContain("start");
       expect((await lstat(staging)).isDirectory()).toBe(true);
     } finally {
@@ -2508,6 +2511,125 @@ function seedAcceptedRelease(database: ParangDatabase, unknownAgent = false) {
     ).toBeTrue();
   return { repositories, custody, message };
 }
+
+test("native source hold permits exact accepted custody reconciliation without source replay or placement", async () => {
+  const database = new ParangDatabase(":memory:");
+  const { repositories, custody, message } = seedAcceptedRelease(database);
+  const input = { ...computeInput(await evidence()), jobId: "blocked-job", attemptId: "blocked-attempt" };
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const before = new Set(await readdir(tmpdir()));
+  let sourceCalls = 0;
+  database.sqlite
+    .query(`INSERT INTO review_jobs
+      (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,requested_at,started_at,claim_token,heartbeat_at,lease_expires_at)
+      SELECT 'blocked-job',repository_id,2,?,?,review_config_id,state,requested_at,started_at,'blocked-attempt',heartbeat_at,lease_expires_at
+      FROM review_jobs WHERE id='job'`)
+    .run(input.headSha, input.baseSha);
+  database.sqlite.exec(`INSERT INTO review_runs (id,job_id,attempt,state,started_at,environment_id)
+    SELECT 'blocked-attempt','blocked-job',1,state,started_at,environment_id FROM review_runs WHERE id='attempt';
+    INSERT INTO compute_environment_reservations
+      (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,reserved_at,updated_at)
+      SELECT 'blocked-attempt','blocked-job',environment_id,configuration_revision,json_set(configuration_json,'$.effectiveExecutionMode','native'),'RESERVED',agent_id,agent_incarnation,reserved_at,updated_at
+      FROM compute_environment_reservations WHERE claim_token='attempt'`);
+  const f = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      custody,
+      sourceGit: async () => {
+        sourceCalls++;
+        entered.resolve();
+        await finish.promise;
+        throw new UndrainedCommandError("Fixture supervisor did not certify native drain");
+      },
+    },
+    onMessage: (frame, transport) => {
+      if (frame.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: [
+            ...frame.attempts.map((attempt) => ({ ...attempt, state: "preparing" as const, resultDigest: null })),
+            ...(transport === f.transports[0]
+              ? []
+              : [
+                  {
+                    attemptId: "attempt",
+                    descriptorDigest,
+                    state: "drained" as const,
+                    resultDigest: message.resultDigest!,
+                  },
+                ]),
+          ],
+        });
+      if (frame.type === "source_inventory")
+        transport.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: frame.descriptor.attemptId,
+          descriptorDigest: frame.descriptorDigest,
+          prerequisiteShas: [],
+          preparedSha256: null,
+        });
+    },
+  });
+  const store = repositories.computeEnvironments;
+  const observation = () =>
+    database.sqlite
+      .query<{ status: string; ready: number; reconciled: number; diagnostic: string }, []>(
+        "SELECT status,ready,reconciled,diagnostic FROM compute_environment_observations WHERE environment_id='remote'",
+      )
+      .get();
+  try {
+    await f.manager.poll();
+    await until(() => f.transports[0]?.messages.some((frame) => frame.type === "worktree_release") === true);
+    expect(observation()).toMatchObject({ status: "ready", ready: 1, reconciled: 1 });
+    const release = f.transports[0]!.messages.find((frame) => frame.type === "worktree_release")!;
+    expect(custody.listHeld()).toMatchObject([{ state: "RELEASE_REQUESTED", releaseRequestId: release.requestId }]);
+    const receipt = repositories.readAcceptedComputeResult("attempt");
+    expect(receipt?.resultDigest).toBe(message.resultDigest!);
+    void f.manager.execute(input).catch(() => {});
+    await entered.promise;
+    const stagingName = (await readdir(tmpdir())).find(
+      (name) => name.startsWith("parang-source-transfer-") && !before.has(name),
+    );
+    expect(stagingName).toBeDefined();
+    const staging = join(tmpdir(), stagingName!);
+    roots.push(staging);
+    finish.resolve();
+    await expect(f.manager.waitForAttemptPreparation(input.attemptId)).rejects.toThrow("native drain");
+    await until(() => f.transports[0]!.ended);
+    expect(observation()).toMatchObject({ status: "blocked", ready: 0, reconciled: 0 });
+    expect(store.get("remote")?.onlineLanes).toBe(0);
+
+    await Bun.sleep(10);
+    await f.manager.poll();
+    await until(() => f.transports[1]?.messages.some((frame) => frame.type === "worktree_release") === true);
+    const custodyTransport = f.transports[1]!;
+    expect(custodyTransport.messages.map(({ type }) => type)).toEqual([
+      "reconcile",
+      "cancel",
+      "result_ack",
+      "worktree_release",
+    ]);
+    expect(custodyTransport.messages.at(-1)).toEqual(release);
+    custodyTransport.emit({ ...release, type: "worktree_release_ack", outcome: "reclaimed", drained: true });
+    await until(() => custody.listHeld().length === 0);
+    expect(repositories.readAcceptedComputeResult("attempt")).toEqual(receipt);
+    expect(observation()).toMatchObject({ status: "blocked", ready: 0, reconciled: 0 });
+    expect(store.get("remote")?.onlineLanes).toBe(0);
+    await expect(f.manager.send("remote", { version: 1, type: "reconcile", attempts: [] })).rejects.toThrow(
+      "not reconciled",
+    );
+    expect(sourceCalls).toBe(1);
+    expect((await lstat(staging)).isDirectory()).toBe(true);
+    await expect(f.manager.waitForAttemptPreparation(input.attemptId)).rejects.toThrow("native drain");
+  } finally {
+    finish.resolve();
+    await f.manager.stop();
+    database.close();
+  }
+}, 15_000);
 
 for (const replayResult of [false, true]) {
   test(`stable-agent release reconstruction survives persisted restart and retries, result replay=${replayResult}`, async () => {
