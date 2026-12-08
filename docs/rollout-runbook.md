@@ -1832,10 +1832,11 @@ credential envelope or handoff, malformed argv or stdin): it exits 78
 replayed.
 Do not delete stop records, claims or publication evidence to force a run.
 
-On the user units, go back to the previous version with `parang update
---rollback` ("Updating" > "Rollback"): it restores the database backup and the
-source tree of the update that made the running deployment, and an update that
-fails after the stop rolls back by itself. On the system units, for a code
+On the user units, `parang update --rollback` restores a matched runtime and
+database backup when the rollback is supported. Never roll back across the
+compute-environment cutover. After a failed update, check `parang update
+--status`; do not assume rollback occurred. Once cutover has migrated the
+database, recover forward as described above. On the system units, for a code
 rollback or shared database/schema change, first stop the worker, then stop the
 control plane, retain the database and GJC state, and deploy a compatible build
 of both roles. Start the control plane first, then the worker.
