@@ -1677,6 +1677,98 @@ for (const mismatch of ["policy", "preset"] as const) {
   });
 }
 
+for (const retry of ["restored", "transient failure", "unresolved journal"] as const) {
+  test(`capability retry reconnects a retained sibling before grace: ${retry}`, async () => {
+    let connections = 0;
+    const prerequisite = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private details"));
+    const f = await runningAttempt(
+      {
+        livenessTimeoutMs: 30_000,
+        reconnectGraceMs: 30_000,
+        reconnectBaseMs: 200,
+        reconnectMaxMs: 2_000,
+        resolveEndpoint: async (endpoint) => {
+          connections++;
+          if (connections === 2) throw prerequisite;
+          if (connections === 3 && retry === "transient failure") throw new Error("Connection refused");
+          return endpoint;
+        },
+      },
+      true,
+      (message, transport) => {
+        if (message.type !== "reconcile" || retry !== "unresolved journal" || connections !== 3) return false;
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((attempt) => ({ ...attempt, state: "unknown", resultDigest: null })),
+        });
+        return true;
+      },
+    );
+    f.registry.reserve("new-attempt");
+    await expect(
+      f.manager.execute({ ...computeInput(await evidence()), attemptId: "new-attempt", policyDigest: "b".repeat(64) }),
+    ).rejects.toMatchObject({ reason: "assignment_incompatible" });
+    expect(f.registry.environment.onlineLanes).toBe(0);
+    const requestRetry = (generation: number) => {
+      f.registry.probes = [
+        {
+          environmentId: "remote",
+          configurationRevision: 2,
+          generation,
+          kind: "retry",
+          requestedAt: new Date().toISOString(),
+        },
+      ];
+    };
+    const transport = f.transports[0]!;
+    await transport.close();
+    await until(() => f.registry.reservations[0]!.state === "UNRESOLVED");
+    await Bun.sleep(210);
+    await f.manager.poll();
+    await until(() => f.registry.environment.status === "blocked");
+    expect(f.registry.observations.at(-1)?.diagnostic).toBe(prerequisite.message);
+    expect(connections).toBe(2);
+
+    requestRetry(1);
+    await f.manager.poll();
+    expect(connections).toBe(3);
+    if (retry === "transient failure") {
+      await until(() => f.registry.environment.status === "offline");
+      expect(f.registry.probes).toHaveLength(0);
+    } else if (retry === "unresolved journal") {
+      await until(() => f.registry.observations.at(-1)?.diagnostic === "Waiting for unresolved executions to drain");
+      expect(f.registry.probes).toHaveLength(1);
+      await f.manager.poll();
+      expect(f.transports[1]!.ended).toBe(false);
+      await f.transports[1]!.close();
+      await until(() => f.registry.environment.status === "offline");
+    }
+    if (retry !== "restored") {
+      await f.manager.poll();
+      expect(connections).toBe(3);
+      if (retry === "transient failure") requestRetry(2);
+      else await Bun.sleep(210);
+      await f.manager.poll();
+      expect(connections).toBe(4);
+    }
+    await until(() => f.registry.probes.length === 0);
+    expect(f.registry.environment.status).toBe("ready");
+    expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+    const start = transport.messages.find((message) => message.type === "start")!;
+    f.transports.at(-1)!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: start.descriptorDigest,
+      agentIncarnation: "incarnation",
+      result,
+      resultDigest: reviewAgentResultDigest(result),
+    });
+    expect((await f.completion).kind).toBe("analysis_completed");
+  });
+}
+
 test("B-only resident rejoins after admitted preset mismatch and reload from A to B", async () => {
   let preset = "review-luna";
   const agentHello = { ...hello, presets: [...hello.presets] };
@@ -3284,17 +3376,29 @@ for (const category of [
 
 test("environment fault blocks new placement without interrupting a running sibling", async () => {
   const siblingId = "sibling";
-  const f = await runningAttempt({ livenessTimeoutMs: 30_000 }, true, (message, transport) => {
-    if (message.type !== "start" || message.descriptor.attemptId !== siblingId) return false;
-    transport.emit({
-      version: 1,
-      type: "start_ack",
-      attemptId: siblingId,
-      descriptorDigest: message.descriptorDigest,
-      state: "running",
-    });
-    return true;
-  });
+  let sshAvailable = true;
+  const prerequisite = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private details"));
+  const f = await runningAttempt(
+    {
+      livenessTimeoutMs: 30_000,
+      resolveEndpoint: async (endpoint) => {
+        if (!sshAvailable) throw prerequisite;
+        return endpoint;
+      },
+    },
+    true,
+    (message, transport) => {
+      if (message.type !== "start" || message.descriptor.attemptId !== siblingId) return false;
+      transport.emit({
+        version: 1,
+        type: "start_ack",
+        attemptId: siblingId,
+        descriptorDigest: message.descriptorDigest,
+        state: "running",
+      });
+      return true;
+    },
+  );
   const transport = f.transports[0]!;
   const input = computeInput(await evidence());
   f.registry.reserve(siblingId);
@@ -3350,9 +3454,21 @@ test("environment fault blocks new placement without interrupting a running sibl
   ]);
   await transport.close();
   await until(() => f.registry.reservations[1]!.state === "UNRESOLVED");
+  sshAvailable = false;
   await Bun.sleep(3);
   await f.manager.poll();
-  await until(() => f.registry.reservations[1]!.state === "RUNNING");
+  await until(() => f.registry.observations.at(-1)?.diagnostic === prerequisite.message);
+  sshAvailable = true;
+  f.registry.probes.push({
+    environmentId: "remote",
+    configurationRevision: 2,
+    generation: 2,
+    kind: "retry",
+    requestedAt: new Date().toISOString(),
+  });
+  await f.manager.poll();
+  await until(() => f.registry.probes.length === 0);
+  expect(f.registry.reservations[1]!.state).toBe("RUNNING");
   await until(() => f.registry.environment.status === "blocked");
   expect(f.registry.environment.onlineLanes).toBe(0);
   await expect(f.manager.execute(newAttempt)).rejects.toThrow(

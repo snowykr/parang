@@ -150,7 +150,7 @@ interface Session {
   readonly pendingOrphanResults: Map<string, RemoteReviewDelivery>;
   admissionQuarantined?: true;
   admissionIncompatibility?: { kind: "policy" } | { kind: "preset"; admittedPreset: string };
-  capabilityProbe?: { generation: number; attachment?: number };
+  capabilityProbe?: { generation: number; started?: true; attachment?: number };
   operation?: Promise<void>;
 }
 interface Attempt {
@@ -381,19 +381,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (session.ready) this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
         const capabilityProbe =
           probe !== undefined && !session.admissionQuarantined ? session.capabilityProbe : undefined;
-        const canRevalidate =
+        const canReplaceAttachment =
           probe !== undefined &&
           (session.admissionQuarantined === true || capabilityProbe !== undefined) &&
           !session.connecting &&
           !this.reservations(session, true).some((row) => this.attempts.has(row.claimToken));
-        const probeQuarantine = canRevalidate && session.admissionQuarantined === true;
-        // After the fresh attachment, let unresolved journal work settle at normal reconciliation cadence.
-        const continueCapabilityProbe =
-          canRevalidate &&
+        const probeQuarantine = canReplaceAttachment && session.admissionQuarantined === true;
+        // Retained attempts forbid replacing a healthy channel, not reconnecting a missing one.
+        // Honor each capability probe's immediate reconnect only once, even if the journal stays unresolved.
+        const startCapabilityProbe =
           capabilityProbe !== undefined &&
-          session.channel !== undefined &&
-          capabilityProbe.attachment === session.attachment;
-        const startCapabilityProbe = canRevalidate && capabilityProbe !== undefined && !continueCapabilityProbe;
+          !capabilityProbe.started &&
+          (session.channel === undefined || canReplaceAttachment);
         if ((probeQuarantine || startCapabilityProbe) && session.channel !== undefined)
           await this.detach(session, "Revalidating executor admission", "reconciling", "operator_probe");
         const immediateProbe = probe !== undefined && capabilityProbe === undefined;
@@ -415,7 +414,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           performance.now() >= session.nextConnect
         ) {
           session.connecting = true;
-          const generation = startCapabilityProbe ? capabilityProbe?.generation : undefined;
+          const generation = capabilityProbe?.generation;
+          if (capabilityProbe) capabilityProbe.started = true;
           session.operation = this.attach(session, probeQuarantine, generation)
             .catch(async (error: unknown) => {
               if (error instanceof ComputeSshPrerequisiteError) {
@@ -441,7 +441,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           !session.connecting
         ) {
           session.connecting = true;
-          const generation = continueCapabilityProbe ? capabilityProbe?.generation : undefined;
+          // Only the attachment established for this probe can finish it at normal reconciliation cadence.
+          const generation =
+            capabilityProbe?.attachment === session.attachment ? capabilityProbe?.generation : undefined;
           session.operation = this.reconcile(session, false, generation)
             .catch(async () => {
               await this.detach(
