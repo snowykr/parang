@@ -1500,12 +1500,52 @@ for (const mismatch of ["policy", "preset"] as const) {
       status: "blocked",
     });
     await f.manager.poll();
-    expect(f.registry.environment.status).toBe("blocked");
+    expect(f.registry.environment.status).toBe(mismatch === "policy" ? "blocked" : "ready");
     expect(f.registry.observations.slice(observationCount).map((row) => row.status)).not.toContain("offline");
     expect(f.transports[0]!.ended).toBe(false);
     expect(f.registry.reservations[0]!.state).toBe("RUNNING");
     expect(f.registry.reservations[1]!).toMatchObject({ state: "RESERVED", descriptorDigest: null });
     expect(f.transports[0]!.messages.filter((message) => message.type === "start")).toHaveLength(1);
+    f.emit(result);
+    expect((await f.completion).kind).toBe("analysis_completed");
+  });
+}
+
+for (const rollbackRead of ["before", "after"] as const) {
+  test(`unsupported admitted preset does not stick after rollback read ${rollbackRead} rejection`, async () => {
+    let preset = "review-luna";
+    const f = await runningAttempt({ readPreset: async () => preset, livenessTimeoutMs: 30_000 });
+    const transport = f.transports[0]!;
+    const input = { ...computeInput(await evidence()), attemptId: "new-attempt", preset: "review-sol" };
+    preset = input.preset;
+    await f.manager.poll();
+    expect(f.registry.environment.status).toBe("blocked");
+    f.registry.reserve(input.attemptId);
+
+    if (rollbackRead === "before") {
+      preset = "review-luna";
+      await f.manager.poll();
+      expect(f.registry.environment.status).toBe("ready");
+    }
+    await expect(f.manager.execute(input)).rejects.toMatchObject({ reason: "assignment_incompatible" });
+    // Without a subsequent config read, quarantine placement but not the running sibling.
+    expect(f.registry.environment.status).toBe("blocked");
+    expect(f.registry.environment.onlineLanes).toBe(0);
+    expect(f.registry.reservations[1]!).toMatchObject({ state: "RESERVED", descriptorDigest: null });
+    if (rollbackRead === "after") {
+      await f.manager.poll();
+      expect(f.registry.environment.status).toBe("blocked");
+      expect(f.registry.environment.onlineLanes).toBe(0);
+      preset = "review-luna";
+    }
+    await f.manager.poll();
+    expect(f.registry.environment.status).toBe("ready");
+    expect(f.registry.environment.onlineLanes).toBeGreaterThan(0);
+    expect(f.transports).toHaveLength(1);
+    expect(transport.ended).toBe(false);
+    expect(transport.messages.filter((message) => message.type === "start")).toHaveLength(1);
+    expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+    expect(f.heartbeats).toEqual([]);
     f.emit(result);
     expect((await f.completion).kind).toBe("analysis_completed");
   });
@@ -1558,6 +1598,84 @@ test("an operator probe can restore placement after admitted policy incompatibil
   expect(f.transports).toHaveLength(2);
   expect(f.transports[0]!.ended).toBe(true);
 });
+
+for (const mismatch of ["policy", "preset"] as const) {
+  test(`early ${mismatch} admission probe waits for sibling delivery without extra reconciliation`, async () => {
+    let preset = "review-luna";
+    let delivered: RemoteReviewDelivery | undefined;
+    const f = await runningAttempt(
+      { readPreset: async () => preset, livenessTimeoutMs: 30_000 },
+      true,
+      (frame, ssh) => {
+        if (frame.type !== "reconcile" || delivered === undefined) return false;
+        const delivery = delivered;
+        ssh.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: frame.attempts.map((attempt) => ({
+            ...attempt,
+            state: "drained",
+            resultDigest: delivery.resultDigest,
+            drainReceipt: {
+              ...attempt,
+              agentId: "agent",
+              agentIncarnation: delivery.agentIncarnation,
+              environmentId: delivery.environmentId,
+              evidence: "supervisor_drained",
+            },
+          })),
+        });
+        return true;
+      },
+    );
+    const transport = f.transports[0]!;
+    const reconciles = () => transport.messages.filter(({ type }) => type === "reconcile").length;
+    const initialReconciles = reconciles();
+    const input = { ...computeInput(await evidence()), attemptId: "new-attempt" };
+    f.registry.reserve(input.attemptId);
+    if (mismatch === "preset") {
+      preset = "review-sol";
+      input.preset = preset;
+      await f.manager.poll();
+    } else input.policyDigest = "b".repeat(64);
+    await expect(f.manager.execute(input)).rejects.toMatchObject({ reason: "assignment_incompatible" });
+    const probe = {
+      environmentId: "remote",
+      configurationRevision: 2,
+      generation: 1,
+      kind: "test" as const,
+      requestedAt: new Date().toISOString(),
+    };
+    f.registry.probes.push(probe);
+    await f.manager.poll();
+    await f.manager.poll();
+    expect(f.registry.probes).toEqual([probe]);
+    expect(reconciles()).toBe(initialReconciles);
+    expect(transport.ended).toBe(false);
+    expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+
+    f.emit(result);
+    const outcome = await f.completion;
+    if (outcome.kind !== "analysis_completed") throw new Error("Expected completed analysis");
+    await f.manager.poll();
+    expect(f.registry.probes).toEqual([probe]);
+    expect(reconciles()).toBe(initialReconciles);
+    expect(transport.ended).toBe(false);
+    f.registry.accepted.set("attempt", { ...outcome.delivery, claimToken: "attempt", agentId: "agent" });
+    await f.manager.acknowledge(outcome.delivery);
+    // Acceptance retires the delivery, but only authenticated drain settles the reservation.
+    expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+    delivered = outcome.delivery;
+    if (mismatch === "preset") f.agentHello.presets = [preset];
+
+    await f.manager.poll();
+    await until(() => f.registry.probes.length === 0);
+    expect(f.transports).toHaveLength(2);
+    expect(transport.ended).toBe(true);
+    expect(f.registry.reservations[0]!.state).toBe("RELEASED");
+    expect(f.registry.environment.status).toBe("ready");
+  });
+}
 
 test("B-only resident rejoins after admitted preset mismatch and reload from A to B", async () => {
   let preset = "review-luna";
