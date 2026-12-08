@@ -119,7 +119,7 @@ export const updateLockPath = (stateDir: string): string => join(stateDir, "upda
 export const cancelPath = (stateDir: string, id: string): string => join(stateDir, `${id}.cancel`);
 export const runnerUnit = (id: string): string => `parang-update-${id}.service`;
 /**
- * A scalar target written by the still-running v0.4.0 daemon during bootstrap. New releases
+ * A scalar target written by the still-running schema-105 daemon during bootstrap. New releases
  * never write this sidecar; the updater snapshots its final value after stopping the daemon,
  * before migration, or restores it when aborting before migration.
  */

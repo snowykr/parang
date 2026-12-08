@@ -1200,8 +1200,9 @@ Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 
 **Current procedure (schema 106 and newer):** do not use an old updater or the
 historical scalar-concurrency procedures below to cross this boundary. The only
-supported pre-cutover bootstrap is **v0.4.0 / schema 105**. Older deployments must
-reach that baseline with their matching historical release procedures first.
+supported pre-cutover sources are **v0.4.0 or v0.4.1, each on schema 105**;
+other 0.4.x versions are not supported sources. Older deployments must reach
+one of those exact baselines with their matching historical release procedures first.
 Start a fresh process from the new, installed/prepared source tree, not a launcher
 that still resolves to old code:
 
@@ -1267,7 +1268,7 @@ manual upgrade:
 
 1. Record every environment's enabled state and lane limit, then set each to
    **0** lanes or disable it. Local alone is insufficient. Wait for running,
-   reserved and unresolved work to reconcile. On the v0.4.0/schema-105 bootstrap
+   reserved and unresolved work to reconcile. On the v0.4.0 or v0.4.1 bootstrap on schema 105
    only, use that build's old global zero control to drain; current builds use
    `env update <id> <revision> --lanes 0`. Then stop the worker first and the
    control plane second. Confirm both are
@@ -1540,7 +1541,7 @@ neither tree is changed by the rollback.
 ### First upgrade from 0.1.0
 
 > Historical 0.1.0 → 0.2.5 instructions, not a direct route to the current build.
-> Reach v0.4.0/schema 105 before the [current cutover](#compute-environment-cutover).
+> Reach exactly v0.4.0 or v0.4.1 on schema 105 before the [current cutover](#compute-environment-cutover).
 
 0.1.0 has no `update`. Clone the release from GitHub next to the current source
 tree, install it, and run `update` from there; the runner then runs from that
@@ -1603,7 +1604,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 
 > **Historical procedure:** this section targets 0.1.0 → 0.2.5 only, not the
 > current compute-environment release. Its scalar controls and old worker startup
-> assumptions apply only to those builds. Reach v0.4.0/schema 105 before following
+> assumptions apply only to those builds. Reach exactly v0.4.0 or v0.4.1 on schema 105 before following
 > the current [fresh-process cutover](#compute-environment-cutover); do not run
 > these commands against a current-schema database.
 

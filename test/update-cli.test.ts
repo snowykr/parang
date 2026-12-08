@@ -371,45 +371,51 @@ function cloneThisCodeAsRelease(d: Deployment): void {
   git("tag", "-a", "v0.5.0", "-m", "v0.5.0");
 }
 
-test(
-  "bootstrap: `bun run src/cli/bin.ts update --to v0.5.0` from a hand-cloned target updates a 0.4.0 deployment",
-  async () => {
-    const d = await makeDeployment();
-    try {
-      cloneThisCodeAsRelease(d);
-      // The target's own code runs `config validate` and the migration of the copy, with the real Bun.
-      d.execOverride = async (argv, options) =>
-        argv[0] === FAKE_BUN && argv[1] === "run" ? realExec([process.execPath, ...argv.slice(1)], options) : undefined;
-      const result = await cli(["update", "--to", "v0.5.0", "--yes", "--foreground", "--env-file", d.envFile], {
-        ...d.deps(),
-        // The runner the CLI starts attached; it runs from the target tree like `bun run src/cli/bin.ts update --run <id>`.
-        runAttached: async (argv, options) => {
-          expect(argv).toEqual([FAKE_BUN, "run", "src/cli/bin.ts", "update", "--run", argv.at(-1)!]);
-          expect(options.cwd).toBe(d.newRoot);
-          await runUpdateCommand({ run: argv.at(-1)! }, d.deps());
-          return 0;
-        },
-      });
-      expect(result.stderr).toBe("");
-      expect(result.exit).toBe(0);
-      expect(result.stdout).toContain(": completed");
-      expect(result.stdout).toContain(`schema ${OLD_SCHEMA}`);
-      expect(
-        d.execCalls.filter((call) => call.argv[1] === "run").map((call) => [call.argv.slice(3, 5).join(" "), call.cwd]),
-      ).toEqual([
-        ["config validate", d.newRoot],
-        ["db migrate-copy", d.newRoot],
-      ]);
-      expectSettled(d, "new");
-    } finally {
-      d.cleanup();
-    }
-  },
-  T,
-);
+for (const version of ["0.4.0", "0.4.1"])
+  test(
+    `bootstrap: real migration from v${version}/schema105 through a hand-cloned v0.5.0 target`,
+    async () => {
+      const d = await makeDeployment({ versions: [version, "0.5.0"] });
+      try {
+        cloneThisCodeAsRelease(d);
+        // The target's own code runs `config validate` and the migration of the copy, with the real Bun.
+        d.execOverride = async (argv, options) =>
+          argv[0] === FAKE_BUN && argv[1] === "run"
+            ? realExec([process.execPath, ...argv.slice(1)], options)
+            : undefined;
+        const result = await cli(["update", "--to", "v0.5.0", "--yes", "--foreground", "--env-file", d.envFile], {
+          ...d.deps(),
+          // The runner the CLI starts attached; it runs from the target tree like `bun run src/cli/bin.ts update --run <id>`.
+          runAttached: async (argv, options) => {
+            expect(argv).toEqual([FAKE_BUN, "run", "src/cli/bin.ts", "update", "--run", argv.at(-1)!]);
+            expect(options.cwd).toBe(d.newRoot);
+            const update = await runUpdateCommand({ run: argv.at(-1)! }, d.deps());
+            expect(update).toMatchObject({ state: { current: { version, schemaVersion: 105 }, outcome: "completed" } });
+            return 0;
+          },
+        });
+        expect(result.stderr).toBe("");
+        expect(result.exit).toBe(0);
+        expect(result.stdout).toContain(": completed");
+        expect(result.stdout).toContain(`schema ${OLD_SCHEMA}`);
+        expect(
+          d.execCalls
+            .filter((call) => call.argv[1] === "run")
+            .map((call) => [call.argv.slice(3, 5).join(" "), call.cwd]),
+        ).toEqual([
+          ["config validate", d.newRoot],
+          ["db migrate-copy", d.newRoot],
+        ]);
+        expectSettled(d, "new");
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
 
 test(
-  "the documented bootstrap entrypoint runs in a fresh cutover-aware CLI process",
+  "the documented v0.4.1 bootstrap entrypoint runs in a fresh cutover-aware CLI process",
   async () => {
     const d = await makeDeployment();
     try {
@@ -427,7 +433,7 @@ test(
       import { schemaVersion, withDatabase } from ${JSON.stringify(join(d.newRoot, "src/cli/update/live-db.ts"))};
       const commandPath = ${JSON.stringify(join(d.newRoot, "src/cli/update/command.ts"))};
       const command = await import(commandPath);
-      const deployment = await makeDeployment();
+      const deployment = await makeDeployment({ versions: ['0.4.1', '0.5.0'] });
       process.on('exit', () => deployment.cleanup());
       mock.module(commandPath, () => ({ ...command, defaultUpdateDeps: (log) => deployment.deps({
         codeRoot: ${JSON.stringify(d.newRoot)}, log,
@@ -458,7 +464,7 @@ test(
         data: { state: { updaterProtocol: 2, outcome: "completed" } },
       });
       expect(JSON.parse(readFileSync(receipt, "utf8"))).toMatchObject({
-        state: { updaterProtocol: 2, current: { version: "0.4.0", schemaVersion: 105 }, outcome: "completed" },
+        state: { updaterProtocol: 2, current: { version: "0.4.1", schemaVersion: 105 }, outcome: "completed" },
         schema: SCHEMA_VERSION,
         lanes: { lane_limit: 0 },
         holds: [

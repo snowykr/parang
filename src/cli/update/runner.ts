@@ -25,12 +25,12 @@ import { readEnvFile, setSourceRoot } from "./env-file.js";
 import { launcherNote } from "./launcher.js";
 import {
   assertSameCutoverSchema,
-  BOOTSTRAP_SCHEMA,
   COMPUTE_CUTOVER_SCHEMA,
   cancelJobsOfHeads,
   classifyStoppedJobs,
   concurrencyTarget,
   holdBootstrapConcurrency,
+  isSupportedBootstrapSource,
   liveRunningJobs,
   outstandingCompute,
   type PublishedHead,
@@ -185,7 +185,7 @@ async function restoreConcurrency(run: Run): Promise<void> {
     run.deps.log("update admission hold released; configured lanes and other holds preserved");
     return;
   }
-  // The still-running v0.4.0 daemon may have saved another legacy target during bootstrap.
+  // The still-running legacy daemon may have saved another target during bootstrap.
   const held = (await readState(run.deps.stateDir, run.state.id)).savedConcurrency;
   if (held !== undefined && held !== run.state.savedConcurrency) await run.save({ savedConcurrency: held });
   const saved = run.state.savedConcurrency;
@@ -272,16 +272,14 @@ function assertSupportedRun(state: UpdateState): void {
     return;
   }
   if (state.current.schemaVersion < COMPUTE_CUTOVER_SCHEMA) {
-    if (
-      state.current.schemaVersion !== BOOTSTRAP_SCHEMA ||
-      state.current.version !== "0.4.0" ||
-      state.target.schemaVersion < COMPUTE_CUTOVER_SCHEMA
-    )
+    if (!isSupportedBootstrapSource(state.current) || state.target.schemaVersion < COMPUTE_CUTOVER_SCHEMA)
       throw new UpdateError(
-        "The only supported pre-cutover bootstrap is v0.4.0/schema 105 to schema 106 or newer, initiated by a fresh cutover-aware CLI process",
+        "The only supported pre-cutover bootstrap sources are v0.4.0/schema 105 and v0.4.1/schema 105 to schema 106 or newer, initiated by a fresh cutover-aware CLI process",
       );
     if (state.settings.now)
-      throw new UpdateError("--now is unsupported across the compute cutover; the v0.4.0 bootstrap must drain cleanly");
+      throw new UpdateError(
+        "--now is unsupported across the compute cutover; the v0.4.0 or v0.4.1 bootstrap must drain cleanly",
+      );
   } else if (state.target.schemaVersion < COMPUTE_CUTOVER_SCHEMA) {
     assertSameCutoverSchema(state.current.schemaVersion, state.target.schemaVersion);
   }
@@ -503,8 +501,7 @@ async function repairForward(run: Run, reason: string): Promise<UpdateState> {
     if (
       run.state.kind !== "update" ||
       run.state.phase !== "starting" ||
-      current.schemaVersion !== BOOTSTRAP_SCHEMA ||
-      current.version !== "0.4.0" ||
+      !isSupportedBootstrapSource(current) ||
       actualSchema !== target.schemaVersion ||
       actualSchema < COMPUTE_CUTOVER_SCHEMA ||
       sourceRoot !== target.sourceRoot ||

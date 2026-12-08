@@ -309,7 +309,7 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 
 `parang update`는 위의 user unit 배포를 GitHub release로 업데이트합니다. System unit 배포는 거부합니다. `~/.config/parang/parang.env`를 직접 읽고(다른 파일은 `--env-file`), 사용자의 `gh` 로그인을 쓰며, release 소스를 `~/.local/share/parang/sources/<tag>`에 둡니다. 런처 `~/.local/bin/parang`은 실행할 때마다 선택한 배포 파일에서 `PARANG_SOURCE_ROOT`와 `PARANG_BUN_SOURCE`를 읽습니다. 해당 경로에 다른 실행 파일이나 `install:local` 링크가 있으면 덮어쓰지 않고 알립니다.
 
-**Compute environment 전환:** 전환 이전 **v0.4.0 / schema 105 → schema 106+** 경로만 지원합니다. 이미 로드된 구 CLI가 아니라 **새 소스 트리**의 새 프로세스에서 시작하세요.
+**Compute environment 전환:** 전환 이전 출발 버전은 **schema 105의 v0.4.0 또는 v0.4.1 → schema 106+**만 지원합니다. 그 밖의 0.4.x 버전은 지원되는 출발 버전이 아닙니다. 이미 로드된 구 CLI가 아니라 **새 소스 트리**의 새 프로세스에서 시작하세요.
 
 ```bash
 bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes
