@@ -42,6 +42,93 @@ async function exited(child: ReturnType<typeof Bun.spawn>): Promise<number> {
   }
 }
 
+test.skipIf(process.platform !== "linux")(
+  "unprovisioned local executor does not prevent production worker startup or become ready through HTTP",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "parang-unprovisioned-worker-"));
+    const databasePath = join(directory, "state.sqlite");
+    const database = new ParangDatabase(databasePath);
+    const repositories = new Repositories(database);
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      const local = repositories.computeEnvironments.get("local")!;
+      const saved = repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 2 });
+      const configPath = join(directory, "config.toml");
+      await writeFile(configPath, '[providers.github]\n[gjc]\npreset = "not-provisioned-locally"\n');
+      const fixturePath = join(directory, "worker.ts");
+      const production = new URL("../src/runtime/production.ts", import.meta.url).pathname;
+      await writeFile(
+        fixturePath,
+        `
+import { mock } from "bun:test";
+const production = await import(${JSON.stringify(production)});
+mock.module(${JSON.stringify(production)}, () => ({
+  ...production,
+  // Keep real bootstrap, singleton, registry manager and local probe. Only
+  // GitHub/network model execution is outside this local startup assertion.
+  createProductionReviewWorkerRuntime: async () => ({
+    executeReview: async () => { throw new Error("Unprovisioned local executor must never run"); },
+    isWorktreeReclaimable: () => false,
+  }),
+}));
+const { runReviewWorker } = await import(${JSON.stringify(workerEntry)});
+try { await runReviewWorker(process.env.CONFIG); }
+catch (error) { console.error(String(error)); process.exitCode = 1; }
+`,
+      );
+      const port = availablePort();
+      const environment: Record<string, string | undefined> = {
+        ...process.env,
+        CONFIG: configPath,
+        PARANG_DATABASE_PATH: databasePath,
+        PARANG_WORKSPACE_ROOT: join(directory, "workspaces"),
+        PARANG_WORKER_METRICS_PORT: String(port),
+      };
+      delete environment.PARANG_GJC_AGENT_DIR;
+      const worker = Bun.spawn([process.execPath, fixturePath], { env: environment, stdout: "pipe", stderr: "pipe" });
+      child = worker;
+      const stdout = new Response(worker.stdout).text();
+      const stderr = new Response(worker.stderr).text();
+      await until(async () => {
+        try {
+          return (await fetch(`http://127.0.0.1:${port}/metrics`, { signal: AbortSignal.timeout(500) })).ok;
+        } catch {
+          return false;
+        }
+      }, "unprovisioned worker HTTP listener");
+      await until(
+        async () => repositories.computeEnvironments.get("local")!.status === "blocked",
+        "local-only blocked observation",
+      );
+      expect(child.exitCode).toBeNull();
+      expect(repositories.computeEnvironments.get("local")).toMatchObject({
+        revision: saved.revision,
+        laneLimit: 2,
+        status: "blocked",
+        onlineLanes: 0,
+        availableLanes: 0,
+        diagnostic:
+          "Provision PARANG_GJC_AGENT_DIR for local reviews and restart the worker; remote environments remain available.",
+      });
+      child.kill("SIGTERM");
+      expect(await exited(child)).toBe(0);
+      expect(await stdout).toBe("");
+      expect(await stderr).toBe("");
+      expect(repositories.computeEnvironments.get("local")).toMatchObject({
+        laneLimit: 2,
+        status: "offline",
+        onlineLanes: 0,
+      });
+    } finally {
+      if (child?.exitCode === null) child.kill("SIGKILL");
+      await child?.exited;
+      database.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+  20_000,
+);
+
 test.each([
   "pre_marker",
   "pr_rollup_v1_default",

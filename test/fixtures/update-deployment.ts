@@ -1,5 +1,5 @@
 // A user-unit deployment in a temporary directory for `parang update` tests: the environment file, a
-// schema-82 database, the stager, source trees cloned from a local "GitHub" repository with release
+// schema-105 database (or a confirmed environment-based deployment), the stager, source trees cloned from a local "GitHub" repository with release
 // tags, and fakes for systemd, gh and bun. Git is real.
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
@@ -25,10 +25,26 @@ import { acquireNativeFileLock } from "../../src/runtime/native-child-process.js
 import { ParangDatabase } from "../../src/storage/database.js";
 import { migrations, SCHEMA_VERSION } from "../../src/storage/schema.js";
 
-export const OLD_SCHEMA = 82;
+export const OLD_SCHEMA = 105;
 export const CONTROL = "parang.service";
 export const WORKER = "parang-review-worker.service";
 export const FAKE_BUN = "/fake/bin/bun";
+export function deploymentCapacity(database: Database): number | null {
+  return schemaVersion(database) < 106
+    ? concurrencyTarget(database)
+    : database
+        .query<{ lane_limit: number }, []>("SELECT lane_limit FROM compute_environments WHERE id = 'local'")
+        .get()!.lane_limit;
+}
+
+export function setDeploymentCapacity(database: Database, value: number | null): void {
+  if (schemaVersion(database) < 106) setConcurrencyTarget(database, value);
+  else
+    database
+      .query("UPDATE compute_environments SET lane_limit = ?, revision = revision + 1 WHERE id = 'local'")
+      .run(value ?? 3);
+}
+
 const git = (args: readonly string[], cwd?: string): string =>
   execFileSync("git", ["-c", "user.name=Parang Test", "-c", "user.email=test@example.com", ...args], {
     cwd,
@@ -37,8 +53,8 @@ const git = (args: readonly string[], cwd?: string): string =>
   });
 
 let template: string | undefined;
-/** A database the previous release (schema 82) wrote, in WAL mode, built once and copied. */
-export function schema82Database(path: string): void {
+/** A v0.4.0 database (schema 105), in WAL mode, built once and copied. */
+export function schema105Database(path: string): void {
   if (template === undefined) {
     const directory = mkdtempSync(join(tmpdir(), "parang-update-template-"));
     template = join(directory, "parang.sqlite");
@@ -64,7 +80,7 @@ export function schema82Database(path: string): void {
   copyFileSync(template, path);
 }
 
-/** Inserts a job of pull request `pr` (default 7) at `head` into a schema-82 (or later) database. */
+/** Inserts a job of pull request `pr` (default 7) at `head` into a schema-105 (or later) database. */
 export function insertJob(
   path: string,
   job: {
@@ -155,13 +171,21 @@ export class FakeServices implements ServiceManager {
   failStart: (unit: string, sourceRoot: string) => boolean = () => false;
   /** What a worker stop does to running jobs (the worker's own SIGTERM handling). */
   onWorkerStop: () => void = () => {};
+  /** The old control plane can finish a concurrency edit while its stop is in progress. */
+  onControlStop: () => void = () => {};
   workerStopResult = "success";
   controlStopResult = "success";
   /** The worker leaves a process holding the database lock behind. */
   leakWorkerLock = false;
   onDetached: (unit: string, argv: readonly string[]) => void = () => {};
   /** Database concurrency target and schema each time a unit started. */
-  readonly starts: { unit: string; sourceRoot: string; concurrency: number | null; schema: number }[] = [];
+  readonly starts: {
+    unit: string;
+    sourceRoot: string;
+    concurrency: number | null;
+    schema: number;
+    admissionHeld: boolean;
+  }[] = [];
 
   constructor(private readonly deployment: { envFile: string; databasePath: string; stagerPath: string }) {
     for (const unit of [CONTROL, WORKER])
@@ -203,8 +227,13 @@ export class FakeServices implements ServiceManager {
     this.starts.push({
       unit,
       sourceRoot,
-      concurrency: withDatabase(this.deployment.databasePath, concurrencyTarget),
+      concurrency: withDatabase(this.deployment.databasePath, deploymentCapacity),
       schema,
+      admissionHeld: withDatabase(this.deployment.databasePath, (database) =>
+        schemaVersion(database) < 106
+          ? concurrencyTarget(database) === 0
+          : database.query("SELECT 1 FROM compute_admission_holds WHERE held = 1").get() !== null,
+      ),
     });
     this.events.push(`start ${unit} ${sourceRoot}`);
     state.sourceRoot = sourceRoot;
@@ -235,7 +264,10 @@ export class FakeServices implements ServiceManager {
       state.result = this.workerStopResult;
       if (!this.leakWorkerLock) state.releaseLock?.();
     }
-    if (unit === CONTROL && state.active) state.result = this.controlStopResult;
+    if (unit === CONTROL && state.active) {
+      this.onControlStop();
+      state.result = this.controlStopResult;
+    }
     if (!this.leakWorkerLock || unit !== WORKER) state.releaseLock = undefined;
     state.active = false;
     state.failed = false;
@@ -260,6 +292,7 @@ export class FakeServices implements ServiceManager {
 }
 
 export interface Deployment {
+  readonly initialSchema: number;
   readonly root: string;
   readonly home: string;
   readonly envFile: string;
@@ -289,11 +322,11 @@ export interface Deployment {
 const ok = (stdout: string): ExecResult => ({ exitCode: 0, stdout, stderr: "" });
 
 export async function makeDeployment(
-  options: { versions?: readonly string[]; current?: string; concurrency?: number | null } = {},
+  options: { versions?: readonly string[]; current?: string; concurrency?: number | null; postCutover?: boolean } = {},
 ): Promise<Deployment> {
   const root = mkdtempSync(join(tmpdir(), "parang-update-"));
   const home = join(root, "home");
-  const versions = options.versions ?? ["0.1.0", "0.2.0"];
+  const versions = options.versions ?? ["0.4.0", "0.5.0"];
   const current = options.current ?? versions[0]!;
   const remote = makeRemote(root, versions);
   const sourcesDir = join(home, ".local", "share", "parang", "sources");
@@ -304,9 +337,17 @@ export async function makeDeployment(
   const dataDir = join(home, "data");
   mkdirSync(dataDir, { recursive: true });
   const databasePath = join(dataDir, "parang.sqlite");
-  schema82Database(databasePath);
+  schema105Database(databasePath);
   const concurrency = options.concurrency === undefined ? 4 : options.concurrency;
   withDatabase(databasePath, (database) => setConcurrencyTarget(database, concurrency));
+  if (options.postCutover) {
+    new ParangDatabase(databasePath).close();
+    withDatabase(databasePath, (database) => {
+      setDeploymentCapacity(database, concurrency);
+      database.exec("UPDATE compute_admission_holds SET held = 0");
+    });
+  }
+  const initialSchema = options.postCutover ? SCHEMA_VERSION : OLD_SCHEMA;
   const configDir = join(home, ".config", "parang");
   mkdirSync(configDir, { recursive: true });
   const envFile = join(configDir, "parang.env");
@@ -338,7 +379,7 @@ export async function makeDeployment(
   const backupsDir = join(home, ".local", "share", "parang", "backups");
   const stateDir = join(home, ".local", "state", "parang", "update");
   const services = new FakeServices({ envFile, databasePath, stagerPath });
-  services.schemas.set(oldRoot, OLD_SCHEMA);
+  services.schemas.set(oldRoot, initialSchema);
   services.schemas.set(newRoot, SCHEMA_VERSION);
   await services.boot();
   const environment: NodeJS.ProcessEnv = {
@@ -352,6 +393,7 @@ export async function makeDeployment(
   const execCalls: Deployment["execCalls"] = [];
   const locks = new Map<string, () => void>();
   const deployment: Deployment = {
+    initialSchema,
     root,
     home,
     envFile,
@@ -450,12 +492,30 @@ export function expectSettled(deployment: Deployment, version: "old" | "new", co
   expectFn(readFileSync(deployment.stagerPath, "utf8")).toBe(
     readFileSync(join(root, "systemd", "user", "parang-stage-runtime"), "utf8"),
   );
-  expectFn(withDatabase(deployment.databasePath, schemaVersion)).toBe(version === "old" ? OLD_SCHEMA : SCHEMA_VERSION);
+  expectFn(withDatabase(deployment.databasePath, schemaVersion)).toBe(
+    version === "old" ? deployment.initialSchema : SCHEMA_VERSION,
+  );
   for (const unit of [CONTROL, WORKER]) {
     expectFn(services.units.get(unit)!.active).toBe(true);
     expectFn(services.units.get(unit)!.sourceRoot).toBe(root);
   }
-  expectFn(withDatabase(deployment.databasePath, concurrencyTarget)).toBe(concurrency);
+  if (version === "old" || deployment.initialSchema >= 106) {
+    expectFn(withDatabase(deployment.databasePath, deploymentCapacity)).toBe(
+      concurrency === null && deployment.initialSchema >= 106 ? 3 : concurrency,
+    );
+  } else {
+    expectFn(
+      withDatabase(deployment.databasePath, (database) =>
+        database.query("SELECT held FROM compute_admission_holds WHERE reason = 'local_confirmation'").get(),
+      ),
+    ).toEqual({ held: 1 });
+  }
+  if (withDatabase(deployment.databasePath, schemaVersion) >= 106)
+    expectFn(
+      withDatabase(deployment.databasePath, (database) =>
+        database.query("SELECT held FROM compute_admission_holds WHERE reason = 'update'").get(),
+      ),
+    ).toEqual({ held: 0 });
   expectFn(readUpdateHold(deployment.stateDir)).toBe(undefined);
   expectFn(services.violations).toEqual([]);
   expectFn(existsSync(`${deployment.databasePath}.restore-${process.pid}`)).toBe(false);

@@ -1,7 +1,30 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { closeSync, constants, openSync, readSync, writeSync } from "node:fs";
+import { closeSync, constants, openSync, readFileSync, readSync, statSync, writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { waitForChildProcess } from "./process-wait.js";
+
+/** A child handle plus /proc starttime prevents PID reuse from renewing execution authority. */
+export function nativeSupervisorLivenessProbe(
+  pid: number,
+  isChildAlive: () => boolean,
+  readIdentity: (pid: number) => string | undefined = (value) => {
+    try {
+      if (statSync(`/proc/${value}`).uid !== process.getuid?.()) return undefined;
+      const text = readFileSync(`/proc/${value}/stat`, "utf8");
+      const fields = text
+        .slice(text.lastIndexOf(")") + 2)
+        .trim()
+        .split(/\s+/);
+      if (fields[0] === "Z" || fields[0] === "X") return undefined;
+      return fields[19];
+    } catch {
+      return undefined;
+    }
+  },
+): () => boolean {
+  const starttime = readIdentity(pid);
+  return () => isChildAlive() && starttime !== undefined && readIdentity(pid) === starttime;
+}
 
 const O_CLOEXEC = 0x80000;
 const O_NONBLOCK = 0x800;
@@ -381,6 +404,7 @@ export function spawnSupervisedCommand(input: {
   readonly cwd?: string;
   readonly stdin?: Uint8Array;
   readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+  readonly onSupervisorStarted?: (alive: () => boolean) => void;
 }): NativeCommandProcess {
   let helperMayExist = false;
   try {
@@ -405,6 +429,7 @@ function spawnSupervisedCommandInternal(
     readonly cwd?: string;
     readonly stdin?: Uint8Array;
     readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+    readonly onSupervisorStarted?: (alive: () => boolean) => void;
   },
   setHelperMayExist: (value: boolean) => void,
 ): NativeCommandProcess {
@@ -501,11 +526,17 @@ function spawnSupervisedCommandInternal(
       throw new Error(`native supervisor spawn failed with errno ${spawnResult}`);
     }
     helperSpawned = true;
+    let helperAlive = true;
     const helperExited = waitForChildProcess(
       helperPid[0]!,
       async () => -1,
       () => null,
-    ).catch(() => -1);
+    )
+      .catch(() => -1)
+      .finally(() => {
+        helperAlive = false;
+      });
+    input.onSupervisorStarted?.(nativeSupervisorLivenessProbe(helperPid[0]!, () => helperAlive));
     for (const fd of clones) closeOwned(fd);
     closeOwned(controlPipe[0]!);
     closeOwned(stdoutPipe[1]!);

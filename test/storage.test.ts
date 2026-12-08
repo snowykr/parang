@@ -26,6 +26,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { deferClaimedReview, recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
 const repositorySettings = {
@@ -78,6 +79,7 @@ for (const count of [0, 1, 3]) {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      setLocalLaneLimit(repositories, count + 1);
       repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
       const actions: { intentId: string; actionId: string }[] = [];
       for (let index = 0; index < count + 1; index++) {
@@ -161,6 +163,7 @@ test("schema100 lifecycle cancellation returns direct success once and policy CA
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new DisplayTriggerRepositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
     const jobs = [61, 62, 63].map((number) => {
       const job = repositories.recordCiAndEnqueue(
@@ -221,6 +224,7 @@ test.each(
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...autoSelfRepository, policyDigest: reviewIdentity.policyDigest });
     const request = autoSelfRequest();
     if (authority === "auto_self") repositories.upsertReviewRequest(request);
@@ -331,6 +335,7 @@ test("a newer unbound head cannot hide required-CI queued-head refresh, but a cu
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const headSha = "a".repeat(40);
     const newerHead = "9".repeat(40);
@@ -363,6 +368,7 @@ test.each(
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, requirePassedCi: mode !== "optional" });
     const queued = repositories.recordCiAndEnqueue(
       repository.id,
@@ -514,6 +520,7 @@ function autoSelfIdentity(headSha = "a".repeat(40), pullRequestNumber = 7) {
 function queuedCiRefreshFixture(mode: "assignment" | "auto_self" | "manual" | "optional" = "assignment") {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   const settings = { ...autoSelfRepository, requirePassedCi: mode !== "optional" };
   const currentRepository = { ...settings, reviewConfigId: policyReviewConfigId(settings, "github.com") };
   repositories.upsertRepository(currentRepository);
@@ -584,6 +591,7 @@ test("CI snapshot cursor preserves captured no-row, direct input, and unrelated 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const observation = {
       repositoryId: repository.id,
@@ -747,6 +755,7 @@ test("captured no-row atomic admission becomes stale when any CI row arrives", (
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const cursor = repositories.captureCiObservationCursor(repository.id, 703);
     expect(cursor).toBeNull();
@@ -774,6 +783,7 @@ test("current no-row cursor admits sealed CI once without rejecting its own appe
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const description = createDescriptionObservationV1({ title: "First refresh", body: "Current empty history" });
     const snapshot = {
@@ -1080,6 +1090,7 @@ test.each(
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...autoSelfRepository, requirePassedCi: mode !== "optional" });
     const request = autoSelfRequest();
     if (mode === "auto_self") repositories.upsertReviewRequest(request);
@@ -1239,6 +1250,7 @@ for (const column of ["auto_self_review", "enabled", "listed"] as const) {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository(autoSelfRepository);
       const first = autoSelfRequest();
       repositories.upsertReviewRequest(first);
@@ -1351,6 +1363,7 @@ for (const [state, autoSelfReview, cleared] of [
     let database = new ParangDatabase(path);
     try {
       let repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
@@ -1514,6 +1527,7 @@ test("auto-self identity recovery with scheduling OFF uses the admitted source, 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(autoSelfRepository);
     const request = autoSelfRequest();
     repositories.upsertReviewRequest(request);
@@ -1580,6 +1594,7 @@ test("auto-self identity recovery with scheduling OFF never rewrites a completed
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(autoSelfRepository);
     const request = autoSelfRequest();
     repositories.upsertReviewRequest(request);
@@ -1643,6 +1658,7 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "AB
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       const description = createDescriptionObservationV1({ title: "Native self review", body: "Retained description" });
@@ -1744,6 +1760,7 @@ for (const column of ["enabled", "listed"] as const) {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
@@ -1790,6 +1807,7 @@ for (const column of ["enabled", "listed"] as const) {
       const database = new ParangDatabase(":memory:");
       try {
         const repositories = new Repositories(database);
+        markLocalReady(repositories);
         const policyDigest = gjcReviewPolicyDigest();
         // Reproduce the actual canonical identity before the observation contract
         // marker, including ciSource, rather than seeding an arbitrary old hash.
@@ -1923,6 +1941,7 @@ for (const column of ["enabled", "listed"] as const) {
       const database = new ParangDatabase(":memory:");
       try {
         const repositories = new Repositories(database);
+        markLocalReady(repositories);
         const policyDigest = gjcReviewPolicyDigest();
         const sourceConfig = policyReviewConfigId(autoSelfRepository, autoSelfPrincipal.host);
         repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: sourceConfig, policyDigest });
@@ -1997,6 +2016,7 @@ for (const mismatch of [
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       const policyDigest = gjcReviewPolicyDigest();
       const sourceIdentity = { ...autoSelfIdentity(), reviewConfigId: preMarkerReviewConfigId, policyDigest };
       repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: preMarkerReviewConfigId, policyDigest });
@@ -2125,6 +2145,7 @@ test("startup continuation preserves terminal destination history rather than re
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const policyDigest = gjcReviewPolicyDigest();
     const sourceIdentity = { ...autoSelfIdentity(), reviewConfigId: preMarkerReviewConfigId, policyDigest };
     repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: preMarkerReviewConfigId, policyDigest });
@@ -2214,6 +2235,7 @@ for (const reason of ["pull_request_closed", "pull_request_draft", "cancelled_by
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       const policyDigest = gjcReviewPolicyDigest();
       const sourceIdentity = { ...autoSelfIdentity(), reviewConfigId: preMarkerReviewConfigId, policyDigest };
       repositories.upsertRepository({ ...autoSelfRepository, reviewConfigId: preMarkerReviewConfigId, policyDigest });
@@ -2269,6 +2291,7 @@ for (const running of [false, true]) {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository({ ...autoSelfRepository, requirePassedCi: false });
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
@@ -2351,6 +2374,7 @@ for (const mismatch of [
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
@@ -2425,6 +2449,7 @@ test("cleared assignment identity recovery cannot use the private auto-self cont
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(autoSelfRepository);
     const request = {
       repositoryId: repository.id,
@@ -2468,6 +2493,7 @@ for (const reason of ["pull_request_closed", "pull_request_draft", "cancelled_by
     let database = new ParangDatabase(path);
     try {
       let repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
@@ -2531,6 +2557,7 @@ test("auto-self NEW admission rejects missing, foreign, stale and cleared projec
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(autoSelfRepository);
     const request = autoSelfRequest();
     recordCurrentCiSnapshot(repositories, repository.id, 7, request.headSha, "PASSED");
@@ -2602,6 +2629,7 @@ test("auto-self CI observation carries explicit epoch and principal, waits for r
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...autoSelfRepository, requirePassedCi: false });
     const request = autoSelfRequest();
     repositories.upsertReviewRequest(request);
@@ -2659,6 +2687,7 @@ test("explicit requestEpoch is independent from display time and chronological c
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const request = {
       repositoryId: repository.id,
@@ -2696,6 +2725,7 @@ test("implicit epochs with equal parsed milliseconds remain independent request 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const epochs = new Map<number, string>();
     let pair: readonly [string, string] | undefined;
@@ -2746,6 +2776,7 @@ test("auto-self retained COMMENT coverage requires exact positive principal/host
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(autoSelfRepository);
     const request = autoSelfRequest();
     const completion = {
@@ -2823,6 +2854,7 @@ test("auto-self description replacement is a NEW admission, while a claimed desc
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(autoSelfRepository);
     const request = autoSelfRequest();
     repositories.upsertReviewRequest(request);
@@ -2918,6 +2950,7 @@ for (const reason of ["pull_request_draft", "pull_request_closed"] as const) {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository(autoSelfRepository);
       const request = autoSelfRequest();
       repositories.upsertReviewRequest(request);
@@ -2973,6 +3006,7 @@ test("auto-self replacement head needs fresh flags even after its predecessor wa
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(autoSelfRepository);
     const first = autoSelfRequest();
     repositories.upsertReviewRequest(first);
@@ -3040,6 +3074,7 @@ test.each(["github", "slack", "discord"])("%s ingress retains immutable delivery
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     let admissions = 0;
     const admit = () => ++admissions;
     expect(repositories.admitReviewIngress(source, "event-1", "payload-1", admit)).toBe(1);
@@ -3059,6 +3094,7 @@ test("a manual receipt records the latest request and never refuses one; a refus
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     let admissions = 0;
     expect(repositories.admitReviewIngress("manual", "target-head", "payload-1", () => ++admissions)).toBe(1);
     const receipt = database.sqlite.query<{ id: string }, []>("SELECT * FROM review_ingress").get();
@@ -3089,6 +3125,7 @@ test("a manual admission holds the writer lock; a competing request then finds t
   const database = new ParangDatabase(path);
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, enabled: true, reviewConfigId: reviewIdentity.reviewConfigId });
     const headSha = "a".repeat(40);
     recordCurrentCiSnapshot(
@@ -3203,6 +3240,7 @@ test("failed dashboard projection offers the operator retry and is scoped by res
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const configured = {
       ...repository,
       id: "retry-repo",
@@ -3239,6 +3277,7 @@ test("#5050 fenced owner epoch A is terminal while owner epoch B remains indepen
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const configured = {
       ...repository,
       id: "reconcile-repo",
@@ -3433,6 +3472,7 @@ test("jobless CI failure fence loses request, repository config, and policy revo
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       const configured = {
         ...repository,
         id: `ci-fence-${revoke}`,
@@ -3541,6 +3581,7 @@ test("CI schedules only a passed current head and delivery recording is idempote
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const deliveryClaim = repositories.claimWebhookDelivery("github", "delivery-1", "digest-a");
     expect(deliveryClaim).not.toBeNull();
@@ -3587,6 +3628,7 @@ test("repository CI policy persists and permits a failing exact head without rev
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const head = "a".repeat(40);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     expect(repositories.listRepositories()).toEqual([
@@ -3618,6 +3660,7 @@ test("repository review policy persists required CI checks", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, requiredCiChecks: ["unit", "lint"] });
     expect(repositories.listRepositories()).toMatchObject([{ ...repository, requiredCiChecks: ["unit", "lint"] }]);
     expect(
@@ -3633,6 +3676,7 @@ test("webhook intent is durable and known-hook cleanup is idempotent", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({
       ...repository,
       useWebhook: true,
@@ -3662,15 +3706,24 @@ test("contiguous storage migrations preserve existing repositories", async () =>
   const path = join(root, "parang.sqlite");
   try {
     const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec("PRAGMA foreign_keys = ON");
     legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
-    for (const migration of migrations.slice(0, -1)) {
-      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
-      legacy.exec(migration.sql);
-      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
-      legacy
-        .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
-        .run(migration.version, "2000-01-01T00:00:00.000Z");
+    for (const migration of migrations.filter(({ version }) => version <= 108)) {
+      const rewritesSchema = migration.version === 72 || migration.version === 108;
+      if (rewritesSchema) legacy.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON");
+      try {
+        legacy.transaction(() => {
+          legacy.exec(migration.sql);
+          if (migration.version === 108) expect(legacy.query("PRAGMA foreign_key_check").all()).toEqual([]);
+          legacy
+            .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+            .run(migration.version, "2000-01-01T00:00:00.000Z");
+        })();
+      } finally {
+        if (rewritesSchema) legacy.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON");
+      }
     }
+    expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 108 });
     legacy
       .query(
         "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)",
@@ -3689,8 +3742,20 @@ test("contiguous storage migrations preserve existing repositories", async () =>
         "INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, submitted_at, observed_at) VALUES (?, ?, ?, ?, 'RESOLVED', 'APPROVED', ?, ?)",
       )
       .run("snapshot-v26", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:02:00.000Z");
+    const repositoryBefore = legacy.query("SELECT * FROM repositories WHERE id = ?").get(repository.id);
+    const snapshotBefore = legacy.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26");
+    expect(legacy.query("PRAGMA foreign_key_check").all()).toEqual([]);
     legacy.close();
     const migrated = new ParangDatabase(path);
+    expect(migrated.sqlite.query("SELECT * FROM repositories WHERE id = ?").get(repository.id)).toEqual(
+      repositoryBefore,
+    );
+    expect(migrated.sqlite.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual(
+      snapshotBefore,
+    );
+    expect(migrated.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    expect(migrated.sqlite.query("SELECT * FROM compute_orphan_result_receipts").all()).toEqual([]);
+    expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({
       requiredCiChecks: [],
       useWebhook: false,
@@ -3735,6 +3800,7 @@ test("review description snapshots migrate, insert idempotently, and read only b
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
@@ -3796,6 +3862,7 @@ test("review description snapshots distinguish full-observation and retained-pro
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const headSha = "c".repeat(40);
     const baseSha = "d".repeat(40);
@@ -3846,6 +3913,7 @@ test("description identity changes produce a distinct same-head evidence epoch a
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
     const headSha = "e".repeat(40);
     const firstObservation = createDescriptionObservationV1({ title: "Title", body: `${"x".repeat(16_384)} first` });
@@ -3885,6 +3953,7 @@ test("legacy review jobs without description identity are readable but non-curre
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
     const headSha = "f".repeat(40);
     const legacy = repositories.recordCiAndEnqueue(
@@ -3912,6 +3981,7 @@ test("claiming terminalizes queued jobs without a complete description identity"
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const configured = {
       ...repository,
       id: "legacy-claim-repo",
@@ -3998,6 +4068,7 @@ test("publication intents and action reservations retain description snapshot id
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
     const headSha = "1".repeat(40);
     const baseSha = "2".repeat(40);
@@ -4425,6 +4496,10 @@ test("legacy unsealed live, retry, and pre-publication state is quarantined duri
         .get("legacy-retry-unsealed"),
     ).toEqual({ state: "FAILED", completion_code: "transient failure" });
     const repositories = new Repositories(migrated);
+    const local = repositories.computeEnvironments.get("local")!;
+    repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3, resumeAdmission: true });
+    markLocalReady(repositories);
+    expect(repositories.computeEnvironments.admissionHold().held).toBeFalse();
     expect(
       migrated.sqlite
         .query<{ classification: string; count: number }, []>(
@@ -4451,6 +4526,7 @@ test("description edits do not release CI publication state and preserve ambiguo
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const configured = { ...repository, id: "edit-cleanup-repo", reviewConfigId: reviewIdentity.reviewConfigId };
     repositories.upsertRepository(configured);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
@@ -4826,6 +4902,7 @@ test("lane-context migration does not authorize generic failures created after m
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({
       ...repository,
       id: "post-migration-lane-context",
@@ -4901,6 +4978,7 @@ test("repository identity conflicts preserve the original row and its foreign-ke
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     recordCurrentCiSnapshot(repositories, repository.id, 7, "a".repeat(40), "PENDING");
 
@@ -4920,6 +4998,7 @@ test("repository creation leaves an existing row, listed or not, exactly as it i
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     expect(repositories.createRepository(repository)).toBe(true);
     expect(repositories.createRepository({ ...repository, owner: "changed" })).toBe(false);
     expect(repositories.listRepositories()).toMatchObject([repository]);
@@ -4952,6 +5031,7 @@ test("legacy host binding preserves NULL policy and repository settings with an 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({
       ...repositorySettings,
       enabled: false,
@@ -5002,6 +5082,7 @@ test("legacy host binding audit rejects replacement through either unique key an
   try {
     database.sqlite.exec("PRAGMA recursive_triggers = OFF");
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     repositories.upsertRepository({ ...repository, id: "repo-2", externalId: "other-repository" });
     const receipt = repositories.bindLegacyRepositoryHostV1(legacyHostBinding);
@@ -5030,6 +5111,7 @@ test("legacy host binding refuses missing rows, identity mismatches and conflict
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     expect(() => repositories.bindLegacyRepositoryHostV1(legacyHostBinding)).toThrow("does not exist");
     repositories.upsertRepository(repository);
     for (const expectedIdentity of [
@@ -5076,6 +5158,7 @@ test("legacy host binding rejects malformed hosts and unbounded or malformed att
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     for (const toHost of [
       "",
@@ -5122,6 +5205,7 @@ test("legacy host binding stops live work through policy reconciliation and roll
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
     if (!job) throw new Error("expected queued legacy work");
@@ -5163,6 +5247,7 @@ test.each([
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = queueDashboardJob(repositories);
     const running = repositories.claimNextReviewJob();
@@ -5281,6 +5366,7 @@ function legacyPublisherAttestationFixture(
 ) {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   repositories.upsertRepository({
     ...repository,
     githubHost: "github.com",
@@ -6068,6 +6154,7 @@ test("PASSED enqueue rejects blank, legacy, and malformed review identities with
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const oldPolicy = "a".repeat(64);
     repositories.upsertRepository({ ...repository, reviewConfigId: oldPolicy });
     for (const identity of [
@@ -6095,6 +6182,7 @@ test("claiming never executes queued work whose policy no longer matches the rep
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const oldPolicy = "a".repeat(64);
     const currentPolicy = "b".repeat(64);
     repositories.upsertRepository({ ...repository, reviewConfigId: oldPolicy });
@@ -6124,6 +6212,7 @@ for (const authority of ["manual", "assignment"] as const) {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       const headSha = "a".repeat(40);
       const firstRequestEpoch = "2026-08-21T00:00:00.000Z";
       const submittedAt = "2026-08-21T00:01:00.000Z";
@@ -6276,6 +6365,7 @@ test("manual authority survives claiming without a reviewer-assignment row", () 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
     recordCurrentCiSnapshot(repositories, repository.id, 7, "a".repeat(40), "PASSED");
     const requestEpoch = new Date().toISOString();
@@ -6326,7 +6416,7 @@ test("idle claims and heartbeats release the WAL writer with accumulated CI hist
     const repositories = new Repositories(worker);
     const controlRepositories = new Repositories(control);
     controlRepositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
-    controlRepositories.setDashboardConcurrencyTarget(1);
+    setLocalLaneLimit(controlRepositories, 1);
     control.transaction(() => {
       for (let index = 0; index < 4_000; index += 1)
         recordCurrentCiSnapshot(controlRepositories, repository.id, 7, "a".repeat(40), "PASSED");
@@ -6421,7 +6511,7 @@ test("empty claim polls skip writer acquisition and operator-stop history scans"
   try {
     const repositories = new Repositories(control);
     repositories.upsertRepository(repository);
-    repositories.setDashboardConcurrencyTarget(7);
+    setLocalLaneLimit(repositories, 7);
     control.sqlite.exec(`WITH RECURSIVE history(n) AS (
       VALUES (1) UNION ALL SELECT n + 1 FROM history WHERE n < 120000
     ) INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at)
@@ -6477,6 +6567,7 @@ test("empty claim polls skip writer acquisition and operator-stop history scans"
 test("a positive empty-poll probe does not bypass the atomic claim recheck", () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   const exec = database.sqlite.exec.bind(database.sqlite);
   let competingClaim: ReturnType<Repositories["claimNextReviewJob"]> = null;
   try {
@@ -6510,10 +6601,11 @@ test("a positive empty-poll probe does not bypass the atomic claim recheck", () 
   }
 });
 
-test("a seven-slot worker pump stops after its first empty claim", async () => {
+test("a seven-lane worker pump stops after its first empty claim", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
-  repositories.setDashboardConcurrencyTarget(7);
+  markLocalReady(repositories);
+  setLocalLaneLimit(repositories, 7);
   const claim = spyOn(repositories, "claimNextReviewJob");
   const stop = startReviewWorkerLifecycle(repositories, {
     reviewPollIntervalMs: 60_000,
@@ -6536,6 +6628,7 @@ test("resolved COMMENTED self review consumes only its answered request and prev
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
     const headSha = "a".repeat(40);
     const requestedAt = "2026-08-21T00:00:00.000Z";
@@ -6593,6 +6686,7 @@ test("outbox delivery can be claimed and sent only once", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const id = repositories.enqueueOutbox("review.completed", { review: 1 });
     const message = repositories.claimNextOutboxMessage();
     expect(message?.id).toBe(id);
@@ -6675,6 +6769,7 @@ test("dashboard review executions expose live runs without legacy sessions or cl
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = claimDashboardExecution(repositories);
     const startedAt = "2026-09-01T12:00:00.000Z";
@@ -6694,6 +6789,8 @@ test("dashboard review executions expose live runs without legacy sessions or cl
         attempt: 1,
         state: "RUNNING",
         startedAt,
+        environmentId: "local",
+        environmentLabel: "Local",
         cancellable: true,
         summary: "Review is running.",
       },
@@ -6717,6 +6814,7 @@ test("dashboard review executions retain verified APPROVED, CHANGES_REQUESTED, a
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, githubHost: "github.enterprise.example" });
     const states = ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as const;
     for (const [index, reviewState] of states.entries()) {
@@ -6786,6 +6884,7 @@ test("dashboard review executions leave missing or malformed submission evidence
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = claimDashboardExecution(repositories);
     const valid = {
@@ -6866,6 +6965,7 @@ test("dashboard review executions preserve safe failure and cancellation diagnos
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const secret = "ghp_PRIVATE_TOKEN<script>credential</script>";
     const cases = [
@@ -6988,6 +7088,7 @@ test("dashboard review executions isolate retry history from newer results and j
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const first = claimDashboardExecution(repositories);
     const firstStart = "2026-09-01T00:00:00Z";
@@ -7032,6 +7133,7 @@ test("dashboard review executions only allow cancellation for the exact live cla
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = claimDashboardExecution(repositories);
     const future = "2999-01-01T00:00:00Z";
@@ -7148,6 +7250,7 @@ test("dashboard attempt cancellation rejects stale retry controls without changi
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const first = claimDashboardExecution(repositories);
     const displayed = repositories.dashboardReviewExecutions()[0]!;
@@ -7218,6 +7321,7 @@ test("dashboard queued cancellation requires a complete current queue target and
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = queueDashboardJob(repositories);
     const card = repositories.dashboardStatus().cards.find((candidate) => candidate.jobId === job.id);
@@ -7301,6 +7405,7 @@ test("dashboard queued cancellation rejects claim and retry ABA while Overview a
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = queueDashboardJob(repositories);
     const initial = repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation;
@@ -7361,6 +7466,7 @@ test("dashboard queued cancellation rejects a residual claim or orphan live run 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = queueDashboardJob(repositories);
     database.sqlite.query("UPDATE review_jobs SET claim_token = 'residual-claim' WHERE id = ?").run(job.id);
@@ -7399,6 +7505,7 @@ test("dashboard exact execution and queue targets cannot bypass any committed pu
       const database = new ParangDatabase(":memory:");
       try {
         const repositories = new Repositories(database);
+        markLocalReady(repositories);
         repositories.upsertRepository(repository);
         const job = queueDashboardJob(repositories);
         const running = repositories.claimNextReviewJob();
@@ -7499,6 +7606,7 @@ test("dashboard review executions bound deterministic history to 200 rows with n
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = claimDashboardExecution(repositories);
     const older = "2026-08-01T00:00:00Z";
@@ -7532,6 +7640,7 @@ test("dashboard status exposes bounded failed and user-stopped inactive rows as 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const stoppedIds: string[] = [];
     for (let index = 0; index <= 50; index += 1) {
@@ -7576,6 +7685,7 @@ test("dashboard status projects failed reviews into the inactive lane", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     const job = repositories.recordCiAndEnqueue(repository.id, 7, "f".repeat(40), "PASSED", undefined, reviewIdentity);
     if (!job) throw new Error("expected queued review job");
@@ -7592,6 +7702,7 @@ test("dashboard history suppresses stale terminal PRs and tags only retained mer
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const configured = { ...repository, requirePassedCi: false, reviewConfigId: reviewIdentity.reviewConfigId };
     repositories.upsertRepository(configured);
     const fail = (pullRequestNumber: number, headSha: string): void => {
@@ -7710,6 +7821,7 @@ test("dashboard status retains the current completed card after substantial irre
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     const headSha = "a".repeat(40);
     repositories.recordCompletedReviewSnapshot({
@@ -7762,6 +7874,7 @@ test("repeated identical completed-review observations keep only the first and l
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     const rows = () =>
       database.sqlite
@@ -7841,6 +7954,7 @@ test("a completed-review observation that differs in any one field from its neig
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     const approved = {
       repositoryId: repository.id,
@@ -7898,6 +8012,7 @@ test("a repeated completed-review observation still settles a job that failed si
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const headSha = "a".repeat(40);
     const requestEpoch = "2026-08-21T00:00:00.000Z";
     repositories.upsertRepository({ ...repository, enabled: true, requirePassedCi: true });
@@ -7950,6 +8065,7 @@ test("a merged-without-fix card keeps the time of its first merged observation a
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     for (let minute = 1; minute <= 5; minute += 1)
       repositories.recordCompletedReviewSnapshot({
@@ -7979,6 +8095,7 @@ test("merged review dismissal is exact-epoch, idempotent, and reopens only on ne
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     const mergedHead = "a".repeat(40);
     const mergedAt = "2026-08-20T00:00:00.000Z";
@@ -8055,6 +8172,7 @@ test("dismissed merged evidence never places its terminal job in Inactive", () =
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     const headSha = "f".repeat(40);
     const job = repositories.recordCiAndEnqueue(repository.id, 22, headSha, "FAILED", undefined, reviewIdentity);
@@ -8081,6 +8199,7 @@ test("current review request projection keeps one exact-head dashboard card acro
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({
       ...repository,
       id: "projection-repo",
@@ -8126,6 +8245,7 @@ test("review request bootstrap preserves same-epoch failures and admits newer ex
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const configured = { ...repository, id: "bootstrap-failed-repo", reviewConfigId: reviewIdentity.reviewConfigId };
     repositories.upsertRepository(configured);
     const failedHead = "9".repeat(40);
@@ -8186,6 +8306,7 @@ test("dashboard request projection reports observed terminal CI as awaiting admi
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const configured = {
       ...repository,
       id: "dashboard-observed-ci",
@@ -8209,27 +8330,126 @@ test("dashboard request projection reports observed terminal CI as awaiting admi
   }
 });
 
-/** The dashboard's view of concurrency: the saved target (or the default), active and queued reviews. */
-function concurrency(repositories: Repositories) {
-  const status = repositories.dashboardStatus();
-  return { limit: status.concurrency.target, active: status.concurrency.active, queued: status.queueDepth };
+/** Desired local capacity, physical reservations and queued reviews are independent projections. */
+function localCapacity(repositories: Repositories) {
+  const local = repositories.computeEnvironments.get("local");
+  if (local === null) throw new Error("Expected local capacity");
+  return {
+    limit: local.laneLimit,
+    active: local.running + local.reserved + local.unresolved,
+    queued: repositories.dashboardStatus().queueDepth,
+  };
 }
-function saveConcurrency(repositories: Repositories, target: number) {
-  repositories.setDashboardConcurrencyTarget(target);
-  return concurrency(repositories);
+function saveLocalCapacity(repositories: Repositories, laneLimit: number) {
+  setLocalLaneLimit(repositories, laneLimit);
+  return localCapacity(repositories);
 }
 
-test("dashboard concurrency accepts zero without seeding defaults or changing its upper bounds", () => {
+test("configured lanes require current reconciled readiness and every independent hold to be released", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    expect(concurrency(repositories)).toEqual({ limit: 3, active: 0, queued: 0 });
-    expect(repositories.getDashboardConcurrencyTarget()).toBeUndefined();
-    expect(database.sqlite.query("SELECT * FROM dashboard_settings").all()).toEqual([]);
+    repositories.upsertRepository(repository);
+    const queued = queueDashboardJob(repositories);
+    const local = repositories.computeEnvironments.get("local")!;
+    expect(local).toMatchObject({ status: "offline", onlineLanes: 0, availableLanes: 0 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual([]);
 
-    expect(repositories.setDashboardConcurrencyTarget(0)).toBe(0);
-    expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
-    expect(saveConcurrency(repositories, 0)).toEqual({ limit: 0, active: 0, queued: 0 });
+    markLocalReady(repositories);
+    const changed = repositories.computeEnvironments.update("local", local.revision, { laneLimit: 2 });
+    expect(changed).toMatchObject({ laneLimit: 2, onlineLanes: 0, availableLanes: 0 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const now = Date.now();
+    expect(
+      repositories.computeEnvironments.recordObservation("local", {
+        configurationRevision: local.revision,
+        agentIncarnation: "stale-local-worker",
+        status: "ready",
+        ready: true,
+        compatible: true,
+        reconciled: true,
+        heartbeatAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + 60_000).toISOString(),
+      }),
+    ).toBeFalse();
+    expect(repositories.claimNextReviewJob()).toBeNull();
+
+    repositories.computeEnvironments.setAdmissionHold("operator_pause", true);
+    repositories.computeEnvironments.setAdmissionHold("update", true);
+    setLocalLaneLimit(repositories, 5);
+    expect(repositories.computeEnvironments.get("local")).toMatchObject({
+      laneLimit: 5,
+      onlineLanes: 5,
+      availableLanes: 0,
+    });
+    repositories.computeEnvironments.setAdmissionHold("update", false);
+    expect(repositories.computeEnvironments.admissionHold()).toMatchObject({ held: true, reasons: ["operator_pause"] });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual([]);
+    repositories.computeEnvironments.setAdmissionHold("operator_pause", false);
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).toMatchObject({ id: queued.id, environmentId: "local" });
+    expect(repositories.computeEnvironments.listReservations("local")).toMatchObject([
+      { jobId: queued.id, claimToken: claimed!.claimToken, configurationRevision: changed.revision + 1 },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("logical cancellation cannot free a dispatched local lane before verified physical drain", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository(repository);
+    const running = claimDashboardExecution(repositories);
+    expect(
+      repositories.computeEnvironments.transitionReservation(running.claimToken, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "f".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(
+      repositories.computeEnvironments.transitionReservation(running.claimToken, "DISPATCHING", "RUNNING"),
+    ).toBeTrue();
+    expect(
+      repositories.computeEnvironments.transitionReservation(running.claimToken, "RUNNING", "UNRESOLVED"),
+    ).toBeTrue();
+    repositories.cancelReviewJob(running.id, running.claimToken, "fixture_cancelled");
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      8,
+      "c".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    if (!queued) throw new Error("Expected another queued review");
+    expect(repositories.computeEnvironments.get("local")).toMatchObject({
+      laneLimit: 1,
+      availableLanes: 0,
+      unresolved: 1,
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(repositories.computeEnvironments.releaseReservation(running.claimToken, "not_dispatched")).toBeFalse();
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(repositories.computeEnvironments.releaseReservation(running.claimToken, "drained")).toBeTrue();
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: queued.id, environmentId: "local" });
+  } finally {
+    database.close();
+  }
+});
+
+test("local lane configuration accepts zero and rejects invalid limits without changing the revision", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    expect(repositories.computeEnvironments.list()).toHaveLength(1);
+    expect(saveLocalCapacity(repositories, 0)).toEqual({ limit: 0, active: 0, queued: 0 });
+    const paused = repositories.computeEnvironments.get("local")!;
+    expect(paused).toMatchObject({ laneLimit: 0, onlineLanes: 0, availableLanes: 0 });
     for (const invalid of [
       -1,
       0.5,
@@ -8238,38 +8458,190 @@ test("dashboard concurrency accepts zero without seeding defaults or changing it
       Number.NEGATIVE_INFINITY,
       Number.MAX_SAFE_INTEGER + 1,
     ]) {
-      expect(() => repositories.setDashboardConcurrencyTarget(invalid)).toThrow(
-        "dashboard concurrency target must be an integer between 0 and 32",
-      );
+      expect(() => setLocalLaneLimit(repositories, invalid)).toThrow("lane limit must be an integer from 0 to 32");
     }
-    expect(() => repositories.setDashboardConcurrencyTarget(33)).toThrow(TypeError);
-    expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
-    expect(saveConcurrency(repositories, 32).limit).toBe(32);
-    expect(saveConcurrency(repositories, 1).limit).toBe(1);
+    expect(() => setLocalLaneLimit(repositories, 33)).toThrow("lane limit must be an integer from 0 to 32");
+    expect(repositories.computeEnvironments.get("local")).toEqual(paused);
+    expect(saveLocalCapacity(repositories, 32).limit).toBe(32);
+    expect(saveLocalCapacity(repositories, 1).limit).toBe(1);
   } finally {
     database.close();
   }
 });
 
-test("a fresh database retains a durable zero target and its timestamp after reopen", async () => {
-  const root = await mkdtemp(join(tmpdir(), "parang-zero-concurrency-"));
+test.each([
+  { version: 0, beforeCommit: true },
+  { version: 0, beforeCommit: false },
+  { version: 1, beforeCommit: true },
+  { version: 1, beforeCommit: false },
+  { version: 105, beforeCommit: true },
+  { version: 105, beforeCommit: false },
+  { version: 106, beforeCommit: true },
+  { version: 106, beforeCommit: false },
+])("fresh-install provenance survives a crash at schema $version beforeCommit=$beforeCommit", async ({
+  version,
+  beforeCommit,
+}) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-fresh-migration-crash-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
+         const transaction = ParangDatabase.prototype.transaction;
+         const currentVersion = (database) => database.sqlite.query("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get().version;
+         ParangDatabase.prototype.transaction = function (operation) {
+           const result = transaction.call(this, () => {
+             const result = operation();
+             if (${beforeCommit} && currentVersion(this) === ${version}) process.exit(73);
+             return result;
+           });
+           if (!${beforeCommit} && currentVersion(this) === ${version}) process.exit(73);
+           return result;
+         };
+         new ParangDatabase(process.env.PARANG_TEST_DATABASE_PATH);`,
+      ],
+      { env: { ...process.env, PARANG_TEST_DATABASE_PATH: path }, stdout: "pipe", stderr: "pipe" },
+    );
+    expect({ exitCode: child.exitCode, stderr: child.stderr.toString() }).toEqual({ exitCode: 73, stderr: "" });
+    const interrupted = new Database(path, { strict: true });
+    try {
+      if (version === 0 && beforeCommit) {
+        // The emptiness proof and migration history must either both commit or neither do.
+        expect(interrupted.query("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all()).toEqual([]);
+      } else {
+        expect(interrupted.query("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get()).toEqual({
+          version: beforeCommit ? version - 1 : version,
+        });
+      }
+      const provenance = interrupted
+        .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fresh_install_provenance'")
+        .get();
+      if (version === 0 && beforeCommit) {
+        expect(provenance).toBeNull();
+      } else if (version < 106 || beforeCommit) {
+        expect(provenance).not.toBeNull();
+        expect(interrupted.query("SELECT version FROM fresh_install_provenance").all()).toEqual([{ version: 106 }]);
+        expect(
+          interrupted.query("SELECT name FROM sqlite_master WHERE name = 'compute_environments'").get(),
+        ).toBeNull();
+      } else {
+        expect(provenance).toBeNull();
+        expect(interrupted.query("SELECT lane_limit FROM compute_environments WHERE id = 'local'").get()).toEqual({
+          lane_limit: 3,
+        });
+        expect(
+          interrupted.query("SELECT held FROM compute_admission_holds WHERE reason = 'local_confirmation'").get(),
+        ).toEqual({ held: 0 });
+        // A crash after 106 cannot replay the fresh default over an operator's decision.
+        interrupted.exec(
+          "UPDATE compute_environments SET lane_limit = 0 WHERE id = 'local'; " +
+            "UPDATE compute_admission_holds SET held = 1 WHERE reason = 'local_confirmation';",
+        );
+      }
+    } finally {
+      interrupted.close();
+    }
+    const restarted = new ParangDatabase(path);
+    try {
+      const consumed = version === 106 && !beforeCommit;
+      expect(restarted.sqlite.query("SELECT lane_limit FROM compute_environments WHERE id = 'local'").get()).toEqual({
+        lane_limit: consumed ? 0 : 3,
+      });
+      expect(
+        restarted.sqlite.query("SELECT held FROM compute_admission_holds WHERE reason = 'local_confirmation'").get(),
+      ).toEqual({ held: consumed ? 1 : 0 });
+      expect(
+        restarted.sqlite.query("SELECT name FROM sqlite_master WHERE name = 'fresh_install_provenance'").get(),
+      ).toBeNull();
+      expect(restarted.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  undefined,
+  0,
+])("schema105 without fresh-install provenance preserves zero local capacity and holds (saved=%s)", async (saved) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-existing-migration-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const legacy = new Database(path, { strict: true });
+    try {
+      legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+      for (const migration of migrations.filter((candidate) => candidate.version <= 105)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, "2000-01-01T00:00:00.000Z");
+      }
+      if (saved !== undefined)
+        legacy.query("INSERT INTO dashboard_settings VALUES (1, ?, ?)").run(saved, "2000-01-01T00:00:00.000Z");
+    } finally {
+      legacy.close();
+    }
+    for (let restart = 0; restart < 2; restart++) {
+      const database = new ParangDatabase(path);
+      try {
+        expect(database.sqlite.query("SELECT lane_limit FROM compute_environments WHERE id = 'local'").get()).toEqual({
+          lane_limit: 0,
+        });
+        expect(
+          database.sqlite.query("SELECT reason FROM compute_admission_holds WHERE held = 1 ORDER BY reason").all(),
+        ).toEqual(
+          saved === 0
+            ? [{ reason: "local_confirmation" }, { reason: "operator_pause" }]
+            : [{ reason: "local_confirmation" }],
+        );
+        expect(
+          database.sqlite.query("SELECT name FROM sqlite_master WHERE name = 'fresh_install_provenance'").get(),
+        ).toBeNull();
+      } finally {
+        database.close();
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a fresh database retains a durable zero local lane limit, revision and timestamp after reopen", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-zero-local-lanes-"));
   const path = join(root, "parang.sqlite");
   try {
     const database = new ParangDatabase(path);
     let setting: unknown;
+    let holds: unknown[] = [];
     try {
       const repositories = new Repositories(database);
-      expect(saveConcurrency(repositories, 0)).toEqual({ limit: 0, active: 0, queued: 0 });
-      setting = database.sqlite.query("SELECT * FROM dashboard_settings").get();
+      markLocalReady(repositories);
+      expect(saveLocalCapacity(repositories, 0)).toEqual({ limit: 0, active: 0, queued: 0 });
+      repositories.computeEnvironments.setAdmissionHold("operator_pause", true);
+      repositories.computeEnvironments.setAdmissionHold("update", true);
+      setting = database.sqlite.query("SELECT * FROM compute_environments WHERE id = 'local'").get();
+      holds = database.sqlite.query("SELECT * FROM compute_admission_holds ORDER BY reason").all();
     } finally {
       database.close();
     }
     const reopened = new ParangDatabase(path);
     try {
       const repositories = new Repositories(reopened);
-      expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
-      expect(concurrency(repositories)).toEqual({ limit: 0, active: 0, queued: 0 });
-      expect(reopened.sqlite.query("SELECT * FROM dashboard_settings").get()).toEqual(setting);
+      expect(repositories.computeEnvironments.get("local")?.laneLimit).toBe(0);
+      expect(localCapacity(repositories)).toEqual({ limit: 0, active: 0, queued: 0 });
+      expect(reopened.sqlite.query("SELECT * FROM compute_environments WHERE id = 'local'").get()).toEqual(setting);
+      expect(reopened.sqlite.query("SELECT * FROM compute_admission_holds ORDER BY reason").all()).toEqual(holds);
+      expect(repositories.computeEnvironments.admissionHold()).toMatchObject({
+        held: true,
+        reasons: ["operator_pause", "update"],
+      });
     } finally {
       reopened.close();
     }
@@ -8279,12 +8651,13 @@ test("a fresh database retains a durable zero target and its timestamp after reo
 });
 
 for (const authority of ["assignment", "manual"] as const) {
-  test(`zero target blocks eligible high-priority ${authority} work until positive resume`, () => {
+  test(`zero local lanes block eligible high-priority ${authority} work until positive resume`, () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId, enabled: true });
-      repositories.setDashboardConcurrencyTarget(0);
+      setLocalLaneLimit(repositories, 0);
       const snapshotId = recordCurrentCiSnapshot(repositories, repository.id, 7, "a".repeat(40), "PASSED");
       const job = repositories.enqueueReviewForPassedHead(
         repository.id,
@@ -8304,9 +8677,9 @@ for (const authority of ["assignment", "manual"] as const) {
       expect(repositories.claimNextReviewJob()).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(queued);
       expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual([]);
-      expect(concurrency(repositories)).toEqual({ limit: 0, active: 0, queued: 1 });
+      expect(localCapacity(repositories)).toEqual({ limit: 0, active: 0, queued: 1 });
 
-      repositories.setDashboardConcurrencyTarget(1);
+      setLocalLaneLimit(repositories, 1);
       const claimed = repositories.claimNextReviewJob();
       expect(claimed).toMatchObject({ id: job.id, state: "RUNNING", requestAuthority: authority, priority: 100 });
       expect(claimed?.claimToken).toBeDefined();
@@ -8320,16 +8693,17 @@ for (const authority of ["assignment", "manual"] as const) {
 }
 
 for (const retry of ["execution", "operator"] as const) {
-  test(`zero target lets ${retry} retry queue without starting another attempt`, () => {
+  test(`zero local lanes let ${retry} retry queue without starting another attempt`, () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId, enabled: true });
-      repositories.setDashboardConcurrencyTarget(1);
+      setLocalLaneLimit(repositories, 1);
       repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
       const running = repositories.claimNextReviewJob();
       if (!running?.claimToken) throw new Error("initial review was not claimed");
-      repositories.setDashboardConcurrencyTarget(0);
+      setLocalLaneLimit(repositories, 0);
       if (retry === "execution") {
         expect(deferClaimedReview(repositories, running)).toBeTrue();
       } else {
@@ -8360,7 +8734,7 @@ for (const retry of ["execution", "operator"] as const) {
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id)).toEqual(queued);
       expect(database.sqlite.query("SELECT * FROM review_runs ORDER BY attempt").all()).toEqual(runs);
 
-      repositories.setDashboardConcurrencyTarget(1);
+      setLocalLaneLimit(repositories, 1);
       const resumed = repositories.claimNextReviewJob();
       expect(resumed).toMatchObject({ id: running.id, state: "RUNNING" });
       expect(resumed?.claimToken).not.toBe(running.claimToken);
@@ -8374,8 +8748,11 @@ for (const retry of ["execution", "operator"] as const) {
   });
 }
 
-test("two connections order pause before new claims and drain claims committed before pause", async () => {
-  const root = await mkdtemp(join(tmpdir(), "parang-zero-concurrency-ordering-"));
+test.each([
+  "lane_limit",
+  "operator_pause",
+] as const)("two connections order %s before new claims and drain claims committed before pause", async (pause) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-zero-local-lanes-ordering-"));
   const path = join(root, "parang.sqlite");
   try {
     const operatorDatabase = new ParangDatabase(path);
@@ -8384,6 +8761,16 @@ test("two connections order pause before new claims and drain claims committed b
       try {
         const operator = new Repositories(operatorDatabase);
         const worker = new Repositories(workerDatabase);
+        const pausedLimit = pause === "lane_limit" ? 0 : 1;
+        const pauseAdmission = () => {
+          if (pause === "lane_limit") setLocalLaneLimit(operator, 0);
+          else operator.computeEnvironments.setAdmissionHold("operator_pause", true);
+          return localCapacity(operator);
+        };
+        const resumeAdmission = () => {
+          if (pause === "lane_limit") setLocalLaneLimit(operator, 1);
+          else operator.computeEnvironments.setAdmissionHold("operator_pause", false);
+        };
         operator.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId, enabled: true });
         const first = operator.recordCiAndEnqueue(
           repository.id,
@@ -8403,13 +8790,13 @@ test("two connections order pause before new claims and drain claims committed b
         );
         if (!first || !second) throw new Error("ordering reviews were not queued");
 
-        operator.setDashboardConcurrencyTarget(1);
+        setLocalLaneLimit(operator, 1);
         const exec = workerDatabase.sqlite.exec.bind(workerDatabase.sqlite);
         let pauseWrites = 0;
         const execSpy = spyOn(workerDatabase.sqlite, "exec").mockImplementation((sql) => {
           if (sql === "BEGIN IMMEDIATE") {
             // Commit the operator's pause after the candidate read but before claim authority is acquired.
-            expect(saveConcurrency(operator, 0)).toEqual({ limit: 0, active: 0, queued: 2 });
+            expect(pauseAdmission()).toEqual({ limit: pausedLimit, active: 0, queued: 2 });
             pauseWrites += 1;
           }
           return exec(sql);
@@ -8420,20 +8807,21 @@ test("two connections order pause before new claims and drain claims committed b
         } finally {
           execSpy.mockRestore();
         }
-        expect(worker.getDashboardConcurrencyTarget()).toBe(0);
+        expect(worker.computeEnvironments.get("local")?.laneLimit).toBe(pausedLimit);
+        expect(worker.computeEnvironments.admissionHold().held).toBe(pause === "operator_pause");
         expect(worker.claimNextReviewJob()).toBeNull();
         expect(workerDatabase.sqlite.query("SELECT * FROM review_runs").all()).toEqual([]);
-        operator.setDashboardConcurrencyTarget(1);
+        resumeAdmission();
         const running = worker.claimNextReviewJob();
-        if (!running?.claimToken) throw new Error("positive target did not resume a queued review");
+        if (!running?.claimToken) throw new Error("positive local capacity did not resume a queued review");
         expect(running.id).toBe(first.id);
         expect(operator.claimNextReviewJob()).toBeNull();
         const committed = workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id);
         const queued = workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(second.id);
         const runs = workerDatabase.sqlite.query("SELECT * FROM review_runs").all();
 
-        expect(saveConcurrency(operator, 0)).toEqual({ limit: 0, active: 1, queued: 1 });
-        expect(concurrency(worker)).toEqual({ limit: 0, active: 1, queued: 1 });
+        expect(pauseAdmission()).toEqual({ limit: pausedLimit, active: 1, queued: 1 });
+        expect(localCapacity(worker)).toEqual({ limit: pausedLimit, active: 1, queued: 1 });
         expect(workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id)).toEqual(
           committed,
         );
@@ -8442,14 +8830,14 @@ test("two connections order pause before new claims and drain claims committed b
         expect(worker.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
         expect(worker.heartbeatReviewJob(running.id, running.claimToken)).toBe("renewed");
         worker.completeReviewJob(running.id, running.claimToken, "APPROVED", { reason: "existing review drained" });
-        expect(concurrency(operator)).toEqual({ limit: 0, active: 0, queued: 1 });
+        expect(localCapacity(operator)).toEqual({ limit: pausedLimit, active: 0, queued: 1 });
         expect(worker.claimNextReviewJob()).toBeNull();
         expect(workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(second.id)).toEqual(queued);
         expect(workerDatabase.sqlite.query("SELECT id, state FROM review_runs").all()).toEqual([
           { id: running.claimToken, state: "COMPLETED" },
         ]);
 
-        operator.setDashboardConcurrencyTarget(1);
+        resumeAdmission();
         expect(worker.claimNextReviewJob()).toMatchObject({ id: second.id, state: "RUNNING" });
       } finally {
         workerDatabase.close();

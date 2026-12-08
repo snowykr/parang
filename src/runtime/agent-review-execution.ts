@@ -1,0 +1,655 @@
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { closeSync, constants, fsyncSync, lstatSync, openSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
+import type { CommandRunner } from "../github-user/types.js";
+import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
+import {
+  acceptComputeSourceBundle,
+  readComputeSourceInventory,
+  recoverComputeSourceCache,
+} from "./compute-source-cache.js";
+import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
+import { CommandExecutionError, CommandNotStartedError, createSupervisedCommandRunner } from "./production-command.js";
+import type { ReviewAgentAttempt, ReviewAgentDrainProof } from "./review-agent-journal.js";
+import {
+  parseReviewAgentMessage,
+  type ReviewAgentCancelUnknownIdentity,
+  type ReviewAgentDrainReceipt,
+  type ReviewAgentResult,
+  type ReviewAttemptDescriptor,
+  reviewAttemptDescriptorDigest,
+} from "./review-agent-protocol.js";
+import { createReviewDiagnosticStore } from "./review-diagnostic-store.js";
+import { acceptReviewObjectBundle, linkReviewObjectFiles } from "./review-object-transfer.js";
+
+export interface AgentReviewExecutionInput {
+  readonly descriptor: ReviewAttemptDescriptor;
+  readonly bundlePath: string;
+  readonly signal: AbortSignal;
+  /** Synchronously journal the classified result before return or diagnostic cleanup. */
+  readonly retainResult?: (result: ReviewAgentResult) => void;
+}
+export interface AgentReviewExecutionOutput {
+  readonly result: ReviewAgentResult;
+  readonly drainProof: ReviewAgentDrainProof;
+}
+export type AgentReviewExecutor = (input: AgentReviewExecutionInput) => Promise<AgentReviewExecutionOutput>;
+
+/** The resident owns this local ledger and the supervisor lock, never the SSH bridge. */
+export function createAgentReviewExecutor(options: {
+  runtimeRoot: string;
+  agentId: string;
+  workspaceRoot?: string;
+  cacheRoot?: string;
+  agentDir: string;
+  lockFd: number;
+  environment?: Readonly<Record<string, string | undefined>>;
+}): {
+  execute: AgentReviewExecutor;
+  discardPreparedSource(descriptor: ReviewAttemptDescriptor): Promise<void>;
+  sourceInventory(descriptor: ReviewAttemptDescriptor, signal: AbortSignal): Promise<readonly string[]>;
+  prepareSource(descriptor: ReviewAttemptDescriptor, bundlePath: string, signal: AbortSignal): Promise<void>;
+  supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
+  recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
+  fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
+  cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
+  close(): void;
+} {
+  const ledgerPath = join(options.runtimeRoot, "supervisors.sqlite");
+  try {
+    closeSync(
+      openSync(ledgerPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    try {
+      const stat = lstatSync(`${ledgerPath}${suffix}`);
+      if (
+        !stat.isFile() ||
+        stat.isSymbolicLink() ||
+        stat.nlink !== 1 ||
+        stat.uid !== process.getuid?.() ||
+        (stat.mode & 0o077) !== 0
+      )
+        throw new Error("Supervisor ledger must be an existing private owned regular file");
+    } catch (error) {
+      if (!suffix || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  const ledger = new Database(ledgerPath, { create: false, readwrite: true, strict: true });
+  ledger.exec(
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS controller_worktree_executions_v1 (id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('OPEN','DRAINED','NOT_STARTED')));",
+  );
+  ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_owners (
+    attempt_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+    agent_incarnation TEXT NOT NULL, descriptor_digest TEXT NOT NULL
+  ) STRICT;`);
+  ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_no_start_fences (
+    attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id)
+  ) STRICT;`);
+  ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_unknown_fences (
+    attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id), receipt_json TEXT NOT NULL
+  ) STRICT;`);
+  // Only the executor that first admitted this owner can positively close
+  // launch admission. Reopening SQLite after a crash cannot recreate this capability.
+  const originalOwners = new Set<string>();
+  const live = new Map<string, { descriptorDigest: string; agentIncarnation: string; checks: Set<() => boolean> }>();
+  const commandOwners = new Map<string, string>();
+  const supervised = createSupervisedCommandRunner(options.lockFd, undefined, (request, alive) => {
+    const attemptId = commandOwners.get(request.executionCustody?.executionId ?? "");
+    if (attemptId) live.get(attemptId)?.checks.add(alive);
+  });
+  const environment = options.environment ?? process.env;
+  const cleanEnvironment: Record<string, string | undefined> = {
+    PATH: environment.PATH ?? "/usr/bin:/bin",
+    HOME: environment.HOME,
+    LANG: "C.UTF-8",
+    TMPDIR: environment.TMPDIR,
+    SQLITE_TMPDIR: environment.SQLITE_TMPDIR,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "core.hooksPath",
+    GIT_CONFIG_VALUE_0: "/dev/null",
+    GIT_CONFIG_KEY_1: "protocol.file.allow",
+    GIT_CONFIG_VALUE_1: "never",
+  };
+  const recoverSourceCache = async (signal: AbortSignal): Promise<void> => {
+    const recovered = await recoverComputeSourceCache({
+      cacheRoot: options.cacheRoot ?? join(options.runtimeRoot, "source-cache"),
+      signal,
+      hasDrainProof: () =>
+        ledger
+          .query<{ count: number }, []>(
+            "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')",
+          )
+          .get()!.count === 0,
+    });
+    if (!recovered) throw new Error("Source cache retains unresolved supervisor custody");
+  };
+  const prepared = new Map<
+    string,
+    { descriptorDigest: string; evidence: Awaited<ReturnType<typeof acceptComputeSourceBundle>> }
+  >();
+  const context = (descriptor: ReviewAttemptDescriptor, signal: AbortSignal) => {
+    const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+    if (live.has(descriptor.attemptId)) throw new Error("Execution operation is still active");
+    let originalOwner = false;
+    ledger.exec("BEGIN IMMEDIATE");
+    try {
+      if (ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(descriptor.attemptId))
+        throw new Error("Execution launch admission is closed");
+      const owner = ledger
+        .query<
+          { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+          [string]
+        >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
+        .get(descriptor.attemptId);
+      if (owner) {
+        if (
+          owner.environment_id !== descriptor.environmentId ||
+          owner.agent_id !== options.agentId ||
+          owner.agent_incarnation !== descriptor.agentIncarnation ||
+          owner.descriptor_digest !== descriptorDigest
+        )
+          throw new Error("Execution owner conflicts with original identity");
+      } else {
+        if (
+          ledger
+            .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? LIMIT 1")
+            .get(descriptor.attemptId)
+        )
+          throw new Error("Cannot reconstruct missing original execution owner");
+        ledger
+          .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+          .run(
+            descriptor.attemptId,
+            descriptor.environmentId,
+            options.agentId,
+            descriptor.agentIncarnation,
+            descriptorDigest,
+          );
+        originalOwner = true;
+      }
+      ledger.exec("COMMIT");
+    } catch (error) {
+      ledger.exec("ROLLBACK");
+      throw error;
+    }
+    if (originalOwner) originalOwners.add(descriptor.attemptId);
+    live.set(descriptor.attemptId, {
+      descriptorDigest,
+      agentIncarnation: descriptor.agentIncarnation,
+      checks: new Set(),
+    });
+    const runner: CommandRunner = async (request) => {
+      if (ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(descriptor.attemptId))
+        throw new Error("Execution launch admission is closed");
+      const id = `${descriptor.attemptId}:${randomUUID()}`;
+      ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES (?,?,'OPEN')").run(id, descriptor.attemptId);
+      commandOwners.set(id, descriptor.attemptId);
+      try {
+        return await supervised({
+          ...request,
+          signal,
+          executionCustody: { databasePath: ledgerPath, executionId: id },
+        });
+      } catch (error) {
+        if (error instanceof CommandNotStartedError)
+          ledger.query("UPDATE controller_worktree_executions_v1 SET state='NOT_STARTED' WHERE id=?").run(id);
+        throw error;
+      } finally {
+        commandOwners.delete(id);
+      }
+    };
+    const git = async (gitDir: string, ...args: string[]): Promise<string> => {
+      const output = await runner({
+        command: "git",
+        args: [
+          "--no-replace-objects",
+          "-c",
+          "protocol.allow=never",
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "core.fsmonitor=false",
+          ...args,
+        ],
+        cwd: "/",
+        env: {
+          ...cleanEnvironment,
+          HOME: "/dev/null",
+          LC_ALL: "C",
+          GIT_DIR: gitDir,
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_OPTIONAL_LOCKS: "0",
+        },
+        timeoutMs: 60_000,
+        maxStdoutBytes: 32 * 1_048_576,
+        maxStderrBytes: 65_536,
+      });
+      if (output.exitCode !== 0) throw new Error("Immutable source verification failed");
+      return output.stdout.trim();
+    };
+    return { runner, git };
+  };
+  return {
+    close: () => ledger.close(),
+    discardPreparedSource: async (descriptor) => {
+      const source = prepared.get(descriptor.attemptId);
+      if (!source) return;
+      if (source.descriptorDigest !== reviewAttemptDescriptorDigest(descriptor))
+        throw new Error("Prepared source cleanup identity mismatch");
+      if (
+        ledger
+          .query<{ count: number }, [string]>(
+            "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
+          )
+          .get(descriptor.attemptId)!.count
+      )
+        throw new Error("Prepared source retains supervisor custody");
+      try {
+        await lstat(join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId));
+        throw new Error("Prepared source has checkout custody");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      await rm(join(options.runtimeRoot, "evidence", descriptor.attemptId), { recursive: true });
+      prepared.delete(descriptor.attemptId);
+    },
+    sourceInventory: async (descriptor, signal) => {
+      const { git } = context(descriptor, signal);
+      try {
+        await recoverSourceCache(signal);
+        return await readComputeSourceInventory({
+          cacheRoot: options.cacheRoot ?? join(options.runtimeRoot, "source-cache"),
+          repositoryId: descriptor.repositoryId,
+          git,
+          signal,
+        });
+      } finally {
+        live.delete(descriptor.attemptId);
+      }
+    },
+    prepareSource: async (descriptor, bundlePath, signal) => {
+      const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+      const existing = prepared.get(descriptor.attemptId);
+      if (existing && existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
+      const { git } = context(descriptor, signal);
+      const evidenceAttemptId = existing ? randomUUID() : descriptor.attemptId;
+      try {
+        await recoverSourceCache(signal);
+        const evidence = await acceptComputeSourceBundle({
+          cacheRoot: options.cacheRoot ?? join(options.runtimeRoot, "source-cache"),
+          repositoryId: descriptor.repositoryId,
+          bundlePath,
+          evidenceRoot: join(options.runtimeRoot, "evidence"),
+          attemptId: evidenceAttemptId,
+          headSha: descriptor.headSha,
+          baseSha: descriptor.baseSha,
+          git,
+          signal,
+        });
+        if (existing) {
+          if (
+            evidence.graph.headSha !== existing.evidence.graph.headSha ||
+            evidence.graph.baseSha !== existing.evidence.graph.baseSha ||
+            evidence.graph.mergeBaseSha !== existing.evidence.graph.mergeBaseSha
+          )
+            throw new Error("Replayed source graph conflicts");
+          const open = ledger
+            .query<{ count: number }, [string]>(
+              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
+            )
+            .get(descriptor.attemptId)!.count;
+          if (open) throw new Error("Source verification drain is unresolved");
+          await rm(join(options.runtimeRoot, "evidence", evidenceAttemptId), { recursive: true });
+        } else prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
+      } finally {
+        live.delete(descriptor.attemptId);
+      }
+    },
+    cancelUnknown: (identity) => {
+      parseReviewAgentMessage({ version: 1, type: "cancel_unknown", ...identity });
+      if (identity.agentId !== options.agentId || live.has(identity.attemptId)) return null;
+      const receipt = { ...identity, evidence: "not_started" as const };
+      const json = canonicalizeJson(receipt);
+      ledger.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = ledger
+          .query<{ receipt_json: string }, [string]>(
+            "SELECT receipt_json FROM agent_execution_unknown_fences WHERE attempt_id=?",
+          )
+          .get(identity.attemptId);
+        if (existing) {
+          ledger.exec("COMMIT");
+          return existing.receipt_json === json ? receipt : null;
+        }
+        // Known native custody, even drained work, is not a never-admitted attempt.
+        if (
+          ledger.query("SELECT 1 FROM agent_execution_owners WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger
+            .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? LIMIT 1")
+            .get(identity.attemptId)
+        ) {
+          ledger.exec("COMMIT");
+          return null;
+        }
+        ledger
+          .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+          .run(
+            identity.attemptId,
+            identity.environmentId,
+            identity.agentId,
+            identity.agentIncarnation,
+            identity.descriptorDigest,
+          );
+        ledger.query("INSERT INTO agent_execution_no_start_fences VALUES (?)").run(identity.attemptId);
+        ledger.query("INSERT INTO agent_execution_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
+        ledger.exec("COMMIT");
+        return receipt;
+      } catch (error) {
+        ledger.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    fenceNoStart: (attempt) => {
+      const { descriptor, descriptorDigest } = attempt;
+      if (
+        attempt.state !== "cancelling" ||
+        !originalOwners.has(descriptor.attemptId) ||
+        live.has(descriptor.attemptId) ||
+        descriptorDigest !== reviewAttemptDescriptorDigest(descriptor)
+      )
+        return null;
+      ledger.exec("BEGIN IMMEDIATE");
+      try {
+        const owner = ledger
+          .query<
+            { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+            [string]
+          >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
+          .get(descriptor.attemptId);
+        const rows = ledger
+          .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
+          .all(descriptor.attemptId);
+        const eligible =
+          owner &&
+          owner.environment_id === descriptor.environmentId &&
+          owner.agent_id === options.agentId &&
+          owner.agent_incarnation === descriptor.agentIncarnation &&
+          owner.descriptor_digest === descriptorDigest &&
+          rows.every((row) => row.state === "DRAINED" || row.state === "NOT_STARTED");
+        if (eligible)
+          ledger.query("INSERT OR IGNORE INTO agent_execution_no_start_fences VALUES (?)").run(descriptor.attemptId);
+        ledger.exec("COMMIT");
+        if (!eligible || !owner) return null;
+        return {
+          attemptId: descriptor.attemptId,
+          descriptorDigest,
+          environmentId: owner.environment_id,
+          agentId: owner.agent_id,
+          agentIncarnation: owner.agent_incarnation,
+          // Source preparation may already have run Git. Closing future launch
+          // admission does not turn those drained children into no-start proof.
+          evidence: rows.some((row) => row.state === "DRAINED") ? "supervisor_drained" : "not_started",
+        };
+      } catch (error) {
+        ledger.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    recoverDrainProof: (attempt) => {
+      const { descriptor, descriptorDigest } = attempt;
+      const owner = ledger
+        .query<
+          { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+          [string]
+        >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
+        .get(descriptor.attemptId);
+      if (
+        !owner ||
+        owner.environment_id !== descriptor.environmentId ||
+        owner.agent_id !== options.agentId ||
+        owner.agent_incarnation !== descriptor.agentIncarnation ||
+        owner.descriptor_digest !== descriptorDigest ||
+        descriptorDigest !== reviewAttemptDescriptorDigest(descriptor)
+      )
+        return null;
+      const rows = ledger
+        .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
+        .all(descriptor.attemptId);
+      // Neither missing native custody nor absence of a PID is positive drain proof.
+      const fenced = ledger
+        .query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?")
+        .get(descriptor.attemptId);
+      if ((!rows.length && !fenced) || rows.some((row) => row.state !== "DRAINED" && row.state !== "NOT_STARTED"))
+        return null;
+      return {
+        attemptId: descriptor.attemptId,
+        descriptorDigest,
+        environmentId: owner.environment_id,
+        agentId: owner.agent_id,
+        agentIncarnation: owner.agent_incarnation,
+        evidence: rows.some((row) => row.state === "DRAINED") ? "supervisor_drained" : "not_started",
+      };
+    },
+    supervisorAlive: (attemptId, descriptorDigest, agentIncarnation) => {
+      const owner = live.get(attemptId);
+      return (
+        owner?.descriptorDigest === descriptorDigest &&
+        owner.agentIncarnation === agentIncarnation &&
+        [...owner.checks].some((alive) => alive())
+      );
+    },
+    execute: async ({ descriptor, bundlePath, signal, retainResult }) => {
+      const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+      const { runner, git: evidenceGit } = context(descriptor, signal);
+      let result: ReviewAgentResult;
+      let analysisStarted = false;
+      let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
+      try {
+        signal.throwIfAborted();
+        const source = prepared.get(descriptor.attemptId);
+        if (source && source.descriptorDigest !== descriptorDigest)
+          throw new Error("Prepared source identity mismatch");
+        const accepted =
+          source?.evidence ??
+          (await acceptReviewObjectBundle({
+            bundlePath,
+            evidenceRoot: join(options.runtimeRoot, "evidence"),
+            attemptId: descriptor.attemptId,
+            headSha: descriptor.headSha,
+            baseSha: descriptor.baseSha,
+            git: evidenceGit,
+          }));
+        signal.throwIfAborted();
+        const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
+        for (const directory of ["workspaces", "diagnostics"]) {
+          const stat = await lstat(
+            directory === "workspaces"
+              ? (options.workspaceRoot ?? join(options.runtimeRoot, directory))
+              : join(options.runtimeRoot, directory),
+          );
+          if (
+            !stat.isDirectory() ||
+            stat.isSymbolicLink() ||
+            stat.uid !== process.getuid?.() ||
+            (stat.mode & 0o777) !== 0o700
+          )
+            throw new Error("Unsafe private execution root");
+        }
+        await mkdir(checkout, { mode: 0o700 });
+        const git = async (...args: string[]) => {
+          const output = await runner({
+            command: "git",
+            args,
+            cwd: checkout,
+            env: cleanEnvironment,
+            maxStdoutBytes: 65_536,
+            maxStderrBytes: 65_536,
+            timeoutMs: 60_000,
+          });
+          if (output.exitCode !== 0) throw new Error("Verified source materialization failed");
+        };
+        await git(
+          "init",
+          "--template=",
+          `--object-format=${descriptor.headSha.length === 64 ? "sha256" : "sha1"}`,
+          ".",
+        );
+        await linkReviewObjectFiles(accepted.gitDir, join(checkout, ".git"), evidenceGit);
+        await git("update-ref", "refs/parang/head", descriptor.headSha);
+        await git("update-ref", "refs/parang/base", descriptor.baseSha);
+        await git("checkout", "--detach", "--force", descriptor.headSha);
+        await writeFile(
+          join(checkout, ".git", ".parang-agent-custody-v1"),
+          canonicalizeJson({
+            schemaVersion: 1,
+            environmentId: descriptor.environmentId,
+            attemptId: descriptor.attemptId,
+            descriptorDigest,
+          }),
+          { mode: 0o600, flag: "wx" },
+        );
+        diagnostics = createReviewDiagnosticStore({
+          workspaceRoot: options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
+          checkoutName: descriptor.attemptId,
+          jobId: descriptor.jobId,
+          attemptId: descriptor.attemptId,
+          headSha: descriptor.headSha,
+          baseSha: descriptor.baseSha,
+          environment: cleanEnvironment,
+        });
+        let analysis: string | undefined;
+        analysisStarted = true;
+        await runGjcReviewSession({
+          runner,
+          cwd: checkout,
+          agentDir: options.agentDir,
+          preset: descriptor.preset,
+          pullRequestUrl: descriptor.pullRequestUrl,
+          headSha: descriptor.headSha,
+          baseSha: descriptor.baseSha,
+          readonlyContext: descriptor.admittedContext,
+          environment: cleanEnvironment,
+          signal,
+          temporaryRoot: join(options.runtimeRoot, "tmp"),
+          diagnostics: {
+            executionPath: diagnostics.executionPath,
+            retainTerminalAnalysis: (text) => {
+              if (Buffer.byteLength(text) > descriptor.limits.outputBytes)
+                throw new GjcReviewSessionExitError("Terminal analysis exceeds admitted output budget");
+              const fd = openSync(
+                join(options.runtimeRoot, "diagnostics", `${descriptor.attemptId}.analysis.json`),
+                constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+                0o600,
+              );
+              try {
+                writeFileSync(fd, JSON.stringify({ descriptorDigest, analysis: text }));
+                fsyncSync(fd);
+              } finally {
+                closeSync(fd);
+              }
+              const directory = openSync(
+                join(options.runtimeRoot, "diagnostics"),
+                constants.O_RDONLY | constants.O_DIRECTORY,
+              );
+              try {
+                fsyncSync(directory);
+              } finally {
+                closeSync(directory);
+              }
+              diagnostics!.captureResult(text);
+              analysis = text;
+            },
+            rejectTerminalResult: (reason, observedBytes, declaredBytes) =>
+              diagnostics!.rejectTerminalResult(reason, observedBytes, declaredBytes),
+          },
+        });
+        if (analysis === undefined || Buffer.byteLength(analysis) > descriptor.limits.outputBytes)
+          throw new GjcReviewSessionExitError("Analysis exceeded admitted output budget or terminal payload missing");
+        const parsed = parseNativeReviewAnalysis(analysis, descriptor.headSha, descriptor.baseSha);
+        result = {
+          category: "analysis_completed",
+          analysis,
+          diagnostic: "",
+          sourceDigest: sha256Hex(
+            canonicalizeJson({
+              headSha: accepted.graph.headSha,
+              baseSha: accepted.graph.baseSha,
+              mergeBaseSha: accepted.graph.mergeBaseSha,
+            }),
+          ),
+          synthesisDigest: nativeAnalysisDigest(parsed),
+        };
+      } catch (error) {
+        let processObserved = false;
+        if (diagnostics) {
+          try {
+            processObserved = lstatSync(diagnostics.executionPath).size > 0;
+          } catch {}
+        }
+        const category =
+          error instanceof CheckoutPolicyBlockedError
+            ? "checkout_policy_blocked"
+            : error instanceof ReviewResultError ||
+                (processObserved &&
+                  (error instanceof GjcReviewSessionExitError ||
+                    (analysisStarted && error instanceof CommandExecutionError)))
+              ? "analysis_process_failed"
+              : error instanceof Error &&
+                  /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
+                    error.message,
+                  )
+                ? "pr_checkout_rejected"
+                : "environment_fault";
+        // Never return raw host exceptions, paths or provider diagnostics over the wire.
+        result = {
+          category,
+          analysis: null,
+          diagnostic:
+            error instanceof CheckoutPolicyBlockedError
+              ? JSON.stringify(error.checkoutPolicyBlock)
+              : `Review execution ${category}`,
+          sourceDigest: null,
+          synthesisDigest: null,
+        };
+      }
+      const open = ledger
+        .query<{ count: number }, [string]>(
+          "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
+        )
+        .get(descriptor.attemptId)!.count;
+      if (open !== 0) throw new Error("Supervisor drain is unresolved; custody retained");
+      // A terminal handoff alone is not a result: native exit and schema checks
+      // above can still reject it. Once classified, the existing bounded journal
+      // must own the complete envelope before any post-execution crash/cleanup.
+      // Persistence failure propagates; it must not become a different result.
+      retainResult?.(result);
+      live.delete(descriptor.attemptId);
+      prepared.delete(descriptor.attemptId);
+      diagnostics?.finish(
+        result.category === "analysis_completed"
+          ? "completed"
+          : result.category === "checkout_policy_blocked"
+            ? "blocked"
+            : signal.aborted
+              ? "cancelled"
+              : "failed",
+      );
+      const launched = ledger
+        .query<{ count: number }, [string]>(
+          "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state='DRAINED'",
+        )
+        .get(descriptor.attemptId)!.count;
+      return { result, drainProof: launched === 0 ? { notStarted: true } : { waitpidEchild: true, outputEof: true } };
+    },
+  };
+}

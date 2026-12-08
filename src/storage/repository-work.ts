@@ -11,6 +11,9 @@ import {
 } from "../github-user/types.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
+import { isVerifiedRemoteCheckoutPolicyBlock } from "../runtime/remote-review-compute.js";
+import { agentWorktreeMarker } from "../runtime/review-agent-protocol.js";
+import { ComputeEnvironmentStore } from "./compute-environments.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
@@ -58,6 +61,7 @@ import type {
   WaitingMergeabilityObservation,
 } from "./repository-types.js";
 import {
+  assertCheckoutPolicyBlock,
   assertCheckoutPolicyNoticePayload,
   assertReviewCompletion,
   boundedFailedCheckNames,
@@ -80,6 +84,56 @@ import {
   UnresolvedPostSettleError,
   WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "./repository-types.js";
+import { checkoutPolicyBlockCustodySql } from "./schema.js";
+
+export type NegativeComputeOutcome =
+  | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
+  | {
+      readonly kind:
+        | "pr_checkout_rejected"
+        | "analysis_process_failed"
+        | "environment_fault"
+        | "controller_rejected_analysis";
+      readonly reason: string;
+    };
+
+export interface NegativeComputeResultReceipt {
+  readonly claimToken: string;
+  readonly jobId: string;
+  readonly environmentId: string;
+  readonly agentId: string;
+  readonly agentIncarnation: string;
+  readonly descriptorDigest: string;
+  readonly resultDigest: string;
+  readonly outcome: NegativeComputeOutcome;
+  readonly receivedAt: string;
+}
+
+export type OrphanComputeResultReceipt = Omit<NegativeComputeResultReceipt, "outcome">;
+
+/** Only controller-authored summaries, never untrusted process diagnostics, enter durable receipts. */
+function canonicalNegativeComputeOutcome(outcome: NegativeComputeOutcome): string | null {
+  if (outcome === null || typeof outcome !== "object" || Array.isArray(outcome)) return null;
+  if (outcome.kind === "checkout_policy_blocked") {
+    if (Object.keys(outcome).some((key) => key !== "kind" && key !== "checkoutPolicyBlock")) return null;
+    try {
+      assertCheckoutPolicyBlock(outcome.checkoutPolicyBlock);
+    } catch {
+      return null;
+    }
+  } else {
+    if (Object.keys(outcome).some((key) => key !== "kind" && key !== "reason")) return null;
+    const reasons = {
+      pr_checkout_rejected: "Remote pull request checkout was rejected",
+      analysis_process_failed: "Remote analysis process failed",
+      controller_rejected_analysis: "Controller rejected remote analysis against immutable evidence",
+      environment_fault: "Remote executor reported an environment fault",
+    };
+    if (!Object.hasOwn(reasons, outcome.kind) || outcome.reason !== reasons[outcome.kind]) return null;
+  }
+  const canonical = canonicalizeJson(outcome as unknown as JsonValue);
+  return Buffer.byteLength(canonical, "utf8") <= 4096 ? canonical : null;
+}
 
 export type QueuedCiRefreshAuthority = {
   readonly repositoryId: string;
@@ -245,6 +299,8 @@ type DashboardJobRow = {
 };
 type DashboardReviewExecutionRow = {
   job_id: string;
+  environment_id: string | null;
+  environment_label: string | null;
   repository_id: string;
   pull_request_number: number;
   owner: string;
@@ -485,9 +541,6 @@ const manualReviewWithInactiveCard = (jobs: string): string =>
     AND (${jobs}.state = 'FAILED' OR (${jobs}.state = 'CANCELLED'
       AND COALESCE(${jobs}.completion_code, '') NOT IN (${CANCELLATIONS_WITHOUT_INACTIVE_CARD.join(", ")})))
     AND ${jobs}.rowid = ${newestAttemptRowid(`${jobs}.repository_id`, `${jobs}.pull_request_number`)})`;
-export const MAX_DASHBOARD_CONCURRENCY = 32;
-/** Concurrent reviews when no target is saved. */
-export const DEFAULT_DASHBOARD_CONCURRENCY = 3;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
 /**
@@ -1053,6 +1106,14 @@ export function autoSelfReviewCoverageSql(identity: {
 }
 
 export class RepositoryWork extends RepositoryLifecycle {
+  readonly computeEnvironments = new ComputeEnvironmentStore(this.database);
+
+  protected override cancelLiveReviewJob(jobId: string, reason: string, completionCode = reason): boolean {
+    const cancelled = super.cancelLiveReviewJob(jobId, reason, completionCode);
+    if (cancelled) this.releaseUndispatchedComputeReservations();
+    return cancelled;
+  }
+
   private startupPolicyContinuation:
     | Readonly<{
         repositoryId: string;
@@ -2077,28 +2138,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     return row.filter(
       (job) => !stopped.has(`${job.repository_id}:${job.pull_request_number}:${job.head_sha.toLowerCase()}`),
     ).length;
-  }
-
-  /** Returns the operator-selected concurrency target, or undefined when unset. */
-  getDashboardConcurrencyTarget(): number | undefined {
-    const row = this.database.sqlite
-      .query<{ max_concurrent_reviews: number }, []>(
-        "SELECT max_concurrent_reviews FROM dashboard_settings WHERE id = 1",
-      )
-      .get();
-    return row?.max_concurrent_reviews;
-  }
-
-  setDashboardConcurrencyTarget(target: number): number {
-    if (!Number.isSafeInteger(target) || target < 0 || target > MAX_DASHBOARD_CONCURRENCY)
-      throw new TypeError(`dashboard concurrency target must be an integer between 0 and ${MAX_DASHBOARD_CONCURRENCY}`);
-    const timestamp = now();
-    this.database.sqlite
-      .query(`INSERT INTO dashboard_settings (id, max_concurrent_reviews, updated_at)
-      VALUES (1, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET max_concurrent_reviews = excluded.max_concurrent_reviews, updated_at = excluded.updated_at`)
-      .run(target, timestamp);
-    return target;
   }
 
   /** Records discovery health without touching any GitHub-derived snapshot. */
@@ -4735,7 +4774,10 @@ export class RepositoryWork extends RepositoryLifecycle {
   /** Actual durable attempts, independent of controller sessions and mutable review snapshots. */
   dashboardReviewExecutions(): readonly DashboardReviewExecution[] {
     const rows = this.database.sqlite
-      .query<DashboardReviewExecutionRow, [string]>(`SELECT runs.job_id, jobs.repository_id,
+      .query<
+        DashboardReviewExecutionRow,
+        [string]
+      >(`SELECT runs.job_id, jobs.repository_id, runs.environment_id, environments.label AS environment_label,
         jobs.pull_request_number, repositories.owner, repositories.name,
         CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.github_host ELSE repositories.github_host END AS github_host,
         CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.head_sha ELSE jobs.head_sha END AS head_sha,
@@ -4750,6 +4792,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       JOIN review_jobs AS jobs ON jobs.id = runs.job_id
       JOIN repositories ON repositories.id = jobs.repository_id
       LEFT JOIN review_checkout_policy_blocks_v1 AS blocked_history ON blocked_history.run_id = runs.id
+      LEFT JOIN compute_environments AS environments ON environments.id = runs.environment_id
       ORDER BY CASE runs.state WHEN 'RUNNING' THEN 0 ELSE 1 END,
         runs.started_at DESC, runs.job_id, runs.attempt DESC
       LIMIT ${DASHBOARD_JOB_LIMIT}`)
@@ -4763,6 +4806,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       return {
         jobId: row.job_id,
         repositoryId: row.repository_id,
+        ...(row.environment_id === null ? {} : { environmentId: row.environment_id }),
+        ...(row.environment_label === null ? {} : { environmentLabel: row.environment_label }),
         ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         pullRequestNumber: row.pull_request_number,
         pullRequestUrl,
@@ -4799,7 +4844,6 @@ export class RepositoryWork extends RepositoryLifecycle {
   private readDashboardStatus(includeMergeability: boolean, everyRequest = false): DashboardStatus {
     // SQLite reads a negative LIMIT as no limit.
     const requestLimit = everyRequest ? -1 : DASHBOARD_JOB_LIMIT;
-    const target = this.getDashboardConcurrencyTarget() ?? DEFAULT_DASHBOARD_CONCURRENCY;
     const rows = this.database.sqlite
       .query<
         DashboardJobRow,
@@ -5052,7 +5096,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       terminalPullRequestKeys,
       includeMergeability,
     );
-    const active = cards.filter((card) => card.kind === "RUNNING").length;
     const cardByKey = new Map(cards.map((card) => [`${card.repositoryId}:${card.pullRequestNumber}`, card]));
     const jobs = [...new Map([...rawJobs, ...rawInactive].map((job) => [job.id, job] as const)).values()];
     const waitingForCi = rawWaitingForCi;
@@ -5093,7 +5136,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       completedReviews,
       requested,
       queueDepth: this.queuedReviewDepth(),
-      concurrency: { target, active },
     };
   }
 
@@ -5209,6 +5251,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             `review.operator_stop:${stopToken}`,
           );
       }
+      this.releaseUndispatchedComputeReservations(timestamp);
       return { outcome: "cancelled", jobId };
     });
   }
@@ -7364,31 +7407,19 @@ export class RepositoryWork extends RepositoryLifecycle {
             OR projection_digest <> lower(projection_digest)
           )`)
         .run(timestamp);
-      const durableTarget = this.getDashboardConcurrencyTarget();
-      if (durableTarget !== undefined) {
-        const active =
-          this.database.sqlite
-            .query<{ count: number }, [string]>(`SELECT COUNT(*) AS count
-              FROM review_jobs AS jobs
-              WHERE jobs.state = 'RUNNING'
-                AND jobs.claim_token IS NOT NULL
-                AND jobs.lease_expires_at > ?
-                AND EXISTS (
-                  SELECT 1 FROM review_runs AS runs
-                  WHERE runs.job_id = jobs.id
-                    AND runs.id = jobs.claim_token
-                    AND runs.state = 'RUNNING'
-                )`)
-            .get(timestamp)?.count ?? 0;
-        if (active >= durableTarget) return null;
-      }
+      this.releaseUndispatchedComputeReservations(timestamp);
+      if (this.computeEnvironments.admissionHold().held) return null;
+      const eligible = this.computeEnvironments.listEligible(timestamp);
       // Resolve latest CI once per queued job. Correlating MAX(rowid) to each
       // historical snapshot instead makes candidate claims quadratic in that
       // PR's history while the immediate transaction excludes other writers.
-      const job = this.database.sqlite
+      // Without compute, consider only sealed publication owners. CROSS JOIN
+      // keeps that plan rooted in the indexed seals, not a priority-ordered
+      // scan of every ordinary queued job on each empty poll.
+      const candidates = this.database.sqlite
         .query<
           ClaimJobRow,
-          [string]
+          [string, number]
         >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number,
         review_jobs.head_sha, review_jobs.base_sha, review_jobs.review_config_id,
         review_jobs.state, review_jobs.priority, review_jobs.requested_at,
@@ -7399,7 +7430,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         latest_ci.id AS authorization_id,
         latest_ci.authorization_fingerprint,
         latest_ci.rowid AS authorization_rowid
-      FROM review_jobs
+      FROM ${
+        eligible.length > 0
+          ? "review_jobs"
+          : `action_reservations AS sealed
+        JOIN review_publication_intents AS intents ON intents.id = sealed.publication_intent_id
+        CROSS JOIN review_jobs ON review_jobs.id = sealed.owner_job_id`
+      }
       JOIN repositories ON repositories.id = review_jobs.repository_id
       JOIN ci_snapshots AS latest_ci ON latest_ci.rowid = (
         SELECT MAX(current.rowid) FROM ci_snapshots AS current
@@ -7410,6 +7447,15 @@ export class RepositoryWork extends RepositoryLifecycle {
 
       )
       WHERE review_jobs.state = 'QUEUED'
+        AND ${
+          eligible.length > 0
+            ? "1"
+            : `sealed.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
+          AND sealed.publication_protocol IS NULL AND sealed.publication_target IS NULL
+          AND sealed.post_fenced_at IS NULL AND sealed.confirmed_at IS NULL AND sealed.absent_at IS NULL
+          AND intents.identity_version = 2 AND intents.channel = 'review' AND intents.source_tree_id IS NULL
+          AND intents.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')`
+        }
         AND (review_jobs.request_authority = 'manual' OR NOT ${checkoutPolicyBlockedHeadSql})
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
         AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
@@ -7486,33 +7532,40 @@ export class RepositoryWork extends RepositoryLifecycle {
           )
         ))
       ORDER BY review_jobs.priority DESC, review_jobs.requested_at,
-        review_jobs.rowid, review_jobs.id LIMIT 1`)
-        .get(now());
-      if (!job) return null;
-      const epoch = this.getReviewEvidenceEpoch(
-        job.repository_id,
-        job.pull_request_number,
-        job.head_sha,
-        {
-          baseSha: job.base_sha,
-          reviewConfigId: job.review_config_id,
-          ...(job.request_epoch !== null && job.request_epoch !== undefined ? { requestEpoch: job.request_epoch } : {}),
-          ...(job.policy_digest === null || job.policy_digest === undefined ? {} : { policyDigest: job.policy_digest }),
-          ...(job.authorization_fingerprint === null ? {} : { ciFingerprint: job.authorization_fingerprint }),
-          ...(job.observed_description_digest === null || job.observed_description_digest === undefined
-            ? {}
-            : { observedDescriptionDigest: job.observed_description_digest }),
-          ...(job.projection_digest === null || job.projection_digest === undefined
-            ? {}
-            : { projectionDigest: job.projection_digest }),
-        },
-        job.authorization_id,
-      );
-      this.database.sqlite
-        .query(
-          "UPDATE review_jobs SET ci_snapshot_id = ?, evidence_epoch = ?, request_epoch = ?, ci_fingerprint = ?, completion_code = NULL, error = NULL WHERE id = ? AND state = 'QUEUED'",
-        )
-        .run(job.authorization_id, epoch.digest, epoch.requestEpoch ?? null, job.authorization_fingerprint, job.id);
+        review_jobs.rowid, review_jobs.id LIMIT ?`)
+        .all(timestamp, eligible.length > 0 ? 1 : -1);
+      let selected: { job: ClaimJobRow; epoch: ReviewEvidenceEpoch; publicationOnly: boolean } | undefined;
+      for (const job of candidates) {
+        const epoch = this.getReviewEvidenceEpoch(
+          job.repository_id,
+          job.pull_request_number,
+          job.head_sha,
+          {
+            baseSha: job.base_sha,
+            reviewConfigId: job.review_config_id,
+            ...(job.request_epoch !== null && job.request_epoch !== undefined
+              ? { requestEpoch: job.request_epoch }
+              : {}),
+            ...(job.policy_digest === null || job.policy_digest === undefined
+              ? {}
+              : { policyDigest: job.policy_digest }),
+            ...(job.authorization_fingerprint === null ? {} : { ciFingerprint: job.authorization_fingerprint }),
+            ...(job.observed_description_digest === null || job.observed_description_digest === undefined
+              ? {}
+              : { observedDescriptionDigest: job.observed_description_digest }),
+            ...(job.projection_digest === null || job.projection_digest === undefined
+              ? {}
+              : { projectionDigest: job.projection_digest }),
+          },
+          job.authorization_id,
+        );
+        const publicationOnly = job.evidence_epoch === epoch.digest && this.hasRecoverableSealedReview(job.id);
+        if (eligible.length === 0 && !publicationOnly) continue;
+        selected = { job, epoch, publicationOnly };
+        break;
+      }
+      if (!selected) return null;
+      const { job, epoch, publicationOnly } = selected;
       const claimJob: JobRow = {
         ...job,
         evidence_epoch: epoch.digest,
@@ -7521,6 +7574,32 @@ export class RepositoryWork extends RepositoryLifecycle {
         completion_code: null,
         retry_not_before: null,
       };
+      // Keep the original job ordering among runnable jobs. Sealed recovery
+      // never reserves a lane, even when compute capacity is available.
+      let environment = publicationOnly ? null : (eligible[0] ?? null);
+      if (environment) {
+        const preferred = environment;
+        const occupied = (row: typeof preferred) => row.running + row.reserved + row.unresolved;
+        const ties = eligible.filter(
+          (row) =>
+            row.priority === preferred.priority &&
+            occupied(row) * preferred.laneLimit === occupied(preferred) * row.laneLimit,
+        );
+        // Durable round-robin among exact priority/occupancy ties. The last
+        // reservation's rowid survives restarts and is read under this writer.
+        const last = this.database.sqlite
+          .query<{ environment_id: string }, [string]>(`SELECT environment_id
+          FROM compute_environment_reservations WHERE environment_id IN (SELECT value FROM json_each(?))
+          ORDER BY rowid DESC LIMIT 1`)
+          .get(JSON.stringify(ties.map((row) => row.id)));
+        if (last) environment = ties[(ties.findIndex((row) => row.id === last.environment_id) + 1) % ties.length]!;
+      }
+      if (!publicationOnly && !environment) return null;
+      this.database.sqlite
+        .query(
+          "UPDATE review_jobs SET ci_snapshot_id = ?, evidence_epoch = ?, request_epoch = ?, ci_fingerprint = ?, completion_code = NULL, error = NULL WHERE id = ? AND state = 'QUEUED'",
+        )
+        .run(job.authorization_id, epoch.digest, epoch.requestEpoch ?? null, job.authorization_fingerprint, job.id);
       const startedAt = now();
       const claimToken = randomUUID();
       const result = this.database.sqlite
@@ -7531,7 +7610,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (result.length !== 1) return null;
       this.database.sqlite
         .query(
-          "INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch, request_epoch, ci_fingerprint, phase) VALUES (?, ?, ?, 'RUNNING', ?, ?, ?, ?, 'controller')",
+          "INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch, request_epoch, ci_fingerprint, phase) VALUES (?, ?, ?, 'RUNNING', ?, ?, ?, ?, ?)",
         )
         .run(
           claimToken,
@@ -7541,13 +7620,530 @@ export class RepositoryWork extends RepositoryLifecycle {
           claimJob.evidence_epoch ?? null,
           claimJob.request_epoch ?? null,
           claimJob.ci_fingerprint ?? null,
+          publicationOnly ? "publication_recovery" : "controller",
         );
-      return { ...mapJob(claimJob), state: "RUNNING", claimToken };
+      if (
+        environment &&
+        !this.computeEnvironments.reserve({
+          jobId: job.id,
+          claimToken,
+          environmentId: environment.id,
+          configurationRevision: environment.revision,
+        })
+      )
+        throw new Error("Compute environment reservation lost atomic admission");
+      const reservation = environment
+        ? this.computeEnvironments.listReservations(environment.id).find((row) => row.claimToken === claimToken)
+        : undefined;
+      return {
+        ...mapJob(claimJob),
+        state: "RUNNING",
+        claimToken,
+        environmentId: environment?.id ?? "local",
+        ...(reservation?.agentIncarnation == null ? {} : { environmentIncarnation: reservation.agentIncarnation }),
+        ...(publicationOnly ? { publicationOnly: true } : {}),
+      };
     });
   }
+  /** A sealed payload is reusable only in its original evidence epoch, before POST. */
+  protected hasRecoverableSealedReview(jobId: string, requireAcceptedRemoteResult = true): boolean {
+    const rows = this.database.sqlite
+      .query<
+        {
+          body: string;
+          body_digest: string;
+          source_snapshot_digest: string;
+          accepted_synthesis_digest: string;
+        },
+        [string, number]
+      >(`SELECT i.body, i.body_digest, i.source_snapshot_digest, i.accepted_synthesis_digest
+      FROM review_jobs j JOIN review_publication_intents i ON i.repository_id=j.repository_id
+        AND i.pull_request_number=j.pull_request_number AND i.head_sha=j.head_sha AND i.base_sha=j.base_sha
+        AND i.evidence_epoch=j.evidence_epoch AND i.request_epoch IS j.request_epoch
+        AND i.ci_fingerprint IS j.ci_fingerprint AND i.review_config_id=j.review_config_id
+        AND i.policy_digest=j.policy_digest AND i.observed_description_digest=j.observed_description_digest
+        AND i.projection_digest=j.projection_digest
+      JOIN action_reservations a ON a.publication_intent_id=i.id
+      WHERE j.id=? AND i.identity_version=2 AND i.channel='review' AND i.source_tree_id IS NULL
+        AND i.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')
+        AND a.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
+        AND a.owner_job_id=j.id AND a.owner_job_epoch=j.evidence_epoch
+        AND a.identity_digest=i.identity_digest AND a.action_key=i.action_key
+        AND a.publication_protocol IS NULL AND a.publication_target IS NULL
+        AND a.post_fenced_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL
+        -- A remote seal is only a validation candidate until its exact attempt
+        -- has a durable acceptance receipt. Local seal-only recovery is unchanged.
+        AND (? = 0 OR NOT EXISTS (
+          SELECT 1 FROM compute_environment_reservations r
+          WHERE r.claim_token=a.owner_claim_token AND r.job_id=j.id AND r.environment_id<>'local'
+            AND (r.started_at IS NULL OR r.accepted_at IS NULL OR r.seal_identity_digest IS NOT i.identity_digest)
+        ))`)
+      .all(jobId, requireAcceptedRemoteResult ? 1 : 0);
+    return (
+      rows.length === 1 &&
+      sha256Hex(rows[0]!.body) === rows[0]!.body_digest &&
+      /^[a-f0-9]{64}$/.test(rows[0]!.source_snapshot_digest) &&
+      /^[a-f0-9]{64}$/.test(rows[0]!.accepted_synthesis_digest)
+    );
+  }
+
+  /** A restarted controller has no validator/result consumer for this exact attempt. Never release its lane here. */
+  cancelUnrestoredComputeAttempt(jobId: string, claimToken: string): boolean {
+    return this.database.transaction(() => {
+      if (this.hasFencedReviewPost(jobId)) return false;
+      const timestamp = now();
+      const changed = this.database.sqlite
+        .query(`UPDATE review_jobs SET state='CANCELLED',finished_at=?,
+        error='controller_context_lost',completion_code='controller_context_lost',retry_not_before=NULL,
+        heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+        WHERE id=? AND claim_token=? AND state='RUNNING'
+          AND EXISTS (SELECT 1 FROM compute_environment_reservations r WHERE r.job_id=review_jobs.id
+            AND r.claim_token=? AND r.environment_id<>'local' AND r.accepted_at IS NULL)
+          AND EXISTS (SELECT 1 FROM review_runs run WHERE run.id=? AND run.job_id=review_jobs.id AND run.state='RUNNING')
+        RETURNING id`)
+        .get(timestamp, jobId, claimToken, claimToken, claimToken);
+      if (changed === null) return false;
+      this.database.sqlite
+        .query(`UPDATE review_runs SET state='CANCELLED',finished_at=?,error='controller_context_lost',
+        outcome_kind='operator_stopped',outcome_code='controller_context_lost',phase='operator'
+        WHERE id=? AND job_id=? AND state='RUNNING'`)
+        .run(timestamp, claimToken, jobId);
+      return true;
+    });
+  }
+
+  /** Transport retirement only; neither acceptance, checkout deletion, nor physical drain authority. */
+  recordOrphanComputeResult(input: Omit<OrphanComputeResultReceipt, "receivedAt">): boolean {
+    if (
+      input.environmentId === "local" ||
+      !input.agentId ||
+      input.agentId.length > 255 ||
+      !input.agentIncarnation ||
+      input.agentIncarnation.length > 255 ||
+      ![input.descriptorDigest, input.resultDigest].every((value) => /^[a-f0-9]{64}$/.test(value))
+    )
+      return false;
+    return this.database.transaction(() => {
+      const existing = this.readOrphanComputeResult(input.claimToken);
+      if (existing)
+        return (
+          existing.jobId === input.jobId &&
+          existing.environmentId === input.environmentId &&
+          existing.agentId === input.agentId &&
+          existing.agentIncarnation === input.agentIncarnation &&
+          existing.descriptorDigest === input.descriptorDigest &&
+          existing.resultDigest === input.resultDigest
+        );
+      if (this.hasFencedReviewPost(input.jobId)) return false;
+      // Expired leases, RELEASED alone, not_started, and replacement agents supply no authority.
+      // A lost start ACK needs original native supervisor drain, never synthetic start proof.
+      const proof = this.database.sqlite
+        .query(`SELECT 1 FROM compute_environment_reservations r
+        JOIN compute_reservation_drains d ON d.claim_token=r.claim_token
+        JOIN review_runs run ON run.id=r.claim_token AND run.job_id=r.job_id
+        JOIN review_jobs j ON j.id=r.job_id
+        WHERE r.claim_token=? AND r.job_id=? AND r.environment_id=? AND r.agent_id=?
+          AND r.agent_incarnation=? AND r.descriptor_digest=? AND r.state='RELEASED'
+          AND r.accepted_at IS NULL AND (r.started_at IS NOT NULL OR d.evidence='supervisor_drained')
+          AND d.environment_id=r.environment_id AND d.agent_id=r.agent_id
+          AND d.agent_incarnation=r.agent_incarnation AND d.descriptor_digest=r.descriptor_digest
+          AND d.evidence IN ('authenticated_drain','supervisor_drained')
+          AND run.state IN ('CANCELLED','FAILED','COMPLETED') AND run.finished_at IS NOT NULL
+          AND NOT (j.state='RUNNING' AND j.claim_token IS r.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)`)
+        .get(
+          input.claimToken,
+          input.jobId,
+          input.environmentId,
+          input.agentId,
+          input.agentIncarnation,
+          input.descriptorDigest,
+        );
+      if (!proof) return false;
+      return (
+        this.database.sqlite
+          .query(`INSERT INTO compute_orphan_result_receipts
+        (claim_token,job_id,environment_id,agent_id,agent_incarnation,descriptor_digest,result_digest,received_at)
+        VALUES (?,?,?,?,?,?,?,?)`)
+          .run(
+            input.claimToken,
+            input.jobId,
+            input.environmentId,
+            input.agentId,
+            input.agentIncarnation,
+            input.descriptorDigest,
+            input.resultDigest,
+            now(),
+          ).changes === 1
+      );
+    });
+  }
+
+  readOrphanComputeResult(claimToken: string): OrphanComputeResultReceipt | null {
+    const row = this.database.sqlite
+      .query<
+        {
+          job_id: string;
+          environment_id: string;
+          agent_id: string;
+          agent_incarnation: string;
+          descriptor_digest: string;
+          result_digest: string;
+          received_at: string;
+        },
+        [string]
+      >("SELECT * FROM compute_orphan_result_receipts WHERE claim_token=?")
+      .get(claimToken);
+    return row === null
+      ? null
+      : {
+          claimToken,
+          jobId: row.job_id,
+          environmentId: row.environment_id,
+          agentId: row.agent_id,
+          agentIncarnation: row.agent_incarnation,
+          descriptorDigest: row.descriptor_digest,
+          resultDigest: row.result_digest,
+          receivedAt: row.received_at,
+        };
+  }
+
+  /** Retain an authenticated failure before ACK, without granting acceptance, lease, or drain authority. */
+  recordNegativeComputeResult(input: Omit<NegativeComputeResultReceipt, "receivedAt">): boolean {
+    const outcome = canonicalNegativeComputeOutcome(input.outcome);
+    if (
+      outcome === null ||
+      input.environmentId === "local" ||
+      typeof input.agentId !== "string" ||
+      input.agentId.length < 1 ||
+      input.agentId.length > 255 ||
+      typeof input.agentIncarnation !== "string" ||
+      input.agentIncarnation.length < 1 ||
+      input.agentIncarnation.length > 255 ||
+      ![input.descriptorDigest, input.resultDigest].every((value) => /^[a-f0-9]{64}$/.test(value))
+    )
+      return false;
+    return this.database.transaction(() => {
+      if (this.readOrphanComputeResult(input.claimToken)) return false;
+      const existing = this.readNegativeComputeResult(input.claimToken);
+      if (existing)
+        return (
+          existing.jobId === input.jobId &&
+          existing.environmentId === input.environmentId &&
+          existing.agentId === input.agentId &&
+          existing.agentIncarnation === input.agentIncarnation &&
+          existing.descriptorDigest === input.descriptorDigest &&
+          existing.resultDigest === input.resultDigest &&
+          canonicalNegativeComputeOutcome(existing.outcome) === outcome
+        );
+      const reservation = this.database.sqlite
+        .query<
+          {
+            job_id: string;
+            environment_id: string;
+            agent_id: string | null;
+            agent_incarnation: string | null;
+            descriptor_digest: string | null;
+            started_at: string | null;
+            accepted_at: string | null;
+            state: string;
+          },
+          [string]
+        >("SELECT * FROM compute_environment_reservations WHERE claim_token=?")
+        .get(input.claimToken);
+      if (
+        !reservation ||
+        reservation.job_id !== input.jobId ||
+        reservation.environment_id !== input.environmentId ||
+        reservation.agent_id !== input.agentId ||
+        reservation.agent_incarnation !== input.agentIncarnation ||
+        reservation.descriptor_digest !== input.descriptorDigest ||
+        reservation.started_at === null ||
+        reservation.accepted_at !== null ||
+        !["RUNNING", "UNRESOLVED", "RELEASED"].includes(reservation.state) ||
+        !this.hasLiveReviewClaim(input.jobId, input.claimToken) ||
+        this.hasFencedReviewPost(input.jobId)
+      )
+        return false;
+      return (
+        this.database.sqlite
+          .query(`INSERT INTO compute_negative_result_receipts
+          (claim_token,job_id,environment_id,agent_id,agent_incarnation,descriptor_digest,result_digest,outcome_json,received_at)
+          VALUES (?,?,?,?,?,?,?,?,?)`)
+          .run(
+            input.claimToken,
+            input.jobId,
+            input.environmentId,
+            input.agentId,
+            input.agentIncarnation,
+            input.descriptorDigest,
+            input.resultDigest,
+            outcome,
+            now(),
+          ).changes === 1
+      );
+    });
+  }
+
+  /** Immutable negative ACK/recovery authority, independent of the current claim and occupancy. */
+  readNegativeComputeResult(claimToken: string): NegativeComputeResultReceipt | null {
+    const row = this.database.sqlite
+      .query<
+        {
+          job_id: string;
+          environment_id: string;
+          agent_id: string;
+          agent_incarnation: string;
+          descriptor_digest: string;
+          result_digest: string;
+          outcome_json: string;
+          received_at: string;
+        },
+        [string]
+      >("SELECT * FROM compute_negative_result_receipts WHERE claim_token=?")
+      .get(claimToken);
+    return row === null
+      ? null
+      : {
+          claimToken,
+          jobId: row.job_id,
+          environmentId: row.environment_id,
+          agentId: row.agent_id,
+          agentIncarnation: row.agent_incarnation,
+          descriptorDigest: row.descriptor_digest,
+          resultDigest: row.result_digest,
+          outcome: JSON.parse(row.outcome_json) as NegativeComputeOutcome,
+          receivedAt: row.received_at,
+        };
+  }
+
+  /** Accept a durably sealed result only from the exact, durably started attempt. */
+  acceptComputeResult(input: {
+    readonly claimToken: string;
+    readonly environmentId: string;
+    readonly agentIncarnation: string;
+    readonly descriptorDigest: string;
+    readonly resultDigest: string;
+    readonly sealIdentityDigest: string;
+  }): boolean {
+    if (
+      ![input.descriptorDigest, input.resultDigest, input.sealIdentityDigest].every((value) =>
+        /^[a-f0-9]{64}$/.test(value),
+      )
+    )
+      return false;
+    return this.database.transaction(() => {
+      const timestamp = now();
+      const reservation = this.database.sqlite
+        .query<
+          {
+            job_id: string;
+            environment_id: string;
+            agent_incarnation: string | null;
+            descriptor_digest: string | null;
+            state: string;
+            started_at: string | null;
+            result_digest: string | null;
+            seal_identity_digest: string | null;
+            accepted_at: string | null;
+          },
+          [string]
+        >("SELECT * FROM compute_environment_reservations WHERE claim_token=?")
+        .get(input.claimToken);
+      if (
+        !reservation ||
+        reservation.environment_id !== input.environmentId ||
+        reservation.agent_incarnation !== input.agentIncarnation ||
+        reservation.descriptor_digest !== input.descriptorDigest
+      )
+        return false;
+      // Replay after claim completion is safe only for this exact receipt. Never
+      // permit a second result to overwrite the accepted payload identity.
+      if (
+        this.readNegativeComputeResult(input.claimToken) !== null ||
+        this.readOrphanComputeResult(input.claimToken) !== null
+      )
+        return false;
+      if (reservation.accepted_at !== null)
+        return (
+          reservation.result_digest === input.resultDigest &&
+          reservation.seal_identity_digest === input.sealIdentityDigest
+        );
+      // Transport loss and a proven physical drain can race controller-side
+      // validation. Neither revokes an exact live claim's authentic result, but
+      // a result must never supply its own missing proof that execution started.
+      if (
+        reservation.started_at === null ||
+        !["RUNNING", "UNRESOLVED", "RELEASED"].includes(reservation.state) ||
+        !this.hasLiveReviewClaim(reservation.job_id, input.claimToken) ||
+        !this.hasRecoverableSealedReview(reservation.job_id, false)
+      )
+        return false;
+      const seal = this.database.sqlite
+        .query<{ id: string }, [string, string]>(`SELECT i.id
+        FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id=i.id
+        JOIN review_jobs j ON j.id=a.owner_job_id AND j.claim_token=a.owner_claim_token
+        WHERE j.claim_token=? AND i.identity_digest=? AND i.evidence_epoch=j.evidence_epoch
+          AND a.owner_job_epoch=j.evidence_epoch AND i.identity_version=2 AND i.channel='review'
+          AND a.state IN ('PENDING','DEFERRED','RESERVED','RELEASED')
+          AND a.publication_protocol IS NULL AND a.post_fenced_at IS NULL`)
+        .get(input.claimToken, input.sealIdentityDigest);
+      if (!seal) return false;
+      return (
+        this.database.sqlite
+          .query(`UPDATE compute_environment_reservations
+        SET state=CASE WHEN state='RELEASED' THEN state ELSE 'RESULT_ACCEPTED' END,
+          result_digest=?,seal_identity_digest=?,accepted_at=?,updated_at=?
+        WHERE claim_token=? AND state IN ('RUNNING','UNRESOLVED','RELEASED') AND started_at IS NOT NULL AND accepted_at IS NULL`)
+          .run(input.resultDigest, input.sealIdentityDigest, timestamp, timestamp, input.claimToken).changes === 1
+      );
+    });
+  }
+
+  /** Restart ACK authority; immutable receipt remains readable after physical release or lease expiry. */
+  readAcceptedComputeResult(claimToken: string): {
+    readonly claimToken: string;
+    readonly jobId: string;
+    readonly environmentId: string;
+    readonly agentId: string | null;
+    readonly agentIncarnation: string;
+    readonly descriptorDigest: string;
+    readonly resultDigest: string;
+    readonly sealIdentityDigest: string;
+    readonly acceptedAt: string;
+  } | null {
+    const row = this.database.sqlite
+      .query<
+        {
+          job_id: string;
+          environment_id: string;
+          agent_id: string | null;
+          agent_incarnation: string;
+          descriptor_digest: string;
+          result_digest: string;
+          seal_identity_digest: string;
+          accepted_at: string;
+        },
+        [string]
+      >(`SELECT job_id,environment_id,agent_id,agent_incarnation,descriptor_digest,result_digest,seal_identity_digest,accepted_at
+      FROM compute_environment_reservations WHERE claim_token=? AND accepted_at IS NOT NULL
+        AND agent_incarnation IS NOT NULL AND descriptor_digest IS NOT NULL
+        AND result_digest IS NOT NULL AND seal_identity_digest IS NOT NULL`)
+      .get(claimToken);
+    return row === null
+      ? null
+      : {
+          claimToken,
+          jobId: row.job_id,
+          environmentId: row.environment_id,
+          agentId: row.agent_id,
+          agentIncarnation: row.agent_incarnation,
+          descriptorDigest: row.descriptor_digest,
+          resultDigest: row.result_digest,
+          sealIdentityDigest: row.seal_identity_digest,
+          acceptedAt: row.accepted_at,
+        };
+  }
+
+  /** Remote renewal is driven by a fresh authenticated supervisor event, never a socket or agent ping. */
+  heartbeatRemoteReviewJob(
+    jobId: string,
+    claimToken: string,
+    evidence: {
+      readonly environmentId: string;
+      readonly agentIncarnation: string;
+      readonly descriptorDigest: string;
+      readonly observedAt: string;
+      readonly supervisorSequence: number;
+    },
+    leaseMs = DEFAULT_LEASE_MS,
+  ): ReviewHeartbeatOutcome | "stale" {
+    return this.database.transaction(() => {
+      const timestamp = now();
+      const observedAt = Date.parse(evidence.observedAt);
+      if (
+        evidence.environmentId === "local" ||
+        !Number.isFinite(observedAt) ||
+        !Number.isSafeInteger(evidence.supervisorSequence) ||
+        evidence.supervisorSequence < 0 ||
+        !/^[a-f0-9]{64}$/.test(evidence.descriptorDigest) ||
+        observedAt > Date.parse(timestamp) ||
+        observedAt < Date.parse(timestamp) - 10_000
+      )
+        return "revoked";
+      const reservation = this.database.sqlite
+        .query<
+          { state: string; attempt_supervisor_sequence: number | null },
+          string[]
+        >(`SELECT r.state,r.attempt_supervisor_sequence
+        FROM compute_environment_reservations r
+        JOIN compute_environment_observations o ON o.environment_id=r.environment_id AND o.agent_incarnation=r.agent_incarnation
+        WHERE r.claim_token=? AND r.job_id=? AND r.environment_id=? AND r.agent_incarnation=? AND r.descriptor_digest=?
+          AND r.state IN ('DISPATCHING','RUNNING','RESULT_ACCEPTED')`)
+        .get(claimToken, jobId, evidence.environmentId, evidence.agentIncarnation, evidence.descriptorDigest);
+      if (!reservation) return "revoked";
+      if (!this.hasLiveReviewClaim(jobId, claimToken)) return this.reviewHeartbeatFailure(jobId, claimToken, timestamp);
+      // The sequence survives controller restart. A replay is not fresh
+      // evidence and must not authorize more executor time or extend the lease.
+      if (
+        reservation.attempt_supervisor_sequence !== null &&
+        evidence.supervisorSequence <= reservation.attempt_supervisor_sequence
+      )
+        return "stale";
+      const advanced = this.database.sqlite
+        .query(`UPDATE compute_environment_reservations
+        SET attempt_heartbeat_at=?,attempt_supervisor_sequence=?
+        WHERE claim_token=? AND job_id=? AND environment_id=? AND agent_incarnation=? AND descriptor_digest=?
+          AND (attempt_supervisor_sequence IS NULL OR attempt_supervisor_sequence<?)`)
+        .run(
+          new Date(observedAt).toISOString(),
+          evidence.supervisorSequence,
+          claimToken,
+          jobId,
+          evidence.environmentId,
+          evidence.agentIncarnation,
+          evidence.descriptorDigest,
+          evidence.supervisorSequence,
+        );
+      if (advanced.changes !== 1) return "stale";
+      this.database.sqlite
+        .query(
+          "UPDATE review_jobs SET heartbeat_at=?,lease_expires_at=? WHERE id=? AND claim_token=? AND state='RUNNING' AND lease_expires_at>?",
+        )
+        .run(timestamp, leaseExpiry(leaseMs), jobId, claimToken, timestamp);
+      return "renewed";
+    });
+  }
+
+  private reviewHeartbeatFailure(jobId: string, claimToken: string, timestamp: string): ReviewHeartbeatOutcome {
+    const job = this.database.sqlite
+      .query<{ state: JobState; claim_token: string | null; lease_expires_at: string | null }, [string]>(
+        "SELECT state,claim_token,lease_expires_at FROM review_jobs WHERE id=?",
+      )
+      .get(jobId);
+    if (!job || job.state !== "RUNNING" || job.claim_token !== claimToken) return "revoked";
+    if (job.lease_expires_at === null || job.lease_expires_at <= timestamp) return "expired";
+    return "revoked";
+  }
+
   heartbeatReviewJob(jobId: string, claimToken: string, leaseMs = DEFAULT_LEASE_MS): ReviewHeartbeatOutcome {
     return this.database.transaction(() => {
       const timestamp = now();
+      const assignment = this.database.sqlite
+        .query<{ environment_id: string; state: string }, [string, string]>(
+          "SELECT environment_id,state FROM compute_environment_reservations WHERE job_id=? AND claim_token=?",
+        )
+        .get(jobId, claimToken);
+      if (assignment) {
+        if (assignment.environment_id !== "local" || assignment.state === "RELEASED") return "revoked";
+      } else if (
+        this.database.sqlite
+          .query<{ id: string }, [string, string]>(`SELECT id FROM review_runs
+        WHERE id=? AND job_id=? AND state='RUNNING' AND phase='publication_recovery'`)
+          .get(claimToken, jobId) === null
+      ) {
+        return "revoked";
+      }
       const result = this.database.sqlite
         .query(
           "UPDATE review_jobs SET heartbeat_at = ?, lease_expires_at = ? WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
@@ -7661,44 +8257,104 @@ export class RepositoryWork extends RepositoryLifecycle {
         (completion.ciFingerprint ?? null) !== (job.ci_fingerprint ?? null)
       )
         throw new Error("checkout block requires exact live admitted authority");
-      const checkoutName = controllerWorktreeName({
-        repository: { owner: job.owner, name: job.name },
-        pullRequestNumber: job.pull_request_number,
-        attemptId: claimToken,
-      });
-      const custodyRows = this.database.sqlite
-        .query<
-          { workspace_root: string; checkout_name: string; marker_digest: string },
-          [string, string, string, number, string, string, string, string]
-        >(
-          `SELECT workspace_root, checkout_name, marker_digest FROM controller_worktree_custody_v1
+      const assignment = this.database.sqlite
+        .query<{ environment_id: string }, [string]>(
+          "SELECT environment_id FROM compute_environment_reservations WHERE claim_token = ?",
+        )
+        .get(claimToken);
+      let custody: {
+        workspace_root: string | null;
+        checkout_name: string | null;
+        marker_digest: string;
+        remote_custody_id: string | null;
+      };
+      if (assignment && assignment.environment_id !== "local") {
+        if (
+          !isVerifiedRemoteCheckoutPolicyBlock(block, {
+            attemptId: claimToken,
+            headSha: job.head_sha,
+            baseSha: job.base_sha!,
+          })
+        )
+          throw new Error("checkout block requires independent controller policy verification");
+        // ACK custody alone is not policy authority. The controller-verified
+        // block must also match the durable authenticated negative receipt and
+        // the original assignment's host marker.
+        const remoteRows = this.database.sqlite
+          .query<
+            { custody_id: string; marker_digest: string; environment_id: string; descriptor_digest: string },
+            (string | number)[]
+          >(`SELECT c.custody_id, c.marker_digest, c.environment_id, c.descriptor_digest
+          FROM remote_worktree_custody c JOIN (
+            SELECT ? AS run_id, ? AS job_id, ? AS checkout_policy_digest, ? AS blocked_inputs_digest,
+              ? AS paths_json, ? AS omitted_path_count, NULL AS workspace_root, NULL AS checkout_name,
+              c.custody_id AS remote_custody_id, c.marker_digest AS marker_digest,
+              j.repository_id, j.pull_request_number, j.head_sha, j.base_sha, j.evidence_epoch
+            FROM remote_worktree_custody c JOIN review_jobs j ON j.claim_token = c.claim_token WHERE c.claim_token = ?
+          ) b ON b.remote_custody_id = c.custody_id
+          WHERE ${checkoutPolicyBlockCustodySql("b")}`)
+          .all(
+            claimToken,
+            jobId,
+            block.checkoutPolicyDigest,
+            block.blockedInputsDigest,
+            canonicalizeJson([...block.paths]),
+            block.omittedPathCount,
+            claimToken,
+          );
+        const remote = remoteRows[0];
+        if (
+          remoteRows.length !== 1 ||
+          !remote ||
+          remote.marker_digest !==
+            sha256Hex(agentWorktreeMarker(remote.environment_id, claimToken, remote.descriptor_digest))
+        )
+          throw new Error("checkout block requires exact live admitted remote custody");
+        custody = {
+          workspace_root: null,
+          checkout_name: null,
+          marker_digest: remote.marker_digest,
+          remote_custody_id: remote.custody_id,
+        };
+      } else {
+        const checkoutName = controllerWorktreeName({
+          repository: { owner: job.owner, name: job.name },
+          pullRequestNumber: job.pull_request_number,
+          attemptId: claimToken,
+        });
+        const custodyRows = this.database.sqlite
+          .query<
+            { workspace_root: string; checkout_name: string; marker_digest: string },
+            [string, string, string, number, string, string, string, string]
+          >(`SELECT workspace_root, checkout_name, marker_digest FROM controller_worktree_custody_v1
           WHERE job_id = ? AND claim_token = ? AND repository_id = ? AND pull_request_number = ?
             AND head_sha = ? AND base_sha = ? AND evidence_epoch = ? AND checkout_name = ?
-            AND execution_protocol = 1 AND state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')`,
+            AND execution_protocol = 1 AND state IN ('MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','PRESERVED')`)
+          .all(
+            jobId,
+            claimToken,
+            job.repository_id,
+            job.pull_request_number,
+            job.head_sha,
+            job.base_sha,
+            job.evidence_epoch,
+            checkoutName,
+          );
+        const local = custodyRows[0];
+        if (
+          custodyRows.length !== 1 ||
+          !local ||
+          local.marker_digest !==
+            controllerWorktreeMarker({
+              workspaceRoot: local.workspace_root,
+              checkoutName: local.checkout_name,
+              headSha: job.head_sha,
+              baseSha: job.base_sha,
+            }).digest
         )
-        .all(
-          jobId,
-          claimToken,
-          job.repository_id,
-          job.pull_request_number,
-          job.head_sha,
-          job.base_sha,
-          job.evidence_epoch,
-          checkoutName,
-        );
-      const custody = custodyRows[0];
-      if (
-        custodyRows.length !== 1 ||
-        custody === undefined ||
-        custody.marker_digest !==
-          controllerWorktreeMarker({
-            workspaceRoot: custody.workspace_root,
-            checkoutName: custody.checkout_name,
-            headSha: job.head_sha,
-            baseSha: job.base_sha,
-          }).digest
-      )
-        throw new Error("checkout block requires exact live admitted custody");
+          throw new Error("checkout block requires exact live admitted custody");
+        custody = { ...local, remote_custody_id: null };
+      }
       const receiptId = randomUUID();
       this.database.sqlite
         .query(`INSERT INTO review_checkout_policy_blocks_v1 (
@@ -7706,8 +8362,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest,
         observed_description_digest, projection_digest, request_authority, reason_code,
         checkout_policy_digest, blocked_inputs_digest, paths_json, omitted_path_count,
-        workspace_root, checkout_name, marker_digest, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'checkout_policy_blocked', ?, ?, ?, ?, ?, ?, ?, ?)`)
+        workspace_root, checkout_name, marker_digest, created_at, remote_custody_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'checkout_policy_blocked', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(
           receiptId,
           claimToken,
@@ -7733,6 +8389,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           custody.checkout_name,
           custody.marker_digest,
           timestamp,
+          custody.remote_custody_id,
         );
       // Attachment requires the receipt's still-live run. The deferred outcome
       // FK then requires this same transaction to finish that run as blocked.
@@ -8086,7 +8743,70 @@ export class RepositoryWork extends RepositoryLifecycle {
         "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, detail_json = ?, error = ?, outcome_kind = ?, outcome_code = ?, phase = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
       )
       .run(timestamp, run.detail, terminalError(run.code), run.kind, run.code, run.phase, claimToken, jobId);
+    this.computeEnvironments.releaseReservation(claimToken, "not_dispatched");
     return true;
+  }
+
+  /** Physical occupancy outlives logical claims except before dispatch. */
+  protected releaseUndispatchedComputeReservations(at = now()): void {
+    this.database.sqlite
+      .query(`UPDATE compute_environment_reservations SET state='RELEASED',updated_at=?
+      WHERE state='RESERVED' AND NOT EXISTS (SELECT 1 FROM review_jobs j
+        WHERE j.id=compute_environment_reservations.job_id
+          AND j.claim_token=compute_environment_reservations.claim_token AND j.state='RUNNING' AND j.lease_expires_at>?)`)
+      .run(at, at);
+  }
+
+  /** Bounded same-epoch failover; ambiguous physical reservations stay occupied. */
+  retryReviewEnvironmentFailure(jobId: string, claimToken: string): boolean {
+    return this.database.transaction(() => {
+      if (!this.hasLiveReviewClaim(jobId, claimToken) || this.hasFencedReviewPost(jobId)) return false;
+      const reservation = this.computeEnvironments
+        .listReservations()
+        .find((row) => row.claimToken === claimToken && row.jobId === jobId);
+      if (!reservation) return false;
+      const environment = this.computeEnvironments.get(reservation.environmentId);
+      const timestamp = now();
+      if (environment && environment.revision === reservation.configurationRevision && reservation.agentIncarnation) {
+        this.computeEnvironments.recordObservation(environment.id, {
+          configurationRevision: environment.revision,
+          agentIncarnation: reservation.agentIncarnation,
+          status: "blocked",
+          ready: false,
+          compatible: true,
+          reconciled: false,
+          heartbeatAt: timestamp,
+          expiresAt: new Date(Date.now() + 30_000).toISOString(),
+          diagnostic: "Execution environment failed; test and reconcile before retrying",
+        });
+      }
+      const attempts = this.database.sqlite
+        .query<{ count: number }, [string, string]>(`SELECT count(*) AS count
+        FROM review_runs r JOIN review_jobs j ON j.id=r.job_id
+        WHERE j.id=? AND r.evidence_epoch IS j.evidence_epoch AND (r.outcome_code='compute_environment_fault' OR r.id=?)`)
+        .get(jobId, claimToken)!.count;
+      const detail = {
+        phase: "controller",
+        code: "compute_environment_fault",
+        reason: "Execution environment failed",
+      } as const;
+      if (attempts >= 3) {
+        this.failReviewJob(jobId, claimToken, "compute_environment_fault", detail);
+        return true;
+      }
+      return this.requeueClaimedReviewJob(
+        jobId,
+        claimToken,
+        timestamp,
+        { error: "compute_environment_fault", completionCode: "compute_environment_fault", retryNotBefore: null },
+        {
+          detail: canonicalizeJson(detail),
+          kind: "retryable_lane_runtime_failure",
+          code: "compute_environment_fault",
+          phase: "controller",
+        },
+      );
+    });
   }
 
   /** Whether the job fenced a review POST for its current evidence epoch. */
@@ -8163,6 +8883,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           completion?.phase ?? null,
           run.id,
         );
+      this.computeEnvironments.releaseReservation(claimToken, "not_dispatched");
       // Once per failure: the transition above succeeds only for the live claim.
       if (state === "FAILED") this.notifyReviewFailed(jobId, code ?? "runtime_failure", timestamp);
       if (completion) {

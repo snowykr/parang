@@ -7,15 +7,12 @@ const status = (): DashboardStatus => ({
   jobs: [],
   waitingForCi: [],
   queueDepth: 0,
-  concurrency: { target: 3, active: 0 },
 });
 const controls: DashboardControl = {
   status,
   setPriority: () => "updated",
   cancel: async () => "cancelled",
   dismissMerged: () => "dismissed",
-  concurrency: () => ({ target: 3, active: 0 }),
-  setConcurrency: (target) => ({ target, active: 0 }),
 };
 const get = (path: string, version?: ParangBuild) =>
   createDashboardHandler({ controls, ...(version === undefined ? {} : { version }) })(

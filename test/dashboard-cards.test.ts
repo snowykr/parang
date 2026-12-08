@@ -15,6 +15,7 @@ import {
   type ReviewCompletion,
 } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
 const head = (digit: string): string => digit.repeat(40);
@@ -42,11 +43,17 @@ const identity = {
 function fixture(requirePassedCi = true): { database: ParangDatabase; repositories: Repositories } {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   repositories.upsertRepository({ ...repository, requirePassedCi });
   return { database, repositories };
 }
 function cards(repositories: Repositories): readonly DashboardCard[] {
   return repositories.dashboardStatus().cards ?? [];
+}
+function occupiedLocalLanes(repositories: Repositories): number {
+  const local = repositories.computeEnvironments.get("local");
+  if (local === null) throw new Error("Expected local compute environment");
+  return local.running + local.reserved + local.unresolved;
 }
 /** The operator stop still recorded for the job, whatever a retry would do now. */
 function activeStopOf(repositories: Repositories, jobId: string): unknown {
@@ -64,6 +71,7 @@ function completion(code: string): ReviewCompletion {
 test("card status uses repository metadata casing and hyphens without changing durable identity", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   const policy = {
     ...repository,
     id: "internal-repository-key-not-a-github-path",
@@ -77,8 +85,10 @@ test("card status uses repository metadata casing and hyphens without changing d
       setPriority: () => "updated",
       cancel: async () => "cancelled",
       dismissMerged: () => "dismissed",
-      concurrency: () => ({ target: 1, active: 0 }),
-      setConcurrency: (target) => ({ target, active: 0 }),
+      listComputeEnvironments: () => ({
+        environments: repositories.computeEnvironments.list(),
+        admissionHold: repositories.computeEnvironments.admissionHold(),
+      }),
     },
   });
   const status = async () =>
@@ -593,7 +603,7 @@ test("manual queued readiness requires current policy identity and re-admission"
       const originalDigest = "f".repeat(64);
       const currentDigest = "1".repeat(64);
       repositories.upsertRepository({ ...repository, policyDigest: originalDigest });
-      repositories.setDashboardConcurrencyTarget(0);
+      setLocalLaneLimit(repositories, 0);
       const originalSnapshot = recordCurrentCiSnapshot(
         repositories,
         repository.id,
@@ -631,7 +641,7 @@ test("manual queued readiness requires current policy identity and re-admission"
       expect(repositories.claimNextReviewJob()).toBeNull();
 
       repositories.upsertRepository({ ...repository, policyDigest: currentDigest });
-      repositories.setDashboardConcurrencyTarget(1);
+      setLocalLaneLimit(repositories, 1);
       let currentSnapshot: string | undefined;
       if (hasFreshSnapshot)
         currentSnapshot = recordCurrentCiSnapshot(
@@ -1322,10 +1332,10 @@ test("CI discovery changes do not hide an owned Running card before cancellation
     recordCurrentCiSnapshot(repositories, repository.id, 8, sha, "PENDING", undefined, true);
     const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === 8);
     expect(card).toMatchObject({ kind: "RUNNING", lane: "In progress", tag: "IN PROGRESS", jobId: claimed!.id });
-    expect(repositories.dashboardStatus().concurrency.active).toBe(1);
+    expect(occupiedLocalLanes(repositories)).toBe(1);
     expect(repositories.cancelDashboardJob(claimed!.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
     expect(cards(repositories).find((candidate) => candidate.pullRequestNumber === 8)?.kind).not.toBe("RUNNING");
-    expect(repositories.dashboardStatus().concurrency.active).toBe(0);
+    expect(occupiedLocalLanes(repositories)).toBe(0);
   } finally {
     database.close();
   }
@@ -1386,7 +1396,7 @@ test("a live default-policy claim is projected as the single active review", () 
     expect(status.cards.filter((card) => card.pullRequestNumber === 82)).toMatchObject([
       { kind: "RUNNING", lane: "In progress" },
     ]);
-    expect(status.concurrency.active).toBe(1);
+    expect(occupiedLocalLanes(repositories)).toBe(1);
   } finally {
     database.close();
   }
@@ -1425,7 +1435,7 @@ test("a same-head manual rereview remains In progress over rediscovered completi
       { kind: "RUNNING", lane: "In progress", tag: "IN PROGRESS", jobId: claimed.id, headSha: sha },
     ]);
     expect(status.completedReviews.some((review) => review.pullRequestNumber === 90)).toBeFalse();
-    expect(status.concurrency.active).toBe(1);
+    expect(occupiedLocalLanes(repositories)).toBe(1);
   } finally {
     database.close();
   }
@@ -1568,7 +1578,7 @@ test("terminal cancellation resumes inactive projection after a live claim settl
     expect(repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 94)).toMatchObject([
       { kind: "INACTIVE", lane: "Inactive", tag: "STOPPED", jobId: claimed.id, headSha: sha },
     ]);
-    expect(repositories.dashboardStatus().concurrency.active).toBe(0);
+    expect(occupiedLocalLanes(repositories)).toBe(0);
   } finally {
     database.close();
   }
@@ -1829,7 +1839,7 @@ for (const staleReason of ["closed", "merged"] as const) {
 
       expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
       expect(repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 96)).toEqual([]);
-      expect(repositories.dashboardStatus().concurrency.active).toBe(0);
+      expect(occupiedLocalLanes(repositories)).toBe(0);
     } finally {
       database.close();
     }
@@ -1922,7 +1932,15 @@ test("expired or mismatched running ownership is not projected as an active revi
       { kind: "QUEUED", lane: "Queued", jobId: mismatchedClaim.id },
     ]);
     expect(status.cards.some((card) => card.kind === "RUNNING")).toBeFalse();
-    expect(status.concurrency.active).toBe(0);
+    // The next claim safely released the expired, never-dispatched reservation.
+    // A projection-only ownership mismatch does not itself release capacity.
+    expect(repositories.computeEnvironments.listReservations("local")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ claimToken: expiredClaim.claimToken, state: "RELEASED" }),
+        expect.objectContaining({ claimToken: mismatchedClaim.claimToken, state: "RESERVED" }),
+      ]),
+    );
+    expect(occupiedLocalLanes(repositories)).toBe(1);
   } finally {
     database.close();
   }
@@ -1967,7 +1985,7 @@ test("older live claims are retained ahead of a bounded terminal-history suffix"
     expect(repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 95)).toMatchObject([
       { kind: "RUNNING", lane: "In progress", jobId: claimed.id, headSha: liveHead },
     ]);
-    expect(repositories.dashboardStatus().concurrency.active).toBe(1);
+    expect(occupiedLocalLanes(repositories)).toBe(1);
   } finally {
     database.close();
   }
@@ -2011,27 +2029,36 @@ test("a live claim remains active when its CI epoch includes a revocation transi
   }
 });
 
-test("an expired durable row does not consume durable claim capacity", () => {
+test("an expired undispatched reservation releases local capacity without treating a lease timeout as drain", () => {
   const { database, repositories } = fixture(false);
   try {
-    repositories.setDashboardConcurrencyTarget(1);
+    setLocalLaneLimit(repositories, 1);
     const first = repositories.recordCiAndEnqueue(repository.id, 83, head("3"), "PASSED", undefined, identity);
-    expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
+    const claimed = repositories.claimNextReviewJob();
+    if (!first || !claimed?.claimToken || claimed.id !== first.id) throw new Error("Expected an undispatched claim");
+    expect(repositories.computeEnvironments.listReservations("local")).toMatchObject([
+      { claimToken: claimed.claimToken, state: "RESERVED" },
+    ]);
     database.sqlite
       .query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
       .run(first!.id);
 
     const second = repositories.recordCiAndEnqueue(repository.id, 84, head("4"), "PASSED", undefined, identity);
     expect(repositories.claimNextReviewJob()?.id).toBe(second?.id);
+    expect(
+      repositories.computeEnvironments
+        .listReservations("local")
+        .find((reservation) => reservation.claimToken === claimed.claimToken),
+    ).toMatchObject({ state: "RELEASED" });
   } finally {
     database.close();
   }
 });
 
-test("a live running row consumes durable claim capacity after CI changes until completion", () => {
+test("a live local reservation consumes lane capacity after CI changes until completion", () => {
   const { database, repositories } = fixture(false);
   try {
-    repositories.setDashboardConcurrencyTarget(1);
+    setLocalLaneLimit(repositories, 1);
     const first = repositories.recordCiAndEnqueue(repository.id, 85, head("5"), "PASSED", undefined, identity);
     const claimed = repositories.claimNextReviewJob();
     if (!first || !claimed?.claimToken || claimed.id !== first.id) throw new Error("expected first live claim");
@@ -2331,7 +2358,7 @@ test("no active request retains live execution and local completion while hiding
     expect(noActive).toContainEqual(
       expect.objectContaining({ pullRequestNumber: 24, kind: "INACTIVE", tag: "STOPPED", retryable: true }),
     );
-    expect(repositories.dashboardStatus().concurrency.active).toBe(1);
+    expect(occupiedLocalLanes(repositories)).toBe(1);
 
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
@@ -2401,11 +2428,12 @@ test("no active request retains live execution and local completion while hiding
 });
 
 test("current B publication outranks historical A across every durable auxiliary identity mismatch", () => {
-  const { database, repositories } = fixture(false);
-  try {
-    repositories.upsertRepository({ ...repository, requirePassedCi: false, policyDigest: gjcReviewPolicyDigest() });
-    const mismatches = ["ci", "config", "policy", "description"] as const;
-    for (const [index, mismatch] of mismatches.entries()) {
+  const mismatches = ["ci", "config", "policy", "description"] as const;
+  for (const [index, mismatch] of mismatches.entries()) {
+    // Each case retains its live claim, so keep its capacity and history isolated.
+    const { database, repositories } = fixture(false);
+    try {
+      repositories.upsertRepository({ ...repository, requirePassedCi: false, policyDigest: gjcReviewPolicyDigest() });
       const pullRequestNumber = 28 + index;
       const sha = head(String(index + 5));
       const requestEpoch = `2026-08-29T10:0${index}:00.000Z`;
@@ -2489,9 +2517,9 @@ test("current B publication outranks historical A across every durable auxiliary
       expect(cards(repositories).filter((card) => card.pullRequestNumber === pullRequestNumber)).toMatchObject([
         { kind: "RUNNING", publicationState: "PENDING", jobId: claimed.id, headSha: sha },
       ]);
+    } finally {
+      database.close();
     }
-  } finally {
-    database.close();
   }
 });
 
@@ -4211,13 +4239,11 @@ test("dashboard renderer consumes the typed card projection", async () => {
         completedReviews: [],
         requested: [],
         queueDepth: 1,
-        concurrency: { target: 1, active: 0 },
       }),
       setPriority: () => "updated",
       cancel: async () => "cancelled",
       dismissMerged: () => "dismissed",
-      concurrency: () => ({ target: 1, active: 0 }),
-      setConcurrency: (value) => ({ target: value, active: 0 }),
+      listComputeEnvironments: () => ({ environments: [], admissionHold: { held: false, reasons: [] } }),
     },
   });
   const html = await (await handler(new Request("http://localhost/dashboard"))).text();

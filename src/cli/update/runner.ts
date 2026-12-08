@@ -18,25 +18,36 @@ import {
   recordPublishedHeads,
   removeBackup,
   restoreDatabase,
+  sha256File,
   writeHead,
 } from "./backups.js";
 import { readEnvFile, setSourceRoot } from "./env-file.js";
 import { launcherNote } from "./launcher.js";
 import {
+  assertSameCutoverSchema,
+  COMPUTE_CUTOVER_SCHEMA,
   cancelJobsOfHeads,
   classifyStoppedJobs,
   concurrencyTarget,
+  holdBootstrapConcurrency,
+  isSupportedBootstrapSource,
   liveRunningJobs,
+  outstandingCompute,
   type PublishedHead,
   publishedHeadsSince,
+  restoreBootstrapConcurrency,
   schemaVersion,
   setConcurrencyTarget,
+  setUpdateAdmissionHold,
   vacuumInto,
   withDatabase,
 } from "./live-db.js";
+import { describeSource } from "./source-tree.js";
 import {
+  assertCutoverAwareState,
   cancelPath,
   heldConcurrencyPath,
+  readHeldConcurrency,
   readState,
   type UpdateOutcome,
   type UpdatePhase,
@@ -117,32 +128,69 @@ class Run {
     // A target saved during the hold after concurrency was restored, before the outcome above ended the hold.
     const held = heldConcurrencyPath(this.deps.stateDir, this.state.id);
     if (existsSync(held)) {
-      const value = JSON.parse(await readFile(held, "utf8")) as number;
-      withDatabase(this.settings.databasePath, (database) => setConcurrencyTarget(database, value));
+      const value = readHeldConcurrency(this.deps.stateDir, this.state.id)!;
+      const legacy = withDatabase(this.settings.databasePath, (database) => {
+        if (schemaVersion(database) >= COMPUTE_CUTOVER_SCHEMA) return false;
+        setConcurrencyTarget(database, value);
+        return true;
+      });
       await rm(held, { force: true });
-      this.deps.log(`concurrency set to ${value}, saved during the hold`);
-      if (value !== this.state.savedConcurrency) await this.save({ savedConcurrency: value });
+      if (legacy) {
+        this.deps.log(`legacy concurrency restored to ${value}, saved during bootstrap`);
+        if (value !== this.state.savedConcurrency) await this.save({ savedConcurrency: value });
+      } else this.deps.log("discarded obsolete scalar target; configure lanes in Settings or parang env");
     }
     return this.state;
   }
 }
 
-/** Saves the concurrency target in the state file, then writes 0. A target saved by an earlier attempt is kept. */
+/** Save recovery intent before mutating the live database. */
 async function holdConcurrency(run: Run): Promise<void> {
-  if (run.state.savedConcurrency === undefined)
-    await run.save({ savedConcurrency: withDatabase(run.settings.databasePath, concurrencyTarget) });
-  await run.step("hold:saved");
-  withDatabase(run.settings.databasePath, (database) => setConcurrencyTarget(database, 0));
+  const schema = withDatabase(run.settings.databasePath, schemaVersion);
+  if (schema >= COMPUTE_CUTOVER_SCHEMA) {
+    await run.save({ admissionHold: "environment" });
+    await run.step("hold:saved");
+    withDatabase(run.settings.databasePath, (database) => setUpdateAdmissionHold(database, true));
+  } else {
+    if (run.state.savedConcurrency === undefined)
+      await run.save({
+        admissionHold: "legacy_bootstrap",
+        savedConcurrency: withDatabase(run.settings.databasePath, concurrencyTarget),
+      });
+    await run.step("hold:saved");
+    withDatabase(run.settings.databasePath, (database) =>
+      holdBootstrapConcurrency(database, run.state.savedConcurrency ?? null),
+    );
+  }
   await run.step("hold:zero");
 }
 
+/** The old daemon can change the sidecar until its stop completes. Snapshot only after quiescence. */
+async function reconcileBootstrapConcurrency(run: Run): Promise<void> {
+  if (withDatabase(run.settings.databasePath, schemaVersion) >= COMPUTE_CUTOVER_SCHEMA) return;
+  const saved = (await readState(run.deps.stateDir, run.state.id)).savedConcurrency;
+  if (saved === undefined) throw new UpdateError("The bootstrap concurrency snapshot is missing");
+  await run.save({ savedConcurrency: saved });
+  await run.step("bootstrap:saved");
+  withDatabase(run.settings.databasePath, (database) => holdBootstrapConcurrency(database, saved));
+  await rm(heldConcurrencyPath(run.deps.stateDir, run.state.id), { force: true });
+  await run.step("bootstrap:reconciled");
+}
+
 async function restoreConcurrency(run: Run): Promise<void> {
-  // The operator may have saved another target during the hold (saveHeldConcurrency).
+  // Inspect the actual schema on every recovery. A bootstrap's saved scalar must never be
+  // written after migration, even if it died before recording the new hold contract.
+  if (withDatabase(run.settings.databasePath, schemaVersion) >= COMPUTE_CUTOVER_SCHEMA) {
+    withDatabase(run.settings.databasePath, (database) => setUpdateAdmissionHold(database, false));
+    run.deps.log("update admission hold released; configured lanes and other holds preserved");
+    return;
+  }
+  // The still-running legacy daemon may have saved another target during bootstrap.
   const held = (await readState(run.deps.stateDir, run.state.id)).savedConcurrency;
   if (held !== undefined && held !== run.state.savedConcurrency) await run.save({ savedConcurrency: held });
   const saved = run.state.savedConcurrency;
   if (saved === undefined) return;
-  withDatabase(run.settings.databasePath, (database) => setConcurrencyTarget(database, saved));
+  withDatabase(run.settings.databasePath, (database) => restoreBootstrapConcurrency(database, saved));
   run.deps.log(`concurrency restored to ${saved ?? "the default (none saved)"}`);
 }
 
@@ -150,24 +198,24 @@ function checkCancel(run: Run): void {
   if (existsSync(cancelPath(run.deps.stateDir, run.state.id))) throw new CancelRequested();
 }
 
-/** Waits until no RUNNING job holds a live lease; with --now it does not wait. */
+/** All post-cutover attempts must terminate; neither --now nor lease expiry proves remote drain. */
 async function drain(run: Run): Promise<void> {
   const deadline = Date.now() + run.settings.waitTimeoutMs;
   let reported = -1;
   for (;;) {
     checkCancel(run);
-    if (run.settings.now) return;
-    const running = withDatabase(run.settings.databasePath, (database) =>
-      liveRunningJobs(database, new Date().toISOString()),
-    );
+    const running = withDatabase(run.settings.databasePath, (database) => {
+      if (schemaVersion(database) >= COMPUTE_CUTOVER_SCHEMA) return outstandingCompute(database);
+      return run.settings.now ? [] : liveRunningJobs(database, new Date().toISOString()).map((job) => job.id);
+    });
     if (running.length === 0) return;
     if (running.length !== reported) {
-      await run.note(`waiting for ${running.length} running review(s): ${running.map((job) => job.id).join(", ")}`);
+      await run.note(`waiting for ${running.length} running review(s): ${running.join(", ")}`);
       reported = running.length;
     }
     if (Date.now() >= deadline)
       throw new UpdateError(
-        `Reviews were still running after ${Math.round(run.settings.waitTimeoutMs / 1000)}s: ${running.map((job) => job.id).join(", ")}; retry later, raise --wait-timeout, or use --now`,
+        `Reviews were still running after ${Math.round(run.settings.waitTimeoutMs / 1000)}s: ${running.join(", ")}; reconcile unresolved executions, retry later, or raise --wait-timeout`,
       );
     await run.deps.sleep(run.settings.pollMs);
   }
@@ -213,6 +261,28 @@ async function deploymentChanged(run: Run): Promise<string | undefined> {
   if (sourceRoot === current.sourceRoot && revision === current.revision && schema === current.schemaVersion)
     return undefined;
   return `The deployment changed since this ${run.state.kind} was scheduled: it runs ${sourceRoot} (${revision?.slice(0, 12) ?? "unknown revision"}, schema ${schema}), not ${current.sourceRoot} (${current.revision.slice(0, 12)}, schema ${current.schemaVersion}). Nothing was changed; run parang update again`;
+}
+
+function assertSupportedRun(state: UpdateState): void {
+  assertCutoverAwareState(state);
+  if (state.kind === "rollback") {
+    if (state.current.schemaVersion < COMPUTE_CUTOVER_SCHEMA)
+      throw new UpdateError("The cutover-aware updater supports --rollback only within schema 106 or newer");
+    assertSameCutoverSchema(state.current.schemaVersion, state.target.schemaVersion);
+    return;
+  }
+  if (state.current.schemaVersion < COMPUTE_CUTOVER_SCHEMA) {
+    if (!isSupportedBootstrapSource(state.current) || state.target.schemaVersion < COMPUTE_CUTOVER_SCHEMA)
+      throw new UpdateError(
+        "The only supported pre-cutover bootstrap sources are v0.4.0/schema 105 and v0.4.1/schema 105 to schema 106 or newer, initiated by a fresh cutover-aware CLI process",
+      );
+    if (state.settings.now)
+      throw new UpdateError(
+        "--now is unsupported across the compute cutover; the v0.4.0 or v0.4.1 bootstrap must drain cleanly",
+      );
+  } else if (state.target.schemaVersion < COMPUTE_CUTOVER_SCHEMA) {
+    assertSameCutoverSchema(state.current.schemaVersion, state.target.schemaVersion);
+  }
 }
 
 /** Before anything changes: a cancel request, a changed deployment or a failed check ends the runner at once. */
@@ -305,6 +375,8 @@ async function startServices(run: Run, schema: number): Promise<void> {
   );
   await run.note(`${controlUnit} is up at schema ${schema}; starting ${workerUnit}`);
   await run.step("start:control");
+  if (schema >= COMPUTE_CUTOVER_SCHEMA)
+    withDatabase(databasePath, (database) => setUpdateAdmissionHold(database, true));
   await startUnit(run, workerUnit, () => workerHoldsLock(run), "the worker does not hold the database lock");
   await run.step("start:worker");
 }
@@ -342,6 +414,10 @@ async function abort(run: Run, error: unknown): Promise<UpdateState> {
  */
 async function restoreBackup(run: Run, backup: BackupMeta): Promise<void> {
   const { settings } = run;
+  const backupSchema = withDatabase(join(settings.backupsDir, backup.id, BACKUP_DATABASE), schemaVersion);
+  if (backupSchema !== backup.previous.schemaVersion)
+    throw new UpdateError("The backup database schema does not match its recorded metadata");
+  assertSameCutoverSchema(withDatabase(settings.databasePath, schemaVersion), backupSchema);
   // Read before anything stops: an unreadable file must refuse while the deployment still runs.
   const recorded = (await readPublishedHeads(settings.backupsDir)).heads;
   await stopBoth(run);
@@ -408,8 +484,75 @@ function headsPublishedSince(run: Run, since: string, recorded: readonly Publish
   );
 }
 
+/** After the breaking migration only a proven target deployment can be repaired forward. */
+async function repairForward(run: Run, reason: string): Promise<UpdateState> {
+  try {
+    const { current, target, backupId } = run.state;
+    const backup = await readBackup(run.settings.backupsDir, backupId!);
+    const sourceRoot = (await readEnvFile(run.settings.envFile)).values.get("PARANG_SOURCE_ROOT");
+    const actualSchema = withDatabase(run.settings.databasePath, schemaVersion);
+    const actualSource = await describeSource(target.sourceRoot);
+    const clean = await run.deps.exec(["git", "-C", target.sourceRoot, "diff", "--quiet", "HEAD", "--"]);
+    const sameSource = (left: UpdateState["current"], right: UpdateState["current"]): boolean =>
+      left.sourceRoot === right.sourceRoot &&
+      left.version === right.version &&
+      left.revision === right.revision &&
+      left.schemaVersion === right.schemaVersion;
+    if (
+      run.state.kind !== "update" ||
+      run.state.phase !== "starting" ||
+      !isSupportedBootstrapSource(current) ||
+      actualSchema !== target.schemaVersion ||
+      actualSchema < COMPUTE_CUTOVER_SCHEMA ||
+      sourceRoot !== target.sourceRoot ||
+      clean.exitCode !== 0 ||
+      !sameSource({ ...actualSource, schemaVersion: actualSchema }, target) ||
+      backup.id !== backupId ||
+      !sameSource(backup.previous, current) ||
+      !sameSource(backup.target, target) ||
+      backup.target.tag !== target.tag ||
+      (await sha256File(run.settings.stagerPath)) !==
+        (await sha256File(join(target.sourceRoot, "systemd", "user", "parang-stage-runtime"))) ||
+      (await sha256File(join(run.settings.backupsDir, backup.id, BACKUP_STAGER))) !== backup.previous.stagerSha256 ||
+      withDatabase(join(run.settings.backupsDir, backup.id, BACKUP_DATABASE), schemaVersion) !== current.schemaVersion
+    )
+      throw new UpdateError(
+        "The target schema, release identity, backup and update state do not prove a safe repair-forward deployment",
+      );
+  } catch (error) {
+    await run.save({
+      error: `${reason}; repair forward blocked: ${message(error)}. Admission remains held; restore the recorded target identity and retry parang update --status`,
+    });
+    return run.state;
+  }
+  try {
+    withDatabase(run.settings.databasePath, (database) => setUpdateAdmissionHold(database, true));
+    await run.note("repairing forward at the migrated target schema; admission remains held");
+    await startServices(run, run.state.target.schemaVersion);
+  } catch (error) {
+    await run.save({
+      error: `${reason}; repair forward failed: ${message(error)}. Admission remains held; retry parang update --status`,
+    });
+    return run.state;
+  }
+  await run.save({ error: undefined });
+  return complete(run);
+}
+
 /** Automatic rollback of an update whose backup, switch or start failed. */
 async function rollBack(run: Run, reason: string): Promise<UpdateState> {
+  try {
+    const backup = await readBackup(run.settings.backupsDir, run.state.backupId!);
+    assertSameCutoverSchema(withDatabase(run.settings.databasePath, schemaVersion), backup.previous.schemaVersion);
+  } catch (error) {
+    if (run.state.phase === "starting" && run.state.current.schemaVersion < COMPUTE_CUTOVER_SCHEMA)
+      return repairForward(run, reason);
+    // Keep admission held: remote/accepted attempts and a migrated database cannot be undone.
+    return run.finish(
+      "rollback_failed",
+      `${reason}; ${message(error)}. Repair forward with the cutover-aware release; admission remains held`,
+    );
+  }
   if (run.state.phase !== "rolling_back") {
     await run.enter("rolling_back", reason);
     await run.save({ error: reason });
@@ -430,6 +573,7 @@ async function rollBack(run: Run, reason: string): Promise<UpdateState> {
 
 /** Runs a scheduled update to its end. */
 export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise<UpdateState> {
+  assertSupportedRun(initial);
   const run = new Run(deps, initial);
   const { settings } = run;
   const ended = await startChecks(run);
@@ -442,6 +586,7 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
     await run.step("drained");
     await run.enter("stopping");
     await stopServices(run);
+    await reconcileBootstrapConcurrency(run);
   } catch (error) {
     return abort(run, error);
   }
@@ -483,6 +628,7 @@ export async function runUpdate(deps: RunnerDeps, initial: UpdateState): Promise
 
 async function complete(run: Run): Promise<UpdateState> {
   if (run.state.phase !== "restoring_concurrency") await run.enter("restoring_concurrency");
+  await run.step("restoring:hold");
   await restoreConcurrency(run);
   await run.step("concurrency");
   const { backupsDir } = run.settings;
@@ -498,8 +644,20 @@ async function complete(run: Run): Promise<UpdateState> {
   return run.finish("completed");
 }
 
+async function checkRollbackBoundary(state: UpdateState): Promise<void> {
+  const backup = await readBackup(state.settings.backupsDir, state.backupId!);
+  const backupSchema = withDatabase(join(state.settings.backupsDir, backup.id, BACKUP_DATABASE), schemaVersion);
+  const liveSchema = withDatabase(state.settings.databasePath, schemaVersion);
+  assertSameCutoverSchema(liveSchema, backupSchema);
+  if (backupSchema !== state.target.schemaVersion || backupSchema !== backup.previous.schemaVersion)
+    throw new UpdateError("The rollback target schema does not match its backup database and metadata");
+}
+
 /** Runs a scheduled `--rollback` to its end. */
 export async function runRollback(deps: RunnerDeps, initial: UpdateState): Promise<UpdateState> {
+  assertSupportedRun(initial);
+  assertSameCutoverSchema(withDatabase(initial.settings.databasePath, schemaVersion), initial.target.schemaVersion);
+  await checkRollbackBoundary(initial);
   const run = new Run(deps, initial);
   const ended = await startChecks(run);
   if (ended !== undefined) return ended;
@@ -534,6 +692,11 @@ async function finishRollback(run: Run): Promise<UpdateState> {
  * backup is restored; once both units are healthy at the target only concurrency is left.
  */
 export async function recoverUpdate(deps: RunnerDeps, initial: UpdateState): Promise<UpdateState> {
+  assertSupportedRun(initial);
+  if (initial.kind === "rollback") {
+    assertSameCutoverSchema(withDatabase(initial.settings.databasePath, schemaVersion), initial.target.schemaVersion);
+    await checkRollbackBoundary(initial);
+  }
   const run = new Run(deps, initial);
   const stopped = `The runner stopped during ${run.state.phase}`;
   deps.log(`recovering ${run.state.kind} ${run.state.id}: ${stopped}`);

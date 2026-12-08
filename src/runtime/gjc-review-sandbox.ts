@@ -21,6 +21,7 @@ async function canonical(path: string): Promise<string> {
 export async function buildGjcReviewSandbox(input: {
   readonly cwd: string;
   readonly agentDir: string;
+  readonly temporaryRoot?: string;
   readonly executionPath?: string;
   readonly terminalSocket?: string;
   /**
@@ -70,7 +71,10 @@ export async function buildGjcReviewSandbox(input: {
   // Only a synthesized, non-secret provider view is mounted. The real provider
   // directory is read host-side; credential rows travel to the review process
   // over stdin and never appear as a mounted path.
-  const provider = await buildGjcReviewProviderView(agentDir, { acquireBroker: input.acquireAuthBroker });
+  const provider = await buildGjcReviewProviderView(agentDir, {
+    acquireBroker: input.acquireAuthBroker,
+    ...(input.temporaryRoot === undefined ? {} : { temporaryRoot: input.temporaryRoot }),
+  });
   // Every later rejection (untrusted checkout state, invalid .git metadata,
   // unsafe bindings, external dependency links) must still remove the view.
   try {

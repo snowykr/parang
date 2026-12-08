@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
 import { redactCredentialMaterial } from "../review/renderer.js";
+import { ensurePrivateComputeDirectory } from "./compute-wsl.js";
 import { CREDENTIAL_RANKING_MODES } from "./credential-ranking-mode.js";
 import { removeTreeBestEffort } from "./tree-cleanup.js";
 
@@ -53,6 +54,8 @@ export interface ReviewBrokerEndpoint {
 }
 
 export type ReviewProviderViewOptions = {
+  /** Agent-owned validated scratch. Explicit roots never fall back elsewhere. */
+  readonly temporaryRoot?: string;
   /**
    * Host-owned authority for OAuth refresh. Refresh runs against this one host
    * store instead of a private copy, so concurrent reviews cannot replay a
@@ -429,7 +432,9 @@ function encodeSnapshot(snapshot: ReviewCredentialSnapshot): string {
  * provider state layout and is still mode 0700 and bind-mounted alone, so it
  * never exposes a model-readable credential path.
  */
-async function createProviderViewDirectory(agentDir: string): Promise<string> {
+async function createProviderViewDirectory(agentDir: string, temporaryRoot?: string): Promise<string> {
+  if (temporaryRoot !== undefined)
+    return mkdtemp(join(await ensurePrivateComputeDirectory(temporaryRoot), PROVIDER_VIEW_PREFIX));
   try {
     return await mkdtemp(join(dirname(agentDir), PROVIDER_VIEW_PREFIX));
   } catch (error) {
@@ -486,7 +491,7 @@ export async function buildGjcReviewProviderView(
   // The view path only names this attempt's private directory; the real provider
   // path is never bound into the sandbox, so a model reading its own environment
   // learns the provider layout but reaches none of it.
-  const directory = await createProviderViewDirectory(agentDir);
+  const directory = await createProviderViewDirectory(agentDir, options.temporaryRoot);
   let releaseBroker: (() => Promise<void>) | undefined;
   try {
     await chmod(directory, 0o700);

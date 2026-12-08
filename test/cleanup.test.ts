@@ -17,6 +17,7 @@ import {
   cleanupStaleArtifacts,
   cleanupStaleWorkspaces,
 } from "../src/workers/cleanup.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const repository = {
   id: "cleanup-repository",
@@ -54,6 +55,7 @@ async function createFixture(): Promise<CleanupFixture> {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   repositories.upsertRepository(repository);
+  markLocalReady(repositories);
   return { root, database, repositories };
 }
 

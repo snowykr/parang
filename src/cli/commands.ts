@@ -222,6 +222,52 @@ const flag = (name: string, description: string): OptionDefinition => ({
 const noPositionals: readonly ValueDefinition[] = [];
 const noOptions: readonly OptionDefinition[] = [];
 
+const laneLimitOption = option("lanes", "Concurrent reviews (zero drains)", integerValue(0, 32), "0..32");
+const environmentOptions = [
+  laneLimitOption,
+  option("priority", "Environment dispatch preference (higher first)", priorityValue),
+  option("enabled", "Accept new reviews", booleanValue, "bool"),
+  option("user", "SSH user"),
+  option("port", "SSH port", integerValue(1, 65535)),
+  option("mode", "Execution mode", enumValue(["auto", "native", "wsl"])),
+  option("distro", "WSL distribution"),
+  option("entrypoint", "Remote agent entrypoint"),
+  option("runtime-path", "Remote runtime path"),
+  option("workspace-root", "Remote workspace directory"),
+  option("cache-root", "Remote cache directory"),
+];
+const environmentTarget = [
+  positional("id", "Environment id"),
+  positional("revision", "Current settings revision", positiveIntegerValue),
+];
+function environmentPatch(options: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const changes: Record<string, unknown> = {};
+  const connection: Record<string, unknown> = {};
+  for (const [option, field] of Object.entries({
+    host: "host",
+    user: "user",
+    port: "port",
+    mode: "executionMode",
+    distro: "wslDistribution",
+    entrypoint: "entrypoint",
+    "runtime-path": "runtimePath",
+    "workspace-root": "workspaceRoot",
+    "cache-root": "cacheRoot",
+  })) {
+    if (options[option] !== undefined) connection[field] = options[option];
+  }
+  if (Object.keys(connection).length) changes.connection = connection;
+  for (const [option, field] of Object.entries({
+    label: "label",
+    lanes: "laneLimit",
+    priority: "priority",
+    enabled: "enabled",
+  })) {
+    if (options[option] !== undefined) changes[field] = options[option];
+  }
+  return changes;
+}
+
 const controlCommands: readonly OperationalCommand[] = [
   {
     kind: "control",
@@ -517,27 +563,102 @@ const controlCommands: readonly OperationalCommand[] = [
   },
   {
     kind: "control",
-    path: ["runtime", "concurrency", "get"],
-    usage: "runtime concurrency get",
-    summary: "Show runtime review concurrency.",
-    details: ["The supported concurrency range is 0 through 32."],
-    operation: "runtime.concurrency.get",
+    path: ["env", "list"],
+    usage: "env list",
+    summary: "List compute environments and observed capacity without connecting to them.",
+    details: [],
+    operation: "env.list",
     positionals: noPositionals,
     options: noOptions,
     input: () => ({}),
   },
   {
     kind: "control",
-    path: ["runtime", "concurrency", "set"],
-    usage: "runtime concurrency set <value>",
-    summary: "Set runtime review concurrency.",
-    details: [
-      "Value must be an integer from 0 through 32. Zero pauses new starts; active reviews drain rather than being cancelled.",
-    ],
-    operation: "runtime.concurrency.set",
-    positionals: [positional("value", "Concurrency from 0 through 32", integerValue(0, 32))],
+    path: ["env", "show"],
+    usage: "env show <id>",
+    summary: "Show one environment and its settings revision.",
+    details: [],
+    operation: "env.show",
+    positionals: [positional("id", "Environment id")],
     options: noOptions,
-    input: ({ positionals }) => ({ value: positionals[0] as number }),
+    input: ({ positionals }) => ({ id: positionals[0] }),
+  },
+  {
+    kind: "control",
+    path: ["env", "add"],
+    usage: "env add <label> <host> [--lanes <n>] [--priority <n>]",
+    summary: "Register an SSH review environment.",
+    details: ["The execution coordinator verifies host identity and readiness before admitting work."],
+    operation: "env.add",
+    positionals: [positional("label", "Operator label"), positional("host", "SSH host or alias")],
+    options: environmentOptions,
+    input: ({ positionals, options }) =>
+      environmentPatch({ lanes: 1, priority: 0, ...options, label: positionals[0], host: positionals[1] }),
+  },
+  {
+    kind: "control",
+    path: ["env", "update"],
+    usage: "env update <id> <revision> [--lanes <n>] [--priority <n>]",
+    summary: "Change environment settings at the specified revision.",
+    details: ["Lowering capacity drains existing attempts."],
+    operation: "env.update",
+    positionals: environmentTarget,
+    options: [...environmentOptions, option("label", "Operator label"), option("host", "SSH host or alias")],
+    validate: ({ options }) => {
+      if (!Object.keys(options).length) throw new CliUsageError("env update requires at least one change");
+    },
+    input: ({ positionals, options }) => ({
+      id: positionals[0],
+      expectedRevision: positionals[1],
+      patch: environmentPatch(options),
+    }),
+  },
+  ...(["remove", "test", "retry"] as const).map(
+    (verb): OperationalCommand => ({
+      kind: "control",
+      path: ["env", verb],
+      usage: `env ${verb} <id> <revision>`,
+      summary: {
+        remove: "Remove an idle SSH environment.",
+        test: "Request a bounded connection test.",
+        retry: "Request reconnection.",
+      }[verb],
+      details: [],
+      operation: `env.${verb}`,
+      positionals: environmentTarget,
+      options: noOptions,
+      input: ({ positionals }) => ({ id: positionals[0], expectedRevision: positionals[1] }),
+    }),
+  ),
+  {
+    kind: "control",
+    path: ["env", "approve-host-key"],
+    usage: "env approve-host-key <id> <revision> <fingerprint>",
+    summary: "Approve the observed SSH host key after out-of-band verification.",
+    details: [],
+    operation: "env.approve-host-key",
+    positionals: [...environmentTarget, positional("fingerprint", "Verified SHA256 fingerprint")],
+    options: noOptions,
+    input: ({ positionals }) => ({ id: positionals[0], expectedRevision: positionals[1], fingerprint: positionals[2] }),
+  },
+  {
+    kind: "control",
+    path: ["env", "confirm-local"],
+    usage: "env confirm-local <revision> <lanes> [--resume-admission]",
+    summary: "Confirm the built-in local lane limit after upgrade.",
+    details: ["Does not release an update hold. An existing operator pause is retained unless explicitly resumed."],
+    operation: "env.confirm-local",
+    positionals: [
+      positional("revision", "Local settings revision", positiveIntegerValue),
+      positional("lanes", "Local lane limit", integerValue(0, 32)),
+    ],
+    options: [flag("resume-admission", "Explicitly resume a previously paused installation")],
+    input: ({ positionals, options }) => ({
+      id: "local",
+      expectedRevision: positionals[0],
+      laneLimit: positionals[1],
+      resumeAdmission: options["resume-admission"] === true,
+    }),
   },
 ];
 
@@ -588,34 +709,43 @@ const localCommands: readonly LocalCommand[] = [
   {
     kind: "local",
     path: ["worktree", "list"],
-    usage: "worktree list",
+    usage: "worktree list [--environment <id>]",
     summary: "List review checkouts that wait for an operator release.",
     details: [
-      "Reads the deployment's database and PARANG_WORKSPACE_ROOT from its environment file, as the review worker does.",
+      "Reads the deployment database and lists local legacy checkouts plus environment-scoped retained custody; --environment selects a stable environment ID without accessing its host paths.",
       "reason preserved: a reclaim was refused (marker or path mismatch) or an interrupted materialization was kept at startup.",
       "reason materialization_failed: a failed checkout left a partial tree QUARANTINED and its review claim no longer runs.",
       "reason no_drain_proof: the record predates execution-drain receipts, so no automatic cleanup can prove its processes exited.",
     ],
     positionals: noPositionals,
-    options: noOptions,
+    options: [option("environment", "Stable compute environment ID", (raw) => raw)],
     writesOutput: true,
-    run: async (_parsed, dependencies) => ({ worktrees: await listHeldWorktrees(dependencies.shell ?? process.env) }),
+    run: async ({ options }, dependencies) => ({
+      worktrees: await listHeldWorktrees(dependencies.shell ?? process.env, options.environment as string | undefined),
+    }),
   },
   {
     kind: "local",
     path: ["worktree", "release"],
-    usage: "worktree release <checkout-name>",
+    usage: "worktree release <checkout-name-or-custody-id> [--environment <id>]",
     summary: "Remove one held review checkout after inspecting it.",
     details: [
       "Only a checkout listed by worktree list, whose review claim no longer runs and has no unresolved publication.",
       "Removes the directory only when its custody marker matches the record; otherwise it stays PRESERVED (CONFLICT).",
-      "Private review diagnostics are finalized and kept. The custody record becomes RECLAIMED; a failure leaves it releasable again.",
+      "Private review diagnostics are finalized and kept. The local custody record becomes RECLAIMED; a failure leaves it releasable again.",
+      "With --environment, supply the custody ID from list: this queues an idempotent requested release, never deletes controller paths. Only a verified host drain, matching marker, and fenced host acknowledgement complete the release.",
     ],
-    positionals: [positional("checkout-name", "Checkout directory name from worktree list")],
-    options: noOptions,
+    positionals: [
+      positional("checkout-name-or-custody-id", "Local checkout name, or environment custody ID from worktree list"),
+    ],
+    options: [option("environment", "Stable compute environment ID", (raw) => raw)],
     writesOutput: true,
-    run: async ({ positionals }, dependencies) =>
-      releaseHeldWorktree(dependencies.shell ?? process.env, positionals[0] as string),
+    run: async ({ positionals, options }, dependencies) =>
+      releaseHeldWorktree(
+        dependencies.shell ?? process.env,
+        positionals[0] as string,
+        options.environment as string | undefined,
+      ),
   },
   {
     kind: "local",
@@ -705,9 +835,9 @@ const localCommands: readonly LocalCommand[] = [
     summary: "Update the user-unit deployment to the latest release, or roll it back.",
     details: [
       "Reads the deployment from the environment file (default ~/.config/parang/parang.env), not from this shell.",
-      "Default: preflight (units, linger, gh, release, source tree under --source-root-dir, Bun, disk, config validate and a migration dry run with the target code), then a runner in the transient unit parang-update-<id> sets concurrency to 0, waits until no review runs, stops the worker and the control plane, backs up the database, points PARANG_SOURCE_ROOT at the new tree, reinstalls the stager, starts both units and restores concurrency. A failed backup removes the partial backup and starts the old version again; a failure at the switch or the start rolls back to the backup automatically.",
-      "--now stops without waiting and reports what the stop did to each running review, and which need Retry: a review running under 0.1.0 fails at the stop. --to picks a release newer than the running version instead of the latest.",
-      "--status and --cancel act on the newest unfinished update (or <id>); both finish an update whose runner died. --cancel is accepted while the update is scheduled, holding or draining and restores concurrency; from the start of the stop it is refused.",
+      "Default: after preflight, hold new admissions, drain all outstanding attempts, stop the services, back up the database, switch releases, restart and release the update hold. Saved environment limits are not rewritten. A disconnected executor is not proof of drain.",
+      "Upgrading v0.4.0 or v0.4.1 on schema 105 requires a fresh cutover-aware process: bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes. Do not start this cutover with the old launcher. --now is refused across cutover; on schema 106+ it cannot bypass outstanding attempts. After migration repair forward: neither automatic nor manual rollback may cross the cutover. --to selects a specific newer release.",
+      "--status and --cancel act on the newest unfinished update (or <id>); both finish an update whose runner died. --cancel is accepted while the update is scheduled, holding or draining and releases its admission hold; from the start of the stop it is refused.",
       "--rollback restores the backup that made the running deployment, one step back along its history (or --backup <id>), with its version and database. Queued, running and claim_cancelled reviews of heads published since the backup are cancelled as published_before_rollback, so no review is posted twice.",
       "Both update and --rollback install or refresh the parang launcher next to the stager (normally ~/.local/bin/parang; PARANG_UPDATE_LAUNCHER overrides the path). An existing file that is not Parang's launcher is left unchanged.",
       "The launcher reads PARANG_SOURCE_ROOT and PARANG_BUN_SOURCE at each run from the file selected by PARANG_ENV_FILE (default ~/.config/parang/parang.env), following the deployed version named there through updates and rollbacks. For a custom update --env-file <path>, set PARANG_ENV_FILE to the same path when running the launcher; --env-file alone does not configure it.",

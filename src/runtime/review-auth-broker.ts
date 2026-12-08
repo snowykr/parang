@@ -1,6 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import type { StartupAuthConfigSnapshot } from "@gajae-code/coding-agent/session/startup-auth-config";
+import { ensurePrivateComputeDirectory } from "./compute-wsl.js";
 import { parseCredentialRankingMode } from "./credential-ranking-mode.js";
 import type { ReviewBrokerEndpoint } from "./gjc-review-provider-view.js";
 
@@ -44,7 +45,7 @@ export const BROKER_NETWORK_ENVIRONMENT = [
 ] as const;
 
 /** Exact environment of the broker child; total, so no host variable leaks in. */
-function brokerEnvironment(agentDir: string): Record<string, string> {
+function brokerEnvironment(agentDir: string, temporaryRoot?: string): Record<string, string> {
   // The pinned SDK resolves `<agentDir>/.env` through GJC_CODING_AGENT_DIR at
   // module load, exactly as a base GJC process does. The broker owns the real
   // provider store, so it needs that same provider-dir context; the sandboxed
@@ -53,6 +54,7 @@ function brokerEnvironment(agentDir: string): Record<string, string> {
     PATH: "/usr/bin:/bin",
     GJC_CODING_AGENT_DIR: agentDir,
     PARANG_REVIEW_AUTH_AGENT_DIR: agentDir,
+    ...(temporaryRoot === undefined ? {} : { TMPDIR: temporaryRoot, SQLITE_TMPDIR: temporaryRoot }),
   };
   for (const name of [...CREDENTIAL_ENVIRONMENT, ...BROKER_NETWORK_ENVIRONMENT]) {
     const value = process.env[name];
@@ -112,9 +114,9 @@ function parseStartupAuth(value: unknown): StartupAuthConfigSnapshot {
   return snapshot as unknown as StartupAuthConfigSnapshot;
 }
 
-async function start(agentDir: string): Promise<BrokerEntry> {
+async function start(agentDir: string, temporaryRoot?: string): Promise<BrokerEntry> {
   const child = Bun.spawn([process.execPath, BROKER_ENTRYPOINT], {
-    env: brokerEnvironment(agentDir),
+    env: brokerEnvironment(agentDir, temporaryRoot),
     // The broker reads only host provider state. A review checkout's `.env`
     // must never become a credential source through the inherited cwd.
     cwd: "/",
@@ -189,14 +191,20 @@ async function start(agentDir: string): Promise<BrokerEntry> {
  * review would need a separate authority (and a separate store refresh lease)
  * per review; one shared authority is the deliberate trade.
  */
-export async function acquireReviewAuthBroker(agentDir: string): Promise<ReviewBrokerEndpoint> {
-  const key = await realpath(agentDir);
+export async function acquireReviewAuthBroker(
+  agentDir: string,
+  options: { readonly temporaryRoot?: string } = {},
+): Promise<ReviewBrokerEndpoint> {
+  const providerRoot = await realpath(agentDir);
+  const temporaryRoot =
+    options.temporaryRoot === undefined ? undefined : await ensurePrivateComputeDirectory(options.temporaryRoot);
+  const key = JSON.stringify([providerRoot, temporaryRoot ?? null]);
   let entry: BrokerEntry;
   let authority: Promise<BrokerEntry>;
   for (;;) {
     let pending = brokers.get(key);
     if (pending === undefined) {
-      pending = start(key);
+      pending = start(providerRoot, temporaryRoot);
       brokers.set(key, pending);
       // A crashed authority must not wedge later reviews.
       pending.then(

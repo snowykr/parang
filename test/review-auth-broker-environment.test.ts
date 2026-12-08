@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireReviewAuthBroker } from "../src/runtime/review-auth-broker.js";
@@ -79,6 +79,36 @@ function createCredentialDatabase(data: string): void {
 }
 
 describe("broker child environment", () => {
+  test("agent brokers receive explicit private scratch and never reuse a differently rooted authority", async () => {
+    const temporaryRoot = join(root, "private tmp 작업");
+    await mkdir(temporaryRoot, { mode: 0o700 });
+    const original = Bun.spawn;
+    const environments: Record<string, string>[] = [];
+    Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
+      environments.push((args[1]?.env ?? {}) as Record<string, string>);
+      return original(...args);
+    }) as typeof Bun.spawn;
+    let local: Awaited<ReturnType<typeof acquireReviewAuthBroker>> | undefined;
+    let agent: Awaited<ReturnType<typeof acquireReviewAuthBroker>> | undefined;
+    try {
+      local = await acquireReviewAuthBroker(agentDir);
+      agent = await acquireReviewAuthBroker(agentDir, { temporaryRoot });
+      expect(environments).toHaveLength(2);
+      expect(environments[0]!.TMPDIR).toBeUndefined();
+      expect(environments[1]!.TMPDIR).toBe(temporaryRoot);
+      expect(environments[1]!.SQLITE_TMPDIR).toBe(temporaryRoot);
+      expect(agent.url).not.toBe(local.url);
+      const unsafe = join(root, "unsafe");
+      await mkdir(unsafe, { mode: 0o755 });
+      await chmod(unsafe, 0o755);
+      await expect(acquireReviewAuthBroker(agentDir, { temporaryRoot: unsafe })).rejects.toThrow("private");
+      expect(environments).toHaveLength(2);
+    } finally {
+      Bun.spawn = original;
+      await agent?.release();
+      await local?.release();
+    }
+  });
   test("the spawn environment carries proxy and CA trust settings and no host credentials", async () => {
     process.env.OPENAI_API_KEY = "PARANG-PROVIDER-SECRET-CANARY";
     process.env.GITHUB_TOKEN = "PARANG-GITHUB-TOKEN-CANARY";

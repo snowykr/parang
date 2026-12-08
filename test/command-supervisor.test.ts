@@ -17,6 +17,7 @@ import { createSupervisedCommandRunner, isSupervisedCommandRunner } from "../src
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { cleanupLiveControllerWorktrees } from "../src/workers/cleanup.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
 async function until(check: () => boolean, timeoutMs = 8_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -69,6 +70,7 @@ async function fixture() {
   const databasePath = join(root, "parang.sqlite");
   const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   const settings = {
     id: "supervisor-repo",
     provider: "github" as const,
@@ -86,13 +88,14 @@ async function fixture() {
   };
   repositories.upsertRepository(repository);
   const description = createDescriptionObservationV1({ title: "Crash safety", body: "Owned process drain" });
-  repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, {
+  const reviewIdentity = {
     baseSha: "b".repeat(40),
     reviewConfigId: repository.reviewConfigId,
     policyDigest: repository.policyDigest,
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
-  });
+  };
+  repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken) throw new Error("expected running custody owner");
   const workspaceRoot = join(root, "workspaces");
@@ -120,7 +123,7 @@ async function fixture() {
   if (!custody.markMaterialized(identity)) throw new Error("expected materialized custody");
   const executionId = custody.beginExecution(identity);
   const configPath = join(root, "config.toml");
-  repositories.setDashboardConcurrencyTarget(0);
+  setLocalLaneLimit(repositories, 0);
   await writeFile(configPath, "[providers.github]\n");
   const retention = { required: false };
   return {
@@ -128,7 +131,7 @@ async function fixture() {
     databasePath,
     database,
     repositories,
-    reviewConfigId: repository.reviewConfigId,
+    reviewIdentity,
     identity,
     custody,
     checkout,
@@ -319,13 +322,20 @@ test.each([
       }
     }
     f.database.sqlite.query("UPDATE review_jobs SET state = 'FAILED', claim_token = NULL").run();
-    if (mode === "blocked") {
-      f.database.sqlite
-        .query(
-          "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('newer-job', ?, 7, ?, ?, ?, 'QUEUED', ?)",
-        )
-        .run(f.identity.repositoryId, "f".repeat(40), f.identity.baseSha, f.reviewConfigId, new Date().toISOString());
-    }
+    // A legacy row without description evidence is terminalized during startup
+    // polling even at zero capacity. Use real admission for the live-job fence.
+    const blocker =
+      mode === "blocked"
+        ? f.repositories.recordCiAndEnqueue(
+            f.identity.repositoryId,
+            7,
+            "f".repeat(40),
+            "PASSED",
+            undefined,
+            f.reviewIdentity,
+          )
+        : undefined;
+    if (mode === "blocked") expect(blocker?.state).toBe("QUEUED");
     release();
     const restarted = await replacement(f);
     expect(restarted.code).toBe(0);
@@ -345,7 +355,12 @@ test.each([
     });
     expect(existsSync(join(f.checkout, "owned-content"))).toBe(mode !== "certified");
     if (mode === "blocked") {
-      f.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED' WHERE id = 'newer-job'").run();
+      if (!blocker) throw new Error("expected an admitted cleanup blocker");
+      expect(f.repositories.getActiveReviewJobForHead(f.identity.repositoryId, 7, blocker.headSha)).toMatchObject({
+        id: blocker.id,
+        state: "QUEUED",
+      });
+      expect(f.repositories.cancelDashboardJob(blocker.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
       expect(await replacement(f)).toMatchObject({ code: 0, stderr: "" });
       expect(f.database.sqlite.query("SELECT state FROM controller_worktree_custody_v1").get()).toEqual({
         state: "RECLAIMED",

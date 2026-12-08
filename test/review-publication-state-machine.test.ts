@@ -18,6 +18,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { migrations } from "../src/storage/schema.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -127,6 +128,7 @@ function advanceNativeEpoch(
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
   });
+  markLocalReady(repositories);
   const next = repositories.claimNextReviewJob();
   if (!next?.claimToken || !next.evidenceEpoch) throw new Error("expected new epoch claim");
   return { jobId: next.id, jobEpoch: next.evidenceEpoch, jobClaimToken: next.claimToken, job: next };
@@ -156,6 +158,7 @@ function expectChangedCiWaitsForUnresolvedPost(
   owner: { readonly jobId: string; readonly jobEpoch: string },
   epoch = requestEpoch,
 ) {
+  markLocalReady(repositories);
   const unresolvedOwner = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     expect(rediscoverChangedCi(repositories, epoch)).toMatchObject({
@@ -176,6 +179,7 @@ function expectChangedCiWaitsForUnresolvedPost(
 function admitChangedCiSuccessor(repositories: Repositories, epoch = requestEpoch) {
   const admitted = rediscoverChangedCi(repositories, epoch);
   if (!admitted) throw new Error("expected changed-CI successor admission");
+  markLocalReady(repositories);
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint)
     throw new Error("expected changed-CI successor claim");
@@ -803,6 +807,7 @@ test("same-head pre-fence request waits for ambiguous publication settlement bef
     const admitted = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, replayIdentity);
     expect(admitted).toMatchObject({ id: owner.jobId, state: "QUEUED", requestEpoch: newerRequest });
     expect(admitted?.evidenceEpoch).not.toBe(owner.jobEpoch);
+    markLocalReady(repositories);
     const claimed = repositories.claimNextReviewJob();
     expect(claimed?.id).toBe(owner.jobId);
     expect(claimed?.requestEpoch).toBe(newerRequest);
@@ -903,6 +908,7 @@ test("confirmed COMMENT cannot be replayed by a stale pre-fence same-head reques
     });
     expect(admitted).toMatchObject({ id: owner.jobId, state: "QUEUED", requestEpoch: laterRequest });
     expect(admitted?.evidenceEpoch).not.toBe(owner.jobEpoch);
+    markLocalReady(repositories);
     const claimed = repositories.claimNextReviewJob();
     expect(claimed?.id).toBe(owner.jobId);
     expect(claimed?.requestEpoch).toBe(laterRequest);
@@ -2062,12 +2068,18 @@ test("native unfenced reservation survives expired-lease recovery with its durab
         .run(action.actionId),
     ).toThrow("native publication requires exact durable owner");
     repositories.reconcileExpiredLeases();
-    expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual({
-      state: "FAILED",
+    expect(
+      database.sqlite.query("SELECT state, claim_token, evidence_epoch FROM review_jobs WHERE id = ?").get(owner.jobId),
+    ).toEqual({
+      state: "QUEUED",
       claim_token: null,
+      evidence_epoch: owner.jobEpoch,
     });
-    expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(owner.jobClaimToken)).toEqual({
-      state: "FAILED",
+    expect(
+      database.sqlite.query("SELECT state, outcome_code FROM review_runs WHERE id = ?").get(owner.jobClaimToken),
+    ).toEqual({
+      state: "CANCELLED",
+      outcome_code: "sealed_result_recovery",
     });
     expect(
       database.sqlite
@@ -2090,7 +2102,7 @@ test("native unfenced reservation survives expired-lease recovery with its durab
       database.sqlite
         .query("SELECT state, last_error FROM review_publication_intents WHERE id = ?")
         .get(action.intentId),
-    ).toEqual({ state: "DEFERRED", last_error: "reservation_recovered" });
+    ).toEqual({ state: "DEFERRED", last_error: null });
     expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
     expect(() =>
       database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(action.actionId),
@@ -2672,6 +2684,7 @@ function setupPublicationAuthority(
     authority,
   );
   if (!queued) throw new Error("expected publication job to be queued");
+  markLocalReady(repositories);
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint)
     throw new Error("expected publication job with exact durable authority");

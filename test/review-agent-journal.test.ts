@@ -1,0 +1,512 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { sha256Hex } from "../src/contracts/canonical.js";
+import {
+  REVIEW_AGENT_RESULT_RETENTION_MS,
+  ReviewAgentJournal,
+  ReviewAgentJournalError,
+} from "../src/runtime/review-agent-journal.js";
+import {
+  type ReviewAgentMessage,
+  type ReviewAgentResult,
+  type ReviewAttemptDescriptor,
+  reviewAgentResultDigest,
+  reviewAttemptDescriptorDigest,
+} from "../src/runtime/review-agent-protocol.js";
+
+function descriptor(attemptId = "claim-1", environmentId = "ssh-1"): ReviewAttemptDescriptor {
+  return {
+    attemptId,
+    jobId: `job-${attemptId}`,
+    environmentId,
+    agentIncarnation: "boot-1",
+    repositoryId: "repo:3e5a921753f787bd055370661d0b091e",
+    pullRequestUrl: "https://github.example/acme/widgets/pull/23",
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    admissionDigest: "c".repeat(64),
+    contextDigest: sha256Hex("admitted snapshot"),
+    admittedContext: "admitted snapshot",
+    policyDigest: "d".repeat(64),
+    runtimeDigest: "e".repeat(64),
+    preset: "review-luna",
+    deadlineMs: 1_800_000_000_000,
+    limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 60_000 },
+  };
+}
+function resultMessage(d = descriptor(), diagnostic = "finished"): Extract<ReviewAgentMessage, { type: "result" }> {
+  const result: ReviewAgentResult = {
+    category: "analysis_completed",
+    analysis: '{"summary":"candidate for independent validation"}',
+    diagnostic,
+    sourceDigest: "f".repeat(64),
+    synthesisDigest: "a".repeat(64),
+  };
+  return {
+    version: 1,
+    type: "result",
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+    agentIncarnation: d.agentIncarnation,
+    result,
+    resultDigest: reviewAgentResultDigest(result),
+  };
+}
+function fixture(): { directory: string; path: string; journal: ReviewAgentJournal; cleanup(): void } {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "parang-agent-journal-")));
+  const path = join(directory, "attempts.sqlite");
+  const journal = new ReviewAgentJournal(path);
+  return {
+    directory,
+    path,
+    journal,
+    cleanup: () => {
+      journal.close();
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+function expectCode(operation: () => unknown, code: ReviewAgentJournalError["code"]): void {
+  let caught: unknown;
+  try {
+    operation();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ReviewAgentJournalError);
+  expect((caught as ReviewAgentJournalError).code).toBe(code);
+}
+const drain = { waitpidEchild: true, outputEof: true } as const;
+
+test("identical start is durable and never launches a second execution, including after terminal drain", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    const first = f.journal.start(d, 1);
+    expect(first.replayed).toBe(false);
+    expect(f.journal.start(d, 0)).toEqual({ replayed: true, attempt: first.attempt });
+    const other = new ReviewAgentJournal(f.path);
+    try {
+      expect(other.start(d, 1).replayed).toBe(true);
+      expect(other.occupied(d.environmentId)).toBe(1);
+      other.markDrained(d.attemptId, first.attempt.descriptorDigest, drain);
+      expect(other.start(d, 1).attempt.state).toBe("drained");
+      expect(other.occupied(d.environmentId)).toBe(0);
+    } finally {
+      other.close();
+    }
+    expect(f.journal.get(d.attemptId)?.state).toBe("drained");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("cancel-unknown never replaces known journal work or admits a fenced identity", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    const identity = {
+      attemptId: d.attemptId,
+      descriptorDigest: reviewAttemptDescriptorDigest(d),
+      environmentId: d.environmentId,
+      agentId: "agent",
+      agentIncarnation: d.agentIncarnation,
+    };
+    const receipt = { ...identity, evidence: "not_started" as const };
+    let calls = 0;
+    expect(
+      f.journal.cancelUnknown(identity, () => {
+        calls++;
+        return null;
+      }),
+    ).toBeNull();
+    expect(
+      f.journal.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }]).attempts[0]
+        ?.state,
+    ).toBe("unknown");
+    expect(
+      f.journal.cancelUnknown(identity, () => {
+        calls++;
+        return receipt;
+      }),
+    ).toEqual(receipt);
+    expect(
+      f.journal.cancelUnknown(identity, () => {
+        throw new Error("Must replay durable fence");
+      }),
+    ).toEqual(receipt);
+    expect(calls).toBe(2);
+    expect(() => f.journal.prepare(d, 1)).toThrow("permanently closed");
+    expect(() => f.journal.start(d, 1)).toThrow("permanently closed");
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(
+        reopened.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }])
+          .attempts[0],
+      ).toMatchObject({ state: "drained", drainReceipt: receipt });
+      expect(() => reopened.start(d, 1)).toThrow("permanently closed");
+    } finally {
+      reopened.close();
+    }
+    for (const state of ["preparing", "running", "drained"] as const) {
+      const known = descriptor(`known-${state}`);
+      const admitted = state === "preparing" ? f.journal.prepare(known, 3) : f.journal.start(known, 3);
+      if (state === "drained") f.journal.markDrained(known.attemptId, admitted.attempt.descriptorDigest, drain);
+      const before = f.journal.get(known.attemptId);
+      expect(
+        f.journal.cancelUnknown(
+          { ...identity, attemptId: known.attemptId, descriptorDigest: admitted.attempt.descriptorDigest },
+          () => {
+            throw new Error("Cannot fence known work");
+          },
+        ),
+      ).toBeNull();
+      expect(f.journal.get(known.attemptId)).toEqual(before);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("opaque repository identity, exact enterprise PR URL and SHA-256 tips survive journal reopen", () => {
+  const f = fixture();
+  try {
+    const d = { ...descriptor(), headSha: "a".repeat(64), baseSha: "b".repeat(64) };
+    f.journal.start(d, 1);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.get(d.attemptId)?.descriptor).toEqual(d);
+      expect(reopened.start(d, 1).replayed).toBe(true);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("same attempt token cannot change admitted identity, commits, owner, or limits", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    f.journal.start(d, 1);
+    for (const changed of [
+      { ...d, headSha: "f".repeat(40) },
+      { ...d, baseSha: "f".repeat(40) },
+      { ...d, environmentId: "ssh-2" },
+      { ...d, agentIncarnation: "boot-2" },
+      { ...d, repositoryId: "different-opaque-controller-id" },
+      { ...d, pullRequestUrl: "https://github.other.example/acme/widgets/pull/23" },
+      { ...d, pullRequestUrl: "https://github.example/acme/widgets/pull/24" },
+      { ...d, admissionDigest: "f".repeat(64) },
+      { ...d, policyDigest: "f".repeat(64) },
+      { ...d, admittedContext: "changed", contextDigest: sha256Hex("changed") },
+      { ...d, limits: { ...d.limits, timeoutMs: 1 } },
+    ])
+      expectCode(() => f.journal.start(changed, 1), "identity_conflict");
+    expect(f.journal.occupied("ssh-1")).toBe(1);
+    expect(f.journal.occupied("ssh-2")).toBe(0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("lowering lanes, disconnect, cancellation, and elapsed time never imply drain", () => {
+  const f = fixture();
+  try {
+    const first = descriptor("one");
+    const second = descriptor("two");
+    f.journal.start(first, 2);
+    f.journal.start(second, 2);
+    const digest = reviewAttemptDescriptorDigest(first);
+    expectCode(() => f.journal.start(descriptor("three"), 1), "capacity");
+    expect(f.journal.cancel(first.attemptId, digest).state).toBe("cancelling");
+    expect(f.journal.cancel(first.attemptId, digest).state).toBe("cancelling");
+    expect(f.journal.markUnresolved(first.attemptId, digest).state).toBe("unresolved");
+    expect(f.journal.occupied("ssh-1")).toBe(2);
+    expectCode(() => f.journal.start(descriptor("three"), 2, Number.MAX_SAFE_INTEGER), "capacity");
+    expectCode(
+      () => f.journal.markDrained(first.attemptId, digest, { waitpidEchild: true, outputEof: false } as never),
+      "state",
+    );
+    expectCode(
+      () => f.journal.markDrained(first.attemptId, digest, { waitpidEchild: false, outputEof: true } as never),
+      "state",
+    );
+    f.journal.markDrained(first.attemptId, digest, drain);
+    f.journal.markDrained(first.attemptId, digest, drain);
+    expect(f.journal.occupied("ssh-1")).toBe(1);
+    expectCode(() => f.journal.start(descriptor("three"), 1), "capacity");
+    expect(f.journal.start(descriptor("three"), 2).replayed).toBe(false);
+    expect(f.journal.start(descriptor("another-host", "ssh-2"), 1).replayed).toBe(false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("positive not-started proof releases prelaunch occupancy without pretending a supervisor existed", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    const digest = reviewAttemptDescriptorDigest(d);
+    f.journal.start(d, 1);
+    for (const proof of [{}, { notStarted: false }, { notStarted: true, outputEof: true }, { waitpidEchild: true }])
+      expectCode(() => f.journal.markDrained(d.attemptId, digest, proof as never), "state");
+    expect(f.journal.occupied(d.environmentId)).toBe(1);
+    expect(f.journal.markDrained(d.attemptId, digest, { notStarted: true }).state).toBe("drained");
+    expect(f.journal.occupied(d.environmentId)).toBe(0);
+    expect(f.journal.start(d, 1).replayed).toBe(true);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("result candidate spool survives reconnect; ACK clears bytes but not occupancy or replay fences", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    f.journal.start(d, 1);
+    const message = resultMessage(d);
+    expect(f.journal.recordResult(message).replayed).toBe(false);
+    expect(f.journal.recordResult(message).replayed).toBe(true);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.pendingResults()).toEqual([message]);
+      expect(reopened.pendingResults("other-environment")).toEqual([]);
+      expectCode(() => reopened.recordResult(resultMessage(d, "conflicting terminal output")), "result_conflict");
+      expectCode(
+        () => reopened.acknowledgeResult(d.attemptId, message.descriptorDigest, "0".repeat(64)),
+        "result_conflict",
+      );
+      expectCode(() => reopened.recordResult({ ...message, agentIncarnation: "boot-2" }), "identity_conflict");
+      const accepted = reopened.acknowledgeResult(d.attemptId, message.descriptorDigest, message.resultDigest);
+      expect(accepted.result).toBeNull();
+      expect(accepted.resultAcknowledged).toBe(true);
+      expect(reopened.acknowledgeResult(d.attemptId, message.descriptorDigest, message.resultDigest)).toEqual(accepted);
+      expect(reopened.pendingResults()).toEqual([]);
+      expect(reopened.occupied(d.environmentId)).toBe(1);
+      expectCode(() => reopened.start(descriptor("next"), 1), "capacity");
+      expect(reopened.recordResult(message)).toEqual({ replayed: true, attempt: accepted });
+      expect(reopened.pendingResults()).toEqual([]);
+      expectCode(() => reopened.recordResult(resultMessage(d, "late conflict after ACK")), "result_conflict");
+      reopened.markDrained(d.attemptId, message.descriptorDigest, drain);
+      expect(reopened.start(descriptor("next"), 1).replayed).toBe(false);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("drain before result ACK frees only the lane; retained payload remains recoverable", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    f.journal.start(d, 1);
+    const message = resultMessage(d);
+    f.journal.recordResult(message);
+    f.journal.markDrained(d.attemptId, message.descriptorDigest, drain);
+    expect(f.journal.pendingResults()).toEqual([message]);
+    expect(f.journal.start(descriptor("next"), 1).replayed).toBe(false);
+    expectCode(() => f.journal.cancel(d.attemptId, "0".repeat(64)), "identity_conflict");
+    expect(f.journal.cancel(d.attemptId, message.descriptorDigest).state).toBe("drained");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("expired unacknowledged results stop admission instead of being silently deleted", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    const message = resultMessage(d);
+    f.journal.start(d, 1, 1_000);
+    f.journal.recordResult(message, 1_000);
+    f.journal.markDrained(d.attemptId, message.descriptorDigest, drain);
+    expectCode(() => f.journal.start(descriptor("next"), 1, 1_000 + REVIEW_AGENT_RESULT_RETENTION_MS), "spool_expired");
+    expect(f.journal.pendingResults()).toEqual([message]);
+    f.journal.acknowledgeResult(d.attemptId, message.descriptorDigest, message.resultDigest);
+    expect(f.journal.start(descriptor("next"), 1, 1_000 + REVIEW_AGENT_RESULT_RETENTION_MS).replayed).toBe(false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("per-attempt output budget is enforced before candidate persistence", () => {
+  const f = fixture();
+  try {
+    const d = { ...descriptor(), limits: { ...descriptor().limits, outputBytes: 1 } };
+    f.journal.start(d, 1);
+    expectCode(() => f.journal.recordResult(resultMessage(d)), "state");
+    expect(f.journal.get(d.attemptId)?.resultDigest).toBeNull();
+    expect(f.journal.pendingResults()).toEqual([]);
+    expect(f.journal.occupied(d.environmentId)).toBe(1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("committed result spool survives the owning process exiting without journal close", async () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    const message = resultMessage(d);
+    const module = new URL("../src/runtime/review-agent-journal.ts", import.meta.url).pathname;
+    const source = `import {ReviewAgentJournal} from ${JSON.stringify(module)};
+      const j=new ReviewAgentJournal(process.env.JOURNAL_PATH);
+      j.start(JSON.parse(process.env.DESCRIPTOR),1);
+      j.recordResult(JSON.parse(process.env.RESULT));
+      process.exit(0);`;
+    const child = Bun.spawn([process.execPath, "--eval", source], {
+      env: { ...process.env, JOURNAL_PATH: f.path, DESCRIPTOR: JSON.stringify(d), RESULT: JSON.stringify(message) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    expect(stderr).toBe("");
+    expect(code).toBe(0);
+    const recovered = new ReviewAgentJournal(f.path);
+    try {
+      expect(recovered.pendingResults()).toEqual([message]);
+      expect(recovered.start(d, 1).replayed).toBe(true);
+      expect(recovered.occupied(d.environmentId)).toBe(1);
+    } finally {
+      recovered.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("reconcile is read-only, exposes unresolved and retained results, and rejects conflicting identities", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    const message = resultMessage(d);
+    f.journal.start(d, 1);
+    f.journal.markUnresolved(d.attemptId, message.descriptorDigest);
+    f.journal.recordResult(message);
+    const known = { attemptId: d.attemptId, descriptorDigest: message.descriptorDigest };
+    const unknown = { attemptId: "unknown", descriptorDigest: "0".repeat(64) };
+    expect(f.journal.reconcile([known, unknown])).toEqual({
+      version: 1,
+      type: "reconcile_ack",
+      attempts: [
+        { ...known, state: "unresolved", resultDigest: message.resultDigest },
+        { ...unknown, state: "unknown", resultDigest: null },
+      ],
+    });
+    expect(f.journal.occupied(d.environmentId)).toBe(1);
+    expectCode(() => f.journal.reconcile([{ ...known, descriptorDigest: "0".repeat(64) }]), "identity_conflict");
+    expectCode(() => f.journal.cancel("unknown", unknown.descriptorDigest), "not_found");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("only fresh incarnation-bound supervisor evidence is journaled as a heartbeat", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    f.journal.start(d, 1);
+    const heartbeat = {
+      version: 1,
+      type: "heartbeat",
+      attemptId: d.attemptId,
+      descriptorDigest: reviewAttemptDescriptorDigest(d),
+      agentIncarnation: d.agentIncarnation,
+      supervisorSequence: 2,
+      authorizationRemainingMs: 1000,
+    } as const;
+    expect(f.journal.heartbeat(heartbeat).supervisorSequence).toBe(2);
+    expect(f.journal.heartbeat(heartbeat).supervisorSequence).toBe(2);
+    expectCode(() => f.journal.heartbeat({ ...heartbeat, supervisorSequence: 1 }), "state");
+    expectCode(() => f.journal.heartbeat({ ...heartbeat, authorizationRemainingMs: 999 }), "state");
+    expectCode(() => f.journal.heartbeat({ ...heartbeat, agentIncarnation: "boot-2" }), "state");
+    expect(f.journal.heartbeat({ ...heartbeat, supervisorSequence: 3 }).authorizationRemainingMs).toBe(1000);
+    f.journal.markDrained(d.attemptId, heartbeat.descriptorDigest, drain);
+    expectCode(() => f.journal.heartbeat({ ...heartbeat, supervisorSequence: 4 }), "state");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("maximum 32-lane environments work, and result reservations backpressure instead of overcommitting spool", () => {
+  const f = fixture();
+  try {
+    for (let i = 0; i < 64; i++) f.journal.start(descriptor(`claim-${i}`, i < 32 ? "host-one" : "host-two"), 32);
+    expect(f.journal.occupied("host-one")).toBe(32);
+    expect(f.journal.occupied("host-two")).toBe(32);
+    expectCode(() => f.journal.start(descriptor("overflow", "host-three"), 1), "spool_capacity");
+    const d = descriptor("claim-0", "host-one");
+    f.journal.markDrained(d.attemptId, reviewAttemptDescriptorDigest(d), drain);
+    expect(f.journal.start(descriptor("overflow", "host-three"), 1).replayed).toBe(false);
+    for (const invalid of [-1, 0.5, 33]) expect(() => f.journal.start(descriptor("bad-limit"), invalid)).toThrow();
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("independent processes cannot exceed the transactional per-environment lane limit", async () => {
+  const f = fixture();
+  try {
+    const module = new URL("../src/runtime/review-agent-journal.ts", import.meta.url).pathname;
+    const source = `import {ReviewAgentJournal} from ${JSON.stringify(module)};
+      const j=new ReviewAgentJournal(process.env.JOURNAL_PATH);
+      try { j.start(JSON.parse(process.env.DESCRIPTOR),3); console.log("accepted"); }
+      catch(e) { if(e.code!=="capacity") throw e; console.log("full"); }
+      j.close();`;
+    const children = Array.from({ length: 8 }, (_, n) =>
+      Bun.spawn([process.execPath, "--eval", source], {
+        env: { ...process.env, JOURNAL_PATH: f.path, DESCRIPTOR: JSON.stringify(descriptor(`concurrent-${n}`)) },
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    );
+    const results = await Promise.all(
+      children.map(async (child) => ({
+        stdout: await new Response(child.stdout).text(),
+        stderr: await new Response(child.stderr).text(),
+        code: await child.exited,
+      })),
+    );
+    for (const result of results) {
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+    }
+    expect(results.filter((result) => result.stdout.trim() === "accepted")).toHaveLength(3);
+    expect(results.filter((result) => result.stdout.trim() === "full")).toHaveLength(5);
+    expect(f.journal.occupied("ssh-1")).toBe(3);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("journal rejects links, public files, volatile storage and the controller database", () => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "parang-agent-journal-guards-")));
+  try {
+    expect(() => new ReviewAgentJournal(":memory:")).toThrow("durable");
+    const otherPath = join(directory, "controller.sqlite");
+    const controller = new Database(otherPath);
+    controller.exec("CREATE TABLE authoritative_queue(id TEXT PRIMARY KEY)");
+    controller.close();
+    chmodSync(otherPath, 0o600);
+    expect(() => new ReviewAgentJournal(otherPath)).toThrow("non-agent");
+    const verify = new Database(otherPath);
+    expect(verify.query("SELECT name FROM sqlite_master WHERE name='agent_attempts'").get()).toBeNull();
+    verify.close();
+    const link = join(directory, "linked.sqlite");
+    symlinkSync(otherPath, link);
+    expect(() => new ReviewAgentJournal(link)).toThrow("private");
+    chmodSync(otherPath, 0o644);
+    expect(() => new ReviewAgentJournal(otherPath)).toThrow("private");
+    chmodSync(directory, 0o755);
+    expect(() => new ReviewAgentJournal(join(directory, "other.sqlite"))).toThrow("directory");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

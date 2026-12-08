@@ -15,6 +15,7 @@ import {
 } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
 const repository = {
@@ -86,6 +87,7 @@ test("a deploy that only changes host source keeps queued and running reviews; a
         if (!job) throw new Error("expected an admitted review job");
       };
       enqueue(7, "a".repeat(40));
+      markLocalReady(repositories);
       if (!repositories.claimNextReviewJob()) throw new Error("expected a running review job");
       enqueue(8, "c".repeat(40));
     } finally {

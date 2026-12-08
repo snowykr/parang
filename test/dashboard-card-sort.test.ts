@@ -2,12 +2,10 @@ import { expect, test } from "bun:test";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
 
 const controls: DashboardControl = {
-  status: () => ({ cards: [], jobs: [], waitingForCi: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+  status: () => ({ cards: [], jobs: [], waitingForCi: [], queueDepth: 0 }),
   setPriority: () => "updated",
   cancel: async () => "cancelled",
   dismissMerged: () => "dismissed",
-  concurrency: () => ({ target: 3, active: 0 }),
-  setConcurrency: (target) => ({ target, active: 0 }),
 };
 async function source() {
   const html = await (await createDashboardHandler({ controls })(new Request("http://localhost/dashboard"))).text();
@@ -45,7 +43,7 @@ const card = (id: number, updatedAt?: string, lane = "Queued") => ({
   repositoryId: "acme/widget",
   pullRequestNumber: id,
   lane,
-  kind: "QUEUED",
+  kind: lane === "In progress" ? "RUNNING" : "QUEUED",
   updatedAt,
 });
 
@@ -120,7 +118,7 @@ test("sort toggle redraws each lane without refreshing data, changing controls o
       name: lane.children[0]!.children[0]!.textContent,
       cards: lane.children.slice(1).map((el) => el.textContent),
     }));
-  const status = { cards, concurrency: { target: 3, active: 2 } };
+  const status = { cards };
   functions.drawCards(status);
   const metricValues = () =>
     ["metric-active", "metric-queued", "metric-completed", "metric-inactive"].map((id) => $(id).textContent);
@@ -132,7 +130,7 @@ test("sort toggle redraws each lane without refreshing data, changing controls o
     { name: "Inactive", cards: ["8", "7"] },
   ]);
   $("message").textContent = "Updated 11:30:10 AM";
-  $("concurrency").value = "7";
+  $("review-url").value = "https://github.com/acme/widget/pull/7";
   functions.toggleCardSort();
   expect(order().map((lane) => lane.cards)).toEqual([
     ["4", "3"],
@@ -144,7 +142,7 @@ test("sort toggle redraws each lane without refreshing data, changing controls o
   expect($("sort-cards").attributes.get("aria-pressed")).toBe("true");
   expect($("sort-cards").attributes.get("aria-label")).toBe("Oldest first; sort PR cards newest first");
   expect($("message").textContent).toBe("Updated 11:30:10 AM");
-  expect($("concurrency").value).toBe("7");
+  expect($("review-url").value).toBe("https://github.com/acme/widget/pull/7");
   expect(state.lastStatus).toBe(status);
   const updated = { ...status, cards: [card(9, "2026-09-07T03:00:00Z"), ...cards] };
   functions.drawCards(updated);
@@ -157,7 +155,7 @@ test("sort toggle redraws each lane without refreshing data, changing controls o
   expect($("sort-cards").attributes.get("aria-pressed")).toBe("false");
   expect($("message").textContent).toBe("Failed to refresh");
   expect(status.cards).toEqual(cards);
-  functions.drawCards({ cards: [], concurrency: { target: 0, active: 0 } });
+  functions.drawCards({ cards: [] });
   expect(metricValues()).toEqual(["0", "0", "0", "0"]);
   expect(script).toContain("cardSortDirection:'desc'");
   expect(script).toContain("$('sort-cards').onclick=toggleCardSort");

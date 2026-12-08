@@ -17,8 +17,15 @@ export const controlOperations = [
   "repo.add",
   "repo.update",
   "repo.remove",
-  "runtime.concurrency.get",
-  "runtime.concurrency.set",
+  "env.list",
+  "env.show",
+  "env.add",
+  "env.update",
+  "env.remove",
+  "env.test",
+  "env.retry",
+  "env.approve-host-key",
+  "env.confirm-local",
 ] as const;
 export type ControlOperation = (typeof controlOperations)[number];
 

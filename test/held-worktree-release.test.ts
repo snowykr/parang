@@ -17,6 +17,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { migrations } from "../src/storage/schema.js";
 import { cleanupStaleArtifacts, releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
 const repositorySettings = {
   id: "held-repo",
@@ -50,6 +51,7 @@ function fixture() {
   mkdirSync(workspaceRoot);
   const database = new ParangDatabase(path);
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   repositories.upsertRepository(repository);
   return { directory, path, workspaceRoot, database, repositories };
 }
@@ -698,7 +700,7 @@ test("the review worker names held checkouts once at start and its cleanup passe
   try {
     await seedProductionShapes(f);
     for (const shared of [".gjc", ".review-diagnostics"]) mkdirSync(join(f.workspaceRoot, shared), { mode: 0o700 });
-    f.repositories.setDashboardConcurrencyTarget(0);
+    setLocalLaneLimit(f.repositories, 0);
     const configPath = join(f.directory, "config.toml");
     await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "held-worker.ts");
@@ -783,7 +785,7 @@ test("a live-sweep refusal is named once as it is preserved, not on every later 
   const f = fixture();
   let child: ReturnType<typeof Bun.spawn> | undefined;
   try {
-    f.repositories.setDashboardConcurrencyTarget(0);
+    setLocalLaneLimit(f.repositories, 0);
     const configPath = join(f.directory, "config.toml");
     await writeFile(configPath, "[providers.github]\n");
     const fixturePath = join(f.directory, "live-worker.ts");
@@ -835,9 +837,9 @@ await running;
     // A current record, finished after startup: only the live sweep can reach it. Its marker no longer matches.
     const name = "acme-widget-pr4-aclaim-4";
     // The worker stays paused: the claim is this test's own, taken in the same tick as the enqueue.
-    f.repositories.setDashboardConcurrencyTarget(1);
+    setLocalLaneLimit(f.repositories, 1);
     const seeded = seed(f, name, 4, "materialized", { protocol: 1 });
-    f.repositories.setDashboardConcurrencyTarget(0);
+    setLocalLaneLimit(f.repositories, 0);
     const { checkout } = await seeded;
     await writeFile(join(checkout, ".git", controllerWorktreeMarkerName), "tampered\n");
     const passes = async (): Promise<number> =>
@@ -966,6 +968,72 @@ test("parang worktree list and release act on the deployment named by the enviro
       f.database.sqlite.query("SELECT * FROM controller_worktree_custody_v1 ORDER BY checkout_name").all(),
     ).toEqual(before);
     expect(readdirSync(f.workspaceRoot).sort()).toEqual(tree);
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("environment worktree commands list stable custody IDs and only queue release without opening host paths", async () => {
+  const f = fixture();
+  try {
+    await seedProductionShapes(f);
+    const environment = f.repositories.computeEnvironments.add({
+      label: "Remote host",
+      connection: { host: "worker.example" },
+    });
+    const another = f.repositories.computeEnvironments.add({
+      label: "Remote host",
+      connection: { host: "other.example" },
+    });
+    const custodyId = "00000000-0000-4000-8000-000000000099";
+    const at = new Date().toISOString();
+    // Deliberately overlaps a real controller checkout. This metadata is a host
+    // path, never authority for the controller filesystem.
+    f.database.sqlite
+      .query(`INSERT INTO remote_worktree_custody
+      (custody_id,environment_id,configuration_revision,configuration_json,workspace_root,checkout_name,attempt_id,claim_token,descriptor_digest,marker_digest,state,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,'HELD',?,?)`)
+      .run(
+        custodyId,
+        environment.id,
+        environment.revision,
+        JSON.stringify({ connection: environment.connection, pinnedHostKey: null }),
+        f.workspaceRoot,
+        names.materialized,
+        "remote-attempt",
+        "remote-claim",
+        "d".repeat(64),
+        "e".repeat(64),
+        at,
+        at,
+      );
+    const run = async (...argv: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli([...argv, "--json"], {
+        // No local workspace root is needed to inspect or request remote release.
+        shell: { HOME: f.directory, PARANG_DATABASE_PATH: f.path },
+        io: { writeStdout: (value) => (stdout += value), writeStderr: (value) => (stderr += value) },
+      });
+      return { code, out: stdout ? JSON.parse(stdout) : undefined, err: stderr ? JSON.parse(stderr) : undefined };
+    };
+    const listed = await run("worktree", "list", "--environment", environment.id);
+    expect(listed.code).toBe(0);
+    expect(listed.out.data.worktrees).toMatchObject([
+      { custodyId, environmentId: environment.id, checkoutName: names.materialized, state: "HELD" },
+    ]);
+    expect((await run("worktree", "list", "--environment", another.id)).out.data.worktrees).toEqual([]);
+    expect((await run("worktree", "release", custodyId, "--environment", another.id)).code).toBe(3);
+    const requested = await run("worktree", "release", custodyId, "--environment", environment.id);
+    expect(requested.code).toBe(0);
+    expect(requested.out.data).toMatchObject({ custodyId, environmentId: environment.id, outcome: "requested" });
+    expect((await run("worktree", "release", custodyId, "--environment", environment.id)).out).toEqual(requested.out);
+    expect((await run("worktree", "list", "--environment", environment.id)).out.data.worktrees).toMatchObject([
+      { state: "RELEASE_REQUESTED" },
+    ]);
+    expect(existsSync(join(f.workspaceRoot, names.materialized, "README.md"))).toBeTrue();
+    expect(state(f, names.materialized)?.state).toBe("MATERIALIZED");
   } finally {
     f.database.close();
     rmSync(f.directory, { recursive: true, force: true });

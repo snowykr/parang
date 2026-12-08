@@ -12,6 +12,7 @@ import {
   type ReviewCompletion,
 } from "../src/storage/repository-types.js";
 import * as worker from "../src/workers/checkout-policy-notice.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const databases: ParangDatabase[] = [];
 afterEach(() => {
@@ -106,6 +107,7 @@ function fixture() {
       "assignment",
     ),
   ).not.toBeNull();
+  markLocalReady(repositories);
   const claimed = repositories.claimNextReviewJob();
   if (
     !claimed?.claimToken ||
@@ -249,6 +251,7 @@ function fixture() {
         ),
       ),
     ).toBe("requeued");
+    markLocalReady(repositories);
     const successor = repositories.claimNextReviewJob();
     if (!successor?.claimToken) throw new Error("successor Retry must produce a genuine live execution claim");
     expect(successor.claimToken).not.toBe(job.claimToken);

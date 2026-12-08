@@ -1,0 +1,549 @@
+import { Database } from "bun:sqlite";
+import { closeSync, constants, lstatSync, openSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
+import {
+  parseReviewAgentDrainReceipt,
+  parseReviewAgentMessage,
+  parseReviewAgentResult,
+  parseReviewAttemptDescriptor,
+  REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
+  type ReviewAgentAttemptState,
+  type ReviewAgentCancelUnknownIdentity,
+  type ReviewAgentDrainReceipt,
+  type ReviewAgentMessage,
+  type ReviewAgentResult,
+  type ReviewAttemptDescriptor,
+  reviewAttemptDescriptorDigest,
+} from "./review-agent-protocol.js";
+
+export const REVIEW_AGENT_MAX_SPOOL_BYTES = 64 * 1_048_576;
+export const REVIEW_AGENT_RESULT_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const applicationId = 0x50524147; // PRAG: never open a controller database as an agent journal.
+const schemaVersion = 1;
+
+export class ReviewAgentJournalError extends Error {
+  constructor(
+    readonly code:
+      | "identity_conflict"
+      | "result_conflict"
+      | "capacity"
+      | "not_found"
+      | "state"
+      | "spool_capacity"
+      | "spool_expired",
+    message: string,
+  ) {
+    super(message);
+    this.name = "ReviewAgentJournalError";
+  }
+}
+export interface ReviewAgentAttempt {
+  readonly descriptor: ReviewAttemptDescriptor;
+  readonly descriptorDigest: string;
+  readonly state: ReviewAgentAttemptState;
+  readonly result: ReviewAgentResult | null;
+  readonly resultDigest: string | null;
+  readonly resultAcknowledged: boolean;
+  readonly supervisorSequence: number;
+  readonly authorizationRemainingMs: number | null;
+}
+/** Only trusted host execution custody may furnish this receipt, never the peer stream. */
+export type ReviewAgentDrainProof =
+  | { readonly waitpidEchild: true; readonly outputEof: true }
+  | { readonly notStarted: true };
+type ResultMessage = Extract<ReviewAgentMessage, { type: "result" }>;
+type HeartbeatMessage = Extract<ReviewAgentMessage, { type: "heartbeat" }>;
+interface AttemptRow {
+  attempt_id: string;
+  environment_id: string;
+  descriptor_json: string;
+  descriptor_digest: string;
+  state: ReviewAgentAttemptState;
+  result_json: string | null;
+  result_digest: string | null;
+  result_acknowledged: number;
+  result_at: number | null;
+  supervisor_sequence: number;
+  heartbeat_json: string | null;
+  authorization_remaining_ms: number | null;
+}
+
+function privateFile(path: string): void {
+  const metadata = lstatSync(path);
+  if (
+    !metadata.isFile() ||
+    metadata.isSymbolicLink() ||
+    metadata.nlink !== 1 ||
+    metadata.uid !== process.getuid?.() ||
+    (metadata.mode & 0o077) !== 0
+  )
+    throw new TypeError("Agent journal must be a private, owned regular file");
+}
+function preparePath(path: string): string {
+  if (path === ":memory:") throw new TypeError("Agent journals must be durable host-local files");
+  const absolute = resolve(path);
+  const parent = dirname(absolute);
+  const metadata = lstatSync(parent);
+  if (
+    !metadata.isDirectory() ||
+    metadata.isSymbolicLink() ||
+    metadata.uid !== process.getuid?.() ||
+    (metadata.mode & 0o077) !== 0 ||
+    realpathSync(parent) !== parent
+  )
+    throw new TypeError("Agent journal directory must be private, owned, and free of symlinks");
+  try {
+    const fd = openSync(
+      absolute,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      0o600,
+    );
+    closeSync(fd);
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+  }
+  privateFile(absolute);
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    try {
+      privateFile(`${absolute}${suffix}`);
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    }
+  }
+  return absolute;
+}
+function timestamp(now: number): void {
+  if (!Number.isSafeInteger(now) || now < 0) throw new TypeError("Invalid journal timestamp");
+}
+function laneLimit(limit: number): void {
+  if (!Number.isSafeInteger(limit) || limit < 0 || limit > 32) throw new TypeError("Agent lane limit must be 0–32");
+}
+
+/** Host-local recovery evidence, not the controller queue or publication authority. */
+export class ReviewAgentJournal {
+  private readonly sqlite: Database;
+
+  constructor(path: string) {
+    this.sqlite = new Database(preparePath(path), { create: false, readwrite: true, strict: true });
+    try {
+      this.sqlite.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+      this.transaction(() => {
+        const id = this.sqlite.query<{ application_id: number }, []>("PRAGMA application_id").get()!.application_id;
+        const version = this.sqlite.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
+        if (id === 0 && version === 0) {
+          const tables = this.sqlite
+            .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+            .all();
+          if (tables.length) throw new Error("Refusing a non-agent database as an agent journal");
+          this.sqlite.exec(`
+            CREATE TABLE agent_environments (
+              environment_id TEXT PRIMARY KEY,
+              lane_limit INTEGER NOT NULL CHECK(lane_limit BETWEEN 0 AND 32)
+            ) STRICT;
+            CREATE TABLE agent_attempts (
+              attempt_id TEXT PRIMARY KEY,
+              environment_id TEXT NOT NULL REFERENCES agent_environments(environment_id),
+              descriptor_json TEXT NOT NULL,
+              descriptor_digest TEXT NOT NULL,
+              state TEXT NOT NULL CHECK(state IN ('preparing','running','cancelling','unresolved','drained')),
+              result_json TEXT,
+              result_digest TEXT,
+              result_acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(result_acknowledged IN (0,1)),
+              result_at INTEGER,
+              supervisor_sequence INTEGER NOT NULL DEFAULT 0,
+              heartbeat_json TEXT,
+              authorization_remaining_ms INTEGER,
+              CHECK(result_acknowledged = 0 OR (result_digest IS NOT NULL AND result_json IS NULL)),
+              CHECK(result_json IS NULL OR (result_digest IS NOT NULL AND result_at IS NOT NULL))
+            ) STRICT;
+            CREATE INDEX agent_attempt_occupancy ON agent_attempts(environment_id, state);
+            PRAGMA application_id = ${applicationId};
+            PRAGMA user_version = ${schemaVersion};
+          `);
+        } else if (id !== applicationId || version !== schemaVersion) {
+          throw new Error("Unsupported agent journal identity or schema version");
+        }
+      });
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_drain_receipts (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        receipt_json TEXT NOT NULL
+      ) STRICT;`);
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_unknown_fences (
+        attempt_id TEXT PRIMARY KEY,
+        receipt_json TEXT NOT NULL
+      ) STRICT;`);
+      this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
+    } catch (error) {
+      this.sqlite.close();
+      throw error;
+    }
+  }
+
+  private transaction<T>(operation: () => T): T {
+    this.sqlite.exec("BEGIN IMMEDIATE");
+    try {
+      const result = operation();
+      this.sqlite.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.sqlite.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  private row(attemptId: string): AttemptRow | null {
+    return this.sqlite.query<AttemptRow, [string]>("SELECT * FROM agent_attempts WHERE attempt_id = ?").get(attemptId);
+  }
+  private require(attemptId: string, descriptorDigest: string): AttemptRow {
+    const row = this.row(attemptId);
+    if (!row) throw new ReviewAgentJournalError("not_found", "Unknown agent attempt");
+    if (row.descriptor_digest !== descriptorDigest)
+      throw new ReviewAgentJournalError("identity_conflict", "Attempt descriptor conflicts with durable identity");
+    return row;
+  }
+  private snapshot(row: AttemptRow): ReviewAgentAttempt {
+    return {
+      descriptor: parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json)),
+      descriptorDigest: row.descriptor_digest,
+      state: row.state,
+      result: row.result_json === null ? null : parseReviewAgentResult(JSON.parse(row.result_json)),
+      resultDigest: row.result_digest,
+      resultAcknowledged: row.result_acknowledged === 1,
+      supervisorSequence: row.supervisor_sequence,
+      authorizationRemainingMs: row.authorization_remaining_ms,
+    };
+  }
+
+  /** Reserve physical capacity before any source-verification subprocess can launch. */
+  prepare(
+    descriptor: ReviewAttemptDescriptor,
+    limit: number,
+    now = Date.now(),
+  ): { replayed: boolean; attempt: ReviewAgentAttempt } {
+    return this.admit(descriptor, limit, now, "preparing");
+  }
+  /** Only the first preparing -> running transition may launch analysis. */
+  start(
+    descriptor: ReviewAttemptDescriptor,
+    limit: number,
+    now = Date.now(),
+  ): { replayed: boolean; attempt: ReviewAgentAttempt } {
+    return this.admit(descriptor, limit, now, "running");
+  }
+  private admit(
+    descriptor: ReviewAttemptDescriptor,
+    limit: number,
+    now: number,
+    state: "preparing" | "running",
+  ): { replayed: boolean; attempt: ReviewAgentAttempt } {
+    const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+    laneLimit(limit);
+    timestamp(now);
+    return this.transaction(() => {
+      if (this.unknownFence(descriptor.attemptId))
+        throw new ReviewAgentJournalError("state", "Attempt launch admission is permanently closed");
+      const existing = this.row(descriptor.attemptId);
+      if (existing) {
+        this.require(descriptor.attemptId, descriptorDigest);
+        if (state === "running" && existing.state === "preparing") {
+          this.sqlite.query("UPDATE agent_attempts SET state='running' WHERE attempt_id=?").run(descriptor.attemptId);
+          return { replayed: false, attempt: this.snapshot(this.require(descriptor.attemptId, descriptorDigest)) };
+        }
+        return { replayed: true, attempt: this.snapshot(existing) };
+      }
+      // Never evict an unacknowledged payload to make room or because time elapsed.
+      // Expiry blocks new starts until the controller reconciles/acknowledges it.
+      const expired = this.sqlite
+        .query<{ n: number }, [number]>(
+          "SELECT count(*) AS n FROM agent_attempts WHERE result_json IS NOT NULL AND result_at <= ?",
+        )
+        .get(now - REVIEW_AGENT_RESULT_RETENTION_MS)!.n;
+      if (expired)
+        throw new ReviewAgentJournalError("spool_expired", "Retained results require controller reconciliation");
+      const spool = this.sqlite
+        .query<{ bytes: number }, []>(
+          "SELECT coalesce(sum(length(CAST(result_json AS BLOB))), 0) AS bytes FROM agent_attempts",
+        )
+        .get()!.bytes;
+      // Reserve a maximum-size result for every admitted attempt, including unresolved ones.
+      const pending = this.sqlite
+        .query<{ n: number }, []>(
+          "SELECT count(*) AS n FROM agent_attempts WHERE result_digest IS NULL AND state != 'drained'",
+        )
+        .get()!.n;
+      if (spool + (pending + 1) * 1_048_576 > REVIEW_AGENT_MAX_SPOOL_BYTES)
+        throw new ReviewAgentJournalError("spool_capacity", "Agent result spool capacity exhausted");
+      this.sqlite
+        .query(
+          "INSERT INTO agent_environments(environment_id,lane_limit) VALUES (?,?) ON CONFLICT(environment_id) DO UPDATE SET lane_limit=excluded.lane_limit",
+        )
+        .run(descriptor.environmentId, limit);
+      const occupied = this.sqlite
+        .query<{ n: number }, [string]>(
+          "SELECT count(*) AS n FROM agent_attempts WHERE environment_id = ? AND state != 'drained'",
+        )
+        .get(descriptor.environmentId)!.n;
+      if (occupied >= limit) throw new ReviewAgentJournalError("capacity", "Agent environment has no free lane");
+      this.sqlite
+        .query(
+          "INSERT INTO agent_attempts(attempt_id,environment_id,descriptor_json,descriptor_digest,state) VALUES (?,?,?,?,?)",
+        )
+        .run(
+          descriptor.attemptId,
+          descriptor.environmentId,
+          canonicalizeJson(descriptor as unknown as JsonValue),
+          descriptorDigest,
+          state,
+        );
+      return { replayed: false, attempt: this.snapshot(this.require(descriptor.attemptId, descriptorDigest)) };
+    });
+  }
+
+  private unknownFence(attemptId: string): ReviewAgentDrainReceipt | null {
+    const row = this.sqlite
+      .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_unknown_fences WHERE attempt_id=?")
+      .get(attemptId);
+    return row ? parseReviewAgentDrainReceipt(JSON.parse(row.receipt_json)) : null;
+  }
+  /** Persist a no-admission tombstone, never replacing a known journal attempt. */
+  cancelUnknown(
+    identity: ReviewAgentCancelUnknownIdentity,
+    fenceNative: () => ReviewAgentDrainReceipt | null,
+  ): ReviewAgentDrainReceipt | null {
+    parseReviewAgentMessage({ version: 1, type: "cancel_unknown", ...identity });
+    return this.transaction(() => {
+      if (this.row(identity.attemptId)) return null;
+      const existing = this.unknownFence(identity.attemptId);
+      const expected = { ...identity, evidence: "not_started" as const };
+      if (existing) {
+        if (canonicalizeJson(existing as unknown as JsonValue) !== canonicalizeJson(expected as unknown as JsonValue))
+          throw new ReviewAgentJournalError("identity_conflict", "Unknown fence conflicts with original identity");
+        return existing;
+      }
+      const receipt = fenceNative();
+      if (!receipt) return null;
+      parseReviewAgentDrainReceipt(receipt);
+      if (canonicalizeJson(receipt as unknown as JsonValue) !== canonicalizeJson(expected as unknown as JsonValue))
+        throw new ReviewAgentJournalError("identity_conflict", "Native fence conflicts with original identity");
+      this.sqlite
+        .query("INSERT INTO agent_unknown_fences VALUES (?,?)")
+        .run(identity.attemptId, canonicalizeJson(receipt as unknown as JsonValue));
+      return receipt;
+    });
+  }
+
+  get(attemptId: string): ReviewAgentAttempt | null {
+    const row = this.row(attemptId);
+    return row === null ? null : this.snapshot(row);
+  }
+  list(environmentId?: string): ReviewAgentAttempt[] {
+    const rows =
+      environmentId === undefined
+        ? this.sqlite.query<AttemptRow, []>("SELECT * FROM agent_attempts ORDER BY attempt_id").all()
+        : this.sqlite
+            .query<AttemptRow, [string]>("SELECT * FROM agent_attempts WHERE environment_id = ? ORDER BY attempt_id")
+            .all(environmentId);
+    return rows.map((row) => this.snapshot(row));
+  }
+  occupied(environmentId: string): number {
+    return this.sqlite
+      .query<{ n: number }, [string]>(
+        "SELECT count(*) AS n FROM agent_attempts WHERE environment_id = ? AND state != 'drained'",
+      )
+      .get(environmentId)!.n;
+  }
+
+  /** Snapshot a bounded reconciliation page without changing physical occupancy. */
+  reconcile(
+    attempts: readonly { attemptId: string; descriptorDigest: string }[],
+  ): Extract<ReviewAgentMessage, { type: "reconcile_ack" }> {
+    parseReviewAgentMessage({ version: 1, type: "reconcile", attempts });
+    return this.transaction<Extract<ReviewAgentMessage, { type: "reconcile_ack" }>>(() => ({
+      version: 1,
+      type: "reconcile_ack",
+      attempts: attempts.map(({ attemptId, descriptorDigest }) => {
+        const row = this.row(attemptId);
+        if (!row) {
+          const receipt = this.unknownFence(attemptId);
+          if (receipt && receipt.descriptorDigest !== descriptorDigest)
+            throw new ReviewAgentJournalError("identity_conflict", "Unknown fence descriptor conflicts");
+          return receipt
+            ? { attemptId, descriptorDigest, state: "drained" as const, resultDigest: null, drainReceipt: receipt }
+            : { attemptId, descriptorDigest, state: "unknown" as const, resultDigest: null };
+        }
+        this.require(attemptId, descriptorDigest);
+        const receipt = this.sqlite
+          .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
+          .get(attemptId);
+        return {
+          attemptId,
+          descriptorDigest,
+          state: row.state,
+          resultDigest: row.result_digest,
+          ...(receipt ? { drainReceipt: parseReviewAgentDrainReceipt(JSON.parse(receipt.receipt_json)) } : {}),
+        };
+      }),
+    }));
+  }
+  private changeState(
+    attemptId: string,
+    descriptorDigest: string,
+    state: "cancelling" | "unresolved",
+  ): ReviewAgentAttempt {
+    return this.transaction(() => {
+      const row = this.require(attemptId, descriptorDigest);
+      if (row.state !== "drained")
+        this.sqlite.query("UPDATE agent_attempts SET state = ? WHERE attempt_id = ?").run(state, attemptId);
+      return this.snapshot(this.require(attemptId, descriptorDigest));
+    });
+  }
+  cancel(attemptId: string, descriptorDigest: string): ReviewAgentAttempt {
+    return this.changeState(attemptId, descriptorDigest, "cancelling");
+  }
+  markUnresolved(attemptId: string, descriptorDigest: string): ReviewAgentAttempt {
+    return this.changeState(attemptId, descriptorDigest, "unresolved");
+  }
+  markDrained(
+    attemptId: string,
+    descriptorDigest: string,
+    proof: ReviewAgentDrainProof,
+    receipt?: ReviewAgentDrainReceipt,
+  ): ReviewAgentAttempt {
+    if (
+      !proof ||
+      ("notStarted" in proof
+        ? proof.notStarted !== true || Object.keys(proof).length !== 1
+        : proof.waitpidEchild !== true || proof.outputEof !== true || Object.keys(proof).length !== 2)
+    )
+      throw new ReviewAgentJournalError(
+        "state",
+        "Positive not-started or supervisor ECHILD and output EOF proof is required for drain",
+      );
+    return this.transaction(() => {
+      const row = this.require(attemptId, descriptorDigest);
+      if (receipt) {
+        parseReviewAgentDrainReceipt(receipt);
+        const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
+        if (
+          receipt.attemptId !== attemptId ||
+          receipt.descriptorDigest !== descriptorDigest ||
+          receipt.environmentId !== descriptor.environmentId ||
+          receipt.agentIncarnation !== descriptor.agentIncarnation ||
+          receipt.evidence !== ("notStarted" in proof ? "not_started" : "supervisor_drained")
+        )
+          throw new ReviewAgentJournalError(
+            "identity_conflict",
+            "Drain receipt conflicts with original execution identity",
+          );
+        const json = canonicalizeJson(receipt as unknown as JsonValue);
+        const existing = this.sqlite
+          .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
+          .get(attemptId);
+        if (existing && existing.receipt_json !== json)
+          throw new ReviewAgentJournalError("identity_conflict", "Drain receipt conflicts with durable proof");
+        this.sqlite.query("INSERT INTO agent_drain_receipts VALUES (?,?) ON CONFLICT DO NOTHING").run(attemptId, json);
+      }
+      this.sqlite.query("UPDATE agent_attempts SET state = 'drained' WHERE attempt_id = ?").run(attemptId);
+      return this.snapshot(this.require(attemptId, descriptorDigest));
+    });
+  }
+
+  heartbeat(message: HeartbeatMessage): ReviewAgentAttempt {
+    parseReviewAgentMessage(message);
+    return this.transaction(() => {
+      const row = this.require(message.attemptId, message.descriptorDigest);
+      const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
+      if (message.agentIncarnation !== descriptor.agentIncarnation || row.state === "drained")
+        throw new ReviewAgentJournalError("state", "Heartbeat is not from the active owning supervisor");
+      const json = canonicalizeJson(message as unknown as JsonValue);
+      if (
+        message.supervisorSequence < row.supervisor_sequence ||
+        (message.supervisorSequence === row.supervisor_sequence && json !== row.heartbeat_json)
+      )
+        throw new ReviewAgentJournalError("state", "Conflicting or obsolete supervisor heartbeat");
+      this.sqlite
+        .query(
+          "UPDATE agent_attempts SET supervisor_sequence = ?, heartbeat_json = ?, authorization_remaining_ms = ? WHERE attempt_id = ?",
+        )
+        .run(message.supervisorSequence, json, message.authorizationRemainingMs, message.attemptId);
+      return this.snapshot(this.require(message.attemptId, message.descriptorDigest));
+    });
+  }
+
+  /** Retain the exact canonical candidate bytes durably before sending any result frame. */
+  recordResult(message: ResultMessage, now = Date.now()): { replayed: boolean; attempt: ReviewAgentAttempt } {
+    parseReviewAgentMessage(message);
+    timestamp(now);
+    return this.transaction(() => {
+      const row = this.require(message.attemptId, message.descriptorDigest);
+      const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
+      if (descriptor.agentIncarnation !== message.agentIncarnation)
+        throw new ReviewAgentJournalError("identity_conflict", "Result is not from the attempt's owning incarnation");
+      if (
+        message.result.analysis !== null &&
+        Buffer.byteLength(message.result.analysis) > descriptor.limits.outputBytes
+      )
+        throw new ReviewAgentJournalError("state", "Result exceeds the attempt's admitted output budget");
+      if (row.result_digest !== null) {
+        if (row.result_digest !== message.resultDigest)
+          throw new ReviewAgentJournalError("result_conflict", "Attempt result conflicts with durable result");
+        return { replayed: true, attempt: this.snapshot(row) };
+      }
+      const json = canonicalizeJson(message.result as unknown as JsonValue);
+      const spool = this.sqlite
+        .query<{ bytes: number }, []>(
+          "SELECT coalesce(sum(length(CAST(result_json AS BLOB))), 0) AS bytes FROM agent_attempts",
+        )
+        .get()!.bytes;
+      if (spool + Buffer.byteLength(json) > REVIEW_AGENT_MAX_SPOOL_BYTES)
+        throw new ReviewAgentJournalError("spool_capacity", "Agent result spool capacity exhausted");
+      this.sqlite
+        .query("UPDATE agent_attempts SET result_json = ?, result_digest = ?, result_at = ? WHERE attempt_id = ?")
+        .run(json, message.resultDigest, now, message.attemptId);
+      return { replayed: false, attempt: this.snapshot(this.require(message.attemptId, message.descriptorDigest)) };
+    });
+  }
+  acknowledgeResult(attemptId: string, descriptorDigest: string, resultDigest: string): ReviewAgentAttempt {
+    parseReviewAgentMessage({ version: 1, type: "result_ack", attemptId, descriptorDigest, resultDigest });
+    return this.transaction(() => {
+      const row = this.require(attemptId, descriptorDigest);
+      if (row.result_digest === null || row.result_digest !== resultDigest)
+        throw new ReviewAgentJournalError("result_conflict", "Acknowledgement does not match a durable result");
+      this.sqlite
+        .query("UPDATE agent_attempts SET result_json = NULL, result_acknowledged = 1 WHERE attempt_id = ?")
+        .run(attemptId);
+      return this.snapshot(this.require(attemptId, descriptorDigest));
+    });
+  }
+  pendingResults(environmentId?: string, limit = REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS): ResultMessage[] {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS)
+      throw new TypeError("Invalid result page limit");
+    const rows =
+      environmentId === undefined
+        ? this.sqlite
+            .query<AttemptRow, [number]>(
+              "SELECT * FROM agent_attempts WHERE result_json IS NOT NULL ORDER BY result_at,attempt_id LIMIT ?",
+            )
+            .all(limit)
+        : this.sqlite
+            .query<AttemptRow, [string, number]>(
+              "SELECT * FROM agent_attempts WHERE environment_id = ? AND result_json IS NOT NULL ORDER BY result_at,attempt_id LIMIT ?",
+            )
+            .all(environmentId, limit);
+    return rows.map((row) => {
+      const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
+      return {
+        version: 1,
+        type: "result",
+        attemptId: row.attempt_id,
+        descriptorDigest: row.descriptor_digest,
+        agentIncarnation: descriptor.agentIncarnation,
+        result: parseReviewAgentResult(JSON.parse(row.result_json!)),
+        resultDigest: row.result_digest!,
+      };
+    });
+  }
+  close(): void {
+    this.sqlite.close();
+  }
+}
