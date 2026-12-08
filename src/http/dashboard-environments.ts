@@ -334,9 +334,14 @@ async function environmentMutation(value,id,feedback,apply){
       if(!record?.removed)environmentMessage(feedback,error.message,true);
       return;
     }
-    apply?.(result);
-    if(!record?.removed)environmentMessage(feedback,success);
-    if(value.action==='remove')environmentMessage($('environment-message'),success);
+    if(value.action==='remove'){
+      if(record&&environmentCards.get(id)===record)discardEnvironmentCard(id,record.card);
+      environmentMessage($('environment-message'),success);
+    }else{
+      apply?.(result);
+      if(!record?.removed)environmentMessage(feedback,success);
+    }
+    // The forced read invalidates snapshots started before the acknowledgement.
     await refreshEnvironments(true,id);
   }finally{environmentPending.delete(id);}
 }
@@ -461,7 +466,7 @@ function renderEnvironment(row,hold){
     remove=button('remove','Remove',()=>{
       if(!live||remove.disabled||environmentPending.has(row.id))return;
       if(window.confirm('Remove '+row.label+'? Existing or unresolved work and held worktrees prevent removal.')){
-        return environmentMutation({action:'remove',id:row.id,expectedRevision:row.revision},row.id,feedback,()=>environmentDirty.delete(row.id));
+        return environmentMutation({action:'remove',id:row.id,expectedRevision:row.revision},row.id,feedback);
       }
     },'danger');
   }

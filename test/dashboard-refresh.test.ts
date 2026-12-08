@@ -617,6 +617,41 @@ test.each([
   expect(workerField(card, "laneLimit").value).toBe("7");
 });
 
+test.each([
+  "Remove",
+  "card",
+])("acknowledged removal discards a worker with focused %s despite a failed list", async (focus) => {
+  const { refresh, requests, node, document } = await makeWorkerHarness();
+  const worker = { ...sshWorker, running: 0, unresolved: 0 };
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([worker]));
+  await initial;
+  const root = node("environments");
+  const card = root.children[0]!;
+  const remove = workerAction(card, "remove");
+  (focus === "Remove" ? remove : card).focus();
+  const removal = remove.onclick!();
+  expect(requests[1]!.body).toEqual({ action: "remove", id: "remote", expectedRevision: 2 });
+  const stale = refresh(true);
+  requests[1]!.resolve({ status: "removed" });
+  await Promise.resolve();
+  expect(root.children).toHaveLength(0);
+  expect(document.activeElement).toBe(node("refresh-environments"));
+  expect(node("environment-message").textContent).toBe("Worker removed.");
+  expect(requests[3]!.method).toBe("GET");
+  if (focus === "card") {
+    const latest = refresh(true);
+    requests[4]!.reject(new Error("latest list failed"));
+    await latest;
+    requests[3]!.resolve(workerSnapshot([worker]));
+  } else requests[3]!.reject(new Error("list failed"));
+  await removal;
+  requests[2]!.resolve(workerSnapshot([worker]));
+  await stale;
+  expect(root.children).toHaveLength(0);
+  expect(document.activeElement).toBe(node("refresh-environments"));
+});
+
 test("a late save conflict cannot overwrite terminal removal feedback", async () => {
   const { refresh, requests, node } = await makeWorkerHarness();
   const initial = refresh();
